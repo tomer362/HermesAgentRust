@@ -355,8 +355,35 @@ cargo build --locked -p hermes-cli
 
 The nine cases compare against the actual `approval/context.py` getters for
 each case. Rust reports invalid YAML as an error. Full configuration precedence,
-YAML merges, remaining policy fields, and enforcement in production handlers
-remain open.
+YAML merges, and remaining policy fields remain open.
+
+### Approval settings on workspace writes
+
+Workspace `write_file` and `patch` resolve their approval in a single-query
+(`chat -q`) session in the order of `approval/gate.py::_run_approval_gate`:
+`HERMES_YOLO_MODE` (`1`, `true`, `yes`, `on`) or `approvals.mode: off` approve,
+then `approvals.single_query_mode` approves or refuses. `smart` and `manual`
+behave alike here, as upstream's gate does outside command scanning. A refusal
+persists a no-effect result before the tool starts.
+
+Rust diverges deliberately: upstream's file tools gate only `~/.ssh/config` and
+shell startup files (`tools/file_tools_write_guards.py::
+_check_approval_required_write`) and write ordinary workspace files without
+asking. Rust refuses ordinary writes unless a setting approves them, and
+hard-denies `.ssh` and the startup filenames regardless of settings. Rust words
+its own refusal. `hermes chat` has no interactive mode, so there is no terminal
+prompt to port, and cron, unattended-platform, gateway prompt transports and
+`command_allowlist` import remain open.
+
+```sh
+cargo test --locked -p hermes-cli --test write_approval
+cargo build --locked -p hermes-cli
+/path/to/hermes-upstream/.venv/bin/python tests/compare_approval_write_gate.py \
+  --upstream /path/to/hermes-upstream --rust-binary target/debug/hermes
+```
+
+The fifteen differential cases compare approve versus refuse against the actual
+gate for each case.
 
 ## Workspace file creation
 

@@ -167,7 +167,20 @@ pub fn validate_syntax(path: &Path, content: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Resolve a workspace write with the settings upstream's `_run_approval_gate`
+/// applies in a single-query session: `HERMES_YOLO_MODE` or `approvals.mode: off`
+/// approve, then `approvals.single_query_mode`. Upstream does not gate ordinary
+/// workspace writes at all, so this stays fail-closed when none of them applies.
 pub async fn approval(profile: PathBuf) -> ApprovalDecision {
+    let yolo = std::env::var("HERMES_YOLO_MODE").is_ok_and(|value| {
+        matches!(
+            value.trim().to_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    });
+    if yolo {
+        return ApprovalDecision::Approved;
+    }
     let policy = tokio::task::spawn_blocking(move || {
         profiles::read_config(&profile)
             .ok()

@@ -51,8 +51,17 @@ Track the port against Nous Research Hermes Agent at
     - [x] Resolve bounded prompt outcomes and keep session grants in memory.
     - [x] Persist permanent grants per profile and expose listing and revocation.
     - [x] Load the core approval settings from the selected profile.
-    - [ ] Apply those settings to production tools and wire CLI and gateway
-      prompt transports.
+    - [x] Apply `HERMES_YOLO_MODE`, `approvals.mode: off`, and
+      `approvals.single_query_mode` to workspace `write_file` and `patch`.
+    - [ ] Wire CLI and gateway prompt transports.
+      - [ ] Add an interactive CLI prompt once `hermes chat` can run without
+        `-q`; the Rust CLI has no terminal session to prompt today.
+      - [ ] Wire the gateway approval transport.
+    - [ ] Decide whether ordinary workspace writes should stay fail-closed.
+      Upstream gates only `~/.ssh/config` and shell startup files, which Rust
+      already hard-denies by path.
+    - [ ] Apply cron and unattended-platform modes and import upstream
+      permanent allowlist entries.
   - [x] Enforce selected toolset scope before approval and replay blocked
     calls as ordinary tool results.
   - [ ] Port path and backend execution scope and remaining toolsets.
