@@ -39,9 +39,7 @@ impl Toolchain {
 
     fn find(&self, name: &str) -> Option<PathBuf> {
         let search = self.search.clone().or_else(|| std::env::var_os("PATH"))?;
-        std::env::split_paths(&search)
-            .map(|dir| dir.join(name))
-            .find(|candidate| is_executable(candidate))
+        std::env::split_paths(&search).find_map(|dir| find_in(&dir, name))
     }
 
     fn command(&self, executable: &Path) -> Command {
@@ -53,10 +51,27 @@ impl Toolchain {
     }
 }
 
-fn is_executable(path: &Path) -> bool {
+#[cfg(unix)]
+fn find_in(dir: &Path, name: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
     path.metadata()
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        .then_some(path)
+}
+
+#[cfg(windows)]
+fn find_in(dir: &Path, name: &str) -> Option<PathBuf> {
+    ["com", "exe", "bat", "cmd"]
+        .into_iter()
+        .map(|extension| dir.join(name).with_extension(extension))
+        .find(|path| path.is_file())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn find_in(dir: &Path, name: &str) -> Option<PathBuf> {
+    let path = dir.join(name);
+    path.is_file().then_some(path)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -345,8 +360,10 @@ fn strip_ansi(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
+    #[cfg(unix)]
     fn stub(dir: &Path, name: &str, body: &str) {
         let path = dir.join(name);
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -379,6 +396,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn present_tools_run_with_upstream_arguments() {
         let (bin, tools) = empty();
@@ -398,6 +416,7 @@ mod tests {
         assert_eq!(check(&tools, &js, None).to_value()["status"], json!("ok"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn unusable_tool_output_becomes_a_skip() {
         let (bin, tools) = empty();
@@ -413,6 +432,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn project_tsconfig_skips_tsc() {
         let (bin, tools) = empty();
@@ -425,6 +445,7 @@ mod tests {
         assert!(message.starts_with("Project tsconfig.json detected"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn python_runs_through_the_found_interpreter() {
         let (bin, tools) = empty();
@@ -439,6 +460,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn delta_filters_pre_existing_lines() {
         let (bin, tools) = empty();

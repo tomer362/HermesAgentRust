@@ -302,9 +302,12 @@ impl Tools {
         self
     }
 
-    /// Native tools whose writes need no prompt (upstream's memory write gate is off).
-    pub fn is_ungated_write(&self, call: &ToolCall) -> bool {
-        matches!(self.selected(&call.name), Some(Tool::Memory(_)))
+    /// Tools that enforce their own write policy, including staging for review.
+    pub fn uses_native_write_policy(&self, call: &ToolCall) -> bool {
+        matches!(
+            self.selected(&call.name),
+            Some(Tool::Memory(_) | Tool::SkillManage(_))
+        )
     }
 
     /// The profile whose approval settings govern a workspace write.

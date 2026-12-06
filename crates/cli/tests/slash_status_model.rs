@@ -7,7 +7,7 @@ use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -166,11 +166,25 @@ fn read_request(socket: &std::net::TcpStream) -> Value {
 fn model_switch_applies_to_later_requests_and_status() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
     let dir = profile(&format!(
         "model: {{default: first-model, base_url: '{base}'}}\n"
     ));
     let server = thread::spawn(move || {
-        let (mut socket, _) = listener.accept().unwrap();
+        let started = Instant::now();
+        let mut socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && started.elapsed() < Duration::from_secs(20) =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("expected model switch request: {error}"),
+            }
+        };
+        socket.set_nonblocking(false).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
@@ -188,8 +202,15 @@ fn model_switch_applies_to_later_requests_and_status() {
         .unwrap();
         request
     });
-    let mut child = Command::new(env!("CARGO_BIN_EXE_hermes"))
-        .env_clear()
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
+    command.env_clear();
+    #[cfg(windows)]
+    for name in ["SystemRoot", "TEMP", "TMP", "USERPROFILE"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    let mut child = command
         .env("HERMES_CHAT_COMPLETIONS_API_KEY", "loopback-key")
         .arg("--state-dir")
         .arg(dir.path().join("state"))
@@ -206,22 +227,19 @@ fn model_switch_applies_to_later_requests_and_status() {
         .write_all(b"/model second-model\nhello\n/status\n")
         .unwrap();
     let output = child.wait_with_output().unwrap();
-    let request = server.join().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+        output.status.success() && !stderr.contains("Error:"),
+        "{stderr}"
     );
+    let request = server.join().unwrap();
     assert_eq!(request["model"], "second-model");
     let text = out(&output);
     assert!(
         text.contains("  \u{2713} Model switched: second-model"),
         "{text}"
     );
-    assert!(
-        text.contains("    (session only \u{2014} add --global to persist)"),
-        "{text}"
-    );
+    assert!(text.contains("    (session only)"), "{text}");
     assert!(text.contains("Model: second-model (unknown)"), "{text}");
     assert!(text.contains("Tokens: 15"), "{text}");
 }

@@ -26,7 +26,7 @@ pub struct Responses {
     stream: bool,
     pub(super) system_prompt: Option<String>,
     base_url: String,
-    reasoning: Option<ReasoningConfig>,
+    pub(super) reasoning: Option<ReasoningConfig>,
     pub(super) summary_model: Option<String>,
     pub(super) auxiliary: Option<Box<super::Auxiliary>>,
 }

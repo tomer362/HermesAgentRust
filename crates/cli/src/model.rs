@@ -651,12 +651,18 @@ fn swap_stored_prompt(current: &mut Option<String>, previous: &str, rebuilt: &st
 impl ChatModel {
     /// Switch the model name for the rest of the session. A scripted fixture has no
     /// model to switch and reports `false`.
-    pub fn set_name(&mut self, name: &str) -> bool {
+    pub fn set_name(&mut self, name: &str, config: &hermes_config::model::ModelConfig) -> bool {
         let slot = match self {
             Self::Fixture(_) => return false,
-            Self::Completions(model) => &mut model.model,
+            Self::Completions(model) => {
+                model.reasoning_route = reasoning_replay::ChatRoute::resolve(&model.endpoint, name);
+                &mut model.model
+            }
             Self::Messages(model) => &mut model.model,
-            Self::Responses(model) => &mut model.model,
+            Self::Responses(model) => {
+                model.reasoning = config.reasoning_for_model(name);
+                &mut model.model
+            }
         };
         name.clone_into(slot);
         true

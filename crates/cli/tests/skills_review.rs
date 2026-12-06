@@ -157,6 +157,7 @@ fn approve_reports_failures_and_keeps_the_record() {
     assert!(!fixture.pending("bbbb2222").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn approve_uses_the_symlink_safe_write_path() {
     let fixture = Fixture::new("{}\n");

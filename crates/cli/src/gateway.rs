@@ -706,7 +706,7 @@ impl ToolDispatcher for GatewayTools {
         let Some(stream) = &self.approval else {
             return self.inner.approve_external(session, call).await;
         };
-        if self.inner.is_ungated_write(call) {
+        if self.inner.uses_native_write_policy(call) {
             return ApprovalDecision::Approved;
         }
         let Some(profile) = self.inner.profile_for_approval(call) else {

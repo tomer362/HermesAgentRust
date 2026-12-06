@@ -64,6 +64,8 @@ def create_python_snapshot(snapshot, live_db, upstream):
             database.append_message(
                 SESSION, "tool", "lookup result", tool_call_id="call-a", tool_name="lookup"
             )
+            database.append_message(SESSION, "user", "rewound question")
+            database.append_message(SESSION, "assistant", "rewound answer")
             database.create_session(SECONDARY_SESSION, "tui", parent_session_id=SESSION)
             database.append_message(SECONDARY_SESSION, "user", "second conversation")
             database.append_message(SECONDARY_SESSION, "assistant", "second answer")
@@ -91,6 +93,10 @@ def create_python_snapshot(snapshot, live_db, upstream):
                 "UPDATE sessions SET archived = 1, auto_archived = 1, pinned = 1 WHERE id = ?",
                 (SESSION,),
             )
+            counter_connection.execute(
+                "UPDATE messages SET active = 0 WHERE session_id = ? AND content IN (?, ?)",
+                (SESSION, "rewound question", "rewound answer"),
+            )
             counter_connection.commit()
             counter_connection.close()
             database.create_session("unsupported-session", "cli")
@@ -112,6 +118,7 @@ def create_python_snapshot(snapshot, live_db, upstream):
             database.create_session("multimodal-session", "cli")
             database.append_message("multimodal-session", "user", [{"type": "image"}])
             reference_rows = database.get_messages(SESSION)
+            assert all(not row["content"].startswith("rewound ") for row in reference_rows if row["content"])
             expected = []
             for row in reference_rows:
                 role = row["role"]
@@ -165,7 +172,7 @@ def create_python_snapshot(snapshot, live_db, upstream):
     if not {"id", "session_id", "role", "content", "timestamp", "tool_calls"} <= message_columns:
         raise AssertionError("Python fixture does not have the pinned messages schema")
     rows = connection.execute(
-        "SELECT role, content FROM messages WHERE session_id = ? ORDER BY id", (SESSION,)
+        "SELECT role, content FROM messages WHERE session_id = ? AND active = 1 ORDER BY id", (SESSION,)
     ).fetchall()
     for session_id, expected_record in expected_metadata.items():
         source_record = connection.execute(

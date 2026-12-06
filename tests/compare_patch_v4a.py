@@ -131,10 +131,6 @@ CASES = {
     ),
 }
 
-# Ambiguity errors: the native text is the single-file `patch` text, which does
-# not list the matching lines as upstream's does.
-AMBIGUOUS = {"ambiguous_hint_window_text", "ambiguous_hunk"}
-
 # Known deliberate divergences, asserted separately in `divergences`.
 DIVERGENT = {
     "structured_syntax_error": (
@@ -196,11 +192,6 @@ def compare(upstream, binary, root):
     actual, expected = execute(upstream, binary, root, CASES)
     workspace, reference = root / "workspace", root / "reference"
     for name, rust, python in zip(CASES, actual, expected):
-        if name in AMBIGUOUS:
-            check_equal(f"{name} fails", (rust["success"], python["success"]), (False, False))
-            check_equal(f"{name} native reason", "multiple locations" in rust["error"], True)
-            check_equal(f"{name} upstream reason", "Found 2 matches" in python["error"], True)
-            continue
         check_equal(f"{name} output", comparable(rust, str(workspace)),
                     comparable(python, str(reference)))
     check_equal("file trees", tree(workspace), tree(reference))

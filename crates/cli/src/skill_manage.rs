@@ -610,6 +610,7 @@ fn is_empty(dir: &Dir) -> bool {
 }
 
 /// Remove the immediate directory `parts.last()` of `root` when it is empty and real.
+/// Callers must release their handle to the directory first for Windows.
 fn rmdir_if_empty(root: &Dir, parts: &[String]) {
     if parts.is_empty() {
         return;
@@ -1544,6 +1545,7 @@ impl SkillManage {
         parent
             .remove_dir_all(OsStr::new(last))
             .map_err(|e| refusal(io_text(&e)))?;
+        drop(parent);
         rmdir_if_empty(&root, &parts[..parts.len() - 1]);
         let note = if absorbed.is_empty() {
             String::new()
@@ -1646,6 +1648,7 @@ impl SkillManage {
         parent
             .remove_file(OsStr::new(&parts[parts.len() - 1]))
             .map_err(|e| refusal(io_text(&e)))?;
+        drop(parent);
         rmdir_if_empty(&skill, &parts[..parts.len() - 1]);
         Ok(vec![
             pair("success", J::B(true)),
@@ -1909,6 +1912,7 @@ impl SkillManage {
         parent
             .remove_dir_all(OsStr::new(&parts[parts.len() - 1]))
             .map_err(|e| io_text(&e))?;
+        drop(parent);
         rmdir_if_empty(&root, &parts[..parts.len() - 1]);
         Ok(())
     }

@@ -2417,3 +2417,12 @@ Compared with Python Hermes at `403e21026342e4fb5856fee10926213e10b9e678`.
 | Per-model reasoning | `hermes_constants.py::resolve_reasoning_config` | Config unit tests cover spelling and fallback. `provider::responses_reasoning_fields_follow_profile_effort` exercises per-model precedence on the wire. Scope is the native Responses transport. | [#142](https://github.com/tomer362/HermesAgentRust/pull/142) |
 | Imported session flags | `persistence/sqlite/_schema_ddl.py` | `tests/compare_session_import.py` compares archive, auto-archive, and pin flags from Python SessionDB with Rust metadata. Native archive and pin operations remain open. | [#143](https://github.com/tomer362/HermesAgentRust/pull/143) |
 | Interactive transcript export | `hermes_cli/cli_session_mixin.py::save_conversation`, `hermes_cli/session_export.py` | `slash_commands` verifies the current transcript, selected profile, and no-clobber writes. The native JSON schema, lightweight rendering, and existing redactor are narrower than the canonical Python export. | [#144](https://github.com/tomer362/HermesAgentRust/pull/144) |
+
+
+## Integrated branch review
+
+- Interactive chat retains profile-selected default tools. One-shot chat selects tools explicitly, so transport fixtures and callers that omit `--toolset` receive the original tool-free request.
+- Interactive and streamed gateway dispatch honor the native `skill_manage` write policy, including staging when review is enabled. The interactive skill fixture covers staging and approval.
+- A model switch recalculates model-dependent reasoning behavior. The Responses loopback fixture covers a custom provider's default model followed by an interactive model switch to a model with reasoning disabled.
+- Python import loads the active transcript and leaves soft-deleted turns in the source snapshot. The differential fixture compares that transcript with Python `SessionDB.get_messages`.
+- The V4A differential compares normalized ambiguity messages, including match counts and line excerpts.

@@ -582,10 +582,16 @@ fn read_python_sessions_with_metadata(
             },
         )
         .join(", ");
+    // Python's live transcript excludes soft-deleted rows after /undo or /retry.
+    let active_filter = if columns.contains("active") {
+        " AND active = 1"
+    } else {
+        ""
+    };
     let sql = format!(
         "SELECT id, role, content, {tool_call_id}, {tool_calls}, {tool_name}, {effect_disposition}, \
          {message_metadata_columns} \
-         FROM messages WHERE session_id = ?1 ORDER BY id"
+         FROM messages WHERE session_id = ?1{active_filter} ORDER BY id"
     );
     let mut message_rows = transaction.prepare(&sql).map_err(|error| {
         io::Error::other(format!("unsupported Python snapshot schema: {error}"))

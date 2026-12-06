@@ -192,7 +192,7 @@ impl InteractiveTools {
             let prompt = Some((&self.approvals, &self.prompt as &dyn ApprovalPrompt));
             return self.inner.approve_terminal(session, call, prompt).await;
         }
-        if self.inner.is_ungated_write(call) {
+        if self.inner.uses_native_write_policy(call) {
             return ApprovalDecision::Approved;
         }
         let Some(profile) = self.inner.profile_for_approval(call) else {
@@ -1387,7 +1387,19 @@ impl Repl {
             );
             return;
         };
-        if !self.model.set_name(target) {
+        let config = crate::profiles::read_config(&self.root)
+            .and_then(|raw| Ok(hermes_config::model::ModelConfig::parse(&raw)?));
+        let config = match config {
+            Ok(config) => config,
+            Err(error) => {
+                say(
+                    self.json,
+                    &format!("  Could not reload profile model settings: {error}"),
+                );
+                return;
+            }
+        };
+        if !self.model.set_name(target, &config) {
             say(
                 self.json,
                 "  \u{2717} The scripted fixture model cannot be switched.",
@@ -1395,10 +1407,7 @@ impl Repl {
             return;
         }
         say(self.json, &format!("  \u{2713} Model switched: {target}"));
-        say(
-            self.json,
-            "    (session only \u{2014} add --global to persist)",
-        );
+        say(self.json, "    (session only)");
     }
 
     /// `_show_session_status`: the gateway-style session report.

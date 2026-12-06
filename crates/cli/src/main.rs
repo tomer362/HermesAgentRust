@@ -439,9 +439,9 @@ async fn main() -> Result<()> {
                 .map(|path| Workspace::open(&path, profiles.state_root()))
                 .transpose()
                 .context("open tool workspace")?;
-            // Without `--toolset`, offer the profile's `platform_toolsets.cli` (default: todo,
-            // memory and skills), as upstream's CLI does.
-            let toolsets = if toolsets.is_empty() {
+            let interactive_chat = query.is_none() && !retry;
+            // Interactive chat uses the profile's toolsets. One-shot chat retains explicit tool selection.
+            let toolsets = if toolsets.is_empty() && interactive_chat && !fixture_tools {
                 tools::cli_default_toolsets(&profiles::read_config(&root)?)
                     .context("read selected profile toolsets")?
             } else {
@@ -474,20 +474,16 @@ async fn main() -> Result<()> {
             let cache_ttl = profile_config.cache_ttl;
             let route_ttl_ceilings = profile_config.route_ttl_ceilings.clone();
             let compaction = Some(compaction::policy(&profile_config));
-            let reasoning_model = model
-                .as_deref()
-                .or(profile_config.model.as_deref())
-                .unwrap_or("");
-            let reasoning = profile_config.reasoning_for_model(reasoning_model);
             let mut model = match fixture {
                 Some(path) => ChatModel::Fixture(FixtureModel::open(&path)?),
                 None => {
+                    let explicit_config = ModelConfig::default();
                     let config = if model.is_some() && base_url.is_some() {
-                        ModelConfig::default()
+                        &explicit_config
                     } else {
-                        profile_config
+                        &profile_config
                     };
-                    let custom = providers::main_route(&config, base_url.as_deref(), api_mode);
+                    let custom = providers::main_route(config, base_url.as_deref(), api_mode);
                     let base_url = base_url
                         .or_else(|| custom.as_ref().map(|route| route.base_url.clone()))
                         .or(config.base_url.clone())
@@ -502,7 +498,7 @@ async fn main() -> Result<()> {
                     };
                     let custom_providers = config.custom_providers.clone();
                     let definitions = tools.definitions()?;
-                    let compression = config.compression;
+                    let compression = &config.compression;
                     let main_model_name = model.clone();
                     let built = match api_mode {
                         ApiMode::ChatCompletions => {
@@ -532,21 +528,21 @@ async fn main() -> Result<()> {
                                 definitions,
                                 system_prompt,
                             )?
-                            .with_reasoning(reasoning),
+                            .with_reasoning(profile_config.reasoning_for_model(&main_model_name)),
                         ),
                     };
                     let built = match &custom {
                         Some(route) => providers::finish(built, route)?,
                         None => built,
                     };
-                    auxiliary::apply(built, &main_model_name, &compression, &custom_providers)
+                    auxiliary::apply(built, &main_model_name, compression, &custom_providers)
                 }
             };
             let mut session = SqliteSession::open(root.clone(), id, is_resume)
                 .await
                 .map_err(anyhow::Error::from_boxed)
                 .context("open session")?;
-            if query.is_none() && !retry {
+            if interactive_chat {
                 interactive::run(interactive::Setup {
                     root,
                     session,

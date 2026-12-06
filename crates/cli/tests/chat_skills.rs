@@ -2,7 +2,8 @@
 
 //! Interactive `chat` offers the skills toolset by default (`platform_toolsets.cli`).
 
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -20,23 +21,33 @@ fn run(config: Option<&str>, replies: Value, extra: &[&str]) -> (TempDir, Vec<Va
     }
     let path = dir.path().join("replies.json");
     std::fs::write(&path, replies.to_string()).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hermes"))
         .env("HOME", dir.path().join("home"))
         .arg("--state-dir")
         .arg(&state)
-        .args(["chat", "-q", "go", "--fixture"])
+        .args(["chat", "--fixture"])
         .arg(&path)
         .args(extra)
-        .output()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"go\n/status\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let session = String::from_utf8_lossy(&output.stderr)
+    let session = String::from_utf8_lossy(&output.stdout)
         .lines()
-        .find_map(|line| line.strip_prefix("Session ").map(str::to_owned))
+        .find_map(|line| line.strip_prefix("Session ID: ").map(str::to_owned))
         .unwrap();
     let transcript = Command::new(env!("CARGO_BIN_EXE_hermes"))
         .arg("--state-dir")
@@ -89,9 +100,6 @@ fn platform_toolsets_can_turn_skills_off() {
 
 #[test]
 fn staged_skill_write_is_reviewed_and_approved_in_chat() {
-    use std::io::Write;
-    use std::process::Stdio;
-
     let (dir, _) = run(
         Some("skills:\n  write_approval: true\n"),
         tool_replies(),
