@@ -350,12 +350,17 @@ remain open.
 
 `hermes tools list|enable|disable --platform` reads and writes `platform_toolsets.<platform>`
 through the registry's toolset names, validates unknown names, preserves comments, and reports
-the port's default CLI toolsets (todo, clarify, memory, skills) when no explicit list exists.
+each runtime's default when no explicit list exists: the chat CLI's (todo, clarify, memory,
+skills) and the API server's (todo, memory, skills, web). Composite entries (`hermes`,
+`hermes-cli`, `hermes-<platform>`) expand to that default, and enabling a toolset the port's
+runtime does not take from config (cli: file, terminal, web, session_search; api_server:
+clarify, file, terminal, session_search) saves it and says it stays inactive.
 The bare command and `--summary` print enabled toolsets per known platform. Evidence:
 `tools_cli::{list_shows_the_ported_toolsets_and_default_enablement,
 disable_and_enable_write_the_platform_list_and_keep_comments,
 explicit_platform_lists_are_respected, unknown_toolsets_and_post_setup_are_refused,
-summary_and_bare_command_report_enabled_toolsets}` and `tools_cmd` unit tests. Upstream
+summary_and_bare_command_report_enabled_toolsets}` and `tools_cmd::tests::{
+defaults_follow_what_each_runtime_offers,composite_names_expand_and_keep_other_entries}`. Upstream
 sources: `hermes_cli/subcommands/tools.py` and
 `hermes_cli/tools_config_mcp.py::tools_disable_enable_command`. Open gaps: the interactive
 configuration UI, provider post-setup hooks, upstream platform-scoped toolset restrictions,
@@ -1830,7 +1835,11 @@ or shape-mismatched values, redirects bare `model` to `model.default`, and
 replaces a whole mapping section only with `--force`. The text writer edits the
 addressed block lines so comments and top-level key order survive, then
 re-parses and verifies the effective value before replacing the file.
-Credential-shaped keys write the profile `.env` instead, preserving its comments.
+Credential-shaped keys write the profile `.env` instead, preserving its comments, quoting
+values that carry `#`, and refusing upstream's writer denylist (`_ENV_VAR_NAME_DENYLIST` plus
+the `LD_`/`DYLD_`/`GIT_CONFIG_` prefixes). The text writer handles non-ASCII keys, values and
+comments, and a test requires the bundled defaults to agree with the typed config schema on
+every typed leaf.
 `unset` removes the addressed leaf and its nested block. `check` reports missing
 optional environment variables and schema keys. `migrate` fills missing
 `DEFAULT_CONFIG` keys with their defaults, preserves comments, stamps the latest
@@ -1840,7 +1849,9 @@ a newer build. Upstream sources:
 `get_config_value`, `set_config_value`, `unset_config_value`, `_split_key_path`,
 `_get_nested`, `_set_nested`, `_unset_nested`, `_coerce_config_set_value`),
 `hermes_cli/config_show.py`, `hermes_cli/config_set_scalars.py` and
-`hermes_cli/config_defaults.py`. Evidence: `document` unit tests and
+`hermes_cli/config_defaults.py`. Evidence: `document` unit tests (including
+`bundled_defaults_agree_with_the_typed_schema` and
+`non_ascii_keys_values_and_comments_are_edited_in_place`), `config_cmd` unit tests and
 `config_cli::{paths_and_defaults_are_reported,
 set_get_and_unset_nested_keys_preserve_comments,
 structured_literals_and_json_output_round_trip, credentials_are_masked_unless_raw,
@@ -2567,10 +2578,11 @@ Upstream: `hermes_cli/config_defaults.py` (`terminal.*`) and `tools/terminal_too
 
 Ported: typed reads for `terminal.backend`, `timeout`, `cwd`, `home_mode`, `lifetime_seconds`,
 `process_wait_auto_notify`, `client_env_passthrough` and `docker_mount_cwd_to_workspace` with
-their upstream defaults; malformed scalars keep their own default instead of failing the
-section. `terminal.timeout` is wired as the default command timeout when a call omits one.
+their upstream defaults; malformed scalars, null and unknown flag words keep their own
+default instead of failing the section, and the defaults are checked against the typed schema. `terminal.timeout` is wired as the default command timeout when a call omits one.
 Evidence: `terminal::tests::{defaults_to_local,reads_the_backend,reads_timeout_and_cwd,
-reads_flags_lifetime_and_passthrough}` and `terminal::tests::profile_timeout_sets_the_default_for_calls_without_one`.
+reads_flags_lifetime_and_passthrough,null_or_unknown_flags_keep_their_defaults,
+defaults_agree_with_the_typed_schema}` and `terminal::tests::profile_timeout_sets_the_default_for_calls_without_one`.
 
 Open gaps: `terminal.cwd` is parsed but the local tool keeps the workspace cwd; `home_mode`,
 `lifetime_seconds`, `client_env_passthrough` and `docker_mount_cwd_to_workspace` await Docker,
@@ -2603,11 +2615,13 @@ Upstream: `hermes_cli/backup.py` (`create_quick_snapshot`, `_QUICK_STATE_FILES`,
 
 Ported: timestamped snapshot directories under `state-snapshots/`, copying the Rust profile's
 critical files (`sessions.sqlite3`, `config.yaml`, `.env`, `cron/jobs.json`), a size manifest,
-atomic staging and publication, label collisions with a numeric suffix, sidecar refusal for
-SQLite stores, and pruning beyond the quick retention limit. Evidence:
+atomic staging and publication (a failed snapshot removes its staging directory, and hidden
+staging directories are never listed or pruned as snapshots), label collisions with a numeric
+suffix, sidecar refusal for SQLite stores, and pruning beyond the quick retention limit. Evidence:
 `backup_cmd::tests::{quick_snapshot_copies_files_and_writes_a_manifest,
 labels_collide_into_a_suffix_and_prune_keeps_the_newest,pruning_deletes_old_directories,
-no_state_files_reports_empty_without_publishing}` and CLI
+no_state_files_reports_empty_without_publishing,
+a_failed_snapshot_leaves_no_staging_and_hidden_dirs_are_not_snapshots}` and CLI
 `backup_cli::{quick_snapshot_copies_state_files,labels_collide_into_a_suffix,
 sidecars_and_the_unported_full_backup_fail_with_actionable_text}`.
 
@@ -2624,11 +2638,14 @@ the pinned commit. Rust: `session_search` in `crates/tools/src/session_search.rs
 Ported: discovery scans stored message payloads case-insensitively, excludes hidden sources
 (`kanban`, `subagent`, `tool`), demotes `cron` below interactive sessions, filters roles
 (default `user,assistant`), ranks by matches then activity or by newest/oldest, and returns one
-hit per session with a marked snippet and message id. Browse lists recent sessions through the
+hit per session with a marked snippet and message id (the row id of the store's `sequence`
+key; rewound `active = 0` rows are skipped). Snippets map case-folded matches back to the
+source characters. Browse lists recent sessions through the
 read-only inventory. Read/scroll/search-in-session return an explicit "not ported" error.
 Evidence: `session_search::tests::{finds_sessions_and_marks_the_snippet,
 newest_and_oldest_override_relevance,hidden_sources_are_excluded_and_cron_is_demoted,
-a_missing_database_is_empty_and_a_missing_query_is_rejected,a_sidecar_is_refused}`;
+a_missing_database_is_empty_and_a_missing_query_is_rejected,a_sidecar_is_refused,
+searches_the_real_session_schema,snippets_survive_case_folding_that_changes_length}`;
 `hermes_tools::session_search::tests::{discovery_returns_ranked_sessions_with_a_snippet,
 browse_lists_recent_sessions_and_read_is_refused,missing_store_returns_empty_results}` and
 `registry::tests::session_search_is_offered_in_its_toolset`.
