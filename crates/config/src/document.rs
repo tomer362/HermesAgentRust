@@ -643,8 +643,9 @@ fn key_colon(text: &str) -> Option<usize> {
     let mut single = false;
     let mut double = false;
     let mut escaped = false;
+    // `chars` is indexed by character; the returned position is a byte offset into `text`.
     let chars: Vec<(usize, char)> = text.char_indices().collect();
-    for (position, ch) in chars.iter().copied() {
+    for (index, (position, ch)) in chars.iter().copied().enumerate() {
         if escaped {
             escaped = false;
             continue;
@@ -654,7 +655,7 @@ fn key_colon(text: &str) -> Option<usize> {
             '"' if !single => double = !double,
             '\'' if !double => single = !single,
             ':' if !single && !double => {
-                let next = chars.get(position + 1).map(|(_, ch)| *ch);
+                let next = chars.get(index + 1).map(|(_, ch)| *ch);
                 if next.is_none() || next.is_some_and(|ch| ch == ' ' || ch == '\t' || ch == '#') {
                     return Some(position);
                 }
@@ -669,8 +670,9 @@ fn split_comment(rest: &str) -> (String, Option<String>) {
     let mut single = false;
     let mut double = false;
     let mut escaped = false;
+    // `chars` is indexed by character; slicing `rest` uses the byte offsets it carries.
     let chars: Vec<(usize, char)> = rest.char_indices().collect();
-    for (position, ch) in chars.iter().copied() {
+    for (index, (_, ch)) in chars.iter().copied().enumerate() {
         if escaped {
             escaped = false;
             continue;
@@ -680,19 +682,13 @@ fn split_comment(rest: &str) -> (String, Option<String>) {
             '"' if !single => double = !double,
             '\'' if !double => single = !single,
             '#' if !single && !double => {
-                let preceded = position == 0
-                    || chars
-                        .get(position.wrapping_sub(1))
-                        .is_some_and(|(_, previous)| previous.is_whitespace());
+                let preceded = index == 0 || chars[index - 1].1.is_whitespace();
                 if preceded {
-                    let mut start = position;
-                    while start > 0
-                        && chars
-                            .get(start - 1)
-                            .is_some_and(|(_, previous)| previous.is_whitespace())
-                    {
+                    let mut start = index;
+                    while start > 0 && chars[start - 1].1.is_whitespace() {
                         start -= 1;
                     }
+                    let start = chars[start].0;
                     return (rest[..start].to_owned(), Some(rest[start..].to_owned()));
                 }
             }
@@ -1312,6 +1308,61 @@ mod tests {
         ] {
             assert!(text.contains(comment), "lost {comment}: {text}");
         }
+    }
+
+    #[test]
+    fn bundled_defaults_agree_with_the_typed_schema() {
+        // `defaults.json` (read by `hermes config`) and `schema_sections.rs` (read by the
+        // runtime) are both generated from upstream `DEFAULT_CONFIG`; they must not drift.
+        // The schema models free-form maps as `Value` with a `Null` default, so empty maps
+        // compare as null, and the two non-empty free-form defaults the schema does not carry
+        // are cleared (a known schema gap, not a disagreement).
+        fn empty_maps_to_null(value: &mut Value) {
+            match value {
+                Value::Object(map) if map.is_empty() => *value = Value::Null,
+                Value::Object(map) => map.values_mut().for_each(empty_maps_to_null),
+                Value::Array(items) => items.iter_mut().for_each(empty_maps_to_null),
+                _ => {}
+            }
+        }
+        let mut upstream = defaults().clone();
+        for key in [
+            "moa.presets",
+            "monitoring.gateway_health_export.resource_attributes",
+        ] {
+            assert!(get_path(&upstream, key).unwrap().is_some(), "{key} moved");
+            set_path(&mut upstream, key, Value::Null).unwrap();
+        }
+        empty_maps_to_null(&mut upstream);
+        let rendered = serde_json::to_string(&upstream).unwrap();
+        let parsed = crate::schema::Config::parse(&rendered).unwrap();
+        assert!(
+            parsed == crate::schema::Config::default(),
+            "defaults.json and schema_sections.rs disagree on a typed default"
+        );
+    }
+
+    #[test]
+    fn non_ascii_keys_values_and_comments_are_edited_in_place() {
+        let text = "display:\n  persona: \"héllo wörld\"   # naïve comment\n  título: café # ok\n";
+        let updated = set_text(
+            text,
+            "display.persona",
+            &Value::String("ünïcode".into()),
+            false,
+        )
+        .unwrap();
+        assert!(
+            updated.contains("persona: ünïcode   # naïve comment"),
+            "{updated}"
+        );
+        let updated = set_text(&updated, "display.título", &Value::Bool(true), false).unwrap();
+        assert!(updated.contains("título: true # ok"), "{updated}");
+        let parsed = parse_document(&updated).unwrap();
+        assert_eq!(
+            get_path(&parsed, "display.persona").unwrap(),
+            Some(&Value::String("ünïcode".into()))
+        );
     }
 
     #[test]
