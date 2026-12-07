@@ -294,6 +294,18 @@ upstream tool, command, route and key with its port status.
   - [ ] Finish provider plugin data and quirks: model catalogs and default auxiliary models,
     DeepSeek thinking extras, LM Studio reasoning options, TokenHub effort, Vertex/Bedrock/Azure
     adapters, OAuth and credential-pool providers, model picker and capability tables.
+  - [x] Port credential pools (`crates/providers/src/pool.rs`): `auth.json` `credential_pool.<key>`
+    entries, `credential_pool_strategies` (fill_first, round_robin, random, least_used), request
+    counts, upstream exhaustion TTLs and reset times, dead entries and the 24 h prune, and rotation on
+    401/402/429 inside every main model client (CLI, interactive `/model`, cron, gateway) with a
+    one-shot refresh on an OAuth 401. Port `hermes auth add|list|remove|reset|refresh` and the Nous
+    Portal device-code login and refresh-token grant (`crates/providers/src/oauth.rs`). Open:
+    seeding pools from env vars and singleton logins, the cross-process pool lock, leases and
+    `max_concurrent`, per-model cooldowns, error-body reasons and classifier verdicts (billing),
+    `auth priority|status|logout|disconnect|upgrade`, the shared Nous store and `providers.nous`
+    singleton, the Nous inference URL as the route endpoint, JWT labels, OAuth for other providers
+    (Codex, Anthropic, xAI, Qwen, MiniMax), pools for auxiliary and background-review clients, and a
+    masked key prompt.
   - [x] Send buffered Anthropic Messages requests and replay parallel tools.
   - [x] Persist and replay assistant text that accompanies a tool batch.
   - [x] Receive Anthropic text and fragmented tool arguments over SSE.

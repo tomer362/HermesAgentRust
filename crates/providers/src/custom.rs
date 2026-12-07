@@ -42,6 +42,8 @@ pub struct Route {
     pub mode: ApiMode,
     pub key: String,
     pub headers: Vec<(String, String)>,
+    /// The `credential_pool` key whose entries may stand in for `key`.
+    pub pool_key: String,
 }
 
 /// `has_usable_secret`: not blank, at least four characters, and not a shipped placeholder.
@@ -134,6 +136,7 @@ pub fn route(
         mode,
         key,
         headers: entry.extra_headers.clone(),
+        pool_key: crate::pool::custom_pool_key(&entry.name, entry.provider_key.as_deref()),
     }
 }
 
@@ -180,7 +183,49 @@ pub fn builtin_route(name: &str) -> Result<Option<Route>, String> {
         mode,
         key,
         headers: Vec::new(),
+        pool_key: canonical.to_owned(),
     }))
+}
+
+/// [`builtin_route`], except that a provider whose pool in `profile_root` holds credentials needs
+/// no key variable: the pool supplies the key when the client is built.
+pub fn builtin_route_pooled(
+    name: &str,
+    profile_root: &std::path::Path,
+) -> Result<Option<Route>, String> {
+    match builtin_route(name) {
+        Err(error) => {
+            let normalized = hermes_config::providers::normalize_name(name);
+            let Some(profile) = crate::registry::route_profile(&normalized) else {
+                return Err(error);
+            };
+            let pooled = crate::pool::Pool::load(
+                profile_root,
+                profile.name,
+                crate::pool::Strategy::FillFirst,
+            )
+            .is_ok_and(|pool| pool.peek(crate::pool::now()).is_some());
+            if !pooled {
+                return Err(error);
+            }
+            let base_url = profile
+                .route_base_url_env
+                .and_then(credentials::secret)
+                .map(|url| url.trim_end_matches('/').to_owned())
+                .filter(|url| !url.is_empty())
+                .unwrap_or_else(|| profile.base_url.to_owned());
+            Ok(Some(Route {
+                provider: profile.name.to_owned(),
+                mode: ApiMode::infer_from_url(&base_url),
+                base_url,
+                model: None,
+                key: String::new(),
+                headers: Vec::new(),
+                pool_key: profile.name.to_owned(),
+            }))
+        }
+        found => found,
+    }
 }
 
 pub use crate::registry::Build;

@@ -31,6 +31,7 @@ pub struct Messages {
     pub(super) reasoning: Option<ReasoningConfig>,
     pub(super) summary_model: Option<String>,
     pub(super) auxiliary: Option<Box<super::Auxiliary>>,
+    pub(super) pool: Option<Box<crate::pool::Binding>>,
     pub(super) api_note: Option<String>,
 }
 
@@ -108,6 +109,7 @@ impl Messages {
             summary_model: None,
             api_note: None,
             auxiliary: None,
+            pool: None,
         })
     }
 
@@ -124,10 +126,15 @@ impl Messages {
 
     /// Send requests with an explicit API key instead of the ambient one.
     pub fn with_api_key(mut self, key: &str) -> Result<Self> {
+        self.set_api_key(key)?;
+        Ok(self)
+    }
+
+    pub(super) fn set_api_key(&mut self, key: &str) -> Result<()> {
         let mut header = HeaderValue::from_str(key).context("invalid Anthropic API key")?;
         header.set_sensitive(true);
         self.key = Some(header);
-        Ok(self)
+        Ok(())
     }
 
     /// Send a custom provider's `extra_headers` on every request.
@@ -312,9 +319,7 @@ impl Messages {
         }
         let response = request.send().await.map_err(reqwest::Error::without_url)?;
         if !response.status().is_success() {
-            return Err(
-                io::Error::other(format!("model HTTP status {}", response.status())).into(),
-            );
+            return Err(super::http_failure(response.status()));
         }
         if self.stream {
             return streaming::complete(response, output, tools_enabled).await;

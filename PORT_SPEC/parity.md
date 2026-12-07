@@ -2902,3 +2902,52 @@ loopback Chat Completions provider, including pairing approval through `hermes p
 - Gaps: see the TODO item (formatting, media, edits/streaming, keyboards, mention gating, webhook mode,
   proxies, stall watchdog, DM topic lanes).
 
+## Credential pools and Nous OAuth
+
+Source: `agent/credential_pool.py`, `agent/credential_pool_selection.py`,
+`agent/credential_pool_admin.py`, `hermes_cli/auth_commands.py`, `hermes_cli/auth_device_flow.py`,
+`hermes_cli/auth_nous.py`, `hermes_cli/auth_error_copy.py`. Tests: `pool::tests`, `oauth::tests`,
+`crates/cli/tests/auth_pool.rs` (the `hermes` binary against a loopback model server and portal).
+
+- Store: `<profile>/auth.json` `credential_pool.<key>`, a list of entries (`id`, `label`, `auth_type`,
+  `priority`, `source`, `access_token`, `refresh_token`, status fields, `base_url`, `expires_at`,
+  `inference_base_url`, `agent_key`, `request_count`, unknown keys carried through). Status fields are
+  always written (null when clear); other sections of the file are preserved; writes are atomic with
+  mode 0600. A file that is not a JSON object is an error. Timestamps read as epoch or ISO-8601.
+- Keys: a custom provider pools under its `providers:` slug, else `custom:<name>` (lowercased, spaces
+  to dashes); a built-in under its canonical name (aliases and `route_as` resolved).
+- Selection: `credential_pool_strategies.<key>`: `fill_first` (default), `round_robin` (the pick moves
+  last and priorities are renumbered), `random`, `least_used` (lowest `request_count`). Every pick
+  counts and is saved. Entries with an empty key, `dead` entries and exhausted entries still in
+  cooldown are skipped; an elapsed cooldown is cleared to `ok`.
+- Exhaustion: `last_error_reset_at` when known, else `last_status_at` plus 5 min for 401, 1 h for 429
+  and other statuses, capped at 1 min when the pool has one credential unless the status is 402 or the
+  stored `failure_reason` is billing. Every entry sharing the failed key is marked. A refused refresh
+  token (`invalid_grant`, `invalid_token`, `refresh_token_reused`, `unauthorized_client`, or a 401/403
+  without a code) marks the entry `dead`; a manual dead entry is pruned 24 h later.
+- Runtime: the main model client of `hermes chat`, interactive `/model` switches, cron runs and the
+  gateway leases a credential from the route's pool, which replaces the configured key. Before a
+  request an OAuth entry within 120 s of `expires_at` is refreshed; a 401/402/429 reply first
+  refreshes an OAuth entry once (401), then marks the entry and retries with the next one until the
+  pool is dry, when the provider's error stands. stderr names each switch. `/model --provider <builtin>`
+  needs no key variable when its pool has a usable entry.
+- CLI: `hermes auth add <provider> [--type oauth|api-key] [--label] [--api-key] [--portal-url]
+  [--inference-url]` (API key from the flag or stdin; default label `api-key-N`; `nous` defaults to
+  OAuth), `auth list [provider]` (upstream's row format, `←` on the entry a request would use, status
+  text with `_format_wait`), `auth remove|reset <provider> [target]` (exact id, then a 1-based index,
+  then a unique case-insensitive label) and `auth refresh <provider> [target]`, with upstream's
+  messages.
+- Nous device flow: POST `/api/oauth/device/code` (`client_id=hermes-cli`, `scope=inference:invoke`,
+  required fields checked), the "To continue" block, then `/api/oauth/token` polling at most every
+  second: `authorization_pending` waits, `slow_down` adds a second (cap 30), a non-JSON 408/429/5xx or a
+  mitigated 403 backs off (Retry-After, cap 60) until the code expires, other codes end with
+  upstream's copy (`expired_token`, `access_denied`, `invalid_grant`, `invalid_client`, else the
+  server's description). The entry stores `source: device_code`, the portal, client id, scope, token
+  type, `obtained_at`/`expires_in`/`expires_at`, and the portal-supplied inference URL when it is
+  absolute https. Refresh sends the refresh token in `x-nous-refresh-token`; 5xx and edge challenges
+  keep the credential.
+- Gaps: see the TODO item (env/singleton seeding, cross-process lock, leases, per-model cooldowns,
+  error-body classification, the other `auth` subcommands and providers, shared Nous store, the Nous
+  inference URL as the endpoint, auxiliary and review clients, masked prompt). The browser is never
+  opened; `--no-browser`, `--timeout`, `--insecure`, `--ca-bundle`, `--client-id`, `--scope` and
+  `--priority` are not accepted.

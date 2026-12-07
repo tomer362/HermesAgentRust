@@ -41,15 +41,15 @@ cli:acp	cli_subcommand	hermes_cli/subcommands/acp.py	none		upstream hermes_cli/s
 cli:approvals	cli_subcommand	hermes_cli/subcommands/approvals.py	partial	crates/cli/src/main.rs	
 cli:approvals suggest	cli_subcommand	hermes_cli/subcommands/approvals.py	none		upstream hermes_cli/subcommands/approvals.py; needs approval store (partly ported)
 cli:approvals test	cli_subcommand	hermes_cli/subcommands/approvals.py	none		upstream hermes_cli/subcommands/approvals.py; needs approval store (partly ported)
-cli:auth	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
-cli:auth add	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
+cli:auth	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/auth_cmd.rs; crates/providers/src/pool.rs	upstream hermes_cli/subcommands/auth.py; pool commands with upstream messages; OAuth login for nous only; no env/singleton seeding
+cli:auth add	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/auth_cmd.rs; crates/providers/src/pool.rs	upstream hermes_cli/subcommands/auth.py; pool commands with upstream messages; OAuth login for nous only; no env/singleton seeding
 cli:auth disconnect	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
-cli:auth list	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
+cli:auth list	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/auth_cmd.rs; crates/providers/src/pool.rs	upstream hermes_cli/subcommands/auth.py; pool commands with upstream messages; OAuth login for nous only; no env/singleton seeding
 cli:auth logout	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
 cli:auth priority	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
-cli:auth refresh	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
-cli:auth remove	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
-cli:auth reset	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
+cli:auth refresh	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/auth_cmd.rs; crates/providers/src/pool.rs	upstream hermes_cli/subcommands/auth.py; pool commands with upstream messages; OAuth login for nous only; no env/singleton seeding
+cli:auth remove	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/auth_cmd.rs; crates/providers/src/pool.rs	upstream hermes_cli/subcommands/auth.py; pool commands with upstream messages; OAuth login for nous only; no env/singleton seeding
+cli:auth reset	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/auth_cmd.rs; crates/providers/src/pool.rs	upstream hermes_cli/subcommands/auth.py; pool commands with upstream messages; OAuth login for nous only; no env/singleton seeding
 cli:auth status	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
 cli:auth upgrade	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
 cli:backup	cli_subcommand	hermes_cli/subcommands/backup.py	partial	crates/cli/src/backup_cmd.rs	quick state snapshots with manifest, staging, labels and pruning; full zip backup and restore remain open

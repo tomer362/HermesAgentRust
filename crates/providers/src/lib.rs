@@ -10,6 +10,8 @@ pub mod auxiliary;
 pub mod custom;
 mod fixture;
 pub mod model;
+pub mod oauth;
+pub mod pool;
 pub mod profiles;
 pub mod registry;
 pub mod transports;

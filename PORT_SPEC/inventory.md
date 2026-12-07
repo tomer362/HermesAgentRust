@@ -32,7 +32,7 @@ little code), **partial**, **done**.
 | Context compaction | `context_compressor*` (290k file) | partial |
 | Truncation, repetition, empty-response ladders | `turn_truncation`, `turn_empty_response`, `repetition_guard` | partial |
 | Auxiliary client (all aux tasks, fallback, health, rate-limit backoff, structured output, stream watchdog) | `auxiliary_client.py` (427k) + 20 modules | gap (compression only) |
-| Provider fallback chains and credential pools | `agent_init_fallback`, pools | none |
+| Provider fallback chains and credential pools | `agent_init_fallback`, pools | partial (pools) |
 | Account usage, billing views, Nous account usage | `account_usage*`, `billing_*` | none |
 | Subagents / `delegate_task` | `agent/subagents/` (9.4k), `plugins/delegation` | none |
 | Checkpoints and `/rollback` | `agent/checkpoints/` | none |
@@ -54,7 +54,8 @@ little code), **partial**, **done**.
 | Bedrock adapter (`bedrock_adapter.py` 94k) | none |
 | Azure Foundry / Azure identity | none |
 | Codex runtime + OAuth (`codex_runtime`, `auth_codex*`) | gap |
-| Nous portal auth, anon auth, OAuth grants, device flow, PKCE plugin | none |
+| Nous portal auth (device flow, refresh), credential pools, `hermes auth` | partial |
+| Anon auth, OAuth grants store, PKCE plugin | none |
 | xAI, Qwen OAuth, MiniMax, Z.ai/Kimi, OpenRouter auth flows | none |
 | 37 provider plugins (deepseek, fireworks, google/vertex, huggingface, lmstudio, ollama-cloud, nvidia, together-style hosts, router, …) and their model catalogs, quirks and capability flags | none (custom providers only) |
 | Model picker, model catalogs, capability/context-length tables | none |
@@ -118,7 +119,7 @@ quota/unreachable ladders, scripts/skills/toolsets in jobs, cron providers
 ### CLI (`hermes_cli/`, ~350k, `cli.py`)
 
 Ported subcommands: chat, transcript, compaction, import, sessions, approvals,
-profile, gateway, cron, mcp, skills, pairing. **None**: acp, auth/login/logout, backup,
+profile, gateway, cron, mcp, skills, pairing, auth (pools). **None**: acp, login/logout, backup,
 browser, bundles, checkpoints, clipboard, codex_runtime, completion,
 computer_use, config, connectors, console, curator, dashboard, debug, doctor,
 dump, egress, fallback, gui, hooks, insights, journey, logs, memory, migrate,
@@ -227,7 +228,7 @@ items within a tier are independent. Crate names are from the Redesign table.
 ### `providers`
 9. Provider plugin data for the chat-completions-compatible hosts (deepseek, fireworks, nvidia, together-style, lmstudio, ollama, huggingface, alibaba, zai, minimax, xiaomi ...; ~45 `provider-profile` rows).
 10. Credential pools + fallback chains (`agent_init_fallback`), `hermes fallback`.
-11. Auth flows: API-key store (`auth_store_*`, `auth_constants`), then device flow/PKCE/OAuth grants (`auth_device_flow`, `auth_oauth_*`), then codex, nous, qwen, xai, minimax, zai/kimi, openrouter.
+11. Auth flows: API-key store (`auth_store_*`, `auth_constants`), then device flow/PKCE/OAuth grants (`auth_device_flow`, `auth_oauth_*`), then codex, nous, qwen, xai, minimax, zai/kimi, openrouter. Partial: device flow, Nous login/refresh, credential pools and `hermes auth` pool commands.
 12. Model picker + catalogs + capability/context-length tables (`hermes model`, `/model`).
 13. Bedrock and Azure Foundry adapters.
 14. Auxiliary client (all aux tasks, fallback, health, backoff) in `providers`, which unblocks vision, session_search summaries, video_analyze, STT.

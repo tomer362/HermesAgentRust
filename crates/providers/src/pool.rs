@@ -1,0 +1,671 @@
+//! Credential pools: several keys (or OAuth logins) for one provider, rotated on rate limits.
+//!
+//! Mirrors upstream `agent/credential_pool.py`. Entries live in the profile's `auth.json` under
+//! `credential_pool.<provider>`; every other key of that file is preserved byte-for-byte in
+//! meaning. Selection follows `credential_pool_strategies.<provider>` (`fill_first` by default,
+//! `round_robin`, `random`, `least_used`), counts each pick in `request_count`, and skips entries
+//! in cooldown. A 401/402/429 marks the entry that issued the request exhausted for upstream's
+//! TTL (401: 5 minutes, otherwise an hour, a sole credential only a minute unless the failure is
+//! billing) and rotates to the next usable one. A credential whose OAuth grant is gone is `dead`
+//! and stays out of rotation; a manual dead entry is pruned after a day.
+//!
+//! The port re-reads `auth.json` before each change instead of holding upstream's cross-process
+//! lock, so two processes rotating the same pool at the same instant can lose one update.
+
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+pub const AUTH_TYPE_API_KEY: &str = "api_key";
+pub const AUTH_TYPE_OAUTH: &str = "oauth";
+pub const SOURCE_MANUAL: &str = "manual";
+pub const STATUS_OK: &str = "ok";
+pub const STATUS_EXHAUSTED: &str = "exhausted";
+pub const STATUS_DEAD: &str = "dead";
+/// The pool-key prefix of a legacy (unkeyed) custom provider.
+pub const CUSTOM_POOL_PREFIX: &str = "custom:";
+
+const EXHAUSTED_TTL_401_SECONDS: f64 = 5.0 * 60.0;
+const EXHAUSTED_TTL_429_SECONDS: f64 = 60.0 * 60.0;
+const EXHAUSTED_TTL_DEFAULT_SECONDS: f64 = 60.0 * 60.0;
+const EXHAUSTED_TTL_SOLE_CREDENTIAL_SECONDS: f64 = 60.0;
+const DEAD_MANUAL_PRUNE_TTL_SECONDS: f64 = 24.0 * 60.0 * 60.0;
+
+/// How the next credential is picked.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Strategy {
+    #[default]
+    FillFirst,
+    RoundRobin,
+    Random,
+    LeastUsed,
+}
+
+impl Strategy {
+    /// `credential_pool_strategies.<provider>` from a parsed `config.yaml`; anything unknown is
+    /// `fill_first`, as upstream's `get_pool_strategy`.
+    pub fn from_config(config: &Value, provider: &str) -> Self {
+        let named = config
+            .get("credential_pool_strategies")
+            .and_then(|strategies| strategies.get(provider))
+            .and_then(Value::as_str)
+            .map(|text| text.trim().to_ascii_lowercase());
+        match named.as_deref() {
+            Some("round_robin") => Self::RoundRobin,
+            Some("random") => Self::Random,
+            Some("least_used") => Self::LeastUsed,
+            _ => Self::FillFirst,
+        }
+    }
+
+    /// The strategy the profile at `profile_root` configures for `provider`.
+    pub fn for_profile(profile_root: &Path, provider: &str) -> Self {
+        hermes_config::profile_config::read_config(profile_root)
+            .ok()
+            .and_then(|text| hermes_config::document::parse_document(&text).ok())
+            .map(|config| Self::from_config(&config, provider))
+            .unwrap_or_default()
+    }
+}
+
+/// One pooled credential, as `PooledCredential.to_dict` writes it. `Debug` never shows secrets.
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct Credential {
+    #[serde(default = "new_id")]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default = "default_auth_type")]
+    pub auth_type: String,
+    #[serde(default)]
+    pub priority: i64,
+    #[serde(default = "default_source")]
+    pub source: String,
+    #[serde(default)]
+    pub access_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub last_status: Option<String>,
+    #[serde(default, deserialize_with = "epoch_or_iso")]
+    pub last_status_at: Option<f64>,
+    #[serde(default)]
+    pub last_error_code: Option<u16>,
+    #[serde(default)]
+    pub last_error_reason: Option<String>,
+    #[serde(default)]
+    pub last_error_message: Option<String>,
+    #[serde(default, deserialize_with = "epoch_or_iso")]
+    pub last_error_reset_at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_refresh: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_key: Option<String>,
+    #[serde(default)]
+    pub request_count: u64,
+    /// Keys the port does not model (`token_type`, `scope`, `client_id`, `portal_base_url`, ...),
+    /// carried through unchanged.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credential")
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .field("auth_type", &self.auth_type)
+            .field("priority", &self.priority)
+            .field("source", &self.source)
+            .field("last_status", &self.last_status)
+            .field("last_error_code", &self.last_error_code)
+            .field("request_count", &self.request_count)
+            .finish_non_exhaustive()
+    }
+}
+
+fn new_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()[..6].to_owned()
+}
+
+fn default_auth_type() -> String {
+    AUTH_TYPE_API_KEY.to_owned()
+}
+
+fn default_source() -> String {
+    SOURCE_MANUAL.to_owned()
+}
+
+/// `_parse_absolute_timestamp`: epoch seconds, or an ISO-8601 string.
+fn epoch_or_iso<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<f64>, D::Error> {
+    Ok(parse_timestamp(&Value::deserialize(deserializer)?))
+}
+
+pub(crate) fn parse_timestamp(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(number) => number.as_f64().filter(|value| *value > 0.0),
+        Value::String(text) => {
+            let text = text.trim();
+            if let Ok(number) = text.parse::<f64>() {
+                return (number > 0.0).then_some(number);
+            }
+            chrono::DateTime::parse_from_rfc3339(&text.replace(' ', "T"))
+                .ok()
+                .map(|at| at.timestamp_millis() as f64 / 1000.0)
+        }
+        _ => None,
+    }
+}
+
+impl Credential {
+    /// A manually added API key.
+    pub fn api_key(label: String, token: String, base_url: Option<String>) -> Self {
+        Self {
+            id: new_id(),
+            label,
+            auth_type: AUTH_TYPE_API_KEY.to_owned(),
+            priority: 0,
+            source: SOURCE_MANUAL.to_owned(),
+            access_token: token,
+            refresh_token: None,
+            last_status: None,
+            last_status_at: None,
+            last_error_code: None,
+            last_error_reason: None,
+            last_error_message: None,
+            last_error_reset_at: None,
+            base_url,
+            expires_at: None,
+            last_refresh: None,
+            inference_base_url: None,
+            agent_key: None,
+            request_count: 0,
+            extra: Map::new(),
+        }
+    }
+
+    /// The key requests carry: Nous keeps its inference credential in `agent_key`.
+    pub fn runtime_key(&self) -> &str {
+        match &self.agent_key {
+            Some(key) if !key.trim().is_empty() => key,
+            _ => &self.access_token,
+        }
+    }
+
+    fn clear_status(&mut self) {
+        self.last_status = None;
+        self.last_status_at = None;
+        self.last_error_code = None;
+        self.last_error_reason = None;
+        self.last_error_message = None;
+        self.last_error_reset_at = None;
+    }
+
+    fn is_manual(&self) -> bool {
+        let source = self.source.trim().to_ascii_lowercase();
+        source == SOURCE_MANUAL || source.starts_with("manual:")
+    }
+
+    /// When an exhausted entry may be used again (`_exhausted_until`).
+    pub fn exhausted_until(&self, sole_credential: bool) -> Option<f64> {
+        if self.last_status.as_deref() != Some(STATUS_EXHAUSTED) {
+            return None;
+        }
+        if let Some(reset_at) = self.last_error_reset_at {
+            return Some(reset_at);
+        }
+        let billing = self
+            .extra
+            .get("failure_reason")
+            .and_then(Value::as_str)
+            .is_some_and(|reason| reason == "billing");
+        self.last_status_at
+            .map(|at| at + exhausted_ttl(self.last_error_code, sole_credential, billing))
+    }
+}
+
+/// `_exhausted_ttl`.
+fn exhausted_ttl(code: Option<u16>, sole_credential: bool, billing: bool) -> f64 {
+    if code == Some(401) {
+        return EXHAUSTED_TTL_401_SECONDS;
+    }
+    let base = if code == Some(429) {
+        EXHAUSTED_TTL_429_SECONDS
+    } else {
+        EXHAUSTED_TTL_DEFAULT_SECONDS
+    };
+    if sole_credential && !(code == Some(402) || billing) {
+        return base.min(EXHAUSTED_TTL_SOLE_CREDENTIAL_SECONDS);
+    }
+    base
+}
+
+/// Seconds since the epoch.
+pub fn now() -> f64 {
+    chrono::Utc::now().timestamp_millis() as f64 / 1000.0
+}
+
+/// The profile's `auth.json`.
+pub fn auth_path(profile_root: &Path) -> PathBuf {
+    profile_root.join("auth.json")
+}
+
+/// The pool key of a custom provider: its `providers:` slug, else `custom:<name>`.
+pub fn custom_pool_key(name: &str, provider_key: Option<&str>) -> String {
+    match provider_key.map(str::trim).filter(|key| !key.is_empty()) {
+        Some(key) => key.to_owned(),
+        None => format!(
+            "{CUSTOM_POOL_PREFIX}{}",
+            name.trim().to_lowercase().replace(' ', "-")
+        ),
+    }
+}
+
+/// The pool a model route draws from: a custom route's own key, else the configured provider's
+/// normalized name (`auto` and unset select none).
+pub fn route_pool_key(
+    provider: Option<&str>,
+    route: Option<&crate::custom::Route>,
+) -> Option<String> {
+    if let Some(route) = route {
+        return Some(route.pool_key.clone());
+    }
+    let provider = provider?.trim();
+    if provider.is_empty() || provider.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    let normalized = hermes_config::providers::normalize_name(provider);
+    Some(
+        crate::registry::route_profile(&normalized)
+            .map_or(normalized.clone(), |profile| profile.name.to_owned()),
+    )
+}
+
+/// Lease a credential from the pool `key` names, when it has one. A pool that cannot be read is
+/// reported and skipped, so the configured key stays in charge.
+pub fn lease(profile_root: &Path, key: Option<&str>) -> Option<Binding> {
+    let key = key?;
+    match Binding::attach(profile_root, key) {
+        Ok(binding) => binding,
+        Err(error) => {
+            eprintln!("credential pool: could not read the {key} pool: {error}");
+            None
+        }
+    }
+}
+
+/// One provider's pool, loaded from `auth.json`.
+#[derive(Debug)]
+pub struct Pool {
+    path: PathBuf,
+    provider: String,
+    strategy: Strategy,
+    entries: Vec<Credential>,
+}
+
+fn read_document(path: &Path) -> io::Result<Map<String, Value>> {
+    match fs::read_to_string(path) {
+        Ok(text) if text.trim().is_empty() => Ok(Map::new()),
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(Value::Object(map)) => Ok(map),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} is not a JSON object", path.display()),
+            )),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Atomic replace with owner-only permissions (`atomic_json_write(mode=0o600)`).
+fn write_document(path: &Path, document: &Map<String, Value>) -> io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer_pretty(&mut file, document)?;
+    file.write_all(b"\n")?;
+    file.as_file().sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(file.path(), fs::Permissions::from_mode(0o600))?;
+    }
+    file.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+impl Pool {
+    /// Load `provider`'s entries (sorted by priority) from the profile's `auth.json`.
+    pub fn load(profile_root: &Path, provider: &str, strategy: Strategy) -> io::Result<Self> {
+        let path = auth_path(profile_root);
+        let mut pool = Self {
+            path,
+            provider: provider.to_owned(),
+            strategy,
+            entries: Vec::new(),
+        };
+        pool.reload()?;
+        Ok(pool)
+    }
+
+    fn reload(&mut self) -> io::Result<()> {
+        let document = read_document(&self.path)?;
+        let rows = document
+            .get("credential_pool")
+            .and_then(|pools| pools.get(&self.provider))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut entries: Vec<Credential> = rows
+            .into_iter()
+            .filter(Value::is_object)
+            .filter_map(|row| serde_json::from_value(row).ok())
+            .collect();
+        entries.sort_by_key(|entry| entry.priority);
+        self.entries = entries;
+        Ok(())
+    }
+
+    fn persist(&self) -> io::Result<()> {
+        let mut document = read_document(&self.path)?;
+        let pools = document
+            .entry("credential_pool")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !pools.is_object() {
+            *pools = Value::Object(Map::new());
+        }
+        let rows = self
+            .entries
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(pools) = pools.as_object_mut() {
+            pools.insert(self.provider.clone(), Value::Array(rows));
+        }
+        write_document(&self.path, &document)
+    }
+
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    pub fn entries(&self) -> &[Credential] {
+        &self.entries
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn find(&self, id: &str) -> Option<&Credential> {
+        self.entries.iter().find(|entry| entry.id == id)
+    }
+
+    /// The entry a request would use now, without counting or saving anything (`peek`).
+    pub fn peek(&self, now: f64) -> Option<&Credential> {
+        let sole = self.entries.len() == 1;
+        self.entries.iter().find(|entry| {
+            !entry.runtime_key().trim().is_empty()
+                && entry.last_status.as_deref() != Some(STATUS_DEAD)
+                && !entry.exhausted_until(sole).is_some_and(|until| now < until)
+        })
+    }
+
+    /// Every pool key `auth.json` holds entries for, sorted.
+    pub fn stored_keys(profile_root: &Path) -> io::Result<Vec<String>> {
+        let document = read_document(&auth_path(profile_root))?;
+        let mut keys: Vec<String> = document
+            .get("credential_pool")
+            .and_then(Value::as_object)
+            .map(|pools| pools.keys().cloned().collect())
+            .unwrap_or_default();
+        keys.sort();
+        Ok(keys)
+    }
+
+    /// Entries not in cooldown. Elapsed cooldowns are cleared and old manual dead entries pruned,
+    /// and either change is saved.
+    fn available(&mut self, now: f64) -> io::Result<Vec<usize>> {
+        let sole = self.entries.len() == 1;
+        let mut changed = false;
+        let before = self.entries.len();
+        self.entries.retain(|entry| {
+            !(entry.last_status.as_deref() == Some(STATUS_DEAD)
+                && entry.is_manual()
+                && entry
+                    .last_status_at
+                    .is_some_and(|at| now - at > DEAD_MANUAL_PRUNE_TTL_SECONDS))
+        });
+        if self.entries.len() != before {
+            eprintln!(
+                "credential pool: pruned a dead {} credential; re-add it with `hermes auth add {}`",
+                self.provider, self.provider
+            );
+            changed = true;
+        }
+        let mut available = Vec::new();
+        for (index, entry) in self.entries.iter_mut().enumerate() {
+            if entry.runtime_key().trim().is_empty()
+                || entry.last_status.as_deref() == Some(STATUS_DEAD)
+            {
+                continue;
+            }
+            if entry.last_status.as_deref() == Some(STATUS_EXHAUSTED) {
+                if entry.exhausted_until(sole).is_some_and(|until| now < until) {
+                    continue;
+                }
+                entry.clear_status();
+                entry.last_status = Some(STATUS_OK.to_owned());
+                changed = true;
+            }
+            available.push(index);
+        }
+        if changed {
+            self.persist()?;
+        }
+        Ok(available)
+    }
+
+    /// Pick the next credential (`select`), counting the pick and saving the pool. `None` when
+    /// every entry is in cooldown, dead or empty.
+    pub fn select(&mut self, now: f64) -> io::Result<Option<Credential>> {
+        self.select_except(now, &[])
+    }
+
+    fn select_except(&mut self, now: f64, skip: &[String]) -> io::Result<Option<Credential>> {
+        let available: Vec<usize> = self
+            .available(now)?
+            .into_iter()
+            .filter(|index| !skip.contains(&self.entries[*index].id))
+            .collect();
+        if available.is_empty() {
+            return Ok(None);
+        }
+        let picked = match self.strategy {
+            Strategy::Random => {
+                let roll = uuid::Uuid::new_v4().as_u128();
+                available[usize::try_from(roll % available.len() as u128).unwrap_or(0)]
+            }
+            Strategy::LeastUsed if available.len() > 1 => *available
+                .iter()
+                .min_by_key(|index| self.entries[**index].request_count)
+                .unwrap_or(&available[0]),
+            _ => available[0],
+        };
+        self.entries[picked].request_count += 1;
+        let chosen = self.entries[picked].clone();
+        if self.strategy == Strategy::RoundRobin && available.len() > 1 {
+            let entry = self.entries.remove(picked);
+            self.entries.push(entry);
+            for (priority, entry) in self.entries.iter_mut().enumerate() {
+                entry.priority = i64::try_from(priority).unwrap_or(i64::MAX);
+            }
+        }
+        self.persist()?;
+        Ok(self.find(&chosen.id).cloned().or(Some(chosen)))
+    }
+
+    /// Mark the entry `id` exhausted (or dead) after `status`, then pick another credential
+    /// (`mark_exhausted_and_rotate`). Every entry sharing the failed key is marked too.
+    pub fn mark_exhausted_and_rotate(
+        &mut self,
+        id: &str,
+        failure: &Failure,
+        now: f64,
+    ) -> io::Result<Option<Credential>> {
+        self.reload()?;
+        let Some(failed_key) = self.find(id).map(|entry| entry.runtime_key().to_owned()) else {
+            return self.select_except(now, &[id.to_owned()]);
+        };
+        let mut marked = Vec::new();
+        for entry in &mut self.entries {
+            if entry.id == id || (!failed_key.is_empty() && entry.runtime_key() == failed_key) {
+                let dead = failure.dead || entry.last_status.as_deref() == Some(STATUS_DEAD);
+                entry.last_status =
+                    Some(if dead { STATUS_DEAD } else { STATUS_EXHAUSTED }.to_owned());
+                entry.last_status_at = Some(now);
+                entry.last_error_code = failure.status;
+                entry.last_error_reason.clone_from(&failure.reason);
+                entry.last_error_message.clone_from(&failure.message);
+                entry.last_error_reset_at = failure.reset_at;
+                entry.extra.remove("failure_reason");
+                marked.push(entry.id.clone());
+            }
+        }
+        self.persist()?;
+        self.select_except(now, &marked)
+    }
+
+    /// Replace the stored entry with the same id (after a token refresh).
+    pub fn update(&mut self, credential: &Credential) -> io::Result<()> {
+        self.reload()?;
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == credential.id)
+        {
+            let count = entry.request_count.max(credential.request_count);
+            *entry = credential.clone();
+            entry.request_count = count;
+            self.persist()?;
+        }
+        Ok(())
+    }
+
+    /// Append `credential` after the existing entries (`add_entry`).
+    pub fn add(&mut self, mut credential: Credential) -> io::Result<Credential> {
+        self.reload()?;
+        credential.priority = self
+            .entries
+            .iter()
+            .map(|entry| entry.priority)
+            .max()
+            .map_or(0, |max| max + 1);
+        self.entries.push(credential.clone());
+        self.persist()?;
+        Ok(credential)
+    }
+
+    /// Resolve `target` to a 0-based index: an exact id, then a 1-based position, then a unique
+    /// case-insensitive label (`resolve_target`).
+    pub fn resolve_target(&self, target: &str) -> Result<usize, String> {
+        let raw = target.trim();
+        if raw.is_empty() {
+            return Err("No credential target provided.".to_owned());
+        }
+        if let Some(index) = self.entries.iter().position(|entry| entry.id == raw) {
+            return Ok(index);
+        }
+        let label_matches: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.label.trim().eq_ignore_ascii_case(raw))
+            .map(|(index, _)| index)
+            .collect();
+        if raw.chars().all(|c| c.is_ascii_digit()) {
+            let position: usize = raw.parse().unwrap_or(0);
+            if (1..=self.entries.len()).contains(&position) {
+                return Ok(position - 1);
+            }
+            if !label_matches.is_empty() {
+                return Err(format!(
+                    "No credential #{position}. A credential is labelled \"{raw}\"; a digit target always means the numbered position, so address it by entry id (see `hermes auth list`)."
+                ));
+            }
+            return Err(format!("No credential #{position}."));
+        }
+        match label_matches.as_slice() {
+            [index] => Ok(*index),
+            [] => Err(format!("No credential matching \"{raw}\".")),
+            _ => Err(format!(
+                "Ambiguous credential label \"{raw}\". Use the numeric index or entry id instead."
+            )),
+        }
+    }
+
+    /// Remove the entry at `index` and renumber priorities.
+    pub fn remove_index(&mut self, index: usize) -> io::Result<Option<Credential>> {
+        self.reload()?;
+        if index >= self.entries.len() {
+            return Ok(None);
+        }
+        let removed = self.entries.remove(index);
+        for (priority, entry) in self.entries.iter_mut().enumerate() {
+            entry.priority = i64::try_from(priority).unwrap_or(i64::MAX);
+        }
+        self.persist()?;
+        Ok(Some(removed))
+    }
+
+    /// Clear the error state of every entry, or of the one at `index`; the number cleared.
+    pub fn reset_statuses(&mut self, index: Option<usize>) -> io::Result<usize> {
+        self.reload()?;
+        let mut count = 0;
+        for (position, entry) in self.entries.iter_mut().enumerate() {
+            if index.is_some_and(|wanted| wanted != position) {
+                continue;
+            }
+            if entry.last_status.is_some()
+                || entry.last_status_at.is_some()
+                || entry.last_error_code.is_some()
+                || entry.extra.contains_key("failure_reason")
+            {
+                count += 1;
+            }
+            entry.clear_status();
+            entry.extra.remove("failure_reason");
+        }
+        self.persist()?;
+        Ok(count)
+    }
+}
+
+/// Why a credential failed.
+#[derive(Clone, Debug, Default)]
+pub struct Failure {
+    pub status: Option<u16>,
+    pub reason: Option<String>,
+    pub message: Option<String>,
+    pub reset_at: Option<f64>,
+    /// The grant is gone for good (a refused refresh token): never retry the entry.
+    pub dead: bool,
+}
+
+mod binding;
+pub use binding::{Binding, rotates_on};
+
+#[cfg(test)]
+mod tests;

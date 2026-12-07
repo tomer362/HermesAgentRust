@@ -32,6 +32,7 @@ pub struct Responses {
     pub(super) reasoning: Option<ReasoningConfig>,
     pub(super) summary_model: Option<String>,
     pub(super) auxiliary: Option<Box<super::Auxiliary>>,
+    pub(super) pool: Option<Box<crate::pool::Binding>>,
     pub(super) api_note: Option<String>,
 }
 
@@ -97,6 +98,7 @@ impl Responses {
             summary_model: None,
             api_note: None,
             auxiliary: None,
+            pool: None,
         })
     }
 
@@ -105,6 +107,10 @@ impl Responses {
     pub fn with_api_key(mut self, key: String) -> Self {
         self.key = Some(key);
         self
+    }
+
+    pub(super) fn set_api_key(&mut self, key: &str) {
+        self.key = Some(key.to_owned());
     }
 
     /// Send a custom provider's `extra_headers` on every request.
@@ -332,9 +338,7 @@ impl Responses {
         }
         let response = request.send().await.map_err(reqwest::Error::without_url)?;
         if !response.status().is_success() {
-            return Err(
-                io::Error::other(format!("model HTTP status {}", response.status())).into(),
-            );
+            return Err(super::http_failure(response.status()));
         }
         if self.stream {
             return self.read_stream(response, output, tools_enabled).await;

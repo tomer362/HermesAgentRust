@@ -752,6 +752,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum",
+ "chrono",
  "eventsource-stream",
  "futures-util",
  "hermes-config",
@@ -762,7 +764,9 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

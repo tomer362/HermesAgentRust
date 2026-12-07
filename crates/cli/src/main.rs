@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod auth_cmd;
 mod backup_cmd;
 mod compaction;
 mod completion;
@@ -126,6 +127,11 @@ enum Action {
     },
     /// Serve the API server and configured messaging platforms (Telegram).
     Gateway,
+    /// Manage pooled provider credentials.
+    Auth {
+        #[command(subcommand)]
+        action: auth_cmd::AuthAction,
+    },
     /// Manage DM pairing: list requests, approve codes, revoke users.
     Pairing {
         #[command(subcommand)]
@@ -566,6 +572,12 @@ async fn main() -> Result<()> {
                         Some(route) => providers::finish(built, route)?,
                         None => built,
                     };
+                    let pool_key = hermes_providers::pool::route_pool_key(
+                        config.provider.as_deref(),
+                        custom.as_ref(),
+                    );
+                    let built = built
+                        .with_pool(hermes_providers::pool::lease(&root, pool_key.as_deref()))?;
                     review_main = Some(background_review::MainRoute {
                         base_url: base_url.clone(),
                         model: main_model_name.clone(),
@@ -855,6 +867,10 @@ async fn main() -> Result<()> {
             let profile_root = profiles.select(cli.profile.as_deref())?;
             let profile_name = gateway::selected_profile_name(&profile_root);
             hermes_gateway::serve::run(profile_name.as_deref(), profile_root).await?;
+        }
+        Action::Auth { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            auth_cmd::run(&root, action).await?;
         }
         Action::Pairing { action } => {
             let root = profiles.select(cli.profile.as_deref())?;

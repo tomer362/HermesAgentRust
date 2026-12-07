@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+chrono.workspace = true
 async-trait.workspace = true
 eventsource-stream = "0.2"
 futures-util = "0.3"
@@ -21,5 +22,10 @@ regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
+uuid.workspace = true
 
+
+[dev-dependencies]
+axum = "0.8"

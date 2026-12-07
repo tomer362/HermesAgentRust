@@ -981,6 +981,12 @@ async fn prepare_gateway_turn(
         Some(route) => providers::finish(model, route)?,
         None => model,
     };
+    let pool_key =
+        hermes_providers::pool::route_pool_key(config.provider.as_deref(), custom.as_ref());
+    let model = model.with_pool(hermes_providers::pool::lease(
+        profile_root,
+        pool_key.as_deref(),
+    ))?;
     let review_main = crate::background_review::MainRoute {
         base_url: base_url.clone(),
         model: main_model_name.clone(),

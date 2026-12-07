@@ -290,7 +290,7 @@ env:HERMES_PET_REFERENCE_MAX_BYTES	env_var	tui_gateway/server.py	none
 env:HERMES_PLATFORM	env_var	agent/prompt_builder.py (+6 more)	partial	crates/cli/src/skills_list.rs	only skills_list.rs platform filter
 env:HERMES_PLUGIN_HOST_LOG_LEVEL	env_var	hermes_cli/plugin_host_child.py	none		
 env:HERMES_PLUGIN_PAYLOAD_MAX_CHARS	env_var	agent/api_request_hooks.py	none		
-env:HERMES_PORTAL_BASE_URL	env_var	hermes_cli/auth_nous.py (+1 more)	none		
+env:HERMES_PORTAL_BASE_URL	env_var	hermes_cli/auth_nous.py (+1 more)	partial	crates/cli/src/auth_cmd.rs	read by hermes auth add nous
 env:HERMES_PREFILL_MESSAGES_FILE	env_var	gateway/run_config_loaders.py	none		
 env:HERMES_PROFILE	env_var	plugins/platforms/a2a/adapter.py (+1 more)	none		
 env:HERMES_QUIET	env_var	agent/transports/hermes_tools_mcp_server.py (+3 more)	none		
@@ -417,8 +417,8 @@ env:MS_STORE_PRODUCT_ID	env_var	scripts/releases/store.py	none
 env:NEBIUS_API_KEY	env_var	.env.example	none		
 env:NEBIUS_BASE_URL	env_var	.env.example	none		
 env:NOTIFY_SOCKET	env_var	gateway/systemd_notify.py	none		
-env:NOUS_INFERENCE_BASE_URL	env_var	hermes_cli/auth_nous.py	none		
-env:NOUS_PORTAL_BASE_URL	env_var	hermes_cli/auth_nous.py (+1 more)	none		
+env:NOUS_INFERENCE_BASE_URL	env_var	hermes_cli/auth_nous.py	partial	crates/cli/src/auth_cmd.rs	read by hermes auth add nous
+env:NOUS_PORTAL_BASE_URL	env_var	hermes_cli/auth_nous.py (+1 more)	partial	crates/cli/src/auth_cmd.rs	read by hermes auth add nous
 env:NOVITA_API_KEY	env_var	.env.example	none		
 env:NOVITA_BASE_URL	env_var	.env.example	none		
 env:NO_COLOR	env_var	hermes_bootstrap.py (+3 more)	none		

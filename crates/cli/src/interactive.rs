@@ -1549,7 +1549,7 @@ impl Repl {
         } else if let Some(name) = &request.provider {
             let route = match crate::providers::find(&config.custom_providers, name) {
                 Some(entry) => crate::providers::route(entry, None, None, None, None),
-                None => crate::providers::builtin_route(name)?.inspect(|_| builtin = true).ok_or_else(|| {
+                None => crate::providers::builtin_route_pooled(name, &self.root)?.inspect(|_| builtin = true).ok_or_else(|| {
                     format!("Unknown provider '{name}'. This port supports openrouter, anthropic (aliases openai, claude) and custom providers from config.yaml.")
                 })?,
             };
@@ -1606,6 +1606,16 @@ impl Repl {
             .and_then(|built| match &custom {
                 Some(route) => crate::providers::finish(built, route),
                 None => Ok(built),
+            })
+            .and_then(|built| {
+                let pool_key = hermes_providers::pool::route_pool_key(
+                    provider_name.as_deref(),
+                    custom.as_ref(),
+                );
+                built.with_pool(hermes_providers::pool::lease(
+                    &self.root,
+                    pool_key.as_deref(),
+                ))
             })
             .map_err(|e| format!("Could not switch to {target}: {e:#}"))?;
             let built = crate::auxiliary::apply(

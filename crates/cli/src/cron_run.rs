@@ -324,6 +324,9 @@ pub(crate) fn build_model(
         Some(route) => crate::providers::finish(built, route)?,
         None => built,
     };
+    let pool_key =
+        hermes_providers::pool::route_pool_key(config.provider.as_deref(), custom.as_ref());
+    let built = built.with_pool(hermes_providers::pool::lease(root, pool_key.as_deref()))?;
     Ok(crate::auxiliary::apply(
         built,
         &main_model_name,

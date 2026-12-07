@@ -88,6 +88,108 @@ impl ChatModel {
     }
 }
 
+impl ChatModel {
+    /// Draw this client's key from a credential pool: the leased key replaces the configured one,
+    /// an expiring OAuth token is refreshed before a request, and a 401/402/429 rotates to the
+    /// next credential and retries.
+    pub fn with_pool(mut self, binding: Option<crate::pool::Binding>) -> Result<Self> {
+        let Some(binding) = binding else {
+            return Ok(self);
+        };
+        if matches!(self, Self::Fixture(_)) {
+            return Ok(self);
+        }
+        self.set_api_key(binding.key())
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        if let Some(slot) = self.pool_slot() {
+            *slot = Some(Box::new(binding));
+        }
+        Ok(self)
+    }
+
+    /// The pool this client leases its key from, if any.
+    pub fn pool(&self) -> Option<&crate::pool::Binding> {
+        match self {
+            Self::Fixture(_) => None,
+            Self::Completions(model) => model.pool.as_deref(),
+            Self::Messages(model) => model.pool.as_deref(),
+            Self::Responses(model) => model.pool.as_deref(),
+        }
+    }
+
+    fn pool_slot(&mut self) -> Option<&mut Option<Box<crate::pool::Binding>>> {
+        match self {
+            Self::Fixture(_) => None,
+            Self::Completions(model) => Some(&mut model.pool),
+            Self::Messages(model) => Some(&mut model.pool),
+            Self::Responses(model) => Some(&mut model.pool),
+        }
+    }
+
+    fn take_pool(&mut self) -> Option<Box<crate::pool::Binding>> {
+        self.pool_slot().and_then(Option::take)
+    }
+
+    fn set_api_key(&mut self, key: &str) -> Result<(), AdapterError> {
+        match self {
+            Self::Fixture(_) => {}
+            Self::Completions(model) => model.key = Some(key.to_owned()),
+            Self::Messages(model) => model
+                .set_api_key(key)
+                .map_err(|error| io::Error::other(error.to_string()))?,
+            Self::Responses(model) => model.set_api_key(key),
+        }
+        Ok(())
+    }
+
+    async fn reply_once(
+        &mut self,
+        messages: &[Message],
+        output: &mut TextOutput<'_>,
+    ) -> Result<ModelReply, AdapterError> {
+        match self {
+            Self::Fixture(model) => model.reply(messages, output).await,
+            Self::Completions(model) => model.complete(messages, output).await,
+            Self::Messages(model) => model.complete(messages, output).await,
+            Self::Responses(model) => model.complete(messages, output).await,
+        }
+    }
+
+    /// One reply through the pool: refresh first, then rotate on a refused credential.
+    async fn reply_pooled(
+        &mut self,
+        pool: &mut crate::pool::Binding,
+        messages: &[Message],
+        output: &mut TextOutput<'_>,
+    ) -> Result<ModelReply, AdapterError> {
+        if let Some(key) = pool.ensure_fresh().await {
+            self.set_api_key(&key)?;
+        }
+        let mut refreshed = false;
+        // Every rotation marks an entry, so the pool runs dry; the cap is a backstop.
+        for _ in 0..64 {
+            let result = self.reply_once(messages, output).await;
+            let Err(error) = &result else {
+                return result;
+            };
+            let Some(status) = error
+                .downcast_ref::<ModelFailure>()
+                .and_then(|failure| failure.status)
+            else {
+                return result;
+            };
+            match pool
+                .recover(status, &error.to_string(), &mut refreshed)
+                .await
+            {
+                Some(key) => self.set_api_key(&key)?,
+                None => return result,
+            }
+        }
+        self.reply_once(messages, output).await
+    }
+}
+
 pub enum ChatModel {
     Fixture(FixtureModel),
     Completions(Completions),
@@ -106,6 +208,7 @@ pub struct Completions {
     reasoning_route: reasoning_replay::ChatRoute,
     summary_model: Option<String>,
     pub(super) auxiliary: Option<Box<Auxiliary>>,
+    pub(super) pool: Option<Box<crate::pool::Binding>>,
     pub(super) api_note: Option<String>,
 }
 
@@ -148,6 +251,7 @@ impl Completions {
             summary_model: None,
             api_note: None,
             auxiliary: None,
+            pool: None,
         })
     }
 
@@ -314,9 +418,7 @@ impl Completions {
         }
         let response = request.send().await.map_err(reqwest::Error::without_url)?;
         if !response.status().is_success() {
-            return Err(
-                io::Error::other(format!("model HTTP status {}", response.status())).into(),
-            );
+            return Err(http_failure(response.status()));
         }
         if self.stream {
             return read_stream(response, output, tools_enabled).await;
@@ -806,12 +908,14 @@ impl Model for ChatModel {
             }
             None => messages,
         };
-        match self {
-            Self::Fixture(model) => model.reply(messages, output).await,
-            Self::Completions(model) => model.complete(messages, output).await,
-            Self::Messages(model) => model.complete(messages, output).await,
-            Self::Responses(model) => model.complete(messages, output).await,
+        let Some(mut pool) = self.take_pool() else {
+            return self.reply_once(messages, output).await;
+        };
+        let result = self.reply_pooled(&mut pool, messages, output).await;
+        if let Some(slot) = self.pool_slot() {
+            *slot = Some(pool);
         }
+        result
     }
 
     async fn summarize(&mut self, messages: &[Value]) -> Result<String, AdapterError> {

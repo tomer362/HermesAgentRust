@@ -2,15 +2,15 @@ id	kind	upstream_source	status	port_ref	notes
 auth-flow:auth	auth_flow	hermes_cli/auth.py	none		upstream hermes_cli/auth.py; needs providers auth module (OAuth/device/PKCE) + config credential store
 auth-flow:auth_codex	auth_flow	hermes_cli/auth_codex.py	none		upstream hermes_cli/auth_codex.py; needs providers auth module (OAuth/device/PKCE) + config credential store
 auth-flow:auth_codex_browser	auth_flow	hermes_cli/auth_codex_browser.py	none		upstream hermes_cli/auth_codex_browser.py; needs providers auth module (OAuth/device/PKCE) + config credential store
-auth-flow:auth_commands	auth_flow	hermes_cli/auth_commands.py	none		upstream hermes_cli/auth_commands.py; needs providers auth module (OAuth/device/PKCE) + config credential store
+auth-flow:auth_commands	auth_flow	hermes_cli/auth_commands.py	partial	crates/cli/src/auth_cmd.rs	add/list/remove/reset/refresh; priority/status/logout/disconnect/upgrade open
 auth-flow:auth_constants	auth_flow	hermes_cli/auth_constants.py	none		upstream hermes_cli/auth_constants.py; needs providers auth module (OAuth/device/PKCE) + config credential store
 auth-flow:auth_declared_providers	auth_flow	hermes_cli/auth_declared_providers.py	none		upstream hermes_cli/auth_declared_providers.py; needs providers auth module (OAuth/device/PKCE) + config credential store
-auth-flow:auth_device_flow	auth_flow	hermes_cli/auth_device_flow.py	none		upstream hermes_cli/auth_device_flow.py; needs providers auth module (OAuth/device/PKCE) + config credential store
-auth-flow:auth_error_copy	auth_flow	hermes_cli/auth_error_copy.py	none		upstream hermes_cli/auth_error_copy.py; needs providers auth module (OAuth/device/PKCE) + config credential store
+auth-flow:auth_device_flow	auth_flow	hermes_cli/auth_device_flow.py	partial	crates/providers/src/oauth.rs	RFC 8628 request and poll loop (pending, slow_down, edge backoff, timeout copy); no browser open or cancel hook
+auth-flow:auth_error_copy	auth_flow	hermes_cli/auth_error_copy.py	partial	crates/providers/src/oauth.rs	device-flow error copy only
 auth-flow:auth_external_process	auth_flow	hermes_cli/auth_external_process.py	none		upstream hermes_cli/auth_external_process.py; needs providers auth module (OAuth/device/PKCE) + config credential store
 auth-flow:auth_minimax	auth_flow	hermes_cli/auth_minimax.py	none		upstream hermes_cli/auth_minimax.py; needs providers auth module (OAuth/device/PKCE) + config credential store
 auth-flow:auth_model_picker	auth_flow	hermes_cli/auth_model_picker.py	none		upstream hermes_cli/auth_model_picker.py; needs providers auth module (OAuth/device/PKCE) + config credential store
-auth-flow:auth_nous	auth_flow	hermes_cli/auth_nous.py	none		upstream hermes_cli/auth_nous.py; needs providers auth module (OAuth/device/PKCE) + config credential store
+auth-flow:auth_nous	auth_flow	hermes_cli/auth_nous.py	partial	crates/providers/src/oauth.rs	device-code login and refresh grant into a pool entry; shared store, providers.nous singleton, JWT checks and subscription errors open
 auth-flow:auth_oauth_grants	auth_flow	hermes_cli/auth_oauth_grants.py	none		upstream hermes_cli/auth_oauth_grants.py; needs providers auth module (OAuth/device/PKCE) + config credential store
 auth-flow:auth_oauth_pkce_plugin	auth_flow	hermes_cli/auth_oauth_pkce_plugin.py	none		upstream hermes_cli/auth_oauth_pkce_plugin.py; needs providers auth module (OAuth/device/PKCE) + config credential store
 auth-flow:auth_openrouter	auth_flow	hermes_cli/auth_openrouter.py	none		upstream hermes_cli/auth_openrouter.py; needs providers auth module (OAuth/device/PKCE) + config credential store
