@@ -76,9 +76,15 @@ fn disable_and_enable_write_the_platform_list_and_keep_comments() {
     );
     assert!(enable.status.success(), "{}", stderr(&enable));
     assert!(stdout(&enable).contains("Enabled: web, file"));
+    assert!(
+        stdout(&enable).contains("does not offer web, file on cli from config"),
+        "{}",
+        stdout(&enable)
+    );
     let list = cli(&state, &["tools", "list", "--platform", "cli"]);
     assert!(stdout(&list).contains("\u{2713} enabled  web"));
     assert!(stdout(&list).contains("\u{2713} enabled  file"));
+    assert!(stdout(&list).contains("(not offered from config by this port)"));
 
     let text = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
     assert!(text.contains("web"), "{text}");

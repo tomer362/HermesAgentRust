@@ -72,14 +72,57 @@ fn list(root: &Path, platform: &str) -> Result<()> {
     let enabled = enabled_toolsets(&raw, platform)?;
     println!("Built-in toolsets ({platform}):");
     for toolset in hermes_tools::registry::TOOLSETS {
-        let status = if enabled.contains(&toolset.name().to_owned()) {
+        let name = toolset.name();
+        let status = if enabled.iter().any(|entry| entry == name) {
             "\u{2713} enabled"
         } else {
             "\u{2717} disabled"
         };
-        println!("  {status}  {}  {}", toolset.name(), label(*toolset));
+        let note = if enabled.iter().any(|entry| entry == name)
+            && not_offered_from_config(platform, name)
+        {
+            "  (not offered from config by this port)"
+        } else {
+            ""
+        };
+        println!("  {status}  {name}  {}{note}", label(*toolset));
     }
     Ok(())
+}
+
+/// Toolsets this port's runtime for `platform` does not pick up from `platform_toolsets`:
+/// the chat CLI offers `file`, `terminal`, `web` and `session_search` only behind their
+/// `--toolset` flags, and the API server offers only `todo`, `memory`, `skills` and `web`.
+fn not_offered_from_config(platform: &str, name: &str) -> bool {
+    match platform {
+        "cli" => !CLI_OFFERED.contains(&name),
+        "api_server" => !API_SERVER_OFFERED.contains(&name),
+        _ => false,
+    }
+}
+
+/// What `hermes_tools::cli_default_toolsets` can return.
+const CLI_OFFERED: [&str; 4] = ["todo", "clarify", "memory", "skills"];
+/// What the gateway's `gateway_tools` can return.
+const API_SERVER_OFFERED: [&str; 4] = ["todo", "memory", "skills", "web"];
+
+/// The toolsets a platform gets when `platform_toolsets.<platform>` is absent, as the port's
+/// runtimes resolve them (upstream's `hermes-<platform>` default, cut to what is ported).
+fn platform_default(platform: &str) -> Vec<String> {
+    match platform {
+        "cli" => CLI_OFFERED.iter().map(|name| (*name).to_owned()).collect(),
+        "api_server" => API_SERVER_OFFERED
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect(),
+        _ => toolset_names().map(str::to_owned).collect(),
+    }
+}
+
+/// Whether `name` is a composite toolset that stands for the platform default.
+fn is_platform_meta(platform: &str, name: &str) -> bool {
+    matches!(name, "hermes" | "hermes-cli")
+        || name == format!("hermes-{}", platform.replace('_', "-"))
 }
 
 fn label(toolset: Toolset) -> &'static str {
@@ -91,6 +134,7 @@ fn label(toolset: Toolset) -> &'static str {
         "memory" => "Persistent memory",
         "web" => "Web search and extraction",
         "skills" => "Skills list, view and manage",
+        "session_search" => "Past conversation search",
         _ => "",
     }
 }
@@ -175,26 +219,48 @@ fn change(root: &Path, platform: &str, names: &[String], enable: bool) -> Result
         if enable { "Enabled" } else { "Disabled" },
         changed.join(", ")
     );
+    let inert: Vec<&str> = changed
+        .iter()
+        .map(String::as_str)
+        .filter(|name| enable && not_offered_from_config(platform, name))
+        .collect();
+    if !inert.is_empty() {
+        let hint = if platform == "cli" {
+            " pass `--toolset` to `hermes chat` to use them (with `--workspace` for file and terminal)"
+        } else {
+            " this port's gateway does not offer them yet"
+        };
+        println!(
+            "Note: saved, but this port does not offer {} on {platform} from config;{hint}.",
+            inert.join(", ")
+        );
+    }
     Ok(())
 }
 
-/// The toolsets a platform currently offers. An explicit `platform_toolsets.<platform>` list
-/// wins; otherwise the port's CLI defaults apply for `cli` and every registry toolset for
-/// other platforms.
+/// The toolsets configured for a platform. An explicit `platform_toolsets.<platform>` list
+/// wins, with composite names (`hermes`, `hermes-cli`, `hermes-<platform>`) expanded to the
+/// platform default; otherwise the platform default applies.
 fn enabled_toolsets(raw: &str, platform: &str) -> Result<Vec<String>> {
-    if let Some(list) = hermes_config::toolsets::platform_toolsets(raw, platform)
+    let Some(list) = hermes_config::toolsets::platform_toolsets(raw, platform)
         .context("read platform_toolsets")?
-    {
-        return Ok(list);
+    else {
+        return Ok(platform_default(platform));
+    };
+    let mut enabled: Vec<String> = Vec::new();
+    for name in list {
+        let expanded = if is_platform_meta(platform, &name) {
+            platform_default(platform)
+        } else {
+            vec![name]
+        };
+        for name in expanded {
+            if !enabled.contains(&name) {
+                enabled.push(name);
+            }
+        }
     }
-    if platform == "cli" {
-        return Ok(hermes_tools::cli_default_toolsets(raw)
-            .context("read selected profile toolsets")?
-            .into_iter()
-            .map(|toolset| toolset.name().to_owned())
-            .collect());
-    }
-    Ok(toolset_names().map(str::to_owned).collect())
+    Ok(enabled)
 }
 
 #[cfg(test)]
@@ -205,6 +271,36 @@ mod tests {
     fn default_cli_toolsets_match_the_registry_defaults() {
         let enabled = enabled_toolsets("", "cli").unwrap();
         assert_eq!(enabled, ["todo", "clarify", "memory", "skills"]);
+    }
+
+    #[test]
+    fn defaults_follow_what_each_runtime_offers() {
+        assert_eq!(
+            enabled_toolsets("", "cli").unwrap(),
+            hermes_tools::cli_default_toolsets("")
+                .unwrap()
+                .into_iter()
+                .map(|toolset| toolset.name().to_owned())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            enabled_toolsets("", "api_server").unwrap(),
+            ["todo", "memory", "skills", "web"]
+        );
+    }
+
+    #[test]
+    fn composite_names_expand_and_keep_other_entries() {
+        let raw = "platform_toolsets:\n  cli: [hermes-cli, file]\n";
+        assert_eq!(
+            enabled_toolsets(raw, "cli").unwrap(),
+            ["todo", "clarify", "memory", "skills", "file"]
+        );
+        let raw = "platform_toolsets:\n  api_server: [hermes-api-server]\n";
+        assert_eq!(
+            enabled_toolsets(raw, "api_server").unwrap(),
+            ["todo", "memory", "skills", "web"]
+        );
     }
 
     #[test]
