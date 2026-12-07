@@ -2872,3 +2872,33 @@ Source: `gateway/pairing.py`, `hermes_cli/pairing.py`. Tests: `pairing::tests`, 
 - Gaps: cross-process file lock, legacy `pairing/` directory merge, mirroring grants into a configured
   `*_ALLOWED_USERS`, WhatsApp aliases.
 
+## Telegram platform
+
+Source: `plugins/platforms/telegram/adapter.py` (`_normalize_chat_type`, `_source_from_message_for_auth`,
+`MAX_MESSAGE_LENGTH`, polling start), `plugins/platforms/telegram/gateway_env.py` (authorization env
+names), `gateway/run.py` start-up. Tests: `telegram::tests` (loopback Bot API), `serve::tests`,
+`crates/cli/tests/gateway_telegram.rs` (the `hermes gateway` binary against a loopback Bot API and a
+loopback Chat Completions provider, including pairing approval through `hermes pairing approve`).
+
+- Selection: served when `platforms.telegram` (or `gateway.platforms.telegram`, `gateway.telegram`) sets
+  `enabled: true`, or a token is configured (`token` there or `TELEGRAM_BOT_TOKEN`) and no block sets
+  `enabled: false`. `base_url` takes python-telegram-bot's form (`…/bot`, token appended). With a
+  messaging platform the API server also runs when `API_SERVER_KEY` is set or `platforms.api_server`
+  enables it; without one `hermes gateway` serves the API server alone as before. stdout reports
+  `Gateway platform connected: telegram`.
+- Inbound: `getMe` and `deleteWebhook(drop_pending_updates=false)` on connect, then `getUpdates` with a
+  30 s long poll, `allowed_updates: ["message"]` and the acknowledged offset; transport and API errors
+  back off from 1 s to 30 s (or the server's `retry_after`); 401 stops the listener. Text or caption
+  becomes the message; `private` → dm, `group`/`supergroup` → group, a topic message in a forum
+  supergroup → forum with its thread, `channel` → channel with the sender chat as the user. Usernames,
+  else first and last name, name the sender; `is_bot` is carried (and refused by authorization).
+- Outbound: plain text (no `parse_mode`), chunked by the router to 4096 UTF-16 code units, the first
+  chunk carrying `reply_parameters` with `allow_sending_without_reply`, `message_thread_id` for topics;
+  one retry after a 429 asking for at most 10 s; 403 → forbidden, 400 too-long/parse/not-found, 5xx and
+  transport → transient. `sendChatAction typing` every 4 s while a turn runs. The token is redacted from
+  errors.
+- Authorization names: `TELEGRAM_ALLOWED_USERS`, `TELEGRAM_ALLOW_ALL_USERS`,
+  `TELEGRAM_GROUP_ALLOWED_USERS`, `TELEGRAM_GROUP_ALLOWED_CHATS`; a configured list suppresses DM pairing.
+- Gaps: see the TODO item (formatting, media, edits/streaming, keyboards, mention gating, webhook mode,
+  proxies, stall watchdog, DM topic lanes).
+

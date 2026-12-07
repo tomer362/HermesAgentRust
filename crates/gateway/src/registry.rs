@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::authz::AuthzNames;
 use crate::platform::{Platform, PlatformConfig, PlatformId};
 
 type Factory = dyn Fn(&PlatformConfig) -> Option<Box<dyn Platform>> + Send + Sync;
@@ -22,6 +23,8 @@ pub struct PlatformEntry {
     pub source: PlatformSource,
     /// Environment variables that must be set for the platform to be considered configured.
     pub required_env: Vec<String>,
+    /// Allowlist env names the router authorizes this platform's senders with.
+    pub authz: AuthzNames,
     factory: Arc<Factory>,
 }
 
@@ -38,8 +41,15 @@ impl PlatformEntry {
             label: label.to_owned(),
             source,
             required_env: required_env.iter().map(|s| (*s).to_owned()).collect(),
+            authz: AuthzNames::for_platform(name),
             factory: Arc::new(factory),
         }
+    }
+
+    #[must_use]
+    pub fn with_authz(mut self, authz: AuthzNames) -> Self {
+        self.authz = authz;
+        self
     }
 }
 
@@ -57,6 +67,7 @@ impl PlatformRegistry {
     pub fn with_builtin() -> Self {
         let mut registry = Self::new();
         registry.register(crate::api_server::platform::entry());
+        registry.register(crate::telegram::entry());
         registry
     }
 

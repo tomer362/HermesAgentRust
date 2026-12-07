@@ -216,6 +216,11 @@ impl GatewayRouter {
             if !platform.connect().await? {
                 anyhow::bail!("{} did not connect", platform.id());
             }
+            println!("Gateway platform connected: {}", platform.id());
+            {
+                use std::io::Write as _;
+                let _ = std::io::stdout().flush();
+            }
             let sender = sender.clone();
             let stop = shutdown.child_token();
             listeners.push(tokio::spawn(async move {

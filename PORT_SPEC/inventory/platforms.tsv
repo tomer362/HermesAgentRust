@@ -20,6 +20,6 @@ platform:simplex	platform_plugin	plugins/platforms/simplex	none
 platform:slack	platform_plugin	plugins/platforms/slack	none		
 platform:sms	platform_plugin	plugins/platforms/sms	none		
 platform:teams	platform_plugin	plugins/platforms/teams	none		
-platform:telegram	platform_plugin	plugins/platforms/telegram	none		
+platform:telegram	platform_plugin	plugins/platforms/telegram	partial	crates/gateway/src/telegram.rs; router crates/gateway/src/router.rs	getUpdates polling, text/caption messages, plain-text sendMessage (4096 UTF-16 chunks, reply and topic), typing, allowlists and pairing; no MarkdownV2/rich formatting, media, edits/streaming, keyboards, require_mention, webhooks or proxies
 platform:whatsapp	platform_plugin	plugins/platforms/whatsapp	none		
 platform:whatsapp_cloud	platform_plugin	plugins/platforms/whatsapp_cloud	none		

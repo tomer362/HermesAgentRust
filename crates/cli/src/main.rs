@@ -124,7 +124,7 @@ enum Action {
         #[command(subcommand)]
         action: ProfileAction,
     },
-    /// Serve gateway health routes and authenticated model listing.
+    /// Serve the API server and configured messaging platforms (Telegram).
     Gateway,
     /// Manage DM pairing: list requests, approve codes, revoke users.
     Pairing {
@@ -854,7 +854,7 @@ async fn main() -> Result<()> {
         Action::Gateway => {
             let profile_root = profiles.select(cli.profile.as_deref())?;
             let profile_name = gateway::selected_profile_name(&profile_root);
-            gateway::run(profile_name.as_deref(), profile_root).await?;
+            hermes_gateway::serve::run(profile_name.as_deref(), profile_root).await?;
         }
         Action::Pairing { action } => {
             let root = profiles.select(cli.profile.as_deref())?;

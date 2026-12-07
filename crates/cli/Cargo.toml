@@ -37,6 +37,7 @@ tokio-util.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+axum = "0.8"
 rusqlite.workspace = true
 
 [[bin]]

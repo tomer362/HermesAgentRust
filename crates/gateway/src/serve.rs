@@ -1,0 +1,198 @@
+//! `hermes gateway`: serve the API server and every configured messaging platform
+//! (upstream `gateway/run.py` start-up, reduced to platform selection and lifecycle).
+//!
+//! A messaging platform is served when its config block sets `enabled: true`, or when its
+//! credentials are present (`TELEGRAM_BOT_TOKEN`) and no block sets `enabled: false`. With no
+//! messaging platform the command serves the API server alone, as before. Alongside messaging
+//! platforms the API server runs when `platforms.api_server.enabled` says so or, without that,
+//! when `API_SERVER_KEY` is set.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use tokio_util::sync::CancellationToken;
+
+use crate::api_server;
+use crate::authz::AuthzNames;
+use crate::pairing::PairingStore;
+use crate::platform::{Platform, PlatformConfig, PlatformId};
+use crate::registry::PlatformRegistry;
+use crate::router::{GatewayRouter, SharedEnv};
+use crate::routes::RouteIndex;
+use crate::settings::GatewaySettings;
+
+/// Whether a platform with `required_env` and this config block should be served.
+pub fn platform_enabled(
+    config: Option<&PlatformConfig>,
+    required_env: &[String],
+    env: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    if let Some(config) = config
+        && config.enabled_explicit
+    {
+        return config.enabled;
+    }
+    let configured_token = config.is_some_and(|config| config.extra.contains_key("token"));
+    configured_token
+        || (!required_env.is_empty()
+            && required_env
+                .iter()
+                .all(|name| env(name).is_some_and(|value| !value.trim().is_empty())))
+}
+
+/// The messaging platforms to serve, with their authorization names.
+pub fn messaging_platforms(
+    registry: &PlatformRegistry,
+    settings: &GatewaySettings,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Vec<(Arc<dyn Platform>, AuthzNames)> {
+    let mut selected = Vec::new();
+    for name in registry.registered_names() {
+        if PlatformId::new(&name) == PlatformId::api_server() {
+            continue;
+        }
+        let Some(entry) = registry.get(&name) else {
+            continue;
+        };
+        let config = settings.platform(&name);
+        if !platform_enabled(config, &entry.required_env, env) {
+            continue;
+        }
+        let mut config = config.cloned().unwrap_or_default();
+        config.enabled = true;
+        match registry.create_adapter(&name, &config) {
+            Some(platform) => selected.push((Arc::from(platform), entry.authz.clone())),
+            None => eprintln!("[gateway] {name} is enabled but could not be set up; skipping it"),
+        }
+    }
+    selected
+}
+
+fn api_server_wanted(settings: &GatewaySettings, env: &dyn Fn(&str) -> Option<String>) -> bool {
+    match settings.platform("api_server") {
+        Some(config) if config.enabled_explicit => config.enabled,
+        _ => env("API_SERVER_KEY").is_some_and(|key| !key.trim().is_empty()),
+    }
+}
+
+pub async fn run(profile_name: Option<&str>, profile_root: PathBuf) -> Result<()> {
+    let env: SharedEnv = Arc::new(hermes_config::credentials::get);
+    let settings = GatewaySettings::load(&profile_root, &*env)?;
+    let registry = PlatformRegistry::with_builtin();
+    let platforms = messaging_platforms(&registry, &settings, &*env);
+    if platforms.is_empty() {
+        return api_server::run(profile_name, profile_root).await;
+    }
+
+    let shutdown = CancellationToken::new();
+    {
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            api_server::shutdown_signal().await;
+            shutdown.cancel();
+        });
+    }
+    let api = api_server_wanted(&settings, &*env).then(|| {
+        let profile = profile_name.map(str::to_owned);
+        let root = profile_root.clone();
+        let stop = shutdown.clone();
+        tokio::spawn(async move {
+            api_server::run_until(profile.as_deref(), root, stop.cancelled_owned()).await
+        })
+    });
+
+    let pairing =
+        PairingStore::open(&profile_root, profile_name).context("open the pairing store")?;
+    let routes = RouteIndex::open(&profile_root).context("open the gateway session routes")?;
+    let runner = Arc::new(api_server::AgentTurnRunner::new(profile_root.clone()));
+    let mut router = GatewayRouter::new(
+        settings,
+        profile_name.map(str::to_owned),
+        Some(pairing),
+        routes,
+        runner,
+        env,
+    );
+    for (platform, authz) in platforms {
+        router.add_platform(platform, authz);
+    }
+    let router = Arc::new(router);
+    let names: Vec<String> = router
+        .platform_ids()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let served = Arc::clone(&router).run(shutdown.clone());
+    let result = match api {
+        Some(mut api) => {
+            tokio::select! {
+                result = served => {
+                    shutdown.cancel();
+                    let api_result = api.await.context("API server task")?;
+                    result.and(api_result)
+                }
+                result = &mut api => {
+                    shutdown.cancel();
+                    result.context("API server task")?
+                }
+            }
+        }
+        None => served.await,
+    };
+    eprintln!("[gateway] stopped serving {}", names.join(", "));
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn platforms_follow_config_then_credentials() {
+        let required = vec!["TELEGRAM_BOT_TOKEN".to_owned()];
+        let token = |name: &str| (name == "TELEGRAM_BOT_TOKEN").then(|| "t".to_owned());
+        let none = |_: &str| None;
+        assert!(platform_enabled(None, &required, &token));
+        assert!(!platform_enabled(None, &required, &none));
+        let off = PlatformConfig {
+            enabled: false,
+            enabled_explicit: true,
+            ..PlatformConfig::default()
+        };
+        assert!(!platform_enabled(Some(&off), &required, &token));
+        let mut with_token = PlatformConfig::default();
+        with_token.extra.insert("token".into(), json!("t"));
+        assert!(platform_enabled(Some(&with_token), &required, &none));
+    }
+
+    #[test]
+    fn api_server_runs_beside_platforms_with_a_key_or_explicit_config() {
+        let key = |name: &str| (name == "API_SERVER_KEY").then(|| "k".to_owned());
+        let none = |_: &str| None;
+        let defaults = GatewaySettings::default();
+        assert!(api_server_wanted(&defaults, &key));
+        assert!(!api_server_wanted(&defaults, &none));
+        let config = json!({"platforms": {"api_server": {"enabled": false}}});
+        let off = GatewaySettings::from_config(&config, &none);
+        assert!(!api_server_wanted(&off, &key));
+    }
+
+    #[test]
+    fn telegram_is_selected_from_config() {
+        let config = json!({"platforms": {"telegram": {"token": "T"}}});
+        let settings = GatewaySettings::from_config(&config, &|_| None);
+        let selected = messaging_platforms(&PlatformRegistry::with_builtin(), &settings, &|_| None);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].0.id().as_str(), "telegram");
+        assert!(
+            messaging_platforms(
+                &PlatformRegistry::with_builtin(),
+                &GatewaySettings::default(),
+                &|_| None
+            )
+            .is_empty()
+        );
+    }
+}

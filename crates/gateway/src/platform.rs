@@ -43,6 +43,8 @@ pub enum ChatType {
     #[default]
     Dm,
     Group,
+    /// A Telegram supergroup with topics.
+    Forum,
     Channel,
     Thread,
 }
@@ -53,6 +55,7 @@ impl ChatType {
         match self {
             Self::Dm => "dm",
             Self::Group => "group",
+            Self::Forum => "forum",
             Self::Channel => "channel",
             Self::Thread => "thread",
         }

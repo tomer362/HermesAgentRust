@@ -77,7 +77,7 @@ pub fn allow_set(raw: &str) -> Vec<String> {
 }
 
 fn is_group_or_forum(chat_type: ChatType) -> bool {
-    matches!(chat_type, ChatType::Group)
+    matches!(chat_type, ChatType::Group | ChatType::Forum)
 }
 
 /// Whether the sender may use the bot.

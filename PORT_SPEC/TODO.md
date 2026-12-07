@@ -444,6 +444,13 @@ upstream tool, command, route and key with its port status.
     Open: steer into a running turn, other gateway slash commands, idle/daily session resets,
     upstream's `sessions.json`, approval prompts on messaging platforms, reply/media context,
     home-channel owner notices, bot loop guard and `*_ALLOW_BOTS`, the durable admission FIFO.
+  - [x] Port the Telegram platform core (`crates/gateway/src/telegram.rs`) and serve it from
+    `hermes gateway` beside the API server: `getMe`, `deleteWebhook`, `getUpdates` long polling with
+    backoff, text and caption messages (dm, group, forum topics, channel posts), plain-text
+    `sendMessage` replies in 4096-unit UTF-16 chunks with reply parameters and topic thread, one inline
+    429 retry, typing. Open: MarkdownV2/rich formatting, media, edits and streaming drafts, reactions,
+    keyboards and approval buttons, `require_mention` and addressing, albums, webhook mode, proxies and
+    fallback IPs, the polling stall watchdog, DM topic lanes, home channels.
   - [x] Port the DM pairing store and `hermes pairing list|approve|revoke|clear-pending`
     (upstream files and limits). Open: the cross-process file lock, legacy `pairing/` migration,
     allowlist mirroring on approve/revoke, WhatsApp alias matching.

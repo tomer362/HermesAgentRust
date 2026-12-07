@@ -103,7 +103,8 @@ storage limits and user copy: **none**.
 | Authorization (allowlists), DM pairing | partial |
 | Owner identity, approval actor, access policy | none |
 | Delivery, delivery ledger, outbound, mirror, response filters, chunking, media fetch/policy/cache | none |
-| Platforms: telegram, discord, slack, whatsapp(+cloud), signal, matrix, mattermost, teams, google_chat, email, sms, irc, line, ntfy, simplex, bluebubbles, buzz, photon, raft, a2a | none |
+| Platforms: telegram (text core) | partial |
+| Platforms: discord, slack, whatsapp(+cloud), signal, matrix, mattermost, teams, google_chat, email, sms, irc, line, ntfy, simplex, bluebubbles, buzz, photon, raft, a2a | none |
 | Webhooks (ingress, coalesce, filters, MCP events), MS Graph | none |
 | Hosted rooms (~40 modules), kanban watchers, relay, control socket | none |
 | Bot loop guard, bot chain, peer notices | none |
@@ -261,7 +262,7 @@ items within a tier are independent. Crate names are from the Redesign table.
 30. Inbound router, session keys, authz/pairing, busy/queue: partial (steer, other slash commands, resets, owner notices open).
 31. Delivery ledger, chunking, media fetch/cache.
 32. API server remainder: runs store, profile prefix, cron routes (374 gateway routes; 12 partial).
-33. First transports via the trait: telegram, discord, slack, then whatsapp, signal, matrix, email, sms.
+33. First transports via the trait: telegram (text core done; formatting, media, streaming open), discord, slack, then whatsapp, signal, matrix, email, sms.
 34. Webhooks ingress, MS Graph, remaining platforms.
 
 ### `rpc`, clients, `plugins`

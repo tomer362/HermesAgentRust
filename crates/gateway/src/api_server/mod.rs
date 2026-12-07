@@ -180,6 +180,18 @@ fn resolve_model_name(profile_name: Option<&str>, explicit: Option<&str>) -> Str
 }
 
 pub async fn run(profile_name: Option<&str>, profile_root: PathBuf) -> Result<()> {
+    run_until(profile_name, profile_root, shutdown_signal()).await
+}
+
+/// Serve the API until `shutdown` completes.
+pub async fn run_until<F>(
+    profile_name: Option<&str>,
+    profile_root: PathBuf,
+    shutdown: F,
+) -> Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     // Opens SQLite and probes the process table: keep both off the executor.
     let profile = profile_name.map(str::to_owned);
     let state = tokio::task::spawn_blocking(move || {
@@ -198,7 +210,7 @@ pub async fn run(profile_name: Option<&str>, profile_root: PathBuf) -> Result<()
     let address = listener.local_addr()?;
     println!("Gateway API listening at http://{address}");
     io::stdout().flush()?;
-    serve(listener, state, shutdown_signal()).await
+    serve(listener, state, shutdown).await
 }
 
 pub fn selected_profile_name(profile_root: &Path) -> Option<String> {
@@ -1534,7 +1546,7 @@ fn has_usable_api_key(value: &str) -> bool {
         .is_some_and(|value| value == authorization)
 }
 
-async fn shutdown_signal() {
+pub(crate) async fn shutdown_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
