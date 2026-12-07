@@ -28,13 +28,89 @@ const LAUNCH_ONLY: [&str; 4] = [
     "GATEWAY_STATUS_REPORT_URL",
     "HERMES_INSTALL_STATE_DIR",
 ];
-const ENV_DENYLIST: [&str; 6] = [
+/// Upstream `_ENV_VAR_NAME_DENY_PREFIXES`: families that steer execution or config injection.
+const ENV_DENY_PREFIXES: [&str; 3] = ["LD_", "DYLD_", "GIT_CONFIG_"];
+/// Upstream `_ENV_VAR_NAME_DENYLIST` (hermes_cli/config.py): names that influence how the next
+/// subprocess executes, or Hermes runtime location and security policy. Enforced on write only.
+/// `HOME`, `USER` and `LOGNAME` are kept from the port's earlier list.
+const ENV_DENYLIST: &[&str] = &[
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "LD_DEBUG",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "DYLD_FALLBACK_FRAMEWORK_PATH",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONSTARTUP",
+    "PYTHONUSERBASE",
+    "PYTHONEXECUTABLE",
+    "PYTHONNOUSERSITE",
+    "PYTHONBREAKPOINT",
+    "PYTHONCASEOK",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "PERL5OPT",
+    "PERL5LIB",
+    "PERLLIB",
+    "RUBYOPT",
+    "RUBYLIB",
+    "CLASSPATH",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "GOFLAGS",
+    "RUSTFLAGS",
     "PATH",
-    "HOME",
     "SHELL",
+    "BROWSER",
+    "EDITOR",
+    "VISUAL",
+    "PAGER",
+    "MANPAGER",
+    "GIT_SSH_COMMAND",
+    "GIT_EXEC_PATH",
+    "GIT_SHELL",
+    "GIT_SSH",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "SUDO_ASKPASS",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_PAGER",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_PROXY_COMMAND",
+    "GIT_TEMPLATE_DIR",
+    "GIT_DIR",
+    "BASH_ENV",
+    "ENV",
+    "ZDOTDIR",
+    "PROMPT_COMMAND",
+    "VIMINIT",
+    "EXINIT",
+    "HERMES_HOME",
+    "HERMES_PROFILE",
+    "HERMES_CONFIG",
+    "HERMES_ENV",
+    "HERMES_CONFIG_PATH",
+    "HERMES_ENV_PATH",
+    "HERMES_OPTIONAL_MCPS",
+    "HERMES_YOLO_MODE",
+    "HERMES_ACCEPT_HOOKS",
+    "HERMES_REDACT_SECRETS",
+    "HERMES_INTERACTIVE",
+    "HERMES_EXEC_ASK",
+    "HERMES_GATEWAY_SESSION",
+    "HERMES_CRON_SESSION",
+    "HERMES_SINGLE_QUERY_SESSION",
+    "HERMES_SESSION_KEY",
+    "HERMES_SESSION_PLATFORM",
+    "HOME",
     "USER",
     "LOGNAME",
-    "HERMES_YOLO_MODE",
 ];
 
 #[derive(Subcommand)]
@@ -676,14 +752,21 @@ fn validate_env_key(key: &str) -> Result<()> {
         "invalid environment key {key:?}"
     );
     ensure!(
-        !LAUNCH_ONLY.contains(&key) && !ENV_DENYLIST.contains(&key),
-        "refusing to write {key}: it is launch-only or denylisted"
+        !LAUNCH_ONLY.contains(&key)
+            && !ENV_DENYLIST.contains(&key)
+            && !ENV_DENY_PREFIXES
+                .iter()
+                .any(|prefix| key.starts_with(prefix)),
+        "refusing to write {key}: it is launch-only or on the writer denylist (names that \
+         influence subprocess execution or Hermes runtime location and security policy); \
+         edit the profile .env directly if you really need it"
     );
     Ok(())
 }
 
 fn format_env_value(key: &str, value: &str) -> String {
-    if value.contains(['\n', '\r', '"', '\'']) || value.trim() != value {
+    // An unquoted ` #` starts a dotenv comment, so values carrying `#` are quoted too.
+    if value.contains(['\n', '\r', '"', '\'', '#']) || value.trim() != value {
         format!(
             "{key}={}",
             serde_json::to_string(value).expect("string serializes")
@@ -721,6 +804,28 @@ mod tests {
         assert_eq!(format_env_value("KEY", "two words"), "KEY=two words");
         assert_eq!(format_env_value("KEY", " spaced "), "KEY=\" spaced \"");
         assert_eq!(format_env_value("KEY", "a\nb"), "KEY=\"a\\nb\"");
+        assert_eq!(format_env_value("KEY", "abc #def"), "KEY=\"abc #def\"");
+    }
+
+    #[test]
+    fn written_env_values_read_back_unchanged() {
+        for value in [
+            "plain",
+            "abc #def",
+            "a#b",
+            " spaced ",
+            "quote\"d",
+            "back\\slash",
+            "a\nb",
+        ] {
+            let line = format_env_value("SOME_API_KEY", value);
+            let parsed = ProfileEnv::parse(&format!("{line}\n"));
+            assert_eq!(
+                parsed.resolve("SOME_API_KEY", |_| None).as_deref(),
+                Some(value),
+                "{line}"
+            );
+        }
     }
 
     #[test]
@@ -730,6 +835,16 @@ mod tests {
         assert!(validate_env_key("PATH").is_err());
         assert!(validate_env_key("HERMES_HOME").is_err());
         assert!(validate_env_key("HERMES_YOLO_MODE").is_err());
+        for denied in [
+            "LD_PRELOAD",
+            "DYLD_ANYTHING",
+            "GIT_CONFIG_KEY_17",
+            "EDITOR",
+            "PYTHONPATH",
+        ] {
+            assert!(validate_env_key(denied).is_err(), "{denied}");
+        }
+        assert!(validate_env_key("HERMES_LANGFUSE_PUBLIC_KEY").is_ok());
     }
 
     #[test]
