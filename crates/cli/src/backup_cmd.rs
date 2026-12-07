@@ -52,6 +52,37 @@ fn snapshot(root: &Path, label: Option<&str>, timestamp: &str) -> Result<()> {
         let _ = fs::set_permissions(&staging, fs::Permissions::from_mode(0o700));
     }
 
+    let copied = match stage(&root, &staging) {
+        Ok(copied) => copied,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+    };
+    if copied == 0 {
+        let _ = fs::remove_dir_all(&staging);
+        println!("No state files found to snapshot.");
+        return Ok(());
+    }
+    let destination = snapshots.join(&id);
+    if let Err(error) = fs::rename(&staging, &destination) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error).with_context(|| format!("publish {}", destination.display()));
+    }
+    prune(&snapshots, QUICK_DEFAULT_KEEP)?;
+
+    println!("State snapshot created: {id}");
+    let count = list(&root).len();
+    println!(
+        "  {count} snapshot(s) stored in {}/{SNAPSHOT_DIR}/",
+        root.display()
+    );
+    println!("  Restore with: /backup snapshot restore {id}");
+    Ok(())
+}
+
+/// Copy the critical files and the manifest into `staging`; the number of files copied.
+fn stage(root: &Path, staging: &Path) -> Result<usize> {
     let mut manifest = serde_json::Map::new();
     let mut copied = 0;
     for relative in QUICK_FILES {
@@ -91,28 +122,26 @@ fn snapshot(root: &Path, label: Option<&str>, timestamp: &str) -> Result<()> {
             Err(error) => return Err(error).context("inspect snapshot source"),
         }
     }
-    if copied == 0 {
-        let _ = fs::remove_dir_all(&staging);
-        println!("No state files found to snapshot.");
-        return Ok(());
+    if copied > 0 {
+        fs::write(
+            staging.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest)?,
+        )?;
     }
-    fs::write(
-        staging.join("manifest.json"),
-        serde_json::to_vec_pretty(&manifest)?,
-    )?;
-    let destination = snapshots.join(&id);
-    fs::rename(&staging, &destination)
-        .with_context(|| format!("publish {}", destination.display()))?;
-    prune(&snapshots, QUICK_DEFAULT_KEEP)?;
+    Ok(copied)
+}
 
-    println!("State snapshot created: {id}");
-    let count = list(&root).len();
-    println!(
-        "  {count} snapshot(s) stored in {}/{SNAPSHOT_DIR}/",
-        root.display()
-    );
-    println!("  Restore with: /backup snapshot restore {id}");
-    Ok(())
+/// Published snapshot directories; hidden names (in-flight `.partial` staging) are not ones.
+fn snapshot_dirs(snapshots: &Path) -> std::io::Result<Vec<PathBuf>> {
+    Ok(fs::read_dir(snapshots)?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.is_dir())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| !name.starts_with('.'))
+        })
+        .collect())
 }
 
 /// Reject a full backup until the zip path is ported.
@@ -135,11 +164,8 @@ fn sanitize(label: &str) -> String {
 
 /// Delete snapshot directories beyond the newest `keep`.
 fn prune(snapshots: &Path, keep: usize) -> Result<()> {
-    let mut entries: Vec<PathBuf> = fs::read_dir(snapshots)
-        .with_context(|| format!("read {}", snapshots.display()))?
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.is_dir())
-        .collect();
+    let mut entries =
+        snapshot_dirs(snapshots).with_context(|| format!("read {}", snapshots.display()))?;
     entries.sort();
     let excess = entries.len().saturating_sub(keep);
     for path in entries.into_iter().take(excess) {
@@ -150,14 +176,12 @@ fn prune(snapshots: &Path, keep: usize) -> Result<()> {
 
 /// Snapshot ids currently stored, newest first.
 pub fn list(root: &Path) -> Vec<String> {
-    let snapshots = root.join(SNAPSHOT_DIR);
-    let Ok(entries) = fs::read_dir(&snapshots) else {
+    let Ok(entries) = snapshot_dirs(&root.join(SNAPSHOT_DIR)) else {
         return Vec::new();
     };
     let mut ids: Vec<String> = entries
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.path().is_dir())
-        .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+        .iter()
+        .filter_map(|path| path.file_name()?.to_str().map(str::to_owned))
         .collect();
     ids.sort_by(|left, right| right.cmp(left));
     ids
@@ -219,6 +243,23 @@ mod tests {
             list(temporary.path()),
             vec!["20260103-000000".to_owned(), "20260102-000000".to_owned()]
         );
+    }
+
+    #[test]
+    fn a_failed_snapshot_leaves_no_staging_and_hidden_dirs_are_not_snapshots() {
+        let temporary = tempfile::tempdir().unwrap();
+        seed(temporary.path());
+        fs::write(temporary.path().join("sessions.sqlite3-wal"), b"busy").unwrap();
+        let error = snapshot(temporary.path(), None, "20261207-120000").unwrap_err();
+        assert!(error.to_string().contains("sidecar"), "{error}");
+        let snapshots = temporary.path().join(SNAPSHOT_DIR);
+        assert_eq!(fs::read_dir(&snapshots).unwrap().count(), 0);
+
+        fs::create_dir(snapshots.join(".20261207-130000.1.partial")).unwrap();
+        fs::create_dir(snapshots.join("20261207-110000")).unwrap();
+        prune(&snapshots, 1).unwrap();
+        assert_eq!(list(temporary.path()), vec!["20261207-110000".to_owned()]);
+        assert!(snapshots.join(".20261207-130000.1.partial").is_dir());
     }
 
     #[test]
