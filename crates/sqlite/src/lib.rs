@@ -1595,7 +1595,9 @@ CREATE TABLE IF NOT EXISTS session_model_usage (
 CREATE INDEX IF NOT EXISTS idx_session_model_usage_session ON session_model_usage(session_id);
 CREATE INDEX IF NOT EXISTS idx_session_model_usage_model ON session_model_usage(model);";
 
-fn initialize_session_schema(transaction: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+pub(crate) fn initialize_session_schema(
+    transaction: &rusqlite::Transaction<'_>,
+) -> rusqlite::Result<()> {
     transaction.execute_batch(SESSION_SCHEMA)?;
     for (name, sql_type) in EXTRA_MESSAGE_COLUMNS {
         let present: bool = transaction.query_row(

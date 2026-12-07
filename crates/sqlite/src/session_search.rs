@@ -99,23 +99,37 @@ fn message_text(payload: &str) -> Option<(String, String)> {
 }
 
 fn snippet(content: &str, query: &str) -> Option<String> {
-    let lowered = content.to_lowercase();
-    let needle = query.to_lowercase();
-    let byte = lowered.find(&needle)?;
-    let position = lowered[..byte].chars().count();
-    let matched = query.chars().count();
+    // Lowercasing can change a character's length (`İ` -> `i̇`), so match in the folded text
+    // and map the hit back to the source characters instead of reusing folded offsets.
     let chars: Vec<char> = content.chars().collect();
+    let mut lowered = String::with_capacity(content.len());
+    let mut origin = Vec::with_capacity(chars.len());
+    for (index, character) in chars.iter().enumerate() {
+        for folded in character.to_lowercase() {
+            lowered.push(folded);
+            origin.push(index);
+        }
+    }
+    let needle: String = query.chars().flat_map(char::to_lowercase).collect();
+    if needle.is_empty() {
+        return None;
+    }
+    let byte = lowered.find(&needle)?;
+    let folded_start = lowered[..byte].chars().count();
+    let folded_end = folded_start + needle.chars().count();
+    let position = origin[folded_start];
+    let match_end = origin[folded_end - 1] + 1;
     let start = position.saturating_sub(SNIPPET_BEFORE);
-    let end = (position + matched + SNIPPET_AFTER).min(chars.len());
+    let end = (match_end + SNIPPET_AFTER).min(chars.len());
     let mut out = String::new();
     if start > 0 {
         out.push_str("...");
     }
     out.extend(chars[start..position].iter());
     out.push_str(">>>");
-    out.extend(chars[position..(position + matched).min(chars.len())].iter());
+    out.extend(chars[position..match_end].iter());
     out.push_str("<<<");
-    out.extend(chars[(position + matched).min(chars.len())..end].iter());
+    out.extend(chars[match_end..end].iter());
     if end < chars.len() {
         out.push_str("...");
     }
@@ -175,9 +189,9 @@ pub fn search_sessions(
     };
     let pattern = format!("%{}%", escape_like(query));
     let mut statement = connection.prepare(&format!(
-        "SELECT m.id, m.session_id, m.payload, {title}, {source}, {last_active} AS last_active \
+        "SELECT m.rowid, m.session_id, m.payload, {title}, {source}, {last_active} AS last_active \
          FROM messages m LEFT JOIN session_metadata sm ON sm.session_id = m.session_id \
-         WHERE m.payload LIKE ?1 ESCAPE '\\'{active_filter} ORDER BY m.id DESC LIMIT ?2"
+         WHERE m.payload LIKE ?1 ESCAPE '\\'{active_filter} ORDER BY m.rowid DESC LIMIT ?2"
     ))?;
     let rows = statement.query_map(params![pattern, DISCOVER_SCAN_LIMIT as i64], |row| {
         Ok((
@@ -365,6 +379,53 @@ mod tests {
         assert!(search(temporary.path(), "rust", 10, None).is_empty());
         let error = search_sessions(temporary.path(), "", 10, None, None).unwrap_err();
         assert!(error.to_string().contains("non-empty"));
+    }
+
+    #[test]
+    fn searches_the_real_session_schema() {
+        // The store's own schema keys messages by `sequence`, not `id`.
+        let temporary = TempDir::new().unwrap();
+        let mut connection = Connection::open(temporary.path().join("sessions.sqlite3")).unwrap();
+        let transaction = connection.transaction().unwrap();
+        crate::initialize_session_schema(&transaction).unwrap();
+        transaction.commit().unwrap();
+        connection
+            .execute(
+                "INSERT INTO session_metadata(session_id, source, started_at) VALUES('s1', 'cli', 5)",
+                [],
+            )
+            .unwrap();
+        for (content, active) in [("an older rust note", 1), ("rewound rust reply", 0)] {
+            connection
+                .execute(
+                    "INSERT INTO messages(session_id, payload, active) VALUES('s1', ?1, ?2)",
+                    params![
+                        serde_json::json!({"role": "user", "content": content}).to_string(),
+                        active
+                    ],
+                )
+                .unwrap();
+        }
+        drop(connection);
+        let hits = search(temporary.path(), "rust", 10, None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, "s1");
+        assert_eq!(hits[0].matches, 1, "rewound rows are not searched");
+        assert!(
+            hits[0].snippet.contains(">>>rust<<<"),
+            "{}",
+            hits[0].snippet
+        );
+        assert_eq!(hits[0].message_id, 1);
+    }
+
+    #[test]
+    fn snippets_survive_case_folding_that_changes_length() {
+        let content = format!("{}needle and more", "İ".repeat(150));
+        let marked = snippet(&content, "NEEDLE").unwrap();
+        assert!(marked.contains(">>>needle<<<"), "{marked}");
+        let marked = snippet("İİ RUST notes", "rust").unwrap();
+        assert_eq!(marked, "İİ >>>RUST<<< notes");
     }
 
     #[test]
