@@ -398,7 +398,10 @@ fn read_last_n_lines(path: &Path, count: usize) -> Result<Vec<String>> {
         return Ok(Vec::new());
     }
     if size <= INLINE_LIMIT {
-        let text = fs::read_to_string(path).unwrap_or_else(|_| String::new());
+        // Logs can hold invalid UTF-8 (a cut multi-byte write, binary output); decode lossily
+        // as the large-file path does instead of dropping the whole tail.
+        let bytes = fs::read(path)?;
+        let text = String::from_utf8_lossy(&bytes);
         let lines = text
             .lines()
             .map(|line| format!("{line}\n"))
@@ -458,12 +461,19 @@ fn follow(path: &Path, filter: &mut LineFilter) -> Result<()> {
     let file = File::open(path)?;
     let mut reader = BufReader::new(file);
     reader.seek(SeekFrom::End(0))?;
-    let mut line = String::new();
+    let mut pending: Vec<u8> = Vec::new();
     loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
+        if reader.read_until(b'\n', &mut pending)? == 0 {
             std::thread::sleep(Duration::from_millis(300));
-        } else if filter.keep(&line) {
+            continue;
+        }
+        // Wait for the writer to finish a partial line so filters see whole records.
+        if pending.last() != Some(&b'\n') {
+            continue;
+        }
+        let line = String::from_utf8_lossy(&pending).into_owned();
+        pending.clear();
+        if filter.keep(&line) {
             print!("{line}");
             std::io::stdout().flush()?;
         }
@@ -495,5 +505,19 @@ fn age_label(modified: std::time::SystemTime) -> String {
         chrono::DateTime::<Local>::from(modified)
             .format("%Y-%m-%d")
             .to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_logs_with_invalid_utf8_still_tail() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("agent.log");
+        fs::write(&path, b"first\nbad \xff byte\nlast\n").unwrap();
+        let lines = read_last_n_lines(&path, 2).unwrap();
+        assert_eq!(lines, ["bad \u{fffd} byte\n", "last\n"]);
     }
 }
