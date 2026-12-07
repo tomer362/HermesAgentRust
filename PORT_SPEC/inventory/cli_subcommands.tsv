@@ -174,11 +174,11 @@ cli:moa list	cli_subcommand	hermes_cli/subcommands/moa.py	none		upstream hermes_
 cli:model	cli_subcommand	hermes_cli/subcommands/model.py	none		upstream hermes_cli/subcommands/model.py; needs providers registry/catalog
 cli:monitoring	cli_subcommand	hermes_cli/subcommands/monitoring.py	none		upstream hermes_cli/subcommands/monitoring.py; needs agent runtime/CLI infra
 cli:monitoring status	cli_subcommand	hermes_cli/subcommands/monitoring.py	none		upstream hermes_cli/subcommands/monitoring.py; needs agent runtime/CLI infra
-cli:pairing	cli_subcommand	hermes_cli/subcommands/pairing.py	none		upstream hermes_cli/subcommands/pairing.py; needs gateway authz
-cli:pairing approve	cli_subcommand	hermes_cli/subcommands/pairing.py	none		upstream hermes_cli/subcommands/pairing.py; needs gateway authz
-cli:pairing clear-pending	cli_subcommand	hermes_cli/subcommands/pairing.py	none		upstream hermes_cli/subcommands/pairing.py; needs gateway authz
-cli:pairing list	cli_subcommand	hermes_cli/subcommands/pairing.py	none		upstream hermes_cli/subcommands/pairing.py; needs gateway authz
-cli:pairing revoke	cli_subcommand	hermes_cli/subcommands/pairing.py	none		upstream hermes_cli/subcommands/pairing.py; needs gateway authz
+cli:pairing	cli_subcommand	hermes_cli/subcommands/pairing.py	partial	crates/cli/src/pairing_cmd.rs; crates/gateway/src/pairing.rs	upstream hermes_cli/subcommands/pairing.py; no cross-process lock or allowlist mirroring
+cli:pairing approve	cli_subcommand	hermes_cli/subcommands/pairing.py	partial	crates/cli/src/pairing_cmd.rs; crates/gateway/src/pairing.rs	upstream hermes_cli/subcommands/pairing.py; no cross-process lock or allowlist mirroring
+cli:pairing clear-pending	cli_subcommand	hermes_cli/subcommands/pairing.py	partial	crates/cli/src/pairing_cmd.rs; crates/gateway/src/pairing.rs	upstream hermes_cli/subcommands/pairing.py; no cross-process lock or allowlist mirroring
+cli:pairing list	cli_subcommand	hermes_cli/subcommands/pairing.py	partial	crates/cli/src/pairing_cmd.rs; crates/gateway/src/pairing.rs	upstream hermes_cli/subcommands/pairing.py; no cross-process lock or allowlist mirroring
+cli:pairing revoke	cli_subcommand	hermes_cli/subcommands/pairing.py	partial	crates/cli/src/pairing_cmd.rs; crates/gateway/src/pairing.rs	upstream hermes_cli/subcommands/pairing.py; no cross-process lock or allowlist mirroring
 cli:pause	cli_subcommand	hermes_cli/subcommands/pause.py	none		upstream hermes_cli/subcommands/pause.py; needs agent runtime/CLI infra
 cli:peer	cli_subcommand	hermes_cli/subcommands/peer.py	none		upstream hermes_cli/subcommands/peer.py; needs gateway
 cli:peer add	cli_subcommand	hermes_cli/subcommands/peer.py	none		upstream hermes_cli/subcommands/peer.py; needs gateway

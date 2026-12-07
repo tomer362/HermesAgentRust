@@ -436,6 +436,17 @@ upstream tool, command, route and key with its port status.
   - [x] Port server-side tool execution for gateway chat turns, with the
     profile model-call budget and `hermes.tool.progress` SSE events.
   - [x] Port gateway chat idempotency keys and `X-Hermes-Session-Key`.
+  - [x] Port the inbound messaging router (`crates/gateway/src/router.rs`): upstream session keys,
+    allowlist/pairing authorization, unauthorized-DM `pair`/`ignore`/`decline`, a persisted
+    key → session route with `/new` and `/reset`, one turn per session with `busy_input_mode`
+    interrupt (default) or queue and the debounced busy acknowledgement, and chunked replies.
+    Interrupted tool batches are closed before the next turn (`settle_interrupted_tools`).
+    Open: steer into a running turn, other gateway slash commands, idle/daily session resets,
+    upstream's `sessions.json`, approval prompts on messaging platforms, reply/media context,
+    home-channel owner notices, bot loop guard and `*_ALLOW_BOTS`, the durable admission FIFO.
+  - [x] Port the DM pairing store and `hermes pairing list|approve|revoke|clear-pending`
+    (upstream files and limits). Open: the cross-process file lock, legacy `pairing/` migration,
+    allowlist mirroring on approve/revoke, WhatsApp alias matching.
 - [ ] **Plugins, skills, and integrations.** Port bundled tools and plugins,
   media, execution backends, MCP, skills, and discovery catalogs. Verify
   permission and lifecycle behavior and the opt-in external Python bridge.

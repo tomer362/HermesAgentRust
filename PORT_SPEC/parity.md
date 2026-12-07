@@ -2816,3 +2816,59 @@ Source: `agent/background_review.py`, `agent/review_signals.py`, `agent/agent_in
   scanned (only introduced findings block) and the scan runs again when the staged record is approved.
 - Gaps: see the TODO item (`max_input_tokens`, `extra_tools`, reasoning effort, idle deferral and preempt
   requeue, curator pin/lock/ownership guards, `/refine`, notification modes).
+
+## Inbound gateway router
+
+Source: `gateway/session.py` (`build_session_key`, `_session_key_namespace`), `gateway/authz_mixin.py`
+(`_is_user_authorized`, `_get_unauthorized_dm_behavior`), `gateway/run_inbound.py` (admission,
+`_hm_offer_pairing_code`, `_hm_send_unauthorized_decline`), `gateway/run_inbound_unauthorized.py`,
+`gateway/run_busy.py` (busy acknowledgement), `gateway/slash_commands_session.py` (`/new`, `/reset`),
+`gateway/config.py` / `config_loader.py` (top-level and `gateway:` keys, platform blocks),
+`session_rules/session_ids.py`, `locales/en.yaml`. Tests: `router::tests`, `authz::tests`,
+`session_key::tests`, `settings::tests`, `routes::tests`, `crates/runtime/tests/interrupted_tools.rs`.
+
+- Session keys: `agent:main` / `agent:<profile>` / `agent:main~` namespaces; DMs per chat id (sender
+  fallback, thread after the chat); groups add the sender when `group_sessions_per_user` (default on)
+  except inside a thread unless `thread_sessions_per_user`; the Slack scope precedes the chat id.
+- Authorization order: `{PLATFORM}_ALLOW_ALL_USERS`, paired users, then the union of
+  `{PLATFORM}_ALLOWED_USERS`, the Telegram group user list (groups only) and `GATEWAY_ALLOWED_USERS`
+  (`*` allowed, comma lists or JSON list literals); a group chat id in `TELEGRAM_GROUP_ALLOWED_CHATS`
+  admits the chat; with no list at all `GATEWAY_ALLOW_ALL_USERS` decides; default deny. A message with
+  no sender id or from a bot is refused.
+- Unauthorized DMs: per-platform `unauthorized_dm_behavior`, email → ignore, a non-default global
+  choice, `dm_policy` (pairing/allowlist/disabled), then a configured allowlist → ignore (for Telegram
+  its own and group lists count too), else pair. Pair sends upstream's code text with the `-p <profile>`
+  hint, rate-limited per sender (a refusal is also rate-limited); decline sends the configured or default
+  text once per sender per 24 h, stamping before sending; ignore logs the owner hint. Groups never pair.
+- Routing: `sessions/gateway_routes.json` maps each key to a `%Y%m%d_%H%M%S_<8 hex>` session (this
+  port's own file). `/new` and `/reset` (configurable `reset_triggers`, `@bot` suffix stripped) stop the
+  running turn, drop queued messages and reply "✨ Session reset! Starting fresh." or "✨ New session
+  started!" (no session info or tip line).
+- Busy sessions: `display.busy_input_mode` or `HERMES_GATEWAY_BUSY_INPUT_MODE`; `interrupt` (default)
+  cancels the running turn and runs the new message next, `queue` waits (`steer` is served as queue).
+  The acknowledgement is upstream's interrupting/queued text with the "N min elapsed" detail, at most
+  every 30 s per session; iteration and running-tool details and the onboarding hint are not sent.
+  Messages run in arrival order. The interrupted turn's dangling tool calls are closed with an error
+  result (effect `unknown` when the call had started) so the next turn can run.
+- Turns: the profile's model and `platform_toolsets.<platform>` (bundle `hermes-<platform>`), the stored
+  session, the typing indicator refreshed every 4 s, and the reply sent to the message's chat (thread in
+  metadata) chunked to the platform limit, only the first chunk replying to the message. A failed turn
+  answers "Sorry, I encountered an error."; an interrupted one answers nothing.
+
+## DM pairing
+
+Source: `gateway/pairing.py`, `hermes_cli/pairing.py`. Tests: `pairing::tests`, `crates/cli/tests/pairing_cli.rs`.
+
+- Store under `<profile>/platforms/pairing/`: `{platform}-pending.json` (random 16-hex request id →
+  salted SHA-256 hash, salt, user, name, `created_at`), `{platform}-approved.json`, `_rate_limits.json`,
+  `_declined.json`, written atomically with mode 0600.
+- Codes: 8 characters from `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`, 1 h lifetime, one request per sender per
+  10 min, 3 pending per platform; 5 consecutive failed approvals lock the platform for 1 h (a valid code
+  is refused too) and a success resets the streak. Approval ignores whitespace and case; request ids
+  approve without the code and neither count toward nor are gated by the lockout. Revoke also drops the
+  user's outstanding codes (an unreadable pending file is reset).
+- CLI: `hermes pairing list|approve|revoke|clear-pending` with upstream's tables and messages, including
+  the lockout notice.
+- Gaps: cross-process file lock, legacy `pairing/` directory merge, mirroring grants into a configured
+  `*_ALLOWED_USERS`, WhatsApp aliases.
+

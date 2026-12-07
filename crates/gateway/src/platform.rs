@@ -1,9 +1,9 @@
 //! Platform abstraction modelled on upstream `gateway/platforms/base.py`
 //! (`BasePlatformAdapter`, `MessageEvent`, `SessionSource`, `SendResult`).
 //!
-//! This is a contract only: no network transport implements it yet, and outbound delivery
-//! stays disabled. Upstream's media caching, proxy handling, retry loops and streaming
-//! consumers are not ported here.
+//! Platforms deliver inbound messages through [`Platform::listen`] to the router
+//! (`crate::router`), which replies through [`Platform::send`]. Upstream's media caching, proxy
+//! handling, retry loops and streaming consumers are not ported here.
 
 use std::collections::BTreeMap;
 
@@ -45,6 +45,18 @@ pub enum ChatType {
     Group,
     Channel,
     Thread,
+}
+
+impl ChatType {
+    /// Upstream's `chat_type` string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dm => "dm",
+            Self::Group => "group",
+            Self::Channel => "channel",
+            Self::Thread => "thread",
+        }
+    }
 }
 
 /// Where a message came from: routes the reply and namespaces the session
@@ -195,15 +207,38 @@ pub struct PlatformCapabilities {
     pub supports_threads: bool,
     pub supports_media: bool,
     pub supports_draft_streaming: bool,
-    /// Per-message length cap in characters (upstream measures UTF-16 on some platforms;
-    /// that distinction is not modelled yet). `None` means unbounded.
+    /// Per-message length cap in [`Self::length_unit`]s. `None` means unbounded.
     pub max_message_length: Option<usize>,
+    pub length_unit: LengthUnit,
 }
+
+/// How a platform counts message length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LengthUnit {
+    #[default]
+    Chars,
+    /// UTF-16 code units (Telegram).
+    Utf16,
+}
+
+impl LengthUnit {
+    pub fn measure(self, text: &str) -> usize {
+        match self {
+            Self::Chars => text.chars().count(),
+            Self::Utf16 => text.encode_utf16().count(),
+        }
+    }
+}
+
+/// Where a platform's listener hands inbound messages to the gateway router.
+pub type InboundSender = tokio::sync::mpsc::Sender<MessageEvent>;
 
 /// Per-platform settings from `gateway.platforms.<name>` (upstream `PlatformConfig`).
 #[derive(Debug, Clone, Default)]
 pub struct PlatformConfig {
     pub enabled: bool,
+    /// Whether some config block set `enabled` (upstream `_enabled_explicit`).
+    pub enabled_explicit: bool,
     pub extra: BTreeMap<String, Value>,
 }
 
@@ -223,6 +258,17 @@ pub trait Platform: Send + Sync {
     async fn connect(&self) -> anyhow::Result<bool>;
 
     async fn disconnect(&self) -> anyhow::Result<()>;
+
+    /// Receive messages until `shutdown` fires, handing each to `inbound`. Platforms without
+    /// an inbound transport (the API server) just wait.
+    async fn listen(
+        &self,
+        _inbound: InboundSender,
+        shutdown: tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<()> {
+        shutdown.cancelled().await;
+        Ok(())
+    }
 
     /// Send `content` (markdown) to a chat. Callers chunk with [`split_message`] first.
     async fn send(

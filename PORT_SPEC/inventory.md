@@ -98,8 +98,10 @@ storage limits and user copy: **none**.
 | --- | --- |
 | OpenAI-compatible API server: chat, sessions, idempotency, tools | partial |
 | API server runs, response store, profile prefix, cron routes, memory sessions, room dispatch | none |
-| Inbound router, busy/queue, goals, auto-resume, heartbeat, idle exit, restart, drain, housekeeping (`run*.py`, 1M+ chars) | none |
-| Authorization, pairing, owner identity, approval actor, access policy | none |
+| Inbound router, busy/queue (interrupt, queue), session keys and routes, `/new` | partial |
+| Goals, auto-resume, heartbeat, idle exit, restart, drain, housekeeping (`run*.py`, 1M+ chars) | none |
+| Authorization (allowlists), DM pairing | partial |
+| Owner identity, approval actor, access policy | none |
 | Delivery, delivery ledger, outbound, mirror, response filters, chunking, media fetch/policy/cache | none |
 | Platforms: telegram, discord, slack, whatsapp(+cloud), signal, matrix, mattermost, teams, google_chat, email, sms, irc, line, ntfy, simplex, bluebubbles, buzz, photon, raft, a2a | none |
 | Webhooks (ingress, coalesce, filters, MCP events), MS Graph | none |
@@ -115,11 +117,11 @@ quota/unreachable ladders, scripts/skills/toolsets in jobs, cron providers
 ### CLI (`hermes_cli/`, ~350k, `cli.py`)
 
 Ported subcommands: chat, transcript, compaction, import, sessions, approvals,
-profile, gateway, cron, mcp, skills. **None**: acp, auth/login/logout, backup,
+profile, gateway, cron, mcp, skills, pairing. **None**: acp, auth/login/logout, backup,
 browser, bundles, checkpoints, clipboard, codex_runtime, completion,
 computer_use, config, connectors, console, curator, dashboard, debug, doctor,
 dump, egress, fallback, gui, hooks, insights, journey, logs, memory, migrate,
-moa, model, monitoring, pairing, pause, peer, pets, plugins, prompt_size,
+moa, model, monitoring, pause, peer, pets, plugins, prompt_size,
 secrets, security, setup, skin, slack, status, tools, uninstall, update, usage,
 vault, verify, webapp, webhook, whatsapp, worktree.
 
@@ -256,7 +258,7 @@ items within a tier are independent. Crate names are from the Redesign table.
 29. Scheduler daemon, delivery, quota/unreachable ladders, jobs with scripts/skills/toolsets (`hermes cron` 15 rows; blocked on `platforms` for delivery).
 
 ### `gateway` and `platforms`
-30. Inbound router, session keys, authz/pairing, busy/queue (blocked on tier 0 item 5).
+30. Inbound router, session keys, authz/pairing, busy/queue: partial (steer, other slash commands, resets, owner notices open).
 31. Delivery ledger, chunking, media fetch/cache.
 32. API server remainder: runs store, profile prefix, cron routes (374 gateway routes; 12 partial).
 33. First transports via the trait: telegram, discord, slack, then whatsapp, signal, matrix, email, sms.

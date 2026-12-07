@@ -395,6 +395,51 @@ pub fn steer_message(text: &str) -> String {
     format!("{STEER_MARKER_OPEN}\n{text}\n{STEER_MARKER_CLOSE}")
 }
 
+/// Close the tool calls a cancelled turn left unanswered, so the session can take new input.
+///
+/// Each unanswered call gets an error result carrying `note`. A call whose external effect had
+/// started (its checkpoint is set) is closed with an unknown effect disposition, since the
+/// effect may have happened; the others are closed as having had no effect. Returns how many
+/// calls were closed.
+pub async fn settle_interrupted_tools(
+    session: &mut impl Session,
+    note: &str,
+) -> Result<usize, TurnError> {
+    let transcript = session.load().await.map_err(adapter("load session"))?;
+    let last_user = transcript
+        .iter()
+        .rposition(|message| matches!(message, Message::User { .. }));
+    let tail = last_user.map_or(&transcript[..], |index| &transcript[index + 1..]);
+    let pending = pending_tools(tail)?;
+    if pending.is_empty() {
+        return Ok(0);
+    }
+    let started = session
+        .started_tool()
+        .await
+        .map_err(adapter("load tool checkpoint"))?;
+    let content = serde_json::json!({ "error": note }).to_string();
+    for call in &pending {
+        let was_started = started.as_deref() == Some(call.id.as_str());
+        let result = Message::Tool {
+            tool_call_id: call.id.clone(),
+            content: content.clone(),
+            effect_disposition: Some(if was_started {
+                EffectDisposition::Unknown
+            } else {
+                EffectDisposition::None
+            }),
+        };
+        if was_started {
+            session.finish_tool(&result).await
+        } else {
+            session.append(std::slice::from_ref(&result)).await
+        }
+        .map_err(adapter("save interrupted tool result"))?;
+    }
+    Ok(pending.len())
+}
+
 pub async fn run_turn(
     session: &mut impl Session,
     model: &mut impl Model,

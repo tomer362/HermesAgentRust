@@ -327,6 +327,7 @@ async fn chat_completions(
             session_id,
             Some(stream),
             &turn,
+            API_SERVER_PLATFORM,
         )
         .await
         {
@@ -706,19 +707,19 @@ type CallLog = Arc<Mutex<HashMap<String, ToolCall>>>;
 /// Tool results by call ID, shared with the run stream for `tool.completed` previews.
 type ResultLog = Arc<Mutex<HashMap<String, String>>>;
 
-/// The platform toolsets for `api_server` that this port implements. Upstream resolves
-/// `platform_toolsets.api_server` and falls back to `hermes-api-server`.
-fn gateway_tools(profile_root: &Path, source: &str) -> Result<Tools> {
-    let selected =
-        platform_toolsets(source, "api_server").context("read selected profile toolsets")?;
+const API_SERVER_PLATFORM: &str = "api_server";
+
+/// The platform toolsets this port implements for `platform`. Upstream resolves
+/// `platform_toolsets.<platform>` and falls back to the platform's `hermes-<platform>` bundle.
+fn gateway_tools(profile_root: &Path, source: &str, platform: &str) -> Result<Tools> {
+    let selected = platform_toolsets(source, platform).context("read selected profile toolsets")?;
+    let bundle = format!("hermes-{}", platform.replace('_', "-"));
     let enabled = |name: &str| {
         selected.as_ref().is_none_or(|names| {
             names.iter().any(|candidate| {
                 candidate == name
-                    || matches!(
-                        candidate.as_str(),
-                        "hermes-api-server" | "hermes" | "hermes-cli"
-                    )
+                    || *candidate == bundle
+                    || matches!(candidate.as_str(), "hermes" | "hermes-cli")
             })
         })
     };
@@ -850,6 +851,7 @@ async fn prepare_gateway_turn(
     requested_session: RequestedSession,
     stream: Option<StreamSetup>,
     turn: &ChatTurn,
+    platform: &str,
 ) -> Result<PreparedGatewayTurn> {
     let streaming = stream.is_some();
     let config = ModelConfig::parse(&profiles::read_config(profile_root)?)
@@ -867,7 +869,11 @@ async fn prepare_gateway_turn(
         .or_else(|| custom.as_ref().and_then(|route| route.model.clone()))
         .context("model.default is required for the gateway")?;
     let served_model = model_name.clone();
-    let tools = gateway_tools(profile_root, &profiles::read_config(profile_root)?)?;
+    let tools = gateway_tools(
+        profile_root,
+        &profiles::read_config(profile_root)?,
+        platform,
+    )?;
     let definitions = tools.definitions()?;
     let max_model_calls = config.max_turns.unwrap_or(usize::MAX);
     let mode = match &custom {
@@ -1058,6 +1064,7 @@ async fn run_gateway_turn(
         requested_session,
         None,
         turn,
+        API_SERVER_PLATFORM,
     )
     .await?;
     let (sender, mut receiver) = mpsc::channel(16);
@@ -1087,6 +1094,73 @@ async fn run_gateway_turn(
     let outcome = outcome.context("run gateway model turn")?;
     prepared.review_after_turn().await;
     Ok((prepared.session_id, outcome.response, usage))
+}
+
+/// Result text stored for a tool call a newer message interrupted.
+const INTERRUPTED_TOOL_NOTE: &str =
+    "Interrupted: the user sent a new message before this tool call finished.";
+
+/// Runs messaging-platform turns on the profile's agent: the platform's toolsets, the routed
+/// stored session, and the gateway's background processes and reviewers.
+pub struct AgentTurnRunner {
+    profile_root: PathBuf,
+    processes: Arc<hermes_tools::terminal::background::Registry>,
+    reviews: Arc<GatewayReviews>,
+}
+
+impl AgentTurnRunner {
+    pub fn new(profile_root: PathBuf) -> Self {
+        Self {
+            profile_root,
+            processes: Arc::default(),
+            reviews: Arc::default(),
+        }
+    }
+}
+
+#[async_trait]
+impl crate::router::TurnRunner for AgentTurnRunner {
+    async fn run(&self, request: crate::router::TurnRequest) -> Result<String> {
+        let turn = ChatTurn {
+            system_prompt: None,
+            history: Vec::new(),
+            user_message: request.text.clone(),
+            first_user: request.text,
+        };
+        let mut prepared = prepare_gateway_turn(
+            &self.profile_root,
+            &self.processes,
+            &self.reviews,
+            RequestedSession::Named(request.session_id),
+            None,
+            &turn,
+            request.platform.as_str(),
+        )
+        .await?;
+        // A turn this session's previous message started may have been interrupted mid-batch.
+        hermes_runtime::settle_interrupted_tools(&mut prepared.session, INTERRUPTED_TOOL_NOTE)
+            .await
+            .context("close interrupted tool calls")?;
+        let (sender, mut receiver) = mpsc::channel(16);
+        let outcome = run_turn(
+            &mut prepared.session,
+            &mut prepared.model,
+            &prepared.tools,
+            TurnInput::New(turn.user_message.clone()),
+            sender,
+            request.cancel,
+            TurnLimits {
+                max_model_calls: prepared.max_model_calls,
+                timeout: TURN_TIMEOUT,
+                compaction: Some(prepared.compaction.clone()),
+            },
+        );
+        let drain = async { while receiver.recv().await.is_some() {} };
+        let (outcome, ()) = tokio::join!(outcome, drain);
+        let outcome = outcome.context("run gateway model turn")?;
+        prepared.review_after_turn().await;
+        Ok(outcome.response)
+    }
 }
 
 fn merge_usage(current: TokenUsage, next: TokenUsage) -> TokenUsage {

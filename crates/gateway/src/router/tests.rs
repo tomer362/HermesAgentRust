@@ -1,0 +1,339 @@
+use std::sync::Mutex as StdMutex;
+
+use serde_json::Value;
+use tokio::sync::Notify;
+
+use super::*;
+use crate::platform::{PlatformCapabilities, SendResult};
+
+#[derive(Debug, Clone, PartialEq)]
+struct Sent {
+    chat_id: String,
+    text: String,
+    reply_to: Option<String>,
+}
+
+#[derive(Default)]
+struct StubPlatform {
+    sent: StdMutex<Vec<Sent>>,
+    limit: Option<usize>,
+}
+
+impl StubPlatform {
+    fn texts(&self) -> Vec<String> {
+        self.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|sent| sent.text.clone())
+            .collect()
+    }
+}
+
+#[async_trait]
+impl Platform for StubPlatform {
+    fn id(&self) -> PlatformId {
+        PlatformId::new("telegram")
+    }
+    fn capabilities(&self) -> PlatformCapabilities {
+        PlatformCapabilities {
+            max_message_length: self.limit,
+            ..PlatformCapabilities::default()
+        }
+    }
+    async fn connect(&self) -> Result<bool> {
+        Ok(true)
+    }
+    async fn disconnect(&self) -> Result<()> {
+        Ok(())
+    }
+    async fn send(
+        &self,
+        chat_id: &str,
+        content: &str,
+        reply_to: Option<&str>,
+        _: Option<&Value>,
+    ) -> SendResult {
+        self.sent.lock().unwrap().push(Sent {
+            chat_id: chat_id.to_owned(),
+            text: content.to_owned(),
+            reply_to: reply_to.map(str::to_owned),
+        });
+        SendResult::ok(Some("1".into()))
+    }
+}
+
+#[derive(Default)]
+struct StubRunner {
+    seen: StdMutex<Vec<(String, String)>>,
+    release: Notify,
+    started: Notify,
+}
+
+#[async_trait]
+impl TurnRunner for StubRunner {
+    async fn run(&self, request: TurnRequest) -> Result<String> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((request.session_id.to_string(), request.text.clone()));
+        if request.text.starts_with("slow") {
+            self.started.notify_one();
+            tokio::select! {
+                () = request.cancel.cancelled() => anyhow::bail!("cancelled"),
+                () = self.release.notified() => {}
+            }
+        }
+        if request.text == "boom" {
+            anyhow::bail!("model unavailable");
+        }
+        Ok(format!("echo: {}", request.text))
+    }
+}
+
+struct Harness {
+    _dir: tempfile::TempDir,
+    router: Arc<GatewayRouter>,
+    platform: Arc<StubPlatform>,
+    runner: Arc<StubRunner>,
+    pairing: PairingStore,
+}
+
+fn harness_with(settings: GatewaySettings, env: &[(&str, &str)], limit: Option<usize>) -> Harness {
+    let dir = tempfile::tempdir().unwrap();
+    let pairing = PairingStore::open(dir.path(), None).unwrap();
+    let routes = RouteIndex::open(dir.path()).unwrap();
+    let runner = Arc::new(StubRunner::default());
+    let platform = Arc::new(StubPlatform {
+        limit,
+        ..StubPlatform::default()
+    });
+    let vars: HashMap<String, String> = env
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect();
+    let mut router = GatewayRouter::new(
+        settings,
+        None,
+        Some(pairing.clone()),
+        routes,
+        runner.clone(),
+        Arc::new(move |name| vars.get(name).cloned()),
+    );
+    let names = AuthzNames {
+        allowlist_suppresses_pairing: true,
+        ..AuthzNames::for_platform("telegram")
+    };
+    router.add_platform(platform.clone(), names);
+    Harness {
+        _dir: dir,
+        router: Arc::new(router),
+        platform,
+        runner,
+        pairing,
+    }
+}
+
+fn harness(env: &[(&str, &str)]) -> Harness {
+    harness_with(GatewaySettings::default(), env, None)
+}
+
+fn dm(user: &str, text: &str) -> MessageEvent {
+    let mut source = SessionSource::new(PlatformId::new("telegram"), user);
+    source.user_id = Some(user.to_owned());
+    let mut event = MessageEvent::text(source, text);
+    event.message_id = Some(format!("m-{text}"));
+    event
+}
+
+#[test]
+fn commands_parse_like_upstream() {
+    assert_eq!(
+        parse_command("/NEW@hermes_bot  title "),
+        Some(("/new".into(), "title".into()))
+    );
+    assert_eq!(parse_command("hello"), None);
+    assert_eq!(parse_command("/"), None);
+}
+
+#[tokio::test]
+async fn an_allowed_dm_runs_a_turn_and_replies_to_the_message() {
+    let h = harness(&[("TELEGRAM_ALLOWED_USERS", "1")]);
+    h.router.handle(dm("1", "hi")).await;
+    h.router.wait_idle().await;
+    let sent = h.platform.sent.lock().unwrap().clone();
+    assert_eq!(
+        sent,
+        vec![Sent {
+            chat_id: "1".into(),
+            text: "echo: hi".into(),
+            reply_to: Some("m-hi".into()),
+        }]
+    );
+    // The same chat keeps its session.
+    h.router.handle(dm("1", "again")).await;
+    h.router.wait_idle().await;
+    let seen = h.runner.seen.lock().unwrap().clone();
+    assert_eq!(seen[0].0, seen[1].0);
+    assert!(!h.router.is_busy("agent:main:telegram:dm:1"));
+}
+
+#[tokio::test]
+async fn long_replies_are_chunked_and_only_the_first_chunk_replies() {
+    let h = harness_with(
+        GatewaySettings::default(),
+        &[("TELEGRAM_ALLOWED_USERS", "1")],
+        Some(40),
+    );
+    let long = "word ".repeat(30);
+    h.router.handle(dm("1", long.trim())).await;
+    h.router.wait_idle().await;
+    let sent = h.platform.sent.lock().unwrap().clone();
+    assert!(sent.len() > 1);
+    assert!(sent.iter().all(|sent| sent.text.chars().count() <= 40));
+    assert_eq!(
+        sent[0].reply_to.as_deref(),
+        Some(&*format!("m-{}", long.trim()))
+    );
+    assert!(sent[1..].iter().all(|sent| sent.reply_to.is_none()));
+}
+
+#[tokio::test]
+async fn unknown_dms_get_one_pairing_code_and_work_after_approval() {
+    let h = harness(&[]);
+    h.router.handle(dm("9", "hello")).await;
+    h.router.handle(dm("9", "hello?")).await;
+    h.router.wait_idle().await;
+    let texts = h.platform.texts();
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("Your pairing code: `"));
+    assert!(h.runner.seen.lock().unwrap().is_empty());
+    let code = texts[0]
+        .split("pairing code: `")
+        .nth(1)
+        .and_then(|rest| rest.split('`').next())
+        .unwrap()
+        .to_owned();
+    h.pairing.approve_code("telegram", &code).unwrap().unwrap();
+    h.router.handle(dm("9", "now")).await;
+    h.router.wait_idle().await;
+    assert_eq!(h.platform.texts().last().unwrap(), "echo: now");
+}
+
+#[tokio::test]
+async fn an_allowlist_silences_strangers_and_groups_never_pair() {
+    let h = harness(&[("TELEGRAM_ALLOWED_USERS", "1")]);
+    h.router.handle(dm("2", "hello")).await;
+    let mut group = dm("3", "hello");
+    group.source.chat_type = ChatType::Group;
+    group.source.chat_id = "-100".into();
+    let open = harness(&[]);
+    open.router.handle(group).await;
+    h.router.wait_idle().await;
+    assert!(h.platform.texts().is_empty());
+    assert!(open.platform.texts().is_empty());
+}
+
+#[tokio::test]
+async fn decline_replies_once_per_sender() {
+    let settings = GatewaySettings {
+        unauthorized_dm_behavior: DmBehavior::Decline,
+        ..GatewaySettings::default()
+    };
+    let h = harness_with(settings, &[], None);
+    h.router.handle(dm("5", "a")).await;
+    h.router.handle(dm("5", "b")).await;
+    assert_eq!(
+        h.platform.texts(),
+        vec![crate::settings::DEFAULT_DECLINE_MESSAGE]
+    );
+}
+
+#[tokio::test]
+async fn new_starts_a_fresh_session() {
+    let h = harness(&[("TELEGRAM_ALLOWED_USERS", "1")]);
+    h.router.handle(dm("1", "/new")).await;
+    h.router.handle(dm("1", "first")).await;
+    h.router.wait_idle().await;
+    h.router.handle(dm("1", "/reset")).await;
+    h.router.handle(dm("1", "second")).await;
+    h.router.wait_idle().await;
+    let texts = h.platform.texts();
+    assert_eq!(
+        texts,
+        vec![
+            RESET_NEW_REPLY,
+            "echo: first",
+            RESET_EXISTING_REPLY,
+            "echo: second"
+        ]
+    );
+    let seen = h.runner.seen.lock().unwrap().clone();
+    assert_ne!(seen[0].0, seen[1].0);
+}
+
+#[tokio::test]
+async fn a_busy_session_is_interrupted_by_a_new_message() {
+    let h = harness(&[("TELEGRAM_ALLOWED_USERS", "1")]);
+    h.router.handle(dm("1", "slow task")).await;
+    h.runner.started.notified().await;
+    h.router.handle(dm("1", "actually this")).await;
+    h.router.handle(dm("1", "and this")).await;
+    h.router.wait_idle().await;
+    let texts = h.platform.texts();
+    assert_eq!(
+        texts,
+        vec![
+            "⚡ Interrupting current task. I'll respond to your message shortly.".to_owned(),
+            "echo: actually this".to_owned(),
+            "echo: and this".to_owned(),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn queue_mode_waits_for_the_running_turn() {
+    let settings = GatewaySettings {
+        busy_input_mode: BusyMode::Queue,
+        ..GatewaySettings::default()
+    };
+    let h = harness_with(settings, &[("TELEGRAM_ALLOWED_USERS", "1")], None);
+    h.router.handle(dm("1", "slow task")).await;
+    h.runner.started.notified().await;
+    h.router.handle(dm("1", "next")).await;
+    h.runner.release.notify_one();
+    h.router.wait_idle().await;
+    assert_eq!(
+        h.platform.texts(),
+        vec![
+            "⏳ Queued for the next turn. I'll respond once the current task finishes.".to_owned(),
+            "echo: slow task".to_owned(),
+            "echo: next".to_owned(),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn failed_turns_report_a_generic_error_and_new_cancels_a_running_turn() {
+    let h = harness(&[("TELEGRAM_ALLOWED_USERS", "1")]);
+    h.router.handle(dm("1", "boom")).await;
+    h.router.wait_idle().await;
+    assert_eq!(h.platform.texts(), vec![TURN_ERROR_REPLY]);
+    h.router.handle(dm("1", "slow task")).await;
+    h.runner.started.notified().await;
+    h.router.handle(dm("1", "/new")).await;
+    h.router.wait_idle().await;
+    assert_eq!(
+        h.platform.texts(),
+        vec![TURN_ERROR_REPLY, RESET_EXISTING_REPLY]
+    );
+}
+
+#[tokio::test]
+async fn run_stops_on_shutdown() {
+    let h = harness(&[]);
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(h.router.clone().run(shutdown.clone()));
+    shutdown.cancel();
+    task.await.unwrap().unwrap();
+}

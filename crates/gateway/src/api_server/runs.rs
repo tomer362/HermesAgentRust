@@ -1329,6 +1329,7 @@ async fn execute(
         session,
         Some(setup),
         &turn,
+        super::API_SERVER_PLATFORM,
     )
     .await
     {

@@ -12,6 +12,7 @@ mod interactive;
 mod logs_cmd;
 mod mcp_list;
 mod memory_cmd;
+mod pairing_cmd;
 mod profiles;
 mod save_transcript;
 mod slash;
@@ -125,6 +126,11 @@ enum Action {
     },
     /// Serve gateway health routes and authenticated model listing.
     Gateway,
+    /// Manage DM pairing: list requests, approve codes, revoke users.
+    Pairing {
+        #[command(subcommand)]
+        action: pairing_cmd::PairingAction,
+    },
     /// Inspect cron jobs stored in the selected Rust profile.
     Cron {
         #[command(subcommand)]
@@ -849,6 +855,11 @@ async fn main() -> Result<()> {
             let profile_root = profiles.select(cli.profile.as_deref())?;
             let profile_name = gateway::selected_profile_name(&profile_root);
             gateway::run(profile_name.as_deref(), profile_root).await?;
+        }
+        Action::Pairing { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            let profile_name = gateway::selected_profile_name(&root);
+            pairing_cmd::run(&root, profile_name.as_deref(), action)?;
         }
         Action::Cron { action } => match action {
             CronAction::Run {
