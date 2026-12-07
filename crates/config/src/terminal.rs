@@ -81,11 +81,11 @@ impl TerminalConfig {
         {
             config.lifetime_seconds = number as u64;
         }
-        if let Some(node) = field(section, "process_wait_auto_notify") {
-            config.process_wait_auto_notify = truthy(node);
+        if let Some(flag) = field(section, "process_wait_auto_notify").and_then(truthy) {
+            config.process_wait_auto_notify = flag;
         }
-        if let Some(node) = field(section, "docker_mount_cwd_to_workspace") {
-            config.docker_mount_cwd_to_workspace = truthy(node);
+        if let Some(flag) = field(section, "docker_mount_cwd_to_workspace").and_then(truthy) {
+            config.docker_mount_cwd_to_workspace = flag;
         }
         if let Some(node) = field(section, "client_env_passthrough")
             && let Some(sequence) = node.as_sequence()
@@ -104,15 +104,17 @@ impl TerminalConfig {
     }
 }
 
-fn truthy(node: &saphyr::Yaml<'_>) -> bool {
+/// A YAML 1.1-style flag; `None` (null, a list, an unknown word) keeps the field's default.
+fn truthy(node: &saphyr::Yaml<'_>) -> Option<bool> {
     match scalar(node) {
-        Some(Scalar::Boolean(value)) => value,
-        Some(Scalar::Integer(value)) => value != 0,
-        Some(Scalar::String(text)) => matches!(
-            text.trim().to_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        ),
-        _ => true,
+        Some(Scalar::Boolean(value)) => Some(value),
+        Some(Scalar::Integer(value)) => Some(value != 0),
+        Some(Scalar::String(text)) => match text.trim().to_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Some(true),
+            "0" | "false" | "no" | "off" => Some(false),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -166,5 +168,35 @@ mod tests {
         assert!(!config.process_wait_auto_notify);
         assert_eq!(config.client_env_passthrough, vec!["A", "B"]);
         assert!(config.docker_mount_cwd_to_workspace);
+    }
+
+    #[test]
+    fn null_or_unknown_flags_keep_their_defaults() {
+        let config = TerminalConfig::parse(
+            "terminal:\n  process_wait_auto_notify: maybe\n  docker_mount_cwd_to_workspace:\n",
+        )
+        .unwrap();
+        assert!(config.process_wait_auto_notify);
+        assert!(!config.docker_mount_cwd_to_workspace);
+    }
+
+    #[test]
+    fn defaults_agree_with_the_typed_schema() {
+        let schema = crate::schema::Config::default().terminal;
+        let config = TerminalConfig::default();
+        assert_eq!(config.backend, schema.backend);
+        assert_eq!(config.timeout as i64, schema.timeout);
+        assert_eq!(config.cwd, schema.cwd);
+        assert_eq!(config.home_mode, schema.home_mode);
+        assert_eq!(config.lifetime_seconds as i64, schema.lifetime_seconds);
+        assert_eq!(
+            config.process_wait_auto_notify,
+            schema.process_wait_auto_notify
+        );
+        assert_eq!(config.client_env_passthrough, schema.client_env_passthrough);
+        assert_eq!(
+            config.docker_mount_cwd_to_workspace,
+            schema.docker_mount_cwd_to_workspace
+        );
     }
 }
