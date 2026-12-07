@@ -29,11 +29,14 @@ fn model_label(config: &Value) -> String {
         .ok()
         .flatten()
         .and_then(Value::as_str)
+        .filter(|model| !model.trim().is_empty())
         .or_else(|| {
+            // Upstream's default `model` is the empty string; a bare string names the model.
             doc::get_path(config, "model")
                 .ok()
                 .flatten()
                 .and_then(Value::as_str)
+                .filter(|model| !model.trim().is_empty())
         })
         .unwrap_or("(not set)")
         .to_owned()
@@ -153,20 +156,19 @@ pub fn run(root: &Path, full: bool, deep: bool) -> Result<()> {
 
         println!();
         println!("◆ Sessions");
-        let stats =
-            hermes_sqlite::session_stats(root).unwrap_or_else(|_| hermes_sqlite::SessionStats {
-                sessions: 0,
-                messages: 0,
-                sources: Vec::new(),
-                database_bytes: 0,
-            });
-        kv("Sessions:", &stats.sessions.to_string());
-        kv("Messages:", &stats.messages.to_string());
-        if stats.database_bytes > 0 {
-            kv(
-                "Database:",
-                &format!("{:.1} MB", stats.database_bytes as f64 / 1024.0 / 1024.0),
-            );
+        match hermes_sqlite::session_stats(root) {
+            Ok(stats) => {
+                kv("Sessions:", &stats.sessions.to_string());
+                kv("Messages:", &stats.messages.to_string());
+                if stats.database_bytes > 0 {
+                    kv(
+                        "Database:",
+                        &format!("{:.1} MB", stats.database_bytes as f64 / 1024.0 / 1024.0),
+                    );
+                }
+            }
+            // A busy store (an open SQLite sidecar) is not an empty one: say why.
+            Err(error) => kv("Sessions:", &format!("unavailable ({error})")),
         }
 
         if deep {
@@ -179,4 +181,19 @@ pub fn run(root: &Path, full: bool, deep: bool) -> Result<()> {
     }
     println!();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_default_model_reads_as_not_set() {
+        let merged = doc::merged_config("").unwrap();
+        assert_eq!(model_label(&merged), "(not set)");
+        let merged = doc::merged_config("model: some-model\n").unwrap();
+        assert_eq!(model_label(&merged), "some-model");
+        let merged = doc::merged_config("model:\n  default: other\n").unwrap();
+        assert_eq!(model_label(&merged), "other");
+    }
 }

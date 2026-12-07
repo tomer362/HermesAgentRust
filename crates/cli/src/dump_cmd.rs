@@ -92,6 +92,7 @@ pub fn run(root: &Path, show_keys: bool) -> Result<()> {
                 .ok()
                 .flatten()
                 .and_then(Value::as_str)
+                .filter(|model| !model.is_empty())
         })
         .unwrap_or("(not set)");
     let provider = doc::get_path(&merged, "model.provider")?
