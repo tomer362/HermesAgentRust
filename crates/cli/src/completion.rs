@@ -329,10 +329,11 @@ mod tests {
         assert!(script.contains("complete -F _hermes_completion hermes"));
     }
 
+    // Windows runners resolve `bash` to the WSL launcher, which has no distribution to run.
+    #[cfg(unix)]
     #[test]
     fn bash_syntax_is_valid() {
         let script = script(Shell::Bash);
-        // Feed the script on stdin: a Windows temp path is not a path bash can open.
         use std::io::Write as _;
         let mut child = std::process::Command::new("bash")
             .arg("-n")
