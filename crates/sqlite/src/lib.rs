@@ -251,7 +251,8 @@ pub fn snapshot_database(source: &Path, destination: &Path) -> Result<(), Adapte
     // Build the snapshot beside the destination and only replace it once VACUUM INTO succeeded, so
     // an existing snapshot survives a failed attempt.
     let staging = tempfile::TempDir::new_in(parent)?;
-    let target = staging.path().join("snapshot.db");
+    // VACUUM INTO opens its target with the connection's NOFOLLOW flag, so resolve symlinks first.
+    let target = staging.path().canonicalize()?.join("snapshot.db");
     let connection = connect_existing(source)?;
     vacuum_into_private(&connection, &target)?;
     drop(connection);
@@ -3966,7 +3967,8 @@ pub fn recover_session_database(
     // offline recovery does. The staged output is renamed into place only after the copy succeeds.
     let before = source_bundle_fingerprint(source)?;
     let temporary = tempfile::TempDir::new_in(parent)?;
-    let copied = temporary.path().join("source.db");
+    let temporary_path = temporary.path().canonicalize()?;
+    let copied = temporary_path.join("source.db");
     fs::copy(source, &copied)?;
     for suffix in ["-wal", "-shm", "-journal"] {
         let sidecar = sqlite_sidecar(source, suffix);
@@ -3980,7 +3982,7 @@ pub fn recover_session_database(
         )
         .into());
     }
-    let staged = temporary.path().join("recovered.db");
+    let staged = temporary_path.join("recovered.db");
     initialize_session_store(&staged)?;
     let mut connection = connect(&staged)?;
     connection.execute(
