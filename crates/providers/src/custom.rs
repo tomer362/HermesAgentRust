@@ -152,6 +152,24 @@ pub fn main_route(
     Some(route(entry, explicit_base_url, None, explicit_mode, None))
 }
 
+/// The credential upstream sends to a no-auth LM Studio server (`auth_constants.py`).
+const LMSTUDIO_NOAUTH_PLACEHOLDER: &str = "dummy-lm-api-key";
+
+/// The endpoint a built-in route uses: the provider's base-URL variable, else its default.
+fn route_base_url(profile: &crate::registry::ProviderProfile) -> String {
+    let url = profile
+        .route_base_url_env
+        .and_then(credentials::secret)
+        .map(|url| url.trim_end_matches('/').to_owned())
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| profile.base_url.to_owned());
+    if profile.name == "lmstudio" {
+        crate::registry::normalize_lmstudio_base_url(&url)
+    } else {
+        url
+    }
+}
+
 /// The route a built-in `--provider` slug or alias selects: the provider's public endpoint and
 /// the key its standard variable resolves to (`OPENROUTER_BASE_URL` overrides the endpoint).
 /// `Ok(None)` when the name is not a built-in; an error when its credential is missing.
@@ -163,19 +181,27 @@ pub fn builtin_route(name: &str) -> Result<Option<Route>, String> {
         return Ok(None);
     };
     let canonical = profile.name;
-    let variable = profile.key_env;
-    let key = credentials::secret(variable)
-        .filter(|key| usable_secret(key))
-        .ok_or_else(|| {
-            format!("No credentials found for provider '{canonical}'. Set {variable}.")
-        })?;
-    let base_url = profile
-        .route_base_url_env
-        .and_then(credentials::secret)
-        .map(|url| url.trim_end_matches('/').to_owned())
-        .filter(|url| !url.is_empty())
-        .unwrap_or_else(|| profile.base_url.to_owned());
-    let mode = ApiMode::infer_from_url(&base_url);
+    let mut variables = vec![profile.key_env];
+    variables.extend(crate::registry::credential_envs(profile).iter().copied());
+    let found = variables
+        .iter()
+        .find_map(|variable| credentials::secret(variable).filter(|key| usable_secret(key)));
+    let key = match found {
+        Some(key) => key,
+        // Upstream `resolve_api_key_provider_credentials`: no-auth LM Studio gets a placeholder.
+        None if !crate::registry::requires_credential(profile) => {
+            LMSTUDIO_NOAUTH_PLACEHOLDER.to_owned()
+        }
+        None => {
+            return Err(format!(
+                "No credentials found for provider '{canonical}'. Set {}.",
+                variables.join(" or ")
+            ));
+        }
+    };
+    let base_url = route_base_url(profile);
+    let mode = crate::registry::declared_api_mode(profile)
+        .unwrap_or_else(|| ApiMode::infer_from_url(&base_url));
     Ok(Some(Route {
         provider: canonical.to_owned(),
         base_url,
@@ -208,15 +234,12 @@ pub fn builtin_route_pooled(
             if !pooled {
                 return Err(error);
             }
-            let base_url = profile
-                .route_base_url_env
-                .and_then(credentials::secret)
-                .map(|url| url.trim_end_matches('/').to_owned())
-                .filter(|url| !url.is_empty())
-                .unwrap_or_else(|| profile.base_url.to_owned());
+            let base_url = route_base_url(profile);
+            let mode = crate::registry::declared_api_mode(profile)
+                .unwrap_or_else(|| ApiMode::infer_from_url(&base_url));
             Ok(Some(Route {
                 provider: profile.name.to_owned(),
-                mode: ApiMode::infer_from_url(&base_url),
+                mode,
                 base_url,
                 model: None,
                 key: String::new(),
@@ -244,7 +267,16 @@ pub fn finish(model: ChatModel, route: &Route) -> Result<ChatModel> {
 
 #[cfg(test)]
 mod tests {
-    use super::usable_secret;
+    use super::{builtin_route, usable_secret};
+
+    #[test]
+    fn lmstudio_route_needs_no_api_key() {
+        let route = builtin_route("lm-studio").unwrap().expect("built-in");
+        assert_eq!(route.provider, "lmstudio");
+        assert!(!route.key.is_empty());
+        assert!(route.base_url.ends_with("/v1"));
+        assert_eq!(route.mode, crate::api_mode::ApiMode::ChatCompletions);
+    }
 
     #[test]
     fn rejects_blank_short_and_placeholder_secrets() {

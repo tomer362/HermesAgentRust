@@ -2,7 +2,7 @@ use crate::registry::ProviderProfile;
 
 pub static PROFILE: ProviderProfile = ProviderProfile {
     name: "anthropic",
-    aliases: &["claude", "claude-code"],
+    aliases: &["claude", "claude-code", "claude-oauth"],
     route_as: None,
     base_url: "https://api.anthropic.com",
     key_env: "ANTHROPIC_API_KEY",
