@@ -62,6 +62,9 @@ fn create_exclusive(file: &Path, record: &Value) -> std::io::Result<()> {
 /// of a live gateway is never replaced; a stale one is removed only after its staleness is
 /// verified, and the exclusive create then decides any race.
 pub fn write(root: &Path, pid: u32) -> Result<()> {
+    // Serialize the whole check-and-replace: without this, two writers that both saw the same
+    // stale file could each remove the other's fresh record and both create one.
+    let _guard = lock_writers(root)?;
     let file = path(root);
     let record = build_record(root, pid);
     for _ in 0..2 {
@@ -83,6 +86,24 @@ pub fn write(root: &Path, pid: u32) -> Result<()> {
         }
     }
     bail!("gateway pid file was recreated by another process")
+}
+
+/// Exclusive `flock` on `<root>/gateway.pid.lock`, released when the returned file drops.
+fn lock_writers(root: &Path) -> Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let handle = options
+        .open(root.join(format!("{PID_FILE}.lock")))
+        .context("open gateway pid lock")?;
+    #[cfg(unix)]
+    rustix::fs::flock(&handle, rustix::fs::FlockOperation::LockExclusive)
+        .context("lock gateway pid file")?;
+    Ok(handle)
 }
 
 /// Read the pid file (`_read_json_file(bare_pid_ok=True)`); `None` when missing, empty, or junk.
@@ -189,6 +210,7 @@ fn is_zombie(pid: u32) -> bool {
 fn ps_field(pid: u32, field: &str) -> Option<String> {
     let output = std::process::Command::new("ps")
         .env("LC_ALL", "C")
+        .env("TZ", "UTC")
         .args(["-o", &format!("{field}="), "-p", &pid.to_string()])
         .output()
         .ok()?;
@@ -213,11 +235,9 @@ pub fn process_start_time(pid: u32) -> Option<i64> {
     {
         // Birth time in centiseconds, like upstream's psutil path (second resolution here, well
         // inside the 2 s drift tolerance).
-        use chrono::TimeZone;
         let started = ps_field(pid, "lstart")?;
         let naive = chrono::NaiveDateTime::parse_from_str(&started, "%a %b %e %H:%M:%S %Y").ok()?;
-        let local = chrono::Local.from_local_datetime(&naive).earliest()?;
-        Some(local.timestamp() * 100)
+        Some(naive.and_utc().timestamp() * 100)
     }
     #[cfg(not(unix))]
     {
@@ -366,5 +386,49 @@ mod tests {
         fs::write(path(root), format!("{{\"pid\": {dead}}}")).unwrap();
         write(root, std::process::id()).unwrap();
         assert_eq!(read(root).unwrap().pid, std::process::id());
+    }
+
+    #[test]
+    fn racing_writers_over_a_stale_file_produce_exactly_one_winner() {
+        let temporary = TempDir::new().unwrap();
+        let root = temporary.path().to_path_buf();
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        // Both contenders must be live processes, or the loser's record would count as stale.
+        let mut sleeper = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let contenders = [std::process::id(), sleeper.id()];
+        let wins: usize = (0..10)
+            .map(|_| {
+                fs::write(path(&root), format!("{{\"pid\": {dead}}}")).unwrap();
+                let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+                let handles: Vec<_> = contenders
+                    .into_iter()
+                    .map(|pid| {
+                        let root = root.clone();
+                        let barrier = barrier.clone();
+                        std::thread::spawn(move || {
+                            barrier.wait();
+                            write(&root, pid).is_ok()
+                        })
+                    })
+                    .collect();
+                let ok = handles
+                    .into_iter()
+                    .filter(|_| true)
+                    .map(|handle| handle.join().unwrap())
+                    .filter(|ok| *ok)
+                    .count();
+                remove(&root);
+                ok
+            })
+            .inspect(|ok| assert_eq!(*ok, 1))
+            .sum();
+        sleeper.kill().unwrap();
+        sleeper.wait().unwrap();
+        assert_eq!(wins, 10);
     }
 }

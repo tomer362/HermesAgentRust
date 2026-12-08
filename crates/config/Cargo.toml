@@ -12,7 +12,7 @@ workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 regex = "1"
-rustix = { version = "1", default-features = false, features = ["process", "std"] }
+rustix = { version = "1", default-features = false, features = ["process", "std", "fs"] }
 saphyr = { version = "0.4.1", default-features = false }
 saphyr-parser = "0.4.1"
 serde.workspace = true

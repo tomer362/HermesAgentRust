@@ -2569,7 +2569,8 @@ impl SqliteSession {
                 |row| row.get(0),
             )?;
             let metadata = metadata_row_state(&connection, id.as_str())?;
-            // Upstream `get_session` finds a metadata-only row, so a resume accepts it. A new
+            // Upstream `get_session` (hermes_state.py:329-331) returns any session row, so a
+            // resume accepts a metadata-only one. A new
             // session may only reuse the bare row `pin_system_prompt` stamps just before the
             // open: any other metadata (title, archive/pin flags, counters, ...) belongs to an
             // existing session and its ID is taken (`create_exclusive` -> SessionExists).
@@ -3990,32 +3991,15 @@ pub fn recover_session_database(
     // (compaction_guards, ...) are never silently dropped. Virtual tables and their shadow
     // tables are rebuilt by SQLite itself, and sqlite_* tables are internal.
     let tables: Vec<String> = {
+        // `pragma_table_list` types each table exactly: 'table', 'virtual' or 'shadow' (the
+        // backing tables of a virtual table), so no name-prefix guessing is needed.
         let mut statement = connection.prepare(
-            "SELECT name, sql FROM src.sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name",
+            "SELECT name FROM pragma_table_list WHERE schema = 'src' AND type = 'table' \
+             AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name",
         )?;
-        let all = statement
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        let virtual_tables: Vec<&String> = all
-            .iter()
-            .filter(|(_, sql)| {
-                sql.as_deref()
-                    .is_some_and(|sql| sql.to_ascii_uppercase().starts_with("CREATE VIRTUAL"))
-            })
-            .map(|(name, _)| name)
-            .collect();
-        all.iter()
-            .filter(|(name, sql)| {
-                !virtual_tables.contains(&name)
-                    && !virtual_tables
-                        .iter()
-                        .any(|virtual_name| name.starts_with(&format!("{virtual_name}_")))
-                    && sql.is_some()
-            })
-            .map(|(name, _)| name.clone())
-            .collect()
+        statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?
     };
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut copied_tables = Vec::new();
@@ -4056,6 +4040,15 @@ pub fn recover_session_database(
                 .collect::<Result<Vec<_>, _>>()?;
             for index in indexes {
                 transaction.execute_batch(&index)?;
+            }
+            let triggers = transaction
+                .prepare(
+                    "SELECT sql FROM src.sqlite_master WHERE type='trigger' AND tbl_name=?1 AND sql IS NOT NULL",
+                )?
+                .query_map([table], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for trigger in triggers {
+                transaction.execute_batch(&trigger)?;
             }
         }
         let source_columns = transaction
@@ -4100,7 +4093,19 @@ pub fn recover_session_database(
     connection.execute("DETACH DATABASE src", [])?;
     drop(connection);
     // Publish without clobbering: hard_link fails if the output appeared since the early check.
-    fs::hard_link(&staged, output)?;
+    fs::hard_link(&staged, output).map_err(|error| {
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            error
+        } else {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot publish the recovered database without overwriting ({error}); \
+                     the filesystem may not support hard links"
+                ),
+            )
+        }
+    })?;
     let _ = fs::remove_file(&staged);
     Ok(RecoveryRebuild {
         source: source.display().to_string(),
@@ -4413,7 +4418,8 @@ mod snapshot_tests {
                      INSERT INTO compaction_guards VALUES ('s1', '{}');
                      CREATE TABLE future_feature (k TEXT PRIMARY KEY, v TEXT);
                      CREATE INDEX future_feature_v ON future_feature(v);
-                     INSERT INTO future_feature VALUES ('a', 'b');",
+                     INSERT INTO future_feature VALUES ('a', 'b');
+                     CREATE TRIGGER future_feature_t AFTER INSERT ON future_feature BEGIN SELECT 1; END;",
                 )
                 .unwrap();
         }
@@ -4437,6 +4443,15 @@ mod snapshot_tests {
             );
         }
         assert!(source.is_file(), "recovery must not touch its source");
+        let triggers: i64 = Connection::open(&output)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name='future_feature_t'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(triggers, 1);
         // Publishing never clobbers an output that appeared meanwhile.
         assert!(recover_session_database(&source, &output).is_err());
         #[cfg(unix)]
