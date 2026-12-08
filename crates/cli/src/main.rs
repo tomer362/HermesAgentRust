@@ -721,7 +721,7 @@ async fn main() -> Result<()> {
             );
             let root = profiles.select(cli.profile.as_deref())?;
             let entries = tokio::task::spawn_blocking(move || {
-                hermes_sqlite::list_sessions(&root, limit, all, source.as_deref())
+                hermes_sqlite::list_sessions(&root, limit, all, source.as_deref(), None, None)
             })
             .await?
             .map_err(anyhow::Error::from_boxed)

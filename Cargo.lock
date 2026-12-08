@@ -682,6 +682,7 @@ dependencies = [
  "anyhow",
  "cap-fs-ext",
  "cap-std",
+ "chrono",
  "libc",
  "regex",
  "saphyr",
@@ -789,6 +790,7 @@ name = "hermes-sqlite"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "hermes-contracts",
  "hermes-runtime",
  "hex",

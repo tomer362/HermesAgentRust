@@ -145,7 +145,7 @@ impl SessionSearch {
     }
 
     fn browse(&self, limit: u32) -> String {
-        match hermes_sqlite::list_sessions(&self.profile, limit, false, None) {
+        match hermes_sqlite::list_sessions(&self.profile, limit, false, None, None, None) {
             Ok(entries) => {
                 let sessions = entries
                     .iter()

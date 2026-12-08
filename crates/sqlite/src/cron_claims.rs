@@ -19,6 +19,7 @@ pub struct CronClaim {
 pub enum CronOutcome {
     Succeeded,
     Failed,
+    Cancelled,
 }
 
 /// Profile-scoped claim storage. A claim remains until explicitly released,
@@ -42,8 +43,23 @@ impl SqliteCronClaims {
                 CREATE TABLE IF NOT EXISTS cron_outcomes (
                     job_id TEXT NOT NULL,
                     occurrence TEXT NOT NULL,
-                    outcome TEXT NOT NULL CHECK(outcome IN ('succeeded', 'failed')),
+                    outcome TEXT NOT NULL CHECK(outcome IN ('succeeded', 'failed', 'cancelled')),
                     PRIMARY KEY(job_id, occurrence)
+                );
+                CREATE TABLE IF NOT EXISTS cron_cancellations (
+                    job_id TEXT NOT NULL,
+                    occurrence TEXT NOT NULL,
+                    reason TEXT,
+                    cancelled_at INTEGER NOT NULL,
+                    PRIMARY KEY(job_id, occurrence)
+                );
+                CREATE TABLE IF NOT EXISTS cron_incidents (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    job_id TEXT NOT NULL,
+                    occurrence TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    acked_at INTEGER
                 );",
             )?;
             let connection = connect(&db_path)?;
@@ -179,14 +195,88 @@ impl SqliteCronClaims {
                 let value = match outcome {
                     CronOutcome::Succeeded => "succeeded",
                     CronOutcome::Failed => "failed",
+                    CronOutcome::Cancelled => "cancelled",
                 };
                 transaction.execute(
                     "INSERT INTO cron_outcomes(job_id, occurrence, outcome) VALUES (?1, ?2, ?3)",
                     params![claim.job_id, claim.occurrence, value],
                 )?;
+                if outcome == CronOutcome::Failed {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |elapsed| elapsed.as_secs() as i64);
+                    transaction.execute(
+                        "INSERT INTO cron_incidents(id, job_id, occurrence, state, created_at) \
+                         VALUES (?1, ?2, ?3, 'detected', ?4) ON CONFLICT(id) DO NOTHING",
+                        params![
+                            format!("{}:{}", claim.job_id, claim.occurrence),
+                            claim.job_id,
+                            claim.occurrence,
+                            now
+                        ],
+                    )?;
+                }
             }
             transaction.commit()?;
             Ok(removed == 1)
+        })
+        .await?
+    }
+
+    /// Release one job's outstanding claim and record a cancellation.
+    pub async fn cancel(
+        &self,
+        job_id: &str,
+        reason: Option<&str>,
+    ) -> Result<Option<CronClaim>, AdapterError> {
+        let path = self.db_path.clone();
+        let job_id = job_id.to_owned();
+        let reason = reason.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            let mut connection = connect(&path)?;
+            let transaction = connection.transaction()?;
+            let claim = transaction
+                .query_row(
+                    "SELECT occurrence, token FROM cron_claims WHERE job_id = ?1",
+                    [job_id.as_str()],
+                    |row| {
+                        Ok(CronClaim {
+                            job_id: job_id.clone(),
+                            occurrence: row.get(0)?,
+                            token: row.get(1)?,
+                        })
+                    },
+                )
+                .optional()?;
+            let Some(claim) = claim else {
+                transaction.commit()?;
+                return Ok(None);
+            };
+            let removed = transaction.execute(
+                "DELETE FROM cron_claims WHERE job_id = ?1 AND occurrence = ?2 AND token = ?3",
+                params![job_id, claim.occurrence, claim.token],
+            )?;
+            if removed != 1 {
+                transaction.commit()?;
+                return Ok(None);
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs() as i64);
+            transaction.execute(
+                "INSERT INTO cron_outcomes(job_id, occurrence, outcome) VALUES (?1, ?2, 'cancelled') \
+                 ON CONFLICT(job_id, occurrence) DO UPDATE SET outcome = 'cancelled'",
+                params![job_id, claim.occurrence],
+            )?;
+            transaction.execute(
+                "INSERT INTO cron_cancellations(job_id, occurrence, reason, cancelled_at) \
+                 VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT(job_id, occurrence) DO UPDATE SET reason = excluded.reason, \
+                 cancelled_at = excluded.cancelled_at",
+                params![job_id, claim.occurrence, reason, now],
+            )?;
+            transaction.commit()?;
+            Ok(Some(claim))
         })
         .await?
     }
@@ -212,6 +302,7 @@ impl SqliteCronClaims {
                 None => Ok(None),
                 Some("succeeded") => Ok(Some(CronOutcome::Succeeded)),
                 Some("failed") => Ok(Some(CronOutcome::Failed)),
+                Some("cancelled") => Ok(Some(CronOutcome::Cancelled)),
                 Some(_) => {
                     Err(io::Error::new(io::ErrorKind::InvalidData, "invalid cron outcome").into())
                 }

@@ -439,6 +439,7 @@ pub async fn status(root: PathBuf, id: &str, explicit: Option<&str>) -> Result<(
         match outcome {
             Some(CronOutcome::Succeeded) => "succeeded",
             Some(CronOutcome::Failed) => "failed",
+            Some(CronOutcome::Cancelled) => "cancelled",
             None => "not finished",
         }
     );

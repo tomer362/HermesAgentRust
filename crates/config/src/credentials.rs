@@ -297,6 +297,89 @@ pub fn secret(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// Recursively expand `${VAR}` / `${env:VAR}` in string values, as upstream `_expand_env_vars`.
+/// Keys and non-strings are untouched; unresolved or non-env secret references stay verbatim.
+pub fn expand_env_refs(
+    value: &serde_json::Value,
+    lookup: impl Fn(&str) -> Option<String> + Copy,
+) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(text) => {
+            serde_json::Value::String(expand_config_refs(text, lookup))
+        }
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items
+                .iter()
+                .map(|item| expand_env_refs(item, lookup))
+                .collect(),
+        ),
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .map(|(key, item)| (key.clone(), expand_env_refs(item, lookup)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn expand_config_refs(text: &str, lookup: impl Fn(&str) -> Option<String> + Copy) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '$' && chars.get(index + 1) == Some(&'{') {
+            let mut end = index + 2;
+            while end < chars.len() && chars[end] != '}' {
+                end += 1;
+            }
+            if end == chars.len() {
+                out.push('$');
+                index += 1;
+                continue;
+            }
+            let body: String = chars[index + 2..end].iter().collect();
+            let trimmed = body.trim();
+            let name = if let Some(name) = trimmed.strip_prefix("env:") {
+                Some(name.trim()).filter(|name| !name.is_empty())
+            } else if is_non_env_secret_ref(trimmed) {
+                None
+            } else {
+                Some(trimmed)
+            };
+            match name.and_then(|name| lookup(name).filter(|value| !value.is_empty())) {
+                Some(value) => out.push_str(&value),
+                None => {
+                    out.push_str(&text[index..=end]);
+                }
+            }
+            index = end + 1;
+            continue;
+        }
+        out.push(chars[index]);
+        index += 1;
+    }
+    out
+}
+
+/// A `source:NAME` body other than `env:` is an external secret source this resolver cannot read.
+fn is_non_env_secret_ref(body: &str) -> bool {
+    if !body.contains(':') {
+        return false;
+    }
+    let mut chars = body.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_lowercase() {
+        return false;
+    }
+    body.split_once(':').is_some_and(|(source, _)| {
+        source
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

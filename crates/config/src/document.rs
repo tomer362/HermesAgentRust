@@ -144,13 +144,18 @@ fn type_name(value: &Value) -> &'static str {
     }
 }
 
-/// `DEFAULT_CONFIG` deep-merged with the raw profile document (raw values win). The port
-/// does not yet apply the managed scope or `${VAR}` expansion; those stay recorded gaps.
+/// `DEFAULT_CONFIG` deep-merged with the raw profile document (raw values win), then `${VAR}` /
+/// `${env:VAR}` references expanded. The managed scope remains a recorded gap.
 pub fn merged_config(raw: &str) -> Result<Value> {
     let mut merged = defaults().clone();
     let user = parse_document(raw)?;
     deep_merge(&mut merged, user);
-    Ok(merged)
+    // Upstream `load_config` expands `${VAR}` / `${env:VAR}` after the merge. Editing paths write
+    // raw text, so the template survives a later save.
+    Ok(crate::credentials::expand_env_refs(
+        &merged,
+        crate::credentials::get,
+    ))
 }
 
 fn deep_merge(base: &mut Value, overlay: Value) {
@@ -165,6 +170,9 @@ fn deep_merge(base: &mut Value, overlay: Value) {
                 }
             }
         }
+        // An empty section (`terminal:` with no value) parses as YAML null. Treating that as an
+        // override replaces the whole default mapping and crashes consumers (#58277 upstream).
+        (Value::Object(_), Value::Null) => {}
         (slot, value) => *slot = value,
     }
 }
@@ -1056,14 +1064,21 @@ fn build_mapping(lines: &mut Vec<String>, indent: usize, parts: &[String], value
 /// re-parsed and the effective value checked before it is returned.
 pub fn set_text(text: &str, key: &str, value: &Value, force: bool) -> Result<String> {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    // A root flow mapping cannot be edited safely; upstream refuses it too.
-    ensure!(
-        !lines.iter().any(|line| {
-            let trimmed = line.trim_start();
-            !trimmed.is_empty() && !trimmed.starts_with('#') && trimmed.starts_with('{')
-        }),
-        "config.yaml has a flow-style root mapping that cannot be edited safely"
-    );
+    // An empty flow root (`{}`) has no keys or comments to preserve, so replace it with a block
+    // root. Any other flow root cannot be edited safely and is refused.
+    if let Some(index) = lines.iter().position(|line| {
+        let trimmed = line.trim_start();
+        !trimmed.is_empty() && !trimmed.starts_with('#') && trimmed.starts_with('{')
+    }) {
+        ensure!(
+            lines[index].trim() == "{}"
+                && lines.iter().enumerate().all(|(other, line)| other == index
+                    || line.trim().is_empty()
+                    || line.trim_start().starts_with('#')),
+            "config.yaml has a flow-style root mapping that cannot be edited safely"
+        );
+        lines.remove(index);
+    }
     let parts = split_key_path(key)?;
     let end = lines.len();
     set_in_block(&mut lines, 0, end, 0, &parts, value, force)?;
@@ -1576,6 +1591,29 @@ mod tests {
         assert_eq!(
             get_path(&merged, "terminal.backend").unwrap(),
             Some(&Value::String("local".into()))
+        );
+    }
+
+    #[test]
+    fn an_empty_section_keeps_its_defaults_and_set_replaces_an_empty_flow_root() {
+        let merged = merged_config("terminal:\nagent:\n  max_turns: 7\n").unwrap();
+        assert_eq!(
+            get_path(&merged, "terminal.backend").unwrap(),
+            Some(&Value::String("local".into()))
+        );
+        let edited = set_text("{}\n", "model.default", &Value::String("m".into()), false).unwrap();
+        assert!(
+            edited.contains("model:") && !edited.contains("{}"),
+            "{edited}"
+        );
+        assert!(
+            set_text(
+                "{a: 1}\n",
+                "model.default",
+                &Value::String("m".into()),
+                false
+            )
+            .is_err()
         );
     }
 
