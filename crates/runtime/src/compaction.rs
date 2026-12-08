@@ -13,7 +13,6 @@ mod fallback;
 pub mod guard;
 mod scaffold;
 mod summarize;
-pub use scaffold::typed_user_text;
 
 pub use failure::{FailureKind, ModelFailure, SummaryFailure};
 pub use fallback::build_static_fallback_summary;

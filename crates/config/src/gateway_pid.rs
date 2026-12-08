@@ -1,162 +1,277 @@
-//! Gateway pid file: the running gateway's pid and start time under the profile root.
+//! Gateway pid file, in upstream's record format (`gateway/status.py:_build_pid_record`).
+//!
+//! The record is `{"pid", "kind", "argv", "start_time", "hermes_home", "pidns"}`; a bare integer
+//! (legacy) also parses. `start_time` is an integer fingerprint: Linux `/proc/<pid>/stat` field 22
+//! (clock ticks), elsewhere the process birth time in centiseconds, as upstream's psutil path.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 pub const PID_FILE: &str = "gateway.pid";
+/// `_GATEWAY_KIND` upstream.
+pub const GATEWAY_KIND: &str = "hermes-gateway";
+/// `START_TIME_DRIFT_TOLERANCE` upstream: both fingerprint scales are x100, so 200 is 2 s.
+pub const START_TIME_DRIFT_TOLERANCE: i64 = 200;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct GatewayPid {
     pub pid: u32,
-    pub started_at: Option<String>,
-    /// The process start-time fingerprint (Linux `starttime`, `ps lstart` elsewhere). A pid file
-    /// without it, or whose fingerprint no longer matches, is stale: a reused pid is not ours.
-    pub start_time: Option<String>,
+    pub kind: Option<String>,
+    pub argv: Vec<String>,
+    pub start_time: Option<i64>,
+    pub hermes_home: Option<String>,
+    pub pidns: Option<String>,
 }
 
 pub fn path(root: &Path) -> PathBuf {
     root.join(PID_FILE)
 }
 
-/// Write the pid file atomically (best effort for callers that must not fail startup).
-pub fn write(root: &Path, pid: u32) -> Result<()> {
-    // Never replace the record of a different gateway that is still running.
-    if let Some(existing) = read(root)
-        && existing.pid != pid
-        && alive(&existing)
-    {
-        anyhow::bail!("gateway already running (pid {})", existing.pid);
-    }
-    let payload = json!({
+fn build_record(root: &Path, pid: u32) -> Value {
+    json!({
         "pid": pid,
-        "started_at": chrono::Utc::now().to_rfc3339(),
+        "kind": GATEWAY_KIND,
+        "argv": std::env::args().collect::<Vec<_>>(),
         "start_time": process_start_time(pid),
-    });
-    let mut temporary = tempfile::NamedTempFile::new_in(root)?;
-    std::io::Write::write_all(
-        &mut temporary,
-        (serde_json::to_string(&payload)? + "\n").as_bytes(),
-    )?;
-    temporary
-        .persist(path(root))
-        .context("write gateway pid file")?;
+        "hermes_home": root.canonicalize().unwrap_or_else(|_| root.to_path_buf()).display().to_string(),
+        "pidns": pid_namespace_id(),
+    })
+}
+
+fn create_exclusive(file: &Path, record: &Value) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut handle = options.open(file)?;
+    if let Err(error) = handle.write_all(record.to_string().as_bytes()) {
+        let _ = fs::remove_file(file);
+        return Err(error);
+    }
     Ok(())
 }
 
-/// Read the pid file; `None` when missing or unparseable.
+/// Write this gateway's pid record with `O_CREAT|O_EXCL` (`write_pid_file`). An existing record
+/// of a live gateway is never replaced; a stale one is removed only after its staleness is
+/// verified, and the exclusive create then decides any race.
+pub fn write(root: &Path, pid: u32) -> Result<()> {
+    let file = path(root);
+    let record = build_record(root, pid);
+    for _ in 0..2 {
+        match create_exclusive(&file, &record) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error).context("write gateway pid file"),
+        }
+        if let Some(existing) = read(root)
+            && existing.pid != pid
+            && alive(&existing)
+        {
+            bail!("gateway already running (pid {})", existing.pid);
+        }
+        match fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("remove stale gateway pid file"),
+        }
+    }
+    bail!("gateway pid file was recreated by another process")
+}
+
+/// Read the pid file (`_read_json_file(bare_pid_ok=True)`); `None` when missing, empty, or junk.
 pub fn read(root: &Path) -> Option<GatewayPid> {
-    let text = fs::read_to_string(path(root)).ok()?;
-    let value = serde_json::from_str::<Value>(&text).ok()?;
-    let pid = value.get("pid")?.as_u64()?;
-    let pid = u32::try_from(pid).ok()?;
-    if pid == 0 {
+    let bytes = fs::read(path(root)).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    let text = text.trim_start_matches('\u{feff}').trim();
+    if text.is_empty() {
         return None;
     }
+    let value = serde_json::from_str::<Value>(text)
+        .ok()
+        .or_else(|| text.parse::<i64>().ok().map(Value::from))?;
+    let value = match value {
+        Value::Number(number) if number.is_i64() => json!({"pid": number}),
+        other => other,
+    };
+    let object = value.as_object()?;
+    let pid = integer(object.get("pid")?)?;
+    let pid = u32::try_from(pid).ok().filter(|pid| *pid != 0)?;
+    let string = |key: &str| object.get(key).and_then(Value::as_str).map(str::to_owned);
     Some(GatewayPid {
         pid,
-        started_at: value
-            .get("started_at")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        start_time: value
-            .get("start_time")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        kind: string("kind"),
+        argv: object
+            .get("argv")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        start_time: object.get("start_time").and_then(integer),
+        hermes_home: string("hermes_home"),
+        pidns: object.get("pidns").and_then(|value| match value {
+            Value::String(text) => Some(text.clone()),
+            Value::Number(number) => Some(number.to_string()),
+            _ => None,
+        }),
     })
+}
+
+/// Python `int(x)` over the JSON shapes a record may hold.
+fn integer(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(number) => number
+            .as_i64()
+            .or_else(|| number.as_f64().map(|float| float as i64)),
+        Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    }
 }
 
 pub fn remove(root: &Path) {
     let _ = fs::remove_file(path(root));
 }
 
-/// Whether the process is still alive. Linux treats a zombie as dead; other Unix hosts use
-/// `kill -0`; Windows uses `tasklist`.
+/// Whether the process exists and is not a zombie. `EPERM` from `kill(pid, 0)` means it exists.
 pub fn is_alive(pid: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
-        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        let Ok(stat) = fs::read(format!("/proc/{pid}/stat")) else {
             return false;
         };
         // The state field follows the parenthesized comm: "123 (sleep) S ...".
         let state = stat
-            .rsplit_once(')')
-            .and_then(|(_, rest)| rest.trim_start().chars().next());
-        state.is_some_and(|state| state != 'Z')
+            .rsplit(|byte| *byte == b')')
+            .next()
+            .and_then(|rest| rest.iter().find(|byte| !byte.is_ascii_whitespace()));
+        state.is_some_and(|state| *state != b'Z')
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
-        Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .status()
-            .is_ok_and(|status| status.success())
+        // `kill(pid, 0)`: success or EPERM both mean the process exists.
+        let exists = rustix::process::Pid::from_raw(pid as i32).is_some_and(|pid| {
+            match rustix::process::test_kill_process(pid) {
+                Ok(()) => true,
+                Err(error) => error == rustix::io::Errno::PERM,
+            }
+        });
+        exists && !is_zombie(pid)
     }
     #[cfg(not(unix))]
     {
-        Command::new("tasklist")
+        std::process::Command::new("tasklist")
             .args(["/FI", &format!("PID eq {pid}")])
             .output()
             .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains(&pid.to_string()))
     }
 }
 
-/// The process start-time fingerprint used to tell a live gateway from a reused pid.
-fn process_start_time(pid: u32) -> Option<String> {
+/// `ps -o stat=` starts with `Z` for a zombie (macOS/BSD).
+#[cfg(all(unix, not(target_os = "linux")))]
+fn is_zombie(pid: u32) -> bool {
+    ps_field(pid, "stat").is_some_and(|stat| stat.starts_with('Z'))
+}
+
+/// One `ps -o <field>= -p <pid>` column, `None` when the process is gone. The workspace forbids
+/// `unsafe`, which rules out `proc_pidinfo`/`sysctl` FFI, so BSD hosts read the process table
+/// through `ps` in the C locale.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn ps_field(pid: u32, field: &str) -> Option<String> {
+    let output = std::process::Command::new("ps")
+        .env("LC_ALL", "C")
+        .args(["-o", &format!("{field}="), "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (output.status.success() && !text.is_empty()).then_some(text)
+}
+
+/// Stable per-process start-time fingerprint (`_get_process_start_time`), or `None`.
+pub fn process_start_time(pid: u32) -> Option<i64> {
     #[cfg(target_os = "linux")]
     {
-        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        // Fields after the parenthesized comm: state is index 0, starttime is field 22 (index 19).
-        let (_, rest) = stat.rsplit_once(')')?;
-        rest.split_whitespace().nth(19).map(str::to_owned)
+        let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+        // Field 22 counted after comm's last ")": comm may hold spaces.
+        let rest = stat.rsplit(|byte| *byte == b')').next()?;
+        let field = rest
+            .split(|byte| byte.is_ascii_whitespace())
+            .filter(|part| !part.is_empty())
+            .nth(19)?;
+        String::from_utf8_lossy(field).parse().ok()
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
-        let output = Command::new("ps")
-            .args(["-o", "lstart=", "-p", &pid.to_string()])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        (!text.is_empty()).then_some(text)
+        // Birth time in centiseconds, like upstream's psutil path (second resolution here, well
+        // inside the 2 s drift tolerance).
+        use chrono::TimeZone;
+        let started = ps_field(pid, "lstart")?;
+        let naive = chrono::NaiveDateTime::parse_from_str(&started, "%a %b %e %H:%M:%S %Y").ok()?;
+        let local = chrono::Local.from_local_datetime(&naive).earliest()?;
+        Some(local.timestamp() * 100)
     }
-    #[cfg(windows)]
-    {
-        let output = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!("(Get-Process -Id {pid}).StartTime.ToString('o')"),
-            ])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        (!text.is_empty()).then_some(text)
-    }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(unix))]
     {
         let _ = pid;
         None
     }
 }
 
-/// Whether the recorded pid is alive **and** still the process the file was written for.
-/// A pid file without a fingerprint is stale by definition (fail closed).
+/// `pid_namespace_id`: the `/proc/self/ns/pid` inode on Linux, `None` elsewhere.
+pub fn pid_namespace_id() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let link = fs::read_link("/proc/self/ns/pid").ok()?;
+        let text = link.to_string_lossy();
+        let start = text.find('[')? + 1;
+        let end = text[start..].find(']')? + start;
+        let digits = &text[start..end];
+        (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| digits.to_owned())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// `start_time_fingerprints_match`: same incarnation when the readings agree within `tolerance`.
+pub fn start_times_match(recorded: i64, current: i64, tolerance: i64) -> bool {
+    (current - recorded).abs() <= tolerance
+}
+
+/// `_start_times_conflict`: true only when BOTH start times are known and disagree. Upstream
+/// compares exactly here but allows a 2 s drift where it reconciles liveness (macOS boot-time
+/// adjustment, #117505); a recycled pid is never that close, so the tolerance is applied here.
+pub fn start_times_conflict(recorded: Option<i64>, current: Option<i64>) -> bool {
+    match (recorded, current) {
+        (Some(recorded), Some(current)) => {
+            !start_times_match(recorded, current, START_TIME_DRIFT_TOLERANCE)
+        }
+        _ => false,
+    }
+}
+
+/// `_live_pid_from_record`: the record's process exists and passes the pid-reuse guard.
+/// A record of another kind is not a gateway pid file.
 pub fn alive(record: &GatewayPid) -> bool {
-    if !is_alive(record.pid) {
+    if record
+        .kind
+        .as_deref()
+        .is_some_and(|kind| kind != GATEWAY_KIND)
+    {
         return false;
     }
-    let Some(expected) = record.start_time.as_deref() else {
-        return false;
-    };
-    process_start_time(record.pid).as_deref() == Some(expected)
+    is_alive(record.pid) && !start_times_conflict(record.start_time, process_start_time(record.pid))
 }
 
 /// Ask the recorded process to terminate (SIGTERM / taskkill), after re-verifying its identity.
@@ -164,18 +279,16 @@ pub fn terminate(record: &GatewayPid) -> bool {
     if !alive(record) {
         return false;
     }
-    let pid = record.pid;
     #[cfg(unix)]
     {
-        Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .status()
-            .is_ok_and(|status| status.success())
+        rustix::process::Pid::from_raw(record.pid as i32).is_some_and(|pid| {
+            rustix::process::kill_process(pid, rustix::process::Signal::TERM).is_ok()
+        })
     }
     #[cfg(not(unix))]
     {
-        Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
+        std::process::Command::new("taskkill")
+            .args(["/PID", &record.pid.to_string(), "/T", "/F"])
             .status()
             .is_ok_and(|status| status.success())
     }
@@ -187,22 +300,71 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn pid_file_round_trips_and_stale_pids_are_removed() {
+    fn pid_file_round_trips_in_the_upstream_format() {
         let temporary = TempDir::new().unwrap();
         let root = temporary.path();
         assert!(read(root).is_none());
         write(root, std::process::id()).unwrap();
         let stored = read(root).unwrap();
         assert_eq!(stored.pid, std::process::id());
-        assert!(stored.started_at.is_some());
-        assert!(stored.start_time.is_some());
+        assert_eq!(stored.kind.as_deref(), Some(GATEWAY_KIND));
+        assert!(stored.hermes_home.is_some());
         assert!(is_alive(std::process::id()));
         assert!(alive(&stored));
         let mut tampered = stored.clone();
-        tampered.start_time = Some("not-our-process".to_owned());
-        assert!(!alive(&tampered));
-        assert!(!terminate(&tampered));
+        tampered.start_time = Some(stored.start_time.unwrap_or(0) + 10_000);
+        if stored.start_time.is_some() {
+            assert!(!alive(&tampered));
+            assert!(!terminate(&tampered));
+        }
+        let mut foreign = stored.clone();
+        foreign.kind = Some("other".into());
+        assert!(!alive(&foreign));
         remove(root);
         assert!(read(root).is_none());
+    }
+
+    #[test]
+    fn upstream_records_and_bare_pids_parse() {
+        let temporary = TempDir::new().unwrap();
+        let root = temporary.path();
+        fs::write(
+            path(root),
+            r#"{"pid": 4242, "kind": "hermes-gateway", "argv": ["hermes", "gateway", "run"], "start_time": 123456, "hermes_home": "/h", "pidns": "4026531836"}"#,
+        )
+        .unwrap();
+        let record = read(root).unwrap();
+        assert_eq!(record.pid, 4242);
+        assert_eq!(record.start_time, Some(123_456));
+        assert_eq!(record.argv, ["hermes", "gateway", "run"]);
+        assert_eq!(record.pidns.as_deref(), Some("4026531836"));
+        fs::write(path(root), "777\n").unwrap();
+        assert_eq!(read(root).unwrap().pid, 777);
+        fs::write(path(root), "").unwrap();
+        assert!(read(root).is_none());
+    }
+
+    #[test]
+    fn conflict_rule_needs_both_times_and_tolerates_drift() {
+        assert!(!start_times_conflict(None, Some(5)));
+        assert!(!start_times_conflict(Some(5), None));
+        assert!(!start_times_conflict(Some(1000), Some(1150)));
+        assert!(start_times_conflict(Some(1000), Some(1201)));
+    }
+
+    #[test]
+    fn write_never_replaces_a_live_record_but_replaces_a_stale_one() {
+        let temporary = TempDir::new().unwrap();
+        let root = temporary.path();
+        write(root, std::process::id()).unwrap();
+        // Another pid cannot take over while ours is alive.
+        assert!(write(root, std::process::id() + 1).is_err());
+        // A dead recorded process is stale and gets replaced.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        fs::write(path(root), format!("{{\"pid\": {dead}}}")).unwrap();
+        write(root, std::process::id()).unwrap();
+        assert_eq!(read(root).unwrap().pid, std::process::id());
     }
 }

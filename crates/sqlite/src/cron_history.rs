@@ -8,8 +8,6 @@ use std::path::Path;
 use hermes_runtime::AdapterError;
 use rusqlite::Connection;
 
-use crate::connect;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CronRunRecord {
     pub job_id: String,
@@ -29,7 +27,7 @@ pub fn cron_run_history(
     if !db_path.is_file() {
         return Ok(Vec::new());
     }
-    let connection: Connection = connect(&db_path)?;
+    let connection: Connection = crate::connect_existing(&db_path)?;
     let has_table = |name: &str| -> rusqlite::Result<bool> {
         connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",

@@ -103,7 +103,8 @@ impl CronNotepad {
     pub fn set(&self, job_id: &str, key: &str, value: &str) -> Result<Note, NotepadError> {
         Self::validate(job_id, key, value)?;
         let mut connection = connect(&self.db_path)?;
-        let transaction = connection.transaction()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let other_bytes: i64 = transaction.query_row(
             "SELECT COALESCE(SUM(LENGTH(CAST(key AS BLOB)) + LENGTH(CAST(value AS BLOB))), 0)
                FROM cron_notepad WHERE job_id = ?1 AND key <> ?2",

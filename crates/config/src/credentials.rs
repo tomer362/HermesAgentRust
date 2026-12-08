@@ -323,41 +323,31 @@ pub fn expand_env_refs(
 }
 
 fn expand_config_refs(text: &str, lookup: impl Fn(&str) -> Option<String> + Copy) -> String {
-    let chars: Vec<char> = text.chars().collect();
     let mut out = String::new();
-    let mut index = 0;
-    while index < chars.len() {
-        if chars[index] == '$' && chars.get(index + 1) == Some(&'{') {
-            let mut end = index + 2;
-            while end < chars.len() && chars[end] != '}' {
-                end += 1;
-            }
-            if end == chars.len() {
-                out.push('$');
-                index += 1;
-                continue;
-            }
-            let body: String = chars[index + 2..end].iter().collect();
-            let trimmed = body.trim();
-            let name = if let Some(name) = trimmed.strip_prefix("env:") {
-                Some(name.trim()).filter(|name| !name.is_empty())
-            } else if is_non_env_secret_ref(trimmed) {
-                None
-            } else {
-                Some(trimmed)
-            };
-            match name.and_then(|name| lookup(name).filter(|value| !value.is_empty())) {
-                Some(value) => out.push_str(&value),
-                None => {
-                    out.push_str(&text[index..=end]);
-                }
-            }
-            index = end + 1;
-            continue;
+    let mut rest = text;
+    while let Some(start) = rest.find("${") {
+        // `$`/`{`/`}` are ASCII, so these byte offsets always sit on char boundaries.
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(close) = after.find('}') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let trimmed = after[..close].trim();
+        let name = if let Some(name) = trimmed.strip_prefix("env:") {
+            Some(name.trim()).filter(|name| !name.is_empty())
+        } else if is_non_env_secret_ref(trimmed) {
+            None
+        } else {
+            Some(trimmed)
+        };
+        match name.and_then(|name| lookup(name).filter(|value| !value.is_empty())) {
+            Some(value) => out.push_str(&value),
+            None => out.push_str(&rest[start..start + 2 + close + 1]),
         }
-        out.push(chars[index]);
-        index += 1;
+        rest = &after[close + 1..];
     }
+    out.push_str(rest);
     out
 }
 
@@ -483,5 +473,27 @@ mod tests {
         let env = ProfileEnv::parse("TOKEN_X=super-secret-value\n");
         let shown = format!("{env:?}");
         assert!(shown.contains("TOKEN_X") && !shown.contains("super-secret-value"));
+    }
+}
+
+#[cfg(test)]
+mod expand_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn lookup(name: &str) -> Option<String> {
+        (name == "SET").then(|| "v".to_owned())
+    }
+
+    #[test]
+    fn expansion_is_utf8_safe_and_leaves_unresolved_refs_verbatim() {
+        let value = json!({"a": "héllo ${SET} ü ${UNSET} ${env:SET} ${env:UNSET} ${vault:x} ${open", "n": 3});
+        let out = expand_env_refs(&value, lookup);
+        assert_eq!(
+            out["a"],
+            "héllo v ü ${UNSET} v ${env:UNSET} ${vault:x} ${open"
+        );
+        assert_eq!(out["n"], 3);
+        assert_eq!(expand_env_refs(&json!("日本${SET}語"), lookup), "日本v語");
     }
 }

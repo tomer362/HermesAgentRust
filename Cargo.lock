@@ -685,6 +685,7 @@ dependencies = [
  "chrono",
  "libc",
  "regex",
+ "rustix",
  "saphyr",
  "saphyr-parser",
  "serde",

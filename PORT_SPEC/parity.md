@@ -2951,3 +2951,9 @@ Source: `agent/credential_pool.py`, `agent/credential_pool_selection.py`,
   inference URL as the endpoint, auxiliary and review clients, masked prompt). The browser is never
   opened; `--no-browser`, `--timeout`, `--insecure`, `--ca-bundle`, `--client-id`, `--scope` and
   `--priority` are not accepted.
+
+## Gateway pid file (hermes-config `gateway_pid`)
+
+- Record format, bare-int parsing, `O_EXCL` create and the "both start times known and differ" conflict rule follow `gateway/status.py` (`_build_pid_record`, `write_pid_file`, `_start_times_conflict`, `_read_json_file`).
+- Deviation: the conflict rule tolerates the 2 s drift of `START_TIME_DRIFT_TOLERANCE` (`status.py:452-463`) instead of exact equality, so a macOS boot-time adjustment cannot make a live gateway look dead; a recycled pid is never that close.
+- Deviation: on macOS/BSD the start time (centiseconds of `ps -o lstart=`, C locale) and zombie state come from `ps`, because the workspace forbids `unsafe_code` and so `proc_pidinfo`/`sysctl` FFI. Liveness uses `kill(pid, 0)` via rustix with `EPERM` counted as alive. Windows records no start time.

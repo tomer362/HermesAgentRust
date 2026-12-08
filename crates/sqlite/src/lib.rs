@@ -3,7 +3,6 @@
 mod approval;
 mod cron_claims;
 mod cron_history;
-mod cron_incidents;
 mod cron_notepad;
 mod delivery_ledger;
 mod insights;
@@ -14,7 +13,6 @@ mod store_health;
 pub use approval::SqliteApprovalGrants;
 pub use cron_claims::{CronClaim, CronOutcome, SqliteCronClaims};
 pub use cron_history::{CronRunRecord, cron_run_history};
-pub use cron_incidents::{CronIncident, ack_incident, get_incident, list_incidents};
 pub use cron_notepad::{
     CronNotepad, MAX_JOB_TOTAL_BYTES, MAX_KEY_CHARS, MAX_VALUE_BYTES, Note, NotepadError,
     clear_notepad,
@@ -116,9 +114,18 @@ pub struct SessionListingEntry {
     pub preview: Option<String>,
 }
 
-/// Numeric filters applied to the profile session inventory.
-#[derive(Clone, Debug, Default)]
+/// Query for the profile session inventory (`hermes sessions list`).
+#[derive(Clone, Debug)]
 pub struct SessionFilters {
+    /// Maximum rows returned. `0` returns no rows (upstream `--limit 0` is `LIMIT 0`, with no
+    /// truncation probe); callers that want to detect truncation ask for `limit + 1`.
+    pub limit: u32,
+    /// Include automated sources (cron, webhook, ...) and empty sessions.
+    pub show_all: bool,
+    pub source: Option<String>,
+    pub title: Option<String>,
+    /// Case-insensitive substring of the workspace (git root, else cwd).
+    pub workspace: Option<String>,
     pub min_messages: Option<i64>,
     pub max_messages: Option<i64>,
     pub min_tokens: Option<i64>,
@@ -142,6 +149,61 @@ pub struct SessionFilters {
     pub include_archived: bool,
 }
 
+impl Default for SessionFilters {
+    fn default() -> Self {
+        Self {
+            limit: 20,
+            show_all: false,
+            source: None,
+            title: None,
+            workspace: None,
+            min_messages: None,
+            max_messages: None,
+            min_tokens: None,
+            max_tokens: None,
+            min_cost: None,
+            max_cost: None,
+            min_tool_calls: None,
+            max_tool_calls: None,
+            newer_than: None,
+            before: None,
+            after: None,
+            end_reason: None,
+            cwd: None,
+            model: None,
+            provider: None,
+            user: None,
+            chat_id: None,
+            chat_type: None,
+            branch: None,
+            include_archived: false,
+        }
+    }
+}
+
+/// Delete every row a session owns. Tables that this store has not created yet are skipped, so
+/// the same helper serves an open session and an older store.
+fn delete_session_rows(connection: &Connection, id: &str) -> Result<(), AdapterError> {
+    for table in [
+        "messages",
+        "compactions",
+        "compaction_guards",
+        "started_tools",
+        "session_metadata",
+        "session_model_usage",
+    ] {
+        let exists: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [table],
+            |row| row.get(0),
+        )?;
+        if exists {
+            connection.execute(&format!("DELETE FROM {table} WHERE session_id = ?1"), [id])?;
+        }
+    }
+    Ok(())
+}
+
 /// Delete a session's rows without opening it as a resumable session (used for empty sessions).
 pub fn delete_session_records(root: &Path, id: &str) -> Result<(), AdapterError> {
     let db_path = root.join("sessions.sqlite3");
@@ -153,16 +215,7 @@ pub fn delete_session_records(root: &Path, id: &str) -> Result<(), AdapterError>
     }
     let mut connection = connect(&db_path)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    for table in [
-        "messages",
-        "compactions",
-        "compaction_guards",
-        "started_tools",
-        "session_metadata",
-        "session_model_usage",
-    ] {
-        transaction.execute(&format!("DELETE FROM {table} WHERE session_id = ?1"), [id])?;
-    }
+    delete_session_rows(&transaction, id)?;
     transaction.commit()?;
     Ok(())
 }
@@ -199,8 +252,8 @@ pub fn snapshot_database(source: &Path, destination: &Path) -> Result<(), Adapte
     // an existing snapshot survives a failed attempt.
     let staging = tempfile::TempDir::new_in(parent)?;
     let target = staging.path().join("snapshot.db");
-    let connection = connect(source)?;
-    connection.execute("VACUUM INTO ?1", [target.to_string_lossy().as_ref()])?;
+    let connection = connect_existing(source)?;
+    vacuum_into_private(&connection, &target)?;
     drop(connection);
     fs::rename(&target, destination)?;
     Ok(())
@@ -240,7 +293,11 @@ pub fn set_journal_mode(path: &Path, mode: &str, force: bool) -> Result<String, 
             }
         }
     }
-    let connection = connect(path)?;
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    connection.busy_timeout(Duration::from_secs(5))?;
     let actual: String =
         connection.query_row(&format!("PRAGMA journal_mode = {mode}"), [], |row| {
             row.get(0)
@@ -294,7 +351,6 @@ pub fn clean_stale_tool_call_markers(
             backup_path: None,
         });
     }
-    let connection = connect(&db_path)?;
     let find = |connection: &Connection| -> rusqlite::Result<Vec<(i64, String)>> {
         let mut statement =
             connection.prepare("SELECT sequence, payload FROM messages WHERE active = 1")?;
@@ -321,29 +377,37 @@ pub fn clean_stale_tool_call_markers(
         }
         Ok(found)
     };
-    let affected = find(&connection)?;
-    if dry_run || affected.is_empty() {
-        return Ok(MarkerPurge {
-            dry_run,
-            rows_affected: affected.len(),
-            row_ids: affected.iter().map(|(sequence, _)| *sequence).collect(),
-            backup_path: None,
-        });
+    let report = |affected: &[(i64, String)], backup_path: Option<String>| MarkerPurge {
+        dry_run,
+        rows_affected: affected.len(),
+        row_ids: affected.iter().map(|(sequence, _)| *sequence).collect(),
+        backup_path,
+    };
+    if dry_run {
+        let connection = connect_existing(&db_path)?;
+        return Ok(report(&find(&connection)?, None));
     }
+    let mut connection = connect(&db_path)?;
+    if find(&connection)?.is_empty() {
+        return Ok(report(&[], None));
+    }
+    // VACUUM cannot run inside a transaction. The backup precedes every change this call makes,
+    // which is all a backup has to guarantee; the rows are rescanned under the write lock below.
     let backup_path = if backup {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_secs());
+            .map_or(0, |elapsed| elapsed.as_nanos());
         let path = db_path.with_file_name(format!(
             "{}.pre-clean-markers-backup-{stamp}",
             db_path.file_name().unwrap_or_default().to_string_lossy()
         ));
-        connection.execute("VACUUM INTO ?1", [path.to_string_lossy().as_ref()])?;
+        vacuum_into_private(&connection, &path)?;
         Some(path.to_string_lossy().into_owned())
     } else {
         None
     };
-    let transaction = connection.unchecked_transaction()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let affected = find(&transaction)?;
     for (sequence, payload) in &affected {
         let mut value: serde_json::Value = serde_json::from_str(payload)?;
         value["content"] = serde_json::Value::String(String::new());
@@ -353,12 +417,7 @@ pub fn clean_stale_tool_call_markers(
         )?;
     }
     transaction.commit()?;
-    Ok(MarkerPurge {
-        dry_run,
-        rows_affected: affected.len(),
-        row_ids: affected.iter().map(|(sequence, _)| *sequence).collect(),
-        backup_path,
-    })
+    Ok(report(&affected, backup_path))
 }
 
 /// Aggregate local usage across a profile: session counters plus the per-model ledger.
@@ -757,32 +816,34 @@ pub fn lookup_session_target(
 /// journal recovery or observe a partial WAL snapshot.
 pub fn list_sessions(
     root: &Path,
-    limit: u32,
-    show_all: bool,
-    source_filter: Option<&str>,
-    title_filter: Option<&str>,
-    workspace_filter: Option<&str>,
-) -> Result<Vec<SessionListingEntry>, AdapterError> {
-    list_sessions_filtered(
-        root,
-        limit,
-        show_all,
-        source_filter,
-        title_filter,
-        workspace_filter,
-        &SessionFilters::default(),
-    )
-}
-
-pub fn list_sessions_filtered(
-    root: &Path,
-    limit: u32,
-    show_all: bool,
-    source_filter: Option<&str>,
-    title_filter: Option<&str>,
-    workspace_filter: Option<&str>,
     filters: &SessionFilters,
 ) -> Result<Vec<SessionListingEntry>, AdapterError> {
+    let limit = filters.limit;
+    let show_all = filters.show_all;
+    let source_filter = filters.source.as_deref();
+    let title_filter = filters.title.as_deref();
+    let workspace_filter = filters
+        .workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|needle| !needle.is_empty());
+    for value in [
+        filters.min_cost,
+        filters.max_cost,
+        filters.newer_than,
+        filters.before,
+        filters.after,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !value.is_finite() {
+            return Err(io::Error::other("session filter values must be finite numbers").into());
+        }
+    }
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     if limit > 100_000 {
         return Err(io::Error::other("session list limit must be between 0 and 100000").into());
     }
@@ -970,9 +1031,14 @@ pub fn list_sessions_filtered(
     } else {
         "pm.rowid"
     };
+    let preview_active = if message_columns.contains("active") {
+        "AND (pm.active IS NULL OR pm.active != 0) "
+    } else {
+        ""
+    };
     let preview = if has_messages && message_columns.contains("payload") {
         format!(
-            "(SELECT json_extract(payload, '$.content') FROM messages pm              WHERE pm.session_id = ids.session_id AND json_valid(payload)              AND json_extract(payload, '$.role') = 'user'              AND (pm.active IS NULL OR pm.active != 0)              ORDER BY {preview_order} LIMIT 1)"
+            "(SELECT json_extract(payload, '$.content') FROM messages pm              WHERE pm.session_id = ids.session_id AND json_valid(payload)              AND json_extract(payload, '$.role') = 'user'              {preview_active}ORDER BY {preview_order} LIMIT 1)"
         )
     } else if has_messages
         && message_columns.contains("role")
@@ -1016,80 +1082,74 @@ pub fn list_sessions_filtered(
     let count_expr = "COALESCE(mc.actual_count, 0)";
     let last_msg = "mc.message_time";
     let sequence = "mc.message_sequence";
+    // Every caller-supplied value is a bound parameter; only column expressions are spliced.
     let mut filter_sql = String::new();
+    let mut bound: Vec<rusqlite::types::Value> = Vec::new();
+    let mut bind = |value: rusqlite::types::Value| {
+        bound.push(value);
+        format!("?{}", bound.len() + 4)
+    };
     let message_total = format!("COALESCE({persisted_count}, {count_expr}, 0)");
-    if let Some(min) = filters.min_messages {
-        filter_sql.push_str(&format!(" AND {message_total} >= {min}"));
-    }
-    if let Some(max) = filters.max_messages {
-        filter_sql.push_str(&format!(" AND {message_total} <= {max}"));
-    }
     let token_total = format!("(COALESCE({input_tokens}, 0) + COALESCE({output_tokens}, 0))");
-    if let Some(min) = filters.min_tokens {
-        filter_sql.push_str(&format!(" AND {token_total} >= {min}"));
-    }
-    if let Some(max) = filters.max_tokens {
-        filter_sql.push_str(&format!(" AND {token_total} <= {max}"));
-    }
     let cost_total = format!("COALESCE({actual_cost}, {estimated_cost}, 0)");
-    if let Some(min) = filters.min_cost {
-        filter_sql.push_str(&format!(" AND {cost_total} >= {min}"));
+    let tool_total = format!("COALESCE({tool_calls}, 0)");
+    let newest = format!("COALESCE({last_msg}, {ended}, {started}, 0)");
+    let started_total = format!("COALESCE({started}, 0)");
+    for (expr, op, value) in [
+        (&message_total, ">=", filters.min_messages),
+        (&message_total, "<=", filters.max_messages),
+        (&token_total, ">=", filters.min_tokens),
+        (&token_total, "<=", filters.max_tokens),
+        (&tool_total, ">=", filters.min_tool_calls),
+        (&tool_total, "<=", filters.max_tool_calls),
+    ] {
+        if let Some(value) = value {
+            let slot = bind(value.into());
+            filter_sql.push_str(&format!(" AND {expr} {op} {slot}"));
+        }
     }
-    if let Some(max) = filters.max_cost {
-        filter_sql.push_str(&format!(" AND {cost_total} <= {max}"));
+    for (expr, op, value) in [
+        (&cost_total, ">=", filters.min_cost),
+        (&cost_total, "<=", filters.max_cost),
+        (&newest, ">=", filters.newer_than),
+        (&started_total, "<", filters.before),
+        (&started_total, ">=", filters.after),
+    ] {
+        if let Some(value) = value {
+            let slot = bind(value.into());
+            filter_sql.push_str(&format!(" AND {expr} {op} {slot}"));
+        }
     }
-    if let Some(min) = filters.min_tool_calls {
-        filter_sql.push_str(&format!(" AND COALESCE({tool_calls}, 0) >= {min}"));
+    for (expr, value) in [
+        (&end_reason, &filters.end_reason),
+        (&user_id, &filters.user),
+        (&chat_id, &filters.chat_id),
+        (&chat_type, &filters.chat_type),
+    ] {
+        if let Some(value) = value {
+            let slot = bind(value.clone().into());
+            filter_sql.push_str(&format!(" AND {expr} = {slot}"));
+        }
     }
-    if let Some(max) = filters.max_tool_calls {
-        filter_sql.push_str(&format!(" AND COALESCE({tool_calls}, 0) <= {max}"));
+    for (expr, value) in [
+        (&cwd, &filters.cwd),
+        (&model, &filters.model),
+        (&provider, &filters.provider),
+        (&branch, &filters.branch),
+    ] {
+        if let Some(value) = value {
+            let slot = bind(value.clone().into());
+            filter_sql.push_str(&format!(
+                " AND instr(lower(COALESCE({expr}, '')), lower({slot})) > 0"
+            ));
+        }
     }
-    if let Some(epoch) = filters.newer_than {
+    // A workspace matches when its (lowercased) path contains the needle; a basename match is a
+    // special case of containment, so one substring test covers both.
+    if let Some(needle) = workspace_filter {
+        let slot = bind(needle.to_owned().into());
         filter_sql.push_str(&format!(
-            " AND COALESCE({last_msg}, {ended}, {started}, 0) >= {epoch}"
-        ));
-    }
-    if let Some(epoch) = filters.before {
-        filter_sql.push_str(&format!(" AND COALESCE({started}, 0) < {epoch}"));
-    }
-    if let Some(epoch) = filters.after {
-        filter_sql.push_str(&format!(" AND COALESCE({started}, 0) >= {epoch}"));
-    }
-    let sql_string = |value: &str| format!("'{}'", value.replace('\'', "''"));
-    if let Some(value) = filters.end_reason.as_deref() {
-        filter_sql.push_str(&format!(" AND {end_reason} = {}", sql_string(value)));
-    }
-    if let Some(value) = filters.cwd.as_deref() {
-        filter_sql.push_str(&format!(
-            " AND instr(lower(COALESCE({cwd}, '')), lower({})) > 0",
-            sql_string(value)
-        ));
-    }
-    if let Some(value) = filters.model.as_deref() {
-        filter_sql.push_str(&format!(
-            " AND instr(lower(COALESCE({model}, '')), lower({})) > 0",
-            sql_string(value)
-        ));
-    }
-    if let Some(value) = filters.provider.as_deref() {
-        filter_sql.push_str(&format!(
-            " AND instr(lower(COALESCE({provider}, '')), lower({})) > 0",
-            sql_string(value)
-        ));
-    }
-    if let Some(value) = filters.user.as_deref() {
-        filter_sql.push_str(&format!(" AND {user_id} = {}", sql_string(value)));
-    }
-    if let Some(value) = filters.chat_id.as_deref() {
-        filter_sql.push_str(&format!(" AND {chat_id} = {}", sql_string(value)));
-    }
-    if let Some(value) = filters.chat_type.as_deref() {
-        filter_sql.push_str(&format!(" AND {chat_type} = {}", sql_string(value)));
-    }
-    if let Some(value) = filters.branch.as_deref() {
-        filter_sql.push_str(&format!(
-            " AND instr(lower(COALESCE({branch}, '')), lower({})) > 0",
-            sql_string(value)
+            " AND instr(lower(COALESCE({workspace}, '')), lower({slot})) > 0"
         ));
     }
     let metadata_join = if has_metadata {
@@ -1119,54 +1179,28 @@ pub fn list_sessions_filtered(
          ORDER BY COALESCE({last_msg}, {sequence}, {ended}, {started}, 0) DESC, ids.session_id ASC LIMIT ?1"
     );
     let mut statement = connection.prepare(&sql)?;
-    let rows = statement.query_map(
-        params![
-            limit.saturating_add(1),
-            show_all || source_filter.is_some(),
-            source_filter,
-            title_filter
-        ],
-        |row| {
-            Ok(SessionListingEntry {
-                session_id: row.get(0)?,
-                title: row.get(1)?,
-                source: row.get(2)?,
-                message_count: row.get::<_, i64>(3)?.max(0) as u64,
-                last_active: row.get(4)?,
-                pinned: row.get::<_, i64>(5)? != 0,
-                workspace: row.get(6)?,
-                archived: row.get::<_, i64>(7)? != 0,
-                preview: row.get(8)?,
-            })
-        },
-    )?;
-    let mut entries = rows.collect::<Result<Vec<_>, _>>()?;
-    if let Some(needle) = workspace_filter
-        .map(str::trim)
-        .filter(|needle| !needle.is_empty())
-    {
-        entries.retain(|entry| {
-            entry
-                .workspace
-                .as_deref()
-                .is_some_and(|workspace| workspace_matches(workspace, needle))
-        });
-    }
-    entries.truncate(limit as usize);
-    Ok(entries)
-}
-
-fn workspace_matches(workspace: &str, needle: &str) -> bool {
-    let workspace = workspace.to_lowercase();
-    let needle = needle.to_lowercase();
-    if workspace.contains(&needle) {
-        return true;
-    }
-    workspace
-        .trim_end_matches(['/', '\\'])
-        .rsplit(['/', '\\'])
-        .next()
-        .is_some_and(|base| base == needle)
+    let mut all_params: Vec<rusqlite::types::Value> = vec![
+        i64::from(limit).into(),
+        (show_all || source_filter.is_some()).into(),
+        source_filter.map(str::to_owned).into(),
+        title_filter.map(str::to_owned).into(),
+    ];
+    all_params.extend(bound);
+    let rows = statement.query_map(rusqlite::params_from_iter(all_params), |row| {
+        Ok(SessionListingEntry {
+            session_id: row.get(0)?,
+            title: row.get(1)?,
+            source: row.get(2)?,
+            message_count: row.get::<_, i64>(3)?.max(0) as u64,
+            last_active: row.get(4)?,
+            pinned: row.get::<_, i64>(5)? != 0,
+            workspace: row.get(6)?,
+            archived: row.get::<_, i64>(7)? != 0,
+            preview: row.get(8)?,
+        })
+    })?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(AdapterError::from)
 }
 
 /// Stored message payloads from sessions active within the last `days` days (`0` means all),
@@ -1230,95 +1264,6 @@ pub fn message_payloads_from_db(db_path: &Path, days: u32) -> Result<Vec<String>
         })?
         .collect::<Result<Vec<_>, _>>()
         .map_err(AdapterError::from)
-}
-
-/// A session whose first user message is a `/skill`/bundle scaffold, with the stored title.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ScaffoldedSession {
-    pub session_id: String,
-    pub title: Option<String>,
-    pub content: String,
-}
-
-/// Up to `limit` sessions whose user messages carry a skill scaffold, newest first.
-pub fn skill_scaffolded_sessions(
-    root: &Path,
-    limit: u32,
-) -> Result<Vec<ScaffoldedSession>, AdapterError> {
-    let root = match root.canonicalize() {
-        Ok(path) => path,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    };
-    let db_path = root.join("sessions.sqlite3");
-    match fs::symlink_metadata(&db_path) {
-        Ok(metadata) if metadata.file_type().is_file() => {}
-        Ok(_) => {
-            return Err(io::Error::other("profile session database must be a regular file").into());
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    }
-    check_local_file(&db_path)?;
-    let connection = Connection::open_with_flags(
-        &db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    let has_table = |name: &str| -> rusqlite::Result<bool> {
-        connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-            [name],
-            |row| row.get(0),
-        )
-    };
-    if !has_table("messages")? || !has_table("session_metadata")? {
-        return Ok(Vec::new());
-    }
-    let mut statement = connection.prepare(
-        "SELECT sm.session_id, sm.title, m.payload FROM messages m \
-         JOIN session_metadata sm ON sm.session_id = m.session_id \
-         WHERE json_valid(m.payload) AND json_extract(m.payload, '$.role') = 'user' \
-           AND (m.active IS NULL OR m.active != 0) \
-           AND m.sequence = (SELECT MIN(sequence) FROM messages first \
-                             WHERE first.session_id = m.session_id \
-                               AND json_valid(first.payload) \
-                               AND json_extract(first.payload, '$.role') = 'user' \
-                               AND (first.active IS NULL OR first.active != 0)) \
-         ORDER BY COALESCE(sm.ended_at, sm.started_at, 0) DESC, m.sequence",
-    )?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, Option<String>>(1)?,
-            row.get::<_, String>(2)?,
-        ))
-    })?;
-    let mut seen = std::collections::HashSet::new();
-    let mut sessions = Vec::new();
-    for row in rows {
-        let (session_id, title, payload) = row?;
-        if seen.contains(&session_id) || sessions.len() >= limit.max(1) as usize {
-            continue;
-        }
-        let Ok(serde_json::Value::Object(payload)) =
-            serde_json::from_str::<serde_json::Value>(&payload)
-        else {
-            continue;
-        };
-        let Some(content) = payload.get("content").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        if hermes_runtime::compaction::typed_user_text(content) == content {
-            continue;
-        }
-        seen.insert(session_id.clone());
-        sessions.push(ScaffoldedSession {
-            session_id,
-            title,
-            content: content.to_owned(),
-        });
-    }
-    Ok(sessions)
 }
 
 /// Message-level columns preserved from a Python snapshot. Every field is optional.
@@ -2462,6 +2407,50 @@ pub(crate) fn initialize_session_schema(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MetadataRow {
+    Absent,
+    /// Only `session_id` and the pinned `system_prompt` are set (what `pin_system_prompt` stamps).
+    StampOnly,
+    Populated,
+}
+
+fn metadata_row_state(connection: &Connection, id: &str) -> Result<MetadataRow, AdapterError> {
+    let columns: Vec<String> = connection
+        .prepare("SELECT name FROM pragma_table_info('session_metadata')")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<_, _>>()?;
+    if columns.is_empty() {
+        return Ok(MetadataRow::Absent);
+    }
+    let bare = columns
+        .iter()
+        .filter(|name| !matches!(name.as_str(), "session_id" | "system_prompt"))
+        .map(|name| {
+            let name = quote_identifier(name);
+            format!("({name} IS NULL OR {name} = 0)")
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let bare = if bare.is_empty() {
+        "1".to_owned()
+    } else {
+        bare
+    };
+    let row: Option<bool> = connection
+        .query_row(
+            &format!("SELECT {bare} FROM session_metadata WHERE session_id = ?1"),
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(match row {
+        None => MetadataRow::Absent,
+        Some(true) => MetadataRow::StampOnly,
+        Some(false) => MetadataRow::Populated,
+    })
+}
+
 fn prepare_profile_layout(root: &Path) -> io::Result<(PathBuf, PathBuf)> {
     fs::create_dir_all(root)?;
     #[cfg(unix)]
@@ -2574,32 +2563,21 @@ impl SqliteSession {
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             initialize_session_schema(&transaction)?;
             transaction.commit()?;
-            let has_metadata: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_metadata')",
-                [],
-                |row| row.get(0),
-            )?;
-            let exists: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = ?1)",
-                [id.as_str()],
-                |row| row.get(0),
-            )? || (has_metadata
-                && connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM session_metadata WHERE session_id = ?1)",
-                    [id.as_str()],
-                    |row| row.get(0),
-                )?);
-            if resume && !exists {
-                return Err(SessionNotFound.into());
-            }
-            // `pin_system_prompt` stamps a metadata row before the session is opened, so only
-            // stored messages make a brand-new ID a duplicate.
             let has_messages: bool = connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = ?1)",
                 [id.as_str()],
                 |row| row.get(0),
             )?;
-            if !resume && has_messages {
+            let metadata = metadata_row_state(&connection, id.as_str())?;
+            // Upstream `get_session` finds a metadata-only row, so a resume accepts it. A new
+            // session may only reuse the bare row `pin_system_prompt` stamps just before the
+            // open: any other metadata (title, archive/pin flags, counters, ...) belongs to an
+            // existing session and its ID is taken (`create_exclusive` -> SessionExists).
+            let exists = has_messages || metadata != MetadataRow::Absent;
+            if resume && !exists {
+                return Err(SessionNotFound.into());
+            }
+            if !resume && (has_messages || metadata == MetadataRow::Populated) {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "session ID already exists",
@@ -2640,7 +2618,11 @@ pub async fn session_export_metadata(
 ) -> Result<Option<SessionExportMetadata>, AdapterError> {
     tokio::task::spawn_blocking(move || {
         let (root, _) = prepare_profile_layout(&root)?;
-        let connection = connect(&root.join("sessions.sqlite3"))?;
+        let db_path = root.join("sessions.sqlite3");
+        if !db_path.is_file() {
+            return Ok(None);
+        }
+        let connection = connect_existing(&db_path)?;
         let row = connection
             .query_row(
                 "SELECT title, source, model, billing_provider, cwd, git_branch, started_at, ended_at, \
@@ -3046,7 +3028,45 @@ fn resolve_parent(path: &Path) -> PathBuf {
     }
 }
 
-fn connect(path: &Path) -> Result<Connection, AdapterError> {
+/// `VACUUM INTO` a new owner-only file. SQLite accepts an existing empty target, so the file is
+/// created `0600` first instead of inheriting the process umask.
+fn vacuum_into_private(connection: &Connection, target: &Path) -> Result<(), AdapterError> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    drop(options.open(target)?);
+    if let Err(error) = connection.execute("VACUUM INTO ?1", [target.to_string_lossy().as_ref()]) {
+        let _ = fs::remove_file(target);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+/// Open an existing store read-only for reports and exports: never creates the file, never
+/// changes its mode, and refuses to follow a symlink.
+pub(crate) fn connect_existing(path: &Path) -> Result<Connection, AdapterError> {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| io::Error::other("database path must name a file"))?;
+    check_local_file(path)?;
+    for suffix in ["-journal", "-wal", "-shm"] {
+        check_local_file(&path.with_file_name(format!("{file_name}{suffix}")))?;
+    }
+    let connection = Connection::open_with_flags(
+        resolve_parent(path),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    Ok(connection)
+}
+
+/// Open (creating if needed) a profile store and tighten it to owner-only.
+pub(crate) fn connect(path: &Path) -> Result<Connection, AdapterError> {
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -3602,7 +3622,6 @@ pub struct SessionUsageTotals {
 }
 
 impl SqliteSession {
-    /// Remove every row this session owns (`/quit --delete`: `SessionDB.delete_session`).
     /// Whether this session carries the durable pin flag.
     pub async fn pinned(&self) -> Result<bool, AdapterError> {
         let path = self.db_path.clone();
@@ -3665,6 +3684,7 @@ impl SqliteSession {
         .await?
     }
 
+    /// Remove every row this session owns (`/quit --delete`: `SessionDB.delete_session`).
     pub async fn delete(self) -> Result<(), AdapterError> {
         let path = self.db_path.clone();
         let id = self.id.to_string();
@@ -3674,17 +3694,7 @@ impl SqliteSession {
             let mut connection = connect(&path)?;
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            for table in [
-                "messages",
-                "compactions",
-                "compaction_guards",
-                "started_tools",
-                "session_metadata",
-                "session_model_usage",
-            ] {
-                transaction
-                    .execute(&format!("DELETE FROM {table} WHERE session_id = ?1"), [&id])?;
-            }
+            delete_session_rows(&transaction, &id)?;
             transaction.commit()?;
             Ok(())
         })
@@ -3976,23 +3986,40 @@ pub fn recover_session_database(
         "ATTACH DATABASE ?1 AS src",
         [copied.to_string_lossy().as_ref()],
     )?;
-    let tables = [
-        "session_metadata",
-        "messages",
-        "compactions",
-        "started_tools",
-        "session_model_usage",
-        "permanent_approvals",
-        "cron_claims",
-        "cron_incidents",
-        "cron_cancellations",
-        "cron_outcomes",
-        "delivery_ledger",
-        "run_idempotency",
-    ];
+    // Every ordinary table in the source, not a fixed list, so tables added by later features
+    // (compaction_guards, ...) are never silently dropped. Virtual tables and their shadow
+    // tables are rebuilt by SQLite itself, and sqlite_* tables are internal.
+    let tables: Vec<String> = {
+        let mut statement = connection.prepare(
+            "SELECT name, sql FROM src.sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name",
+        )?;
+        let all = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let virtual_tables: Vec<&String> = all
+            .iter()
+            .filter(|(_, sql)| {
+                sql.as_deref()
+                    .is_some_and(|sql| sql.to_ascii_uppercase().starts_with("CREATE VIRTUAL"))
+            })
+            .map(|(name, _)| name)
+            .collect();
+        all.iter()
+            .filter(|(name, sql)| {
+                !virtual_tables.contains(&name)
+                    && !virtual_tables
+                        .iter()
+                        .any(|virtual_name| name.starts_with(&format!("{virtual_name}_")))
+                    && sql.is_some()
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    };
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut copied_tables = Vec::new();
-    for table in tables {
+    for table in tables.iter().map(String::as_str) {
         let source_exists: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM src.sqlite_master WHERE type='table' AND name=?1)",
             [table],
@@ -4021,6 +4048,15 @@ pub fn recover_session_database(
                 continue;
             };
             transaction.execute_batch(&ddl)?;
+            let indexes = transaction
+                .prepare(
+                    "SELECT sql FROM src.sqlite_master WHERE type='index' AND tbl_name=?1 AND sql IS NOT NULL",
+                )?
+                .query_map([table], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for index in indexes {
+                transaction.execute_batch(&index)?;
+            }
         }
         let source_columns = transaction
             .prepare(&format!(
@@ -4063,7 +4099,9 @@ pub fn recover_session_database(
     transaction.commit()?;
     connection.execute("DETACH DATABASE src", [])?;
     drop(connection);
-    fs::rename(&staged, output)?;
+    // Publish without clobbering: hard_link fails if the output appeared since the early check.
+    fs::hard_link(&staged, output)?;
+    let _ = fs::remove_file(&staged);
     Ok(RecoveryRebuild {
         source: source.display().to_string(),
         output: output.display().to_string(),
@@ -4371,7 +4409,11 @@ mod snapshot_tests {
                      CREATE TABLE delivery_ledger (id TEXT PRIMARY KEY, state TEXT);
                      INSERT INTO delivery_ledger VALUES ('d', 'pending');
                      CREATE TABLE run_idempotency (key TEXT PRIMARY KEY, run_id TEXT);
-                     INSERT INTO run_idempotency VALUES ('k', 'r');",
+                     INSERT INTO run_idempotency VALUES ('k', 'r');
+                     INSERT INTO compaction_guards VALUES ('s1', '{}');
+                     CREATE TABLE future_feature (k TEXT PRIMARY KEY, v TEXT);
+                     CREATE INDEX future_feature_v ON future_feature(v);
+                     INSERT INTO future_feature VALUES ('a', 'b');",
                 )
                 .unwrap();
         }
@@ -4382,6 +4424,8 @@ mod snapshot_tests {
             "cron_outcomes",
             "delivery_ledger",
             "run_idempotency",
+            "compaction_guards",
+            "future_feature",
         ] {
             assert!(
                 report
@@ -4393,6 +4437,8 @@ mod snapshot_tests {
             );
         }
         assert!(source.is_file(), "recovery must not touch its source");
+        // Publishing never clobbers an output that appeared meanwhile.
+        assert!(recover_session_database(&source, &output).is_err());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

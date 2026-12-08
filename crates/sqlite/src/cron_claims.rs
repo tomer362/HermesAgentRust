@@ -52,14 +52,6 @@ impl SqliteCronClaims {
                     reason TEXT,
                     cancelled_at INTEGER NOT NULL,
                     PRIMARY KEY(job_id, occurrence)
-                );
-                CREATE TABLE IF NOT EXISTS cron_incidents (
-                    id TEXT PRIMARY KEY NOT NULL,
-                    job_id TEXT NOT NULL,
-                    occurrence TEXT NOT NULL,
-                    state TEXT NOT NULL,
-                    created_at INTEGER NOT NULL,
-                    acked_at INTEGER
                 );",
             )?;
             let connection = connect(&db_path)?;
@@ -186,7 +178,8 @@ impl SqliteCronClaims {
         let claim = claim.clone();
         tokio::task::spawn_blocking(move || {
             let mut connection = connect(&path)?;
-            let transaction = connection.transaction()?;
+            let transaction =
+                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let removed = transaction.execute(
                 "DELETE FROM cron_claims WHERE job_id = ?1 AND occurrence = ?2 AND token = ?3",
                 params![claim.job_id, claim.occurrence, claim.token],
@@ -201,21 +194,6 @@ impl SqliteCronClaims {
                     "INSERT INTO cron_outcomes(job_id, occurrence, outcome) VALUES (?1, ?2, ?3)",
                     params![claim.job_id, claim.occurrence, value],
                 )?;
-                if outcome == CronOutcome::Failed {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |elapsed| elapsed.as_secs() as i64);
-                    transaction.execute(
-                        "INSERT INTO cron_incidents(id, job_id, occurrence, state, created_at) \
-                         VALUES (?1, ?2, ?3, 'detected', ?4) ON CONFLICT(id) DO NOTHING",
-                        params![
-                            format!("{}:{}", claim.job_id, claim.occurrence),
-                            claim.job_id,
-                            claim.occurrence,
-                            now
-                        ],
-                    )?;
-                }
             }
             transaction.commit()?;
             Ok(removed == 1)
@@ -234,7 +212,8 @@ impl SqliteCronClaims {
         let reason = reason.map(str::to_owned);
         tokio::task::spawn_blocking(move || {
             let mut connection = connect(&path)?;
-            let transaction = connection.transaction()?;
+            let transaction =
+                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let claim = transaction
                 .query_row(
                     "SELECT occurrence, token FROM cron_claims WHERE job_id = ?1",

@@ -9,8 +9,6 @@ use std::path::Path;
 use hermes_runtime::AdapterError;
 use rusqlite::{Connection, params};
 
-use crate::connect;
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct InsightsModel {
     pub model: String,
@@ -94,7 +92,7 @@ pub fn insights_report(
     if !db_path.is_file() {
         return Ok(empty_report(days, source));
     }
-    let connection: Connection = connect(&db_path)?;
+    let connection: Connection = crate::connect_existing(&db_path)?;
     let has_table = |name: &str| -> rusqlite::Result<bool> {
         connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
@@ -115,14 +113,14 @@ pub fn insights_report(
     if has_metadata {
         let sql = "SELECT COUNT(*) FROM session_metadata \
              WHERE COALESCE(started_at, 0) >= ?1 \
-             AND (?2 IS NULL OR source = ?2)";
+             AND (?2 IS NULL OR COALESCE(source, 'cli') = ?2)";
         report.sessions =
             connection.query_row(sql, params![cutoff, source], |row| row.get::<_, i64>(0))? as u64;
 
         if has_metadata {
             let mut costs = connection.prepare(
                 "SELECT COALESCE(cost_status, 'unknown'), COUNT(*) FROM session_metadata \
-                 WHERE COALESCE(started_at, 0) >= ?1 AND (?2 IS NULL OR source = ?2) \
+                 WHERE COALESCE(started_at, 0) >= ?1 AND (?2 IS NULL OR COALESCE(source, 'cli') = ?2) \
                  GROUP BY COALESCE(cost_status, 'unknown')",
             )?;
             for row in costs.query_map(params![cutoff, source], |row| {
@@ -137,9 +135,9 @@ pub fn insights_report(
             }
         }
         let mut statement = connection.prepare(
-            "SELECT COALESCE(source, 'unknown'), COUNT(*) FROM session_metadata \
-             WHERE COALESCE(started_at, 0) >= ?1 AND (?2 IS NULL OR source = ?2) \
-             GROUP BY COALESCE(source, 'unknown') ORDER BY COUNT(*) DESC",
+            "SELECT COALESCE(source, 'cli'), COUNT(*) FROM session_metadata \
+             WHERE COALESCE(started_at, 0) >= ?1 AND (?2 IS NULL OR COALESCE(source, 'cli') = ?2) \
+             GROUP BY COALESCE(source, 'cli') ORDER BY COUNT(*) DESC",
         )?;
         let rows = statement.query_map(params![cutoff, source], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
@@ -152,7 +150,7 @@ pub fn insights_report(
     if has_metadata {
         let mut statement = connection.prepare(
             "SELECT COALESCE(started_at, ended_at, 0) FROM session_metadata \
-             WHERE COALESCE(started_at, 0) >= ?1 AND (?2 IS NULL OR source = ?2)",
+             WHERE COALESCE(started_at, 0) >= ?1 AND (?2 IS NULL OR COALESCE(source, 'cli') = ?2)",
         )?;
         let rows = statement.query_map(params![cutoff, source], |row| row.get::<_, f64>(0))?;
         use chrono::{Datelike, Timelike};
@@ -209,7 +207,7 @@ pub fn insights_report(
             if source.is_some() {
                 "SELECT COUNT(*) FROM messages m \
                  JOIN session_metadata sm ON sm.session_id = m.session_id \
-                 WHERE COALESCE(sm.started_at, 0) >= ?1 AND sm.source = ?2"
+                 WHERE COALESCE(sm.started_at, 0) >= ?1 AND COALESCE(sm.source, 'cli') = ?2"
             } else {
                 "SELECT COUNT(*) FROM messages m \
                  JOIN session_metadata sm ON sm.session_id = m.session_id \
@@ -227,7 +225,7 @@ pub fn insights_report(
             if source.is_some() {
                 "SELECT m.payload FROM messages m \
                  JOIN session_metadata sm ON sm.session_id = m.session_id \
-                 WHERE COALESCE(sm.started_at, 0) >= ?1 AND sm.source = ?2"
+                 WHERE COALESCE(sm.started_at, 0) >= ?1 AND COALESCE(sm.source, 'cli') = ?2"
             } else {
                 "SELECT m.payload FROM messages m \
                  JOIN session_metadata sm ON sm.session_id = m.session_id \
@@ -289,7 +287,7 @@ pub fn insights_report(
         ""
     };
     let usage_source = if has_metadata {
-        "AND (?2 IS NULL OR sm.source = ?2)"
+        "AND (?2 IS NULL OR COALESCE(sm.source, 'cli') = ?2)"
     } else {
         "AND ?2 IS NULL"
     };

@@ -75,9 +75,8 @@ pub fn inspect_session_database(path: &Path) -> Result<RecoveryInspection, Adapt
         "session_model_usage",
         "compactions",
         "started_tools",
-        "approval_grants",
+        "permanent_approvals",
         "cron_claims",
-        "cron_incidents",
     ] {
         let exists: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
