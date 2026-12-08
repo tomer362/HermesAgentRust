@@ -130,6 +130,13 @@ async fn hermes(state: &Path, args: &[&str]) -> Output {
             .arg("--state-dir")
             .arg(&state)
             .args(&args);
+        // Winsock cannot initialise without SystemRoot (os error 10106).
+        #[cfg(windows)]
+        for name in ["SystemRoot", "WINDIR"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
         command.output().unwrap()
     })
     .await

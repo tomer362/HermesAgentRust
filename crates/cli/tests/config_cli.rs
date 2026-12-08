@@ -44,7 +44,8 @@ fn seed(state: &Path) -> std::path::PathBuf {
 #[test]
 fn paths_and_defaults_are_reported() {
     let temp = TempDir::new().unwrap();
-    let state = temp.path().join("home");
+    // The CLI reports resolved paths; macOS temp dirs sit behind the `/var` symlink.
+    let state = temp.path().canonicalize().unwrap().join("home");
     let profile = seed(&state);
 
     let path = cli(&state, &["path"]);

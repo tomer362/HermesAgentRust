@@ -29,6 +29,12 @@ fn start_gateway(state: &Path, write_approval: bool) -> (ChildGuard, String) {
     .unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
     command.env_clear();
+    #[cfg(windows)]
+    for name in ["SystemRoot", "WINDIR"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
     command
         .env("API_SERVER_HOST", "127.0.0.1")
         .env("API_SERVER_PORT", "0")

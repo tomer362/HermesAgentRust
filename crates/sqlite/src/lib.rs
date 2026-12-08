@@ -2005,8 +2005,16 @@ fn connect(path: &Path) -> Result<Connection, AdapterError> {
     ] {
         check_local_file(&path.with_file_name(name))?;
     }
-    let connection =
-        Connection::open_with_flags(path, OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+    // SQLITE_OPEN_NOFOLLOW rejects a symlink in any path component, so resolve the directory
+    // (macOS `/var` -> `/private/var`, a symlinked home) and keep the refusal for the file itself.
+    let resolved = match (path.parent().map(fs::canonicalize), path.file_name()) {
+        (Some(Ok(directory)), Some(name)) => directory.join(name),
+        _ => path.to_path_buf(),
+    };
+    let connection = Connection::open_with_flags(
+        &resolved,
+        OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
     connection.busy_timeout(Duration::from_secs(5))?;
     Ok(connection)
 }
