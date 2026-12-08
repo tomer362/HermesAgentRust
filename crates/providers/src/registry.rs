@@ -93,6 +93,48 @@ pub fn route_profile(name: &str) -> Option<&'static ProviderProfile> {
     }
 }
 
+/// Extra credential variables a provider accepts after its primary `key_env`, in upstream's
+/// `env_vars` order (`plugins/model-providers/{meta-ai,router}/__init__.py`).
+pub fn credential_envs(profile: &ProviderProfile) -> &'static [&'static str] {
+    match profile.name {
+        "meta-ai" => &["META_API_KEY", "META_MODEL_API_KEY"],
+        "router" => &["ROUTER_API_KEY"],
+        _ => &[],
+    }
+}
+
+/// LM Studio's local server accepts requests without a credential (`hermes_cli/auth.py`).
+pub fn requires_credential(profile: &ProviderProfile) -> bool {
+    profile.name != "lmstudio"
+}
+
+/// The wire protocol a provider declares (`api_mode=` in its upstream profile).
+pub fn declared_api_mode(profile: &ProviderProfile) -> Option<ApiMode> {
+    match profile.name {
+        "meta-ai" | "router" | "xai" => Some(ApiMode::CodexResponses),
+        "anthropic" => Some(ApiMode::AnthropicMessages),
+        _ => None,
+    }
+}
+
+/// `normalize_lmstudio_runtime_base_url`: the OpenAI-compatible root, whichever of
+/// `/api/v1`, `/api` or `/v1` the user pasted.
+pub fn normalize_lmstudio_base_url(base_url: &str) -> String {
+    let mut root = base_url.trim().trim_end_matches('/');
+    for suffix in ["/api/v1", "/api", "/v1"] {
+        if let Some(stripped) = root.strip_suffix(suffix) {
+            root = stripped.trim_end_matches('/');
+            break;
+        }
+    }
+    let root = if root.is_empty() {
+        "http://127.0.0.1:1234"
+    } else {
+        root
+    };
+    format!("{root}/v1")
+}
+
 /// Whether `name` (already normalized) is a built-in provider name.
 pub fn is_builtin_name(name: &str) -> bool {
     profile(name).is_some()
@@ -159,6 +201,9 @@ mod tests {
             ("xiaomi", ApiMode::ChatCompletions),
             ("novita", ApiMode::ChatCompletions),
             ("xai", ApiMode::CodexResponses),
+            ("meta-ai", ApiMode::CodexResponses),
+            ("router", ApiMode::CodexResponses),
+            ("lmstudio", ApiMode::ChatCompletions),
         ] {
             let profile = profile(name).expect("registered provider");
             assert_eq!(
@@ -166,6 +211,43 @@ mod tests {
                 expected,
                 "{name} mode"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod upstream_tests {
+    use super::*;
+
+    #[test]
+    fn aliases_credentials_and_modes_match_upstream_profiles() {
+        assert_eq!(route_profile("lm-studio").unwrap().name, "lmstudio");
+        assert_eq!(route_profile("lm_studio").unwrap().name, "lmstudio");
+        assert_eq!(route_profile("or").unwrap().name, "openrouter");
+        assert_eq!(route_profile("claude-oauth").unwrap().name, "anthropic");
+        assert_eq!(route_profile("muse-spark").unwrap().name, "meta-ai");
+        assert_eq!(route_profile("ramp").unwrap().name, "router");
+        assert!(credential_envs(profile("meta-ai").unwrap()).contains(&"META_API_KEY"));
+        assert!(credential_envs(profile("router").unwrap()).contains(&"ROUTER_API_KEY"));
+        assert!(!requires_credential(profile("lmstudio").unwrap()));
+        for name in ["meta-ai", "router", "xai"] {
+            assert_eq!(
+                declared_api_mode(profile(name).unwrap()),
+                Some(ApiMode::CodexResponses)
+            );
+        }
+    }
+
+    #[test]
+    fn lmstudio_base_url_normalizes_like_upstream() {
+        for (given, want) in [
+            ("http://127.0.0.1:1234/api/v1", "http://127.0.0.1:1234/v1"),
+            ("http://host:1234/api", "http://host:1234/v1"),
+            ("http://host:1234/v1/", "http://host:1234/v1"),
+            ("http://host:1234", "http://host:1234/v1"),
+            ("", "http://127.0.0.1:1234/v1"),
+        ] {
+            assert_eq!(normalize_lmstudio_base_url(given), want, "{given}");
         }
     }
 }
