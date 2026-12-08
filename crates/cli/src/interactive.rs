@@ -1550,7 +1550,7 @@ impl Repl {
             let route = match crate::providers::find(&config.custom_providers, name) {
                 Some(entry) => crate::providers::route(entry, None, None, None, None),
                 None => crate::providers::builtin_route_pooled(name, &self.root)?.inspect(|_| builtin = true).ok_or_else(|| {
-                    format!("Unknown provider '{name}'. This port supports openrouter, anthropic (aliases openai, claude) and custom providers from config.yaml.")
+                    format!("Unknown provider '{name}'. Run `hermes auth` to see the provider list, or add a custom provider to config.yaml.")
                 })?,
             };
             target = request
