@@ -198,8 +198,7 @@ mod tests {
     #[test]
     fn a_rejected_set_leaves_the_store_unchanged() {
         let temp = TempDir::new().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let notepad = CronNotepad::open(&root).unwrap();
+        let notepad = CronNotepad::open(temp.path()).unwrap();
         let chunk = "x".repeat(MAX_VALUE_BYTES);
         for index in 0..3 {
             notepad.set("job", &format!("k{index}"), &chunk).unwrap();

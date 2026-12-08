@@ -294,7 +294,7 @@ pub fn set_journal_mode(path: &Path, mode: &str, force: bool) -> Result<String, 
         }
     }
     let connection = Connection::open_with_flags(
-        path,
+        resolve_parent(path),
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     connection.busy_timeout(Duration::from_secs(5))?;
@@ -4384,9 +4384,9 @@ mod snapshot_tests {
     #[test]
     fn a_successful_snapshot_replaces_the_destination() {
         let temporary = TempDir::new().unwrap();
-        let source = temporary.path().canonicalize().unwrap().join("source.db");
+        let source = temporary.path().join("source.db");
         store(&source);
-        let destination = temporary.path().canonicalize().unwrap().join("snapshot.db");
+        let destination = temporary.path().join("snapshot.db");
         fs::write(&destination, b"previous").unwrap();
         snapshot_database(&source, &destination).unwrap();
         let snapshot = Connection::open(&destination).unwrap();
