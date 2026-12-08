@@ -4389,7 +4389,7 @@ mod snapshot_tests {
         let destination = temporary.path().join("snapshot.db");
         fs::write(&destination, b"previous").unwrap();
         snapshot_database(&source, &destination).unwrap();
-        let snapshot = Connection::open(&destination).unwrap();
+        let snapshot = Connection::open(destination.canonicalize().unwrap()).unwrap();
         let rows: i64 = snapshot
             .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
             .unwrap();
