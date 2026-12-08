@@ -332,14 +332,20 @@ mod tests {
     #[test]
     fn bash_syntax_is_valid() {
         let script = script(Shell::Bash);
-        let temporary = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(temporary.path(), &script).unwrap();
-        let status = std::process::Command::new("bash")
+        // Feed the script on stdin: a Windows temp path is not a path bash can open.
+        use std::io::Write as _;
+        let mut child = std::process::Command::new("bash")
             .arg("-n")
-            .arg(temporary.path())
-            .status()
+            .stdin(std::process::Stdio::piped())
+            .spawn()
             .expect("bash is available");
-        assert!(status.success());
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
     }
 
     #[test]
