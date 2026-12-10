@@ -262,7 +262,10 @@ env:HERMES_MANAGED_DIR	env_var	hermes_cli/doctor_config.py (+1 more)	partial	cra
 env:HERMES_MATRIX_TEXT_BATCH_DELAY_SECONDS	env_var	plugins/platforms/matrix/adapter.py	none		
 env:HERMES_MATRIX_TEXT_BATCH_SPLIT_DELAY_SECONDS	env_var	plugins/platforms/matrix/adapter.py	none		
 env:HERMES_MAX_ITERATIONS	env_var	gateway/run.py (+2 more)	none		
-env:HERMES_MEDIA_TRUST_RECENT_SECONDS	env_var	gateway/run.py	none		
+env:HERMES_MEDIA_TRUST_RECENT_SECONDS	env_var	gateway/platforms/base.py	partial	crates/gateway/src/media.rs	credential denylist, cache/operator allowlist and recency window; remote sandbox fetch, docker path translation and kanban attachment roots not ported
+env:HERMES_MEDIA_DELIVERY_STRICT	env_var	gateway/media_policy.py	partial	crates/gateway/src/media.rs	credential denylist, cache/operator allowlist and recency window; remote sandbox fetch, docker path translation and kanban attachment roots not ported
+env:HERMES_MEDIA_ALLOW_DIRS	env_var	gateway/media_policy.py	partial	crates/gateway/src/media.rs	credential denylist, cache/operator allowlist and recency window; remote sandbox fetch, docker path translation and kanban attachment roots not ported
+env:HERMES_MEDIA_TRUST_RECENT_FILES	env_var	gateway/media_policy.py	partial	crates/gateway/src/media.rs	credential denylist, cache/operator allowlist and recency window; remote sandbox fetch, docker path translation and kanban attachment roots not ported
 env:HERMES_MINT_BIN_DIR	env_var	scripts/build/mint_launchers.py	none		
 env:HERMES_MINT_PYTHON	env_var	scripts/build/mint_launchers.py	none		
 env:HERMES_MINT_SPECS	env_var	scripts/build/mint_launchers.py	none		

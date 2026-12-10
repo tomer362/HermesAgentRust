@@ -210,7 +210,25 @@ where
     let address = listener.local_addr()?;
     println!("Gateway API listening at http://{address}");
     io::stdout().flush()?;
-    serve(listener, state, shutdown).await
+    let log_root = state.profile_root.clone();
+    let model = state.model_name.clone();
+    // Upstream api_server.py:4008 / :4049.
+    let _ = crate::logging::append(
+        &log_root,
+        "INFO",
+        "gateway.platforms.api_server",
+        "",
+        &format!("[api_server] API server listening on http://{address} (model: {model})"),
+    );
+    let result = serve(listener, state, shutdown).await;
+    let _ = crate::logging::append(
+        &log_root,
+        "INFO",
+        "gateway.platforms.api_server",
+        "",
+        "[api_server] API server stopped",
+    );
+    result
 }
 
 pub fn selected_profile_name(profile_root: &Path) -> Option<String> {
