@@ -1695,176 +1695,6 @@ fn migrate(root: &Path) -> Result<()> {
     let missing = missing_config_paths(doc::defaults(), &user, Vec::new());
     let mut updated = raw.clone();
     let warnings: Vec<String> = Vec::new();
-    // 40 -> 41: drop the plugin-era "## Messaging other agents" append from every roster
-    // SOUL.md; Bot Chat sessions get the live roster instead.
-    step!(current, explicit_version, failed_step, 41, {
-        let mut cleaned = Vec::new();
-        for (name, soul) in roster_souls(root) {
-            let Ok(text) = fs::read_to_string(&soul) else {
-                continue;
-            };
-            let Some(stripped) = strip_legacy_protocol(&text) else {
-                continue;
-            };
-            if fs::write(&soul, stripped).is_ok() {
-                cleaned.push(name);
-            }
-        }
-        if !cleaned.is_empty() {
-            println!(
-                "  \u{2713} Removed the plugin-era 'Messaging other agents' section from SOUL.md ({}) — Bot Chat sessions now get the live roster instead.",
-                cleaned.join(", ")
-            );
-        }
-    });
-
-    // 33 -> 34: one-time personality reset. Persistence used to write rendered text to
-    // agent.system_prompt; display.personality is authoritative now. Reset a saved name; the
-    // rendered-text scrub needs the personality catalog and remains open.
-    step!(current, explicit_version, failed_step, 34, {
-        if let Some(personality) = doc::get_path(&user, "display.personality")
-            .ok()
-            .flatten()
-            .and_then(Value::as_str)
-            .map(|personality| personality.trim().to_lowercase())
-            .filter(|personality| {
-                !personality.is_empty()
-                    && !matches!(personality.as_str(), "none" | "default" | "neutral")
-            })
-        {
-            updated = doc::set_text(
-                &updated,
-                "display.personality",
-                &Value::String(String::new()),
-                false,
-            )
-            .context("reset display.personality")?;
-            println!(
-                "  \u{2713} Personality reset to none (was '{personality}'). Personality state was previously saved inconsistently across surfaces and could re-enable a personality you had turned off. Run /personality {personality} to turn it back on."
-            );
-        }
-    });
-
-    // 37 -> 38: drop the removed bundled NeMo Relay plugin from plugins.enabled.
-    step!(current, explicit_version, failed_step, 38, {
-        if let Some(enabled) = doc::get_path(&user, "plugins.enabled")
-            .ok()
-            .flatten()
-            .and_then(Value::as_array)
-        {
-            let removed = enabled
-                .iter()
-                .filter_map(Value::as_str)
-                .filter(|name| matches!(*name, "nemo_relay" | "observability/nemo_relay"))
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            if !removed.is_empty() {
-                let kept = enabled
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .filter(|name| !matches!(*name, "nemo_relay" | "observability/nemo_relay"))
-                    .map(|name| Value::String(name.to_owned()))
-                    .collect::<Vec<_>>();
-                updated = doc::set_text(&updated, "plugins.enabled", &Value::Array(kept), false)
-                    .context("remove the legacy Relay plugin")?;
-                println!(
-                    "  \u{26a0} Removed legacy Relay plugin from plugins.enabled: {}. Configure a standard user or system Relay plugins.toml, or use HERMES_NEMO_RELAY_PLUGINS_TOML for an explicit user-file override.",
-                    removed.join(", ")
-                );
-            }
-        }
-    });
-
-    // 38 -> 39: strip the retired `bfl` toolset wherever a backfill or picker save wrote it,
-    // so stale config cannot resurrect an unknown toolset.
-    let mut removed_bfl = false;
-    step!(current, explicit_version, failed_step, 39, {
-        let strip_bfl = |entries: &[Value]| {
-            entries
-                .iter()
-                .filter_map(Value::as_str)
-                .filter(|name| *name != "bfl")
-                .map(|name| Value::String(name.to_owned()))
-                .collect::<Vec<_>>()
-        };
-        for section in ["platform_toolsets", "known_builtin_toolsets"] {
-            let Some(mapping) = doc::get_path(&user, section)
-                .ok()
-                .flatten()
-                .and_then(Value::as_object)
-            else {
-                continue;
-            };
-            for (platform, entries) in mapping {
-                let Some(entries) = entries.as_array() else {
-                    continue;
-                };
-                if !entries.iter().any(|name| name.as_str() == Some("bfl")) {
-                    continue;
-                }
-                updated = doc::set_text(
-                    &updated,
-                    &format!("{section}.{platform}"),
-                    &Value::Array(strip_bfl(entries)),
-                    false,
-                )
-                .with_context(|| {
-                    format!("remove the retired bfl toolset from {section}.{platform}")
-                })?;
-                removed_bfl = true;
-            }
-        }
-    });
-    if removed_bfl {
-        println!(
-            "  \u{2713} Removed the retired BFL FLUX 3 toolset from saved toolset lists \u{2014} video generation now lives under `hermes tools` \u{2192} Video Generation (Nous Subscription or FAL)."
-        );
-    }
-
-    // 15 -> 16: display.tool_progress_overrides -> display.platforms.<plat>.tool_progress.
-    step!(current, explicit_version, failed_step, 16, {
-        if let Some(overrides) = doc::get_path(&user, "display.tool_progress_overrides")
-            .ok()
-            .flatten()
-            .and_then(Value::as_object)
-            && !overrides.is_empty()
-        {
-            let platforms = doc::get_path(&user, "display.platforms")
-                .ok()
-                .flatten()
-                .and_then(Value::as_object);
-            let mut migrated = Vec::new();
-            for (platform, mode) in overrides {
-                let existing = platforms
-                    .and_then(|platforms| platforms.get(platform))
-                    .and_then(Value::as_object)
-                    .and_then(|platform| platform.get("tool_progress"));
-                if existing.is_some() {
-                    continue;
-                }
-                updated = doc::set_text(
-                    &updated,
-                    &format!("display.platforms.{platform}.tool_progress"),
-                    mode,
-                    false,
-                )
-                .with_context(|| format!("migrate display.platforms.{platform}.tool_progress"))?;
-                migrated.push(format!("{platform}={mode}"));
-            }
-            if let Some(next) = doc::unset_text(&updated, "display.tool_progress_overrides")
-                .context("remove display.tool_progress_overrides")?
-            {
-                updated = next;
-            }
-            if !migrated.is_empty() {
-                println!(
-                    "  \u{2713} Migrated tool_progress_overrides \u{2192} display.platforms: {}",
-                    migrated.join(", ")
-                );
-            }
-        }
-    });
-
     // 11 -> 12: custom_providers list -> providers dict. Entries are normalized to the v12 shape,
     // a colliding key gets a suffix and the legacy list is removed.
     step!(current, explicit_version, failed_step, 12, {
@@ -2003,6 +1833,50 @@ fn migrate(root: &Path) -> Result<()> {
         }
     });
 
+    // 15 -> 16: display.tool_progress_overrides -> display.platforms.<plat>.tool_progress.
+    step!(current, explicit_version, failed_step, 16, {
+        if let Some(overrides) = doc::get_path(&user, "display.tool_progress_overrides")
+            .ok()
+            .flatten()
+            .and_then(Value::as_object)
+            && !overrides.is_empty()
+        {
+            let platforms = doc::get_path(&user, "display.platforms")
+                .ok()
+                .flatten()
+                .and_then(Value::as_object);
+            let mut migrated = Vec::new();
+            for (platform, mode) in overrides {
+                let existing = platforms
+                    .and_then(|platforms| platforms.get(platform))
+                    .and_then(Value::as_object)
+                    .and_then(|platform| platform.get("tool_progress"));
+                if existing.is_some() {
+                    continue;
+                }
+                updated = doc::set_text(
+                    &updated,
+                    &format!("display.platforms.{platform}.tool_progress"),
+                    mode,
+                    false,
+                )
+                .with_context(|| format!("migrate display.platforms.{platform}.tool_progress"))?;
+                migrated.push(format!("{platform}={mode}"));
+            }
+            if let Some(next) = doc::unset_text(&updated, "display.tool_progress_overrides")
+                .context("remove display.tool_progress_overrides")?
+            {
+                updated = next;
+            }
+            if !migrated.is_empty() {
+                println!(
+                    "  \u{2713} Migrated tool_progress_overrides \u{2192} display.platforms: {}",
+                    migrated.join(", ")
+                );
+            }
+        }
+    });
+
     // 16 -> 17: move legacy compression.summary_* keys into auxiliary.compression unless the
     // auxiliary slot already has an explicit value.
     step!(current, explicit_version, failed_step, 17, {
@@ -2023,8 +1897,9 @@ fn migrate(root: &Path) -> Result<()> {
                 };
                 let text = match value {
                     Value::String(text) => text.trim().to_owned(),
-                    Value::Number(number) => number.to_string(),
-                    Value::Bool(flag) => flag.to_string(),
+                    // Upstream `str(raw).strip() if raw else ""`: falsy values read as absent.
+                    Value::Number(number) if number.as_f64() != Some(0.0) => number.to_string(),
+                    Value::Bool(true) => "True".to_owned(),
                     _ => String::new(),
                 };
                 if text.is_empty() || (key == "provider" && text == "auto") {
@@ -2173,6 +2048,19 @@ fn migrate(root: &Path) -> Result<()> {
         }
     });
 
+    // 24 -> 25: model_catalog TTL 24h -> 1h only while the old default is still present.
+    step!(current, explicit_version, failed_step, 25, {
+        if section_value(&user, "model_catalog", "ttl_hours") == Some(Value::from(24)) {
+            write_config_key(
+                &mut updated,
+                "model_catalog",
+                "ttl_hours",
+                Some(&Value::from(1)),
+            )?;
+            println!("  \u{2713} Lowered model_catalog.ttl_hours to 1 (hourly picker refresh)");
+        }
+    });
+
     // 28 -> 29: memory/skills tri-state write_mode -> boolean write_approval.
     step!(current, explicit_version, failed_step, 29, {
         let mut touched = false;
@@ -2201,6 +2089,43 @@ fn migrate(root: &Path) -> Result<()> {
         }
         if touched {
             println!("  \u{2713} Renamed write_mode \u{2192} write_approval (boolean gate)");
+        }
+    });
+
+    // 30 -> 31: verify-on-stop OFF (one-time). Missing or the "auto" sentinel becomes false; an
+    // explicit true/false is preserved.
+    step!(current, explicit_version, failed_step, 31, {
+        let matches = match section_value(&user, "agent", "verify_on_stop") {
+            None => true,
+            Some(Value::String(text)) => text.trim().to_lowercase() == "auto",
+            _ => false,
+        };
+        if matches {
+            write_config_key(
+                &mut updated,
+                "agent",
+                "verify_on_stop",
+                Some(&Value::Bool(false)),
+            )?;
+            println!(
+                "  \u{2713} Turned off verify-on-stop (agent.verify_on_stop: false). Set it to true to re-enable, or \"auto\" for the legacy surface-aware behavior."
+            );
+        }
+    });
+
+    // 31 -> 32: flip the baked-in literal true to OFF (one-time). A true set after v32 is never
+    // touched because the step is gated by the initial config version.
+    step!(current, explicit_version, failed_step, 32, {
+        if section_value(&user, "agent", "verify_on_stop") == Some(Value::Bool(true)) {
+            write_config_key(
+                &mut updated,
+                "agent",
+                "verify_on_stop",
+                Some(&Value::Bool(false)),
+            )?;
+            println!(
+                "  \u{2713} Turned off verify-on-stop (agent.verify_on_stop: false) \u{2014} the old default was written into your config as a literal true. Set it to true again to re-enable, or \"auto\" for the legacy surface-aware behavior."
+            );
         }
     });
 
@@ -2246,52 +2171,29 @@ fn migrate(root: &Path) -> Result<()> {
         }
     });
 
-    // 24 -> 25: model_catalog TTL 24h -> 1h only while the old default is still present.
-    step!(current, explicit_version, failed_step, 25, {
-        if section_value(&user, "model_catalog", "ttl_hours") == Some(Value::from(24)) {
-            write_config_key(
-                &mut updated,
-                "model_catalog",
-                "ttl_hours",
-                Some(&Value::from(1)),
-            )?;
-            println!("  \u{2713} Lowered model_catalog.ttl_hours to 1 (hourly picker refresh)");
-        }
-    });
-
-    // 30 -> 31: verify-on-stop OFF (one-time). Missing or the "auto" sentinel becomes false; an
-    // explicit true/false is preserved.
-    step!(current, explicit_version, failed_step, 31, {
-        let matches = match section_value(&user, "agent", "verify_on_stop") {
-            None => true,
-            Some(Value::String(text)) => text.trim().to_lowercase() == "auto",
-            _ => false,
-        };
-        if matches {
-            write_config_key(
-                &mut updated,
-                "agent",
-                "verify_on_stop",
-                Some(&Value::Bool(false)),
-            )?;
+    // 33 -> 34: one-time personality reset. Persistence used to write rendered text to
+    // agent.system_prompt; display.personality is authoritative now. Reset a saved name; the
+    // rendered-text scrub needs the personality catalog and remains open.
+    step!(current, explicit_version, failed_step, 34, {
+        if let Some(personality) = doc::get_path(&user, "display.personality")
+            .ok()
+            .flatten()
+            .and_then(Value::as_str)
+            .map(|personality| personality.trim().to_lowercase())
+            .filter(|personality| {
+                !personality.is_empty()
+                    && !matches!(personality.as_str(), "none" | "default" | "neutral")
+            })
+        {
+            updated = doc::set_text(
+                &updated,
+                "display.personality",
+                &Value::String(String::new()),
+                false,
+            )
+            .context("reset display.personality")?;
             println!(
-                "  \u{2713} Turned off verify-on-stop (agent.verify_on_stop: false). Set it to true to re-enable, or \"auto\" for the legacy surface-aware behavior."
-            );
-        }
-    });
-
-    // 31 -> 32: flip the baked-in literal true to OFF (one-time). A true set after v32 is never
-    // touched because the step is gated by the initial config version.
-    step!(current, explicit_version, failed_step, 32, {
-        if section_value(&user, "agent", "verify_on_stop") == Some(Value::Bool(true)) {
-            write_config_key(
-                &mut updated,
-                "agent",
-                "verify_on_stop",
-                Some(&Value::Bool(false)),
-            )?;
-            println!(
-                "  \u{2713} Turned off verify-on-stop (agent.verify_on_stop: false) \u{2014} the old default was written into your config as a literal true. Set it to true again to re-enable, or \"auto\" for the legacy surface-aware behavior."
+                "  \u{2713} Personality reset to none (was '{personality}'). Personality state was previously saved inconsistently across surfaces and could re-enable a personality you had turned off. Run /personality {personality} to turn it back on."
             );
         }
     });
@@ -2344,6 +2246,83 @@ fn migrate(root: &Path) -> Result<()> {
         }
     });
 
+    // 37 -> 38: drop the removed bundled NeMo Relay plugin from plugins.enabled.
+    step!(current, explicit_version, failed_step, 38, {
+        if let Some(enabled) = doc::get_path(&user, "plugins.enabled")
+            .ok()
+            .flatten()
+            .and_then(Value::as_array)
+        {
+            let removed = enabled
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|name| matches!(*name, "nemo_relay" | "observability/nemo_relay"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            if !removed.is_empty() {
+                let kept = enabled
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|name| !matches!(*name, "nemo_relay" | "observability/nemo_relay"))
+                    .map(|name| Value::String(name.to_owned()))
+                    .collect::<Vec<_>>();
+                updated = doc::set_text(&updated, "plugins.enabled", &Value::Array(kept), false)
+                    .context("remove the legacy Relay plugin")?;
+                println!(
+                    "  \u{26a0} Removed legacy Relay plugin from plugins.enabled: {}. Configure a standard user or system Relay plugins.toml, or use HERMES_NEMO_RELAY_PLUGINS_TOML for an explicit user-file override.",
+                    removed.join(", ")
+                );
+            }
+        }
+    });
+
+    // 38 -> 39: strip the retired `bfl` toolset wherever a backfill or picker save wrote it,
+    // so stale config cannot resurrect an unknown toolset.
+    let mut removed_bfl = false;
+
+    step!(current, explicit_version, failed_step, 39, {
+        let strip_bfl = |entries: &[Value]| {
+            entries
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|name| *name != "bfl")
+                .map(|name| Value::String(name.to_owned()))
+                .collect::<Vec<_>>()
+        };
+        for section in ["platform_toolsets", "known_builtin_toolsets"] {
+            let Some(mapping) = doc::get_path(&user, section)
+                .ok()
+                .flatten()
+                .and_then(Value::as_object)
+            else {
+                continue;
+            };
+            for (platform, entries) in mapping {
+                let Some(entries) = entries.as_array() else {
+                    continue;
+                };
+                if !entries.iter().any(|name| name.as_str() == Some("bfl")) {
+                    continue;
+                }
+                updated = doc::set_text(
+                    &updated,
+                    &format!("{section}.{platform}"),
+                    &Value::Array(strip_bfl(entries)),
+                    false,
+                )
+                .with_context(|| {
+                    format!("remove the retired bfl toolset from {section}.{platform}")
+                })?;
+                removed_bfl = true;
+            }
+        }
+    });
+    if removed_bfl {
+        println!(
+            "  \u{2713} Removed the retired BFL FLUX 3 toolset from saved toolset lists \u{2014} video generation now lives under `hermes tools` \u{2192} Video Generation (Nous Subscription or FAL)."
+        );
+    }
+
     // 39 -> 40: model_catalog.ttl_hours -> ttl_minutes (default 20). Only the old default
     // (ttl_hours: 1, written by v25) is dropped; any other explicit ttl_hours is still honoured.
     step!(current, explicit_version, failed_step, 40, {
@@ -2353,6 +2332,29 @@ fn migrate(root: &Path) -> Result<()> {
             write_config_key(&mut updated, "model_catalog", "ttl_hours", None)?;
             println!(
                 "  \u{2713} Model catalog now refreshes every 20 minutes (model_catalog.ttl_minutes)"
+            );
+        }
+    });
+
+    // 40 -> 41: drop the plugin-era "## Messaging other agents" append from every roster
+    // SOUL.md; Bot Chat sessions get the live roster instead.
+    step!(current, explicit_version, failed_step, 41, {
+        let mut cleaned = Vec::new();
+        for (name, soul) in roster_souls(root) {
+            let Ok(text) = fs::read_to_string(&soul) else {
+                continue;
+            };
+            let Some(stripped) = strip_legacy_protocol(&text) else {
+                continue;
+            };
+            if fs::write(&soul, stripped).is_ok() {
+                cleaned.push(name);
+            }
+        }
+        if !cleaned.is_empty() {
+            println!(
+                "  \u{2713} Removed the plugin-era 'Messaging other agents' section from SOUL.md ({}) — Bot Chat sessions now get the live roster instead.",
+                cleaned.join(", ")
             );
         }
     });
@@ -2374,106 +2376,6 @@ fn migrate(root: &Path) -> Result<()> {
             write_config_key(&mut updated, "gateway", "multiplex_profile_allowlist", None)?;
             println!(
                 "  \u{2713} Removed gateway.multiplex_profile_allowlist \u{2014} the multiplexing gateway now serves every profile under profiles/. Delete or archive a profile you do not want served."
-            );
-        }
-    });
-
-    // 46 -> 47: compression.threshold_tokens defaults back to null (ratio-only). Drop only the
-    // briefly shipped 256000 default; other caps and an explicit null are preserved.
-    step!(current, explicit_version, failed_step, 47, {
-        if section_value(&user, "compression", "threshold_tokens") == Some(Value::from(256000)) {
-            write_config_key(&mut updated, "compression", "threshold_tokens", None)?;
-            println!(
-                "  \u{2713} Removed compression.threshold_tokens: 256000 \u{2014} the old default. Compaction follows compression.threshold (50% of the window) again. Set threshold_tokens to a token count to cap it on purpose."
-            );
-        }
-    });
-
-    // 50 -> 51: cron.bot_chat_delivery_timeout_seconds is gone with the local `hermes chat`
-    // fallback lane; Bot Chat deliveries settle on the gateway receipt.
-    step!(current, explicit_version, failed_step, 51, {
-        if section_value(&user, "cron", "bot_chat_delivery_timeout_seconds").is_some() {
-            write_config_key(
-                &mut updated,
-                "cron",
-                "bot_chat_delivery_timeout_seconds",
-                None,
-            )?;
-            println!(
-                "  \u{2713} Removed cron.bot_chat_delivery_timeout_seconds \u{2014} bot-chat deliveries are now admitted to the target profile's running gateway and tracked by receipt, so cron no longer runs (or times out) a Bot Chat turn of its own."
-            );
-        }
-    });
-
-    // 51 -> 52: agent-browser and the built-in browser_* tools left Hermes; `browser.backend` and
-    // `extension_control` go, and AGENT_BROWSER_* settings move into the browser.* keys.
-    step!(current, explicit_version, failed_step, 52, {
-        let browser = doc::get_path(&user, "browser")
-            .ok()
-            .flatten()
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let env = ProfileEnv::load(root);
-        if let Some(backend) = browser.get("backend") {
-            write_config_key(&mut updated, "browser", "backend", None)?;
-            let off = backend == &Value::Bool(false)
-                || backend
-                    .as_str()
-                    .is_some_and(|text| text.trim().eq_ignore_ascii_case("off"));
-            if off {
-                println!(
-                    "  \u{2713} Removed browser.backend: off \u{2014} the built-in browser tools are gone and browser_exec is the browser now; to turn browsing off, disable the `browser` toolset in `hermes tools`."
-                );
-            } else {
-                let note = backend_removed_note(backend);
-                println!("  \u{2713} {}{}", note[..1].to_uppercase(), &note[1..]);
-            }
-        }
-        if browser.contains_key("extension_control") {
-            write_config_key(&mut updated, "browser", "extension_control", None)?;
-            println!("  \u{2713} Removed browser.extension_control");
-        }
-        let mut moved = Vec::new();
-        for (name, key) in AGENT_BROWSER_ENV_KEYS {
-            let Some(value) = env.resolve(name, |name| std::env::var(name).ok()) else {
-                continue;
-            };
-            let value = value.trim().to_owned();
-            if value.is_empty() || browser_config_decided(key, browser.get(key)) {
-                continue;
-            }
-            let Some(new_value) = browser_value_from_env(key, &value) else {
-                continue;
-            };
-            write_config_key(&mut updated, "browser", key, Some(&new_value))?;
-            moved.push(format!("{name} \u{2192} browser.{key}"));
-            if key == "user_data_dir" && new_value.as_str() != Some(value.as_str()) {
-                println!(
-                    "  \u{2713} Pinned browser.user_data_dir to {}: {name}={value} was relative to the directory Hermes ran in; check that the browser logins are there.",
-                    new_value.as_str().unwrap_or_default()
-                );
-            }
-        }
-        if !moved.is_empty() {
-            println!(
-                "  \u{2713} Moved agent-browser settings from .env to config.yaml: {}",
-                moved.join(", ")
-            );
-        }
-    });
-
-    // 52 -> 53: clarify_timeout 3600 -> 90; a value the user picked themselves is kept.
-    step!(current, explicit_version, failed_step, 53, {
-        if section_value(&user, "agent", "clarify_timeout") == Some(Value::from(3600)) {
-            write_config_key(
-                &mut updated,
-                "agent",
-                "clarify_timeout",
-                Some(&Value::from(90)),
-            )?;
-            println!(
-                "  \u{2713} Lowered agent.clarify_timeout from 3600 to 90 seconds (unanswered questions no longer hold the chat for an hour)"
             );
         }
     });
@@ -2508,86 +2410,6 @@ fn migrate(root: &Path) -> Result<()> {
                 println!(
                     "  \u{2713} curator.archive_after_days 90\u{2192}30 \u{2014} skills unused for a month are archived to skills/.archive/ (recoverable with `hermes curator restore`). Set it back to 90 to keep the old window."
                 );
-            }
-        }
-    });
-
-    // 47 -> 48: drop sandbox image keys still holding the old plain defaults so the file follows
-    // the new desktop-stack default instead of pinning an image.
-    step!(current, explicit_version, failed_step, 48, {
-        if let Some(terminal) = doc::get_path(&user, "terminal")
-            .ok()
-            .flatten()
-            .and_then(Value::as_object)
-        {
-            let legacy = [
-                "nikolaik/python-nodejs:python3.11-nodejs20",
-                "nikolaik/python-nodejs:python3.14-nodejs22",
-            ];
-            let mut dropped = Vec::new();
-            for key in ["docker_image", "modal_image", "daytona_image"] {
-                if terminal
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .is_some_and(|value| legacy.contains(&value))
-                    && let Some(next) = doc::unset_text(&updated, &format!("terminal.{key}"))
-                        .with_context(|| format!("remove terminal.{key}"))?
-                {
-                    updated = next;
-                    dropped.push(key);
-                }
-            }
-            if terminal
-                .get("singularity_image")
-                .and_then(Value::as_str)
-                .is_some_and(|value| {
-                    legacy
-                        .iter()
-                        .any(|image| value == format!("docker://{image}"))
-                })
-                && let Some(next) = doc::unset_text(&updated, "terminal.singularity_image")
-                    .context("remove terminal.singularity_image")?
-            {
-                updated = next;
-                dropped.push("singularity_image");
-            }
-            if !dropped.is_empty() {
-                println!(
-                    "  \u{2713} terminal.{}: was the old default; now follows the default sandbox image (nousresearch/hermes-sandbox:desktop).",
-                    dropped.join(", terminal.")
-                );
-            }
-        }
-    });
-
-    // 48 -> 49: a saved `terminal.vercel_runtime` still equal to the old seeded default is the
-    // template copied, not a choice; drop it (and its .env mirror) so the image default applies.
-    step!(current, explicit_version, failed_step, 49, {
-        if doc::get_path(&user, "terminal.vercel_runtime")
-            .ok()
-            .flatten()
-            .and_then(Value::as_str)
-            == Some("node24")
-        {
-            if let Some(next) = doc::unset_text(&updated, "terminal.vercel_runtime")
-                .context("remove terminal.vercel_runtime")?
-            {
-                updated = next;
-            }
-            println!(
-                "  \u{2713} terminal.vercel_runtime: was the old default; fresh sandboxes now use the managed image."
-            );
-            if let Ok(env) = fs::read_to_string(env_path(root)) {
-                let mirrored = env.lines().any(|line| {
-                    line.trim_start()
-                        .strip_prefix("TERMINAL_VERCEL_RUNTIME=")
-                        .is_some_and(|value| value.trim() == "node24")
-                });
-                if mirrored && unset_env_value(root, "TERMINAL_VERCEL_RUNTIME")? {
-                    println!(
-                        "  \u{2713} Cleared TERMINAL_VERCEL_RUNTIME from .env (was the old default; the image is used instead)"
-                    );
-                }
             }
         }
     });
@@ -2733,6 +2555,97 @@ fn migrate(root: &Path) -> Result<()> {
         }
     });
 
+    // 46 -> 47: compression.threshold_tokens defaults back to null (ratio-only). Drop only the
+    // briefly shipped 256000 default; other caps and an explicit null are preserved.
+    step!(current, explicit_version, failed_step, 47, {
+        if section_value(&user, "compression", "threshold_tokens") == Some(Value::from(256000)) {
+            write_config_key(&mut updated, "compression", "threshold_tokens", None)?;
+            println!(
+                "  \u{2713} Removed compression.threshold_tokens: 256000 \u{2014} the old default. Compaction follows compression.threshold (50% of the window) again. Set threshold_tokens to a token count to cap it on purpose."
+            );
+        }
+    });
+
+    // 47 -> 48: drop sandbox image keys still holding the old plain defaults so the file follows
+    // the new desktop-stack default instead of pinning an image.
+    step!(current, explicit_version, failed_step, 48, {
+        if let Some(terminal) = doc::get_path(&user, "terminal")
+            .ok()
+            .flatten()
+            .and_then(Value::as_object)
+        {
+            let legacy = [
+                "nikolaik/python-nodejs:python3.11-nodejs20",
+                "nikolaik/python-nodejs:python3.14-nodejs22",
+            ];
+            let mut dropped = Vec::new();
+            for key in ["docker_image", "modal_image", "daytona_image"] {
+                if terminal
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| legacy.contains(&value))
+                    && let Some(next) = doc::unset_text(&updated, &format!("terminal.{key}"))
+                        .with_context(|| format!("remove terminal.{key}"))?
+                {
+                    updated = next;
+                    dropped.push(key);
+                }
+            }
+            if terminal
+                .get("singularity_image")
+                .and_then(Value::as_str)
+                .is_some_and(|value| {
+                    legacy
+                        .iter()
+                        .any(|image| value == format!("docker://{image}"))
+                })
+                && let Some(next) = doc::unset_text(&updated, "terminal.singularity_image")
+                    .context("remove terminal.singularity_image")?
+            {
+                updated = next;
+                dropped.push("singularity_image");
+            }
+            if !dropped.is_empty() {
+                println!(
+                    "  \u{2713} terminal.{}: was the old default; now follows the default sandbox image (nousresearch/hermes-sandbox:desktop).",
+                    dropped.join(", terminal.")
+                );
+            }
+        }
+    });
+
+    // 48 -> 49: a saved `terminal.vercel_runtime` still equal to the old seeded default is the
+    // template copied, not a choice; drop it (and its .env mirror) so the image default applies.
+    step!(current, explicit_version, failed_step, 49, {
+        if doc::get_path(&user, "terminal.vercel_runtime")
+            .ok()
+            .flatten()
+            .and_then(Value::as_str)
+            == Some("node24")
+        {
+            if let Some(next) = doc::unset_text(&updated, "terminal.vercel_runtime")
+                .context("remove terminal.vercel_runtime")?
+            {
+                updated = next;
+            }
+            println!(
+                "  \u{2713} terminal.vercel_runtime: was the old default; fresh sandboxes now use the managed image."
+            );
+            if let Ok(env) = fs::read_to_string(env_path(root)) {
+                let mirrored = env.lines().any(|line| {
+                    line.trim_start()
+                        .strip_prefix("TERMINAL_VERCEL_RUNTIME=")
+                        .is_some_and(|value| value.trim() == "node24")
+                });
+                if mirrored && unset_env_value(root, "TERMINAL_VERCEL_RUNTIME")? {
+                    println!(
+                        "  \u{2713} Cleared TERMINAL_VERCEL_RUNTIME from .env (was the old default; the image is used instead)"
+                    );
+                }
+            }
+        }
+    });
+
     // 49 -> 50: drop the retired tirith scanner keys.
     step!(current, explicit_version, failed_step, 50, {
         if let Some(security) = doc::get_path(&user, "security")
@@ -2761,6 +2674,95 @@ fn migrate(root: &Path) -> Result<()> {
                     "  \u{2713} Removed security.tirith_* \u{2014} the tirith scanner is no longer bundled with Hermes."
                 );
             }
+        }
+    });
+
+    // 50 -> 51: cron.bot_chat_delivery_timeout_seconds is gone with the local `hermes chat`
+    // fallback lane; Bot Chat deliveries settle on the gateway receipt.
+    step!(current, explicit_version, failed_step, 51, {
+        if section_value(&user, "cron", "bot_chat_delivery_timeout_seconds").is_some() {
+            write_config_key(
+                &mut updated,
+                "cron",
+                "bot_chat_delivery_timeout_seconds",
+                None,
+            )?;
+            println!(
+                "  \u{2713} Removed cron.bot_chat_delivery_timeout_seconds \u{2014} bot-chat deliveries are now admitted to the target profile's running gateway and tracked by receipt, so cron no longer runs (or times out) a Bot Chat turn of its own."
+            );
+        }
+    });
+
+    // 51 -> 52: agent-browser and the built-in browser_* tools left Hermes; `browser.backend` and
+    // `extension_control` go, and AGENT_BROWSER_* settings move into the browser.* keys.
+    step!(current, explicit_version, failed_step, 52, {
+        let browser = doc::get_path(&user, "browser")
+            .ok()
+            .flatten()
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let env = ProfileEnv::load(root);
+        if let Some(backend) = browser.get("backend") {
+            write_config_key(&mut updated, "browser", "backend", None)?;
+            let off = backend == &Value::Bool(false)
+                || backend
+                    .as_str()
+                    .is_some_and(|text| text.trim().eq_ignore_ascii_case("off"));
+            if off {
+                println!(
+                    "  \u{2713} Removed browser.backend: off \u{2014} the built-in browser tools are gone and browser_exec is the browser now; to turn browsing off, disable the `browser` toolset in `hermes tools`."
+                );
+            } else {
+                let note = backend_removed_note(backend);
+                println!("  \u{2713} {}{}", note[..1].to_uppercase(), &note[1..]);
+            }
+        }
+        if browser.contains_key("extension_control") {
+            write_config_key(&mut updated, "browser", "extension_control", None)?;
+            println!("  \u{2713} Removed browser.extension_control");
+        }
+        let mut moved = Vec::new();
+        for (name, key) in AGENT_BROWSER_ENV_KEYS {
+            let Some(value) = env.resolve(name, |name| std::env::var(name).ok()) else {
+                continue;
+            };
+            let value = value.trim().to_owned();
+            if value.is_empty() || browser_config_decided(key, browser.get(key)) {
+                continue;
+            }
+            let Some(new_value) = browser_value_from_env(key, &value) else {
+                continue;
+            };
+            write_config_key(&mut updated, "browser", key, Some(&new_value))?;
+            moved.push(format!("{name} \u{2192} browser.{key}"));
+            if key == "user_data_dir" && new_value.as_str() != Some(value.as_str()) {
+                println!(
+                    "  \u{2713} Pinned browser.user_data_dir to {}: {name}={value} was relative to the directory Hermes ran in; check that the browser logins are there.",
+                    new_value.as_str().unwrap_or_default()
+                );
+            }
+        }
+        if !moved.is_empty() {
+            println!(
+                "  \u{2713} Moved agent-browser settings from .env to config.yaml: {}",
+                moved.join(", ")
+            );
+        }
+    });
+
+    // 52 -> 53: clarify_timeout 3600 -> 90; a value the user picked themselves is kept.
+    step!(current, explicit_version, failed_step, 53, {
+        if section_value(&user, "agent", "clarify_timeout") == Some(Value::from(3600)) {
+            write_config_key(
+                &mut updated,
+                "agent",
+                "clarify_timeout",
+                Some(&Value::from(90)),
+            )?;
+            println!(
+                "  \u{2713} Lowered agent.clarify_timeout from 3600 to 90 seconds (unanswered questions no longer hold the chat for an hour)"
+            );
         }
     });
 

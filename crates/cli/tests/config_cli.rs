@@ -45,7 +45,7 @@ fn seed(state: &Path) -> std::path::PathBuf {
 fn paths_and_defaults_are_reported() {
     let temp = TempDir::new().unwrap();
     let state = temp.path().join("home");
-    let profile = seed(&state);
+    let profile = seed(&state).canonicalize().unwrap();
 
     let path = cli(&state, &["path"]);
     assert!(path.status.success());
@@ -1983,4 +1983,22 @@ fn config_get_expands_config_env_refs_and_preserves_templates() {
     let text = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
     assert!(text.contains("${env:BASE_URL}"), "{text}");
     assert!(text.contains("${MISSING}"), "{text}");
+}
+
+#[test]
+fn migrate_step_17_treats_falsy_summary_values_as_absent() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    std::fs::write(
+        profile.join("config.yaml"),
+        "_config_version: 16\ncompression:\n  summary_model: false\n  summary_base_url: 0\n",
+    )
+    .unwrap();
+    let output = cli(&state, &["migrate"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+    assert!(!text.contains("summary_model"), "{text}");
+    assert!(!text.contains("base_url: 0"), "{text}");
+    assert!(!text.contains("auxiliary"), "{text}");
 }
