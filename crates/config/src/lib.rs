@@ -3,7 +3,9 @@
 pub mod approval;
 pub mod credentials;
 pub mod document;
+pub mod estop;
 pub mod gateway;
+pub mod gateway_pid;
 pub mod memory;
 pub mod model;
 pub mod profile_config;

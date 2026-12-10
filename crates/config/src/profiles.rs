@@ -227,7 +227,11 @@ impl Profiles {
 
 fn initialize(path: &Path) -> Result<()> {
     let mut tmp = NamedTempFile::new_in(path)?;
-    writeln!(tmp, "{{}}")?;
+    // Block-style seed: `{}` is a flow-style root the comment-preserving writer refuses to edit,
+    // which made every fresh profile unusable for `config set`/`migrate`.
+    writeln!(tmp, "model:")?;
+    writeln!(tmp, "  provider: auto")?;
+    writeln!(tmp, "  default: \"\"")?;
     tmp.persist_noclobber(path.join(CONFIG_MARKER))?;
     Ok(())
 }
@@ -293,5 +297,38 @@ mod soul_tests {
         fs::write(&soul, "third party persona").unwrap();
         fs::write(dir.path().join("distribution.yaml"), "distribution-owned").unwrap();
         assert!(read_soul(dir.path()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod seed_tests {
+    use super::Profiles;
+    use crate::document;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn a_fresh_profile_is_private_block_style_and_editable() {
+        let dir = tempdir().unwrap();
+        let profiles = Profiles::at(dir.path().to_path_buf()).unwrap();
+        let path = profiles.create("coder").unwrap();
+        let text = fs::read_to_string(path.join("config.yaml")).unwrap();
+        assert!(text.starts_with("model:\n"), "{text}");
+        let edited = document::set_text(
+            &text,
+            "model.default",
+            &serde_json::Value::String("x".into()),
+            false,
+        )
+        .unwrap();
+        assert!(edited.contains("default: x"), "{edited}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
     }
 }
