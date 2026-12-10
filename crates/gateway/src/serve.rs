@@ -77,6 +77,15 @@ fn api_server_wanted(settings: &GatewaySettings, env: &dyn Fn(&str) -> Option<St
 }
 
 pub async fn run(profile_name: Option<&str>, profile_root: PathBuf) -> Result<()> {
+    // The pid file (with its start-time fingerprint) is what `gateway status/stop` verify.
+    let _ = hermes_config::gateway_pid::write(&profile_root, std::process::id());
+    let pid_root = profile_root.clone();
+    let result = run_serving(profile_name, profile_root).await;
+    hermes_config::gateway_pid::remove(&pid_root);
+    result
+}
+
+async fn run_serving(profile_name: Option<&str>, profile_root: PathBuf) -> Result<()> {
     let env: SharedEnv = Arc::new(hermes_config::credentials::get);
     let settings = GatewaySettings::load(&profile_root, &*env)?;
     let registry = PlatformRegistry::with_builtin();

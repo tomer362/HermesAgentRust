@@ -2,8 +2,9 @@
 //!
 //! Ports upstream `hermes_cli/logs.py`: the known log names, last-N tailing (chunked for files
 //! over 1 MiB), level/session/since/component filters with unstamped continuation lines, a live
-//! follow loop, and the directory listing. The Rust port does not write these logs yet; the
-//! command reads whatever the profile's `logs/` directory holds.
+//! follow loop, and the directory listing. CLI chat, cron and tick turns append to `agent.log`
+//! with size-based rotation from `logging.max_size_mb`/`logging.backup_count`; update and handoff
+//! logs are read from the Hermes home instead.
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -13,6 +14,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use chrono::{Local, NaiveDateTime};
+use hermes_config::document as doc;
 use regex::Regex;
 
 const LOG_FILES: [(&str, &str); 8] = [
@@ -98,12 +100,128 @@ pub struct Options<'a> {
     pub component: Option<&'a str>,
 }
 
+fn log_dir(root: &Path, log_name: &str) -> PathBuf {
+    // Update/handoff logs live at the Hermes home, not under a named profile.
+    if matches!(log_name, "update" | "handoff")
+        && root
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "profiles")
+        && let Some(home) = root.parent().and_then(Path::parent)
+    {
+        return home.join("logs");
+    }
+    root.join("logs")
+}
+
+fn home_log_dir(root: &Path) -> PathBuf {
+    if root
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "profiles")
+        && let Some(home) = root.parent().and_then(Path::parent)
+    {
+        return home.join("logs");
+    }
+    root.join("logs")
+}
+
 fn log_path(root: &Path, log_name: &str) -> Option<PathBuf> {
     let filename = LOG_FILES
         .iter()
         .find(|(name, _)| *name == log_name)
         .map(|(_, filename)| *filename)?;
-    Some(root.join("logs").join(filename))
+    Some(log_dir(root, log_name).join(filename))
+}
+
+/// Rotation limits from `logging.max_size_mb` and `logging.backup_count`.
+fn rotation_limits(root: &Path) -> (u64, usize) {
+    let defaults = (5.0_f64, 3_i64);
+    let (megabytes, backups) = fs::read_to_string(root.join("config.yaml"))
+        .ok()
+        .and_then(|text| doc::parse_document(&text).ok())
+        .map_or(defaults, |config| {
+            let megabytes = doc::get_path(&config, "logging.max_size_mb")
+                .ok()
+                .flatten()
+                .and_then(|value| value.as_f64())
+                .unwrap_or(defaults.0);
+            let backups = doc::get_path(&config, "logging.backup_count")
+                .ok()
+                .flatten()
+                .and_then(|value| value.as_i64())
+                .unwrap_or(defaults.1);
+            (megabytes, backups)
+        });
+    let bytes = if megabytes > 0.0 {
+        (megabytes * 1_048_576.0) as u64
+    } else {
+        0
+    };
+    (bytes, backups.max(0) as usize)
+}
+
+fn rotated(path: &Path, generation: usize) -> PathBuf {
+    PathBuf::from(format!("{}.{generation}", path.display()))
+}
+
+/// Rotate `path` to `.1`, shifting older generations up to `backups`; zero backups truncates.
+fn rotate(path: &Path, backups: usize) -> Result<()> {
+    if backups == 0 {
+        fs::write(path, b"").with_context(|| format!("truncate {}", path.display()))?;
+        return Ok(());
+    }
+    for generation in (1..backups).rev() {
+        let from = rotated(path, generation);
+        if from.exists() {
+            fs::rename(&from, rotated(path, generation + 1))
+                .with_context(|| format!("rotate {}", from.display()))?;
+        }
+    }
+    fs::rename(path, rotated(path, 1)).with_context(|| format!("rotate {}", path.display()))?;
+    Ok(())
+}
+
+/// Append one structured line to the profile's agent log.
+pub(crate) fn append(
+    root: &Path,
+    level: &str,
+    component: &str,
+    session: &str,
+    message: &str,
+) -> Result<()> {
+    let dir = root.join("logs");
+    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let path = dir.join("agent.log");
+    let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+    let line = format!("{timestamp} {level} {component} session={session} {message}\n");
+    let (max_bytes, backups) = rotation_limits(root);
+    let current = fs::metadata(&path)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    if max_bytes > 0 && current > 0 && current + line.len() as u64 > max_bytes {
+        rotate(&path, backups)?;
+    }
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    file.write_all(line.as_bytes())
+        .with_context(|| format!("append {}", path.display()))?;
+    Ok(())
+}
+
+/// Read the last `lines` lines of one log, or `None` when it does not exist.
+pub(crate) fn tail(root: &Path, log_name: &str, lines: usize) -> Result<Option<String>> {
+    let Some(path) = log_path(root, log_name) else {
+        return Ok(None);
+    };
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text = read_last_n_lines(&path, lines)?;
+    Ok(Some(text.join("\n")))
 }
 
 fn parse_since(value: &str) -> Option<NaiveDateTime> {
@@ -275,6 +393,33 @@ pub fn list(root: &Path) -> Result<()> {
             size_label(metadata.len()),
             age_label(metadata.modified()?)
         );
+    }
+    let home = home_log_dir(root);
+    if home != log_dir && home.is_dir() {
+        println!();
+        println!(
+            "Home logs in {}/logs/:\n",
+            home.parent().unwrap_or(&home).display()
+        );
+        let mut home_entries = fs::read_dir(&home)
+            .with_context(|| format!("read {}", home.display()))?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().is_some_and(|extension| extension == "log"))
+            .collect::<Vec<_>>();
+        home_entries.sort();
+        for path in home_entries {
+            let metadata = fs::metadata(&path)?;
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("log");
+            println!(
+                "  {:<25} {:>8}   {}",
+                name,
+                size_label(metadata.len()),
+                age_label(metadata.modified()?)
+            );
+        }
     }
     Ok(())
 }
@@ -511,6 +656,43 @@ fn age_label(modified: std::time::SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn appends_rotate_when_the_size_limit_is_crossed() {
+        let temporary = TempDir::new().unwrap();
+        let root = temporary.path();
+        fs::write(
+            root.join("config.yaml"),
+            "logging:\n  max_size_mb: 0.0005\n  backup_count: 2\n",
+        )
+        .unwrap();
+        let long = "x".repeat(300);
+        append(root, "INFO", "agent", "one", &long).unwrap();
+        append(root, "INFO", "agent", "two", &long).unwrap();
+        append(root, "INFO", "agent", "three", &long).unwrap();
+        assert!(root.join("logs/agent.log").is_file());
+        assert!(root.join("logs/agent.log.1").is_file());
+        assert!(root.join("logs/agent.log.2").is_file());
+    }
+
+    #[test]
+    fn zero_backups_truncate_the_current_log() {
+        let temporary = TempDir::new().unwrap();
+        let root = temporary.path();
+        fs::write(
+            root.join("config.yaml"),
+            "logging:\n  max_size_mb: 0.0005\n  backup_count: 0\n",
+        )
+        .unwrap();
+        let long = "y".repeat(300);
+        append(root, "INFO", "agent", "one", &long).unwrap();
+        append(root, "INFO", "agent", "two", &long).unwrap();
+        assert!(!root.join("logs/agent.log.1").exists());
+        let text = fs::read_to_string(root.join("logs/agent.log")).unwrap();
+        assert!(text.contains("session=two"), "{text}");
+        assert!(!text.contains("session=one"), "{text}");
+    }
 
     #[test]
     fn small_logs_with_invalid_utf8_still_tail() {

@@ -1,0 +1,862 @@
+//! `hermes doctor` — diagnose the selected profile.
+//!
+//! Ports the diagnostic slice of upstream `hermes_cli/doctor.py` the port can back: config and
+//! `.env` presence/parse, the configured terminal backend, session-store readability, cron store
+//! parse, skills, profiles and API-key presence, with a findings summary and local `--fix`
+//! migrations. Security advisories, package/network probes, auth providers and `--ack` remain gaps.
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use anyhow::{Context, Result};
+use hermes_config::credentials::ProfileEnv;
+use hermes_config::document as doc;
+use hermes_config::terminal::TerminalConfig;
+use hermes_tools::profile_config::read_config;
+
+use crate::dump_cmd::{API_KEYS, cron_summary, skill_count};
+
+struct Findings {
+    issues: Vec<String>,
+    fixed: usize,
+}
+
+impl Findings {
+    fn new() -> Self {
+        Self {
+            issues: Vec::new(),
+            fixed: 0,
+        }
+    }
+
+    fn repaired(&mut self, text: &str) {
+        println!("  ✓ {text}");
+        self.fixed += 1;
+    }
+
+    fn warn(&self, text: &str) {
+        println!("  ⚠ {text}");
+    }
+
+    fn ok(&self, text: &str) {
+        println!("  ✓ {text}");
+    }
+
+    fn info(&self, text: &str) {
+        println!("    → {text}");
+    }
+
+    fn fail(&mut self, text: &str, issue: &str) {
+        println!("  ✗ {text}");
+        self.issues.push(issue.to_owned());
+    }
+}
+
+/// Run the checks; returns whether every check passed.
+const ADVISORY_IDS: [&str; 1] = ["shai-hulud-2026-05"];
+
+fn acknowledge(root: &Path, advisory_id: &str) -> Result<bool> {
+    if !ADVISORY_IDS.contains(&advisory_id) {
+        println!(
+            "Unknown advisory ID: '{advisory_id}'. Known IDs: {}",
+            ADVISORY_IDS.join(", ")
+        );
+        std::process::exit(2);
+    }
+    let source = read_config(root)?;
+    let config = doc::parse_document(&source)?;
+    let mut existing = doc::get_path(&config, "security.acked_advisories")
+        .ok()
+        .flatten()
+        .and_then(serde_json::Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if !existing.iter().any(|entry| entry == advisory_id) {
+        existing.push(advisory_id.to_owned());
+        let value = serde_json::Value::Array(
+            existing
+                .iter()
+                .map(|entry| serde_json::Value::String(entry.clone()))
+                .collect(),
+        );
+        match doc::set_text(&source, "security.acked_advisories", &value, false) {
+            Ok(updated) => {
+                let mut temporary = tempfile::NamedTempFile::new_in(root)?;
+                std::io::Write::write_all(&mut temporary, updated.as_bytes())?;
+                temporary.persist(root.join("config.yaml"))?;
+            }
+            Err(error) => {
+                println!(
+                    "  \u{2717} Could not save the acknowledgement for {advisory_id}: {error}. Make sure {} is writable (`hermes config path` prints the exact file), then re-run `hermes doctor --ack {advisory_id}`.",
+                    root.join("config.yaml").display()
+                );
+                return Ok(false);
+            }
+        }
+    }
+    println!(
+        "  \u{2713} Acknowledged advisory {advisory_id}. It will no longer trigger startup banners."
+    );
+    Ok(true)
+}
+
+const XAI_RETIRED: [(&str, &str); 8] = [
+    ("grok-4-0709", "grok-4.3"),
+    ("grok-4-fast-reasoning", "grok-4.3"),
+    ("grok-4-fast-non-reasoning", "grok-4.3"),
+    ("grok-4-1-fast-reasoning", "grok-4.3"),
+    ("grok-4-1-fast-non-reasoning", "grok-4.3"),
+    ("grok-code-fast-1", "grok-4.3"),
+    ("grok-3", "grok-4.3"),
+    ("grok-imagine-image-pro", "grok-imagine-image-quality"),
+];
+
+fn normalize_xai_model(model: &str) -> String {
+    let model = model.trim().to_lowercase();
+    for prefix in ["x-ai/", "xai/"] {
+        if let Some(stripped) = model.strip_prefix(prefix) {
+            return stripped.to_owned();
+        }
+    }
+    model
+}
+
+fn xai_retirement_refs(config: &serde_json::Value) -> Vec<(String, String, String)> {
+    let mut issues = Vec::new();
+    let mut check = |path: String, value: Option<&serde_json::Value>| {
+        let Some(model) = value.and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        let normalized = normalize_xai_model(model);
+        if let Some((_, replacement)) = XAI_RETIRED.iter().find(|(name, _)| *name == normalized) {
+            issues.push((path, model.to_owned(), (*replacement).to_owned()));
+        }
+    };
+    check(
+        "principal.model".to_owned(),
+        doc::get_path(config, "principal.model").ok().flatten(),
+    );
+    if let Some(auxiliary) = doc::get_path(config, "auxiliary")
+        .ok()
+        .flatten()
+        .and_then(serde_json::Value::as_object)
+    {
+        for (slot, value) in auxiliary {
+            check(format!("auxiliary.{slot}.model"), value.get("model"));
+        }
+    }
+    for path in [
+        "delegation.model",
+        "tts.xai.model",
+        "plugins.image_gen.xai.model",
+    ] {
+        check(path.to_owned(), doc::get_path(config, path).ok().flatten());
+    }
+    issues
+}
+
+pub fn run(root: &Path, fix: bool, ack: Option<&str>) -> Result<bool> {
+    if let Some(ack) = ack {
+        return acknowledge(root, ack);
+    }
+    println!("┌─────────────────────────────────────────────────────────┐");
+    println!("│                 🩺 Hermes Doctor                        │");
+    println!("└─────────────────────────────────────────────────────────┘");
+
+    let mut findings = Findings::new();
+    let config_path = root.join("config.yaml");
+    let config_missing = !config_path.is_file();
+    let source = read_config(root).unwrap_or_default();
+
+    println!();
+    println!("◆ Configuration Files");
+    if config_missing {
+        if fix {
+            let mut starter = doc::render_value(doc::defaults(), false);
+            starter.push('\n');
+            fs::write(&config_path, starter)
+                .with_context(|| format!("seed {}", config_path.display()))?;
+            findings.repaired("config.yaml seeded from bundled defaults");
+        } else {
+            findings.fail(
+                "config.yaml is missing",
+                "config.yaml is missing; run `hermes doctor --fix` or `hermes config edit`",
+            );
+        }
+    }
+    match doc::merged_config(&source) {
+        Ok(_) => {
+            findings.ok("config.yaml parses");
+            if let Ok(raw) = doc::parse_document(&source) {
+                check_config_drift(root, &raw, fix, &mut findings)?;
+            }
+        }
+        Err(error) => findings.fail(
+            "config.yaml does not parse",
+            &format!("config.yaml is invalid: {error}"),
+        ),
+    }
+    println!();
+    println!("◆ Retired Models");
+    let user = doc::parse_document(&source).unwrap_or_else(|_| serde_json::json!({}));
+    let retired = doc::get_path(&user, "model.provider")
+        .ok()
+        .flatten()
+        .and_then(serde_json::Value::as_str)
+        .map(|provider| provider.trim().to_lowercase())
+        .zip(
+            doc::get_path(&user, "model.default")
+                .ok()
+                .flatten()
+                .and_then(serde_json::Value::as_str)
+                .map(|model| model.trim().to_lowercase()),
+        )
+        .and_then(|(provider, model)| {
+            let model = model.strip_suffix("-900k").unwrap_or(&model);
+            match (provider.as_str(), model) {
+                ("openai-codex", "gpt-5.5") => Some(
+                    "Your configured model openai-codex/gpt-5.5 was retired on October 14, 2026 (Codex with ChatGPT sign-in; OpenAI API keys are not affected), so every request fails with HTTP 400. Run `hermes model` to pick another model (suggested: gpt-6.1-sol, or gpt-6-luna on Free/Go plans). Details: https://learn.chatgpt.com/docs/models#gpt-55-retirement",
+                ),
+                ("openai-codex", "gpt-5.3-codex-spark") => Some(
+                    "Your configured model openai-codex/gpt-5.3-codex-spark was retired on September 14, 2026 (Codex with ChatGPT sign-in; OpenAI API keys are not affected), so every request fails with HTTP 400. Run `hermes model` to pick another model. Details: https://learn.chatgpt.com/docs/models#gpt-55-retirement",
+                ),
+                ("openai-codex", "gpt-5.4") => Some(
+                    "Your configured model openai-codex/gpt-5.4 was retired on August 31, 2026 (Codex with ChatGPT sign-in; OpenAI API keys are not affected), so every request fails with HTTP 400. Run `hermes model` to pick another model (suggested: gpt-6-sol). Details: https://learn.chatgpt.com/docs/models#gpt-55-retirement",
+                ),
+                ("openai-codex", "gpt-5.4-mini") => Some(
+                    "Your configured model openai-codex/gpt-5.4-mini was retired on August 31, 2026 (Codex with ChatGPT sign-in; OpenAI API keys are not affected), so every request fails with HTTP 400. Run `hermes model` to pick another model (suggested: gpt-6-luna). Details: https://learn.chatgpt.com/docs/models#gpt-55-retirement",
+                ),
+                _ => None,
+            }
+        });
+    match retired {
+        Some(notice) => findings.fail("configured model is retired", notice),
+        None => findings.ok("Configured model is not a retired model"),
+    }
+
+    println!();
+    println!("◆ xAI Model Retirement (May 15, 2026)");
+    let xai = xai_retirement_refs(&user);
+    if xai.is_empty() {
+        findings.ok("No retired xAI model references");
+    } else {
+        for (path, model, replacement) in &xai {
+            findings.fail(
+                &format!("retired xAI model at {path}: {model}"),
+                &format!(
+                    "{path}: {model:?} \u{2192} use {replacement:?} (xAI retires it on May 15, 2026; migration guide: https://docs.x.ai/developers/migration/may-15-retirement)"
+                ),
+            );
+        }
+    }
+
+    let env = ProfileEnv::load(root);
+    if root.join(".env").is_file() {
+        findings.ok(".env exists");
+    } else {
+        findings.info("no .env in this profile");
+    }
+
+    println!();
+    println!("◆ Terminal");
+    match TerminalConfig::parse(&source) {
+        Ok(config) if config.backend == "local" => findings.ok("backend: local"),
+        Ok(config) => findings.fail(
+            &format!("backend: {}", config.backend),
+            &format!("terminal backend '{}' is not ported", config.backend),
+        ),
+        Err(error) => findings.fail(
+            "terminal settings do not parse",
+            &format!("terminal settings are invalid: {error}"),
+        ),
+    }
+
+    println!();
+    println!("◆ Directory Structure");
+    findings.ok(&format!("{} directory exists", root.display()));
+    let memory_on = doc::get_path(&user, "memory.memory_enabled")
+        .ok()
+        .flatten()
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true)
+        || doc::get_path(&user, "memory.user_profile_enabled")
+            .ok()
+            .flatten()
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+    let mut subdirs = vec!["cron", "sessions", "logs", "skills"];
+    if memory_on {
+        subdirs.push("memories");
+    }
+    for subdir in subdirs {
+        let path = root.join(subdir);
+        if path.is_dir() {
+            findings.ok(&format!("{subdir}/ exists"));
+        } else if fix {
+            fs::create_dir_all(&path)?;
+            findings.repaired(&format!("Created {subdir}/"));
+        } else {
+            findings.info(&format!("{subdir}/ not found"));
+        }
+    }
+    let soul = root.join("SOUL.md");
+    if soul.is_file() {
+        let text = fs::read_to_string(&soul).unwrap_or_default();
+        let has_content = text.lines().any(|line| {
+            let line = line.trim();
+            !line.is_empty() && !line.starts_with("<!--") && !line.starts_with("#")
+        });
+        if has_content {
+            findings.ok("SOUL.md exists (persona configured)");
+        } else {
+            findings.info("SOUL.md exists but is empty \u{2014} edit it to customize personality");
+        }
+    } else {
+        findings.warn("SOUL.md not found (create it to give Hermes a custom personality)");
+        if fix {
+            fs::write(
+                &soul,
+                "# Hermes Agent Persona\n\n<!-- Edit this file to customize how Hermes communicates. -->\n\nYou are Hermes, a helpful AI assistant.\n",
+            )?;
+            findings.repaired("Created SOUL.md with a basic template");
+        }
+    }
+
+    println!();
+    println!("◆ State");
+    match hermes_sqlite::session_stats(root) {
+        Ok(stats) => findings.ok(&format!(
+            "sessions.sqlite3 readable ({} session(s), {} message(s), {:.1} MB)",
+            stats.sessions,
+            stats.messages,
+            stats.database_bytes as f64 / 1024.0 / 1024.0
+        )),
+        Err(error) => findings.fail(
+            "sessions.sqlite3 is not readable",
+            &format!("session store: {error}"),
+        ),
+    }
+    let jobs = root.join("cron").join("jobs.json");
+    if jobs.is_file() {
+        match fs::read_to_string(&jobs)
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        {
+            Some(_) => findings.ok(&format!("cron/jobs.json parses ({})", cron_summary(root))),
+            None => findings.fail(
+                "cron/jobs.json does not parse",
+                "cron/jobs.json is not valid JSON",
+            ),
+        }
+    } else {
+        findings.info("no cron/jobs.json in this profile");
+    }
+
+    println!();
+    println!("◆ Skills");
+    let skills = skill_count(root);
+    if skills > 0 {
+        findings.ok(&format!("{skills} installed skill(s)"));
+    } else {
+        findings.info("no installed skills");
+    }
+
+    println!();
+    println!("◆ Profiles");
+    let profiles_dir = match root.parent() {
+        Some(parent) if parent.file_name().is_some_and(|name| name == "profiles") => {
+            parent.to_path_buf()
+        }
+        _ => root.join("profiles"),
+    };
+    let profiles = fs::read_dir(&profiles_dir)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| entry.path().is_dir())
+                .count()
+        })
+        .unwrap_or(0);
+    findings.ok(&format!("{profiles} profile(s) on disk"));
+
+    println!();
+    println!("◆ API Keys");
+    let configured = API_KEYS
+        .iter()
+        .filter(|(name, _)| {
+            env.resolve(name, |name| std::env::var(name).ok())
+                .is_some_and(|value| !value.trim().is_empty())
+                || crate::dump_cmd::pool_holds_credential(root, name)
+        })
+        .count();
+    if configured > 0 {
+        findings.ok(&format!("{configured} provider key(s) configured"));
+    } else {
+        findings.info("no provider keys configured");
+    }
+    if let Ok(user) = doc::parse_document(&source) {
+        let mut slots = Vec::new();
+        let model_provider = doc::get_path(&user, "model.provider")
+            .ok()
+            .flatten()
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                doc::get_path(&user, "provider")
+                    .ok()
+                    .flatten()
+                    .and_then(serde_json::Value::as_str)
+            });
+        if let Some(provider) = model_provider {
+            slots.push(("model.provider".to_owned(), provider.trim().to_owned()));
+        }
+        if let Some(auxiliary) = doc::get_path(&user, "auxiliary")
+            .ok()
+            .flatten()
+            .and_then(serde_json::Value::as_object)
+        {
+            for (task, value) in auxiliary {
+                if let Some(provider) = value.get("provider").and_then(serde_json::Value::as_str)
+                    && provider.trim() != "auto"
+                    && !provider.trim().is_empty()
+                {
+                    slots.push((
+                        format!("auxiliary.{task}.provider"),
+                        provider.trim().to_owned(),
+                    ));
+                }
+            }
+        }
+        for (slot, provider) in slots {
+            if let Some(profile) = hermes_providers::registry::route_profile(&provider)
+                && !env
+                    .resolve(profile.key_env, |name| std::env::var(name).ok())
+                    .is_some_and(|value| !value.trim().is_empty())
+                && !crate::dump_cmd::pool_holds_credential(root, profile.key_env)
+            {
+                findings.fail(
+                    "provider credential missing",
+                    &format!(
+                        "{slot} selects '{provider}' but {} is not set",
+                        profile.key_env
+                    ),
+                );
+            }
+        }
+    }
+
+    println!();
+    println!("◆ Auth Providers");
+    let store = auth_store(root);
+    let mut providers = store
+        .as_ref()
+        .and_then(|store| store.get("providers"))
+        .and_then(serde_json::Value::as_object)
+        .map(|providers| providers.keys().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    if let Some(pool) = store
+        .as_ref()
+        .and_then(|store| store.get("credential_pool"))
+        .and_then(serde_json::Value::as_object)
+    {
+        for name in pool.keys() {
+            if !providers.contains(name) {
+                providers.push(name.clone());
+            }
+        }
+    }
+    providers.sort();
+    if providers.is_empty() {
+        findings.info("no stored auth providers");
+    } else {
+        findings.ok(&format!("{} auth provider(s) stored", providers.len()));
+        for provider in &providers {
+            let logged_in = store
+                .as_ref()
+                .and_then(|store| store.get("providers"))
+                .and_then(serde_json::Value::as_object)
+                .and_then(|providers| providers.get(provider))
+                .and_then(|state| state.get("logged_in"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let pool = store
+                .as_ref()
+                .and_then(|store| store.get("credential_pool"))
+                .and_then(serde_json::Value::as_object)
+                .and_then(|pool| pool.get(provider))
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len);
+            println!(
+                "    {provider}: {} (pool={pool})",
+                if logged_in { "logged in" } else { "stored" }
+            );
+        }
+    }
+
+    println!();
+    println!("◆ Session Reset (timers removed Sep 7, 2026)");
+    let retired_reset = ["session_reset.mode", "gateway.session_reset.mode"]
+        .iter()
+        .find_map(|path| {
+            let mode = doc::get_path(&user, path)
+                .ok()
+                .flatten()
+                .and_then(serde_json::Value::as_str)
+                .map(|mode| mode.trim().to_lowercase())?;
+            matches!(mode.as_str(), "idle" | "daily" | "both").then(|| (path, mode))
+        });
+    match retired_reset {
+        Some((path, mode)) => {
+            let base = path.strip_suffix(".mode").unwrap_or(path);
+            let move_hint = if base == "session_reset" {
+                ""
+            } else {
+                " (move the block to top-level session_reset first)"
+            };
+            findings.fail(
+                &format!("retired {path}: {mode}"),
+                &format!(
+                    "{path}: {mode} is no longer applied: gateway conversations reset only on /new or /reset. To keep idle/daily resets, run `hermes plugins install hermes-session-reset-policy`{move_hint}."
+                ),
+            );
+        }
+        None => findings.ok("No idle/daily session_reset policy configured"),
+    }
+
+    println!();
+    println!("◆ MCP Server Security");
+    let servers = doc::get_path(&user, "mcp_servers")
+        .ok()
+        .flatten()
+        .and_then(serde_json::Value::as_object);
+    match servers {
+        None => findings.info("no MCP servers configured"),
+        Some(servers) if servers.is_empty() => findings.info("no MCP servers configured"),
+        Some(servers) => {
+            let mut suspicious = 0;
+            for (name, entry) in servers {
+                let issues = crate::mcp_security::entry_issues(entry);
+                if issues.is_empty() {
+                    findings.ok(&format!("MCP server '{name}' looks safe"));
+                } else {
+                    suspicious += 1;
+                    findings.fail(
+                        &format!("MCP server '{name}' is suspicious"),
+                        &format!("MCP server '{name}': {}", issues.join("; ")),
+                    );
+                }
+            }
+            if suspicious == 0 {
+                findings.ok(&format!(
+                    "{} MCP server(s) passed the safety checks",
+                    servers.len()
+                ));
+            }
+        }
+    }
+
+    println!();
+    println!("◆ Tool Availability");
+    let mut known =
+        hermes_tools::registry::toolset_names().collect::<std::collections::HashSet<_>>();
+    known.insert("hermes-cli");
+    known.insert("hermes");
+    known.insert("connections");
+    let mut unknown = Vec::new();
+    if let Some(platforms) = doc::get_path(&user, "platform_toolsets")
+        .ok()
+        .flatten()
+        .and_then(serde_json::Value::as_object)
+    {
+        for (platform, entries) in platforms {
+            if let Some(entries) = entries.as_array() {
+                for name in entries.iter().filter_map(serde_json::Value::as_str) {
+                    if !known.contains(name) {
+                        unknown.push(format!(
+                            "platform '{platform}' selects unknown toolset '{name}'"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(entries) = doc::get_path(&user, "toolsets")
+        .ok()
+        .flatten()
+        .and_then(serde_json::Value::as_array)
+    {
+        for name in entries.iter().filter_map(serde_json::Value::as_str) {
+            if !known.contains(name) {
+                unknown.push(format!("unknown toolset '{name}'"));
+            }
+        }
+    }
+    if unknown.is_empty() {
+        findings.ok("Configured toolsets are known");
+    } else {
+        for issue in unknown {
+            findings.fail("unknown toolset selection", &issue);
+        }
+    }
+
+    println!();
+    println!("◆ Gateway");
+    if let Some(reply) = hermes_config::estop::paused_reply(root) {
+        findings.warn(&reply);
+    } else if let Some(pid) = hermes_config::gateway_pid::read(root)
+        && hermes_config::gateway_pid::alive(&pid)
+    {
+        findings.ok(&format!("gateway running (pid {})", pid.pid));
+    } else {
+        findings.info("gateway not running (start with `hermes gateway start`)");
+    }
+
+    println!();
+    println!("◆ External Tools");
+    for (name, args) in [
+        ("git", &["--version"][..]),
+        ("rg", &["--version"][..]),
+        ("node", &["--version"][..]),
+    ] {
+        match Command::new(name).args(args).output() {
+            Ok(output) if output.status.success() => findings.ok(&format!(
+                "{name}: {}",
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+            )),
+            _ => findings.info(&format!("{name}: not found")),
+        }
+    }
+
+    println!();
+    println!("◆ Environment");
+    findings.ok(&format!(
+        "Rust {} on {}/{}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
+    findings.info(&format!("profile: {}", root.display()));
+
+    println!();
+    println!("{}", "─".repeat(60));
+    if fix && findings.fixed > 0 {
+        if findings.issues.is_empty() {
+            println!("  Fixed {} issue(s).", findings.fixed);
+        } else {
+            println!(
+                "  Fixed {} issue(s). {} issue(s) require manual intervention.",
+                findings.fixed,
+                findings.issues.len()
+            );
+            println!();
+            for (index, issue) in findings.issues.iter().enumerate() {
+                println!("  {}. {issue}", index + 1);
+            }
+        }
+    } else if !findings.issues.is_empty() {
+        println!("  Found {} issue(s) to address:", findings.issues.len());
+        println!();
+        for (index, issue) in findings.issues.iter().enumerate() {
+            println!("  {}. {issue}", index + 1);
+        }
+        if !fix {
+            println!("  Tip: run 'hermes doctor --fix' to auto-fix what's possible.");
+        }
+    } else {
+        println!("  All checks passed! 🎉");
+    }
+    println!();
+    Ok(findings.issues.is_empty())
+}
+
+pub(crate) fn env_file_value(root: &Path, key: &str) -> Option<String> {
+    let text = fs::read_to_string(root.join(".env")).ok()?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let body = trimmed.strip_prefix("export ").unwrap_or(trimmed);
+        if let Some((name, value)) = body.split_once('=')
+            && name.trim() == key
+        {
+            let value = value.trim();
+            let value = value
+                .strip_prefix('"')
+                .and_then(|value| value.strip_suffix('"'))
+                .or_else(|| {
+                    value
+                        .strip_prefix('\'')
+                        .and_then(|value| value.strip_suffix('\''))
+                })
+                .unwrap_or(value);
+            return Some(value.to_owned());
+        }
+    }
+    None
+}
+
+fn check_config_drift(
+    root: &Path,
+    raw: &serde_json::Value,
+    fix: bool,
+    findings: &mut Findings,
+) -> Result<()> {
+    let stale = ["provider", "base_url"]
+        .iter()
+        .filter(|key| {
+            doc::get_path(raw, key)
+                .ok()
+                .flatten()
+                .is_some_and(|value| value.as_str().is_some_and(|text| !text.trim().is_empty()))
+        })
+        .map(|key| (*key).to_owned())
+        .collect::<Vec<_>>();
+    if !stale.is_empty() {
+        findings.warn(&format!(
+            "Stale root-level config keys: {} (should be under 'model:' section)",
+            stale.join(", ")
+        ));
+        if fix {
+            let model_is_object = doc::get_path(raw, "model")
+                .ok()
+                .flatten()
+                .is_none_or(|model| model.is_object());
+            if model_is_object {
+                let mut text = read_config(root)?;
+                for key in &stale {
+                    let Some(value) = doc::get_path(raw, key)?.cloned() else {
+                        continue;
+                    };
+                    if doc::get_path(raw, &format!("model.{key}"))
+                        .ok()
+                        .flatten()
+                        .is_none()
+                    {
+                        text = doc::set_text(&text, &format!("model.{key}"), &value, false)?;
+                    }
+                    if let Some(updated) = doc::unset_text(&text, key)? {
+                        text = updated;
+                    }
+                }
+                crate::config_cmd::write_config(root, &text)?;
+                findings.repaired("Migrated stale root-level keys into the model section");
+            } else if fix {
+                let mut text = read_config(root)?;
+                let default = doc::get_path(raw, "model")
+                    .ok()
+                    .flatten()
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                text = doc::set_text(
+                    &text,
+                    "model",
+                    &serde_json::json!({"default": default}),
+                    false,
+                )?;
+                for key in &stale {
+                    let Some(value) = doc::get_path(raw, key)?.cloned() else {
+                        continue;
+                    };
+                    if doc::get_path(raw, &format!("model.{key}"))
+                        .ok()
+                        .flatten()
+                        .is_none()
+                    {
+                        text = doc::set_text(&text, &format!("model.{key}"), &value, false)?;
+                    }
+                    if let Some(updated) = doc::unset_text(&text, key)? {
+                        text = updated;
+                    }
+                }
+                crate::config_cmd::write_config(root, &text)?;
+                findings.repaired(
+                    "Coerced scalar model into a model section and migrated stale root keys",
+                );
+            } else {
+                findings.warn("model is a scalar; fix the root-level keys manually");
+            }
+        } else {
+            findings.issues.push(
+                "Stale root-level provider/base_url in config.yaml — run 'hermes doctor --fix'"
+                    .to_owned(),
+            );
+        }
+    }
+
+    let configured_turns = doc::get_path(raw, "agent.max_turns")
+        .ok()
+        .flatten()
+        .or_else(|| doc::get_path(raw, "max_turns").ok().flatten())
+        .and_then(serde_json::Value::as_i64);
+    if let Some(configured) = configured_turns
+        && let Some(ghost) = env_file_value(root, "HERMES_MAX_ITERATIONS")
+        && ghost.trim() != configured.to_string()
+    {
+        findings.warn(&format!(
+            "HERMES_MAX_ITERATIONS={ghost} in .env shadows agent.max_turns={configured} in config.yaml"
+        ));
+        if fix {
+            if crate::config_cmd::unset_env_value(root, "HERMES_MAX_ITERATIONS")? {
+                findings.repaired(&format!(
+                    "Removed stale HERMES_MAX_ITERATIONS from .env (config.yaml agent.max_turns={configured} is authoritative)"
+                ));
+            } else {
+                findings.warn("Could not remove HERMES_MAX_ITERATIONS from .env");
+            }
+        } else {
+            findings.issues.push(
+                "Stale HERMES_MAX_ITERATIONS in .env shadows config.yaml — run 'hermes doctor --fix'"
+                    .to_owned(),
+            );
+        }
+    }
+
+    let latest = doc::get_path(doc::defaults(), "_config_version")?
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(1);
+    let current = doc::get_path(raw, "_config_version")?
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    if current > latest {
+        findings.warn(&format!(
+            "Config version v{current} is newer than this build (v{latest})"
+        ));
+    } else if current < latest {
+        findings.warn(&format!("Config version outdated (v{current} → v{latest})"));
+        if fix {
+            crate::config_cmd::run(root, crate::config_cmd::ConfigAction::Migrate)?;
+            let updated = doc::parse_document(&crate::profiles::read_config(root)?)?;
+            let stamped = doc::get_path(&updated, "_config_version")
+                .ok()
+                .flatten()
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            if stamped >= latest {
+                findings.repaired("Config migrated to the latest version");
+            } else {
+                findings.warn(
+                    "Config predates the support floor; back it up and run 'hermes setup' to regenerate",
+                );
+            }
+        } else {
+            findings.issues.push(
+                "Run 'hermes doctor --fix' or 'hermes config migrate' to update config".to_owned(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn auth_store(root: &Path) -> Option<serde_json::Value> {
+    fs::read_to_string(root.join("auth.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+}

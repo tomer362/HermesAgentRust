@@ -718,7 +718,7 @@ fn set_env_value(root: &Path, key: &str, value: &str) -> Result<()> {
     write_env(root, &lines.join("\n"))
 }
 
-fn unset_env_value(root: &Path, key: &str) -> Result<bool> {
+pub(crate) fn unset_env_value(root: &Path, key: &str) -> Result<bool> {
     let key = key.to_ascii_uppercase();
     validate_env_key(&key)?;
     let path = env_path(root);

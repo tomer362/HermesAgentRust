@@ -8,13 +8,20 @@ mod config_cmd;
 mod cron_list;
 mod cron_run;
 mod cron_tick;
+mod debug_cmd;
+mod doctor_cmd;
 mod dump_cmd;
+mod gateway_status;
 mod interactive;
 mod logs_cmd;
 mod mcp_list;
+mod mcp_security;
 mod memory_cmd;
+mod monitoring_cmd;
 mod pairing_cmd;
 mod profiles;
+mod prompt_size;
+mod refresh_prompts;
 mod save_transcript;
 mod slash;
 mod slash_registry;
@@ -125,8 +132,44 @@ enum Action {
         #[command(subcommand)]
         action: ProfileAction,
     },
-    /// Serve the API server and configured messaging platforms (Telegram).
-    Gateway,
+    /// Serve the API server and messaging platforms, or manage the gateway process.
+    Gateway {
+        #[command(subcommand)]
+        action: Option<GatewayAction>,
+    },
+    /// Diagnose the selected profile.
+    Doctor {
+        /// Attempt to fix issues automatically.
+        #[arg(long)]
+        fix: bool,
+        /// Opt-in live health probe per configured tool backend (probes are not ported).
+        #[arg(long)]
+        live: bool,
+        /// Acknowledge a security advisory by ID and exit. After ack, the advisory will no
+        /// longer trigger startup banners. Run `hermes doctor` first to see active advisories
+        /// and their IDs.
+        #[arg(long, value_name = "ADVISORY_ID")]
+        ack: Option<String>,
+    },
+    /// Debug tools: print a redacted support report locally.
+    Debug {
+        #[command(subcommand)]
+        action: DebugAction,
+    },
+    /// Inspect gateway monitoring (health and diagnostics export).
+    Monitoring {
+        #[command(subcommand)]
+        action: MonitoringAction,
+    },
+    /// Show a byte breakdown of the system prompt and tool schemas.
+    PromptSize {
+        /// Platform to simulate (cli, telegram, discord, ...).
+        #[arg(long, default_value = "cli")]
+        platform: String,
+        /// Emit the breakdown as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Manage pooled provider credentials.
     Auth {
         #[command(subcommand)]
@@ -232,6 +275,63 @@ enum Action {
 }
 
 #[derive(Subcommand)]
+enum GatewayAction {
+    /// Run the gateway API server in the foreground.
+    Run,
+    /// Start a detached gateway and wait for its pid file.
+    Start,
+    /// Stop the pid-file gateway and start a fresh one.
+    Restart,
+    /// Stop the pid-file gateway.
+    Stop,
+    /// Show gateway status.
+    Status {
+        /// Deep status check.
+        #[arg(long)]
+        deep: bool,
+        /// Show full, untruncated service/log output where supported.
+        #[arg(short = 'l', long)]
+        full: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum DebugAction {
+    /// Build a support report (upload is not ported; use --local).
+    Share {
+        /// Log lines per file.
+        #[arg(long, default_value_t = 200)]
+        lines: usize,
+        /// dpaste.com fallback retention in days (minimum 1; default 1). Upload is not ported.
+        #[arg(long, default_value_t = 1)]
+        expire: u32,
+        /// Print the report locally instead of uploading.
+        #[arg(long)]
+        local: bool,
+        /// Skip the confirmation prompt when uploading.
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Upload the bundle to Nous storage (not ported).
+        #[arg(long)]
+        nous: bool,
+        /// Disable secret redaction.
+        #[arg(long)]
+        no_redact: bool,
+    },
+    /// Delete uploaded pastes (not ported).
+    Delete {
+        /// Paste URLs to delete.
+        urls: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum MonitoringAction {
+    /// Show monitoring settings, export state and redaction posture.
+    Status,
+}
+
+#[derive(Subcommand)]
 enum CompactionAction {
     /// Print the trigger, kept window and summary request for a JSON message list.
     Plan {
@@ -275,6 +375,15 @@ enum SessionsAction {
     },
     /// Count sessions, messages, sources and database size without loading content.
     Stats,
+    /// Make continuing sessions rebuild their system prompt on their next turn.
+    RefreshPrompts {
+        /// Refresh only this session (id or unique prefix).
+        #[arg(long, value_name = "SESSION_ID")]
+        session: Option<String>,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -623,6 +732,7 @@ async fn main() -> Result<()> {
             } else {
                 let input = query.map_or(TurnInput::Retry, TurnInput::New);
                 run_one_turn(
+                    &root,
                     &mut session,
                     &mut model,
                     &tools,
@@ -794,6 +904,14 @@ async fn main() -> Result<()> {
                 );
             }
         }
+        Action::Sessions {
+            action: SessionsAction::RefreshPrompts { session, json },
+        } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            if !refresh_prompts::run(&root, session, json).await? {
+                std::process::exit(1);
+            }
+        }
         Action::Approvals { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
             let open_grants = async {
@@ -871,10 +989,83 @@ async fn main() -> Result<()> {
                 ProfileAction::Show { name } => show_profile(&profiles, &name)?,
             }
         }
-        Action::Gateway => {
-            let profile_root = profiles.select(cli.profile.as_deref())?;
-            let profile_name = gateway::selected_profile_name(&profile_root);
-            hermes_gateway::serve::run(profile_name.as_deref(), profile_root).await?;
+        Action::Gateway { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            match action {
+                Some(GatewayAction::Status { .. }) => gateway_status::status(&root).await?,
+                Some(GatewayAction::Start) => {
+                    let code = gateway_status::start(
+                        profiles.state_root(),
+                        &root,
+                        gateway::selected_profile_name(&root).as_deref(),
+                    )?;
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                }
+                Some(GatewayAction::Restart) => {
+                    let code = gateway_status::restart(
+                        profiles.state_root(),
+                        &root,
+                        gateway::selected_profile_name(&root).as_deref(),
+                    )?;
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                }
+                Some(GatewayAction::Stop) => {
+                    let code = gateway_status::stop(&root).await?;
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                }
+                Some(GatewayAction::Run) | None => {
+                    let profile_name = gateway::selected_profile_name(&root);
+                    hermes_gateway::serve::run(profile_name.as_deref(), root).await?;
+                }
+            }
+        }
+        Action::Doctor { fix, live, ack } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            if live && ack.is_none() {
+                println!(
+                    "--live: real-call backend probes are not ported; running static checks only."
+                );
+            }
+            if !doctor_cmd::run(&root, fix, ack.as_deref())? {
+                std::process::exit(1);
+            }
+        }
+        Action::Debug { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            match action {
+                DebugAction::Share {
+                    lines,
+                    expire,
+                    local,
+                    yes,
+                    nous,
+                    no_redact,
+                } => {
+                    let _ = (yes, nous, expire);
+                    if local {
+                        debug_cmd::share_local(&root, lines, !no_redact)?;
+                    } else {
+                        debug_cmd::share_upload()?;
+                    }
+                }
+                DebugAction::Delete { urls } => debug_cmd::delete(&urls)?,
+            }
+        }
+        Action::Monitoring { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            match action {
+                MonitoringAction::Status => monitoring_cmd::status(&root)?,
+            }
+        }
+        Action::PromptSize { platform, json } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            prompt_size::run(&root, &platform, json)?;
         }
         Action::Auth { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
@@ -977,7 +1168,7 @@ async fn main() -> Result<()> {
         }
         Action::Status { full, deep } => {
             let root = profiles.select(cli.profile.as_deref())?;
-            status_cmd::run(&root, full, deep)?;
+            status_cmd::run(&root, full, deep).await?;
         }
         Action::Logs {
             log_name,
@@ -1024,6 +1215,7 @@ async fn main() -> Result<()> {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_one_turn(
+    root: &std::path::Path,
     session: &mut SqliteSession,
     model: &mut ChatModel,
     tools: &impl hermes_runtime::ToolDispatcher,
@@ -1033,6 +1225,8 @@ async fn run_one_turn(
     compaction: Option<hermes_runtime::compaction::CompactionPolicy>,
     json: bool,
 ) -> Result<()> {
+    let session_label = session.id().as_str().to_owned();
+    let _ = logs_cmd::append(root, "INFO", "agent", &session_label, "turn started");
     let cancel = CancellationToken::new();
     let interrupt = cancel.clone();
     let signal = tokio::spawn(async move {
@@ -1064,6 +1258,16 @@ async fn run_one_turn(
             output
                 .with_context(output_error)?
                 .with_context(output_error)?;
+            let _ = logs_cmd::append(
+                root,
+                "INFO",
+                "agent",
+                committed.session_id.as_str(),
+                &format!(
+                    "turn committed ({} chars)",
+                    committed.response.chars().count()
+                ),
+            );
             write_event(
                 TurnEvent::Committed {
                     session_id: committed.session_id,
@@ -1077,6 +1281,7 @@ async fn run_one_turn(
         Err(error) => {
             output??;
             let id = session.id().as_str().escape_debug();
+            let _ = logs_cmd::append(root, "ERROR", "agent", session.id().as_str(), "turn failed");
             Err(anyhow::Error::from(error)).with_context(|| format!("session {id}"))
         }
     }
