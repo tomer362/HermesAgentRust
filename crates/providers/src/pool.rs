@@ -45,6 +45,16 @@ pub enum Strategy {
 }
 
 impl Strategy {
+    /// The config spelling.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::FillFirst => "fill_first",
+            Self::RoundRobin => "round_robin",
+            Self::Random => "random",
+            Self::LeastUsed => "least_used",
+        }
+    }
+
     /// `credential_pool_strategies.<provider>` from a parsed `config.yaml`; anything unknown is
     /// `fill_first`, as upstream's `get_pool_strategy`.
     pub fn from_config(config: &Value, provider: &str) -> Self {
@@ -303,6 +313,50 @@ pub fn lease(profile_root: &Path, key: Option<&str>) -> Option<Binding> {
             None
         }
     }
+}
+
+/// `clear_provider_auth`: drop `providers.<p>` and `credential_pool.<p>` from `auth.json`, and
+/// `active_provider` when it names `provider`. `provider` of `None` targets the active provider.
+/// Returns the provider acted on and whether anything was cleared (`None` when there was no
+/// provider to target).
+pub fn clear_provider_auth(
+    profile_root: &Path,
+    provider: Option<&str>,
+) -> io::Result<Option<(String, bool)>> {
+    let path = auth_path(profile_root);
+    let mut document = read_document(&path)?;
+    let target = match provider {
+        Some(provider) => provider.to_owned(),
+        None => match document.get("active_provider").and_then(Value::as_str) {
+            Some(active) if !active.is_empty() => active.to_owned(),
+            _ => return Ok(None),
+        },
+    };
+    let mut cleared = false;
+    for section in ["providers", "credential_pool"] {
+        if let Some(entries) = document.get_mut(section).and_then(Value::as_object_mut)
+            && entries.remove(&target).is_some()
+        {
+            cleared = true;
+        }
+    }
+    if document.get("active_provider").and_then(Value::as_str) == Some(target.as_str()) {
+        document.insert("active_provider".to_owned(), Value::Null);
+        cleared = true;
+    }
+    if cleared {
+        write_document(&path, &document)?;
+    }
+    Ok(Some((target, cleared)))
+}
+
+/// `get_active_provider`.
+pub fn active_provider(profile_root: &Path) -> io::Result<Option<String>> {
+    Ok(read_document(&auth_path(profile_root))?
+        .get("active_provider")
+        .and_then(Value::as_str)
+        .filter(|provider| !provider.is_empty())
+        .map(str::to_owned))
 }
 
 /// One provider's pool, loaded from `auth.json`.
@@ -614,6 +668,24 @@ impl Pool {
                 "Ambiguous credential label \"{raw}\". Use the numeric index or entry id instead."
             )),
         }
+    }
+
+    /// `move_entry`: place the entry `id` at a clamped zero-based position and persist
+    /// contiguous priorities. `None` when no entry has that id.
+    pub fn move_entry(&mut self, id: &str, priority: i64) -> io::Result<Option<Credential>> {
+        self.reload()?;
+        let Some(from) = self.entries.iter().position(|entry| entry.id == id) else {
+            return Ok(None);
+        };
+        let moved = self.entries.remove(from);
+        let at =
+            usize::try_from(priority.max(0)).map_or(usize::MAX, |at| at.min(self.entries.len()));
+        self.entries.insert(at, moved);
+        for (position, entry) in self.entries.iter_mut().enumerate() {
+            entry.priority = i64::try_from(position).unwrap_or(i64::MAX);
+        }
+        self.persist()?;
+        Ok(self.entries.get(at).cloned())
     }
 
     /// Remove the entry at `index` and renumber priorities.

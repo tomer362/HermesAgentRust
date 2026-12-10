@@ -99,6 +99,7 @@ pub fn credential_envs(profile: &ProviderProfile) -> &'static [&'static str] {
     match profile.name {
         "meta-ai" => &["META_API_KEY", "META_MODEL_API_KEY"],
         "router" => &["ROUTER_API_KEY"],
+        "anthropic" => &["ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"],
         _ => &[],
     }
 }

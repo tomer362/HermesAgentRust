@@ -10,6 +10,7 @@ env:AI_AGENT	env_var	gateway/run.py (+1 more)	none
 env:AI_GATEWAY_API_KEY	env_var	hermes_cli/model_setup_flows.py	none		
 env:ALPHA_VANTAGE_KEY	env_var	optional-skills/finance/stocks/scripts/stocks_client.py	none		
 env:ANTHROPIC_API_KEY	env_var	optional-skills/security/godmode/scripts/auto_jailbreak.py	partial	crates/cli/src/auxiliary.rs	aux client credential lookup only (cli/src/auxiliary.rs); no pool/fallback chain
+env:ANTHROPIC_TOKEN	env_var	hermes_cli/auth.py:211 (+ agent/anthropic_credentials.py:886)	partial	crates/providers/src/model/anthropic.rs; crates/providers/src/registry.rs	OAuth/setup token: ambient key for the official Anthropic endpoint (resolve_anthropic_token order, before ANTHROPIC_API_KEY) and a builtin route credential; sent as Bearer + claude-code/oauth betas (model/anthropic.rs); Claude Code credentials-file discovery not ported
 env:API_BASE_URL	env_var	optional-skills/mcp/fastmcp/templates/api_wrapper.py	none		
 env:API_SERVER_CORS_ORIGINS	env_var	gateway/config_env.py (+1 more)	none		
 env:API_SERVER_HOST	env_var	gateway/platforms/api_server.py (+2 more)	partial	crates/gateway/src/api_server/mod.rs	gateway bind host; tests cli/tests/gateway*.rs; API server only
@@ -54,6 +55,7 @@ env:CHANNEL_REQUEST_SHA256	env_var	scripts/releases/channel_publish.py	none
 env:CHUNK_LOG_ROOT	env_var	scripts/move/build_chunk.py	none		
 env:CI_RUN_ID	env_var	scripts/ci/live_comment.py	none		
 env:CI_TIMINGS_REPORT_URL	env_var	scripts/ci/timings_report.py	none		
+env:CLAUDE_CODE_OAUTH_TOKEN	env_var	hermes_cli/auth.py:211 (+ agent/anthropic_credentials.py:886)	partial	crates/providers/src/model/anthropic.rs; crates/providers/src/registry.rs	OAuth/setup token: ambient key for the official Anthropic endpoint (resolve_anthropic_token order, before ANTHROPIC_API_KEY) and a builtin route credential; sent as Bearer + claude-code/oauth betas (model/anthropic.rs); Claude Code credentials-file discovery not ported
 env:CLAUDE_CONFIG_DIR	env_var	agent/anthropic_credentials.py	none		
 env:CLOUDFLARE_R2_ACCESS_KEY_ID	env_var	scripts/releases/signature_cache.py	none		
 env:CLOUDFLARE_R2_ACCOUNT_ID	env_var	scripts/releases/signature_cache.py	none		

@@ -69,10 +69,19 @@ impl Messages {
         let key = hermes_config::credentials::get("HERMES_ANTHROPIC_MESSAGES_API_KEY")
             .filter(|key| !key.is_empty())
             .or_else(|| {
+                // `resolve_anthropic_token`: the setup/OAuth token variables win over the API key.
                 is_official_api_endpoint(&endpoint)
-                    .then(|| hermes_config::credentials::get("ANTHROPIC_API_KEY"))
+                    .then(|| {
+                        [
+                            "ANTHROPIC_TOKEN",
+                            "CLAUDE_CODE_OAUTH_TOKEN",
+                            "ANTHROPIC_API_KEY",
+                        ]
+                        .into_iter()
+                        .filter_map(hermes_config::credentials::get)
+                        .find(|key| !key.trim().is_empty())
+                    })
                     .flatten()
-                    .filter(|key| !key.is_empty())
             })
             .map(|key| {
                 let mut header =
@@ -135,6 +144,39 @@ impl Messages {
         header.set_sensitive(true);
         self.key = Some(header);
         Ok(())
+    }
+
+    /// Attach the credential: `x-api-key` for Console keys; OAuth/setup tokens (`sk-ant-oat*`)
+    /// ride as a Bearer with the Claude Code identity (`build_anthropic_client`'s `oauth` style).
+    fn authorize(
+        &self,
+        request: reqwest::RequestBuilder,
+        betas: &[&str],
+    ) -> reqwest::RequestBuilder {
+        let oauth = self
+            .key
+            .as_ref()
+            .and_then(|key| key.to_str().ok())
+            .is_some_and(is_oauth_token);
+        let mut betas = betas.to_vec();
+        if oauth {
+            betas.extend(OAUTH_ONLY_BETAS);
+        }
+        let mut request = request;
+        if !betas.is_empty() {
+            request = request.header("anthropic-beta", betas.join(","));
+        }
+        match &self.key {
+            Some(key) if oauth => request
+                .header("authorization", bearer(key))
+                .header(
+                    "user-agent",
+                    format!("claude-code/{CLAUDE_CODE_VERSION} (external, cli)"),
+                )
+                .header("x-app", "cli"),
+            Some(key) => request.header("x-api-key", key),
+            None => request,
+        }
     }
 
     /// Send a custom provider's `extra_headers` on every request.
@@ -231,14 +273,12 @@ impl Messages {
         let model = self.summary_model_name(route);
         body["model"] = json!(model);
         body["max_tokens"] = json!(output_limit(model));
-        let mut request = self
+        let request = self
             .client
             .post(self.endpoint.clone())
             .header("anthropic-version", "2023-06-01")
             .json(&body);
-        if let Some(key) = &self.key {
-            request = request.header("x-api-key", key);
-        }
+        let request = self.authorize(request, &[]);
         let response = request.send().await.map_err(super::transport_failure)?;
         if !response.status().is_success() {
             return Err(super::http_failure(response.status()));
@@ -311,12 +351,12 @@ impl Messages {
             .post(self.endpoint.clone())
             .header("anthropic-version", "2023-06-01")
             .json(&body);
-        if thinking.is_on() {
-            request = request.header("anthropic-beta", INTERLEAVED_THINKING_BETA);
-        }
-        if let Some(key) = &self.key {
-            request = request.header("x-api-key", key);
-        }
+        let betas: &[&str] = if thinking.is_on() {
+            &[INTERLEAVED_THINKING_BETA]
+        } else {
+            &[]
+        };
+        request = self.authorize(request, betas);
         let response = request.send().await.map_err(reqwest::Error::without_url)?;
         if !response.status().is_success() {
             return Err(super::http_failure(response.status()));
@@ -336,6 +376,32 @@ impl Messages {
 
 /// The `_COMMON_BETAS` entry thinking needs for interleaving with tool use on manual-budget
 /// models; a no-op on adaptive ones. The other upstream betas are not sent.
+/// Betas OAuth/subscription auth requires (`_OAUTH_ONLY_BETAS`).
+const OAUTH_ONLY_BETAS: [&str; 2] = ["claude-code-20250219", "oauth-2025-04-20"];
+/// `_CLAUDE_CODE_VERSION_FALLBACK`: the Claude Code version the OAuth identity claims.
+const CLAUDE_CODE_VERSION: &str = "2.1.332";
+
+/// `_is_oauth_token`: setup/OAuth tokens, not Console key families (`sk-ant-api|usr|svc|admin`).
+fn is_oauth_token(key: &str) -> bool {
+    if key.is_empty()
+        || ["sk-ant-api", "sk-ant-usr", "sk-ant-svc", "sk-ant-admin"]
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+    {
+        return false;
+    }
+    ["sk-ant-", "eyJ", "cc-"]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+}
+
+fn bearer(key: &HeaderValue) -> HeaderValue {
+    let mut value = HeaderValue::from_str(&format!("Bearer {}", key.to_str().unwrap_or_default()))
+        .unwrap_or_else(|_| HeaderValue::from_static("Bearer"));
+    value.set_sensitive(true);
+    value
+}
+
 const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
 
 /// A request that declares no tools sends its tool history as assistant text, since Messages
@@ -705,8 +771,30 @@ fn output_limit(model: &str) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{CacheTtl, CacheTtlCeilings, Messages, is_official_api_endpoint};
+    use super::{CacheTtl, CacheTtlCeilings, Messages, is_oauth_token, is_official_api_endpoint};
     use hermes_contracts::{Message, ToolCall};
+
+    #[test]
+    fn oauth_tokens_are_told_apart_from_console_keys() {
+        for key in [
+            "sk-ant-oat01-x",
+            "eyJhbGciOi",
+            "cc-token",
+            "sk-ant-unknown-1",
+        ] {
+            assert!(is_oauth_token(key), "{key}");
+        }
+        for key in [
+            "",
+            "sk-ant-api03-x",
+            "sk-ant-usr-x",
+            "sk-ant-svc-x",
+            "sk-ant-admin-x",
+            "sk-or-x",
+        ] {
+            assert!(!is_oauth_token(key), "{key}");
+        }
+    }
     use reqwest::Url;
     use serde_json::{Value, json};
 

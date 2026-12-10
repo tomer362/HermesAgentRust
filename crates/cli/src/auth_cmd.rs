@@ -38,6 +38,10 @@ pub enum AuthAction {
         /// API key value (otherwise read from standard input).
         #[arg(long)]
         api_key: Option<String>,
+        /// Place the new credential at this priority (0 = tried first under fill_first);
+        /// appends last when omitted.
+        #[arg(long)]
+        priority: Option<i64>,
         /// Nous portal base URL.
         #[arg(long)]
         portal_url: Option<String>,
@@ -57,6 +61,17 @@ pub enum AuthAction {
         provider: String,
         target: Option<String>,
     },
+    /// Move a pooled credential to a priority (0 = tried first under fill_first).
+    Priority {
+        provider: String,
+        /// Credential index, entry id, or exact label.
+        target: String,
+        /// New priority; the others are renumbered.
+        #[arg(allow_negative_numbers = true)]
+        priority: i64,
+    },
+    /// Log out a provider and clear stored auth state.
+    Logout { provider: String },
     /// Refresh a pooled OAuth credential's tokens and clear its cooldown.
     Refresh {
         provider: String,
@@ -246,6 +261,246 @@ fn read_key(out: &mut dyn Write) -> Result<Option<String>> {
     Ok((!line.is_empty()).then_some(line))
 }
 
+/// `_report_priority`: the effective priority, and why it differs from the request.
+fn report_move(
+    root: &Path,
+    out: &mut dyn Write,
+    pool: &mut Pool,
+    provider: &str,
+    id: &str,
+    requested: i64,
+    (verb, preposition): (&str, &str),
+) -> Result<()> {
+    let Some(moved) = pool.move_entry(id, requested)? else {
+        bail!("No credential matching \"{id}\" for provider {provider}.");
+    };
+    writeln!(
+        out,
+        "{verb} {provider} credential \"{}\" {preposition} priority {} (#{} in `hermes auth list {provider}`)",
+        moved.label,
+        moved.priority,
+        moved.priority + 1
+    )?;
+    let size = pool.entries().len();
+    if moved.priority != requested {
+        let reason = if requested < 0 || usize::try_from(requested).is_ok_and(|at| at >= size) {
+            format!("the pool has {size} credentials, so it was clamped")
+        } else {
+            "anthropic keeps manually added credentials ahead of seeded ones".to_owned()
+        };
+        eprintln!(
+            "note: requested priority {requested}; effective priority is {} because {reason}.",
+            moved.priority
+        );
+    }
+    let strategy = Strategy::for_profile(root, provider);
+    if strategy != Strategy::FillFirst {
+        eprintln!(
+            "note: {provider} uses the {} strategy; priority only orders fill_first selection.",
+            strategy.name()
+        );
+    }
+    Ok(())
+}
+
+/// `_remove_env_source`: removing an `env:<VAR>` credential clears the variable from `.env`.
+fn remove_env_source(
+    root: &Path,
+    out: &mut dyn Write,
+    provider: &str,
+    removed: &Credential,
+) -> Result<()> {
+    let Some(variable) = removed
+        .source
+        .strip_prefix("env:")
+        .filter(|v| !v.is_empty())
+    else {
+        return Ok(());
+    };
+    let in_process = std::env::var_os(variable).is_some_and(|value| !value.is_empty());
+    let in_dotenv = std::fs::read_to_string(root.join(".env")).is_ok_and(|text| {
+        text.lines()
+            .any(|line| line.trim().starts_with(&format!("{variable}=")))
+    });
+    if crate::config_cmd::unset_env_value(root, variable).unwrap_or(false) {
+        writeln!(out, "Cleared {variable} from .env")?;
+    }
+    if in_process && !in_dotenv {
+        writeln!(
+            out,
+            "Note: {variable} is still set in your shell environment (not in ~/.hermes/.env)."
+        )?;
+        writeln!(
+            out,
+            "  Unset it there (shell profile, systemd EnvironmentFile, launchd plist, etc.) or it will keep being visible to Hermes."
+        )?;
+        writeln!(
+            out,
+            "  The pool entry is now suppressed - Hermes will ignore {variable} until you run `hermes auth add {provider}`."
+        )?;
+    }
+    Ok(())
+}
+
+/// `PROVIDER_REGISTRY` display names for the providers `hermes logout` names.
+fn registry_name(provider: &str) -> Option<&'static str> {
+    const NAMES: [(&str, &str); 38] = [
+        ("nous", "Nous Portal"),
+        ("openai-codex", "OpenAI Codex"),
+        ("openai-api", "OpenAI API"),
+        ("xai-oauth", "xAI Grok OAuth (SuperGrok / Premium+)"),
+        ("qwen-oauth", "Qwen OAuth"),
+        ("minimax-oauth", "MiniMax (OAuth \u{b7} minimax.io)"),
+        ("lmstudio", "LM Studio"),
+        ("zai", "Z.AI / GLM"),
+        ("kimi-coding", "Kimi / Moonshot"),
+        ("kimi-coding-cn", "Kimi / Moonshot (China)"),
+        ("stepfun", "StepFun Step Plan"),
+        ("arcee", "Arcee AI"),
+        ("gmi", "GMI Cloud"),
+        ("actual", "Actual Computer"),
+        ("minimax", "MiniMax"),
+        ("anthropic", "Anthropic"),
+        ("alibaba", "Qwen Cloud"),
+        ("alibaba-coding-plan", "Alibaba Cloud (Coding Plan)"),
+        ("minimax-cn", "MiniMax (China)"),
+        ("deepseek", "DeepSeek"),
+        ("xai", "xAI"),
+        ("nvidia", "NVIDIA NIM"),
+        ("ai-gateway", "Vercel AI Gateway"),
+        ("opencode-zen", "OpenCode Zen"),
+        ("opencode-go", "OpenCode Go"),
+        ("kilocode", "Kilo Code"),
+        ("huggingface", "Hugging Face"),
+        ("xiaomi", "Xiaomi MiMo"),
+        ("tencent-tokenhub", "Tencent TokenHub"),
+        ("tencent-tokenplan", "Tencent TokenPlan"),
+        ("ollama-cloud", "Ollama Cloud"),
+        ("bedrock", "AWS Bedrock"),
+        ("vertex", "Google Vertex AI"),
+        ("azure-foundry", "Azure Foundry"),
+        ("meta-ai", "Meta AI"),
+        ("router", "Router"),
+        ("copilot", "GitHub Copilot"),
+        ("gemini", "Google AI Studio"),
+    ];
+    NAMES
+        .iter()
+        .find(|(id, _)| *id == provider)
+        .map(|(_, name)| *name)
+}
+
+/// `is_known_auth_provider`: a registry id, or a built-in route the port resolves to one.
+fn known_auth_provider(provider: &str) -> bool {
+    let normalized = provider.trim().to_lowercase();
+    registry_name(&normalized).is_some()
+        || hermes_providers::registry::route_profile(&hermes_config::providers::normalize_name(
+            &normalized,
+        ))
+        .is_some()
+}
+
+/// `OAUTH_PROVIDER_FLOWS[...].logout_from_config`.
+const LOGOUT_FROM_CONFIG: [&str; 3] = ["nous", "openai-codex", "xai-oauth"];
+
+fn config_provider(root: &Path) -> Option<String> {
+    let text = hermes_config::profile_config::read_config(root).ok()?;
+    let config = hermes_config::document::parse_document(&text).ok()?;
+    hermes_config::document::get_path(&config, "model.provider")
+        .ok()
+        .flatten()
+        .and_then(serde_json::Value::as_str)
+        .map(|provider| provider.trim().to_lowercase())
+        .filter(|provider| !provider.is_empty())
+}
+
+/// `_reset_config_provider`: `model.provider` back to auto (a present `base_url` to OpenRouter).
+fn reset_config_provider(root: &Path) -> Result<()> {
+    let source = hermes_config::profile_config::read_config(root)?;
+    if source.trim().is_empty() {
+        return Ok(());
+    }
+    let config = hermes_config::document::parse_document(&source)?;
+    if !hermes_config::document::get_path(&config, "model")
+        .ok()
+        .flatten()
+        .is_some_and(serde_json::Value::is_object)
+    {
+        return Ok(());
+    }
+    let mut updated = hermes_config::document::set_text(
+        &source,
+        "model.provider",
+        &serde_json::Value::String("auto".to_owned()),
+        false,
+    )?;
+    if hermes_config::document::get_path(&config, "model.base_url")
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        updated = hermes_config::document::set_text(
+            &updated,
+            "model.base_url",
+            &serde_json::Value::String("https://openrouter.ai/api/v1".to_owned()),
+            false,
+        )?;
+    }
+    crate::config_cmd::write_config(root, &updated)
+}
+
+/// `hermes logout [--provider P]` / `hermes auth logout P`: `auth.logout_command`.
+pub fn logout(root: &Path, provider: Option<&str>, validated: bool) -> Result<()> {
+    let provider = provider
+        .map(str::trim)
+        .filter(|provider| !provider.is_empty());
+    if let Some(provider) = provider
+        && !validated
+        && !known_auth_provider(provider)
+    {
+        println!("Unknown provider: {provider}");
+        std::process::exit(1);
+    }
+    let target = match provider {
+        Some(provider) => Some(provider.to_lowercase()),
+        None => pool::active_provider(root)?.or_else(|| {
+            config_provider(root).filter(|name| LOGOUT_FROM_CONFIG.contains(&name.as_str()))
+        }),
+    };
+    let Some(target) = target else {
+        println!("No provider is currently logged in.");
+        return Ok(());
+    };
+    let reset_config =
+        registry_name(&target).is_some() && config_provider(root).as_deref() == Some(&target);
+    let name = registry_name(&target).unwrap_or(&target).to_owned();
+    let cleared =
+        pool::clear_provider_auth(root, Some(&target))?.is_some_and(|(_, cleared)| cleared);
+    if !(cleared || reset_config) {
+        println!("No auth state found for {name}.");
+        return Ok(());
+    }
+    if reset_config {
+        reset_config_provider(root)?;
+    }
+    println!("Logged out of {name}.");
+    if !reset_config {
+        println!("Model provider configuration was unchanged.");
+    } else if hermes_config::credentials::get("OPENROUTER_API_KEY").is_some_and(|k| !k.is_empty()) {
+        println!("Hermes will use OpenRouter for inference.");
+    } else {
+        println!("Run `hermes model` or configure an API key to use Hermes.");
+    }
+    Ok(())
+}
+
+/// `login_command`: removed upstream; points at `auth`, `model` and `setup`.
+pub fn login() {
+    println!(
+        "The 'hermes login' command has been removed.\nUse 'hermes auth' to manage credentials,\n'hermes model' to select a provider, or 'hermes setup' for full setup."
+    );
+}
+
 pub async fn run(root: &Path, action: AuthAction) -> Result<()> {
     let mut out = io::stdout().lock();
     let now = pool::now();
@@ -255,6 +510,7 @@ pub async fn run(root: &Path, action: AuthAction) -> Result<()> {
             auth_type,
             label,
             api_key,
+            priority,
             portal_url,
             inference_url,
         } => {
@@ -266,6 +522,7 @@ pub async fn run(root: &Path, action: AuthAction) -> Result<()> {
                 AuthType::Oauth
             });
             let mut pool = load(root, &key)?;
+            let added_id;
             match auth_type {
                 AuthType::ApiKey => {
                     let token = match api_key.map(|key| key.trim().to_owned()) {
@@ -277,7 +534,8 @@ pub async fn run(root: &Path, action: AuthAction) -> Result<()> {
                         .map(|label| label.trim().to_owned())
                         .filter(|label| !label.is_empty())
                         .unwrap_or_else(|| format!("api-key-{}", pool.entries().len() + 1));
-                    pool.add(Credential::api_key(label.clone(), token, None))?;
+                    let added = pool.add(Credential::api_key(label.clone(), token, None))?;
+                    added_id = added.id;
                     writeln!(
                         out,
                         "Added {key} credential #{}: \"{label}\"",
@@ -302,6 +560,7 @@ pub async fn run(root: &Path, action: AuthAction) -> Result<()> {
                     .await
                     .map_err(|error| anyhow::anyhow!("Login failed: {error}"))?;
                     let saved = pool.add(credential)?;
+                    added_id = saved.id.clone();
                     writeln!(
                         out,
                         "Saved {key} OAuth device-code credentials: \"{}\"",
@@ -312,6 +571,45 @@ pub async fn run(root: &Path, action: AuthAction) -> Result<()> {
                     "OAuth login for {key} is not available in this port; add an API key with `hermes auth add {key} --type api-key`."
                 ),
             }
+            if let Some(requested) = priority {
+                let id = added_id;
+                let mut placed = load(root, &key)?;
+                report_move(
+                    root,
+                    &mut out,
+                    &mut placed,
+                    &key,
+                    &id,
+                    requested,
+                    ("Placed", "at"),
+                )?;
+            }
+        }
+        AuthAction::Priority {
+            provider,
+            target,
+            priority,
+        } => {
+            let key = pool_key(root, &provider, true)?;
+            let mut pool = load(root, &key)?;
+            let index = pool
+                .resolve_target(&target)
+                .map_err(|error| anyhow::anyhow!("{error} Provider: {key}."))?;
+            let id = pool.entries()[index].id.clone();
+            report_move(
+                root,
+                &mut out,
+                &mut pool,
+                &key,
+                &id,
+                priority,
+                ("Set", "to"),
+            )?;
+        }
+        AuthAction::Logout { provider } => {
+            let key = pool_key(root, &provider, true)?;
+            out.flush()?;
+            logout(root, Some(&key), true)?;
         }
         AuthAction::List { provider } => {
             let keys = match provider.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
@@ -361,6 +659,7 @@ pub async fn run(root: &Path, action: AuthAction) -> Result<()> {
                 index + 1,
                 removed.label
             )?;
+            remove_env_source(root, &mut out, &key, &removed)?;
         }
         AuthAction::Reset { provider, target } => {
             let key = pool_key(root, &provider, true)?;
