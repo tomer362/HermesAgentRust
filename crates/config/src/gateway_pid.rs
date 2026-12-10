@@ -88,7 +88,7 @@ pub fn write(root: &Path, pid: u32) -> Result<()> {
     bail!("gateway pid file was recreated by another process")
 }
 
-/// Exclusive `flock` on `<root>/gateway.pid.lock`, released when the returned file drops.
+/// Exclusive lock (`flock` / `LockFileEx`) on `<root>/gateway.pid.lock`, released when the returned file drops.
 fn lock_writers(root: &Path) -> Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
@@ -100,9 +100,7 @@ fn lock_writers(root: &Path) -> Result<fs::File> {
     let handle = options
         .open(root.join(format!("{PID_FILE}.lock")))
         .context("open gateway pid lock")?;
-    #[cfg(unix)]
-    rustix::fs::flock(&handle, rustix::fs::FlockOperation::LockExclusive)
-        .context("lock gateway pid file")?;
+    handle.lock().context("lock gateway pid file")?;
     Ok(handle)
 }
 
