@@ -2,6 +2,7 @@ use crate::registry::ProviderProfile;
 
 pub static PROFILE: ProviderProfile = ProviderProfile {
     name: "xai",
+    display_name: Some("xAI"),
     aliases: &["grok", "x-ai", "x.ai"],
     route_as: None,
     base_url: "https://api.x.ai/v1",

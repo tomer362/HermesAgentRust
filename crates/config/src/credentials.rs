@@ -266,8 +266,21 @@ fn strip_inline_comment(raw: &str) -> String {
 
 static ACTIVE: Mutex<Option<Arc<ProfileEnv>>> = Mutex::new(None);
 
+static ACTIVE_ROOT: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+/// The profile root [`activate`] last bound the process to.
+pub fn active_root() -> Option<std::path::PathBuf> {
+    ACTIVE_ROOT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
 /// Bind the process to the selected profile: load its `.env` once. A later selection replaces it.
 pub fn activate(profile_root: &Path) {
+    *ACTIVE_ROOT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(profile_root.to_path_buf());
     let env = Arc::new(ProfileEnv::load(profile_root));
     *ACTIVE
         .lock()

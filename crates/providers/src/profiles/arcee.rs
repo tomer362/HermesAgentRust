@@ -2,6 +2,7 @@ use crate::registry::ProviderProfile;
 
 pub static PROFILE: ProviderProfile = ProviderProfile {
     name: "arcee",
+    display_name: Some("Arcee AI"),
     aliases: &["arcee-ai", "arceeai"],
     route_as: None,
     base_url: "https://api.arcee.ai/api/v1",

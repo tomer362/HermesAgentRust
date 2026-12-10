@@ -906,11 +906,11 @@ async fn main() -> Result<()> {
         Action::Login { .. } => auth_cmd::login(),
         Action::Logout { provider } => {
             let root = profiles.select(cli.profile.as_deref())?;
-            auth_cmd::logout(&root, provider.as_deref(), false)?;
+            auth_cmd::logout(&root, profiles.state_root(), provider.as_deref(), false)?;
         }
         Action::Auth { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
-            auth_cmd::run(&root, action).await?;
+            auth_cmd::run(&root, profiles.state_root(), action).await?;
         }
         Action::Pairing { action } => {
             let root = profiles.select(cli.profile.as_deref())?;

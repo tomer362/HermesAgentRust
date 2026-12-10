@@ -350,6 +350,99 @@ pub fn clear_provider_auth(
     Ok(Some((target, cleared)))
 }
 
+fn suppressed_list<'a>(
+    document: &'a mut Map<String, Value>,
+    provider: &str,
+) -> Option<&'a mut Vec<Value>> {
+    document
+        .get_mut("suppressed_sources")?
+        .as_object_mut()?
+        .get_mut(provider)?
+        .as_array_mut()
+}
+
+/// `suppress_credential_source`: mark `source` so it is not re-seeded into `provider`'s pool.
+pub fn suppress_credential_source(
+    profile_root: &Path,
+    provider: &str,
+    source: &str,
+) -> io::Result<()> {
+    let path = auth_path(profile_root);
+    let mut document = read_document(&path)?;
+    let section = document
+        .entry("suppressed_sources")
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !section.is_object() {
+        *section = Value::Object(Map::new());
+    }
+    if let Some(section) = section.as_object_mut() {
+        let list = section
+            .entry(provider)
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if !list.is_array() {
+            *list = Value::Array(Vec::new());
+        }
+        if let Some(list) = list.as_array_mut()
+            && !list.iter().any(|item| item.as_str() == Some(source))
+        {
+            list.push(Value::String(source.to_owned()));
+        }
+    }
+    write_document(&path, &document)
+}
+
+/// `suppressed_credential_sources`: every source suppressed for `provider`.
+pub fn suppressed_sources(profile_root: &Path, provider: &str) -> io::Result<Vec<String>> {
+    let mut document = read_document(&auth_path(profile_root))?;
+    Ok(suppressed_list(&mut document, provider)
+        .map(|list| {
+            list.iter()
+                .map(|item| {
+                    item.as_str()
+                        .map_or_else(|| item.to_string(), str::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// `is_source_suppressed`.
+pub fn is_source_suppressed(profile_root: &Path, provider: &str, source: &str) -> bool {
+    suppressed_sources(profile_root, provider).is_ok_and(|list| list.iter().any(|s| s == source))
+}
+
+/// `unsuppress_credential_source`: whether a marker was cleared. Empty lists and an empty
+/// section are dropped.
+pub fn unsuppress_credential_source(
+    profile_root: &Path,
+    provider: &str,
+    source: &str,
+) -> io::Result<bool> {
+    let path = auth_path(profile_root);
+    let mut document = read_document(&path)?;
+    let Some(list) = suppressed_list(&mut document, provider) else {
+        return Ok(false);
+    };
+    let before = list.len();
+    list.retain(|item| item.as_str() != Some(source));
+    if list.len() == before {
+        return Ok(false);
+    }
+    let emptied = list.is_empty();
+    if emptied
+        && let Some(section) = document
+            .get_mut("suppressed_sources")
+            .and_then(Value::as_object_mut)
+    {
+        section.remove(provider);
+        if section.is_empty() {
+            document.remove("suppressed_sources");
+        }
+    }
+    write_document(&path, &document)?;
+    Ok(true)
+}
+
 /// `get_active_provider`.
 pub fn active_provider(profile_root: &Path) -> io::Result<Option<String>> {
     Ok(read_document(&auth_path(profile_root))?

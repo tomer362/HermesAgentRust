@@ -56,9 +56,7 @@ impl Binding {
     /// Refresh an OAuth credential that is about to expire. Returns the new key when it
     /// changed; a dead grant rotates to the next entry.
     pub async fn ensure_fresh(&mut self) -> Option<String> {
-        if oauth::refresh_portal(&self.current).is_none()
-            || !oauth::is_expiring(&self.current, now())
-        {
+        if !oauth::can_refresh(&self.current) || !oauth::is_expiring(&self.current, now()) {
             return None;
         }
         self.refresh().await
@@ -157,7 +155,7 @@ impl Binding {
         if !rotates_on(status) {
             return None;
         }
-        if status == 401 && !*refreshed && oauth::refresh_portal(&self.current).is_some() {
+        if status == 401 && !*refreshed && oauth::can_refresh(&self.current) {
             *refreshed = true;
             let before = self.current.id.clone();
             if let Some(key) = self.refresh().await {

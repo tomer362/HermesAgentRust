@@ -120,7 +120,15 @@ fn logout_clears_providers_and_pool_and_resets_the_config() {
     let state = dir.path();
     ok(&hermes(
         state,
-        &["auth", "add", "anthropic", "--api-key", "k"],
+        &[
+            "auth",
+            "add",
+            "anthropic",
+            "--type",
+            "api-key",
+            "--api-key",
+            "k",
+        ],
     ));
     let mut document = auth(state);
     document["active_provider"] = "anthropic".into();
@@ -175,4 +183,109 @@ fn login_is_a_deprecation_notice() {
     ));
     assert!(out.contains("The 'hermes login' command has been removed."));
     assert!(out.contains("Use 'hermes auth' to manage credentials,"));
+}
+
+fn seed_env_row(state: &Path) {
+    std::fs::write(
+        state.join("auth.json"),
+        serde_json::json!({"credential_pool": {"zai": [{
+            "id": "abc123", "label": "env-zai", "auth_type": "api_key", "priority": 0,
+            "source": "env:GLM_API_KEY", "access_token": "k"
+        }]}})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn removing_an_env_row_suppresses_its_source_until_the_next_add() {
+    let dir = tempdir().unwrap();
+    let state = dir.path();
+    seed_env_row(state);
+    std::fs::write(state.join(".env"), "GLM_API_KEY=k\nOTHER=1\n").unwrap();
+    let out = ok(&hermes(state, &["auth", "remove", "zai", "1"]));
+    assert!(out.contains("Cleared GLM_API_KEY from .env"), "{out}");
+    assert!(out.contains("Suppressed env:GLM_API_KEY"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(state.join(".env")).unwrap().trim(),
+        "OTHER=1"
+    );
+    assert_eq!(
+        auth(state)["suppressed_sources"]["zai"],
+        serde_json::json!(["env:GLM_API_KEY"])
+    );
+    ok(&hermes(state, &["auth", "add", "zai", "--api-key", "k2"]));
+    assert!(auth(state).get("suppressed_sources").is_none());
+}
+
+#[test]
+fn status_reports_login_state() {
+    let dir = tempdir().unwrap();
+    let state = dir.path();
+    assert!(
+        ok(&hermes(state, &["auth", "status", "openrouter"])).contains("openrouter: logged out")
+    );
+    ok(&hermes(
+        state,
+        &["auth", "add", "openrouter", "--api-key", "k"],
+    ));
+    assert!(
+        ok(&hermes(state, &["auth", "status", "openrouter"])).contains("openrouter: logged in")
+    );
+    let guest = serde_json::json!({"providers": {"nous": {"auth_method": "anonymous"}}});
+    std::fs::write(state.join("auth.json"), guest.to_string()).unwrap();
+    let free = ok(&hermes(state, &["auth", "status", "nous"]));
+    assert!(
+        free.contains("Nous \u{b7} free tier \u{b7} nous/welcome"),
+        "{free}"
+    );
+    assert!(free.contains("hermes auth upgrade"), "{free}");
+}
+
+#[test]
+fn logout_sub_disconnect_and_guest_follow_upstream() {
+    let dir = tempdir().unwrap();
+    let state = dir.path();
+    ok(&hermes(
+        state,
+        &["auth", "add", "openrouter", "--api-key", "k"],
+    ));
+    let sub = hermes(state, &["auth", "logout", "openrouter", "--sub", "x"]);
+    assert!(!sub.status.success());
+    assert!(text(&sub.stderr).contains("does not support targeted logout with --sub"));
+    assert!(auth(state)["credential_pool"].get("openrouter").is_some());
+    let disconnect = hermes(state, &["auth", "disconnect", "openrouter"]);
+    assert!(!disconnect.status.success());
+    assert!(text(&disconnect.stderr).contains("does not support remote account disconnection"));
+    // A free-tier guest has nothing to log out of; a real account clears the shared store.
+    std::fs::write(
+        state.join("auth.json"),
+        serde_json::json!({"providers": {"nous": {"auth_method": "anonymous"}}}).to_string(),
+    )
+    .unwrap();
+    let guest = ok(&hermes(state, &["logout", "--provider", "nous"]));
+    assert!(guest.contains("You're not signed in."), "{guest}");
+    assert!(auth(state)["providers"].get("nous").is_some());
+    std::fs::create_dir_all(state.join("shared")).unwrap();
+    std::fs::write(state.join("shared/nous_auth.json"), "{}").unwrap();
+    std::fs::write(
+        state.join("auth.json"),
+        serde_json::json!({"providers": {"nous": {"access_token": "t"}}}).to_string(),
+    )
+    .unwrap();
+    let out = ok(&hermes(state, &["logout", "--provider", "nous"]));
+    assert!(out.contains("Logged out of Nous Portal."), "{out}");
+    assert!(!state.join("shared/nous_auth.json").exists());
+}
+
+#[test]
+fn upgrade_is_a_no_op_when_already_signed_in() {
+    let dir = tempdir().unwrap();
+    let state = dir.path();
+    std::fs::write(
+        state.join("auth.json"),
+        serde_json::json!({"providers": {"nous": {"access_token": "t"}}}).to_string(),
+    )
+    .unwrap();
+    assert!(ok(&hermes(state, &["auth", "upgrade"])).contains("Already signed in."));
 }
