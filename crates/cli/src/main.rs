@@ -10,6 +10,8 @@ mod cron_run;
 mod cron_tick;
 mod dump_cmd;
 mod interactive;
+mod mcp_security;
+mod migrate_xai;
 mod logs_cmd;
 mod mcp_list;
 mod memory_cmd;
@@ -52,6 +54,19 @@ struct Cli {
     profile: Option<String>,
     #[command(subcommand)]
     action: Action,
+}
+
+#[derive(Subcommand)]
+enum MigrateAction {
+    /// Rewrite xAI models retired on May 15, 2026 in config.yaml.
+    Xai {
+        /// Rewrite config.yaml in-place (default: dry-run).
+        #[arg(long)]
+        apply: bool,
+        /// Skip the timestamped backup when applying.
+        #[arg(long)]
+        no_backup: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -151,6 +166,11 @@ enum Action {
     Skills {
         #[command(subcommand)]
         action: SkillsAction,
+    },
+    /// Migrate retired models and deprecated settings.
+    Migrate {
+        #[command(subcommand)]
+        action: Option<MigrateAction>,
     },
     /// View and edit configuration.
     Config {
@@ -954,6 +974,17 @@ async fn main() -> Result<()> {
                 skills_list::inspect(&root, &identifier, json)?;
             }
         },
+        Action::Migrate { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            match action {
+                Some(MigrateAction::Xai { apply, no_backup }) => {
+                    migrate_xai::run(&root, apply, no_backup)?
+                }
+                None => {
+                    anyhow::bail!("agent import migration is not ported; use `hermes migrate xai`")
+                }
+            }
+        }
         Action::Config { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
             config_cmd::run(&root, action)?;
