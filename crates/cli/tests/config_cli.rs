@@ -226,7 +226,8 @@ fn check_lists_missing_optional_env_and_schema_keys() {
     let text = stdout(&output);
     assert!(text.contains("Configuration Status"));
     assert!(text.contains("OPENROUTER_API_KEY"));
-    assert!(text.contains("new config option(s) available"));
+    // `get_missing_config_fields` compares against the merged config, so defaults never count.
+    assert!(!text.contains("new config option(s) available"), "{text}");
     assert!(
         text.contains("Config version: 0 \u{2192} 56 (update available)"),
         "{text}"
@@ -242,7 +243,7 @@ fn migrate_stamps_the_version_without_materialising_defaults() {
     let output = cli(&state, &["migrate"]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(
-        stdout(&output).contains("Configuration updated"),
+        stdout(&output).contains("Config version: 0 \u{2192} 56"),
         "{}",
         stdout(&output)
     );
@@ -260,10 +261,10 @@ fn migrate_stamps_the_version_without_materialising_defaults() {
 
     let again = cli(&state, &["migrate"]);
     assert!(again.status.success(), "{}", stderr(&again));
-    assert!(
-        stdout(&again).contains("new config option(s) are available"),
-        "{}",
-        stdout(&again)
+    // Nothing is materialised, so a second pass leaves the file alone.
+    assert_eq!(
+        std::fs::read_to_string(profile.join("config.yaml")).unwrap(),
+        text
     );
 }
 
@@ -429,12 +430,13 @@ fn check_reports_unknown_toolsets() {
     )
     .unwrap();
     let text = stdout(&cli(&state, &["check"]));
-    assert!(text.contains("Diagnostics"), "{text}");
+    assert!(text.contains("Saved configuration:"), "{text}");
     assert!(
-        text.contains("platform 'cli' selects unknown toolset 'ghost'"),
+        text.contains("platform 'cli' references unknown toolset 'ghost'"),
         "{text}"
     );
-    assert!(text.contains("unknown toolset 'bogus'"), "{text}");
+    // Upstream validates only `platform_toolsets`; a top-level `toolsets` list is not checked.
+    assert!(!text.contains("bogus"), "{text}");
 
     std::fs::write(
         profile.join("config.yaml"),
@@ -523,12 +525,9 @@ fn check_reports_stale_root_keys_and_the_env_ghost() {
     .unwrap();
 
     let text = stdout(&cli(&state, &["check"]));
-    assert!(text.contains("Diagnostics"), "{text}");
-    assert!(
-        text.contains("stale root-level provider/base_url keys"),
-        "{text}"
-    );
-    assert!(text.contains("stale HERMES_MAX_ITERATIONS"), "{text}");
+    // Upstream `config check` reports neither; they belong to `hermes doctor`.
+    assert!(!text.contains("Saved configuration:"), "{text}");
+    assert!(!text.contains("stale"), "{text}");
 }
 
 #[test]
@@ -1403,7 +1402,10 @@ fn migrate_disables_suspicious_mcp_servers() {
         "{text}"
     );
     assert!(text.contains("uses an egress tool"), "{text}");
-    assert!(text.contains("Configuration updated!"), "{text}");
+    assert!(
+        text.contains("Disabled suspicious MCP server 'evil'"),
+        "{text}"
+    );
 
     let config = hermes_config::document::parse_document(
         &std::fs::read_to_string(profile.join("config.yaml")).unwrap(),
@@ -1725,7 +1727,7 @@ fn show_reads_a_bare_scalar_model_and_check_accepts_plugin_toolsets() {
     let profile = seed(&state);
     std::fs::write(
         profile.join("config.yaml"),
-        "model: bare-model\nplatform_toolsets:\n  cli:\n    - mcp-demo\n    - no_mcp\n    - hermes-telegram\n",
+        "model: bare-model\nmcp_servers:\n  demo:\n    command: demo-server\nplatform_toolsets:\n  cli:\n    - mcp-demo\n    - no_mcp\n    - hermes-telegram\n",
     )
     .unwrap();
     let show = cli(&state, &["show"]);
@@ -1881,7 +1883,8 @@ fn a_failed_step_is_not_stamped_over() {
     )
     .unwrap();
     let output = cli(&state, &["migrate"]);
-    assert!(output.status.success(), "{}", stderr(&output));
+    // Upstream `_cmd_config_migrate` exits 1 when a step failed (config.py:3453).
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     assert!(
         stdout(&output).contains("config migration to v56 failed"),
         "{}",
@@ -1903,7 +1906,8 @@ fn an_unversioned_failed_config_stays_unversioned() {
     )
     .unwrap();
     let output = cli(&state, &["migrate"]);
-    assert!(output.status.success(), "{}", stderr(&output));
+    // Upstream `_cmd_config_migrate` exits 1 when a step failed (config.py:3453).
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     assert!(
         stdout(&output).contains("config migration to v38 failed"),
         "{}",
