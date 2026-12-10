@@ -1,14 +1,17 @@
 //! Store-layer behavior the CLI features build on: ID reuse rules, listing filters, private
 //! backups, read-only reports and shared deletion.
 
+#[cfg(unix)]
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use hermes_contracts::SessionId;
 use hermes_sqlite::{
-    SessionFilters, SqliteSession, clean_stale_tool_call_markers, delete_session_records,
-    insights_report, list_sessions, pin_system_prompt, session_stats, snapshot_database,
+    SessionFilters, SqliteSession, delete_session_records, insights_report, list_sessions,
+    pin_system_prompt, session_stats,
 };
+#[cfg(unix)]
+use hermes_sqlite::{clean_stale_tool_call_markers, snapshot_database};
 use rusqlite::Connection;
 
 fn root() -> (tempfile::TempDir, PathBuf) {
