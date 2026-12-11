@@ -215,14 +215,16 @@ where
     // Upstream api_server.py:4008 / :4049.
     let _ = crate::logging::append(
         &log_root,
+        "gateway.log",
         "INFO",
         "gateway.platforms.api_server",
         "",
-        &format!("[api_server] API server listening on http://{address} (model: {model})"),
+        &format!("[api_server] API server listening on http://{host}:{port} (model: {model})"),
     );
     let result = serve(listener, state, shutdown).await;
     let _ = crate::logging::append(
         &log_root,
+        "gateway.log",
         "INFO",
         "gateway.platforms.api_server",
         "",

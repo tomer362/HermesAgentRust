@@ -142,12 +142,7 @@ impl MediaPolicy {
         }
         .max(0.0);
         let allow_dirs = match field("media_delivery_allow_dirs") {
-            Some(Value::String(text)) => text
-                .split([':', ','])
-                .map(str::trim)
-                .filter(|entry| !entry.is_empty())
-                .map(expand_tilde)
-                .collect(),
+            Some(Value::String(text)) => split_allow_dirs(&text),
             Some(Value::Array(items)) => items
                 .iter()
                 .filter_map(Value::as_str)
@@ -172,12 +167,7 @@ impl MediaPolicy {
         if let Ok(text) = std::env::var("HERMES_MEDIA_ALLOW_DIRS")
             && !text.is_empty()
         {
-            allow_dirs = text
-                .split([':', ','])
-                .map(str::trim)
-                .filter(|entry| !entry.is_empty())
-                .map(expand_tilde)
-                .collect();
+            allow_dirs = split_allow_dirs(&text);
         }
         Self {
             strict,
@@ -314,6 +304,21 @@ impl MediaPolicy {
             path_is_within(path, &root) && own_home.as_deref() != Some(root.as_path())
         })
     }
+}
+
+/// Upstream `_media_delivery_allowed_roots` (base.py:821): split on the platform path separator
+/// (`std::env::split_paths`), then each chunk on `,`; keep absolute entries only.
+fn split_allow_dirs(text: &str) -> Vec<PathBuf> {
+    std::env::split_paths(text)
+        .flat_map(|chunk| {
+            chunk
+                .to_string_lossy()
+                .split(',')
+                .map(|raw| expand_tilde(raw.trim()))
+                .collect::<Vec<_>>()
+        })
+        .filter(|path| path.is_absolute())
+        .collect()
 }
 
 fn expand_tilde(raw: &str) -> PathBuf {

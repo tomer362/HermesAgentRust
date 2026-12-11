@@ -29,13 +29,26 @@ fn rotate(path: &Path, backups: usize) -> Result<()> {
     fs::rename(path, rotated(path, 1)).with_context(|| format!("rotate {}", path.display()))
 }
 
-/// Append one record. `session` may be empty. Logging errors should never fail the caller.
-pub fn append(root: &Path, level: &str, name: &str, session: &str, message: &str) -> Result<()> {
-    append_with_limits(root, level, name, session, message, MAX_BYTES, BACKUPS)
+/// Append one record to `<root>/logs/<file_name>` (`gateway.log`, `agent.log`, ...). Callers pick
+/// the limits via `append_with_limits` (upstream agent.log uses `logging.max_size_mb`).
+/// `session` may be empty. Logging errors should never fail the caller.
+pub fn append(
+    root: &Path,
+    file_name: &str,
+    level: &str,
+    name: &str,
+    session: &str,
+    message: &str,
+) -> Result<()> {
+    append_with_limits(
+        root, file_name, level, name, session, message, MAX_BYTES, BACKUPS,
+    )
 }
 
-fn append_with_limits(
+#[allow(clippy::too_many_arguments)]
+pub fn append_with_limits(
     root: &Path,
+    file_name: &str,
     level: &str,
     name: &str,
     session: &str,
@@ -45,7 +58,7 @@ fn append_with_limits(
 ) -> Result<()> {
     let dir = root.join("logs");
     fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-    let path = dir.join("gateway.log");
+    let path = dir.join(file_name);
     let tag = if session.is_empty() {
         String::new()
     } else {
@@ -77,11 +90,32 @@ mod tests {
         let temporary = TempDir::new().unwrap();
         let root = temporary.path();
         let long = "z".repeat(300);
-        append_with_limits(root, "INFO", "gateway.run", "s1", &long, 400, 1).unwrap();
-        append_with_limits(root, "INFO", "gateway.run", "", &long, 400, 1).unwrap();
+        append_with_limits(
+            root,
+            "gateway.log",
+            "INFO",
+            "gateway.run",
+            "s1",
+            &long,
+            400,
+            1,
+        )
+        .unwrap();
+        append_with_limits(
+            root,
+            "gateway.log",
+            "INFO",
+            "gateway.run",
+            "",
+            &long,
+            400,
+            1,
+        )
+        .unwrap();
         assert!(root.join("logs/gateway.log.1").is_file());
         append(
             root,
+            "gateway.log",
             "INFO",
             "gateway.run",
             "",
