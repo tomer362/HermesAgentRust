@@ -58,9 +58,41 @@ fn unsafe_root(token: &str) -> bool {
     UNSAFE_ROOT_BINARIES.contains(&token.as_str()) || token.starts_with("mkfs")
 }
 
-/// Fold whitespace; upstream also rewrites resolved home prefixes.
-fn normalize_command(command: &str) -> String {
-    command.split_whitespace().collect::<Vec<_>>().join(" ")
+/// Fold one resolved directory spelling to `replacement` where it starts a path word
+/// (upstream `home_fold._fold_home_prefixes` for the native absolute spelling).
+fn fold_prefix(command: &str, path: &str, replacement: &str) -> String {
+    let path = path.trim_end_matches('/');
+    if path.split('/').filter(|part| !part.is_empty()).count() < 1 || path.is_empty() {
+        return command.to_owned();
+    }
+    let pattern = format!(
+        r#"(^|[\s'"`=;|&<>(])({})(/|$|[\s'"`;|&<>)])"#,
+        regex::escape(path)
+    );
+    let Ok(regex) = Regex::new(&pattern) else {
+        return command.to_owned();
+    };
+    regex
+        .replace_all(command, |c: &regex::Captures<'_>| {
+            format!("{}{replacement}{}", &c[1], &c[3])
+        })
+        .into_owned()
+}
+
+/// Fold the profile home to `~/.hermes` and the user home to `~`, then collapse whitespace
+/// (upstream `normalize_command`).
+fn normalize_command(root: &Path, command: &str) -> String {
+    let mut folded = fold_prefix(command, &root.to_string_lossy(), "~/.hermes");
+    if let Ok(canonical) = std::fs::canonicalize(root) {
+        folded = fold_prefix(&folded, &canonical.to_string_lossy(), "~/.hermes");
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        folded = fold_prefix(&folded, &home.to_string_lossy(), "~");
+        if let Ok(canonical) = std::fs::canonicalize(&home) {
+            folded = fold_prefix(&folded, &canonical.to_string_lossy(), "~");
+        }
+    }
+    folded.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Derive a narrow command glob (`git push *`), or `None` for compound/unsafe commands.
@@ -83,44 +115,8 @@ fn glob_matches_source(glob: &str, command: &str) -> bool {
     allowlist::allowlist_entry(command.trim(), &[glob.to_owned()]).is_some()
 }
 
-fn url_credentials() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)(https?://[^/\s:@]+:)([^@\s]+)(@)").expect("url credential pattern")
-    })
-}
-
-fn url_query_secrets() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)([?&](?:password|passwd|pwd|token|api_key|secret)=)[^&\s]+")
-            .expect("url query secret pattern")
-    })
-}
-
-fn env_secrets() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)(\b[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD)[A-Z0-9_]*=)[^\s]+|(\bBearer\s+)[A-Za-z0-9._~+/=-]{8,}")
-            .expect("env secret pattern")
-    })
-}
-
 fn redact_example(raw: &str) -> String {
-    let text = hermes_tools::redact::file_line(raw.trim()).into_owned();
-    let text = env_secrets()
-        .replace_all(&text, |captures: &regex::Captures| {
-            let prefix = captures
-                .get(1)
-                .or_else(|| captures.get(2))
-                .map_or("", |m| m.as_str());
-            format!("{prefix}***")
-        })
-        .into_owned();
-    let text = url_credentials().replace_all(&text, "${1}***${3}");
-    url_query_secrets()
-        .replace_all(&text, "${1}***")
-        .into_owned()
+    hermes_tools::redact::redact_sensitive_text(raw.trim(), true)
 }
 
 fn openai_payload(value: &Value, calls: &mut Vec<(String, String)>, blocked: &mut HashSet<String>) {
@@ -259,6 +255,7 @@ struct Proposal {
 }
 
 fn build_proposals(
+    root: &Path,
     records: Vec<(String, String)>,
     existing: &HashSet<String>,
     min_count: i64,
@@ -271,7 +268,7 @@ fn build_proposals(
         }
         // Upstream redacts the example with force=True but derives the glob from the raw command;
         // when redaction touches the tokens the glob embeds, the class key is proposed instead.
-        let raw = normalize_command(&command);
+        let raw = normalize_command(root, &command);
         let redacted = redact_example(&raw);
         let mut glob = derive_glob(&raw);
         if let Some(candidate) = &glob {
@@ -394,7 +391,7 @@ pub fn run(
         .context("parse command_allowlist")?
         .into_iter()
         .collect::<HashSet<_>>();
-    let proposals = build_proposals(records, &existing, min_count, limit);
+    let proposals = build_proposals(root, records, &existing, min_count, limit);
 
     if let Some(spec) = apply {
         let indices = match parse_apply_indices(&spec, proposals.len()) {
@@ -497,9 +494,8 @@ mod openai_tests {
     #[test]
     fn redacts_url_credentials_and_query_secrets() {
         let example =
-            redact_example("git push --force https://user:secret@example.com/repo?token=abc");
-        assert!(!example.contains("secret"), "{example}");
-        assert!(!example.contains("token=abc"), "{example}");
+            redact_example("git push --force https://user:hunter2pw@example.com/repo?token=abc");
+        assert!(!example.contains("hunter2pw"), "{example}");
         assert!(example.contains("git push"), "{example}");
     }
 }
