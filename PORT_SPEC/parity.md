@@ -2548,7 +2548,7 @@ inheriting the record verdict above them, and a live `--follow` loop. Evidence:
 level_session_and_component_filters_keep_continuations,since_shows_only_recent_records,
 unknown_names_and_missing_files_fail_with_actionable_text}`. Chat/cron turns append `agent.log`
 with size-based rotation from `logging.max_size_mb`/`logging.backup_count`
-(`logs_cmd::tests::{appends_rotate_when_the_size_limit_is_crossed,zero_backups_truncate_the_current_log}`);
+(`logs_cmd::tests::{appended_lines_use_the_upstream_format_and_are_redacted,appends_rotate_when_the_size_limit_is_crossed,zero_backups_truncate_the_current_log}`);
 the gateway.log writer and age retention remain open.
 
 Open gaps: the Rust port does not write these logs yet; the root-home `update`/`handoff` logs

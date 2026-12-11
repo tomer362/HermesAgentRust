@@ -1,8 +1,11 @@
-//! `hermes gateway status` — probe the local API gateway health endpoint.
+//! `hermes gateway status|start|restart|stop` — the pid-file gateway lifecycle.
 //!
-//! Upstream reads pid/lock files and multiplexer topology; the Rust port binds the gateway API
-//! server directly, so status probes `API_SERVER_HOST:API_SERVER_PORT/health` instead. Start/stop
-//! process management remains a gap.
+//! Upstream manages installed services and multiplexer topology; the Rust port has neither, so
+//! these commands drive the foreground `gateway run` process: `status` reports the live
+//! fingerprinted pid-file record (then probes `API_SERVER_HOST:API_SERVER_PORT/health`), `start`
+//! spawns a detached `gateway run` and waits for its pid file, `stop` signals the recorded pid
+//! (refusing a reused one), and `restart` does both. Service install/uninstall/setup are not
+//! ported.
 
 use std::fs::File;
 use std::net::{TcpStream, ToSocketAddrs};
@@ -157,6 +160,14 @@ pub fn start(state_root: &Path, profile_root: &Path, profile_name: Option<&str>)
         .stderr(log);
     if let Some(name) = profile_name {
         command.arg("--profile").arg(name);
+    }
+    // Detach the child from this terminal's session/console so it outlives the CLI.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    #[cfg(windows)]
+    {
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        std::os::windows::process::CommandExt::creation_flags(&mut command, DETACHED_PROCESS);
     }
     let mut child = command.spawn().context("spawn gateway run")?;
     for _ in 0..50 {

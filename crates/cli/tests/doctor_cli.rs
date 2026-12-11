@@ -548,7 +548,7 @@ fn mcp_server_security_checks_flag_suspicious_entries() {
     let healthy = stdout(&cli(&state, &["doctor"]));
     assert!(healthy.contains("◆ MCP Server Security"), "{healthy}");
     assert!(
-        healthy.contains("MCP server 'safe' looks safe"),
+        healthy.contains("✓ No suspicious MCP stdio commands"),
         "{healthy}"
     );
 
@@ -560,14 +560,23 @@ fn mcp_server_security_checks_flag_suspicious_entries() {
     let output = cli(&suspicious_state, &["doctor"]);
     assert!(!output.status.success());
     let text = stdout(&output);
-    assert!(text.contains("MCP server 'evil' is suspicious"), "{text}");
     assert!(
-        text.contains("shell interpreter with an inline script"),
+        text.contains("⚠ MCP server 'evil' has suspicious stdio command"),
         "{text}"
     );
-    assert!(text.contains("egress tool"), "{text}");
-    assert!(text.contains("MCP server 'ioc' is suspicious"), "{text}");
-    assert!(text.contains("known compromise indicator"), "{text}");
+    assert!(text.contains("with network egress in args"), "{text}");
+    assert!(
+        text.contains("⚠ MCP server 'ioc' has suspicious stdio command"),
+        "{text}"
+    );
+    assert!(
+        text.contains("indicator-of-compromise ('hermes-0day')"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Review/remove mcp_servers.evil in config.yaml"),
+        "{text}"
+    );
 }
 
 #[test]

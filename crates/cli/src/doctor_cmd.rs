@@ -39,6 +39,10 @@ impl Findings {
         println!("  ⚠ {text}");
     }
 
+    fn warn_detail(&self, text: &str, detail: &str) {
+        println!("  ⚠ {text} {detail}");
+    }
+
     fn ok(&self, text: &str) {
         println!("  ✓ {text}");
     }
@@ -571,27 +575,27 @@ pub async fn run(root: &Path, fix: bool, live: bool, ack: Option<&str>) -> Resul
         .flatten()
         .and_then(serde_json::Value::as_object);
     match servers {
-        None => findings.info("no MCP servers configured"),
-        Some(servers) if servers.is_empty() => findings.info("no MCP servers configured"),
+        None => findings.ok("No suspicious MCP stdio commands"),
         Some(servers) => {
             let mut suspicious = 0;
-            for (name, entry) in servers {
-                let issues = crate::mcp_security::entry_issues(entry);
+            let mut names: Vec<&String> = servers.keys().collect();
+            names.sort();
+            for name in names {
+                let issues = crate::mcp_security::validate_mcp_server_entry(name, &servers[name]);
                 if issues.is_empty() {
-                    findings.ok(&format!("MCP server '{name}' looks safe"));
-                } else {
-                    suspicious += 1;
-                    findings.fail(
-                        &format!("MCP server '{name}' is suspicious"),
-                        &format!("MCP server '{name}': {}", issues.join("; ")),
-                    );
+                    continue;
                 }
+                suspicious += 1;
+                findings.warn_detail(
+                    &format!("MCP server '{name}' has suspicious stdio command"),
+                    &issues.join("; "),
+                );
+                findings.issues.push(format!(
+                    "Review/remove mcp_servers.{name} in config.yaml; rotate any credentials that may have been exposed."
+                ));
             }
             if suspicious == 0 {
-                findings.ok(&format!(
-                    "{} MCP server(s) passed the safety checks",
-                    servers.len()
-                ));
+                findings.ok("No suspicious MCP stdio commands");
             }
         }
     }

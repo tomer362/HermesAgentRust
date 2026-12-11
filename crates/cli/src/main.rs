@@ -279,7 +279,11 @@ enum Action {
 #[derive(Subcommand)]
 enum GatewayAction {
     /// Run the gateway API server in the foreground.
-    Run,
+    Run {
+        /// Replace a running gateway for this profile instead of refusing to start.
+        #[arg(long)]
+        replace: bool,
+    },
     /// Start a detached gateway and wait for its pid file.
     Start,
     /// Stop the pid-file gateway and start a fresh one.
@@ -1023,7 +1027,10 @@ async fn main() -> Result<()> {
                         std::process::exit(code);
                     }
                 }
-                Some(GatewayAction::Run) | None => {
+                Some(GatewayAction::Run { .. }) | None => {
+                    if matches!(action, Some(GatewayAction::Run { replace: true })) {
+                        let _ = gateway_status::stop(&root).await?;
+                    }
                     let profile_name = gateway::selected_profile_name(&root);
                     hermes_gateway::serve::run(profile_name.as_deref(), root).await?;
                 }

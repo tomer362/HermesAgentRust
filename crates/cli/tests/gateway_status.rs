@@ -338,3 +338,36 @@ fn deep_status_appends_the_recent_gateway_log_lines() {
         "{deep}"
     );
 }
+
+#[test]
+fn run_refuses_to_start_beside_a_live_gateway_record() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile = seed_profile(&state);
+    // This test process stands in for the running gateway: its record is live.
+    hermes_config::gateway_pid::write(&profile, std::process::id()).unwrap();
+
+    let output = run_cli_env(
+        &state,
+        &["gateway", "run"],
+        &[
+            ("API_SERVER_KEY", "synthetic-gateway-key-32-characters"),
+            ("API_SERVER_PORT", "0"),
+        ],
+    );
+    assert!(!output.status.success());
+    let message = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        message.contains(&format!(
+            "A gateway is already running (PID {})",
+            std::process::id()
+        )),
+        "{message}"
+    );
+    assert!(
+        message.contains("hermes gateway run --replace"),
+        "{message}"
+    );
+    // The refused run must not remove the live gateway's record.
+    assert!(profile.join("gateway.pid").exists());
+}

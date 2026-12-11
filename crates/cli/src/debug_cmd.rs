@@ -1000,3 +1000,23 @@ pub async fn delete(urls: &[String]) -> Result<()> {
 pub async fn sweep_on_entry(root: &Path) {
     sweep_expired_pastes(root).await;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_public_summary_counts_appended_agent_log_lines() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        crate::logs_cmd::append(root, "WARNING", "agent", "s1", "slow HTTP 429 RuntimeError")
+            .unwrap();
+        let summary = public_summary(root, 50);
+        assert!(summary.contains("agent.log"), "{summary}");
+        assert!(summary.contains("1 lines scanned; WARNING 1"), "{summary}");
+        assert!(summary.contains("WARNING  agent"), "{summary}");
+        assert!(summary.contains("RuntimeError"), "{summary}");
+        assert!(summary.contains("429"), "{summary}");
+        assert!(!summary.contains("slow"), "{summary}");
+    }
+}

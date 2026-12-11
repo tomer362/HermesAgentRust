@@ -193,8 +193,22 @@ pub(crate) fn append(
     let dir = root.join("logs");
     fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let path = dir.join("agent.log");
-    let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
-    let line = format!("{timestamp} {level} {component} session={session} {message}\n");
+    // hermes_logging.py:107 `_LOG_FORMAT`: "%(asctime)s %(levelname)s%(session_tag)s %(name)s:
+    // %(message)s", asctime carrying milliseconds after a comma, the tag " [<session>]" only
+    // when a session is bound. `component` is the logger name.
+    let now = chrono::Local::now();
+    let timestamp = format!(
+        "{},{:03}",
+        now.format("%Y-%m-%d %H:%M:%S"),
+        now.timestamp_subsec_millis()
+    );
+    let tag = if session.is_empty() {
+        String::new()
+    } else {
+        format!(" [{session}]")
+    };
+    let message = hermes_tools::redact::file_line(message);
+    let line = format!("{timestamp} {level}{tag} {component}: {message}\n");
     let (max_bytes, backups) = rotation_limits(root);
     let current = fs::metadata(&path)
         .map(|metadata| metadata.len())
@@ -678,8 +692,8 @@ mod tests {
         append(root, "INFO", "agent", "two", &long).unwrap();
         assert!(!root.join("logs/agent.log.1").exists());
         let text = fs::read_to_string(root.join("logs/agent.log")).unwrap();
-        assert!(text.contains("session=two"), "{text}");
-        assert!(!text.contains("session=one"), "{text}");
+        assert!(text.contains("[two] agent: "), "{text}");
+        assert!(!text.contains("[one] agent: "), "{text}");
     }
 
     #[test]
@@ -689,5 +703,36 @@ mod tests {
         fs::write(&path, b"first\nbad \xff byte\nlast\n").unwrap();
         let lines = read_last_n_lines(&path, 2).unwrap();
         assert_eq!(lines, ["bad \u{fffd} byte\n", "last\n"]);
+    }
+
+    #[test]
+    fn appended_lines_use_the_upstream_format_and_are_redacted() {
+        let temporary = TempDir::new().unwrap();
+        let root = temporary.path();
+        append(
+            root,
+            "WARNING",
+            "agent",
+            "sess-1",
+            "token sk-De2fDe2fDe2fDe2fDe2fDe2f here",
+        )
+        .unwrap();
+        append(root, "INFO", "agent", "", "no session").unwrap();
+        let text = fs::read_to_string(root.join("logs/agent.log")).unwrap();
+        let mut lines = text.lines();
+        let first = lines.next().unwrap();
+        let shape = Regex::new(
+            r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3} WARNING \[sess-1\] agent: token ",
+        )
+        .unwrap();
+        assert!(shape.is_match(first), "{first}");
+        assert!(!first.contains("sk-De2f"), "{first}");
+        let second = lines.next().unwrap();
+        assert!(second.contains(" INFO agent: no session"), "{second}");
+        // The filters `hermes logs` applies see these lines.
+        assert_eq!(line_level(first), Some("WARNING"));
+        assert_eq!(logger_name(first), Some("agent"));
+        assert!(matches_component(first, &["agent"]));
+        assert!(line_timestamp(first).is_some());
     }
 }
