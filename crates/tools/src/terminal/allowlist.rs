@@ -377,7 +377,7 @@ fn evaluates_quoted_subscript(command: &str) -> bool {
 
 /// `_has_allowlist_shell_operator`: true when a command is too compound for the allowlist
 /// shortcut. Quote-aware; see upstream for the reasoning behind each disqualifier.
-fn has_shell_operator(command: &str) -> bool {
+pub fn has_shell_operator(command: &str) -> bool {
     static REINTERPRETED: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?:^|[ \t])(?:-[^-\s]*[ce]|--(?:command|eval))(?:[= \t]|$)")
             .expect("reinterpreted argument pattern")

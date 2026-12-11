@@ -23,7 +23,7 @@ use crate::profile_config;
 use crate::write_file::{self, ApprovalContext};
 
 mod aliases;
-mod allowlist;
+pub mod allowlist;
 pub mod background;
 pub mod guard;
 pub mod process;
