@@ -87,8 +87,9 @@ pub fn open_browser(url: &str) -> bool {
         command.arg(url);
         command
     } else if cfg!(windows) {
-        let mut command = std::process::Command::new("cmd");
-        command.args(["/c", "start", "", url]);
+        // No shell: `cmd` would split the URL at `&`.
+        let mut command = std::process::Command::new("rundll32");
+        command.args(["url.dll,FileProtocolHandler", url]);
         command
     } else {
         let mut command = std::process::Command::new("xdg-open");
