@@ -47,7 +47,9 @@ static CLI_FLAG: LazyLock<Regex> = LazyLock::new(|| {
     ))
 });
 static DOCKER_LOGIN_P: LazyLock<Regex> = LazyLock::new(|| {
-    re(r#"\b((?:docker|podman|nerdctl)\s+login\b[^\n;|&]*?\s-p\s*)("(?:\\.|[^"\\]){1,512}"|'[^']{1,512}'|\S+)"#)
+    re(
+        r#"\b((?:docker|podman|nerdctl)\s+login\b[^\n;|&]*?\s-p\s*)("(?:\\.|[^"\\]){1,512}"|'[^']{1,512}'|\S+)"#,
+    )
 });
 static BEARER: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?i)\b(bearer\s+)([A-Za-z0-9._~+/=\-]{8,})"));
@@ -62,13 +64,14 @@ static DB_CONNSTR: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 static USERINFO: LazyLock<Regex> = LazyLock::new(|| re(r#"(//)([^/\s?#@"]+)@"#));
-static NETWORK_PATH: LazyLock<Regex> = LazyLock::new(|| {
-    re(r#"(^|[\s"'=(`,\[])(//)([^/\s?#@:"]+):([^/\s?#@"]{8,})@"#)
-});
+static NETWORK_PATH: LazyLock<Regex> =
+    LazyLock::new(|| re(r#"(^|[\s"'=(`,\[])(//)([^/\s?#@:"]+):([^/\s?#@"]{8,})@"#));
 static ENV_LOOKUP: LazyLock<Regex> =
     LazyLock::new(|| re(r"^(?:os\.(?:getenv|environ)|process\.env|\$ENV\{)"));
 static SHELL_VAR: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"^(?:\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|\$\(|~|/)(?:[\w./:\-]|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?)*$")
+    re(
+        r"^(?:\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|\$\(|~|/)(?:[\w./:\-]|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?)*$",
+    )
 });
 static OPAQUE_SEGMENT: LazyLock<Regex> = LazyLock::new(|| re(r"^[^.]{16,}$"));
 
@@ -120,7 +123,9 @@ fn password_key(key: &str) -> bool {
     let lower = key.to_lowercase();
     lower.contains("passwd")
         || lower.contains("password")
-        || key_tokens(key).iter().any(|word| matches!(word.as_str(), "pass" | "pw"))
+        || key_tokens(key)
+            .iter()
+            .any(|word| matches!(word.as_str(), "pass" | "pw"))
 }
 
 fn has_secret_keyword(key: &str) -> bool {
@@ -141,7 +146,10 @@ fn has_secret_keyword(key: &str) -> bool {
 fn strong_key(key: &str) -> bool {
     let words = key_tokens(key);
     words.iter().any(|word| {
-        matches!(word.as_str(), "secret" | "credential" | "auth" | "bearer" | "apikey")
+        matches!(
+            word.as_str(),
+            "secret" | "credential" | "auth" | "bearer" | "apikey"
+        )
     }) || words.windows(2).any(|pair| {
         matches!(
             pair[0].as_str(),
@@ -196,9 +204,7 @@ fn should_redact(key: &str, value: &str, check_keyword: bool) -> bool {
             return false;
         }
     }
-    password
-        || strong_key(key)
-        || looks_opaque(value)
+    password || strong_key(key) || looks_opaque(value)
 }
 
 fn assignment(captures: &Captures<'_>, check_keyword: bool) -> String {
@@ -223,7 +229,9 @@ pub fn redact_sensitive_text(text: &str, force: bool) -> String {
     if text.is_empty() {
         return String::new();
     }
-    let mut text = PRIVATE_KEY.replace_all(text, super::PRIVATE_KEY_MARKER).into_owned();
+    let mut text = PRIVATE_KEY
+        .replace_all(text, super::PRIVATE_KEY_MARKER)
+        .into_owned();
     text = AGE_KEY
         .replace_all(&text, super::PRIVATE_KEY_MARKER)
         .into_owned();
@@ -253,13 +261,21 @@ pub fn redact_sensitive_text(text: &str, force: bool) -> String {
     }
     text = BEARER
         .replace_all(&text, |c: &Captures<'_>| {
-            if is_marker(&c[2]) { c[0].to_owned() } else { format!("{}{}", &c[1], mask_token(&c[2])) }
+            if is_marker(&c[2]) {
+                c[0].to_owned()
+            } else {
+                format!("{}{}", &c[1], mask_token(&c[2]))
+            }
         })
         .into_owned();
     if text.contains(':') && text.contains('"') {
         text = JSON_FIELD
             .replace_all(&text, |c: &Captures<'_>| {
-                if should_redact(&c[1], &c[2], false) || (has_secret_keyword(&c[1].replace('"', "")) && !is_marker(&c[2]) && !is_placeholder(&c[2])) {
+                if should_redact(&c[1], &c[2], false)
+                    || (has_secret_keyword(&c[1].replace('"', ""))
+                        && !is_marker(&c[2])
+                        && !is_placeholder(&c[2]))
+                {
                     format!("{}: \"{}\"", &c[1], mask_token(&c[2]))
                 } else {
                     c[0].to_owned()
@@ -270,7 +286,11 @@ pub fn redact_sensitive_text(text: &str, force: bool) -> String {
     if text.contains("://") {
         text = DB_CONNSTR
             .replace_all(&text, |c: &Captures<'_>| {
-                if is_placeholder(&c[2]) { c[0].to_owned() } else { format!("{}***{}", &c[1], &c[3]) }
+                if is_placeholder(&c[2]) {
+                    c[0].to_owned()
+                } else {
+                    format!("{}***{}", &c[1], &c[3])
+                }
             })
             .into_owned();
     }
@@ -309,12 +329,27 @@ mod tests {
             "curl https://u:***@host/x"
         );
         assert_eq!(redact("MY_API_KEY=abc123", true), "MY_API_KEY=***");
-        assert_eq!(redact("mount //u:longpassword@srv/share", true), "mount //u:***@srv/share");
-        assert_eq!(redact("tool --password 'a b c'", true), "tool --password ***");
-        assert_eq!(redact("Authorization: Bearer abcdefghijkl", true).contains("abcdefghijkl"), false);
+        assert_eq!(
+            redact("mount //u:longpassword@srv/share", true),
+            "mount //u:***@srv/share"
+        );
+        assert_eq!(
+            redact("tool --password 'a b c'", true),
+            "tool --password ***"
+        );
+        assert!(!redact("Authorization: Bearer abcdefghijkl", true).contains("abcdefghijkl"));
         assert_eq!(redact("KEYBOARD=us", true), "KEYBOARD=us");
-        assert_eq!(redact("SSH_AUTH_SOCK=$HOME/agent.sock", true), "SSH_AUTH_SOCK=$HOME/agent.sock");
-        assert_eq!(redact("{\"api_key\": \"plainsecretvalue\"}", true), "{\"api_key\": \"***\"}");
-        assert_eq!(redact("psql postgres://u:Zq8xKd2m@h/db", true), "psql postgres://u:***@h/db");
+        assert_eq!(
+            redact("SSH_AUTH_SOCK=$HOME/agent.sock", true),
+            "SSH_AUTH_SOCK=$HOME/agent.sock"
+        );
+        assert_eq!(
+            redact("{\"api_key\": \"plainsecretvalue\"}", true),
+            "{\"api_key\": \"***\"}"
+        );
+        assert_eq!(
+            redact("psql postgres://u:Zq8xKd2m@h/db", true),
+            "psql postgres://u:***@h/db"
+        );
     }
 }

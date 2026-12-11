@@ -238,7 +238,7 @@ pub fn expand_ansi_c_quotes(command: &str) -> String {
 // ---- fnmatch and shlex ----
 
 /// Python's `fnmatch.fnmatchcase(text, pattern)`.
-fn fnmatch(pattern: &str, text: &str) -> bool {
+pub fn fnmatch(pattern: &str, text: &str) -> bool {
     let mut regex = String::from("(?s)^");
     let chars: Vec<char> = pattern.chars().collect();
     let mut index = 0;

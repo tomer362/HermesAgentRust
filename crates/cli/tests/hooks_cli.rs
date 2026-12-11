@@ -541,3 +541,24 @@ fn doctor_checks_shell_wrapped_and_home_scripts() {
         "{text}"
     );
 }
+
+#[test]
+fn doctor_walks_events_in_config_order() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    seed(
+        &state,
+        "hooks:\n  subagent_stop:\n    - command: /missing/b.sh\n  on_session_start:\n    - command: /missing/a.sh\n",
+        r#"{"approvals":[]}"#,
+    );
+    let text = stdout(&cli(&state, &["hooks", "doctor"]));
+    assert!(
+        text.find("[subagent_stop]").unwrap() < text.find("[on_session_start]").unwrap(),
+        "{text}"
+    );
+    let listed = stdout(&cli(&state, &["hooks", "list"]));
+    assert!(
+        listed.find("[on_session_start]").unwrap() < listed.find("[subagent_stop]").unwrap(),
+        "{listed}"
+    );
+}

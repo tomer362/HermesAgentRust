@@ -24,29 +24,173 @@ fn skips_container_guards(env_type: &str) -> bool {
     matches!(env_type, "docker" | "modal" | "daytona" | "vercel_sandbox")
 }
 
+/// Upstream `_match_user_deny_rule`: the first `approvals.deny` glob matching any detection
+/// variant (case-insensitive).
+fn user_deny_rule(source: &str, variants: &[String]) -> Option<String> {
+    let config = hermes_config::document::merged_config(source).ok()?;
+    let globs = hermes_config::document::get_path(&config, "approvals.deny")
+        .ok()
+        .flatten()
+        .and_then(|value| value.as_array())?
+        .iter()
+        .filter_map(|value| value.as_str())
+        .map(str::trim)
+        .filter(|pattern| !pattern.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    for variant in variants {
+        let candidate = variant.to_lowercase();
+        let candidate = candidate.trim();
+        for pattern in &globs {
+            if allowlist::fnmatch(&pattern.to_lowercase(), candidate) {
+                return Some(pattern.clone());
+            }
+        }
+    }
+    None
+}
+
+const SUDO_STDIN_DESCRIPTION: &str = "sudo password guessing via stdin (sudo -S/--stdin)";
+
+/// Short sudo options that take an operand (`-uS` is `-u S`, not `-u -S`).
+const SUDO_OPERAND_OPTIONS: &str = "CDghpRrTtUu";
+
+/// Upstream `sudo_stdin._sudo_requests_stdin` on one simple command, over plain word
+/// splitting: getopt bundles, operand-taking options, `--st` prefixes of `--stdin`, interspersed
+/// `VAR=value` words. The wrapper/eval/subshell peeling of upstream's command-position
+/// machinery is covered only through the detection variants the caller feeds in.
+fn sudo_requests_stdin(segment: &str) -> bool {
+    let words = segment
+        .split_whitespace()
+        .map(|word| word.trim_matches(['\'', '"']))
+        .collect::<Vec<_>>();
+    let mut index = 0;
+    while index < words.len() {
+        let word = words[index];
+        index += 1;
+        if word == "sudo" || word == "sudoedit" {
+            break;
+        }
+    }
+    while index < words.len() {
+        let token = words[index];
+        index += 1;
+        if token == "--" || token == "-" {
+            return false;
+        }
+        if !token.starts_with('-') {
+            if token.contains('=') && !token.starts_with('=') {
+                continue;
+            }
+            return false;
+        }
+        if let Some(long) = token.strip_prefix("--") {
+            let name = long.split('=').next().unwrap_or_default();
+            if !name.is_empty() && "stdin".starts_with(name) && name.len() >= 2 {
+                return true;
+            }
+            if !token.contains('=')
+                && matches!(
+                    name,
+                    "chdir"
+                        | "group"
+                        | "host"
+                        | "prompt"
+                        | "chroot"
+                        | "role"
+                        | "type"
+                        | "other-user"
+                        | "command-timeout"
+                        | "user"
+                        | "close-from"
+                )
+            {
+                index += 1;
+            }
+            continue;
+        }
+        let bundle = &token[1..];
+        for (position, option) in bundle.char_indices() {
+            if option == 'S' {
+                return true;
+            }
+            if SUDO_OPERAND_OPTIONS.contains(option) {
+                if position + option.len_utf8() >= bundle.len() {
+                    index += 1;
+                }
+                break;
+            }
+        }
+    }
+    false
+}
+
+fn sudo_stdin_guard(command: &str, variants: &[String], sudo_password_configured: bool) -> bool {
+    if sudo_password_configured {
+        return false;
+    }
+    variants
+        .iter()
+        .chain(std::iter::once(&command.to_owned()))
+        .any(|variant| {
+            variant
+                .split([';', '&', '|', '\n', '(', ')', '`'])
+                .filter(|segment| {
+                    segment
+                        .split_whitespace()
+                        .any(|word| matches!(word.trim_matches(['\'', '"']), "sudo" | "sudoedit"))
+                })
+                .any(sudo_requests_stdin)
+        })
+}
+
 /// Evaluate a command without executing, prompting or persisting anything. Mirrors the order of
 /// upstream `evaluate_command`: container skip, hardline, bypass (yolo / mode off), permanent
-/// allowlist, dangerous-pattern detection. Upstream's sudo-stdin guard and `approvals.deny` rules
-/// have no runtime counterpart in this port yet.
+/// allowlist, dangerous-pattern detection, plus upstream's sudo-stdin guard and `approvals.deny`
+/// rules. The parser-budget "scan incomplete" verdict is not derivable without upstream's shell
+/// scan budget.
 pub fn test(root: &Path, command: &str, env_type: &str, json_output: bool) -> Result<Verdict> {
     let source = read_config(root)?;
     let policy = ApprovalPolicy::parse(&source).context("parse approval policy")?;
     let rules = parse_command_allowlist(&source).context("parse command allowlist")?;
     let variants = guard::detection_variants(command);
     // (verdict label, rule, detail)
+    let deny = user_deny_rule(&source, &variants);
+    let sudo_password = hermes_config::credentials::ProfileEnv::load(root)
+        .resolve("SUDO_PASSWORD", |name| std::env::var(name).ok())
+        .is_some_and(|value| !value.is_empty());
     let (label, rule, detail) = if skips_container_guards(env_type) {
-        (
-            "allow",
-            None,
-            format!(
-                "env_type '{env_type}' is an isolated container backend; the runtime skips all command guards for it except approvals.deny"
+        match deny {
+            Some(pattern) => (
+                "user-deny",
+                Some(pattern),
+                "matches a user-defined approvals.deny rule in config.yaml (blocked even in an isolated container, under --yolo / mode=off)".to_owned(),
             ),
-        )
+            None => (
+                "allow",
+                None,
+                format!(
+                    "env_type '{env_type}' is an isolated container backend; the runtime skips all command guards for it except approvals.deny"
+                ),
+            ),
+        }
     } else if let Some(reason) = guard::hardline(command) {
         (
             "hardline-deny",
             Some(reason),
             "matches the hardline blocklist (never bypassable, blocked even under --yolo / approvals.mode=off)".to_owned(),
+        )
+    } else if sudo_stdin_guard(command, &variants, sudo_password) {
+        (
+            "hardline-deny",
+            Some(SUDO_STDIN_DESCRIPTION.to_owned()),
+            "sudo stdin guard (unconditional block)".to_owned(),
+        )
+    } else if let Some(pattern) = deny {
+        (
+            "user-deny",
+            Some(pattern),
+            "matches a user-defined approvals.deny rule in config.yaml (blocked even under --yolo / mode=off)".to_owned(),
         )
     } else if policy.mode == ApprovalMode::Off || yolo_enabled(root) {
         (

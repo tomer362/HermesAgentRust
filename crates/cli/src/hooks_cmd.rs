@@ -384,6 +384,7 @@ pub fn list(root: &Path) -> Result<()> {
 
 /// Remove every allowlist entry for one exact command string.
 pub fn revoke(root: &Path, command: &str) -> Result<()> {
+    let _lock = crate::file_lock::FileLock::acquire(&root.join(format!("{ALLOWLIST}.lock")))?;
     let path = root.join(ALLOWLIST);
     let mut store = fs::read_to_string(&path)
         .ok()
@@ -450,12 +451,9 @@ fn split_command_line(line: &str) -> Option<Vec<String>> {
             }
             '\\' => {
                 started = true;
-                if let Some(next) = chars.next() {
-                    if next != '\n' {
-                        current.push(next);
-                    }
-                } else {
-                    return None;
+                let next = chars.next()?;
+                if next != '\n' {
+                    current.push(next);
                 }
             }
             ch if ch.is_whitespace() => {
@@ -571,12 +569,34 @@ fn script_is_executable(command: &str) -> bool {
     }
 }
 
+/// Event keys of the `hooks:` block in file order.
+fn event_order(source: &str) -> Vec<String> {
+    use saphyr::{LoadableYamlNode, Yaml};
+    let Ok(documents) = Yaml::load_from_str(source) else {
+        return Vec::new();
+    };
+    let Some(hooks) = documents
+        .first()
+        .and_then(|document| document.as_mapping_get("hooks"))
+        .and_then(|block| block.as_mapping())
+    else {
+        return Vec::new();
+    };
+    hooks
+        .keys()
+        .filter_map(|key| key.as_str().map(str::to_owned))
+        .collect()
+}
+
 /// Check each configured hook's script presence/exec bit, allowlist status, mtime drift and,
 /// when allowlisted and runnable, a synthetic JSON smoke test. Returns `true` when healthy.
 pub async fn doctor(root: &Path) -> Result<bool> {
     let source = read_config(root)?;
     let config = doc::merged_config(&source).context("parse profile config")?;
-    let specs = hooks(&config);
+    let mut specs = hooks(&config);
+    // `doctor` walks the config in file order (the `list` view sorts by event instead).
+    let order = event_order(&source);
+    specs.sort_by_key(|hook| order.iter().position(|event| *event == hook.event));
     if specs.is_empty() {
         println!("No shell hooks configured \u{2014} nothing to check.");
         return Ok(true);
@@ -937,6 +957,25 @@ impl HookRun {
     }
 }
 
+/// Upstream `_windows_script_argv`: CreateProcess has no shebang support, so an existing
+/// `.sh`/`.bash` script is started with bash and a `.py` one with python.
+#[cfg(windows)]
+fn windows_script_argv(mut argv: Vec<String>) -> Vec<String> {
+    let extension = Path::new(&argv[0])
+        .extension()
+        .map(|ext| format!(".{}", ext.to_string_lossy().to_lowercase()));
+    let interpreter = match extension.as_deref() {
+        Some(".sh" | ".bash") => "bash",
+        Some(".py") => "python",
+        _ => return argv,
+    };
+    if !Path::new(&argv[0]).is_file() {
+        return argv;
+    }
+    argv.insert(0, interpreter.to_owned());
+    argv
+}
+
 async fn spawn(hook: &Hook, payload: &Value) -> HookRun {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
@@ -950,6 +989,11 @@ async fn spawn(hook: &Hook, payload: &Value) -> HookRun {
             ));
         }
     };
+    if argv.is_empty() {
+        return HookRun::failed("empty command".to_owned());
+    }
+    #[cfg(windows)]
+    let argv = windows_script_argv(argv);
     let Some((program, args)) = argv.split_first() else {
         return HookRun::failed("empty command".to_owned());
     };
@@ -969,6 +1013,9 @@ async fn spawn(hook: &Hook, payload: &Value) -> HookRun {
             return HookRun::failed(match error.kind() {
                 std::io::ErrorKind::NotFound => "command not found".to_owned(),
                 std::io::ErrorKind::PermissionDenied => "command not executable".to_owned(),
+                _ if cfg!(windows) && error.raw_os_error() == Some(193) => format!(
+                    "{program:?} cannot be run directly on Windows (there is no shebang support): start it with its interpreter, e.g. 'bash <path>'"
+                ),
                 _ => error.to_string(),
             });
         }

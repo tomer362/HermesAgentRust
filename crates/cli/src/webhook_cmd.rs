@@ -5,7 +5,6 @@
 //! route-profile, cron-job-reference, signature and secret rules. The gateway-side webhook
 //! receiver is not part of this command.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -18,6 +17,7 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 
 const SUBSCRIPTIONS_FILE: &str = "webhook_subscriptions.json";
+const LOCK_FILE: &str = ".webhook_subscriptions.lock";
 
 fn name_pattern() -> &'static Regex {
     static NAME: OnceLock<Regex> = OnceLock::new();
@@ -30,29 +30,97 @@ fn subscriptions_path(root: &Path) -> std::path::PathBuf {
     root.join(SUBSCRIPTIONS_FILE)
 }
 
-fn load_subscriptions(root: &Path) -> BTreeMap<String, Value> {
-    let Ok(text) = fs::read_to_string(subscriptions_path(root)) else {
-        return BTreeMap::new();
-    };
-    let Ok(data) = serde_json::from_str::<Value>(&text) else {
-        return BTreeMap::new();
-    };
-    let Some(object) = data.as_object() else {
-        return BTreeMap::new();
-    };
-    object
-        .iter()
-        .filter(|(_, route)| route.is_object())
-        .map(|(name, route)| (name.clone(), route.clone()))
-        .collect()
+/// The subscriptions file as an insertion-ordered map (Python dicts keep file order, which
+/// `hermes webhook list` shows).
+#[derive(Default)]
+pub struct Subs(Vec<(String, Value)>);
+
+impl Subs {
+    fn get(&self, name: &str) -> Option<&Value> {
+        self.0
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value)
+    }
+    /// Python `d[name] = route`: an existing key keeps its position.
+    fn insert(&mut self, name: String, route: Value) {
+        match self.0.iter_mut().find(|(key, _)| *key == name) {
+            Some(slot) => slot.1 = route,
+            None => self.0.push((name, route)),
+        }
+    }
+    fn remove(&mut self, name: &str) -> Option<Value> {
+        let index = self.0.iter().position(|(key, _)| key == name)?;
+        Some(self.0.remove(index).1)
+    }
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    fn len(&self) -> usize {
+        self.0.len()
+    }
 }
 
-fn save_subscriptions(root: &Path, subscriptions: &BTreeMap<String, Value>) -> Result<()> {
-    let object = subscriptions
-        .iter()
-        .map(|(name, route)| (name.clone(), route.clone()))
-        .collect::<Map<_, _>>();
-    let text = serde_json::to_string_pretty(&Value::Object(object))? + "\n";
+impl IntoIterator for Subs {
+    type Item = (String, Value);
+    type IntoIter = std::vec::IntoIter<(String, Value)>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+impl serde::Serialize for Subs {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (name, route) in &self.0 {
+            map.serialize_entry(name, route)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Subs {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Subs;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Subs, A::Error> {
+                let mut subs = Subs::default();
+                while let Some((key, value)) = map.next_entry::<String, Value>()? {
+                    subs.insert(key, value);
+                }
+                Ok(subs)
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+fn load_subscriptions(root: &Path) -> Subs {
+    let Ok(bytes) = fs::read(subscriptions_path(root)) else {
+        return Subs::default();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let text = text.trim_start_matches('\u{feff}');
+    let mut subs: Subs = serde_json::from_str(text).unwrap_or_default();
+    subs.0.retain(|(_, route)| route.is_object());
+    subs
+}
+
+fn save_subscriptions(root: &Path, subscriptions: &Subs) -> Result<()> {
+    let text = serde_json::to_string_pretty(subscriptions)? + "\n";
     let mut temporary = tempfile::NamedTempFile::new_in(root)?;
     std::io::Write::write_all(&mut temporary, text.as_bytes())?;
     #[cfg(unix)]
@@ -362,6 +430,7 @@ pub fn subscribe(root: &Path, state_root: &Path, args: SubscribeArgs) -> Result<
         println!("{}", setup_hint(root));
         return Ok(1);
     }
+    let _lock = crate::file_lock::FileLock::acquire(&root.join(LOCK_FILE))?;
     let name = name.trim().to_lowercase().replace(' ', "-");
     let deliver = if deliver.is_empty() {
         "log".to_owned()
@@ -679,6 +748,7 @@ pub fn remove(root: &Path, name: &str) -> Result<i32> {
         println!("{}", setup_hint(root));
         return Ok(1);
     }
+    let _lock = crate::file_lock::FileLock::acquire(&root.join(LOCK_FILE))?;
     let name = name.trim().to_lowercase();
     let mut subscriptions = load_subscriptions(root);
     if subscriptions.remove(&name).is_none() {

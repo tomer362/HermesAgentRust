@@ -318,3 +318,29 @@ fn update_preserves_false_signature_and_enabled_flags() {
     assert_eq!(stored["alerts"]["signature"], false, "{stored}");
     assert_eq!(stored["alerts"]["enabled"], false, "{stored}");
 }
+
+#[test]
+fn list_keeps_file_order_and_updates_keep_position() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile = seed(&state, true);
+    for name in ["zeta", "alpha", "mid"] {
+        assert!(
+            cli(&state, &["webhook", "subscribe", name])
+                .status
+                .success()
+        );
+    }
+    assert!(
+        cli(&state, &["webhook", "subscribe", "zeta", "--prompt", "x"])
+            .status
+            .success()
+    );
+    let text = stdout(&cli(&state, &["webhook", "list"]));
+    let position = |name: &str| text.find(&format!("\u{25c6} {name}")).unwrap();
+    assert!(
+        position("zeta") < position("alpha") && position("alpha") < position("mid"),
+        "{text}"
+    );
+    assert!(profile.join(".webhook_subscriptions.lock").exists());
+}

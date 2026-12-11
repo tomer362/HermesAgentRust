@@ -114,3 +114,46 @@ fn container_backend_skips_guards_and_trace_is_listed() {
     assert!(text.contains("normalized trace"), "{text}");
     assert!(text.contains("  - ls"), "{text}");
 }
+
+#[test]
+fn sudo_stdin_guard_and_user_deny_rules_block_before_the_bypass() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    seed(
+        &state,
+        "approvals:\n  mode: off\n  deny:\n    - \"git push *\"\n",
+    );
+    let sudo = cli(&state, &["approvals", "test", "--", "sudo", "-S", "ls"]);
+    assert_eq!(sudo.status.code(), Some(3));
+    assert!(stdout(&sudo).contains("sudo password guessing via stdin"));
+    let bundled = cli(&state, &["approvals", "test", "--", "sudo", "-ES", "ls"]);
+    assert_eq!(bundled.status.code(), Some(3));
+    // `-uS` is `-u S`: the user name takes the S
+    let operand = cli(&state, &["approvals", "test", "--", "sudo", "-uS", "ls"]);
+    assert_eq!(operand.status.code(), Some(0), "{}", stdout(&operand));
+
+    let denied = cli(
+        &state,
+        &["approvals", "test", "--", "git", "push", "origin"],
+    );
+    assert_eq!(denied.status.code(), Some(3));
+    let text = stdout(&denied);
+    assert!(text.contains("verdict : user-deny"), "{text}");
+    assert!(text.contains("rule    : git push *"), "{text}");
+
+    // even an isolated container backend honours approvals.deny
+    let container = cli(
+        &state,
+        &[
+            "approvals",
+            "test",
+            "--env-type",
+            "docker",
+            "--",
+            "git",
+            "push",
+            "x",
+        ],
+    );
+    assert_eq!(container.status.code(), Some(3));
+}

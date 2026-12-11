@@ -11,6 +11,7 @@ mod cron_list;
 mod cron_run;
 mod cron_tick;
 mod dump_cmd;
+mod file_lock;
 mod hooks_cmd;
 mod interactive;
 mod logs_cmd;
@@ -393,6 +394,7 @@ enum McpAction {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum WebhookAction {
     /// Create or update a webhook subscription.
     #[command(visible_alias = "add")]
