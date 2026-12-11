@@ -670,7 +670,7 @@ enum FallbackAction {
     List,
     /// Check each entry's provider and credential without starting a session.
     Check {
-        /// Also send one live inference request per entry (not ported).
+        /// Also send one live inference request per entry.
         #[arg(long)]
         live: bool,
         /// Print the results as JSON.
@@ -1416,10 +1416,7 @@ async fn main() -> Result<()> {
                 Some(FallbackAction::Remove) => fallback_cmd::remove(&root)?,
                 Some(FallbackAction::Clear { yes }) => fallback_cmd::clear(&root, yes)?,
                 Some(FallbackAction::Check { live, json }) => {
-                    if live {
-                        anyhow::bail!("fallback live inference probes are not ported yet");
-                    }
-                    if !fallback_cmd::run(&root, json)? {
+                    if !fallback_cmd::run(&root, json, live).await? {
                         std::process::exit(1);
                     }
                 }

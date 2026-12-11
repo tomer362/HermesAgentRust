@@ -191,9 +191,6 @@ fn json_check_reports_static_readiness() {
     assert_eq!(data["results"][2]["status"], "config");
     assert_eq!(data["results"][2]["configured"], false);
 
-    let live = cli(&state, &["fallback", "check", "--live"]);
-    assert!(!live.status.success());
-    assert!(String::from_utf8_lossy(&live.stderr).contains("live inference probes are not ported"));
 }
 
 #[test]
@@ -393,4 +390,57 @@ fn check_honors_inline_api_keys_and_key_env() {
     assert_eq!(data["ready"], true);
     assert_eq!(data["results"][0]["auth_ready"], true);
     assert_eq!(data["results"][1]["auth_ready"], true);
+}
+
+/// Serve `count` canned HTTP responses on loopback; returns the base URL.
+fn serve(responses: Vec<(u16, String)>) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for (status, body) in responses {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut buffer = [0u8; 8192];
+            let _ = stream.read(&mut buffer);
+            let reply = format!(
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    format!("http://{address}")
+}
+
+#[test]
+fn live_check_probes_each_entry_over_loopback() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let good = serve(vec![(
+        200,
+        r#"{"model":"deepseek-chat-2025-01-01","choices":[{"message":{"content":"OK"}}]}"#.to_owned(),
+    )]);
+    let wrong = serve(vec![(
+        200,
+        r#"{"model":"other-model","choices":[{"message":{"content":"OK"}}]}"#.to_owned(),
+    )]);
+    let denied = serve(vec![(401, r#"{"error":{"message":"bad key"}}"#.to_owned())]);
+    seed(
+        &state,
+        &format!(
+            "fallback_providers:\n  - provider: deepseek\n    model: deepseek-chat\n    base_url: {good}\n    api_key: sk-test-good\n  - provider: deepseek\n    model: deepseek-chat\n    base_url: {wrong}\n    api_key: sk-test-wrong\n  - provider: deepseek\n    model: deepseek-chat\n    base_url: {denied}\n    api_key: sk-test-denied\n"
+        ),
+        "",
+    );
+    let output = cli(&state, &["fallback", "check", "--live", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let data: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(data["live"], true);
+    assert_eq!(data["results"][0]["status"], "ready");
+    assert_eq!(data["results"][0]["inference_ready"], true);
+    assert_eq!(data["results"][1]["status"], "model_mismatch");
+    assert_eq!(data["results"][2]["status"], "live_auth");
+    assert_eq!(data["results"][2]["inference_ready"], false);
 }

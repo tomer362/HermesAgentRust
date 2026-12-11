@@ -155,11 +155,12 @@ fn describe_primary(config: &Value) -> Option<String> {
 }
 
 /// `hermes fallback check`: static readiness of every entry; false when any entry is not ready.
-pub fn run(root: &Path, json: bool) -> Result<bool> {
+pub async fn run(root: &Path, json: bool, live: bool) -> Result<bool> {
     let source = read_config(root)?;
     let config = doc::merged_config(&source).context("parse profile config")?;
     let env = ProfileEnv::load(root);
     let mut results = Vec::new();
+    let mut probes: Vec<(usize, String, String, String)> = Vec::new();
     let mut ok = true;
     for (item, entry) in chain(&config).iter() {
         let profile = route_profile(&entry.provider);
@@ -225,6 +226,27 @@ pub fn run(root: &Path, json: bool) -> Result<bool> {
         };
         let ready = configured && auth_ready;
         ok &= ready;
+        if ready && !matches!(entry.provider.to_lowercase().as_str(), "auto" | "moa") {
+            let key = inline
+                .map(str::to_owned)
+                .or_else(|| {
+                    key_env.and_then(|name| env.resolve(name, |name| std::env::var(name).ok()))
+                })
+                .or_else(|| {
+                    let profile = profile?;
+                    std::iter::once(profile.key_env)
+                        .chain(hermes_providers::registry::credential_envs(profile).iter().copied())
+                        .find_map(|name| env.resolve(name, |name| std::env::var(name).ok()))
+                })
+                .map(|key| key.trim().to_owned())
+                .unwrap_or_default();
+            let base = entry
+                .base_url
+                .clone()
+                .or_else(|| profile.map(|profile| profile.base_url.to_owned()))
+                .unwrap_or_default();
+            probes.push((results.len(), entry.provider.to_lowercase(), base, key));
+        }
         results.push(serde_json::json!({
             "provider": entry.provider.to_lowercase(),
             "model": entry.model,
@@ -242,12 +264,32 @@ pub fn run(root: &Path, json: bool) -> Result<bool> {
             "status": status,
         }));
     }
+    if live {
+        for (index, provider, base, key) in probes {
+            let model = results[index]["model"].as_str().unwrap_or_default().to_owned();
+            let outcome = probe(&provider, &base, &key, &model).await;
+            let row = &mut results[index];
+            row["latency_ms"] = outcome.latency_ms.map_or(Value::Null, Value::from);
+            row["model_returned"] = Value::String(outcome.model_returned);
+            if outcome.ready {
+                row["inference_ready"] = Value::Bool(true);
+                row["status"] = Value::String("ready".to_owned());
+            } else {
+                ok = false;
+                row["ready"] = Value::Bool(false);
+                row["inference_ready"] = Value::Bool(false);
+                row["error_class"] = Value::String(outcome.error_class.clone());
+                row["status"] = Value::String(outcome.error_class);
+                row["error"] = Value::String(outcome.error);
+            }
+        }
+    }
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "profile": active_profile_name(root),
-                "live": false,
+                "live": live,
                 "ready": ok,
                 "checked_at": chrono::Utc::now().to_rfc3339(),
                 "results": results,
@@ -277,8 +319,10 @@ pub fn run(root: &Path, json: bool) -> Result<bool> {
                 label.chars().take(43).collect::<String>(),
                 mark(Some(configured)),
                 mark(auth),
-                mark(None),
-                "\u{2014}",
+                mark(result["inference_ready"].as_bool()),
+                result["latency_ms"]
+                    .as_u64()
+                    .map_or("\u{2014}".to_owned(), |ms| format!("{ms} ms")),
                 text("status")
             );
             let error = text("error");
@@ -287,10 +331,12 @@ pub fn run(root: &Path, json: bool) -> Result<bool> {
             }
         }
         println!();
-        println!(
-            "  Static check only (no inference request sent). Use --live to send one minimal request per entry."
-        );
-        println!();
+        if !live {
+            println!(
+                "  Static check only (no inference request sent). Use --live to send one minimal request per entry."
+            );
+            println!();
+        }
     }
     Ok(ok)
 }
@@ -411,4 +457,180 @@ pub fn remove(root: &Path) -> Result<()> {
         println!("  Chain is now {} long.\n", entries_label(remaining.len()));
     }
     Ok(())
+}
+
+const LIVE_PROMPT: &str = "Reply with exactly: OK";
+const LIVE_MAX_TOKENS: u64 = 512;
+const LIVE_TIMEOUT_SECONDS: u64 = 30;
+
+struct Probe {
+    ready: bool,
+    latency_ms: Option<u64>,
+    model_returned: String,
+    error_class: String,
+    error: String,
+}
+
+/// A dated snapshot of the requested alias, or a `-latest` pointer, answers as that alias
+/// (upstream `answered_by_requested_model`); anything else is another model.
+pub(crate) fn answered_by_requested_model(requested: &str, returned: &str) -> bool {
+    if returned.is_empty() {
+        return true;
+    }
+    let canonical = |id: &str| id.trim().to_lowercase();
+    let split = |id: String| match id.split_once(':') {
+        Some((name, tag)) => (name.to_owned(), tag.to_owned()),
+        None => (id, String::new()),
+    };
+    let (mut want, want_tag) = split(canonical(requested));
+    let (mut got, got_tag) = split(canonical(returned));
+    if !got_tag.is_empty() && got_tag != want_tag {
+        return false;
+    }
+    if !want.contains('/') || !got.contains('/') {
+        want = want.rsplit('/').next().unwrap_or_default().to_owned();
+        got = got.rsplit('/').next().unwrap_or_default().to_owned();
+    }
+    let Some(suffix) = got.strip_prefix(&want) else {
+        return false;
+    };
+    let digits = |text: &str| text.chars().all(|c| c.is_ascii_digit());
+    suffix.is_empty()
+        || suffix == "-latest"
+        || suffix
+            .strip_prefix('-')
+            .is_some_and(|rest| match rest.split('-').collect::<Vec<_>>().as_slice() {
+                [single] => matches!(single.len(), 4 | 8) && digits(single),
+                [year, month, day] => {
+                    year.len() == 4
+                        && month.len() == 2
+                        && day.len() == 2
+                        && [year, month, day].iter().all(|part| digits(part))
+                }
+                _ => false,
+            })
+}
+
+fn failure(error_class: &str, error: impl Into<String>, latency_ms: Option<u64>) -> Probe {
+    Probe {
+        ready: false,
+        latency_ms,
+        model_returned: String::new(),
+        error_class: error_class.to_owned(),
+        error: error.into(),
+    }
+}
+
+/// One minimal request on the entry's own route; the verdict mirrors `check_entry_live`.
+async fn probe(provider: &str, base_url: &str, key: &str, model: &str) -> Probe {
+    let anthropic = provider == "anthropic";
+    let base = base_url.trim_end_matches('/');
+    let (url, body) = if anthropic {
+        (
+            format!("{base}/v1/messages"),
+            serde_json::json!({
+                "model": model, "max_tokens": LIVE_MAX_TOKENS,
+                "messages": [{"role": "user", "content": LIVE_PROMPT}],
+            }),
+        )
+    } else {
+        (
+            format!("{base}/chat/completions"),
+            serde_json::json!({
+                "model": model, "max_tokens": LIVE_MAX_TOKENS,
+                "messages": [{"role": "user", "content": LIVE_PROMPT}],
+            }),
+        )
+    };
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(LIVE_TIMEOUT_SECONDS))
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => return failure("live_unknown", error.to_string(), None),
+    };
+    let mut request = client.post(&url).json(&body);
+    if anthropic {
+        request = request
+            .header("x-api-key", key)
+            .header("anthropic-version", "2023-06-01");
+    } else if !key.is_empty() {
+        request = request.bearer_auth(key);
+    }
+    let started = std::time::Instant::now();
+    let response = request.send().await;
+    let elapsed = || Some(started.elapsed().as_millis() as u64);
+    let redact = |text: String| {
+        let text = if key.len() >= 8 { text.replace(key, "***") } else { text };
+        text.chars().take(300).collect::<String>()
+    };
+    let response = match response {
+        Ok(response) => response,
+        Err(error) => {
+            let class = if error.is_timeout() { "live_timeout" } else { "live_connection" };
+            return failure(class, redact(error.to_string()), elapsed());
+        }
+    };
+    let status = response.status();
+    let latency = elapsed();
+    let text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let class = match status.as_u16() {
+            401 | 403 => "live_auth",
+            404 => "live_model_not_found",
+            408 => "live_timeout",
+            429 => "live_rate_limit",
+            500..=599 => "live_server_error",
+            _ => "live_format_error",
+        };
+        return failure(class, redact(format!("HTTP {status}: {text}")), latency);
+    }
+    let data: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    if let Some(error) = data.get("error").filter(|error| error.as_object().is_some_and(|map| !map.is_empty())) {
+        let message = error.get("message").and_then(Value::as_str).unwrap_or("provider error");
+        return failure("live_unknown", redact(message.to_owned()), latency);
+    }
+    let content = if anthropic {
+        data["content"]
+            .as_array()
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter_map(|block| block["text"].as_str().or(block["thinking"].as_str()))
+                    .collect::<String>()
+            })
+            .unwrap_or_default()
+    } else {
+        let message = &data["choices"][0]["message"];
+        [&message["content"], &message["reasoning_content"], &message["reasoning"]]
+            .iter()
+            .find_map(|value| value.as_str().filter(|text| !text.trim().is_empty()))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    if content.trim().is_empty() {
+        return failure(
+            "live_response",
+            "the provider answered without a usable completion",
+            latency,
+        );
+    }
+    // Only a provider's own `model` field is evidence; adapter wires echo the request.
+    let returned = if anthropic { "" } else { data["model"].as_str().unwrap_or_default() };
+    if !answered_by_requested_model(model, returned) {
+        return Probe {
+            ready: false,
+            latency_ms: latency,
+            model_returned: redact(returned.to_owned()),
+            error_class: "model_mismatch".to_owned(),
+            error: redact(format!("requested {model:?} but {returned:?} answered")),
+        };
+    }
+    Probe {
+        ready: true,
+        latency_ms: latency,
+        model_returned: redact(returned.to_owned()),
+        error_class: String::new(),
+        error: String::new(),
+    }
 }
