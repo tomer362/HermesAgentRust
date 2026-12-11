@@ -302,7 +302,12 @@ fn usage_windows(
         .iter()
         .filter_map(|(key, label)| {
             let window = source.get(key).filter(|window| window.is_object())?;
-            let mut used = number(window, used_key)?;
+            // Upstream `float(used)`: numeric strings count as well as numbers.
+            let mut used = match window.get(used_key)? {
+                Value::Number(number) => number.as_f64()?,
+                Value::String(text) => text.trim().parse::<f64>().ok()?,
+                _ => return None,
+            };
             if fraction && used <= 1.0 {
                 used *= 100.0;
             }
@@ -768,6 +773,21 @@ mod tests {
         let epoch = parse_dt(&json!(1_900_000_000)).unwrap();
         assert_eq!(epoch.timestamp(), 1_900_000_000);
         assert!(parse_dt(&json!("nonsense")).is_none());
+    }
+
+    #[test]
+    fn window_percentages_accept_numeric_strings() {
+        let source =
+            json!({"five_hour": {"utilization": "0.5"}, "seven_day": {"utilization": "abc"}});
+        let windows = usage_windows(
+            &source,
+            &[("five_hour", "A"), ("seven_day", "B")],
+            "utilization",
+            "resets_at",
+            true,
+        );
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].used_percent, Some(50.0));
     }
 
     #[test]
