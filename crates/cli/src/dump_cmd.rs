@@ -208,7 +208,7 @@ pub fn run(root: &Path, show_keys: bool) -> Result<()> {
     Ok(())
 }
 
-fn profile_name(root: &Path) -> String {
+pub(crate) fn profile_name(root: &Path) -> String {
     if root
         .parent()
         .and_then(Path::file_name)
