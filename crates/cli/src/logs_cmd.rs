@@ -126,7 +126,7 @@ fn home_log_dir(root: &Path) -> PathBuf {
     root.join("logs")
 }
 
-fn log_path(root: &Path, log_name: &str) -> Option<PathBuf> {
+pub(crate) fn log_path(root: &Path, log_name: &str) -> Option<PathBuf> {
     let filename = LOG_FILES
         .iter()
         .find(|(name, _)| *name == log_name)
@@ -210,18 +210,6 @@ pub(crate) fn append(
     file.write_all(line.as_bytes())
         .with_context(|| format!("append {}", path.display()))?;
     Ok(())
-}
-
-/// Read the last `lines` lines of one log, or `None` when it does not exist.
-pub(crate) fn tail(root: &Path, log_name: &str, lines: usize) -> Result<Option<String>> {
-    let Some(path) = log_path(root, log_name) else {
-        return Ok(None);
-    };
-    if !path.exists() {
-        return Ok(None);
-    }
-    let text = read_last_n_lines(&path, lines)?;
-    Ok(Some(text.join("\n")))
 }
 
 fn parse_since(value: &str) -> Option<NaiveDateTime> {

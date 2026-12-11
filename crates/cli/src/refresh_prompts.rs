@@ -1,9 +1,8 @@
 //! `hermes sessions refresh-prompts` — ask continuing sessions to rebuild their stored system prompt.
 //!
-//! Ports the local slice of upstream `hermes_cli/sessions_cmd.py::_cmd_refresh_prompts`: clear
-//! the stored prompt for one session or every session so the next turn rebuilds it from the
-//! current SOUL.md, skills and context files. The upstream epoch survives restarts and is
-//! consumed per turn; the port clears immediately.
+//! Ports `hermes_cli/sessions_cmd.py::_cmd_refresh_prompts`: records a refresh epoch in the
+//! profile's store (profile-wide, or for one session resolved through its compression tip).
+//! Sessions adopt it on their next turn in `hermes_gateway::session_prompt::resolve`.
 
 use std::path::Path;
 
@@ -12,11 +11,17 @@ use hermes_contracts::SessionId;
 use hermes_sqlite::SessionTargetLookup;
 
 pub async fn run(root: &Path, session: Option<String>, json: bool) -> Result<bool> {
+    let root = root.to_path_buf();
     let (session_id, count) = match session {
         Some(target) => {
-            let resolved = hermes_sqlite::lookup_session_target(root, &target)
-                .map_err(anyhow::Error::from_boxed)
-                .context("resolve session")?;
+            let lookup_root = root.clone();
+            let lookup_target = target.clone();
+            let resolved = tokio::task::spawn_blocking(move || {
+                hermes_sqlite::lookup_session_target(&lookup_root, &lookup_target)
+            })
+            .await?
+            .map_err(anyhow::Error::from_boxed)
+            .context("resolve session")?;
             let resolved = match resolved {
                 SessionTargetLookup::Resolved(id) => id,
                 SessionTargetLookup::NotFound | SessionTargetLookup::AmbiguousPrefix => {
@@ -24,39 +29,57 @@ pub async fn run(root: &Path, session: Option<String>, json: bool) -> Result<boo
                     return Ok(false);
                 }
             };
-            let id: SessionId = resolved.parse().context("parse session id")?;
-            let count = hermes_sqlite::stored_system_prompt(root.to_path_buf(), id.clone())
-                .await
-                .map_err(anyhow::Error::from_boxed)
-                .context("read stored system prompt")?
-                .is_some() as u64;
+            // A compressed conversation continues on its tip; a request keyed on the ended
+            // root never fires.
+            let tip_root = root.clone();
+            let tip = tokio::task::spawn_blocking(move || {
+                hermes_sqlite::compression_tip(&tip_root, &resolved)
+            })
+            .await?
+            .map_err(anyhow::Error::from_boxed)
+            .context("resolve the compression tip")?;
+            let id: SessionId = tip.parse().context("parse session id")?;
+            let count = u64::from(
+                hermes_sqlite::stored_system_prompt(root.clone(), id.clone())
+                    .await
+                    .map_err(anyhow::Error::from_boxed)
+                    .context("read stored system prompt")?
+                    .is_some(),
+            );
             (Some(id), count)
         }
         None => {
-            let prompts = hermes_sqlite::stored_prompts(root)
-                .map_err(anyhow::Error::from_boxed)
-                .context("scan stored system prompts")?;
-            (None, prompts.len() as u64)
+            let count_root = root.clone();
+            let count = tokio::task::spawn_blocking(move || {
+                hermes_sqlite::count_sessions_with_stored_prompt(&count_root)
+            })
+            .await?
+            .map_err(anyhow::Error::from_boxed)
+            .context("count stored system prompts")?;
+            (None, count)
         }
     };
 
-    let session_text = session_id.as_ref().map(SessionId::as_str);
-    hermes_sqlite::clear_stored_prompts(root, session_text)
-        .map_err(anyhow::Error::from_boxed)
-        .context("clear stored system prompts")?;
-    let epoch = chrono::Utc::now().timestamp();
+    let session_text = session_id.as_ref().map(|id| id.as_str().to_owned());
+    let request_root = root.clone();
+    let request_target = session_text.clone();
+    let epoch = tokio::task::spawn_blocking(move || {
+        hermes_sqlite::request_prompt_refresh(&request_root, request_target.as_deref())
+    })
+    .await?
+    .map_err(anyhow::Error::from_boxed)
+    .context("record the refresh request")?;
 
     if json {
+        // Python's json.dumps spacing, as upstream prints it.
         println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "epoch": epoch,
-                "session_id": session_text,
-                "sessions": count,
-            }))?
+            "{{\"epoch\": {epoch}, \"session_id\": {}, \"sessions\": {count}}}",
+            serde_json::to_string(&session_text)?
         );
     } else {
-        let scope = session_text.map_or("every session in this profile", |id| id);
+        let scope = session_text
+            .as_deref()
+            .unwrap_or("every session in this profile");
         println!(
             "Requested a system prompt refresh for {scope} ({count} session(s) with a stored prompt)."
         );

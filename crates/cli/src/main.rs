@@ -154,7 +154,7 @@ enum Action {
     /// Debug tools: print a redacted support report locally.
     Debug {
         #[command(subcommand)]
-        action: DebugAction,
+        action: Option<DebugAction>,
     },
     /// Inspect gateway monitoring (health and diagnostics export).
     Monitoring {
@@ -297,12 +297,12 @@ enum GatewayAction {
 
 #[derive(Subcommand)]
 enum DebugAction {
-    /// Build a support report (upload is not ported; use --local).
+    /// Upload an allowlisted debug summary to a public paste (full logs: --nous).
     Share {
         /// Log lines per file.
         #[arg(long, default_value_t = 200)]
         lines: usize,
-        /// dpaste.com fallback retention in days (minimum 1; default 1). Upload is not ported.
+        /// dpaste.com fallback retention in days (minimum 1; default 1).
         #[arg(long, default_value_t = 1)]
         expire: u32,
         /// Print the report locally instead of uploading.
@@ -311,14 +311,14 @@ enum DebugAction {
         /// Skip the confirmation prompt when uploading.
         #[arg(short = 'y', long)]
         yes: bool,
-        /// Upload the bundle to Nous storage (not ported).
+        /// Upload the debug bundle to Nous-internal storage (private, auto-deletes in 14 days).
         #[arg(long)]
         nous: bool,
         /// Disable secret redaction.
         #[arg(long)]
         no_redact: bool,
     },
-    /// Delete uploaded pastes (not ported).
+    /// Delete a paste uploaded by 'hermes debug share'.
     Delete {
         /// Paste URLs to delete.
         urls: Vec<String>,
@@ -1038,23 +1038,31 @@ async fn main() -> Result<()> {
         }
         Action::Debug { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
+            debug_cmd::sweep_on_entry(&root).await;
             match action {
-                DebugAction::Share {
+                None => println!("{}", debug_cmd::USAGE),
+                Some(DebugAction::Share {
                     lines,
                     expire,
                     local,
                     yes,
                     nous,
                     no_redact,
-                } => {
-                    let _ = (yes, nous, expire);
-                    if local {
-                        debug_cmd::share_local(&root, lines, !no_redact)?;
-                    } else {
-                        debug_cmd::share_upload()?;
-                    }
+                }) => {
+                    debug_cmd::share(
+                        &root,
+                        debug_cmd::ShareOptions {
+                            lines,
+                            expire,
+                            local,
+                            yes,
+                            nous,
+                            redact: !no_redact,
+                        },
+                    )
+                    .await?
                 }
-                DebugAction::Delete { urls } => debug_cmd::delete(&urls)?,
+                Some(DebugAction::Delete { urls }) => debug_cmd::delete(&urls).await?,
             }
         }
         Action::Monitoring { action } => {
