@@ -2957,3 +2957,27 @@ Source: `agent/credential_pool.py`, `agent/credential_pool_selection.py`,
 - Record format, bare-int parsing, `O_EXCL` create and the "both start times known and differ" conflict rule follow `gateway/status.py` (`_build_pid_record`, `write_pid_file`, `_start_times_conflict`, `_read_json_file`).
 - Deviation: the conflict rule tolerates the 2 s drift of `START_TIME_DRIFT_TOLERANCE` (`status.py:452-463`) instead of exact equality, so a macOS boot-time adjustment cannot make a live gateway look dead; a recycled pid is never that close.
 - Deviation: on macOS/BSD the start time (centiseconds of `ps -o lstart=`, C locale) and zombie state come from `ps`, because the workspace forbids `unsafe_code` and so `proc_pidinfo`/`sysctl` FFI. Liveness uses `kill(pid, 0)` via rustix with `EPERM` counted as alive. Windows records no start time.
+
+## Sessions command surface
+
+Rust: `crates/cli/src/sessions_cmd.rs`, `sessions_export.rs`, `sessions_filters.rs`, `qmd_export.rs`,
+`trace_export.rs`, `sessions_import.rs`, `sessions_retitle.rs`, `sessions_repair_prompts.rs`.
+Upstream: `hermes_cli/sessions_cmd.py`, `session_filters.py`, `session_export_md.py`,
+`subcommands/sessions.py`.
+
+- Not-found text, confirmation wording (`Cancelled.`; no-answer stdin exits 1 and names `--yes`),
+  rename/pin/delete messages and the pinned table follow `_not_found`, `_confirm_or_exit_code`,
+  `_cmd_rename`, `_cmd_pin`, `_cmd_pinned` (sessions_cmd.py:74, 55, 928, 949, 967).
+- `archive`/`prune`/`export` share one filter set (`--older-than`, `--newer-than`, `--before`,
+  `--after`, `--source`, `--title`, ... `--max-tool-calls`, `--dry-run`, `--yes`) with duration
+  parsing and window validation from `session_filters.py`. Bare `prune` defaults to 90 days; any
+  filter suppresses it. `archive` refuses to run without a filter. `--newer-than` bounds last
+  activity, `--before`/`--after` bound start time in every command.
+- Bulk archive/prune/pinned/export read every session the store lists (no 200-row cap).
+- `export` md and qmd share one renderer (frontmatter, `## Export verification`, SHA256 over the
+  body with the digest line set to `pending`), write `<id>-<title-slug>.<fmt>` plus a
+  `manifest.jsonl` entry, and refuse to overwrite without `--force`. The id is made path-safe.
+- `retitle-skills` considers only each session's first non-rewound user row.
+- Gaps: ended-only prune/archive selection (the Rust runtime records no `ended_at`),
+  compression-lineage exports, Hugging Face trace upload, multi-session themed HTML,
+  `repair-routing`, `repair-profiles`, `discard`, `adopt`, `browse`, gateway-owner prune.

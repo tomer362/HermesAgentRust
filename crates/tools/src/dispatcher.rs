@@ -126,7 +126,7 @@ impl Tool {
 }
 
 /// Upstream `SKILLS_GUIDANCE`, offered with `skill_manage`.
-const SKILLS_GUIDANCE: &str =
+pub const SKILLS_GUIDANCE: &str =
     "When you work out a non-trivial workflow, record it with skill_manage for future reuse.";
 
 pub struct Tools {

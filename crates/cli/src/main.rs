@@ -15,11 +15,19 @@ mod mcp_list;
 mod memory_cmd;
 mod pairing_cmd;
 mod profiles;
+mod qmd_export;
 mod save_transcript;
+mod sessions_cmd;
+mod sessions_export;
+mod sessions_filters;
+mod sessions_import;
+mod sessions_repair_prompts;
+mod sessions_retitle;
 mod slash;
 mod slash_registry;
 mod status_cmd;
 mod tools_cmd;
+mod trace_export;
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -113,7 +121,7 @@ enum Action {
     /// List recent sessions in the selected profile.
     Sessions {
         #[command(subcommand)]
-        action: SessionsAction,
+        action: sessions_cmd::SessionsAction,
     },
     /// Inspect approval settings or revoke permanent approvals for a Rust profile.
     Approvals {
@@ -257,24 +265,6 @@ enum CompactionAction {
         #[arg(long, default_value = "test-model")]
         wire_model: String,
     },
-}
-
-#[derive(Subcommand)]
-enum SessionsAction {
-    /// List human conversations by last activity without opening transcript content.
-    List {
-        /// Maximum number of sessions to print (1–200).
-        #[arg(long, default_value_t = 20)]
-        limit: u32,
-        /// Include automated and empty sessions.
-        #[arg(long)]
-        all: bool,
-        /// Show only sessions from this source; includes empty sessions.
-        #[arg(long)]
-        source: Option<String>,
-    },
-    /// Count sessions, messages, sources and database size without loading content.
-    Stats,
 }
 
 #[derive(Subcommand)]
@@ -712,87 +702,8 @@ async fn main() -> Result<()> {
             )?;
             writeln!(stdout)?;
         }
-        Action::Sessions {
-            action: SessionsAction::List { limit, all, source },
-        } => {
-            anyhow::ensure!(
-                (1..=200).contains(&limit),
-                "--limit must be between 1 and 200"
-            );
-            let root = profiles.select(cli.profile.as_deref())?;
-            let entries = tokio::task::spawn_blocking(move || {
-                hermes_sqlite::list_sessions(
-                    &root,
-                    &hermes_sqlite::SessionFilters {
-                        limit,
-                        show_all: all,
-                        source: source.clone(),
-                        ..Default::default()
-                    },
-                )
-            })
-            .await?
-            .map_err(anyhow::Error::from_boxed)
-            .context("list profile sessions")?;
-            if entries.is_empty() {
-                println!("No sessions found.");
-            } else {
-                println!(
-                    "{:<34} {:>7}  {:<12} {:<13} Title",
-                    "ID", "Messages", "Source", "Last Active"
-                );
-                println!("{}", "─".repeat(110));
-                for entry in entries {
-                    let id = entry.session_id.escape_debug().to_string();
-                    let source = entry
-                        .source
-                        .as_deref()
-                        .unwrap_or("—")
-                        .escape_debug()
-                        .to_string();
-                    let title = entry
-                        .title
-                        .as_deref()
-                        .unwrap_or("—")
-                        .escape_debug()
-                        .to_string();
-                    let last_active = if entry.last_active > 0.0 {
-                        chrono::DateTime::from_timestamp(entry.last_active as i64, 0)
-                            .map(|value| value.format("%Y-%m-%d %H:%M").to_string())
-                            .unwrap_or_else(|| "—".to_owned())
-                    } else {
-                        "—".to_owned()
-                    };
-                    println!(
-                        "{:<34} {:>7}  {:<12} {:<13} {}",
-                        id, entry.message_count, source, last_active, title
-                    );
-                }
-            }
-        }
-        Action::Sessions {
-            action: SessionsAction::Stats,
-        } => {
-            let root = profiles.select(cli.profile.as_deref())?;
-            let stats = tokio::task::spawn_blocking(move || hermes_sqlite::session_stats(&root))
-                .await?
-                .map_err(anyhow::Error::from_boxed)
-                .context("read profile session stats")?;
-            println!("Total sessions: {}", stats.sessions);
-            println!("Total messages: {}", stats.messages);
-            for source in ["cli", "telegram", "discord", "whatsapp", "slack"] {
-                if let Some((_, count)) = stats.sources.iter().find(|(name, _)| name == source)
-                    && *count > 0
-                {
-                    println!("  {source}: {count} sessions");
-                }
-            }
-            if stats.database_bytes > 0 {
-                println!(
-                    "Database size: {:.1} MB",
-                    stats.database_bytes as f64 / 1024.0 / 1024.0
-                );
-            }
+        Action::Sessions { action } => {
+            sessions_cmd::run(&profiles, cli.profile.as_deref(), action).await?;
         }
         Action::Approvals { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
