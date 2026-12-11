@@ -1,0 +1,498 @@
+//! `hermes profile` handlers (`hermes_cli/profile_cmd.py`). Output text and the `Error:` /
+//! exit-code conventions follow upstream, including `_die` printing to stdout unless told
+//! otherwise.
+
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use hermes_config::document as doc;
+use hermes_config::profile_create::CreateOptions;
+use hermes_config::profile_meta::{format_label, read_meta};
+use hermes_config::profile_remove::{GatewayStop, gateway_running, stop_gateway};
+use serde_json::Value;
+
+use crate::profile_alias;
+use crate::profiles::Profiles;
+
+/// `_die`: print the message and exit.
+pub fn die(message: &str, code: i32, to_stderr: bool) -> ! {
+    if to_stderr {
+        eprintln!("{message}");
+    } else {
+        println!("{message}");
+    }
+    std::process::exit(code);
+}
+
+/// Run a handler; any error becomes upstream's `Error: ...` line and exit 1.
+pub fn guard<T>(result: Result<T>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => die(&format!("Error: {error}"), 1, false),
+    }
+}
+
+fn str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+/// `_read_config_model`: `(model, provider)` read raw from the profile's config.yaml.
+pub fn read_model(dir: &Path) -> (Option<String>, Option<String>) {
+    let Ok(source) = hermes_config::profiles::read_config(dir) else {
+        return (None, None);
+    };
+    let Ok(config) = doc::parse_document(&source) else {
+        return (None, None);
+    };
+    match config.get("model") {
+        Some(Value::String(model)) if !model.trim().is_empty() => (Some(model.clone()), None),
+        Some(model @ Value::Object(_)) => (
+            str_field(model, "default")
+                .or_else(|| str_field(model, "model"))
+                .map(str::to_owned),
+            str_field(model, "provider").map(str::to_owned),
+        ),
+        _ => (None, None),
+    }
+}
+
+/// `_read_distribution_meta`: `(name, version, source)`.
+fn read_distribution(dir: &Path) -> (Option<String>, Option<String>, Option<String>) {
+    let Some(manifest) = std::fs::read_to_string(dir.join("distribution.yaml"))
+        .ok()
+        .and_then(|text| doc::parse_document(text.trim_start_matches('\u{feff}')).ok())
+    else {
+        return (None, None, None);
+    };
+    let text = |key: &str| match manifest.get(key) {
+        Some(Value::String(value)) if !value.is_empty() => Some(value.clone()),
+        Some(Value::Number(value)) => Some(value.to_string()),
+        _ => None,
+    };
+    (text("name"), text("version"), text("source"))
+}
+
+fn exists(profiles: &Profiles, name: &str) -> bool {
+    profiles.meta_dir(name).is_ok()
+}
+
+pub fn use_profile(profiles: &Profiles, name: &str) {
+    guard(profiles.set_active(name));
+    if name.trim().eq_ignore_ascii_case("default") {
+        println!("Switched to: default (~/.hermes)");
+    } else {
+        println!("Switched to: {name}");
+    }
+}
+
+pub fn list(profiles: &Profiles, explicit: Option<&str>) -> Result<()> {
+    let listed = profiles.list(explicit)?;
+    println!(
+        "\n {:<16} {:<28} {:<12} {:<12} Distribution",
+        "Profile", "Model", "Gateway", "Alias"
+    );
+    println!(
+        " {}    {}    {}    {}    {}",
+        "\u{2500}".repeat(15),
+        "\u{2500}".repeat(27),
+        "\u{2500}".repeat(11),
+        "\u{2500}".repeat(11),
+        "\u{2500}".repeat(20)
+    );
+    let aliases = profile_alias::build_alias_map();
+    for (name, active) in listed {
+        let dir = profiles.meta_dir(&name)?;
+        let meta = read_meta(&dir);
+        let label = format_label(&name, &meta.display_name);
+        let model: String = read_model(&dir)
+            .0
+            .unwrap_or_else(|| "\u{2014}".to_owned())
+            .chars()
+            .take(26)
+            .collect();
+        let gateway = if gateway_running(&dir) {
+            "running"
+        } else {
+            "stopped"
+        };
+        let alias = if name == "default" {
+            "\u{2014}".to_owned()
+        } else {
+            aliases
+                .get(&name)
+                .cloned()
+                .unwrap_or_else(|| "\u{2014}".to_owned())
+        };
+        let distribution = match read_distribution(&dir) {
+            (Some(dist), version, _) => format!("{dist}@{}", version.as_deref().unwrap_or("?"))
+                .chars()
+                .take(30)
+                .collect(),
+            _ => "\u{2014}".to_owned(),
+        };
+        println!(
+            "{}{label:<15} {model:<28} {gateway:<12} {alias:<12} {distribution}",
+            if active { " \u{25c6}" } else { "  " }
+        );
+    }
+    println!();
+    Ok(())
+}
+
+pub struct CreateArgs {
+    pub name: String,
+    pub clone: bool,
+    pub clone_all: bool,
+    pub clone_from: Option<String>,
+    pub no_alias: bool,
+    pub no_skills: bool,
+    pub description: Option<String>,
+}
+
+pub fn create(profiles: &Profiles, selected: Option<&str>, args: CreateArgs) {
+    if args.clone_from.as_deref().is_some_and(|from| from.trim().is_empty()) {
+        die("Error: profile name cannot be empty", 1, false);
+    }
+    let clone_config = args.clone || args.clone_from.is_some();
+    let cloned = clone_config || args.clone_all;
+    let source: Option<(PathBuf, String)> = if cloned {
+        let source_name = args.clone_from.clone();
+        let dir = guard(profiles.select(source_name.as_deref().or(selected)));
+        let label = source_name
+            .or_else(|| {
+                hermes_gateway::api_server::selected_profile_name(&dir)
+            })
+            .unwrap_or_else(|| "default".to_owned());
+        Some((dir, label))
+    } else {
+        None
+    };
+    let options = CreateOptions {
+        clone_from: source.as_ref().map(|(dir, _)| dir.clone()),
+        clone_all: args.clone_all,
+        no_skills: args.no_skills,
+        description: args.description.clone(),
+    };
+    let name = args.name.as_str();
+    let path = guard(profiles.create_with(name, &options));
+    println!("\nProfile '{name}' created at {}", path.display());
+    if let Some((_, label)) = &source {
+        if args.clone_all {
+            println!(
+                "Full copy from {label} (excluding session history, cron jobs, backups, and snapshots)."
+            );
+        } else {
+            println!("Cloned config, .env, SOUL.md, and skills from {label}.");
+        }
+    } else if args.no_skills {
+        println!(
+            "No bundled skills seeded (--no-skills). Delete .no-bundled-skills in the profile to opt back in."
+        );
+    }
+    if !args.no_alias {
+        if let Some(collision) = profile_alias::check_alias_collision(name) {
+            println!("\n\u{26a0} Cannot create alias '{name}' \u{2014} {collision}");
+            println!("  Choose a custom alias:  hermes profile alias {name} --name <custom>");
+            println!("  Or access via flag:     hermes -p {name} chat");
+        } else if let Ok(Some(wrapper)) = profile_alias::create_wrapper_script(name, None) {
+            println!("Wrapper created: {}", wrapper.display());
+            if !profile_alias::wrapper_dir_in_path() {
+                if let Ok(dir) = profile_alias::wrapper_dir() {
+                    println!("\n\u{26a0} {} is not in your PATH.", dir.display());
+                }
+                println!("  Add to your shell config (~/.bashrc or ~/.zshrc):");
+                println!("    export PATH=\"$HOME/.local/bin:$PATH\"");
+            }
+        }
+    }
+    println!("\nNext steps:");
+    println!("  {name} setup              Configure API keys and model");
+    println!("  {name} chat               Start chatting");
+    println!("  {name} gateway start      Start the messaging gateway");
+    if cloned {
+        println!("\n  Edit {}/.env for different API keys", path.display());
+        println!("  Edit {}/SOUL.md for different personality", path.display());
+    } else {
+        println!("\n  \u{26a0} This profile has no API keys yet. Run '{name} setup' first,");
+        println!("    or it will inherit keys from your shell environment.");
+        println!("  Edit {}/SOUL.md to customize personality", path.display());
+    }
+    println!();
+}
+
+pub fn show(profiles: &Profiles, name: &str) {
+    let dir = match profiles.show_details(name) {
+        Ok(details) => details,
+        Err(_) => die(&format!("Error: Profile '{name}' does not exist."), 1, false),
+    };
+    let canon = dir.name.clone();
+    let (model, provider) = read_model(&dir.path);
+    let (dist_name, dist_version, dist_source) = read_distribution(&dir.path);
+    let meta = read_meta(&dir.path);
+    println!("\nProfile: {}", format_label(&canon, &meta.display_name));
+    println!("Path:    {}", dir.path.display());
+    if let Some(model) = model {
+        match provider {
+            Some(provider) => println!("Model:   {model} ({provider})"),
+            None => println!("Model:   {model}"),
+        }
+    }
+    println!(
+        "Gateway: {}",
+        if gateway_running(&dir.path) {
+            "running"
+        } else {
+            "stopped"
+        }
+    );
+    println!("Skills:  {}", crate::dump_cmd::skill_count(&dir.path));
+    println!(
+        ".env:    {}",
+        if dir.path.join(".env").exists() {
+            "exists"
+        } else {
+            "not configured"
+        }
+    );
+    println!(
+        "SOUL.md: {}",
+        if dir.path.join("SOUL.md").exists() {
+            "exists"
+        } else {
+            "not configured"
+        }
+    );
+    if let Some(dist) = dist_name {
+        println!(
+            "Distribution: {dist}@{}",
+            dist_version.as_deref().unwrap_or("?")
+        );
+        if let Some(source) = dist_source {
+            println!("Installed from: {source}");
+        }
+        println!("  (run `hermes profile info {name}` for full manifest)");
+    }
+    if let Some(alias) = profile_alias::find_alias_for_profile(&canon)
+        && let Ok(path) = profile_alias::wrapper_path(&alias)
+    {
+        println!("Alias:   {alias} \u{2192} hermes -p {canon}  ({})", path.display());
+    }
+    println!();
+}
+
+pub struct DescribeArgs {
+    pub name: Option<String>,
+    pub text: Option<String>,
+    pub auto: bool,
+    pub overwrite: bool,
+    pub all: bool,
+}
+
+pub fn describe(profiles: &Profiles, args: DescribeArgs) {
+    let _ = args.overwrite;
+    let text = args.text.as_deref().filter(|text| !text.is_empty());
+    if args.all && !args.auto {
+        die("profile describe: --all requires --auto", 2, true);
+    }
+    if args.all && (text.is_some() || args.name.is_some()) {
+        die(
+            "profile describe: --all is mutually exclusive with a profile name / --text",
+            2,
+            true,
+        );
+    }
+    if !args.all && args.name.is_none() {
+        die(
+            "profile describe: profile name is required (or --all --auto)",
+            2,
+            true,
+        );
+    }
+    if text.is_some() && args.auto {
+        die("profile describe: --text is mutually exclusive with --auto", 2, true);
+    }
+    if let Some(name) = args.name.as_deref()
+        && text.is_none()
+        && !args.auto
+    {
+        let dir = match profiles.meta_dir(name) {
+            Ok(dir) => dir,
+            Err(_) => die(&format!("Error: profile '{name}' not found"), 1, true),
+        };
+        let meta = read_meta(&dir);
+        if meta.description.is_empty() {
+            println!("(no description set for '{name}')");
+        } else {
+            let tag = if meta.description_auto { "[auto] " } else { "" };
+            println!("{tag}{}", meta.description);
+        }
+        return;
+    }
+    if let (Some(name), Some(text)) = (args.name.as_deref(), text) {
+        match profiles.set_description(name, text) {
+            Ok(()) => println!("Description updated for '{name}'."),
+            Err(error) => die(&format!("Error: {error}"), 1, true),
+        }
+        return;
+    }
+    die(
+        "profile describe: --auto needs the auxiliary LLM profile describer, which is not ported",
+        1,
+        true,
+    );
+}
+
+pub fn rename(profiles: &Profiles, old_name: &str, new_name: &str) {
+    if old_name.trim().eq_ignore_ascii_case("default") {
+        if new_name.trim().is_empty() {
+            die("Error: Display name cannot be empty.", 1, false);
+        }
+        let cleaned = guard(profiles.set_display_name("default", new_name));
+        println!("\u{2713} Display name set: {cleaned} (canonical id remains 'default')");
+        return;
+    }
+    // Validate both names and existence before touching the gateway or wrapper.
+    let (old_canon, old_dir) = guard(profiles.rename_preflight(old_name, new_name));
+    let was_running = gateway_running(&old_dir);
+    if was_running {
+        report_stop(stop_gateway(&old_dir));
+    }
+    let new_dir = guard(profiles.rename(&old_canon, new_name));
+    let new_canon = new_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(new_name)
+        .to_owned();
+    println!("\u{2713} Renamed {old_canon} \u{2192} {new_canon}");
+    // Wrapper: drop the old name's, create the new name's unless it collides.
+    profile_alias::remove_wrapper_script(&old_canon);
+    match profile_alias::check_alias_collision(&new_canon) {
+        None => {
+            let _ = profile_alias::create_wrapper_script(&new_canon, None);
+            println!("\u{2713} Alias updated: {new_canon}");
+        }
+        Some(collision) => println!("\u{26a0} Cannot create alias '{new_canon}' \u{2014} {collision}"),
+    }
+    if profiles.retarget_active(&old_canon, &new_canon) {
+        println!("\u{2713} Active profile updated: {new_canon}");
+    }
+    println!("\nProfile renamed: {old_name} \u{2192} {new_name}");
+    println!("Path: {}\n", new_dir.display());
+}
+
+fn report_stop(stop: GatewayStop) {
+    match stop {
+        GatewayStop::Stopped(pid) => println!("\u{2713} Gateway stopped (PID {pid})"),
+        GatewayStop::ForceStopped(pid) => println!("\u{2713} Gateway force-stopped (PID {pid})"),
+        GatewayStop::AlreadyStopped => println!("\u{2713} Gateway already stopped"),
+        GatewayStop::Refused(pid) => println!(
+            "\u{2717} Refusing to stop PID {pid}: its recorded HERMES_HOME belongs to a different profile (stale/poisoned PID record)."
+        ),
+        GatewayStop::NotRunning => {}
+    }
+}
+
+pub fn delete(profiles: &Profiles, name: &str, yes: bool) {
+    let (canon, dir) = guard(profiles.delete_target(name));
+    let running = gateway_running(&dir);
+    let wrapper = profile_alias::find_alias_for_profile(&canon)
+        .or_else(|| Some(canon.clone()))
+        .and_then(|alias| {
+            profile_alias::wrapper_path(&alias)
+                .ok()
+                .filter(|path| profile_alias::is_our_wrapper(path))
+        });
+    println!("\nProfile: {canon}");
+    println!("Path:    {}", dir.display());
+    let (model, provider) = read_model(&dir);
+    if let Some(model) = model {
+        match provider {
+            Some(provider) => println!("Model:   {model} ({provider})"),
+            None => println!("Model:   {model}"),
+        }
+    }
+    let skills = crate::dump_cmd::skill_count(&dir);
+    if skills > 0 {
+        println!("Skills:  {skills}");
+    }
+    if let (Some(dist), version, source) = read_distribution(&dir) {
+        println!("Distribution: {dist}@{}", version.as_deref().unwrap_or("?"));
+        if let Some(source) = source {
+            println!("Installed from: {source}");
+        }
+    }
+    println!("\nThis will permanently delete:");
+    println!("  \u{2022} All config, API keys, memories, sessions, skills, cron jobs");
+    if let Some(wrapper) = &wrapper {
+        println!("  \u{2022} Command alias ({})", wrapper.display());
+    }
+    if running {
+        println!("  \u{26a0} Gateway is running \u{2014} it will be stopped.");
+    }
+    if !yes {
+        println!();
+        print!("Type '{canon}' to confirm: ");
+        let _ = io::stdout().flush();
+        let mut answer = String::new();
+        let confirmed = io::stdin()
+            .lock()
+            .read_line(&mut answer)
+            .is_ok_and(|read| read > 0)
+            && answer.trim() == canon;
+        if !confirmed {
+            if answer.is_empty() {
+                println!();
+            }
+            println!("Cancelled.");
+            return;
+        }
+    }
+    if running {
+        report_stop(stop_gateway(&dir));
+    }
+    if profiles.retarget_active(&canon, "default") {
+        println!("\u{2713} Active profile reset to default");
+    }
+    if let Some(wrapper) = &wrapper
+        && profile_alias::remove_wrapper_script(&canon)
+    {
+        println!("\u{2713} Removed {}", wrapper.display());
+    }
+    match profiles.remove_dir(&dir) {
+        Ok(()) => println!("\u{2713} Removed {}", dir.display()),
+        Err(error) => {
+            println!("\u{26a0} {error}");
+            die(&format!("Error: {error}"), 1, false);
+        }
+    }
+    println!("\nProfile '{canon}' deleted.");
+}
+
+pub fn alias(
+    profiles: &Profiles,
+    name: &str,
+    alias_name: Option<&str>,
+    remove: bool,
+) {
+    let outcome = profile_alias::run(name, alias_name, remove, |profile| exists(profiles, profile));
+    match outcome {
+        Ok(profile_alias::Outcome::Created(path)) => {
+            println!("\u{2713} Alias created: {}", path.display());
+            if !profile_alias::wrapper_dir_in_path()
+                && let Ok(dir) = profile_alias::wrapper_dir()
+            {
+                println!("\u{26a0} {} is not in your PATH.", dir.display());
+            }
+        }
+        Ok(profile_alias::Outcome::Removed(alias)) => println!("\u{2713} Removed alias '{alias}'"),
+        Ok(profile_alias::Outcome::NothingToRemove(alias)) => {
+            println!("No alias '{alias}' found to remove.");
+        }
+        Err(message) => die(&format!("Error: {message}"), 1, false),
+    }
+}

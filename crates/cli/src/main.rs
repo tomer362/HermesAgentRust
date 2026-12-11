@@ -14,8 +14,12 @@ mod logs_cmd;
 mod mcp_list;
 mod memory_cmd;
 mod pairing_cmd;
+mod profile_alias;
+mod profile_cmd;
+mod profile_info;
 mod profiles;
 mod save_transcript;
+mod skin_cmd;
 mod slash;
 mod slash_registry;
 mod status_cmd;
@@ -170,6 +174,11 @@ enum Action {
         /// Show redacted API key prefixes instead of just set/not set.
         #[arg(long)]
         show_keys: bool,
+    },
+    /// List, switch and tweak display skins.
+    Skin {
+        #[command(subcommand)]
+        action: Option<SkinAction>,
     },
     /// Back up the profile's state files.
     Backup {
@@ -412,17 +421,98 @@ impl From<ApiModeArg> for ApiMode {
 }
 
 #[derive(Subcommand)]
+enum SkinAction {
+    /// List available skins.
+    List,
+    /// Switch the active skin.
+    Use { name: String },
+    /// Set one color of the active skin in place.
+    Set {
+        /// Color key (e.g. ui_tool, ui_accent, background).
+        key: String,
+        /// Hex color (#rrggbb).
+        value: String,
+        /// Target a specific skin instead of the active one.
+        #[arg(long)]
+        skin: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum ProfileAction {
+    /// Create a new profile.
     Create {
         name: String,
+        /// Copy config.yaml, .env, SOUL.md and skills from the selected profile.
+        #[arg(long)]
+        clone: bool,
+        /// Full copy of the selected profile (all state, excluding per-profile history).
+        #[arg(long)]
+        clone_all: bool,
+        /// Source profile to clone from; implies --clone unless --clone-all is set.
+        #[arg(long, value_name = "SOURCE")]
+        clone_from: Option<String>,
+        /// Skip wrapper script creation.
+        #[arg(long)]
+        no_alias: bool,
+        /// Create an empty profile with no bundled skills.
+        #[arg(long)]
+        no_skills: bool,
+        /// One- or two-sentence description of what this profile is good at.
+        #[arg(long)]
+        description: Option<String>,
     },
+    /// Set the sticky default profile.
     Use {
         name: String,
     },
+    /// List all profiles.
     List,
-    /// Show supported, non-secret profile details.
+    /// Show profile details.
     Show {
         name: String,
+    },
+    /// Delete a profile.
+    Delete {
+        profile_name: String,
+        /// Skip the confirmation prompt.
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// Read or set a profile's description.
+    Describe {
+        profile_name: Option<String>,
+        /// Set the description to this exact text.
+        #[arg(long)]
+        text: Option<String>,
+        /// Auto-generate the description via the auxiliary LLM (not ported).
+        #[arg(long)]
+        auto: bool,
+        /// With --auto, replace user-authored descriptions too.
+        #[arg(long)]
+        overwrite: bool,
+        /// With --auto, run on every profile missing a description.
+        #[arg(long = "all")]
+        all_missing: bool,
+    },
+    /// Manage wrapper scripts.
+    Alias {
+        profile_name: String,
+        /// Remove the wrapper script.
+        #[arg(long)]
+        remove: bool,
+        /// Custom alias name (default: profile name).
+        #[arg(long = "name", value_name = "NAME")]
+        alias_name: Option<String>,
+    },
+    /// Rename a profile ('default': sets a display name; id unchanged).
+    Rename {
+        old_name: String,
+        new_name: String,
+    },
+    /// Show a profile's distribution manifest.
+    Info {
+        profile_name: String,
     },
 }
 
@@ -858,17 +948,63 @@ async fn main() -> Result<()> {
                 profiles.select(Some(explicit))?;
             }
             match action {
-                ProfileAction::Create { name } => {
-                    let path = profiles.create(&name)?;
-                    println!("{}", path.display());
-                }
-                ProfileAction::Use { name } => profiles.set_active(&name)?,
+                ProfileAction::Create {
+                    name,
+                    clone,
+                    clone_all,
+                    clone_from,
+                    no_alias,
+                    no_skills,
+                    description,
+                } => profile_cmd::create(
+                    &profiles,
+                    cli.profile.as_deref(),
+                    profile_cmd::CreateArgs {
+                        name,
+                        clone,
+                        clone_all,
+                        clone_from,
+                        no_alias,
+                        no_skills,
+                        description,
+                    },
+                ),
+                ProfileAction::Use { name } => profile_cmd::use_profile(&profiles, &name),
                 ProfileAction::List => {
-                    for (name, active) in profiles.list(cli.profile.as_deref())? {
-                        println!("{name}{}", if active { " (active)" } else { "" });
-                    }
+                    profile_cmd::guard(profile_cmd::list(&profiles, cli.profile.as_deref()))
                 }
-                ProfileAction::Show { name } => show_profile(&profiles, &name)?,
+                ProfileAction::Show { name } => profile_cmd::show(&profiles, &name),
+                ProfileAction::Delete { profile_name, yes } => {
+                    profile_cmd::delete(&profiles, &profile_name, yes)
+                }
+                ProfileAction::Describe {
+                    profile_name,
+                    text,
+                    auto,
+                    overwrite,
+                    all_missing,
+                } => profile_cmd::describe(
+                    &profiles,
+                    profile_cmd::DescribeArgs {
+                        name: profile_name,
+                        text,
+                        auto,
+                        overwrite,
+                        all: all_missing,
+                    },
+                ),
+                ProfileAction::Alias {
+                    profile_name,
+                    remove,
+                    alias_name,
+                } => profile_cmd::alias(&profiles, &profile_name, alias_name.as_deref(), remove),
+                ProfileAction::Rename { old_name, new_name } => {
+                    profile_cmd::rename(&profiles, &old_name, &new_name)
+                }
+                ProfileAction::Info { profile_name } => profile_cmd::guard(profile_info::info(
+                    profiles.state_root(),
+                    &profile_name,
+                )),
             }
         }
         Action::Gateway => {
@@ -961,6 +1097,19 @@ async fn main() -> Result<()> {
         Action::Tools { summary, action } => {
             let root = profiles.select(cli.profile.as_deref())?;
             tools_cmd::run(&root, action, summary)?;
+        }
+        Action::Skin { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            match action {
+                Some(SkinAction::Use { name }) => skin_cmd::use_skin(&root, &name)?,
+                Some(SkinAction::Set { key, value, skin }) => {
+                    let code = skin_cmd::set(&root, &key, &value, skin.as_deref())?;
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                }
+                Some(SkinAction::List) | None => skin_cmd::list(&root)?,
+            }
         }
         Action::Backup {
             output,
@@ -1080,35 +1229,6 @@ async fn run_one_turn(
             Err(anyhow::Error::from(error)).with_context(|| format!("session {id}"))
         }
     }
-}
-
-fn show_profile(profiles: &Profiles, name: &str) -> Result<()> {
-    let details = profiles.show_details(name)?;
-    let config = ModelConfig::parse(&profiles::read_config(&details.path)?)?;
-
-    println!("\nProfile: {}", details.name);
-    println!("Path:    {}", details.path.display());
-    if let Some(model) = config.model {
-        println!("Model:   {model}");
-    }
-    println!(
-        ".env:    {}",
-        if details.has_env {
-            "exists"
-        } else {
-            "not configured"
-        }
-    );
-    println!(
-        "SOUL.md: {}",
-        if details.has_soul {
-            "exists"
-        } else {
-            "not configured"
-        }
-    );
-    println!();
-    Ok(())
 }
 
 fn render(mut events: mpsc::Receiver<TurnEvent>, json: bool) -> Result<()> {

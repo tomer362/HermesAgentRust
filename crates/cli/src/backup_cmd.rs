@@ -12,7 +12,13 @@ use anyhow::{Context, Result, bail};
 use serde_json::json;
 
 /// Files the quick snapshot protects, mapped to the Rust profile store.
-const QUICK_FILES: [&str; 4] = ["sessions.sqlite3", "config.yaml", ".env", "cron/jobs.json"];
+const QUICK_FILES: [&str; 5] = [
+    "sessions.sqlite3",
+    "config.yaml",
+    ".env",
+    "auth.json",
+    "cron/jobs.json",
+];
 /// Upstream `_QUICK_DEFAULT_KEEP`.
 const QUICK_DEFAULT_KEEP: usize = 20;
 const SNAPSHOT_DIR: &str = "state-snapshots";
@@ -52,7 +58,7 @@ fn snapshot(root: &Path, label: Option<&str>, timestamp: &str) -> Result<()> {
         let _ = fs::set_permissions(&staging, fs::Permissions::from_mode(0o700));
     }
 
-    let copied = match stage(&root, &staging) {
+    let copied = match stage(&root, &staging, &id, timestamp, label) {
         Ok(copied) => copied,
         Err(error) => {
             let _ = fs::remove_dir_all(&staging);
@@ -82,7 +88,13 @@ fn snapshot(root: &Path, label: Option<&str>, timestamp: &str) -> Result<()> {
 }
 
 /// Copy the critical files and the manifest into `staging`; the number of files copied.
-fn stage(root: &Path, staging: &Path) -> Result<usize> {
+fn stage(
+    root: &Path,
+    staging: &Path,
+    id: &str,
+    timestamp: &str,
+    label: Option<&str>,
+) -> Result<usize> {
     let mut manifest = serde_json::Map::new();
     let mut copied = 0;
     for relative in QUICK_FILES {
@@ -123,9 +135,21 @@ fn stage(root: &Path, staging: &Path) -> Result<usize> {
         }
     }
     if copied > 0 {
+        // Upstream `_create_quick_snapshot_locked` manifest shape (backup.py:1311-1322).
+        let total: u64 = manifest.values().filter_map(serde_json::Value::as_u64).sum();
+        let meta = json!({
+            "id": id,
+            "timestamp": timestamp,
+            "label": label.filter(|label| !label.is_empty()),
+            "file_count": manifest.len(),
+            "total_size": total,
+            "files": manifest,
+            "failed_dbs": [],
+            "oversized_skipped": [],
+        });
         fs::write(
             staging.join("manifest.json"),
-            serde_json::to_vec_pretty(&manifest)?,
+            serde_json::to_vec_pretty(&meta)?,
         )?;
     }
     Ok(copied)
@@ -214,8 +238,14 @@ mod tests {
         let manifest: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(snapshot.join("manifest.json")).unwrap())
                 .unwrap();
-        assert_eq!(manifest["config.yaml"], json!(10));
-        assert_eq!(manifest[".env"], json!(10));
+        assert_eq!(manifest["files"]["config.yaml"], json!(10));
+        assert_eq!(manifest["files"][".env"], json!(10));
+        assert_eq!(manifest["id"], json!(ids[0]));
+        assert_eq!(manifest["file_count"], json!(4));
+        assert_eq!(manifest["label"], json!(null));
+        assert!(manifest["timestamp"].is_string());
+        assert_eq!(manifest["failed_dbs"], json!([]));
+        assert_eq!(manifest["oversized_skipped"], json!([]));
     }
 
     #[test]
