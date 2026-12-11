@@ -62,6 +62,7 @@ struct Cli {
     action: Action,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Action {
     /// Run a model turn, or a line-oriented interactive session without `-q`.

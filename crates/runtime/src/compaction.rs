@@ -12,12 +12,12 @@ pub mod failure;
 mod fallback;
 pub mod guard;
 mod scaffold;
-pub use scaffold::typed_user_text;
 mod summarize;
 
 pub use failure::{FailureKind, ModelFailure, SummaryFailure};
 pub use fallback::build_static_fallback_summary;
 pub use guard::CompactionGuard;
+pub use scaffold::typed_user_text;
 
 pub const HISTORICAL_TASK_HEADING: &str = "## Historical Task Snapshot";
 const LEGACY_SUMMARY_PREFIX: &str = "[CONTEXT SUMMARY]:";

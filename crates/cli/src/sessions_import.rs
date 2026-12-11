@@ -312,6 +312,21 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Python `Path.expanduser` for a leading `~` / `~/`.
+fn expand_tilde(value: &str) -> PathBuf {
+    if value == "~" {
+        return home_dir().unwrap_or_else(|| PathBuf::from(value));
+    }
+    if let Some(rest) = value
+        .strip_prefix("~/")
+        .or_else(|| value.strip_prefix("~\\"))
+        && let Some(home) = home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(value)
+}
+
 /// Default session store for a source, honoring the tool's own relocation variable.
 fn default_root(source: &str) -> Option<PathBuf> {
     let (parts, env_var, env_subdir) = match source {
@@ -324,29 +339,26 @@ fn default_root(source: &str) -> Option<PathBuf> {
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
     {
-        return Some(PathBuf::from(override_dir).join(env_subdir));
+        return Some(expand_tilde(&override_dir).join(env_subdir));
     }
     home_dir().map(|home| home.join(parts.0).join(parts.1))
 }
 
-fn collect_files(root: &Path, source: &str, found: &mut Vec<(PathBuf, SystemTime)>) {
-    let Ok(entries) = fs::read_dir(root) else {
+/// Candidate paths: claude `*/*.jsonl` (one directory level, top-level files skipped), codex
+/// `rollout-*.jsonl` anywhere below the root.
+fn collect_files(dir: &Path, source: &str, depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        let Ok(metadata) = entry.metadata() else {
+        let Ok(metadata) = fs::metadata(&path) else {
             continue;
         };
         if metadata.is_dir() {
-            if source == "codex" {
-                collect_files(&path, source, found);
-            } else {
-                collect_claude_dir(&path, found);
+            if source == "codex" || depth == 0 {
+                collect_files(&path, source, depth + 1, out);
             }
-            continue;
-        }
-        if !metadata.is_file() {
             continue;
         }
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -354,47 +366,44 @@ fn collect_files(root: &Path, source: &str, found: &mut Vec<(PathBuf, SystemTime
         };
         let matches = match source {
             "codex" => name.starts_with("rollout-") && name.ends_with(".jsonl"),
-            _ => name.ends_with(".jsonl"),
+            _ => depth == 1 && name.ends_with(".jsonl"),
         };
-        if matches && let Ok(modified) = metadata.modified() {
-            found.push((path, modified));
-        }
-    }
-}
-
-fn collect_claude_dir(root: &Path, found: &mut Vec<(PathBuf, SystemTime)>) {
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(metadata) = entry.metadata() else {
-            continue;
-        };
-        if !metadata.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if name.ends_with(".jsonl")
-            && let Ok(modified) = metadata.modified()
-        {
-            found.push((path, modified));
+        if matches {
+            out.push(path);
         }
     }
 }
 
 /// Regular log files of `source` under `root` (default: the env-aware store), newest first.
+/// Symlinks are followed, but only files that resolve inside the canonical root are kept, and the
+/// resolved paths are returned (upstream `_walk`).
 fn walk(source: &str, root: Option<&Path>) -> Vec<(PathBuf, SystemTime)> {
     let Some(root) = root.map(Path::to_path_buf).or_else(|| default_root(source)) else {
+        return Vec::new();
+    };
+    let Ok(root) = fs::canonicalize(&root) else {
         return Vec::new();
     };
     if !root.is_dir() {
         return Vec::new();
     }
+    let mut candidates = Vec::new();
+    collect_files(&root, source, 0, &mut candidates);
     let mut found = Vec::new();
-    collect_files(&root, source, &mut found);
+    for path in candidates {
+        let Ok(resolved) = fs::canonicalize(&path) else {
+            continue;
+        };
+        let Ok(metadata) = fs::metadata(&resolved) else {
+            continue;
+        };
+        if resolved.starts_with(&root)
+            && metadata.is_file()
+            && let Ok(modified) = metadata.modified()
+        {
+            found.push((resolved, modified));
+        }
+    }
     found.sort_by_key(|item| std::cmp::Reverse(item.1));
     found
 }
@@ -612,5 +621,53 @@ mod utf8_tests {
         std::fs::write(&path, bytes).unwrap();
         let lines = read_json_lines(&path);
         assert_eq!(lines.len(), 2, "{lines:?}");
+    }
+}
+
+#[cfg(test)]
+mod walk_tests {
+    use super::*;
+
+    #[test]
+    fn claude_matches_one_directory_level_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("proj/deeper")).unwrap();
+        fs::write(root.join("top.jsonl"), "{}\n").unwrap();
+        fs::write(root.join("proj/a.jsonl"), "{}\n").unwrap();
+        fs::write(root.join("proj/deeper/b.jsonl"), "{}\n").unwrap();
+        let names: Vec<_> = walk("claude", Some(root))
+            .into_iter()
+            .map(|(path, _)| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["a.jsonl"]);
+    }
+
+    #[test]
+    fn tilde_override_expands_to_home() {
+        let expanded = expand_tilde("~/cfg");
+        if let Some(home) = home_dir() {
+            assert_eq!(expanded, home.join("cfg"));
+        }
+        assert_eq!(expand_tilde("/abs"), PathBuf::from("/abs"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_resolve_inside_the_root_and_escapes_are_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(root.join("proj")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(root.join("real.jsonl.data"), "{}\n").unwrap();
+        fs::write(outside.join("x.jsonl"), "{}\n").unwrap();
+        std::os::unix::fs::symlink(root.join("real.jsonl.data"), root.join("proj/link.jsonl"))
+            .unwrap();
+        std::os::unix::fs::symlink(outside.join("x.jsonl"), root.join("proj/escape.jsonl"))
+            .unwrap();
+        let found = walk("claude", Some(&root));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].0.ends_with("real.jsonl.data"), "{:?}", found[0].0);
     }
 }
