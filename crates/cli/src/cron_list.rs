@@ -40,15 +40,21 @@ pub fn with_jobs_lock<T>(root: &Path, f: impl FnOnce() -> Result<T>) -> Result<T
         .and_then(|()| {
             fs::OpenOptions::new()
                 .create(true)
-                .append(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
                 .open(cron_dir.join(".jobs.lock"))
         })
         .ok()
         .and_then(|file| {
             let deadline = std::time::Instant::now() + JOBS_LOCK_TIMEOUT;
             loop {
-                if file.try_lock().is_ok() {
-                    return Some(file);
+                match file.try_lock() {
+                    Ok(()) => return Some(file),
+                    Err(std::fs::TryLockError::WouldBlock) => {}
+                    // Locking unavailable (e.g. no access right): degrade at once to
+                    // in-process locking, as upstream's OSError branch (jobs.py:327-330).
+                    Err(std::fs::TryLockError::Error(_)) => return None,
                 }
                 if std::time::Instant::now() >= deadline {
                     eprintln!(
