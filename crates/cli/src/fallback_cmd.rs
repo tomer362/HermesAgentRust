@@ -235,7 +235,11 @@ pub async fn run(root: &Path, json: bool, live: bool) -> Result<bool> {
                 .or_else(|| {
                     let profile = profile?;
                     std::iter::once(profile.key_env)
-                        .chain(hermes_providers::registry::credential_envs(profile).iter().copied())
+                        .chain(
+                            hermes_providers::registry::credential_envs(profile)
+                                .iter()
+                                .copied(),
+                        )
                         .find_map(|name| env.resolve(name, |name| std::env::var(name).ok()))
                 })
                 .map(|key| key.trim().to_owned())
@@ -266,7 +270,10 @@ pub async fn run(root: &Path, json: bool, live: bool) -> Result<bool> {
     }
     if live {
         for (index, provider, base, key) in probes {
-            let model = results[index]["model"].as_str().unwrap_or_default().to_owned();
+            let model = results[index]["model"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
             let outcome = probe(&provider, &base, &key, &model).await;
             let row = &mut results[index];
             row["latency_ms"] = outcome.latency_ms.map_or(Value::Null, Value::from);
@@ -497,9 +504,8 @@ pub(crate) fn answered_by_requested_model(requested: &str, returned: &str) -> bo
     let digits = |text: &str| text.chars().all(|c| c.is_ascii_digit());
     suffix.is_empty()
         || suffix == "-latest"
-        || suffix
-            .strip_prefix('-')
-            .is_some_and(|rest| match rest.split('-').collect::<Vec<_>>().as_slice() {
+        || suffix.strip_prefix('-').is_some_and(|rest| {
+            match rest.split('-').collect::<Vec<_>>().as_slice() {
                 [single] => matches!(single.len(), 4 | 8) && digits(single),
                 [year, month, day] => {
                     year.len() == 4
@@ -508,7 +514,8 @@ pub(crate) fn answered_by_requested_model(requested: &str, returned: &str) -> bo
                         && [year, month, day].iter().all(|part| digits(part))
                 }
                 _ => false,
-            })
+            }
+        })
 }
 
 fn failure(error_class: &str, error: impl Into<String>, latency_ms: Option<u64>) -> Probe {
@@ -561,13 +568,21 @@ async fn probe(provider: &str, base_url: &str, key: &str, model: &str) -> Probe 
     let response = request.send().await;
     let elapsed = || Some(started.elapsed().as_millis() as u64);
     let redact = |text: String| {
-        let text = if key.len() >= 8 { text.replace(key, "***") } else { text };
+        let text = if key.len() >= 8 {
+            text.replace(key, "***")
+        } else {
+            text
+        };
         text.chars().take(300).collect::<String>()
     };
     let response = match response {
         Ok(response) => response,
         Err(error) => {
-            let class = if error.is_timeout() { "live_timeout" } else { "live_connection" };
+            let class = if error.is_timeout() {
+                "live_timeout"
+            } else {
+                "live_connection"
+            };
             return failure(class, redact(error.to_string()), elapsed());
         }
     };
@@ -586,8 +601,14 @@ async fn probe(provider: &str, base_url: &str, key: &str, model: &str) -> Probe 
         return failure(class, redact(format!("HTTP {status}: {text}")), latency);
     }
     let data: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-    if let Some(error) = data.get("error").filter(|error| error.as_object().is_some_and(|map| !map.is_empty())) {
-        let message = error.get("message").and_then(Value::as_str).unwrap_or("provider error");
+    if let Some(error) = data
+        .get("error")
+        .filter(|error| error.as_object().is_some_and(|map| !map.is_empty()))
+    {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("provider error");
         return failure("live_unknown", redact(message.to_owned()), latency);
     }
     let content = if anthropic {
@@ -602,11 +623,15 @@ async fn probe(provider: &str, base_url: &str, key: &str, model: &str) -> Probe 
             .unwrap_or_default()
     } else {
         let message = &data["choices"][0]["message"];
-        [&message["content"], &message["reasoning_content"], &message["reasoning"]]
-            .iter()
-            .find_map(|value| value.as_str().filter(|text| !text.trim().is_empty()))
-            .unwrap_or_default()
-            .to_owned()
+        [
+            &message["content"],
+            &message["reasoning_content"],
+            &message["reasoning"],
+        ]
+        .iter()
+        .find_map(|value| value.as_str().filter(|text| !text.trim().is_empty()))
+        .unwrap_or_default()
+        .to_owned()
     };
     if content.trim().is_empty() {
         return failure(
@@ -616,7 +641,11 @@ async fn probe(provider: &str, base_url: &str, key: &str, model: &str) -> Probe 
         );
     }
     // Only a provider's own `model` field is evidence; adapter wires echo the request.
-    let returned = if anthropic { "" } else { data["model"].as_str().unwrap_or_default() };
+    let returned = if anthropic {
+        ""
+    } else {
+        data["model"].as_str().unwrap_or_default()
+    };
     if !answered_by_requested_model(model, returned) {
         return Probe {
             ready: false,

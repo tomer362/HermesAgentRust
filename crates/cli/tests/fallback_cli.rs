@@ -190,7 +190,6 @@ fn json_check_reports_static_readiness() {
     assert_eq!(data["results"][1]["auth_ready"], false);
     assert_eq!(data["results"][2]["status"], "config");
     assert_eq!(data["results"][2]["configured"], false);
-
 }
 
 #[test]
@@ -420,7 +419,8 @@ fn live_check_probes_each_entry_over_loopback() {
     let state = temp.path().join("home");
     let good = serve(vec![(
         200,
-        r#"{"model":"deepseek-chat-2025-01-01","choices":[{"message":{"content":"OK"}}]}"#.to_owned(),
+        r#"{"model":"deepseek-chat-2025-01-01","choices":[{"message":{"content":"OK"}}]}"#
+            .to_owned(),
     )]);
     let wrong = serve(vec![(
         200,

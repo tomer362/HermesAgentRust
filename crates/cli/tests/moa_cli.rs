@@ -165,6 +165,9 @@ fn presets_keep_config_order_and_delete_keeps_the_rest_in_place() {
     let deleted = cli(&state, &["moa", "delete", "zeta"]);
     assert!(deleted.status.success(), "{}", stderr(&deleted));
     let text = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
-    assert!(text.find("alpha:").unwrap() < text.find("mid:").unwrap(), "{text}");
+    assert!(
+        text.find("alpha:").unwrap() < text.find("mid:").unwrap(),
+        "{text}"
+    );
     assert_eq!(config(&profile)["moa"]["default_preset"], "alpha");
 }

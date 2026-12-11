@@ -8,10 +8,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use saphyr::{Scalar, Yaml, YamlLoader};
-use saphyr_parser::Parser;
 use hermes_config::document as doc;
 use hermes_tools::profile_config::read_config;
+use saphyr::{Scalar, Yaml, YamlLoader};
+use saphyr_parser::Parser;
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug, Default)]
@@ -50,7 +50,10 @@ fn preset_order(source: &str) -> Vec<String> {
         return Vec::new();
     }
     let documents = loader.into_documents();
-    let Some(moa) = documents.first().and_then(|document| child(document, "moa")) else {
+    let Some(moa) = documents
+        .first()
+        .and_then(|document| child(document, "moa"))
+    else {
         return Vec::new();
     };
     let Some(presets) = child(moa, "presets") else {
@@ -287,8 +290,11 @@ pub fn delete(root: &Path, name: &str) -> Result<()> {
     presets.remove(name);
     // Remove just the one entry so the remaining presets keep their order and formatting.
     let mut updated = if explicit {
-        doc::unset_text(&source, &format!("moa.presets.{}", name.replace('.', "\\.")))?
-            .unwrap_or_else(|| source.clone())
+        doc::unset_text(
+            &source,
+            &format!("moa.presets.{}", name.replace('.', "\\.")),
+        )?
+        .unwrap_or_else(|| source.clone())
     } else {
         doc::set_text(
             &source,
