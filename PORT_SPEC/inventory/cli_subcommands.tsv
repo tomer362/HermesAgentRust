@@ -59,9 +59,9 @@ cli:browser close-profile	cli_subcommand	hermes_cli/subcommands/browser.py	none	
 cli:browser export-signins	cli_subcommand	hermes_cli/subcommands/browser.py	none		upstream hermes_cli/subcommands/browser.py; needs browser stack
 cli:bundles	cli_subcommand	hermes_cli/subcommands/bundles.py	done	crates/cli/src/bundles_cmd.rs	list/show/create/delete/reload
 cli:chat	cli_subcommand	hermes_cli/_parser.py	partial	crates/cli/src/main.rs	
-cli:checkpoints	cli_subcommand	hermes_cli/subcommands/checkpoints.py	partial	crates/cli/src/checkpoints_cmd.rs	status/prune/clear/clear-legacy; size-cap history GC and store lock not ported
-cli:clipboard	cli_subcommand	hermes_cli/subcommands/clipboard.py	partial	crates/cli/src/clipboard_cmd.rs	Linux wl-paste/xclip, macOS pngpaste/osascript bitmap; Windows/WSL PowerShell and Finder file-url not ported
-cli:clipboard image	cli_subcommand	hermes_cli/subcommands/clipboard.py	done	crates/cli/src/clipboard_cmd.rs	Linux wl-paste/xclip, macOS pngpaste/osascript bitmap; Windows/WSL PowerShell and Finder file-url not ported
+cli:checkpoints	cli_subcommand	hermes_cli/subcommands/checkpoints.py	done	crates/cli/src/checkpoints_cmd.rs	status/prune(store lock, size-cap GC)/clear/clear-legacy; Python-only tmp-pack sweep not needed
+cli:clipboard	cli_subcommand	hermes_cli/subcommands/clipboard.py	done	crates/cli/src/clipboard_cmd.rs	Linux wl-paste/xclip/WSL powershell.exe, macOS pngpaste/osascript/furl, Windows PowerShell
+cli:clipboard image	cli_subcommand	hermes_cli/subcommands/clipboard.py	done	crates/cli/src/clipboard_cmd.rs	Linux wl-paste/xclip/WSL powershell.exe, macOS pngpaste/osascript/furl, Windows PowerShell
 cli:codex-runtime	cli_subcommand	hermes_cli/subcommands/codex_runtime.py	none		upstream hermes_cli/subcommands/codex_runtime.py; needs providers codex runtime
 cli:codex-runtime migrate	cli_subcommand	hermes_cli/subcommands/codex_runtime.py	none		upstream hermes_cli/subcommands/codex_runtime.py; needs providers codex runtime
 cli:completion	cli_subcommand	hermes_cli/subcommands/completion.py	partial	crates/cli/src/completion.rs	bash/zsh/fish scripts walk the live clap parser, with profile-name completion; the profile directory stays the upstream ~/.hermes/profiles default instead of the selected Rust state directory
@@ -115,9 +115,9 @@ cli:desktop	cli_subcommand	hermes_cli/subcommands/gui.py	none		upstream hermes_c
 cli:doctor	cli_subcommand	hermes_cli/subcommands/doctor.py	none		upstream hermes_cli/subcommands/doctor.py; needs config+providers diagnostics
 cli:dump	cli_subcommand	hermes_cli/subcommands/dump.py	partial	crates/cli/src/dump_cmd.rs	setup summary, key presence/masking, overrides, cron/skills; gateway status, git provenance and credential-pool keys open
 cli:egress	cli_subcommand	hermes_cli/subcommands/egress.py	none		upstream hermes_cli/subcommands/egress.py; needs exec crate egress policy
-cli:fallback	cli_subcommand	hermes_cli/subcommands/fallback.py	partial	crates/cli/src/fallback_cmd.rs	list/check(static)/remove/clear; add picker and check --live not ported
+cli:fallback	cli_subcommand	hermes_cli/subcommands/fallback.py	partial	crates/cli/src/fallback_cmd.rs	list/check(static and --live over each entry route)/remove/clear; add needs the model picker (no model catalog in the port)
 cli:fallback add	cli_subcommand	hermes_cli/subcommands/fallback.py	none		upstream hermes_cli/subcommands/fallback.py; needs providers fallback chains; not ported
-cli:fallback check	cli_subcommand	hermes_cli/subcommands/fallback.py	done	crates/cli/src/fallback_cmd.rs	list/check(static)/remove/clear; add picker and check --live not ported
+cli:fallback check	cli_subcommand	hermes_cli/subcommands/fallback.py	done	crates/cli/src/fallback_cmd.rs	list/check(static and --live over each entry route)/remove/clear; add needs the model picker (no model catalog in the port)
 cli:fallback clear	cli_subcommand	hermes_cli/subcommands/fallback.py	done	crates/cli/src/fallback_cmd.rs	list/check(static)/remove/clear; add picker and check --live not ported
 cli:fallback list	cli_subcommand	hermes_cli/subcommands/fallback.py	done	crates/cli/src/fallback_cmd.rs	list/check(static)/remove/clear; add picker and check --live not ported
 cli:fallback remove	cli_subcommand	hermes_cli/subcommands/fallback.py	done	crates/cli/src/fallback_cmd.rs	list/check(static)/remove/clear; add picker and check --live not ported
@@ -167,7 +167,7 @@ cli:memory status	cli_subcommand	hermes_cli/subcommands/memory.py	partial	crates
 cli:migrate	cli_subcommand	hermes_cli/subcommands/migrate.py	none		upstream hermes_cli/subcommands/migrate.py; needs agent runtime/CLI infra
 cli:migrate relay	cli_subcommand	hermes_cli/subcommands/migrate.py	none		upstream hermes_cli/subcommands/migrate.py; needs agent runtime/CLI infra
 cli:migrate xai	cli_subcommand	hermes_cli/subcommands/migrate.py	none		upstream hermes_cli/subcommands/migrate.py; needs agent runtime/CLI infra
-cli:moa	cli_subcommand	hermes_cli/subcommands/moa.py	partial	crates/cli/src/moa_cmd.rs	list/delete; interactive configure not ported; presets listed alphabetically (serde_json map order)
+cli:moa	cli_subcommand	hermes_cli/subcommands/moa.py	partial	crates/cli/src/moa_cmd.rs	list/delete keep config preset order; configure needs the model picker (no model catalog in the port)
 cli:moa configure	cli_subcommand	hermes_cli/subcommands/moa.py	none		upstream hermes_cli/subcommands/moa.py; needs agent runtime/CLI infra; not ported
 cli:moa delete	cli_subcommand	hermes_cli/subcommands/moa.py	done	crates/cli/src/moa_cmd.rs	list/delete; interactive configure not ported; presets listed alphabetically (serde_json map order)
 cli:moa list	cli_subcommand	hermes_cli/subcommands/moa.py	done	crates/cli/src/moa_cmd.rs	list/delete; interactive configure not ported; presets listed alphabetically (serde_json map order)

@@ -505,13 +505,9 @@ upstream tool, command, route and key with its port status.
 
 ## Misc CLI follow-ups
 
-- `hermes model`: port the interactive picker and Nous login flags (`hermes_cli/subcommands/model.py`, `main.py:select_provider_and_model`); the current command is a non-interactive summary that upstream does not have.
-- `fallback add` (`fallback_cmd.py:cmd_fallback_add`) and `fallback check --live` (`fallback_check.py:check_entry_live`).
-- `moa configure` (`moa_cmd.py:_cmd_configure`) and preset insertion order (needs order-preserving maps).
-- `checkpoints`: store lock and size-cap history GC (`agent/checkpoints/pruning.py`).
-- `skills opt-out --remove` / `opt-in --sync` (`skills_hub.py:do_opt_out`, `do_opt_in`).
-- clipboard: Windows/WSL PowerShell and macOS Finder file-url extraction (`clipboard.py:_ps_clipboard`, `_macos_save_file_image`).
-- `plugins`: install, update, update-all, search, browse, doctor, check-updates, adopt, trust-update-url, pack install (`plugins_cmd_install.py`, `plugins_cmd_update.py`, `plugins_cmd_catalog.py`, `plugin_packs.py`) and a line-by-line audit of the ported subcommands.
+- Model catalog and picker: the Rust port has no per-provider model lists or live `/v1/models` catalog, so upstream's `hermes model` picker (`subcommands/model.py`, `main.py:select_provider_and_model`, Nous login flags), `moa configure` (`moa_cmd.py:_cmd_configure`, `_pick_slot`) and `fallback add` (`fallback_cmd.py:cmd_fallback_add`) are open; `hermes model` stays a partial non-interactive summary.
+- `skills opt-out --remove` / `opt-in --sync` (`skills_hub.py:do_opt_out`, `do_opt_in`) need the bundled-skill manifest and sync (`tools/skills_sync_bundled_ops.py`), which the port lacks.
+- `plugins`: install, update, update-all, search, browse, doctor, check-updates, adopt, trust-update-url, pack install (`plugins_cmd_install.py`, `plugins_cmd_update.py`, `plugins_cmd_catalog.py`, `plugin_packs.py`) and a line-by-line audit of the ported subcommands; planned as a separate feature.
 
 ## Completion
 

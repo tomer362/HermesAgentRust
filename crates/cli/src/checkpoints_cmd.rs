@@ -101,6 +101,177 @@ fn git_store(store: &Path, args: &[&str]) -> std::process::Output {
         })
 }
 
+/// Pruning stopped without permission to discard another snapshot (upstream `PruneError`).
+#[derive(Debug)]
+struct PruneError(String);
+
+/// Cross-process lock serializing whole operations (upstream `store_lock`). The lock file sits
+/// beside the base so clearing the base cannot replace its inode.
+struct StoreLock {
+    _file: fs::File,
+}
+
+impl StoreLock {
+    fn acquire(base: &Path) -> Result<Self, PruneError> {
+        let base = fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
+        let name = base
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let path = base.with_file_name(format!(".{name}.lock"));
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|error| PruneError(format!("cannot open {}: {error}", path.display())))?;
+        file.try_lock()
+            .map_err(|_| PruneError(format!("checkpoint store is busy: {}", base.display())))?;
+        Ok(Self { _file: file })
+    }
+}
+
+const GC_PENDING_NAME: &str = ".gc-pending";
+
+/// Checked history rewrites (upstream `agent/checkpoints/pruning.py::Pruner`).
+struct Pruner<'a> {
+    store: &'a Path,
+}
+
+impl Pruner<'_> {
+    fn git(&self, args: &[&str], env: &[(&str, &str)]) -> Result<String, PruneError> {
+        let bare = self.store.join("HEAD").is_file() && !self.store.join(".git").is_dir();
+        let mut command = std::process::Command::new("git");
+        if bare {
+            command.arg(format!("--git-dir={}", self.store.display()));
+        } else {
+            command.arg("-C").arg(self.store);
+        }
+        let output = command
+            .args(args)
+            .envs(env.iter().copied())
+            .output()
+            .map_err(|error| PruneError(format!("checkpoint {} failed: {error}", args[0])))?;
+        if !output.status.success() {
+            return Err(PruneError(format!(
+                "checkpoint {} failed: {}",
+                args[0],
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
+    /// Full `git gc`; a ref rewrite that ran without it leaves a marker so the next prune reclaims.
+    fn reclaim(&self) -> Result<(), PruneError> {
+        self.git(&["reflog", "expire", "--expire=now", "--all"], &[])?;
+        self.git(&["gc", "--prune=now", "--quiet"], &[])?;
+        // Bare stores must remain usable when gc packs all refs.
+        for name in ["refs/heads", "branches"] {
+            let _ = fs::create_dir_all(self.store.join(name));
+        }
+        let _ = fs::remove_file(self.store.join(GC_PENDING_NAME));
+        Ok(())
+    }
+
+    fn gc_pending(&self) -> bool {
+        self.store.join(GC_PENDING_NAME).exists()
+    }
+
+    fn commits(&self, reference: &str) -> Result<Vec<String>, PruneError> {
+        let commits = self
+            .git(&["rev-list", "--reverse", reference], &[])?
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        if commits.is_empty() {
+            return Err(PruneError(format!(
+                "checkpoint ref has no readable history: {reference}"
+            )));
+        }
+        Ok(commits)
+    }
+
+    fn rewrite(
+        &self,
+        reference: &str,
+        original: &[String],
+        keep: &[String],
+    ) -> Result<(), PruneError> {
+        let mut parent: Option<String> = None;
+        for sha in keep {
+            let metadata = self.git(&["log", "-1", "--format=%T%x00%aI%x00%cI%x00%B", sha], &[])?;
+            let fields = metadata.splitn(4, '\0').collect::<Vec<_>>();
+            if fields.len() != 4 {
+                return Err(PruneError(format!("invalid checkpoint metadata: {sha}")));
+            }
+            let (tree, author_date, committer_date, message) =
+                (fields[0], fields[1], fields[2], fields[3]);
+            let mut args = vec!["commit-tree", tree, "--no-gpg-sign", "-m", message];
+            if let Some(parent) = parent.as_deref() {
+                args.extend(["-p", parent]);
+            }
+            let created = self.git(
+                &args,
+                &[
+                    ("GIT_AUTHOR_DATE", author_date),
+                    ("GIT_COMMITTER_DATE", committer_date),
+                ],
+            )?;
+            if created.is_empty() {
+                return Err(PruneError(
+                    "commit-tree returned no checkpoint identity".into(),
+                ));
+            }
+            parent = Some(created);
+        }
+        let Some(parent) = parent else {
+            return Err(PruneError("cannot remove a project's last snapshot".into()));
+        };
+        // Never overwrite a snapshot published since we read this history.
+        let last = original.last().map_or("", String::as_str);
+        self.git(&["update-ref", reference, &parent, last], &[])?;
+        self.reclaim()
+    }
+
+    /// Periodic prune: gc per round until the store fits; false when it still does not.
+    fn enforce_size(&self, cap_bytes: i64) -> Result<bool, PruneError> {
+        let fits = |store: &Path| cap_bytes <= 0 || dir_size(store) as i64 <= cap_bytes;
+        if fits(self.store) {
+            return Ok(true);
+        }
+        self.reclaim()?;
+        if fits(self.store) {
+            return Ok(true);
+        }
+        let refs = self
+            .git(&["for-each-ref", "--format=%(refname)", REFS_PREFIX], &[])?
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        // Round-robin, remeasuring after each rewrite; twenty rounds bound the maintenance.
+        for _ in 0..20 {
+            let mut changed = false;
+            for reference in &refs {
+                let commits = self.commits(reference)?;
+                if commits.len() <= 1 {
+                    continue;
+                }
+                self.rewrite(reference, &commits, &commits[1..])?;
+                changed = true;
+                if fits(self.store) {
+                    return Ok(true);
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        Ok(false)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Project {
     hash: String,
@@ -553,7 +724,19 @@ pub(crate) fn prune(
     let mut errors = 0usize;
     let mut bytes_freed = 0u64;
 
-    if base.exists() {
+    let lock = if base.exists() {
+        match StoreLock::acquire(&base) {
+            Ok(lock) => Some(lock),
+            Err(PruneError(message)) => {
+                eprintln!("Checkpoint maintenance stopped: {message}");
+                errors += 1;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if lock.is_some() {
         let size_before = dir_size(&base);
         let cutoff = if retention_days > 0 {
             now() - retention_days as f64 * 86_400.0
@@ -618,6 +801,7 @@ pub(crate) fn prune(
 
         // v2 shared store: per-project ref pruning via metadata.
         if store.join("HEAD").exists() {
+            let mut aborted = false;
             for project in list_projects(&store) {
                 scanned += 1;
                 let mut reason = None;
@@ -649,6 +833,7 @@ pub(crate) fn prune(
                     .success()
                 {
                     errors += 1;
+                    aborted = true;
                     break;
                 }
                 let _ = fs::remove_file(store.join("indexes").join(&project.hash));
@@ -661,6 +846,29 @@ pub(crate) fn prune(
                     deleted_orphan += 1;
                 } else {
                     deleted_stale += 1;
+                }
+            }
+            if !aborted {
+                let pruner = Pruner { store: &store };
+                let cap = max_size_mb.saturating_mul(1024 * 1024);
+                let outcome = (|| -> Result<bool, PruneError> {
+                    if deleted_orphan + deleted_stale > 0 || pruner.gc_pending() {
+                        pruner.reclaim()?;
+                    }
+                    pruner.enforce_size(cap)
+                })();
+                match outcome {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        eprintln!(
+                            "Checkpoint store remains over its size cap; minimum history retained"
+                        );
+                        errors += 1;
+                    }
+                    Err(PruneError(message)) => {
+                        eprintln!("Checkpoint pruning stopped: {message}");
+                        errors += 1;
+                    }
                 }
             }
         }
@@ -715,7 +923,8 @@ pub(crate) fn clear(root: &Path, force: bool) -> Result<i32> {
     if !confirmed(force, "Proceed?") {
         return Ok(1);
     }
-    if rmtree_force(&base).is_ok() {
+    let cleared = StoreLock::acquire(&base).is_ok_and(|_lock| rmtree_force(&base).is_ok());
+    if cleared {
         println!("Cleared. Reclaimed {}.", format_bytes(total));
         return Ok(0);
     }
@@ -747,7 +956,12 @@ pub(crate) fn clear_legacy(root: &Path, force: bool) -> Result<i32> {
     let mut freed = 0u64;
     let mut deleted = 0usize;
     let mut errors = 0usize;
+    let lock = StoreLock::acquire(&base);
     for archive in &archives {
+        if lock.is_err() {
+            errors += 1;
+            continue;
+        }
         match rmtree_force(&base.join(&archive.name)) {
             Ok(()) => {
                 freed += archive.size;

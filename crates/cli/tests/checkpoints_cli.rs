@@ -339,3 +339,128 @@ fn checkpoints_prune_keeps_orphans_without_a_recorded_parent_identity() {
     );
     assert!(store.join("projects/orphan.json").exists());
 }
+
+/// A commit on `refs/hermes/<hash>` whose tree holds one incompressible blob of `size` bytes.
+fn commit_blob(store: &Path, hash: &str, size: usize, seed: u8, parent: Option<&str>) -> String {
+    use std::io::Write;
+    let git = |args: &[&str], input: Option<&[u8]>| -> String {
+        let mut child = Command::new("git")
+            .arg(format!("--git-dir={}", store.display()))
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Bot")
+            .env("GIT_AUTHOR_EMAIL", "bot@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Bot")
+            .env("GIT_COMMITTER_EMAIL", "bot@example.invalid")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        if let Some(input) = input {
+            stdin.write_all(input).unwrap();
+        }
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "git {args:?} failed");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let mut state = u64::from(seed) + 1;
+    let data = (0..size)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u8
+        })
+        .collect::<Vec<_>>();
+    let blob = git(&["hash-object", "-w", "--stdin"], Some(&data));
+    let tree = git(
+        &["mktree"],
+        Some(format!("100644 blob {blob}\tdata\n").as_bytes()),
+    );
+    let mut args = vec![
+        "commit-tree".to_owned(),
+        tree,
+        "-m".to_owned(),
+        format!("snap {seed}"),
+    ];
+    if let Some(parent) = parent {
+        args.extend(["-p".to_owned(), parent.to_owned()]);
+    }
+    let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
+    let commit = git(&refs, None);
+    git(
+        &["update-ref", &format!("refs/hermes/{hash}"), &commit],
+        None,
+    );
+    commit
+}
+
+#[cfg(unix)]
+#[test]
+fn checkpoints_prune_enforces_the_size_cap_by_dropping_oldest_snapshots() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    let store = profile.join("checkpoints").join("store");
+    init_store(&store, &[]);
+    let live = temp.path().join("live");
+    std::fs::create_dir_all(&live).unwrap();
+    let first = commit_blob(&store, "big", 600_000, 1, None);
+    let second = commit_blob(&store, "big", 600_000, 2, Some(&first));
+    commit_blob(&store, "big", 600_000, 3, Some(&second));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    write_meta(&store, "big", &live, now);
+
+    let output = cli(
+        &state,
+        &["checkpoints", "prune", "--force", "--max-size-mb", "1"],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("Errors:          0"),
+        "{}",
+        stdout(&output)
+    );
+    let count = Command::new("git")
+        .arg(format!("--git-dir={}", store.display()))
+        .args(["rev-list", "--count", "refs/hermes/big"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&count.stdout).trim(), "1");
+}
+
+#[cfg(unix)]
+#[test]
+fn checkpoints_prune_reports_a_busy_store() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    let base = profile.join("checkpoints");
+    init_store(&base.join("store"), &[]);
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(profile.join(".checkpoints.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    let busy = cli(&state, &["checkpoints", "prune", "--force"]);
+    assert!(
+        stdout(&busy).contains("Errors:          1"),
+        "{}",
+        stdout(&busy)
+    );
+    assert!(
+        stderr(&busy).contains("checkpoint store is busy"),
+        "{}",
+        stderr(&busy)
+    );
+    let clear = cli(&state, &["checkpoints", "clear", "--force"]);
+    assert_eq!(clear.status.code(), Some(2));
+    assert!(base.exists());
+}
