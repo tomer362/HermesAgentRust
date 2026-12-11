@@ -1744,7 +1744,7 @@ string sanitization.
 `hermes cron list` reads the selected profile’s cron store. The pinned
 comparison verifies effective pause state, labels, and disabled-job filtering
 with `--all`. Rust also supports JSON output and refuses linked cron paths.
-Scheduling, execution history, delivery, and write commands remain open.
+Write commands, execution history and incidents are covered in "Cron job management" below; delivery remains open.
 
 ## Horizontal whitespace patch matching
 
@@ -2259,19 +2259,59 @@ claims with no timestamp (written before this column existed), block the job and
 need `cron resolve`. Liveness of the old owner is not checked, so keep the TTL above
 the longest run.
 
-Interop with `cron run`: the explicit run accepts every field the tick writes
-(`last_dispatch`, `last_error`, `last_failure`, any `failure_streak`, `last_status`
-of `ok`, `error` or `missed`, `grace_minutes`, `repeat` with a positive `times` not yet
-reached). A `completed` job (retired one-shot or exhausted repeat) is refused with
-"job is completed"; a one-shot with `last_run_at` is refused as already run.
+Interop with `cron run`: both go through `require_prompt_only` (`cron_run.rs`): the
+defaults `cron create` writes (`no_agent: false`, `skills: []`, null pins, `deliver:
+local`) are accepted; any non-default skills, script, no-agent, monitor, `context_from`,
+model/provider pin, workdir, interpreter or reasoning effort is refused with a message
+naming the field and the `cron edit` fix, before any claim is taken.
 
-Open: Python ledger rows (`missed xN`, executions, incidents), `cron.catch_up_missed`
-config, dispatch-hold and outage grace extension, timezone-migration repair,
-unreachable-model and quota retry ladders, `manual_run_at`/extra fires, claim
-heartbeats, completed one-shot retention sweep, cron cadence cache, scripts, skills,
-toolsets, delivery, and cross-process locking of `jobs.json` against Python.
+Open: Python ledger rows (`missed xN`, executions), `cron.catch_up_missed` beyond the
+config read, dispatch-hold and outage grace extension, timezone-migration repair,
+unreachable-model and quota retry ladders, claim heartbeats, completed one-shot
+retention sweep, cron cadence cache, scripts, skills, toolsets and delivery (see
+"Cron job management").
 Tests: `crates/cli/tests/cron_tick.rs`, `crates/sqlite/tests/cron_claims.rs`; no
 Python differential test applies to this tick.
+
+## Cron job management
+
+`hermes cron create|edit|remove|pause|resume|run|cancel|incidents|notepad` port
+`cron/jobs.py` (`create_job` 1775, `update_job` 2086, `pause_job` 2141, `resume_job`
+2163, `rearm_oneshot` 2248, `remove_job` 2283, `claim_job_for_fire` 2710,
+`mark_job_run` 2466) and `hermes_cli/cron.py` (812-1040), pinned `403e210`.
+
+- Lookup is the exact ID, then a case-insensitive name; an ambiguous name is an error
+  listing the IDs (`resolve_job_ref`, 1936). There is no ID-prefix match.
+- Every load-modify-save of `jobs.json` runs under `<cron>/.jobs.lock` (advisory lock,
+  30s timeout then in-process only, as `_jobs_lock` 298-349).
+- `--catch-up on|off`, `--wrap-response/--no-wrap-response/--inherit-wrap-response`,
+  `--grace-minutes` and `--timezone` (`""` clears), `--model ""` clears, `--pin` only
+  pins when the job has no model and `--unpin` clears both (`_apply_pin_update` 1988).
+  Grace is validated against the post-edit schedule kind (`jobs_invariants.py:45`); a
+  timezone may be pinned on any kind.
+- Pause refuses a finished job and does not rewrite it. Resume recomputes `next_run_at`
+  (a past recurring slot stays due); `--at`/`--run-now` re-arm one-shots.
+- `cron run` refuses a paused/disabled/completed job with `NOT_RUNNABLE_ERROR`
+  (`cron/constants.py`, pinned by `tests/hermes_cli/test_cron.py:700`). A run before the
+  stored slot is an extra fire that keeps the slot and repeat budget (`extra_fire.py`);
+  a due run (or none stored) is the occurrence and advances the record.
+- `cron cancel` releases the exact claim in one transaction and records a terminal
+  `cancelled` outcome; the running turn's claim watcher interrupts it and the job is
+  stamped `last_status: cancelled` with no failure (`jobs.py:2377`).
+- Incidents (`cron/incidents.py`): keyed by job and normalized error signature in
+  `cron/executions.db`; ack closes and silences repeats; success resolves open ones.
+- Gaps, with upstream evidence: (1) `detected -> alerted` needs a delivered failure
+  ping (`scheduler.py:3064-3065`, only for outcome `delivered`/`not_configured`,
+  `scheduler_bookkeeping.py:32-51`); with the port's local-only delivery the outcome is
+  always `suppressed`, so incidents stay `detected`, as upstream does for `local`.
+  `gateway/delivery.py` in the port reports every non-local target as failed.
+  (2) Skills, scripts, no-agent and monitor jobs: upstream builds the run prompt in
+  `scheduler_prompt.py:310-` (skill expansion, script output, `context_from`) and runs
+  scripts in `scheduler_script.py`; the port has no cron prompt builder or script
+  runner, so tick/run refuse such jobs. (3) `agent.log` lines for cron runs need the
+  diagnostics feature's log appender; not wired here.
+Tests: `cron_create`, `cron_edit`, `cron_edit_job`, `cron_run`, `cron_incidents`,
+`cron_notepad`, `cron_cancel_live` and `hermes-sqlite` `cron_incidents` unit tests.
 
 ## Numeric cron expression calculation
 
