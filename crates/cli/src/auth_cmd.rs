@@ -45,6 +45,9 @@ pub enum AuthAction {
         /// Do not auto-open a browser for OAuth login.
         #[arg(long)]
         no_browser: bool,
+        /// OAuth/network timeout in seconds.
+        #[arg(long)]
+        timeout: Option<f64>,
         /// Nous portal base URL.
         #[arg(long)]
         portal_url: Option<String>,
@@ -505,6 +508,15 @@ const GUEST_MODEL: &str = "nous/welcome";
 const UPGRADE_HINT: &str =
     "Run `hermes auth upgrade` to sign in with a Nous account, or /login inside a chat.";
 
+/// The `--timeout` / `--no-browser` knobs: `timeout_seconds or 15`, and no browser on a remote
+/// session (`upgrade_guest`, anon_sign_in_cli.py:81).
+fn login_options(timeout: Option<f64>, no_browser: bool) -> oauth::LoginOptions {
+    oauth::LoginOptions {
+        timeout_seconds: timeout.filter(|t| *t > 0.0).unwrap_or(15.0),
+        open_browser: !no_browser && !oauth::is_remote_session() && io::stdout().is_terminal(),
+    }
+}
+
 /// `get_provider_auth_state`: `providers.<provider>` of the profile's `auth.json`.
 fn provider_state(root: &Path, provider: &str) -> serde_json::Value {
     std::fs::read_to_string(pool::auth_path(root))
@@ -562,25 +574,87 @@ fn status(root: &Path, out: &mut dyn Write, provider: &str) -> Result<()> {
         return Ok(());
     }
     if !logged_in {
-        writeln!(out, "{provider}: logged out")?;
+        // The status dict's `error`: why every pooled credential is unusable, when one says.
+        let reason = pool
+            .entries()
+            .iter()
+            .filter(|entry| entry.last_status.as_deref() == Some(STATUS_DEAD))
+            .find_map(|entry| {
+                entry
+                    .last_error_message
+                    .as_deref()
+                    .or(entry.last_error_reason.as_deref())
+            })
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty());
+        match reason {
+            Some(reason)
+                if pool
+                    .entries()
+                    .iter()
+                    .all(|e| e.last_status.as_deref() == Some(STATUS_DEAD)) =>
+            {
+                writeln!(out, "{provider}: logged out ({reason})")?;
+            }
+            _ => writeln!(out, "{provider}: logged out")?,
+        }
         return Ok(());
     }
     writeln!(out, "{provider}: logged in")?;
+    // `auth_type`, `client_id`, `redirect_uri`, `scope`, `expires_at`, `api_base_url`.
     if let Some(entry) = pool
         .entries()
         .iter()
-        .find(|e| e.auth_type == AUTH_TYPE_OAUTH)
-        && let Some(expires) = &entry.expires_at
+        .find(|entry| entry.auth_type == AUTH_TYPE_OAUTH)
     {
-        writeln!(out, "  expires_at: {expires}")?;
+        let pkce = anthropic::is_pkce_credential(entry);
+        let extra = |key: &str| {
+            entry
+                .extra
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        };
+        let fields = [
+            ("auth_type", Some(entry.auth_type.clone())),
+            (
+                "client_id",
+                extra("client_id").or_else(|| pkce.then(|| anthropic::CLIENT_ID.to_owned())),
+            ),
+            (
+                "redirect_uri",
+                pkce.then(|| anthropic::REDIRECT_URI.to_owned()),
+            ),
+            (
+                "scope",
+                extra("scope").or_else(|| pkce.then(|| anthropic::SCOPES.to_owned())),
+            ),
+            ("expires_at", entry.expires_at.clone()),
+            (
+                "api_base_url",
+                entry
+                    .inference_base_url
+                    .clone()
+                    .or_else(|| entry.base_url.clone()),
+            ),
+        ];
+        for (key, value) in fields {
+            if let Some(value) = value.filter(|value| !value.is_empty()) {
+                writeln!(out, "  {key}: {value}")?;
+            }
+        }
     }
     Ok(())
 }
 
 /// `hermes auth upgrade`: `upgrade_guest` / `run_sign_in` as a plain Nous device-code login.
 /// Returns the exit code. The free tier's connector handoff and guest minting are not ported.
-async fn upgrade(root: &Path, out: &mut dyn Write, timeout: Option<f64>) -> Result<i32> {
-    let _ = timeout;
+async fn upgrade(
+    root: &Path,
+    out: &mut dyn Write,
+    timeout: Option<f64>,
+    no_browser: bool,
+) -> Result<i32> {
     let state = provider_state(root, "nous");
     let pool = load(root, "nous")?;
     let signed_in = !is_guest_state(&state)
@@ -605,7 +679,17 @@ async fn upgrade(root: &Path, out: &mut dyn Write, timeout: Option<f64>) -> Resu
     let inference = hermes_config::credentials::secret("NOUS_INFERENCE_BASE_URL")
         .unwrap_or_else(|| oauth::DEFAULT_NOUS_INFERENCE_URL.to_owned());
     let mut pool = pool;
-    match oauth::nous_device_login(&portal, &inference, None, pool.entries().len() + 1, out).await {
+    let options = login_options(timeout, no_browser);
+    match oauth::nous_device_login_with(
+        &portal,
+        &inference,
+        None,
+        pool.entries().len() + 1,
+        out,
+        options,
+    )
+    .await
+    {
         Ok(credential) => {
             pool.add(credential)?;
             writeln!(out, "Signed in.")?;
@@ -636,6 +720,7 @@ pub async fn run(root: &Path, state_root: &Path, action: AuthAction) -> Result<(
             api_key,
             priority,
             no_browser,
+            timeout,
             portal_url,
             inference_url,
         } => {
@@ -681,12 +766,13 @@ pub async fn run(root: &Path, state_root: &Path, action: AuthAction) -> Result<(
                     let inference = inference_url
                         .or_else(|| hermes_config::credentials::secret("NOUS_INFERENCE_BASE_URL"))
                         .unwrap_or_else(|| oauth::DEFAULT_NOUS_INFERENCE_URL.to_owned());
-                    let credential = oauth::nous_device_login(
+                    let credential = oauth::nous_device_login_with(
                         &portal,
                         &inference,
                         label,
                         pool.entries().len() + 1,
                         &mut out,
+                        login_options(timeout, no_browser),
                     )
                     .await
                     .map_err(|error| anyhow::anyhow!("Login failed: {error}"))?;
@@ -711,7 +797,12 @@ pub async fn run(root: &Path, state_root: &Path, action: AuthAction) -> Result<(
                     let label = label
                         .map(|label| label.trim().to_owned())
                         .filter(|label| !label.is_empty())
-                        .unwrap_or_else(|| format!("anthropic-oauth-{}", pool.entries().len() + 1));
+                        .unwrap_or_else(|| {
+                            pool::label_from_token(
+                                &state.access_token,
+                                &format!("anthropic-oauth-{}", pool.entries().len() + 1),
+                            )
+                        });
                     let saved = pool.add(anthropic::pool_credential(&state, label))?;
                     added_id = saved.id.clone();
                     writeln!(
@@ -782,8 +873,11 @@ pub async fn run(root: &Path, state_root: &Path, action: AuthAction) -> Result<(
             let key = pool_key(root, &provider, true)?;
             status(root, &mut out, &key)?;
         }
-        AuthAction::Upgrade { timeout, .. } => {
-            let code = upgrade(root, &mut out, timeout).await?;
+        AuthAction::Upgrade {
+            timeout,
+            no_browser,
+        } => {
+            let code = upgrade(root, &mut out, timeout, no_browser).await?;
             if code != 0 {
                 out.flush()?;
                 std::process::exit(code);

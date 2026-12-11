@@ -452,6 +452,102 @@ pub fn active_provider(profile_root: &Path) -> io::Result<Option<String>> {
         .map(str::to_owned))
 }
 
+fn is_manual_source(source: &str) -> bool {
+    let normalized = source.trim().to_lowercase();
+    normalized == SOURCE_MANUAL || normalized.starts_with("manual:")
+}
+
+/// `_ANTHROPIC_SOURCE_RANK`.
+fn anthropic_source_rank(source: &str) -> usize {
+    match source {
+        "env:ANTHROPIC_TOKEN" => 0,
+        "env:CLAUDE_CODE_OAUTH_TOKEN" => 1,
+        "hermes_pkce" => 2,
+        "claude_code" => 3,
+        "env:ANTHROPIC_API_KEY" => 4,
+        _ => 5,
+    }
+}
+
+/// `_normalize_pool_priorities`: anthropic keeps manually added credentials ahead of seeded
+/// ones (seeded ordered by source rank, priority, label). Returns whether anything changed.
+pub fn normalize_priorities(provider: &str, entries: &mut [Credential]) -> bool {
+    if provider != "anthropic" {
+        return false;
+    }
+    let mut manual: Vec<usize> = (0..entries.len())
+        .filter(|&i| is_manual_source(&entries[i].source))
+        .collect();
+    manual.sort_by_key(|&i| entries[i].priority);
+    let mut seeded: Vec<usize> = (0..entries.len())
+        .filter(|&i| !is_manual_source(&entries[i].source))
+        .collect();
+    seeded.sort_by(|&a, &b| {
+        (
+            anthropic_source_rank(&entries[a].source),
+            entries[a].priority,
+            &entries[a].label,
+        )
+            .cmp(&(
+                anthropic_source_rank(&entries[b].source),
+                entries[b].priority,
+                &entries[b].label,
+            ))
+    });
+    let mut changed = false;
+    for (new_priority, index) in manual.into_iter().chain(seeded).enumerate() {
+        let new_priority = i64::try_from(new_priority).unwrap_or(i64::MAX);
+        if entries[index].priority != new_priority {
+            entries[index].priority = new_priority;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// `label_from_token`: the email-like claim of a JWT access token, else `fallback`.
+pub fn label_from_token(token: &str, fallback: &str) -> String {
+    fn decode(segment: &str) -> Option<Vec<u8>> {
+        let mut bits = 0u32;
+        let mut count = 0;
+        let mut out = Vec::new();
+        for byte in segment.trim_end_matches('=').bytes() {
+            let value = match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'-' | b'+' => 62,
+                b'_' | b'/' => 63,
+                _ => return None,
+            };
+            bits = (bits << 6) | u32::from(value);
+            count += 6;
+            if count >= 8 {
+                count -= 8;
+                out.push(u8::try_from((bits >> count) & 0xff).ok()?);
+            }
+        }
+        Some(out)
+    }
+    let claims: Option<Value> = token
+        .split('.')
+        .nth(1)
+        .and_then(decode)
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    ["email", "preferred_username", "upn"]
+        .iter()
+        .find_map(|key| {
+            claims
+                .as_ref()
+                .and_then(|claims| claims.get(*key))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
 /// One provider's pool, loaded from `auth.json`.
 #[derive(Debug)]
 pub struct Pool {
@@ -777,8 +873,11 @@ impl Pool {
         for (position, entry) in self.entries.iter_mut().enumerate() {
             entry.priority = i64::try_from(position).unwrap_or(i64::MAX);
         }
+        // Apply load-time ordering now so the reported position survives a reload.
+        normalize_priorities(&self.provider, &mut self.entries);
+        self.entries.sort_by_key(|entry| entry.priority);
         self.persist()?;
-        Ok(self.entries.get(at).cloned())
+        Ok(self.entries.iter().find(|entry| entry.id == id).cloned())
     }
 
     /// Remove the entry at `index` and renumber priorities.

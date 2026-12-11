@@ -289,3 +289,31 @@ fn upgrade_is_a_no_op_when_already_signed_in() {
     .unwrap();
     assert!(ok(&hermes(state, &["auth", "upgrade"])).contains("Already signed in."));
 }
+
+#[test]
+fn status_prints_the_oauth_fields_of_a_pooled_login() {
+    let dir = tempdir().unwrap();
+    let state = dir.path();
+    std::fs::write(
+        state.join("auth.json"),
+        serde_json::json!({"credential_pool": {"anthropic": [{
+            "id": "abc123", "label": "me", "auth_type": "oauth", "priority": 0,
+            "source": "manual:hermes_pkce", "access_token": "t", "refresh_token": "r",
+            "expires_at": "2030-01-01T00:00:00+00:00", "base_url": "https://api.anthropic.com"
+        }]}})
+        .to_string(),
+    )
+    .unwrap();
+    let out = ok(&hermes(state, &["auth", "status", "anthropic"]));
+    for needle in [
+        "anthropic: logged in",
+        "  auth_type: oauth",
+        "  client_id: 9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+        "  redirect_uri: https://console.anthropic.com/oauth/code/callback",
+        "  scope: org:create_api_key user:profile user:inference",
+        "  expires_at: 2030-01-01T00:00:00+00:00",
+        "  api_base_url: https://api.anthropic.com",
+    ] {
+        assert!(out.contains(needle), "{needle}\n{out}");
+    }
+}

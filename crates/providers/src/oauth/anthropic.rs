@@ -51,10 +51,10 @@ fn base64url(bytes: &[u8]) -> String {
     out
 }
 
+/// 256 bits from the OS random source (`secrets.token_bytes(32)`).
 fn random_bytes() -> [u8; 32] {
     let mut bytes = [0u8; 32];
-    bytes[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-    bytes[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    getrandom::fill(&mut bytes).expect("operating system randomness");
     bytes
 }
 
@@ -191,7 +191,7 @@ pub async fn login(
     write(out, "");
     write(out, &format!("  {url}"));
     write(out, "");
-    if open_browser && open_in_browser(&url) {
+    if open_browser && super::open_browser(&url) {
         write(out, "  (Browser opened automatically)");
     }
     write(
@@ -232,22 +232,6 @@ pub async fn login(
         return Ok(None);
     }
     Ok(Some(token_state(&result, "")))
-}
-
-fn open_in_browser(url: &str) -> bool {
-    let opener = if cfg!(target_os = "macos") {
-        "open"
-    } else if cfg!(windows) {
-        return false;
-    } else {
-        "xdg-open"
-    };
-    std::process::Command::new(opener)
-        .arg(url)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .is_ok()
 }
 
 /// The pool entry a PKCE login mints (`_OAUTH_ADD_SPECS["anthropic"]`).

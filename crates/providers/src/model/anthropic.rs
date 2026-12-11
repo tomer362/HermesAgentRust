@@ -82,6 +82,13 @@ impl Messages {
                         .find(|key| !key.trim().is_empty())
                     })
                     .flatten()
+                    // Last: Claude Code's own login (`resolve_anthropic_token`, subject to
+                    // `auth.adopt_external_logins`).
+                    .or_else(|| {
+                        crate::oauth::anthropic::read_claude_code_credentials()
+                            .filter(crate::oauth::anthropic::ClaudeCodeCredentials::is_valid)
+                            .map(|creds| creds.access_token)
+                    })
             })
             .map(|key| {
                 let mut header =
