@@ -21,14 +21,14 @@ cli-alias:moa rm	cli_alias	hermes_cli/subcommands/moa.py	done	crates/cli/src/moa
 cli-alias:peer ls	cli_alias	hermes_cli/subcommands/peer.py	none		alias of peer list; upstream hermes_cli/subcommands/peer.py; needs gateway
 cli-alias:peer rm	cli_alias	hermes_cli/subcommands/peer.py	none		alias of peer remove; upstream hermes_cli/subcommands/peer.py; needs gateway
 cli-alias:peer set	cli_alias	hermes_cli/subcommands/peer.py	none		alias of peer add; upstream hermes_cli/subcommands/peer.py; needs gateway
-cli-alias:plugins autoupdate	cli_alias	hermes_cli/subcommands/plugins.py	done	crates/cli/src/plugins_cmd.rs	list/show/enable/disable/config/capabilities/auto-update/remove/pack export|show/validate/idle-tasks; install/update/search/browse/doctor not ported
+cli-alias:plugins autoupdate	cli_alias	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	list/show/enable/disable/config/capabilities/auto-update/remove/pack export|show/validate/idle-tasks; install/update/search/browse/doctor not ported; not yet audited line by line against plugins_cmd*.py
 cli-alias:plugins check	cli_alias	hermes_cli/subcommands/plugins.py	none		alias of plugins check-updates; upstream hermes_cli/subcommands/plugins.py; needs plugins crate; not ported
-cli-alias:plugins configure	cli_alias	hermes_cli/subcommands/plugins.py	done	crates/cli/src/plugins_cmd.rs	list/show/enable/disable/config/capabilities/auto-update/remove/pack export|show/validate/idle-tasks; install/update/search/browse/doctor not ported
-cli-alias:plugins info	cli_alias	hermes_cli/subcommands/plugins.py	done	crates/cli/src/plugins_cmd.rs	list/show/enable/disable/config/capabilities/auto-update/remove/pack export|show/validate/idle-tasks; install/update/search/browse/doctor not ported
-cli-alias:plugins ls	cli_alias	hermes_cli/subcommands/plugins.py	done	crates/cli/src/plugins_cmd.rs	list/show/enable/disable/config/capabilities/auto-update/remove/pack export|show/validate/idle-tasks; install/update/search/browse/doctor not ported
-cli-alias:plugins rm	cli_alias	hermes_cli/subcommands/plugins.py	done	crates/cli/src/plugins_cmd.rs	list/show/enable/disable/config/capabilities/auto-update/remove/pack export|show/validate/idle-tasks; install/update/search/browse/doctor not ported
-cli-alias:plugins settings	cli_alias	hermes_cli/subcommands/plugins.py	done	crates/cli/src/plugins_cmd.rs	list/show/enable/disable/config/capabilities/auto-update/remove/pack export|show/validate/idle-tasks; install/update/search/browse/doctor not ported
-cli-alias:plugins uninstall	cli_alias	hermes_cli/subcommands/plugins.py	done	crates/cli/src/plugins_cmd.rs	list/show/enable/disable/config/capabilities/auto-update/remove/pack export|show/validate/idle-tasks; install/update/search/browse/doctor not ported
+cli-alias:plugins configure	cli_alias	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	list/show/enable/disable/config/capabilities/auto-update/remove/pack export|show/validate/idle-tasks; install/update/search/browse/doctor not ported; not yet audited line by line against plugins_cmd*.py
+cli-alias:plugins info	cli_alias	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	list/show/enable/disable/config/capabilities/auto-update/remove/pack export|show/validate/idle-tasks; install/update/search/browse/doctor not ported; not yet audited line by line against plugins_cmd*.py
+cli-alias:plugins ls	cli_alias	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	list/show/enable/disable/config/capabilities/auto-update/remove/pack export|show/validate/idle-tasks; install/update/search/browse/doctor not ported; not yet audited line by line against plugins_cmd*.py
+cli-alias:plugins rm	cli_alias	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	list/show/enable/disable/config/capabilities/auto-update/remove/pack export|show/validate/idle-tasks; install/update/search/browse/doctor not ported; not yet audited line by line against plugins_cmd*.py
+cli-alias:plugins settings	cli_alias	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	list/show/enable/disable/config/capabilities/auto-update/remove/pack export|show/validate/idle-tasks; install/update/search/browse/doctor not ported; not yet audited line by line against plugins_cmd*.py
+cli-alias:plugins uninstall	cli_alias	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	list/show/enable/disable/config/capabilities/auto-update/remove/pack export|show/validate/idle-tasks; install/update/search/browse/doctor not ported; not yet audited line by line against plugins_cmd*.py
 cli-alias:secrets 1password	cli_alias	hermes_cli/subcommands/secrets.py	none		alias of secrets onepassword; upstream hermes_cli/subcommands/secrets.py; needs secret sources
 cli-alias:secrets bw	cli_alias	hermes_cli/subcommands/secrets.py	none		alias of secrets bitwarden; upstream hermes_cli/subcommands/secrets.py; needs secret sources
 cli-alias:secrets op	cli_alias	hermes_cli/subcommands/secrets.py	none		alias of secrets onepassword; upstream hermes_cli/subcommands/secrets.py; needs secret sources
@@ -59,7 +59,7 @@ cli:browser close-profile	cli_subcommand	hermes_cli/subcommands/browser.py	none	
 cli:browser export-signins	cli_subcommand	hermes_cli/subcommands/browser.py	none		upstream hermes_cli/subcommands/browser.py; needs browser stack
 cli:bundles	cli_subcommand	hermes_cli/subcommands/bundles.py	done	crates/cli/src/bundles_cmd.rs	list/show/create/delete/reload
 cli:chat	cli_subcommand	hermes_cli/_parser.py	partial	crates/cli/src/main.rs	
-cli:checkpoints	cli_subcommand	hermes_cli/subcommands/checkpoints.py	done	crates/cli/src/checkpoints_cmd.rs	status/prune(store lock, size-cap GC)/clear/clear-legacy; Python-only tmp-pack sweep not needed
+cli:checkpoints	cli_subcommand	hermes_cli/subcommands/checkpoints.py	partial	crates/cli/src/checkpoints_cmd.rs	status/prune(store lock, size-cap GC, tmp-pack sweep)/clear/clear-legacy; Windows orphan detection (volume serial/file index) not available on stable std
 cli:clipboard	cli_subcommand	hermes_cli/subcommands/clipboard.py	done	crates/cli/src/clipboard_cmd.rs	Linux wl-paste/xclip/WSL powershell.exe, macOS pngpaste/osascript/furl, Windows PowerShell
 cli:clipboard image	cli_subcommand	hermes_cli/subcommands/clipboard.py	done	crates/cli/src/clipboard_cmd.rs	Linux wl-paste/xclip/WSL powershell.exe, macOS pngpaste/osascript/furl, Windows PowerShell
 cli:codex-runtime	cli_subcommand	hermes_cli/subcommands/codex_runtime.py	none		upstream hermes_cli/subcommands/codex_runtime.py; needs providers codex runtime
@@ -117,10 +117,10 @@ cli:dump	cli_subcommand	hermes_cli/subcommands/dump.py	partial	crates/cli/src/du
 cli:egress	cli_subcommand	hermes_cli/subcommands/egress.py	none		upstream hermes_cli/subcommands/egress.py; needs exec crate egress policy
 cli:fallback	cli_subcommand	hermes_cli/subcommands/fallback.py	partial	crates/cli/src/fallback_cmd.rs	list/check(static and --live over each entry route)/remove/clear; add needs the model picker (no model catalog in the port)
 cli:fallback add	cli_subcommand	hermes_cli/subcommands/fallback.py	none		upstream hermes_cli/subcommands/fallback.py; needs providers fallback chains; not ported
-cli:fallback check	cli_subcommand	hermes_cli/subcommands/fallback.py	done	crates/cli/src/fallback_cmd.rs	list/check(static and --live over each entry route)/remove/clear; add needs the model picker (no model catalog in the port)
-cli:fallback clear	cli_subcommand	hermes_cli/subcommands/fallback.py	done	crates/cli/src/fallback_cmd.rs	list/check(static)/remove/clear; add picker and check --live not ported
-cli:fallback list	cli_subcommand	hermes_cli/subcommands/fallback.py	done	crates/cli/src/fallback_cmd.rs	list/check(static)/remove/clear; add picker and check --live not ported
-cli:fallback remove	cli_subcommand	hermes_cli/subcommands/fallback.py	done	crates/cli/src/fallback_cmd.rs	list/check(static)/remove/clear; add picker and check --live not ported
+cli:fallback check	cli_subcommand	hermes_cli/subcommands/fallback.py	partial	crates/cli/src/fallback_cmd.rs	static and --live checks; error classes come from HTTP status, probes sequential, no codex_responses wire, auth_source simplified (explicit/key_env/env/none)
+cli:fallback clear	cli_subcommand	hermes_cli/subcommands/fallback.py	done	crates/cli/src/fallback_cmd.rs	ported 1:1 with fallback_cmd.py output
+cli:fallback list	cli_subcommand	hermes_cli/subcommands/fallback.py	done	crates/cli/src/fallback_cmd.rs	ported 1:1 with fallback_cmd.py output
+cli:fallback remove	cli_subcommand	hermes_cli/subcommands/fallback.py	done	crates/cli/src/fallback_cmd.rs	ported 1:1 with fallback_cmd.py output
 cli:gateway	cli_subcommand	hermes_cli/subcommands/gateway.py	partial	crates/cli/src/main.rs	
 cli:gateway attach	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
 cli:gateway enroll	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
@@ -167,10 +167,10 @@ cli:memory status	cli_subcommand	hermes_cli/subcommands/memory.py	partial	crates
 cli:migrate	cli_subcommand	hermes_cli/subcommands/migrate.py	none		upstream hermes_cli/subcommands/migrate.py; needs agent runtime/CLI infra
 cli:migrate relay	cli_subcommand	hermes_cli/subcommands/migrate.py	none		upstream hermes_cli/subcommands/migrate.py; needs agent runtime/CLI infra
 cli:migrate xai	cli_subcommand	hermes_cli/subcommands/migrate.py	none		upstream hermes_cli/subcommands/migrate.py; needs agent runtime/CLI infra
-cli:moa	cli_subcommand	hermes_cli/subcommands/moa.py	partial	crates/cli/src/moa_cmd.rs	list/delete keep config preset order; configure needs the model picker (no model catalog in the port)
+cli:moa	cli_subcommand	hermes_cli/subcommands/moa.py	partial	crates/cli/src/moa_cmd.rs	list/delete; configure needs the model picker (no model catalog in the port)
 cli:moa configure	cli_subcommand	hermes_cli/subcommands/moa.py	none		upstream hermes_cli/subcommands/moa.py; needs agent runtime/CLI infra; not ported
-cli:moa delete	cli_subcommand	hermes_cli/subcommands/moa.py	done	crates/cli/src/moa_cmd.rs	list/delete; interactive configure not ported; presets listed alphabetically (serde_json map order)
-cli:moa list	cli_subcommand	hermes_cli/subcommands/moa.py	done	crates/cli/src/moa_cmd.rs	list/delete; interactive configure not ported; presets listed alphabetically (serde_json map order)
+cli:moa delete	cli_subcommand	hermes_cli/subcommands/moa.py	done	crates/cli/src/moa_cmd.rs	config-order presets, delete keeps the others
+cli:moa list	cli_subcommand	hermes_cli/subcommands/moa.py	done	crates/cli/src/moa_cmd.rs	config-order presets, delete keeps the others
 cli:model	cli_subcommand	hermes_cli/subcommands/model.py	partial	crates/cli/src/model_cmd.rs	non-interactive summary of current model/providers only; interactive picker, Nous login flags, live catalog not ported
 cli:monitoring	cli_subcommand	hermes_cli/subcommands/monitoring.py	none		upstream hermes_cli/subcommands/monitoring.py; needs agent runtime/CLI infra
 cli:monitoring status	cli_subcommand	hermes_cli/subcommands/monitoring.py	none		upstream hermes_cli/subcommands/monitoring.py; needs agent runtime/CLI infra
@@ -185,29 +185,29 @@ cli:peer add	cli_subcommand	hermes_cli/subcommands/peer.py	none		upstream hermes
 cli:peer list	cli_subcommand	hermes_cli/subcommands/peer.py	none		upstream hermes_cli/subcommands/peer.py; needs gateway
 cli:peer remove	cli_subcommand	hermes_cli/subcommands/peer.py	none		upstream hermes_cli/subcommands/peer.py; needs gateway
 cli:pets	cli_subcommand	hermes_cli/subcommands/pets.py	none		upstream hermes_cli/subcommands/pets.py; needs agent runtime/CLI infra
-cli:plugins	cli_subcommand	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	list/show/enable/disable/config/capabilities/auto-update/remove/pack export|show/validate/idle-tasks; install/update/search/browse/doctor not ported
+cli:plugins	cli_subcommand	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	ported from pr186; not yet audited line by line against plugins_cmd*.py
 cli:plugins adopt	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate; not ported
-cli:plugins auto-update	cli_subcommand	hermes_cli/subcommands/plugins.py	done	crates/cli/src/plugins_cmd.rs	list/show/enable/disable/config/capabilities/auto-update/remove/pack export|show/validate/idle-tasks; install/update/search/browse/doctor not ported
+cli:plugins auto-update	cli_subcommand	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	ported from pr186; not yet audited line by line against plugins_cmd*.py
 cli:plugins browse	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate; not ported
-cli:plugins capabilities	cli_subcommand	hermes_cli/subcommands/plugins.py	done	crates/cli/src/plugins_cmd.rs	list/show/enable/disable/config/capabilities/auto-update/remove/pack export|show/validate/idle-tasks; install/update/search/browse/doctor not ported
+cli:plugins capabilities	cli_subcommand	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	ported from pr186; not yet audited line by line against plugins_cmd*.py
 cli:plugins check-updates	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate; not ported
-cli:plugins config	cli_subcommand	hermes_cli/subcommands/plugins.py	done	crates/cli/src/plugins_cmd.rs	list/show/enable/disable/config/capabilities/auto-update/remove/pack export|show/validate/idle-tasks; install/update/search/browse/doctor not ported
-cli:plugins disable	cli_subcommand	hermes_cli/subcommands/plugins.py	done	crates/cli/src/plugins_cmd.rs	list/show/enable/disable/config/capabilities/auto-update/remove/pack export|show/validate/idle-tasks; install/update/search/browse/doctor not ported
+cli:plugins config	cli_subcommand	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	ported from pr186; not yet audited line by line against plugins_cmd*.py
+cli:plugins disable	cli_subcommand	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	ported from pr186; not yet audited line by line against plugins_cmd*.py
 cli:plugins doctor	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate; not ported
-cli:plugins enable	cli_subcommand	hermes_cli/subcommands/plugins.py	done	crates/cli/src/plugins_cmd.rs	list/show/enable/disable/config/capabilities/auto-update/remove/pack export|show/validate/idle-tasks; install/update/search/browse/doctor not ported
-cli:plugins idle-tasks	cli_subcommand	hermes_cli/subcommands/plugins.py	done	crates/cli/src/plugins_cmd.rs	list/show/enable/disable/config/capabilities/auto-update/remove/pack export|show/validate/idle-tasks; install/update/search/browse/doctor not ported
+cli:plugins enable	cli_subcommand	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	ported from pr186; not yet audited line by line against plugins_cmd*.py
+cli:plugins idle-tasks	cli_subcommand	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	ported from pr186; not yet audited line by line against plugins_cmd*.py
 cli:plugins install	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate; not ported
-cli:plugins list	cli_subcommand	hermes_cli/subcommands/plugins.py	done	crates/cli/src/plugins_cmd.rs	list/show/enable/disable/config/capabilities/auto-update/remove/pack export|show/validate/idle-tasks; install/update/search/browse/doctor not ported
-cli:plugins pack	cli_subcommand	hermes_cli/subcommands/plugins.py	done	crates/cli/src/plugins_cmd.rs	list/show/enable/disable/config/capabilities/auto-update/remove/pack export|show/validate/idle-tasks; install/update/search/browse/doctor not ported
-cli:plugins pack export	cli_subcommand	hermes_cli/subcommands/plugins.py	done	crates/cli/src/plugins_cmd.rs	list/show/enable/disable/config/capabilities/auto-update/remove/pack export|show/validate/idle-tasks; install/update/search/browse/doctor not ported
+cli:plugins list	cli_subcommand	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	ported from pr186; not yet audited line by line against plugins_cmd*.py
+cli:plugins pack	cli_subcommand	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	ported from pr186; not yet audited line by line against plugins_cmd*.py
+cli:plugins pack export	cli_subcommand	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	ported from pr186; not yet audited line by line against plugins_cmd*.py
 cli:plugins pack install	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate; not ported
-cli:plugins pack show	cli_subcommand	hermes_cli/subcommands/plugins.py	done	crates/cli/src/plugins_cmd.rs	list/show/enable/disable/config/capabilities/auto-update/remove/pack export|show/validate/idle-tasks; install/update/search/browse/doctor not ported
-cli:plugins remove	cli_subcommand	hermes_cli/subcommands/plugins.py	done	crates/cli/src/plugins_cmd.rs	list/show/enable/disable/config/capabilities/auto-update/remove/pack export|show/validate/idle-tasks; install/update/search/browse/doctor not ported
+cli:plugins pack show	cli_subcommand	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	ported from pr186; not yet audited line by line against plugins_cmd*.py
+cli:plugins remove	cli_subcommand	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	ported from pr186; not yet audited line by line against plugins_cmd*.py
 cli:plugins search	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate; not ported
-cli:plugins show	cli_subcommand	hermes_cli/subcommands/plugins.py	done	crates/cli/src/plugins_cmd.rs	list/show/enable/disable/config/capabilities/auto-update/remove/pack export|show/validate/idle-tasks; install/update/search/browse/doctor not ported
+cli:plugins show	cli_subcommand	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	ported from pr186; not yet audited line by line against plugins_cmd*.py
 cli:plugins trust-update-url	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate; not ported
 cli:plugins update	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate; not ported
-cli:plugins validate	cli_subcommand	hermes_cli/subcommands/plugins.py	done	crates/cli/src/plugins_cmd.rs	list/show/enable/disable/config/capabilities/auto-update/remove/pack export|show/validate/idle-tasks; install/update/search/browse/doctor not ported
+cli:plugins validate	cli_subcommand	hermes_cli/subcommands/plugins.py	partial	crates/cli/src/plugins_cmd.rs	ported from pr186; not yet audited line by line against plugins_cmd*.py
 cli:profile	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/main.rs	
 cli:profile alias	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
 cli:profile create	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/main.rs	
@@ -284,10 +284,10 @@ cli:skills search	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream
 cli:skills snapshot	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
 cli:skills snapshot export	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
 cli:skills snapshot import	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
-cli:skills tap	cli_subcommand	hermes_cli/subcommands/skills.py	done	crates/cli/src/skills_tap.rs	ported 1:1 with upstream output
-cli:skills tap add	cli_subcommand	hermes_cli/subcommands/skills.py	done	crates/cli/src/skills_tap.rs	ported 1:1 with upstream output
-cli:skills tap list	cli_subcommand	hermes_cli/subcommands/skills.py	done	crates/cli/src/skills_tap.rs	ported 1:1 with upstream output
-cli:skills tap remove	cli_subcommand	hermes_cli/subcommands/skills.py	done	crates/cli/src/skills_tap.rs	ported 1:1 with upstream output
+cli:skills tap	cli_subcommand	hermes_cli/subcommands/skills.py	partial	crates/cli/src/skills_tap.rs	ported against TapsManager; hub browse/install not ported (needs skills hub)
+cli:skills tap add	cli_subcommand	hermes_cli/subcommands/skills.py	partial	crates/cli/src/skills_tap.rs	ported against TapsManager; hub browse/install not ported (needs skills hub)
+cli:skills tap list	cli_subcommand	hermes_cli/subcommands/skills.py	partial	crates/cli/src/skills_tap.rs	ported against TapsManager; hub browse/install not ported (needs skills hub)
+cli:skills tap remove	cli_subcommand	hermes_cli/subcommands/skills.py	partial	crates/cli/src/skills_tap.rs	ported against TapsManager; hub browse/install not ported (needs skills hub)
 cli:skills trust	cli_subcommand	hermes_cli/subcommands/skills.py	done	crates/cli/src/skills_trust.rs	ported 1:1 with upstream output
 cli:skills uninstall	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
 cli:skills untrust	cli_subcommand	hermes_cli/subcommands/skills.py	done	crates/cli/src/skills_trust.rs	ported 1:1 with upstream output

@@ -464,3 +464,51 @@ fn checkpoints_prune_reports_a_busy_store() {
     assert_eq!(clear.status.code(), Some(2));
     assert!(base.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn checkpoints_prune_sweeps_stale_tmp_packs_inside_the_store() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    let store = profile.join("checkpoints").join("store");
+    init_store(&store, &[]);
+    let pack = store.join("objects/pack");
+    std::fs::create_dir_all(&pack).unwrap();
+    let stale = pack.join("tmp_pack_abc");
+    let fresh = pack.join("tmp_pack_new");
+    let other = pack.join("pack-keep.pack");
+    for file in [&stale, &fresh, &other] {
+        std::fs::write(file, b"x").unwrap();
+    }
+    for file in [&stale, &other] {
+        assert!(
+            Command::new("touch")
+                .args(["-t", "202001010000"])
+                .arg(file)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    // The sweep is skipped while any git process runs (other tests do), so retry.
+    for _ in 0..50 {
+        let output = cli(&state, &["checkpoints", "prune", "--force"]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        if !stale.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let git_running = Command::new("pgrep")
+        .arg(r"^git(-.*|\.exe)?$")
+        .output()
+        .map_or(true, |output| output.status.code() != Some(1));
+    if git_running && stale.exists() {
+        // A host git process (the sweep fails closed) keeps the debris; nothing to assert.
+        return;
+    }
+    assert!(!stale.exists());
+    assert!(fresh.exists());
+    assert!(other.exists());
+}

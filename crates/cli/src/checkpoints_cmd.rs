@@ -76,14 +76,14 @@ fn commits(store: &Path, hash: &str) -> u64 {
         &["rev-list", "--count", &format!("{REFS_PREFIX}/{hash}")],
     );
     output
-        .status
-        .success()
+        .success
         .then(|| String::from_utf8_lossy(&output.stdout).trim().parse().ok())
         .flatten()
         .unwrap_or(0)
 }
 
-fn git_store(store: &Path, args: &[&str]) -> std::process::Output {
+/// Run git against the store; a spawn failure is a failed command, never a success.
+fn git_store(store: &Path, args: &[&str]) -> GitOutput {
     let bare = store.join("HEAD").is_file() && !store.join(".git").is_dir();
     let mut command = std::process::Command::new("git");
     if bare {
@@ -91,14 +91,21 @@ fn git_store(store: &Path, args: &[&str]) -> std::process::Output {
     } else {
         command.arg("-C").arg(store);
     }
-    command
-        .args(args)
-        .output()
-        .unwrap_or_else(|_| std::process::Output {
-            status: std::process::ExitStatus::default(),
+    match command.args(args).output() {
+        Ok(output) => GitOutput {
+            success: output.status.success(),
+            stdout: output.stdout,
+        },
+        Err(_) => GitOutput {
+            success: false,
             stdout: Vec::new(),
-            stderr: Vec::new(),
-        })
+        },
+    }
+}
+
+struct GitOutput {
+    success: bool,
+    stdout: Vec<u8>,
 }
 
 /// Pruning stopped without permission to discard another snapshot (upstream `PruneError`).
@@ -119,11 +126,17 @@ impl StoreLock {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
         let path = base.with_file_name(format!(".{name}.lock"));
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mut options = fs::OpenOptions::new();
+        options.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options
             .open(&path)
             .map_err(|error| PruneError(format!("cannot open {}: {error}", path.display())))?;
         file.try_lock()
@@ -139,8 +152,26 @@ struct Pruner<'a> {
     store: &'a Path,
 }
 
+/// Upstream `_GIT_TIMEOUT`: `HERMES_CHECKPOINT_TIMEOUT` clamped to 10..=60 seconds, default 30.
+fn git_timeout() -> std::time::Duration {
+    let seconds = std::env::var("HERMES_CHECKPOINT_TIMEOUT")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(30);
+    std::time::Duration::from_secs(seconds.clamp(10, 60))
+}
+
 impl Pruner<'_> {
     fn git(&self, args: &[&str], env: &[(&str, &str)]) -> Result<String, PruneError> {
+        self.git_within(args, env, git_timeout())
+    }
+
+    fn git_within(
+        &self,
+        args: &[&str],
+        env: &[(&str, &str)],
+        timeout: std::time::Duration,
+    ) -> Result<String, PruneError> {
         let bare = self.store.join("HEAD").is_file() && !self.store.join(".git").is_dir();
         let mut command = std::process::Command::new("git");
         if bare {
@@ -148,10 +179,38 @@ impl Pruner<'_> {
         } else {
             command.arg("-C").arg(self.store);
         }
-        let output = command
+        let mut child = command
             .args(args)
             .envs(env.iter().copied())
-            .output()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|error| PruneError(format!("checkpoint {} failed: {error}", args[0])))?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(PruneError(format!(
+                        "checkpoint {} failed: timed out after {}s",
+                        args[0],
+                        timeout.as_secs()
+                    )));
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                Err(error) => {
+                    return Err(PruneError(format!(
+                        "checkpoint {} failed: {error}",
+                        args[0]
+                    )));
+                }
+            }
+        }
+        let output = child
+            .wait_with_output()
             .map_err(|error| PruneError(format!("checkpoint {} failed: {error}", args[0])))?;
         if !output.status.success() {
             return Err(PruneError(format!(
@@ -166,7 +225,7 @@ impl Pruner<'_> {
     /// Full `git gc`; a ref rewrite that ran without it leaves a marker so the next prune reclaims.
     fn reclaim(&self) -> Result<(), PruneError> {
         self.git(&["reflog", "expire", "--expire=now", "--all"], &[])?;
-        self.git(&["gc", "--prune=now", "--quiet"], &[])?;
+        self.git_within(&["gc", "--prune=now", "--quiet"], &[], git_timeout() * 3)?;
         // Bare stores must remain usable when gc packs all refs.
         for name in ["refs/heads", "branches"] {
             let _ = fs::create_dir_all(self.store.join(name));
@@ -572,6 +631,86 @@ fn rmtree_force(path: &Path) -> std::io::Result<()> {
     fs::remove_dir_all(path)
 }
 
+const TMP_PACK_PREFIXES: [&str; 5] = ["tmp_pack_", "tmp_idx_", "tmp_rev_", "tmp_mtimes_", ".tmp-"];
+const TMP_GRAPH_PREFIX: &str = "tmp_graph_";
+const STALE_TMP_PACK_MIN_AGE_SECONDS: f64 = 10.0 * 60.0;
+
+/// Whether a git process may be running; fails closed when the probe cannot tell
+/// (upstream `_git_proc_running`: `pgrep` on Unix, `tasklist` on Windows).
+fn git_process_running() -> bool {
+    if cfg!(windows) {
+        let Ok(output) = std::process::Command::new("tasklist")
+            .args(["/FO", "CSV", "/NH"])
+            .output()
+        else {
+            return true;
+        };
+        return !output.status.success()
+            || String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+                let name = line
+                    .split(',')
+                    .next()
+                    .unwrap_or_default()
+                    .trim_matches('"')
+                    .to_lowercase();
+                name == "git.exe" || (name.starts_with("git-") && name.ends_with(".exe"))
+            });
+    }
+    match std::process::Command::new("pgrep")
+        .arg(r"^git(-.*|\.exe)?$")
+        .output()
+    {
+        // 1 is pgrep's "no match"; anything else means a match or that it could not tell.
+        Ok(output) => output.status.code() != Some(1),
+        Err(_) => true,
+    }
+}
+
+/// Remove aborted-transfer temp packs and `tmp_graph_*` files older than ten minutes from the
+/// store (upstream `gitlock.clear_stale_tmp_packs`), unless a git process may be running.
+fn clear_stale_tmp_packs(store: &Path) {
+    let git_dir = store.join(".git");
+    let root = if git_dir.is_dir() {
+        git_dir
+    } else {
+        store.to_path_buf()
+    };
+    let pack_dir = root.join("objects").join("pack");
+    if !pack_dir.is_dir() || git_process_running() {
+        return;
+    }
+    let graph_dir = root.join("objects").join("info").join("commit-graphs");
+    let cutoff = now() - STALE_TMP_PACK_MIN_AGE_SECONDS;
+    for (directory, prefixes) in [
+        (pack_dir, TMP_PACK_PREFIXES.to_vec()),
+        (graph_dir, vec![TMP_GRAPH_PREFIX]),
+    ] {
+        let Ok(entries) = fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !prefixes.iter().any(|prefix| name.starts_with(prefix))
+                || !path.is_file()
+                || mtime_of(&path) >= cutoff
+            {
+                continue;
+            }
+            #[cfg(windows)]
+            if let Ok(metadata) = fs::metadata(&path) {
+                // git renames its transfer temps into place read-only; Windows refuses to unlink them.
+                let mut permissions = metadata.permissions();
+                permissions.set_readonly(false);
+                let _ = fs::set_permissions(&path, permissions);
+            }
+            if let Err(error) = fs::remove_file(&path) {
+                eprintln!("Could not clear {} (skipping): {error}", path.display());
+            }
+        }
+    }
+}
+
 /// True only when the workdir was positively observed to be removed (upstream
 /// `_workdir_is_observably_gone`): the parent is present, is the directory recorded while the
 /// project was live, and is populated or a live mount point. An unmounted volume never counts.
@@ -619,6 +758,9 @@ fn identity(path: &Path) -> Option<(u64, u64)> {
     Some((metadata.dev(), metadata.ino()))
 }
 
+/// Windows would need the volume serial number and file index (`BY_HANDLE_FILE_INFORMATION`),
+/// which std exposes only on nightly; without an identity no project is classified as an orphan
+/// (the safe direction), so orphan pruning is a recorded Windows gap.
 #[cfg(not(unix))]
 fn identity(_path: &Path) -> Option<(u64, u64)> {
     None
@@ -633,6 +775,8 @@ fn is_mount_point(path: &Path) -> bool {
     fs::metadata(parent).is_ok_and(|parent| parent.dev() != own.dev())
 }
 
+/// A Windows mount point needs the same unavailable volume data; the empty-parent case stays
+/// unclassified (recorded gap).
 #[cfg(not(unix))]
 fn is_mount_point(_path: &Path) -> bool {
     false
@@ -724,6 +868,7 @@ pub(crate) fn prune(
     let mut errors = 0usize;
     let mut bytes_freed = 0u64;
 
+    let mut aborted_prune = false;
     let lock = if base.exists() {
         match StoreLock::acquire(&base) {
             Ok(lock) => Some(lock),
@@ -801,6 +946,7 @@ pub(crate) fn prune(
 
         // v2 shared store: per-project ref pruning via metadata.
         if store.join("HEAD").exists() {
+            clear_stale_tmp_packs(&store);
             let mut aborted = false;
             for project in list_projects(&store) {
                 scanned += 1;
@@ -828,12 +974,10 @@ pub(crate) fn prune(
                     continue;
                 };
                 let ref_name = format!("{REFS_PREFIX}/{}", project.hash);
-                if !git_store(&store, &["update-ref", "-d", &ref_name])
-                    .status
-                    .success()
-                {
+                if !git_store(&store, &["update-ref", "-d", &ref_name]).success {
                     errors += 1;
                     aborted = true;
+                    aborted_prune = true;
                     break;
                 }
                 let _ = fs::remove_file(store.join("indexes").join(&project.hash));
@@ -872,7 +1016,9 @@ pub(crate) fn prune(
                 }
             }
         }
-        bytes_freed = bytes_freed.max(size_before.saturating_sub(dir_size(&base)));
+        if !aborted_prune {
+            bytes_freed = bytes_freed.max(size_before.saturating_sub(dir_size(&base)));
+        }
     }
 
     println!("Scanned:         {scanned}");

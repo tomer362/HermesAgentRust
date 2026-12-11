@@ -97,6 +97,57 @@ fn describe(entry: &Entry) -> String {
     text
 }
 
+/// The port's support-text redactor, line by line (`hermes_tools::redact`), applied after the
+/// exact-secret replacement as upstream's `_redacted` does.
+fn redacted(text: &str, secrets: &[&str], max_chars: Option<usize>) -> String {
+    let mut text = text.to_owned();
+    for secret in secrets.iter().filter(|secret| secret.len() >= 8) {
+        text = text.replace(secret, "***");
+    }
+    let text = text
+        .split('\n')
+        .map(|line| hermes_tools::redact::file_line(line).into_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    match max_chars {
+        Some(limit) => text.chars().take(limit).collect(),
+        None => text,
+    }
+}
+
+/// `" <hint>"` from the provider profile's `missing_credentials_hint`. No profile in the port (or
+/// upstream's built-in set) overrides the default `None`, so the suffix is empty.
+fn missing_credentials_suffix(_provider: &str) -> String {
+    String::new()
+}
+
+/// `api_mode` for an entry from its original base URL (`_fallback_api_mode_hint`): an explicit
+/// `api_mode`/`transport` wins; otherwise Anthropic wires are detected from the provider or host.
+fn api_mode_hint(item: &Value, provider: &str, base_url: &str) -> (bool, String) {
+    let explicit = item
+        .get("api_mode")
+        .or_else(|| item.get("transport"))
+        .and_then(Value::as_str)
+        .map(|mode| mode.trim().to_lowercase())
+        .and_then(|mode| match mode.as_str() {
+            "chat_completions" | "openai" | "openai_chat" => Some("chat_completions".to_owned()),
+            "codex_responses" | "responses" => Some("codex_responses".to_owned()),
+            "anthropic_messages" | "anthropic" => Some("anthropic_messages".to_owned()),
+            _ => None,
+        });
+    if let Some(mode) = explicit {
+        return (true, mode);
+    }
+    let lowered = base_url.trim().trim_end_matches('/').to_lowercase();
+    let host_mandated = lowered.contains("api.anthropic.com")
+        || lowered.ends_with("/anthropic")
+        || lowered.contains("api.kimi.com/coding");
+    if provider == "anthropic" || host_mandated {
+        return (false, "anthropic_messages".to_owned());
+    }
+    (false, "chat_completions".to_owned())
+}
+
 fn entries_label(count: usize) -> String {
     format!("{count} {}", if count == 1 { "entry" } else { "entries" })
 }
@@ -160,7 +211,7 @@ pub async fn run(root: &Path, json: bool, live: bool) -> Result<bool> {
     let config = doc::merged_config(&source).context("parse profile config")?;
     let env = ProfileEnv::load(root);
     let mut results = Vec::new();
-    let mut probes: Vec<(usize, String, String, String)> = Vec::new();
+    let mut probes: Vec<(usize, String, String, String, String)> = Vec::new();
     let mut ok = true;
     for (item, entry) in chain(&config).iter() {
         let profile = route_profile(&entry.provider);
@@ -208,17 +259,26 @@ pub async fn run(root: &Path, json: bool, live: bool) -> Result<bool> {
         let (status, error) = if !configured {
             (
                 "config",
-                format!(
-                    "Unknown provider '{}'. Check 'hermes model' for available providers, or run 'hermes doctor' to diagnose config issues.",
-                    entry.provider.to_lowercase()
+                redacted(
+                    &format!(
+                        "Unknown provider '{}'. Check 'hermes model' for available providers, or run 'hermes doctor' to diagnose config issues.",
+                        entry.provider.to_lowercase()
+                    ),
+                    &[],
+                    None,
                 ),
             )
         } else if !auth_ready {
             (
                 "auth",
-                format!(
-                    "No usable credentials found for {}.",
-                    entry.provider.to_lowercase()
+                redacted(
+                    &format!(
+                        "No usable credentials found for {}.{}",
+                        entry.provider.to_lowercase(),
+                        missing_credentials_suffix(&entry.provider.to_lowercase())
+                    ),
+                    &[],
+                    None,
                 ),
             )
         } else {
@@ -226,6 +286,16 @@ pub async fn run(root: &Path, json: bool, live: bool) -> Result<bool> {
         };
         let ready = configured && auth_ready;
         ok &= ready;
+        let base = entry
+            .base_url
+            .clone()
+            .or_else(|| profile.map(|profile| profile.base_url.to_owned()))
+            .unwrap_or_default();
+        let (_, api_mode) = api_mode_hint(
+            item,
+            &entry.provider.to_lowercase(),
+            entry.base_url.as_deref().unwrap_or_default(),
+        );
         if ready && !matches!(entry.provider.to_lowercase().as_str(), "auto" | "moa") {
             let key = inline
                 .map(str::to_owned)
@@ -244,18 +314,19 @@ pub async fn run(root: &Path, json: bool, live: bool) -> Result<bool> {
                 })
                 .map(|key| key.trim().to_owned())
                 .unwrap_or_default();
-            let base = entry
-                .base_url
-                .clone()
-                .or_else(|| profile.map(|profile| profile.base_url.to_owned()))
-                .unwrap_or_default();
-            probes.push((results.len(), entry.provider.to_lowercase(), base, key));
+            probes.push((
+                results.len(),
+                entry.provider.to_lowercase(),
+                base.clone(),
+                key,
+                api_mode.clone(),
+            ));
         }
         results.push(serde_json::json!({
             "provider": entry.provider.to_lowercase(),
             "model": entry.model,
-            "base_url": entry.base_url.clone().unwrap_or_default(),
-            "api_mode": "",
+            "base_url": if configured { redacted(&base, &[], None) } else { String::new() },
+            "api_mode": if configured { api_mode.as_str() } else { "" },
             "auth_source": auth_source,
             "configured": configured,
             "auth_ready": auth_ready,
@@ -269,12 +340,12 @@ pub async fn run(root: &Path, json: bool, live: bool) -> Result<bool> {
         }));
     }
     if live {
-        for (index, provider, base, key) in probes {
+        for (index, provider, base, key, api_mode) in probes {
             let model = results[index]["model"]
                 .as_str()
                 .unwrap_or_default()
                 .to_owned();
-            let outcome = probe(&provider, &base, &key, &model).await;
+            let outcome = probe(&provider, &api_mode, &base, &key, &model).await;
             let row = &mut results[index];
             row["latency_ms"] = outcome.latency_ms.map_or(Value::Null, Value::from);
             row["model_returned"] = Value::String(outcome.model_returned);
@@ -529,8 +600,8 @@ fn failure(error_class: &str, error: impl Into<String>, latency_ms: Option<u64>)
 }
 
 /// One minimal request on the entry's own route; the verdict mirrors `check_entry_live`.
-async fn probe(provider: &str, base_url: &str, key: &str, model: &str) -> Probe {
-    let anthropic = provider == "anthropic";
+async fn probe(_provider: &str, api_mode: &str, base_url: &str, key: &str, model: &str) -> Probe {
+    let anthropic = api_mode == "anthropic_messages";
     let base = base_url.trim_end_matches('/');
     let (url, body) = if anthropic {
         (

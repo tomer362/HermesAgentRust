@@ -4,8 +4,23 @@ use std::process::{Command, Output, Stdio};
 
 use tempfile::TempDir;
 
+/// Drop every provider credential variable the host happens to export.
+fn clean_env(command: &mut Command) -> &mut Command {
+    for (name, _) in std::env::vars_os() {
+        let upper = name.to_string_lossy().to_uppercase();
+        if upper.ends_with("_API_KEY")
+            || upper.ends_with("_TOKEN")
+            || upper.ends_with("_KEY")
+            || upper.contains("API_KEY")
+        {
+            command.env_remove(&name);
+        }
+    }
+    command
+}
+
 fn cli(state: &Path, arguments: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_hermes"))
+    clean_env(&mut Command::new(env!("CARGO_BIN_EXE_hermes")))
         .arg("--state-dir")
         .arg(state)
         .arg("--profile")
@@ -20,7 +35,7 @@ fn stdout(output: &Output) -> String {
 }
 
 fn cli_with_input(state: &Path, arguments: &[&str], input: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_hermes"))
+    let mut child = clean_env(&mut Command::new(env!("CARGO_BIN_EXE_hermes")))
         .arg("--state-dir")
         .arg(state)
         .arg("--profile")
