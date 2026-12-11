@@ -697,8 +697,27 @@ enum ApprovalAction {
     },
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+/// Stack size for the thread that runs the CLI. Windows gives the main thread
+/// only 1 MiB, which the clap command tree and the async state machines outgrow.
+const MAIN_STACK_BYTES: usize = 16 * 1024 * 1024;
+
+fn main() -> Result<()> {
+    std::thread::Builder::new()
+        .name("hermes-main".into())
+        .stack_size(MAIN_STACK_BYTES)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("build the tokio runtime")?
+                .block_on(run())
+        })
+        .context("spawn the main thread")?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+async fn run() -> Result<()> {
     let cli = Cli::parse();
     // Completion needs no profile or state directory, as upstream.
     if let Action::Completion { shell } = &cli.action {
