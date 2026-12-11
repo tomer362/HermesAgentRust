@@ -511,3 +511,7 @@ behavior. Track external services by their exposed contracts. Record any
 required live validation as open until verified. Compare release builds for
 startup, first streamed response, large-session resume, peak memory, and gateway
 throughput. Verify that all accepted PRs are present on `dev/port`.
+
+## Profiles: non-Unix gaps
+- `profile create --clone/--clone-all` drops symlinks on non-Unix (upstream `copytree(symlinks=True)`, profiles.py:1155-1195, also re-creates NTFS junctions); `crates/config/src/profile_clone.rs:copy_tree`.
+- `profile_remove::force_kill` is a no-op off Unix; `gateway_pid::terminate` already uses `taskkill /T /F` there, so the SIGTERM-then-SIGKILL escalation (profiles.py:1597-1610) collapses to one forced kill.

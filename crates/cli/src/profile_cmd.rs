@@ -389,8 +389,9 @@ pub fn rename(profiles: &Profiles, old_name: &str, new_name: &str) {
     profile_alias::remove_wrapper_script(&old_canon);
     match profile_alias::check_alias_collision(&new_canon) {
         None => {
-            let _ = profile_alias::create_wrapper_script(&new_canon, None);
-            println!("\u{2713} Alias updated: {new_canon}");
+            if let Ok(Some(_)) = profile_alias::create_wrapper_script(&new_canon, None) {
+                println!("\u{2713} Alias updated: {new_canon}");
+            }
         }
         Some(collision) => {
             println!("\u{26a0} Cannot create alias '{new_canon}' \u{2014} {collision}")

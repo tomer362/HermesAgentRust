@@ -129,15 +129,17 @@ fn all_skins(root: &Path) -> Vec<Skin> {
     skins
 }
 
+/// Upstream routes through `config set display.skin <name>`: same writer, same `Set` line.
 fn write_config(root: &Path, key: &str, value: &Value) -> Result<()> {
     let source = read_config(root)?;
     let updated =
         doc::set_text(&source, key, value, false).with_context(|| format!("write {key}"))?;
-    let mut temporary = tempfile::NamedTempFile::new_in(root)?;
-    std::io::Write::write_all(&mut temporary, updated.as_bytes())?;
-    temporary
-        .persist(root.join("config.yaml"))
-        .context("write config.yaml")?;
+    crate::config_cmd::write_config(root, &updated)?;
+    println!(
+        "\u{2713} Set {key} = {} in {}",
+        value.as_str().unwrap_or_default(),
+        root.join("config.yaml").display()
+    );
     Ok(())
 }
 
