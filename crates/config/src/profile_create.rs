@@ -147,7 +147,13 @@ mod tests {
         fs::write(root.join("config.yaml.bak"), "model: old\n").unwrap();
         fs::write(root.join("sessions.sqlite3"), "db").unwrap();
         fs::write(root.join("state.db-wal"), "wal").unwrap();
-        for dir in ["checkpoints", "webapp", "backend_migration", "backups", "state-snapshots"] {
+        for dir in [
+            "checkpoints",
+            "webapp",
+            "backend_migration",
+            "backups",
+            "state-snapshots",
+        ] {
             fs::create_dir_all(root.join(dir)).unwrap();
             fs::write(root.join(dir).join("f"), "x").unwrap();
         }
@@ -236,7 +242,14 @@ mod tests {
                 },
             )
             .unwrap();
-        for kept in ["bin/f", "node_modules/f", "profiles/f", "models/f", "hermes-agent/f", "runtime/ok"] {
+        for kept in [
+            "bin/f",
+            "node_modules/f",
+            "profiles/f",
+            "models/f",
+            "hermes-agent/f",
+            "runtime/ok",
+        ] {
             assert!(clone.join(kept).is_file(), "{kept}");
         }
         assert!(!clone.join("runtime/provider-plugins").exists());
@@ -259,8 +272,11 @@ mod tests {
             r#"{"credential_pool":{"anthropic":[{"auth_type":"oauth","refresh_token":"r"}]}}"#,
         )
         .unwrap();
-        fs::set_permissions(state.path().join("auth.json"), fs::Permissions::from_mode(0o644))
-            .unwrap();
+        fs::set_permissions(
+            state.path().join("auth.json"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
         let clone = profiles
             .create_with(
                 "copy",
@@ -271,17 +287,38 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(fs::symlink_metadata(clone.join("link-to-config")).unwrap().file_type().is_symlink());
-        assert_eq!(fs::read_link(clone.join("link-to-config")).unwrap(), Path::new("config.yaml"));
+        assert!(
+            fs::symlink_metadata(clone.join("link-to-config"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_link(clone.join("link-to-config")).unwrap(),
+            Path::new("config.yaml")
+        );
         let env = fs::symlink_metadata(clone.join(".env")).unwrap();
-        assert!(env.file_type().is_file(), ".env is materialised, not a link");
+        assert!(
+            env.file_type().is_file(),
+            ".env is materialised, not a link"
+        );
         assert_eq!(env.permissions().mode() & 0o777, 0o600);
-        assert!(!clone.join("SOUL.md").exists(), "dangling root link is dropped");
+        assert!(
+            !clone.join("SOUL.md").exists(),
+            "dangling root link is dropped"
+        );
         let auth = clone.join("auth.json");
-        assert_eq!(fs::metadata(&auth).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(&auth).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         assert!(!fs::read_to_string(&auth).unwrap().contains("refresh_token"));
         // The source is untouched.
-        assert!(fs::read_to_string(state.path().join("auth.json")).unwrap().contains("refresh_token"));
+        assert!(
+            fs::read_to_string(state.path().join("auth.json"))
+                .unwrap()
+                .contains("refresh_token")
+        );
     }
 
     #[test]
@@ -310,7 +347,11 @@ mod tests {
         assert!(clone.join("memories/MEMORY.md").is_file());
         assert!(clone.join("SOUL.md").is_file() && clone.join(".env").is_file());
         assert!(!clone.join("sessions.sqlite3").exists() && !clone.join("auth.json").exists());
-        assert!(!fs::read_to_string(clone.join("config.yaml")).unwrap().contains("multiplex"));
+        assert!(
+            !fs::read_to_string(clone.join("config.yaml"))
+                .unwrap()
+                .contains("multiplex")
+        );
 
         let refused = profiles
             .create_with(
@@ -321,7 +362,10 @@ mod tests {
                 },
             )
             .unwrap_err();
-        assert!(refused.to_string().contains("mutually exclusive"), "{refused}");
+        assert!(
+            refused.to_string().contains("mutually exclusive"),
+            "{refused}"
+        );
         assert!(!state.path().join("profiles/nope").exists());
     }
 
@@ -366,7 +410,10 @@ mod tests {
             )
             .unwrap();
         assert!(path.join(NO_BUNDLED_SKILLS_MARKER).is_file());
-        assert_eq!(profiles.read_meta("bare").unwrap().description, "Does things");
+        assert_eq!(
+            profiles.read_meta("bare").unwrap().description,
+            "Does things"
+        );
         assert!(path.join("cron").is_dir() && path.join("skins").is_dir());
     }
 }

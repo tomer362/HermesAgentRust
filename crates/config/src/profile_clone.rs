@@ -422,7 +422,10 @@ pub fn strip_single_use_grants(profile: &Path, root: &Path) -> Result<StrippedGr
     }
     // A profile auth.json that IS the shared root store is not a clone; stripping it would delete
     // every profile's grants. Any doubt refuses.
-    match (fs::canonicalize(&auth), fs::canonicalize(root.join("auth.json"))) {
+    match (
+        fs::canonicalize(&auth),
+        fs::canonicalize(root.join("auth.json")),
+    ) {
         (Ok(profile_store), Ok(root_store)) if profile_store == root_store => return Ok(stripped),
         (Err(_), _) => return Ok(stripped),
         _ => {}
@@ -467,7 +470,11 @@ pub fn strip_single_use_grants(profile: &Path, root: &Path) -> Result<StrippedGr
         }
     }
     if changed {
-        write_atomic(&auth, (serde_json::to_string_pretty(&store)? + "\n").as_bytes(), true)?;
+        write_atomic(
+            &auth,
+            (serde_json::to_string_pretty(&store)? + "\n").as_bytes(),
+            true,
+        )?;
     }
     Ok(stripped)
 }
@@ -509,18 +516,37 @@ mod tests {
         let after: Value =
             serde_json::from_str(&fs::read_to_string(profile.path().join("auth.json")).unwrap())
                 .unwrap();
-        assert_eq!(after["credential_pool"]["anthropic"].as_array().unwrap().len(), 1);
-        assert_eq!(after["credential_pool"]["nous"].as_array().unwrap().len(), 1);
-        assert!(after["credential_pool"]["nous"][0].get("refresh_token").is_none());
+        assert_eq!(
+            after["credential_pool"]["anthropic"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            after["credential_pool"]["nous"].as_array().unwrap().len(),
+            1
+        );
+        assert!(
+            after["credential_pool"]["nous"][0]
+                .get("refresh_token")
+                .is_none()
+        );
         assert!(after["credential_pool"].get("openrouter").is_some());
         assert!(after["providers"].get("openai-codex").is_none());
-        assert!(after["providers"].get("nous").is_some() && after["providers"].get("other").is_some());
+        assert!(
+            after["providers"].get("nous").is_some() && after["providers"].get("other").is_some()
+        );
         assert!(!profile.path().join(".anthropic_oauth.json").exists());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
-                fs::metadata(profile.path().join("auth.json")).unwrap().permissions().mode() & 0o777,
+                fs::metadata(profile.path().join("auth.json"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
                 0o600
             );
         }
@@ -533,7 +559,10 @@ mod tests {
         fs::write(root.path().join("auth.json"), &text).unwrap();
         let stripped = strip_single_use_grants(root.path(), root.path()).unwrap();
         assert_eq!(stripped, StrippedGrants::default());
-        assert_eq!(fs::read_to_string(root.path().join("auth.json")).unwrap(), text);
+        assert_eq!(
+            fs::read_to_string(root.path().join("auth.json")).unwrap(),
+            text
+        );
     }
 
     #[test]
@@ -548,7 +577,10 @@ mod tests {
         strip_multiplex_flag(&config).unwrap();
         let text = fs::read_to_string(&config).unwrap();
         assert!(text.starts_with("# mine\n"), "{text}");
-        assert!(!text.contains("multiplex") && !text.contains("gateway"), "{text}");
+        assert!(
+            !text.contains("multiplex") && !text.contains("gateway"),
+            "{text}"
+        );
         assert!(text.contains("default: x"), "{text}");
     }
 }

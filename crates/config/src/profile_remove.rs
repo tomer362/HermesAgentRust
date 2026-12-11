@@ -75,7 +75,9 @@ impl Profiles {
         let canon = normalize(name)?;
         match self.resolve(&canon) {
             Ok(dir) => Ok((canon, dir)),
-            Err(_) => bail!("No profile named '{canon}'. See your profiles with: hermes profile list"),
+            Err(_) => {
+                bail!("No profile named '{canon}'. See your profiles with: hermes profile list")
+            }
         }
     }
 
@@ -107,7 +109,10 @@ impl Profiles {
     pub fn rename_preflight(&self, old: &str, new: &str) -> Result<(String, PathBuf)> {
         let (old_canon, old_dir) = self.existing(old)?;
         let new_canon = normalize(new)?;
-        ensure!(new_canon != DEFAULT, "Cannot rename to 'default' \u{2014} it is reserved.");
+        ensure!(
+            new_canon != DEFAULT,
+            "Cannot rename to 'default' \u{2014} it is reserved."
+        );
         if fs::symlink_metadata(self.named_base()?.join(&new_canon)).is_ok() {
             bail!("{}", exists_message(&new_canon));
         }
@@ -119,9 +124,15 @@ impl Profiles {
     /// pointer around it.
     pub fn rename(&self, old: &str, new: &str) -> Result<PathBuf> {
         let (old_canon, old_dir) = self.existing(old)?;
-        ensure!(old_canon != DEFAULT, "use set_display_name for the default profile");
+        ensure!(
+            old_canon != DEFAULT,
+            "use set_display_name for the default profile"
+        );
         let new_canon = normalize(new)?;
-        ensure!(new_canon != DEFAULT, "Cannot rename to 'default' \u{2014} it is reserved.");
+        ensure!(
+            new_canon != DEFAULT,
+            "Cannot rename to 'default' \u{2014} it is reserved."
+        );
         let new_dir = self.named_base()?.join(&new_canon);
         if fs::symlink_metadata(&new_dir).is_ok() {
             bail!("{}", exists_message(&new_canon));
@@ -155,10 +166,18 @@ mod tests {
         fs::write(old.join("memories/MEMORY.md"), "m").unwrap();
         profiles.create("taken").unwrap();
         assert!(
-            profiles.rename("old", "taken").unwrap_err().to_string().contains("already exists")
+            profiles
+                .rename("old", "taken")
+                .unwrap_err()
+                .to_string()
+                .contains("already exists")
         );
         assert!(
-            profiles.rename("ghost", "x").unwrap_err().to_string().contains("No profile named 'ghost'")
+            profiles
+                .rename("ghost", "x")
+                .unwrap_err()
+                .to_string()
+                .contains("No profile named 'ghost'")
         );
         assert!(profiles.rename("old", "default").is_err());
         let new = profiles.rename("old", "fresh").unwrap();
@@ -197,7 +216,10 @@ mod tests {
             ),
         )
         .unwrap();
-        assert_eq!(stop_gateway(state.path()), GatewayStop::Refused(std::process::id()));
+        assert_eq!(
+            stop_gateway(state.path()),
+            GatewayStop::Refused(std::process::id())
+        );
         assert_eq!(stop_gateway(other.path()), GatewayStop::NotRunning);
     }
 }

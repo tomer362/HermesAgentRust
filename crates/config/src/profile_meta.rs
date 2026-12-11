@@ -115,7 +115,10 @@ fn collapse_key(text: &str, key: &str) -> String {
     if end == start + 1 {
         return text.to_owned();
     }
-    let mut collapsed: Vec<String> = lines[..start].iter().map(|line| (*line).to_owned()).collect();
+    let mut collapsed: Vec<String> = lines[..start]
+        .iter()
+        .map(|line| (*line).to_owned())
+        .collect();
     collapsed.push(format!("{key}: x"));
     collapsed.extend(lines[end..].iter().map(|line| (*line).to_owned()));
     collapsed.join("\n") + "\n"
@@ -151,7 +154,11 @@ pub fn write_meta(profile_dir: &Path, update: &MetaUpdate<'_>) -> Result<()> {
         );
     }
     if let Some(description) = update.description {
-        text = apply(text, "description", &Value::String(description.trim().to_owned()))?;
+        text = apply(
+            text,
+            "description",
+            &Value::String(description.trim().to_owned()),
+        )?;
     }
     if let Some(auto) = update.description_auto {
         text = apply(text, "description_auto", &Value::Bool(auto))?;
@@ -264,7 +271,10 @@ mod tests {
         let text = fs::read_to_string(dir.path().join(META_FILE)).unwrap();
         assert!(text.starts_with("# keep me\n"), "{text}");
         assert!(text.contains("description: new text"), "{text}");
-        assert!(!text.contains("first line") && !text.contains("second line"), "{text}");
+        assert!(
+            !text.contains("first line") && !text.contains("second line"),
+            "{text}"
+        );
         assert!(text.contains("display_name: Old\n"), "{text}");
         assert!(text.contains("extra: 1 # note"), "{text}");
         let meta = read_meta(dir.path());
@@ -300,7 +310,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_meta(dir.path()).display_name, "");
-        assert!(fs::read_to_string(dir.path().join(META_FILE)).unwrap().starts_with("# top\n"));
+        assert!(
+            fs::read_to_string(dir.path().join(META_FILE))
+                .unwrap()
+                .starts_with("# top\n")
+        );
     }
 
     #[test]

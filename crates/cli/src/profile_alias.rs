@@ -11,9 +11,31 @@ use anyhow::{Context, Result};
 const RESERVED: [&str; 6] = ["hermes", "default", "test", "tmp", "root", "sudo"];
 /// `_HERMES_SUBCOMMANDS` (profiles.py:283-287).
 const SUBCOMMANDS: [&str; 25] = [
-    "chat", "model", "gateway", "setup", "whatsapp", "login", "logout", "status", "cron", "doctor",
-    "dump", "config", "pairing", "skills", "tools", "mcp", "connectors", "sessions", "insights",
-    "version", "update", "uninstall", "profile", "plugins", "acp",
+    "chat",
+    "model",
+    "gateway",
+    "setup",
+    "whatsapp",
+    "login",
+    "logout",
+    "status",
+    "cron",
+    "doctor",
+    "dump",
+    "config",
+    "pairing",
+    "skills",
+    "tools",
+    "mcp",
+    "connectors",
+    "sessions",
+    "insights",
+    "version",
+    "update",
+    "uninstall",
+    "profile",
+    "plugins",
+    "acp",
 ];
 /// `_WRAPPER_READ_LIMIT`.
 const READ_LIMIT: usize = 8192;
@@ -178,7 +200,10 @@ pub fn create_wrapper_script(alias: &str, target: Option<&str>) -> Result<Option
         let exe = which("hermes")
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "hermes".to_owned());
-        format!("#!/bin/sh\nexec {} -p {profile} \"$@\"\n", shell_quote(&exe))
+        format!(
+            "#!/bin/sh\nexec {} -p {profile} \"$@\"\n",
+            shell_quote(&exe)
+        )
     };
     let written = (|| -> std::io::Result<()> {
         let mut temporary = tempfile::NamedTempFile::new_in(&dir)?;
@@ -334,7 +359,11 @@ mod tests {
             check_alias_collision("Gateway").unwrap(),
             "'gateway' conflicts with a hermes subcommand"
         );
-        assert!(check_alias_collision("bad/name").unwrap().contains("Invalid alias name"));
+        assert!(
+            check_alias_collision("bad/name")
+                .unwrap()
+                .contains("Invalid alias name")
+        );
     }
 
     #[test]

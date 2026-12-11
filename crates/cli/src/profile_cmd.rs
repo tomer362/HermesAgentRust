@@ -155,7 +155,11 @@ pub struct CreateArgs {
 }
 
 pub fn create(profiles: &Profiles, selected: Option<&str>, args: CreateArgs) {
-    if args.clone_from.as_deref().is_some_and(|from| from.trim().is_empty()) {
+    if args
+        .clone_from
+        .as_deref()
+        .is_some_and(|from| from.trim().is_empty())
+    {
         die("Error: profile name cannot be empty", 1, false);
     }
     let clone_config = args.clone || args.clone_from.is_some();
@@ -164,9 +168,7 @@ pub fn create(profiles: &Profiles, selected: Option<&str>, args: CreateArgs) {
         let source_name = args.clone_from.clone();
         let dir = guard(profiles.select(source_name.as_deref().or(selected)));
         let label = source_name
-            .or_else(|| {
-                hermes_gateway::api_server::selected_profile_name(&dir)
-            })
+            .or_else(|| hermes_gateway::api_server::selected_profile_name(&dir))
             .unwrap_or_else(|| "default".to_owned());
         Some((dir, label))
     } else {
@@ -216,7 +218,10 @@ pub fn create(profiles: &Profiles, selected: Option<&str>, args: CreateArgs) {
     println!("  {name} gateway start      Start the messaging gateway");
     if cloned {
         println!("\n  Edit {}/.env for different API keys", path.display());
-        println!("  Edit {}/SOUL.md for different personality", path.display());
+        println!(
+            "  Edit {}/SOUL.md for different personality",
+            path.display()
+        );
     } else {
         println!("\n  \u{26a0} This profile has no API keys yet. Run '{name} setup' first,");
         println!("    or it will inherit keys from your shell environment.");
@@ -228,7 +233,11 @@ pub fn create(profiles: &Profiles, selected: Option<&str>, args: CreateArgs) {
 pub fn show(profiles: &Profiles, name: &str) {
     let dir = match profiles.show_details(name) {
         Ok(details) => details,
-        Err(_) => die(&format!("Error: Profile '{name}' does not exist."), 1, false),
+        Err(_) => die(
+            &format!("Error: Profile '{name}' does not exist."),
+            1,
+            false,
+        ),
     };
     let canon = dir.name.clone();
     let (model, provider) = read_model(&dir.path);
@@ -253,7 +262,7 @@ pub fn show(profiles: &Profiles, name: &str) {
     println!("Skills:  {}", crate::dump_cmd::skill_count(&dir.path));
     println!(
         ".env:    {}",
-        if dir.path.join(".env").exists() {
+        if dir.has_env {
             "exists"
         } else {
             "not configured"
@@ -261,7 +270,7 @@ pub fn show(profiles: &Profiles, name: &str) {
     );
     println!(
         "SOUL.md: {}",
-        if dir.path.join("SOUL.md").exists() {
+        if dir.has_soul {
             "exists"
         } else {
             "not configured"
@@ -280,7 +289,10 @@ pub fn show(profiles: &Profiles, name: &str) {
     if let Some(alias) = profile_alias::find_alias_for_profile(&canon)
         && let Ok(path) = profile_alias::wrapper_path(&alias)
     {
-        println!("Alias:   {alias} \u{2192} hermes -p {canon}  ({})", path.display());
+        println!(
+            "Alias:   {alias} \u{2192} hermes -p {canon}  ({})",
+            path.display()
+        );
     }
     println!();
 }
@@ -314,7 +326,11 @@ pub fn describe(profiles: &Profiles, args: DescribeArgs) {
         );
     }
     if text.is_some() && args.auto {
-        die("profile describe: --text is mutually exclusive with --auto", 2, true);
+        die(
+            "profile describe: --text is mutually exclusive with --auto",
+            2,
+            true,
+        );
     }
     if let Some(name) = args.name.as_deref()
         && text.is_none()
@@ -376,7 +392,9 @@ pub fn rename(profiles: &Profiles, old_name: &str, new_name: &str) {
             let _ = profile_alias::create_wrapper_script(&new_canon, None);
             println!("\u{2713} Alias updated: {new_canon}");
         }
-        Some(collision) => println!("\u{26a0} Cannot create alias '{new_canon}' \u{2014} {collision}"),
+        Some(collision) => {
+            println!("\u{26a0} Cannot create alias '{new_canon}' \u{2014} {collision}")
+        }
     }
     if profiles.retarget_active(&old_canon, &new_canon) {
         println!("\u{2713} Active profile updated: {new_canon}");
@@ -473,13 +491,10 @@ pub fn delete(profiles: &Profiles, name: &str, yes: bool) {
     println!("\nProfile '{canon}' deleted.");
 }
 
-pub fn alias(
-    profiles: &Profiles,
-    name: &str,
-    alias_name: Option<&str>,
-    remove: bool,
-) {
-    let outcome = profile_alias::run(name, alias_name, remove, |profile| exists(profiles, profile));
+pub fn alias(profiles: &Profiles, name: &str, alias_name: Option<&str>, remove: bool) {
+    let outcome = profile_alias::run(name, alias_name, remove, |profile| {
+        exists(profiles, profile)
+    });
     match outcome {
         Ok(profile_alias::Outcome::Created(path)) => {
             println!("\u{2713} Alias created: {}", path.display());

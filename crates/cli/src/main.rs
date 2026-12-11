@@ -463,15 +463,11 @@ enum ProfileAction {
         description: Option<String>,
     },
     /// Set the sticky default profile.
-    Use {
-        name: String,
-    },
+    Use { name: String },
     /// List all profiles.
     List,
     /// Show profile details.
-    Show {
-        name: String,
-    },
+    Show { name: String },
     /// Delete a profile.
     Delete {
         profile_name: String,
@@ -506,14 +502,9 @@ enum ProfileAction {
         alias_name: Option<String>,
     },
     /// Rename a profile ('default': sets a display name; id unchanged).
-    Rename {
-        old_name: String,
-        new_name: String,
-    },
+    Rename { old_name: String, new_name: String },
     /// Show a profile's distribution manifest.
-    Info {
-        profile_name: String,
-    },
+    Info { profile_name: String },
 }
 
 #[derive(Subcommand)]
@@ -1001,10 +992,9 @@ async fn main() -> Result<()> {
                 ProfileAction::Rename { old_name, new_name } => {
                     profile_cmd::rename(&profiles, &old_name, &new_name)
                 }
-                ProfileAction::Info { profile_name } => profile_cmd::guard(profile_info::info(
-                    profiles.state_root(),
-                    &profile_name,
-                )),
+                ProfileAction::Info { profile_name } => {
+                    profile_cmd::guard(profile_info::info(profiles.state_root(), &profile_name))
+                }
             }
         }
         Action::Gateway => {

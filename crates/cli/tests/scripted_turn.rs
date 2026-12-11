@@ -435,8 +435,8 @@ fn isolates_profiles_and_resolves_explicit_pin_then_sticky_selection() {
         json!([{"reply": {"type": "text", "chunks": ["saved"]}}]),
     );
 
-    let output = run(root, &["profile", "create", " Work "]);
-    assert!(text(&output).trim().ends_with("work"));
+    let output = run(root, &["profile", "create", " Work ", "--no-alias"]);
+    assert!(text(&output).contains("created at") && text(&output).contains("work"));
     assert!(run(root, &["profile", "use", "work"]).status.success());
 
     let output = run(
@@ -480,7 +480,7 @@ fn isolates_profiles_and_resolves_explicit_pin_then_sticky_selection() {
     assert!(!stale.status.success());
     assert!(String::from_utf8_lossy(&stale.stderr).contains("profile gone is unavailable"));
     let listing = run(root, &["profile", "list"]);
-    assert!(text(&listing).contains("default (active)"));
+    assert!(text(&listing).contains("◆default"));
     assert!(
         !run(root, &["-p", "gone", "profile", "list"])
             .status

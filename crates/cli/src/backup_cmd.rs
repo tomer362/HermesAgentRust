@@ -136,7 +136,10 @@ fn stage(
     }
     if copied > 0 {
         // Upstream `_create_quick_snapshot_locked` manifest shape (backup.py:1311-1322).
-        let total: u64 = manifest.values().filter_map(serde_json::Value::as_u64).sum();
+        let total: u64 = manifest
+            .values()
+            .filter_map(serde_json::Value::as_u64)
+            .sum();
         let meta = json!({
             "id": id,
             "timestamp": timestamp,
