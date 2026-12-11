@@ -141,6 +141,13 @@ fn sudo_stdin_guard_and_user_deny_rules_block_before_the_bypass() {
     assert!(text.contains("verdict : user-deny"), "{text}");
     assert!(text.contains("rule    : git push *"), "{text}");
 
+    // the executable projection folds the basename and quote removal
+    let projected = cli(
+        &state,
+        &["approvals", "test", "--", "/usr/bin/git", "\"push\"", "x"],
+    );
+    assert_eq!(projected.status.code(), Some(3), "{}", stdout(&projected));
+
     // even an isolated container backend honours approvals.deny
     let container = cli(
         &state,
@@ -156,4 +163,16 @@ fn sudo_stdin_guard_and_user_deny_rules_block_before_the_bypass() {
         ],
     );
     assert_eq!(container.status.code(), Some(3));
+}
+
+#[test]
+fn the_pattern_key_is_printed_as_a_python_repr() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    seed(&state, "{}\n");
+    let text = stdout(&cli(&state, &["approvals", "test", "--", "sudo", "-s"]));
+    assert!(
+        text.contains("(pattern key: 'sudo with privilege flag"),
+        "{text}"
+    );
 }

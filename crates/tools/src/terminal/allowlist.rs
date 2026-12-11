@@ -285,7 +285,7 @@ pub fn fnmatch(pattern: &str, text: &str) -> bool {
 }
 
 /// Python `shlex.split(..., posix=True)`; `None` where shlex raises `ValueError`.
-fn shlex_split(text: &str) -> Option<Vec<String>> {
+pub fn shlex_split(text: &str) -> Option<Vec<String>> {
     let mut out = Vec::new();
     let mut current = String::new();
     let mut started = false;

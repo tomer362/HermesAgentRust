@@ -1,9 +1,12 @@
 //! `hermes approvals test` — dry-run the approval verdict for a command.
 //!
-//! Ports the guard slice of upstream `hermes_cli/approvals_cmd.py`: hardline blocklist,
-//! dangerous-pattern detection, the profile `command_allowlist`, and `approvals.mode: off` /
-//! `HERMES_YOLO_MODE` bypass. User deny rules, the normalized-command trace and env-type
-//! isolation remain gaps.
+//! Ports upstream `hermes_cli/approvals_test.py::evaluate_command`: the container-skip gate,
+//! hardline blocklist, sudo-stdin guard, `approvals.deny` rules (with the executable
+//! projections), the yolo / `approvals.mode: off` bypass (including a profile `.env`
+//! `HERMES_YOLO_MODE`), the permanent `command_allowlist` and dangerous-pattern detection,
+//! with upstream's verdicts, exit codes and text/JSON layout. Gaps: the parser-budget
+//! "scan incomplete" verdict, the full sudo command-position walk and upstream's heredoc / eval
+//! handling in the deny projections.
 
 use std::path::Path;
 
@@ -24,6 +27,55 @@ fn skips_container_guards(env_type: &str) -> bool {
     matches!(env_type, "docker" | "modal" | "daytona" | "vercel_sandbox")
 }
 
+/// Python `repr(str)`.
+fn py_repr(text: &str) -> String {
+    let quote = if text.contains('\'') && !text.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut out = String::from(quote);
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
+}
+
+/// Executable projections for `approvals.deny` (upstream `_deny_projection_variants`), over
+/// each simple command: the executable basename folded, quote removal as the shell performs
+/// it, unquoted whitespace collapsed (`/usr/bin/git "status"` meets a `git status` rule).
+/// Upstream's heredoc masking, nested `eval` payloads and work cap are not reproduced.
+fn deny_projection_variants(command: &str) -> Vec<String> {
+    let mut variants = Vec::new();
+    for segment in command.split([';', '&', '|', '\n']) {
+        let Some(words) = allowlist::shlex_split(segment) else {
+            continue;
+        };
+        let Some((first, rest)) = words.split_first() else {
+            continue;
+        };
+        let base = first.rsplit(['/', '\\']).next().unwrap_or(first);
+        let mut projected = vec![base.to_owned()];
+        projected.extend(rest.iter().cloned());
+        let variant = projected.join(" ");
+        if !variants.contains(&variant) {
+            variants.push(variant);
+        }
+    }
+    variants
+}
+
 /// Upstream `_match_user_deny_rule`: the first `approvals.deny` glob matching any detection
 /// variant (case-insensitive).
 fn user_deny_rule(source: &str, variants: &[String]) -> Option<String> {
@@ -38,7 +90,8 @@ fn user_deny_rule(source: &str, variants: &[String]) -> Option<String> {
         .filter(|pattern| !pattern.is_empty())
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    for variant in variants {
+    let projections = deny_projection_variants(variants.first().map_or("", String::as_str));
+    for variant in variants.iter().chain(projections.iter()) {
         let candidate = variant.to_lowercase();
         let candidate = candidate.trim();
         for pattern in &globs {
@@ -211,7 +264,8 @@ pub fn test(root: &Path, command: &str, env_type: &str, json_output: bool) -> Re
                 "ask-approval",
                 Some(description.clone()),
                 format!(
-                    "matches a dangerous-command pattern; the runtime would raise an interactive approval prompt (pattern key: {description:?})"
+                    "matches a dangerous-command pattern; the runtime would raise an interactive approval prompt (pattern key: {})",
+                    py_repr(description)
                 ),
             ),
             None => (
