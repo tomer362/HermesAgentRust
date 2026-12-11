@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use saphyr::{Scalar, Yaml, YamlLoader};
+use saphyr_parser::Parser;
 use hermes_config::document as doc;
 use hermes_tools::profile_config::read_config;
 use serde_json::{Value, json};
@@ -29,7 +31,67 @@ struct Preset {
 struct MoaConfig {
     default_preset: String,
     active_preset: String,
+    /// Preset names in config order (Python dicts keep insertion order).
+    order: Vec<String>,
     presets: BTreeMap<String, Preset>,
+}
+
+/// Names under `moa.presets` in the order the YAML file lists them; `serde_json` maps are sorted,
+/// so the order is read from the document itself.
+fn preset_order(source: &str) -> Vec<String> {
+    let mut loader = YamlLoader::<Yaml<'_>>::default();
+    loader.early_parse(false);
+    loader.alias_limit(1024);
+    if Parser::new_from_str(source)
+        .load(&mut loader, true)
+        .is_err()
+        || loader.error().is_some()
+    {
+        return Vec::new();
+    }
+    let documents = loader.into_documents();
+    let Some(moa) = documents.first().and_then(|document| child(document, "moa")) else {
+        return Vec::new();
+    };
+    let Some(presets) = child(moa, "presets") else {
+        return Vec::new();
+    };
+    presets
+        .as_mapping()
+        .map(|map| {
+            map.iter()
+                .filter_map(|(key, _)| yaml_text(key).map(|name| name.trim().to_owned()))
+                .filter(|name| !name.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn yaml_text<'a>(value: &'a Yaml<'_>) -> Option<&'a str> {
+    match value {
+        Yaml::Representation(text, _, _) => Some(text.as_ref()),
+        Yaml::Value(Scalar::String(text)) => Some(text.as_ref()),
+        _ => None,
+    }
+}
+
+fn child<'a, 'input>(node: &'a Yaml<'input>, name: &str) -> Option<&'a Yaml<'input>> {
+    node.as_mapping()?
+        .iter()
+        .find_map(|(key, value)| (yaml_text(key).map(str::trim) == Some(name)).then_some(value))
+}
+
+/// `names` ordered by `order`, unknown names (e.g. defaults) after, as a stable list.
+fn ordered(order: &[String], names: impl Iterator<Item = String>) -> Vec<String> {
+    let mut rest = names.collect::<Vec<_>>();
+    let mut out = Vec::new();
+    for name in order {
+        if let Some(position) = rest.iter().position(|candidate| candidate == name) {
+            out.push(rest.remove(position));
+        }
+    }
+    out.extend(rest);
+    out
 }
 
 fn slot(value: &Value) -> Option<Slot> {
@@ -93,13 +155,14 @@ fn load(root: &Path) -> Result<MoaConfig> {
         };
         presets.insert("default".to_owned(), fallback);
     }
+    let order = ordered(&preset_order(&source), presets.keys().cloned());
     let default_preset = moa
         .get("default_preset")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|name| presets.contains_key(*name))
         .map(str::to_owned)
-        .unwrap_or_else(|| presets.keys().next().cloned().unwrap_or_default());
+        .unwrap_or_else(|| order.first().cloned().unwrap_or_default());
     let active_preset = moa
         .get("active_preset")
         .and_then(Value::as_str)
@@ -108,6 +171,7 @@ fn load(root: &Path) -> Result<MoaConfig> {
         .unwrap_or_default()
         .to_owned();
     Ok(MoaConfig {
+        order,
         default_preset,
         active_preset,
         presets,
@@ -157,7 +221,8 @@ pub fn list(root: &Path) -> Result<()> {
             &config.active_preset
         }
     );
-    for (name, preset) in &config.presets {
+    for name in &config.order {
+        let preset = &config.presets[name];
         println!(
             "\n{} {name}",
             if *name == config.default_preset {
@@ -196,6 +261,10 @@ pub fn delete(root: &Path, name: &str) -> Result<()> {
         .unwrap_or_default();
     // An explicit user preset map is authoritative (upstream `apply_user_moa_presets`); an omitted
     // or empty one is seeded from the built-in defaults, as `normalize_moa_config` does.
+    let explicit = moa
+        .get("presets")
+        .and_then(Value::as_object)
+        .is_some_and(|presets| !presets.is_empty());
     let mut presets = moa
         .get("presets")
         .and_then(Value::as_object)
@@ -216,20 +285,31 @@ pub fn delete(root: &Path, name: &str) -> Result<()> {
         bail!("Cannot delete the only MoA preset");
     }
     presets.remove(name);
-    let mut updated = doc::set_text(
-        &source,
-        "moa.presets",
-        &Value::Object(presets.clone()),
-        false,
-    )
-    .context("write moa.presets")?;
+    // Remove just the one entry so the remaining presets keep their order and formatting.
+    let mut updated = if explicit {
+        doc::unset_text(&source, &format!("moa.presets.{}", name.replace('.', "\\.")))?
+            .unwrap_or_else(|| source.clone())
+    } else {
+        doc::set_text(
+            &source,
+            "moa.presets",
+            &Value::Object(presets.clone()),
+            false,
+        )
+        .context("write moa.presets")?
+    };
     let default = moa
         .get("default_preset")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|name| presets.contains_key(*name))
         .map(str::to_owned)
-        .unwrap_or_else(|| presets.keys().next().cloned().unwrap_or_default());
+        .unwrap_or_else(|| {
+            ordered(&preset_order(&source), presets.keys().cloned())
+                .first()
+                .cloned()
+                .unwrap_or_default()
+        });
     updated = doc::set_text(
         &updated,
         "moa.default_preset",

@@ -147,3 +147,24 @@ fn delete_preserves_other_preset_settings() {
         "one"
     );
 }
+
+#[test]
+fn presets_keep_config_order_and_delete_keeps_the_rest_in_place() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile = seed(
+        &state,
+        "moa:\n  default_preset: zeta\n  presets:\n    zeta:\n      reference_models:\n        - provider: a\n          model: one\n      aggregator:\n        provider: a\n        model: two\n    alpha:\n      reference_models:\n        - provider: a\n          model: three\n      aggregator:\n        provider: a\n        model: four\n    mid:\n      reference_models:\n        - provider: a\n          model: five\n      aggregator:\n        provider: a\n        model: six\n",
+    );
+    let listed = stdout(&cli(&state, &["moa", "list"]));
+    let zeta = listed.find("* zeta").unwrap();
+    let alpha = listed.find("  alpha").unwrap();
+    let mid = listed.find("  mid").unwrap();
+    assert!(zeta < alpha && alpha < mid, "{listed}");
+
+    let deleted = cli(&state, &["moa", "delete", "zeta"]);
+    assert!(deleted.status.success(), "{}", stderr(&deleted));
+    let text = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+    assert!(text.find("alpha:").unwrap() < text.find("mid:").unwrap(), "{text}");
+    assert_eq!(config(&profile)["moa"]["default_preset"], "alpha");
+}
