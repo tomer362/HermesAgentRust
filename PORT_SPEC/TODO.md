@@ -248,8 +248,7 @@ upstream tool, command, route and key with its port status.
   - [x] Port `hermes dump` setup summaries: version/OS/profile/home, model and provider, effective
     terminal backend, API-key presence with optional redacted prefixes, toolsets, MCP servers,
     memory provider, platforms, cron and skill counts, and user config overrides.
-  - [ ] Port dump's gateway process status, git provenance, credential-pool key detection,
-    shell-versus-`.env` key warnings, and platform/plugin discovery.
+  - [ ] Port dump's git provenance and plugin versions/sources.
   - [x] Port `hermes completion bash|zsh|fish`: walk the live clap parser and print the
     upstream-style script, including top-level commands, subcommands and flags, and
     profile-name completion after `-p`/`--profile` and for profile actions that take a name.
@@ -261,13 +260,20 @@ upstream tool, command, route and key with its port status.
     backup and snapshot restore remain open.
   - [x] Port `hermes status`: the one-screen summary (model, provider, authenticated providers,
     gateway, platforms, jobs) and the environment, terminal, API-key, platform, cron and session
-    sections; `--full`/`--deep` print every ported section. Gateway process liveness, auth
-    providers and deep probes remain open.
+    sections; `--full`/`--deep` print every ported section. The Nous tool gateway, platform
+    connection probes and deep connectivity probes remain open.
   - [x] Port `hermes logs`: list profile log files with sizes and ages; tail the last N lines
     (chunked reads for files over 1 MiB) with level, session, `--since` and component filters,
-    carrying the verdict of unstamped continuation lines; live `--follow`. The Rust port does
-    not write these logs yet, and the root-home update/handoff logs are read from the selected
-    profile.
+    carrying the verdict of unstamped continuation lines; live `--follow`. Chat and cron turns
+    append `agent.log` with size rotation; the gateway.log writer (gateway feature) and the
+    root-home update/handoff logs (read from the selected profile) remain open.
+  - [x] Port the diagnostics commands: `doctor` (`--fix`, `--ack`, `--live` probes, model/provider/
+    auxiliary credential validation, advisories, OAuth rows, linger), `debug share|delete` (public
+    summary upload, `--nous`, pending sweep), `gateway status|start|restart|stop`, `monitoring
+    status`, `prompt-size --platform`, and `sessions refresh-prompts` with persistent epochs
+    (evidence in `parity.md` "Diagnostics commands").
+  - [ ] Diagnostics gaps: OTLP exporter for gateway monitoring, browser live probe, s6/Windows
+    supervision checks and `gateway install/uninstall/setup` (service management).
   - [x] Resolve credentials and env through the selected profile `.env` (python-dotenv syntax, `.env` beats process env, launch-only keys, profile isolation, no process-env mutation) for all three provider adapters, Firecrawl, the gateway API settings and yolo mode.
   - [ ] Credential gaps: `${VAR}` interpolation, project `.env`, `.op.env`/external secret sources, managed `.env`, credentials in `config.yaml`, remaining raw env reads (terminal timeout, proxies, skills platform).
   - [x] Preserve session parent IDs and timestamps in atomic imports.

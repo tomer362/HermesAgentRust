@@ -43,7 +43,7 @@ fn reports_running_when_the_health_endpoint_answers() {
     );
     assert!(
         stdout(&output).contains(&format!(
-            "Gateway: running at http://127.0.0.1:{port}/health"
+            "Gateway is running (running at http://127.0.0.1:{port}/health)"
         )),
         "{}",
         stdout(&output)
@@ -65,7 +65,7 @@ fn reports_not_running_when_nothing_listens() {
     assert!(output.status.success());
     assert!(
         stdout(&output).contains(&format!(
-            "Gateway: not running at http://127.0.0.1:{port}/health"
+            "Gateway is not running (not running at http://127.0.0.1:{port}/health)"
         )),
         "{}",
         stdout(&output)
@@ -195,7 +195,7 @@ fn stop_terminates_a_live_pid_file_gateway() {
         String::from_utf8_lossy(&status.stderr)
     );
     assert!(
-        stdout(&status).contains(&format!("Gateway: running (pid {pid})")),
+        stdout(&status).contains(&format!("Gateway is running (PID: {pid})")),
         "{}",
         stdout(&status)
     );
@@ -292,7 +292,7 @@ fn start_spawns_a_detached_gateway_and_restart_replaces_it() {
     let status = run_cli(&state, &["gateway", "status"]);
     assert!(status.status.success());
     assert!(
-        stdout(&status).contains("Gateway: running (pid "),
+        stdout(&status).contains("Gateway is running (PID: "),
         "{}",
         stdout(&status)
     );
@@ -316,4 +316,25 @@ fn start_spawns_a_detached_gateway_and_restart_replaces_it() {
         String::from_utf8_lossy(&stopped.stderr)
     );
     assert!(!profile.join("gateway.pid").exists());
+}
+
+#[test]
+fn deep_status_appends_the_recent_gateway_log_lines() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile = seed_profile(&state);
+    std::fs::create_dir_all(profile.join("logs")).unwrap();
+    std::fs::write(
+        profile.join("logs/gateway.log"),
+        "first line\nsecond line\n",
+    )
+    .unwrap();
+
+    let plain = stdout(&run_cli(&state, &["gateway", "status"]));
+    assert!(!plain.contains("Recent logs:"), "{plain}");
+    let deep = stdout(&run_cli(&state, &["gateway", "status", "--deep", "-l"]));
+    assert!(
+        deep.contains("Recent logs:\nfirst line\nsecond line"),
+        "{deep}"
+    );
 }

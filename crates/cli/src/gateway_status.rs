@@ -39,8 +39,40 @@ pub async fn probe(root: &Path) -> String {
     }
 }
 
-pub async fn status(root: &Path) -> Result<()> {
-    println!("Gateway: {}", probe(root).await);
+/// `hermes gateway status`, worded as upstream's no-service branch (`gateway.py::_cmd_status`).
+/// `deep` appends the recent gateway log lines, the analog of upstream's journal tail for an
+/// installed service. `full` has nothing to widen here: this output is never truncated.
+pub async fn status(root: &Path, deep: bool, _full: bool) -> Result<()> {
+    let state = probe(root).await;
+    if let Some(pid) = hermes_config::gateway_pid::read(root)
+        .filter(hermes_config::gateway_pid::alive)
+        .map(|pid| pid.pid)
+    {
+        println!("\u{2713} Gateway is running (PID: {pid})");
+        println!("  (Running manually, not as a system service)");
+    } else if state.starts_with("running") || state.starts_with("responding") {
+        println!("\u{2713} Gateway is running ({state})");
+    } else {
+        println!("\u{2717} Gateway is not running ({state})");
+        println!();
+        println!("To start:");
+        println!("  hermes gateway run      # Run in foreground");
+    }
+    if deep {
+        println!();
+        println!("Recent logs:");
+        for name in ["gateway.log", "gateway.stdout.log"] {
+            let path = root.join("logs").join(name);
+            if let Ok(bytes) = std::fs::read(&path) {
+                let text = String::from_utf8_lossy(&bytes);
+                let lines: Vec<&str> = text.lines().collect();
+                for line in &lines[lines.len().saturating_sub(20)..] {
+                    println!("{line}");
+                }
+                break;
+            }
+        }
+    }
     Ok(())
 }
 

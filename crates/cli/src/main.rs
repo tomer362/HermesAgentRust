@@ -10,6 +10,7 @@ mod cron_run;
 mod cron_tick;
 mod debug_cmd;
 mod doctor_cmd;
+mod doctor_live;
 mod dump_cmd;
 mod gateway_status;
 mod interactive;
@@ -142,7 +143,8 @@ enum Action {
         /// Attempt to fix issues automatically.
         #[arg(long)]
         fix: bool,
-        /// Opt-in live health probe per configured tool backend (probes are not ported).
+        /// Opt-in: run one bounded, read-only real-call health probe per configured tool backend
+        /// (Firecrawl/FAL/browser/MCP/TTS/STT) after the static checks. Makes real network calls.
         #[arg(long)]
         live: bool,
         /// Acknowledge a security advisory by ID and exit. After ack, the advisory will no
@@ -992,7 +994,9 @@ async fn main() -> Result<()> {
         Action::Gateway { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
             match action {
-                Some(GatewayAction::Status { .. }) => gateway_status::status(&root).await?,
+                Some(GatewayAction::Status { deep, full }) => {
+                    gateway_status::status(&root, deep, full).await?
+                }
                 Some(GatewayAction::Start) => {
                     let code = gateway_status::start(
                         profiles.state_root(),
@@ -1027,12 +1031,7 @@ async fn main() -> Result<()> {
         }
         Action::Doctor { fix, live, ack } => {
             let root = profiles.select(cli.profile.as_deref())?;
-            if live && ack.is_none() {
-                println!(
-                    "--live: real-call backend probes are not ported; running static checks only."
-                );
-            }
-            if !doctor_cmd::run(&root, fix, ack.as_deref())? {
+            if !doctor_cmd::run(&root, fix, live, ack.as_deref()).await? {
                 std::process::exit(1);
             }
         }

@@ -108,11 +108,11 @@ cli:curator	cli_subcommand	hermes_cli/subcommands/curator.py	none		upstream herm
 cli:dashboard	cli_subcommand	hermes_cli/subcommands/dashboard.py	none		upstream hermes_cli/subcommands/dashboard.py; needs web client + gateway
 cli:dashboard password	cli_subcommand	hermes_cli/subcommands/dashboard.py	none		upstream hermes_cli/subcommands/dashboard.py; needs web client + gateway
 cli:dashboard register	cli_subcommand	hermes_cli/subcommands/dashboard.py	none		upstream hermes_cli/subcommands/dashboard.py; needs web client + gateway
-cli:debug	cli_subcommand	hermes_cli/subcommands/debug.py	partial	crates/cli/src/debug_cmd.rs	share --local prints the dump and redacted log tails; upload and delete remain open
-cli:debug delete	cli_subcommand	hermes_cli/subcommands/debug.py	partial	crates/cli/src/debug_cmd.rs	explicitly refused until paste uploads are ported
-cli:debug share	cli_subcommand	hermes_cli/subcommands/debug.py	partial	crates/cli/src/debug_cmd.rs	local report with dump and redacted log tails; paste/Nous upload remains open
+cli:debug	cli_subcommand	hermes_cli/subcommands/debug.py	partial	crates/cli/src/debug_cmd.rs	share (--local, public summary upload with dpaste fallback, --nous) and delete with pending-paste sweep; overridable endpoints
+cli:debug delete	cli_subcommand	hermes_cli/subcommands/debug.py	partial	crates/cli/src/debug_cmd.rs	deletes paste.rs pastes; explains dpaste and foreign URLs
+cli:debug share	cli_subcommand	hermes_cli/subcommands/debug.py	partial	crates/cli/src/debug_cmd.rs	local report, public-summary paste upload (--expire, --yes), --nous gzip upload; summary labels use a fixed allowlist
 cli:desktop	cli_subcommand	hermes_cli/subcommands/gui.py	none		upstream hermes_cli/subcommands/gui.py; needs desktop client
-cli:doctor	cli_subcommand	hermes_cli/subcommands/doctor.py	partial	crates/cli/src/doctor_cmd.rs; crates/config/src/gateway_pid.rs	config/.env, terminal, directory/SOUL, stores, skills, profiles, keys/auth, model/auxiliary credentials, --fix migrations/seed/scalar-model coercion, --ack, external tools, retired models/session_reset, gateway/ESTOP, MCP security and toolsets; advisories/OAuth/supervision remain open
+cli:doctor	cli_subcommand	hermes_cli/subcommands/doctor.py	partial	crates/cli/src/doctor_cmd.rs; crates/cli/src/doctor_live.rs; crates/config/src/gateway_pid.rs	checks, --fix, --ack, --live probes (Firecrawl/FAL/MCP/TTS/STT), advisories, OAuth rows, linger; browser probe, s6/Windows supervision and connectivity probes open
 cli:dump	cli_subcommand	hermes_cli/subcommands/dump.py	partial	crates/cli/src/dump_cmd.rs; crates/cli/src/gateway_status.rs	setup summary with version, env/pool keys, shell-only warnings, gateway port state, env/config platforms and enabled/installed plugins; plugin versions/sources remain open
 cli:egress	cli_subcommand	hermes_cli/subcommands/egress.py	none		upstream hermes_cli/subcommands/egress.py; needs exec crate egress policy
 cli:fallback	cli_subcommand	hermes_cli/subcommands/fallback.py	none		upstream hermes_cli/subcommands/fallback.py; needs providers fallback chains
@@ -133,7 +133,7 @@ cli:gateway restart	cli_subcommand	hermes_cli/subcommands/gateway.py	partial	cra
 cli:gateway run	cli_subcommand	hermes_cli/subcommands/gateway.py	partial	crates/cli/src/main.rs; crates/gateway/src/serve.rs; crates/config/src/gateway_pid.rs	foreground serve (API server and messaging platforms) with pid-file lifecycle; detached start/restart wrap it
 cli:gateway setup	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
 cli:gateway start	cli_subcommand	hermes_cli/subcommands/gateway.py	partial	crates/cli/src/gateway_status.rs; crates/config/src/gateway_pid.rs	detached `gateway run` child waits for its fingerprinted pid file; service install open
-cli:gateway status	cli_subcommand	hermes_cli/subcommands/gateway.py	partial	crates/cli/src/gateway_status.rs; crates/config/src/gateway_pid.rs	live pid-file check then configured /health probe; lock scans and multiplexer topology remain open
+cli:gateway status	cli_subcommand	hermes_cli/subcommands/gateway.py	partial	crates/cli/src/gateway_status.rs; crates/config/src/gateway_pid.rs	upstream no-service wording, fingerprinted pid-file liveness, --deep log tail, --full accepted; lock scans and topology open
 cli:gateway stop	cli_subcommand	hermes_cli/subcommands/gateway.py	partial	crates/cli/src/gateway_status.rs; crates/config/src/gateway_pid.rs	pid-file stop refusing a reused pid (start-time fingerprint); service stop open
 cli:gateway tickets	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
 cli:gateway uninstall	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
@@ -172,8 +172,8 @@ cli:moa configure	cli_subcommand	hermes_cli/subcommands/moa.py	none		upstream he
 cli:moa delete	cli_subcommand	hermes_cli/subcommands/moa.py	none		upstream hermes_cli/subcommands/moa.py; needs agent runtime/CLI infra
 cli:moa list	cli_subcommand	hermes_cli/subcommands/moa.py	none		upstream hermes_cli/subcommands/moa.py; needs agent runtime/CLI infra
 cli:model	cli_subcommand	hermes_cli/subcommands/model.py	none		upstream hermes_cli/subcommands/model.py; needs providers registry/catalog
-cli:monitoring	cli_subcommand	hermes_cli/subcommands/monitoring.py	partial	crates/cli/src/monitoring_cmd.rs	status reads monitoring.* export switches/endpoint and scope; the OTLP exporter remains open
-cli:monitoring status	cli_subcommand	hermes_cli/subcommands/monitoring.py	partial	crates/cli/src/monitoring_cmd.rs	health-export switches, intervals, OTLP endpoint and content-safety scope; live exporter remains open
+cli:monitoring	cli_subcommand	hermes_cli/subcommands/monitoring.py	partial	crates/cli/src/monitoring_cmd.rs	config posture only, as upstream cmd_monitoring; the OTLP exporter lives in the gateway and is not ported
+cli:monitoring status	cli_subcommand	hermes_cli/subcommands/monitoring.py	partial	crates/cli/src/monitoring_cmd.rs	config posture only, as upstream cmd_monitoring; the OTLP exporter lives in the gateway and is not ported
 cli:pairing	cli_subcommand	hermes_cli/subcommands/pairing.py	partial	crates/cli/src/pairing_cmd.rs; crates/gateway/src/pairing.rs	upstream hermes_cli/subcommands/pairing.py; no cross-process lock or allowlist mirroring
 cli:pairing approve	cli_subcommand	hermes_cli/subcommands/pairing.py	partial	crates/cli/src/pairing_cmd.rs; crates/gateway/src/pairing.rs	upstream hermes_cli/subcommands/pairing.py; no cross-process lock or allowlist mirroring
 cli:pairing clear-pending	cli_subcommand	hermes_cli/subcommands/pairing.py	partial	crates/cli/src/pairing_cmd.rs; crates/gateway/src/pairing.rs	upstream hermes_cli/subcommands/pairing.py; no cross-process lock or allowlist mirroring
@@ -229,7 +229,7 @@ cli:proxy	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes
 cli:proxy providers	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
 cli:proxy start	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
 cli:proxy status	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
-cli:sessions refresh-prompts	cli_subcommand	hermes_cli/subcommands/sessions.py	partial	crates/cli/src/refresh_prompts.rs; crates/sqlite/src/lib.rs	resolves one/all sessions, counts and clears stored prompts, reports scope/count/epoch; restart-surviving epoch, lineage tip and per-turn consumption remain open
+cli:sessions refresh-prompts	cli_subcommand	hermes_cli/subcommands/sessions.py	partial	crates/cli/src/refresh_prompts.rs; crates/sqlite/src/prompt_refresh.rs; crates/gateway/src/session_prompt.rs	state_meta epochs (profile-wide or per session via compression tip) adopted on the next turn; survives restarts
 cli:rename	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
 cli:resume	cli_subcommand	hermes_cli/subcommands/pause.py	none		upstream hermes_cli/subcommands/pause.py; needs agent runtime/CLI infra
 cli:screen	cli_subcommand	hermes_cli/subcommands/computer_use_screen.py	none		upstream hermes_cli/subcommands/computer_use_screen.py; needs computer-use backend

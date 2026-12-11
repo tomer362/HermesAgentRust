@@ -162,7 +162,7 @@ fn xai_retirement_refs(config: &serde_json::Value) -> Vec<(String, String, Strin
     issues
 }
 
-pub fn run(root: &Path, fix: bool, ack: Option<&str>) -> Result<bool> {
+pub async fn run(root: &Path, fix: bool, live: bool, ack: Option<&str>) -> Result<bool> {
     if let Some(ack) = ack {
         return acknowledge(root, ack);
     }
@@ -174,6 +174,12 @@ pub fn run(root: &Path, fix: bool, ack: Option<&str>) -> Result<bool> {
     let config_path = root.join("config.yaml");
     let config_missing = !config_path.is_file();
     let source = read_config(root).unwrap_or_default();
+
+    println!();
+    println!("◆ Security Advisories");
+    // The catalog's compromised packages are Python (PyPI) distributions; a Rust binary cannot
+    // have one installed, so no advisory can be active here.
+    findings.ok("No active security advisories");
 
     println!();
     println!("◆ Configuration Files");
@@ -454,6 +460,35 @@ pub fn run(root: &Path, fix: bool, ack: Option<&str>) -> Result<bool> {
     println!();
     println!("◆ Auth Providers");
     let store = auth_store(root);
+    let oauth_logged_in = |name: &str| {
+        store.as_ref().is_some_and(|store| {
+            store
+                .pointer(&format!("/providers/{name}/logged_in"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+                || store
+                    .pointer(&format!("/credential_pool/{name}"))
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|entries| !entries.is_empty())
+        })
+    };
+    for (label, key) in [
+        ("Nous Portal auth", "nous"),
+        ("OpenAI Codex auth", "openai-codex"),
+        ("MiniMax OAuth", "minimax-oauth"),
+        ("xAI OAuth", "xai-oauth"),
+    ] {
+        if oauth_logged_in(key) {
+            findings.ok(&format!("{label} (logged in)"));
+        } else {
+            findings.warn(&format!("{label} (not logged in)"));
+            if key == "openai-codex" && !on_path("codex") {
+                findings.info(
+                    "codex CLI not installed (optional \u{2014} only required to import tokens from an existing Codex CLI login)",
+                );
+            }
+        }
+    }
     let mut providers = store
         .as_ref()
         .and_then(|store| store.get("providers"))
@@ -607,6 +642,7 @@ pub fn run(root: &Path, fix: bool, ack: Option<&str>) -> Result<bool> {
 
     println!();
     println!("◆ Gateway");
+    check_gateway_linger(&mut findings);
     if let Some(reply) = hermes_config::estop::paused_reply(root) {
         findings.warn(&reply);
     } else if let Some(pid) = hermes_config::gateway_pid::read(root)
@@ -646,6 +682,10 @@ pub fn run(root: &Path, fix: bool, ack: Option<&str>) -> Result<bool> {
         std::env::consts::ARCH
     ));
     findings.info(&format!("profile: {}", root.display()));
+
+    if live {
+        crate::doctor_live::run(root, &mut findings.issues).await;
+    }
 
     println!();
     println!("{}", "─".repeat(60));
@@ -859,4 +899,49 @@ fn auth_store(root: &Path) -> Option<serde_json::Value> {
     fs::read_to_string(root.join("auth.json"))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
+}
+
+fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
+}
+
+/// Upstream `_check_gateway_service_linger`: warn when a systemd user gateway service would stop
+/// at logout. Only runs when a `hermes-gateway*.service` user unit exists (Linux).
+fn check_gateway_linger(findings: &mut Findings) {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let unit_dir = home.join(".config/systemd/user");
+    let has_unit = fs::read_dir(&unit_dir).is_ok_and(|entries| {
+        entries.filter_map(Result::ok).any(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with("hermes-gateway") && name.ends_with(".service")
+        })
+    });
+    if !has_unit {
+        return;
+    }
+    let user = std::env::var("USER").unwrap_or_default();
+    let output = std::process::Command::new("loginctl")
+        .args(["show-user", &user, "-p", "Linger"])
+        .output();
+    match output {
+        Ok(output) if output.status.success() => {
+            if String::from_utf8_lossy(&output.stdout).contains("Linger=yes") {
+                findings.ok("Systemd linger enabled (gateway service survives logout)");
+            } else {
+                findings.warn("Systemd linger disabled (gateway may stop after logout)");
+                findings.info("Run: sudo loginctl enable-linger $USER");
+                findings.issues.push(
+                    "Enable linger for the gateway user service: sudo loginctl enable-linger $USER"
+                        .to_owned(),
+                );
+            }
+        }
+        _ => findings.warn("Could not verify systemd linger (loginctl unavailable)"),
+    }
 }

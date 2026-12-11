@@ -626,3 +626,124 @@ fn validates_model_provider_credentials_and_coerces_scalar_model() {
     assert_eq!(config["model"]["default"], "safe-model");
     assert_eq!(config["model"]["provider"], "openrouter");
 }
+
+fn loopback() -> String {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            sender
+                .send(format!("http://{}", listener.local_addr().unwrap()))
+                .unwrap();
+            let app = axum::Router::new().fallback(|request: axum::extract::Request| async move {
+                match request.uri().path() {
+                    "/firecrawl" => (axum::http::StatusCode::OK, String::new()),
+                    "/fal" => (axum::http::StatusCode::UNAUTHORIZED, String::new()),
+                    "/openai" => (axum::http::StatusCode::OK, String::new()),
+                    "/mcp" => {
+                        let body = axum::body::to_bytes(request.into_body(), usize::MAX)
+                            .await
+                            .unwrap();
+                        let text = String::from_utf8_lossy(&body);
+                        let reply = if text.contains("tools/list") {
+                            r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"a"},{"name":"b"}]}}"#
+                        } else if text.contains("initialize\"") {
+                            r#"{"jsonrpc":"2.0","id":1,"result":{}}"#
+                        } else {
+                            "{}"
+                        };
+                        (axum::http::StatusCode::OK, reply.to_owned())
+                    }
+                    _ => (axum::http::StatusCode::NOT_FOUND, String::new()),
+                }
+            });
+            axum::serve(listener, app).await.unwrap();
+        });
+    });
+    receiver.recv().unwrap()
+}
+
+#[test]
+fn live_probes_report_each_backend_and_fail_on_bad_credentials() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let base = loopback();
+    seed(
+        &state,
+        &format!(
+            "model:\n  default: safe-model\ntts:\n  provider: openai\nstt:\n  provider: groq\nmcp_servers:\n  demo:\n    url: {base}/mcp\n"
+        ),
+    );
+    let run = |live: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
+        command
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--profile")
+            .arg("coder")
+            .arg("doctor")
+            .env("FIRECRAWL_API_KEY", "fc-key")
+            .env("FAL_KEY", "fal-key")
+            .env("OPENAI_API_KEY", "oa-key")
+            .env_remove("GROQ_API_KEY")
+            .env(
+                "HERMES_DOCTOR_LIVE_FIRECRAWL_URL",
+                format!("{base}/firecrawl"),
+            )
+            .env("HERMES_DOCTOR_LIVE_FAL_URL", format!("{base}/fal"))
+            .env("HERMES_DOCTOR_LIVE_OPENAI_URL", format!("{base}/openai"));
+        if live {
+            command.arg("--live");
+        }
+        command.output().unwrap()
+    };
+
+    let quiet = stdout(&run(false));
+    assert!(!quiet.contains("Live Backend Probes"), "{quiet}");
+
+    let output = run(true);
+    let text = stdout(&output);
+    assert!(
+        text.contains("◆ Live Backend Probes (opt-in, real calls)"),
+        "{text}"
+    );
+    assert!(text.contains("✓ Firecrawl (HTTP 200)"), "{text}");
+    assert!(text.contains("✗ FAL (HTTP 401 — check FAL_KEY)"), "{text}");
+    assert!(
+        text.contains("→ Browser (not configured) — skipped"),
+        "{text}"
+    );
+    assert!(text.contains("✓ MCP: demo (2 tool(s))"), "{text}");
+    assert!(text.contains("✓ TTS (openai) (HTTP 200)"), "{text}");
+    assert!(
+        text.contains("⚠ STT (provider 'groq' configured but GROQ_API_KEY is not set)"),
+        "{text}"
+    );
+    assert!(text.contains("Live probe failed: FAL (HTTP 401"), "{text}");
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn doctor_reports_advisories_and_oauth_logins() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile = seed(&state, "model:\n  default: safe-model\n");
+    std::fs::write(
+        profile.join("auth.json"),
+        r#"{"providers": {"nous": {"logged_in": true}}}"#,
+    )
+    .unwrap();
+    let text = stdout(&cli(&state, &["doctor"]));
+    assert!(text.contains("◆ Security Advisories"), "{text}");
+    assert!(text.contains("✓ No active security advisories"), "{text}");
+    assert!(text.contains("✓ Nous Portal auth (logged in)"), "{text}");
+    assert!(
+        text.contains("⚠ OpenAI Codex auth (not logged in)"),
+        "{text}"
+    );
+    assert!(text.contains("⚠ xAI OAuth (not logged in)"), "{text}");
+}

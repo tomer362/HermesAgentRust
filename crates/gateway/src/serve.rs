@@ -81,7 +81,12 @@ pub async fn run(profile_name: Option<&str>, profile_root: PathBuf) -> Result<()
     let _ = hermes_config::gateway_pid::write(&profile_root, std::process::id());
     let pid_root = profile_root.clone();
     let result = run_serving(profile_name, profile_root).await;
-    hermes_config::gateway_pid::remove(&pid_root);
+    // Remove only our own record: a replacement gateway may already have written its own.
+    if hermes_config::gateway_pid::read(&pid_root)
+        .is_some_and(|record| record.pid == std::process::id())
+    {
+        hermes_config::gateway_pid::remove(&pid_root);
+    }
     result
 }
 
