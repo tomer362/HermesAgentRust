@@ -9,6 +9,7 @@ mod cron_list;
 mod cron_run;
 mod cron_tick;
 mod dump_cmd;
+mod insights_cmd;
 mod interactive;
 mod logs_cmd;
 mod mcp_list;
@@ -20,6 +21,7 @@ mod slash;
 mod slash_registry;
 mod status_cmd;
 mod tools_cmd;
+mod usage_cmd;
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -170,6 +172,24 @@ enum Action {
         /// Show redacted API key prefixes instead of just set/not set.
         #[arg(long)]
         show_keys: bool,
+    },
+    /// Show usage insights and analytics.
+    Insights {
+        /// Number of days to analyze (default: 30).
+        #[arg(long, default_value_t = 30, allow_negative_numbers = true)]
+        days: i64,
+        /// Filter by platform (cli, telegram, discord, etc.).
+        #[arg(long)]
+        source: Option<String>,
+    },
+    /// Show account rate-limit windows (the /usage block) without starting a session.
+    Usage {
+        /// Provider to query (default: the configured model provider).
+        #[arg(long)]
+        provider: Option<String>,
+        /// Print one JSON document instead of the human-readable block.
+        #[arg(long)]
+        json: bool,
     },
     /// Back up the profile's state files.
     Backup {
@@ -1013,6 +1033,17 @@ async fn main() -> Result<()> {
         Action::Dump { show_keys } => {
             let root = profiles.select(cli.profile.as_deref())?;
             dump_cmd::run(&root, show_keys)?;
+        }
+        Action::Insights { days, source } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            insights_cmd::run(&root, days, source).await?;
+        }
+        Action::Usage { provider, json } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            let code = usage_cmd::run(&root, provider.as_deref(), json).await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
         }
         Action::Completion { shell } => {
             println!("{}", completion::script(shell));

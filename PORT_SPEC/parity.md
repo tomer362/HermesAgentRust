@@ -2957,3 +2957,22 @@ Source: `agent/credential_pool.py`, `agent/credential_pool_selection.py`,
 - Record format, bare-int parsing, `O_EXCL` create and the "both start times known and differ" conflict rule follow `gateway/status.py` (`_build_pid_record`, `write_pid_file`, `_start_times_conflict`, `_read_json_file`).
 - Deviation: the conflict rule tolerates the 2 s drift of `START_TIME_DRIFT_TOLERANCE` (`status.py:452-463`) instead of exact equality, so a macOS boot-time adjustment cannot make a live gateway look dead; a recycled pid is never that close.
 - Deviation: on macOS/BSD the start time (centiseconds of `ps -o lstart=`, C locale) and zombie state come from `ps`, because the workspace forbids `unsafe_code` and so `proc_pidinfo`/`sysctl` FFI. Liveness uses `kill(pid, 0)` via rustix with `EPERM` counted as alive. Windows records no start time.
+
+## `hermes usage` and `hermes insights`
+
+- `hermes usage [--provider P] [--json]` is the upstream account view
+  (`hermes_cli/subcommands/usage.py:52`), not a local token report: provider is the flag,
+  then `model.provider`, then `HERMES_INFERENCE_PROVIDER`, else `auto`; fetchers exist for
+  `openai-codex`, `anthropic` and `openrouter` only (`agent/account_usage.py:632`), with no
+  alias resolution. Success prints the block (or `--json` document) and exits 0; no snapshot
+  prints one stderr line (`the fetch failed: HTTPStatusError: HTTP 401 Unauthorized`,
+  `the provider has no usage endpoint`, `no credential is configured for it`, or the
+  cooling-down text) with empty stdout and exit 1. Open: 401 refresh retries, Claude Code
+  Keychain/file login, plugin `fetch_account_usage` hooks, Nous credits, `/usage reset`.
+- `hermes insights [--days N] [--source S]` ports `InsightsEngine.generate` and
+  `format_terminal` (`agent/insights.py:98`, `:404`): every read filters on the session's
+  `started_at` (`persistence/sqlite/conversation/usage_analytics.py:41`), the per-model table
+  reconciles against the session aggregate (`agent/insights.py:289`), reasoning tokens stay
+  out of the totals, and a NULL `source` is `cli`. Open: the gateway formatter, pricing beyond
+  the bundled snapshot, and `tool_name` result reconciliation (the port's tool rows carry no
+  `tool_name`).

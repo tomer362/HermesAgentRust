@@ -21,7 +21,11 @@ pub use delivery_ledger::{
     ABANDONED_RETENTION_SECONDS, DeliveryLedgerRecord, DeliveryState, MAX_ATTEMPTS,
     STALE_AFTER_SECONDS, SqliteDeliveryLedger,
 };
-pub use insights::{InsightsModel, InsightsReport, InsightsSession, insights_report};
+pub use insights::{
+    InsightsActivity, InsightsModel, InsightsOverview, InsightsPlatform, InsightsReport,
+    InsightsSkill, InsightsSkills, InsightsTool, InsightsTopSession, day_label,
+    format_duration_compact, insights_report, thousands,
+};
 pub use run_idempotency::{Lookup, RETENTION_SECONDS, Reservation, RunRecord, SqliteRunStore};
 pub use session_search::{SessionSearchHit, search_sessions};
 pub use store_health::{
