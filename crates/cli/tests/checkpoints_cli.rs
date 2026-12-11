@@ -97,7 +97,10 @@ fn checkpoints_status_reports_projects_and_legacy_archives() {
     assert!(output.status.success(), "{}", stderr(&output));
     let text = stdout(&output);
     assert!(
-        text.contains(&format!("Checkpoint base: {}", base.canonicalize().unwrap().display())),
+        text.contains(&format!(
+            "Checkpoint base: {}",
+            base.canonicalize().unwrap().display()
+        )),
         "{text}"
     );
     assert!(text.contains("Projects:        2"), "{text}");
@@ -126,7 +129,11 @@ fn checkpoints_clear_legacy_and_clear_require_confirmation() {
 
     let refused = cli(&state, &["checkpoints", "clear-legacy"]);
     assert_eq!(refused.status.code(), Some(1));
-    assert!(stdout(&refused).contains("Aborted."), "{}", stdout(&refused));
+    assert!(
+        stdout(&refused).contains("Aborted."),
+        "{}",
+        stdout(&refused)
+    );
     assert!(legacy.is_dir());
 
     let cleared = cli(&state, &["checkpoints", "clear-legacy", "--force"]);
@@ -248,7 +255,10 @@ fn checkpoints_prune_removes_orphans_stale_projects_and_old_archives() {
     let refused = cli(&state, &["checkpoints", "prune"]);
     assert_eq!(refused.status.code(), Some(1));
     let text = stdout(&refused);
-    assert!(text.contains("This will permanently delete 1 orphan"), "{text}");
+    assert!(
+        text.contains("This will permanently delete 1 orphan"),
+        "{text}"
+    );
     assert!(text.contains("Aborted."), "{text}");
     assert!(store.join("projects/orphan1.json").exists());
 

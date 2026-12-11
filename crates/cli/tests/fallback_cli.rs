@@ -78,12 +78,18 @@ fn lists_the_configured_chain_and_checks_credentials() {
         .lines()
         .find(|line| line.contains("deepseek / deepseek-chat"))
         .unwrap();
-    assert!(deepseek.contains("ok") && deepseek.ends_with("ready (static)"), "{text}");
+    assert!(
+        deepseek.contains("ok") && deepseek.ends_with("ready (static)"),
+        "{text}"
+    );
     let bogus = text
         .lines()
         .find(|line| line.contains("bogus / mystery"))
         .unwrap();
-    assert!(bogus.contains("FAIL") && bogus.ends_with("config"), "{text}");
+    assert!(
+        bogus.contains("FAIL") && bogus.ends_with("config"),
+        "{text}"
+    );
     assert!(text.contains("Unknown provider 'bogus'."), "{text}");
     assert!(text.contains("Static check only"), "{text}");
 
@@ -202,7 +208,10 @@ fn json_check_handles_an_empty_chain() {
     assert_eq!(data["results"].as_array().unwrap().len(), 0);
     let plain = cli(&state, &["fallback", "check"]);
     assert!(plain.status.success());
-    assert!(stdout(&plain).contains("No fallback providers configured. Add one with: hermes fallback add"));
+    assert!(
+        stdout(&plain)
+            .contains("No fallback providers configured. Add one with: hermes fallback add")
+    );
 }
 
 #[test]

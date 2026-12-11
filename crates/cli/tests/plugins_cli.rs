@@ -139,9 +139,9 @@ fn plugins_show_reports_key_emits_and_settings() {
     let missing = cli(&state, &["show", "ghost"]);
     assert!(!missing.status.success());
     assert!(
-        stderr(&missing).contains("Plugin 'ghost' not found"),
+        stdout(&missing).contains("Plugin 'ghost' not found"),
         "{}",
-        stderr(&missing)
+        stdout(&missing)
     );
 }
 
@@ -204,9 +204,9 @@ fn plugins_enable_and_disable_update_the_selection() {
     let missing = cli(&state, &["enable", "ghost"]);
     assert!(!missing.status.success());
     assert!(
-        stderr(&missing).contains("Plugin 'ghost' not found"),
+        stdout(&missing).contains("No plugin named 'ghost'"),
         "{}",
-        stderr(&missing)
+        stdout(&missing)
     );
 }
 
@@ -421,9 +421,9 @@ fn plugins_remove_deletes_the_tree_and_clears_the_selection() {
     let missing = cli(&state, &["uninstall", "ghost"]);
     assert!(!missing.status.success());
     assert!(
-        stderr(&missing).contains("No plugin named 'ghost'"),
+        stdout(&missing).contains("No plugin named 'ghost'"),
         "{}",
-        stderr(&missing)
+        stdout(&missing)
     );
 
     let external = temp.path().join("external");

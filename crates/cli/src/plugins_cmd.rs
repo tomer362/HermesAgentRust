@@ -1746,7 +1746,9 @@ fn toggle(root: &Path, name: &str, enable: bool) -> Result<()> {
         println!("\u{2713} Plugin {key} enabled.");
     } else {
         println!("\u{2298} Plugin {key} disabled.");
-        println!("No running gateway answered. If one is running, restart it for this to take effect:");
+        println!(
+            "No running gateway answered. If one is running, restart it for this to take effect:"
+        );
         println!("  hermes gateway restart");
     }
     Ok(())

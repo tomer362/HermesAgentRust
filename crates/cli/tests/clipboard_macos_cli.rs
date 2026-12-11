@@ -56,7 +56,13 @@ fn macos_uses_pngpaste_and_reports_upstream_tools_and_exit_codes() {
     let missing = temporary.path().join("none.png");
     let no_tool = cli(
         &state,
-        &["clipboard", "image", "--out", missing.to_str().unwrap(), "--json"],
+        &[
+            "clipboard",
+            "image",
+            "--out",
+            missing.to_str().unwrap(),
+            "--json",
+        ],
         &empty,
     );
     assert_eq!(no_tool.status.code(), Some(3));

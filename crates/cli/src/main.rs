@@ -1394,13 +1394,9 @@ async fn main() -> Result<()> {
                     max_size_mb,
                     keep_orphans,
                     force,
-                } => checkpoints_cmd::prune(
-                    &root,
-                    retention_days,
-                    max_size_mb,
-                    keep_orphans,
-                    force,
-                )?,
+                } => {
+                    checkpoints_cmd::prune(&root, retention_days, max_size_mb, keep_orphans, force)?
+                }
                 CheckpointsAction::Clear { force } => checkpoints_cmd::clear(&root, force)?,
                 CheckpointsAction::ClearLegacy { force } => {
                     checkpoints_cmd::clear_legacy(&root, force)?

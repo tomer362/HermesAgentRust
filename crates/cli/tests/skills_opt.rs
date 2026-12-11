@@ -35,10 +35,7 @@ fn opt_out_writes_and_opt_in_removes_the_marker() {
     let output = cli(&state, &["skills", "opt-out"]);
     assert!(output.status.success());
     let text = stdout(&output);
-    assert!(
-        text.contains("Opted out of bundled skills."),
-        "{text}"
-    );
+    assert!(text.contains("Opted out of bundled skills."), "{text}");
     assert!(
         text.contains("Existing skills on disk were left in place."),
         "{text}"

@@ -159,5 +159,11 @@ fn string_form_trusted_dirs_is_kept_as_one_entry() {
         &std::fs::read_to_string(profile.join("config.yaml")).unwrap(),
     )
     .unwrap();
-    assert_eq!(config["skills"]["trusted_project_dirs"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        config["skills"]["trusted_project_dirs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }

@@ -22,8 +22,9 @@ fn project_root(explicit: Option<&str>) -> Result<Option<PathBuf>> {
         }
         return Ok(Some(resolved));
     }
-    let mut current = fs::canonicalize(std::env::current_dir().context("read the current directory")?)
-        .context("resolve the current directory")?;
+    let mut current =
+        fs::canonicalize(std::env::current_dir().context("read the current directory")?)
+            .context("resolve the current directory")?;
     let home = std::env::var_os("HOME").and_then(|home| fs::canonicalize(home).ok());
     for _ in 0..64 {
         if current.join(".git").exists() {

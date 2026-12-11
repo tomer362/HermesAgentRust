@@ -417,7 +417,10 @@ fn workdir_is_observably_gone(
     if path.exists() {
         return false;
     }
-    let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) else {
+    let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    else {
         return false;
     };
     if parent == path || !parent.is_dir() {
@@ -580,9 +583,10 @@ pub(crate) fn prune(
             let mut reason = None;
             if delete_orphans
                 && !repo.marker_unreadable
-                && repo.workdir.as_deref().is_none_or(|dir| {
-                    workdir_is_observably_gone(dir, None, None, false)
-                })
+                && repo
+                    .workdir
+                    .as_deref()
+                    .is_none_or(|dir| workdir_is_observably_gone(dir, None, None, false))
                 && allowlist
                     .as_ref()
                     .is_none_or(|set| set.contains(&repo.path.display().to_string()))
