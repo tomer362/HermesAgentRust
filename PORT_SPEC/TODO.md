@@ -425,6 +425,7 @@ upstream tool, command, route and key with its port status.
     pipes as code, `(1/3)` indicators, and UTF-16 measurement for Telegram. Also the
     `split_text_fence_aware` paragraph-atom and newline-preferred modes, `greedy_pack_blocks`,
     fence balancing and streaming-fence merging.
+  - [x] Cron job management (create/edit/remove/pause/resume/run/cancel/incidents/notepad) with the upstream jobs lock; see parity.md "Cron job management". Open: delivery targets (incident `alerted`), skills/script/no-agent/monitor job execution, agent.log lines.
   - [x] List cron jobs from the selected profile without activating scheduling.
   - [x] Expand standard named schedules such as `@daily` into five-field cron expressions.
   - [x] Propose missing next-run recovery for normalized one-shot and interval jobs.
