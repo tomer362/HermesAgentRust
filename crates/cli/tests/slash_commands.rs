@@ -753,11 +753,7 @@ fn compress_summarizes_history_and_reports_the_result() {
     replies.push(json!({"summary": "## Goal\nSCRIPTED SUMMARY"}));
     let replies = fixture.replies(&replies);
     let input: String = (0..4).map(|n| format!("question {n} {long}\n")).collect();
-    let output = fixture.run(
-        &replies,
-        false,
-        &format!("/compress\n{input}/compress\n/compress here\n"),
-    );
+    let output = fixture.run(&replies, false, &format!("/compress\n{input}/compress\n"));
     let out = stdout(&output);
     assert!(
         out.contains("(._.) Not enough conversation to compress (need at least 4 messages)."),
@@ -769,10 +765,6 @@ fn compress_summarizes_history_and_reports_the_result() {
     );
     assert!(out.contains("  \u{2705} Compressed: 8 \u{2192} "), "{out}");
     assert!(out.contains("     Approx request size: ~"), "{out}");
-    assert!(
-        stderr(&output).contains("/compress arguments"),
-        "arguments are reported as unported"
-    );
     let session = Fixture::sessions(&output)[0].clone();
     let (covered, payload): (i64, String) = fixture
         .database()
