@@ -83,10 +83,11 @@ pub enum Tool {
     SkillsList(Arc<SkillsTool>),
     SkillView(Arc<SkillsTool>),
     SkillManage(Arc<SkillManage>),
+    Mcp(Arc<crate::mcp::McpTool>),
 }
 
 impl Tool {
-    pub fn name(&self) -> &'static str {
+    pub fn name(&self) -> &str {
         match self {
             Self::FixtureEcho => "fixture_echo",
             Self::TodoList => "todo_list",
@@ -105,6 +106,7 @@ impl Tool {
             Self::SkillsList(_) => skills_tool::LIST_TOOL,
             Self::SkillView(_) => skills_tool::VIEW_TOOL,
             Self::SkillManage(_) => skill_manage::TOOL,
+            Self::Mcp(tool) => tool.name(),
         }
     }
 
@@ -136,6 +138,7 @@ impl Tool {
             Self::LspDiagnostics { .. } => lsp_diagnostics::definition(),
             Self::WriteFile { .. } => write_file::definition(),
             Self::Patch { .. } => patch::definition(),
+            Self::Mcp(tool) => tool.schema(),
         };
         Ok(json!({"type": "function", "function": function}))
     }
@@ -307,6 +310,28 @@ impl Tools {
             }
         }
         self
+    }
+
+    /// Attach connected MCP tools to this tool set. Names are already prefixed and filtered by
+    /// [`crate::mcp::McpToolSet`]; they participate in `definitions`, `has_tool`, `prepare` and
+    /// `invoke` like built-in tools.
+    pub fn with_mcp_tools(mut self, tools: impl IntoIterator<Item = crate::mcp::McpTool>) -> Self {
+        for tool in tools {
+            if self
+                .tools
+                .iter()
+                .any(|existing| existing.name() == tool.name())
+            {
+                continue;
+            }
+            self.tools.push(Tool::Mcp(Arc::new(tool)));
+        }
+        self
+    }
+
+    /// Attach every registered tool from an [`crate::mcp::McpToolSet`].
+    pub fn with_mcp_toolset(self, toolset: crate::mcp::McpToolSet) -> Self {
+        self.with_mcp_tools(toolset.into_tools())
     }
 
     /// Let the terminal guard honor the interactive session's `/yolo` flag.
@@ -727,6 +752,9 @@ impl ToolDispatcher for Tools {
             // Local reads of profile files: a replay only repeats the read.
             Tool::SkillsList(_) | Tool::SkillView(_) => Ok(()),
             Tool::TodoList => Ok(()),
+            // MCP calls can have side effects; always ask the approval layer (which grants
+            // trust: full servers immediately and blocks untrusted write tools).
+            Tool::Mcp(_) => return Ok(ToolPreparation::Ready(ToolEffect::External)),
         };
         if let Err(error) = path_result {
             return Ok(ToolPreparation::Blocked(error.to_string()));
@@ -744,6 +772,15 @@ impl ToolDispatcher for Tools {
             // gate stages the write inside the tool instead of prompting.
             Some(Tool::Memory(_) | Tool::SkillManage(_)) => ApprovalDecision::Approved,
             Some(Tool::Clarify(_) | Tool::SessionSearch(_)) => ApprovalDecision::Unavailable,
+            Some(Tool::Mcp(tool)) => {
+                if tool.requires_approval() {
+                    // Upstream prompts for write-capable tools on `trust: untrusted`
+                    // servers; the MCP trust prompt surface is not ported yet, so fail closed.
+                    ApprovalDecision::Unavailable
+                } else {
+                    ApprovalDecision::Approved
+                }
+            }
             _ => ApprovalDecision::Unavailable,
         }
     }
@@ -791,6 +828,7 @@ impl ToolDispatcher for Tools {
                     ApprovalContext::UnattendedPlatform | ApprovalContext::Cron
                 ),
             )),
+            Some(Tool::Mcp(tool)) => Ok(tool.call_for_model(&call.arguments).await),
             None => Err(io::Error::other("cannot dispatch an unavailable tool").into()),
         }
     }

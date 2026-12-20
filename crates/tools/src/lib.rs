@@ -11,6 +11,7 @@ pub mod documents;
 pub mod lint;
 pub mod lsp;
 pub mod lsp_diagnostics;
+pub mod mcp;
 pub mod memory_review;
 pub mod memory_tool;
 pub mod patch;
