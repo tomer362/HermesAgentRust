@@ -1277,8 +1277,8 @@ mod tests {
             .filter(|result| matches!(result, Ok(WorkspaceWrite::Stale(_))))
             .count();
         assert_eq!(successes, 1);
-        assert_eq!(stale, 1, "{replaced:?}");
-        assert!(!replaced.iter().any(Result::is_err), "{replaced:?}");
+        assert_eq!(stale, 1);
+        assert!(!replaced.iter().any(Result::is_err));
         assert!(matches!(
             fs::read(project.join(target)).unwrap().as_slice(),
             b"change one" | b"change two"
