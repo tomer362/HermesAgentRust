@@ -772,6 +772,9 @@ fn gateway_tools(profile_root: &Path, source: &str, platform: &str) -> Result<To
     if enabled("skills") {
         toolsets.push(Toolset::SKILLS);
     }
+    if enabled("cronjob") {
+        toolsets.push(Toolset::CRONJOB);
+    }
     // An explicit `web` entry always offers the tools; the default set offers them only when
     // a Firecrawl backend is configured, as upstream's `check_fn` does.
     let explicit_web = selected

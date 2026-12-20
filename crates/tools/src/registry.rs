@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use hermes_runtime::ToolEffect;
 
 use crate::clarify::{self, Clarify};
+use crate::cronjob_manage;
 use crate::dispatcher::Tool;
 use crate::lsp::LspService;
 use crate::lsp_diagnostics;
@@ -35,6 +36,7 @@ impl Toolset {
     pub const WEB: Self = Self("web");
     pub const SESSION_SEARCH: Self = Self("session_search");
     pub const SKILLS: Self = Self("skills");
+    pub const CRONJOB: Self = Self("cronjob");
 
     pub fn name(self) -> &'static str {
         self.0
@@ -56,6 +58,7 @@ pub const TOOLSETS: &[Toolset] = &[
     Toolset::WEB,
     Toolset::SESSION_SEARCH,
     Toolset::SKILLS,
+    Toolset::CRONJOB,
 ];
 
 /// The names of [`TOOLSETS`].
@@ -313,6 +316,16 @@ pub static ALL: &[ToolEntry] = &[
             Tool::Terminal(terminal)
         },
     ),
+    ToolEntry {
+        native_write_policy: true,
+        ..entry(
+            cronjob_manage::TOOL,
+            Some(Toolset::CRONJOB),
+            EffectClass::External,
+            always,
+            |env| Tool::CronjobManage(Arc::new(cronjob_manage::CronjobManage::new(&env.profile))),
+        )
+    },
     entry(
         process::TOOL,
         Some(Toolset::TERMINAL),

@@ -102,9 +102,9 @@ fn not_offered_from_config(platform: &str, name: &str) -> bool {
 }
 
 /// What `hermes_tools::cli_default_toolsets` can return.
-const CLI_OFFERED: [&str; 4] = ["todo", "clarify", "memory", "skills"];
+const CLI_OFFERED: [&str; 5] = ["todo", "clarify", "memory", "skills", "cronjob"];
 /// What the gateway's `gateway_tools` can return.
-const API_SERVER_OFFERED: [&str; 4] = ["todo", "memory", "skills", "web"];
+const API_SERVER_OFFERED: [&str; 5] = ["todo", "memory", "skills", "web", "cronjob"];
 
 /// The toolsets a platform gets when `platform_toolsets.<platform>` is absent, as the port's
 /// runtimes resolve them (upstream's `hermes-<platform>` default, cut to what is ported).
@@ -135,6 +135,7 @@ fn label(toolset: Toolset) -> &'static str {
         "web" => "Web search and extraction",
         "skills" => "Skills list, view and manage",
         "session_search" => "Past conversation search",
+        "cronjob" => "Cron job management",
         _ => "",
     }
 }
