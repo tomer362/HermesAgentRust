@@ -888,8 +888,8 @@ fn gateway_tools(profile_root: &Path, source: &str, platform: &str) -> Result<To
     if enabled("skills") {
         toolsets.push(Toolset::SKILLS);
     }
-    // An explicit `web` entry always offers the tools; the default set offers them only when
-    // a Firecrawl backend is configured, as upstream's `check_fn` does.
+    // An explicit `web` entry always offers the tools; the default set follows upstream's
+    // `check_fn`, which lights up on any available backend including the keyless tier.
     let explicit_web = selected
         .as_ref()
         .is_some_and(|names| names.iter().any(|name| name == "web"));
