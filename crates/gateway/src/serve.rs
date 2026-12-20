@@ -2,7 +2,8 @@
 //! (upstream `gateway/run.py` start-up, reduced to platform selection and lifecycle).
 //!
 //! A messaging platform is served when its config block sets `enabled: true`, or when its
-//! credentials are present (`TELEGRAM_BOT_TOKEN`) and no block sets `enabled: false`. With no
+//! credentials are present (`TELEGRAM_BOT_TOKEN`, `DISCORD_BOT_TOKEN`) and no block sets
+//! `enabled: false`. With no
 //! messaging platform the command serves the API server alone, as before. Alongside messaging
 //! platforms the API server runs when `platforms.api_server.enabled` says so or, without that,
 //! when `API_SERVER_KEY` is set.

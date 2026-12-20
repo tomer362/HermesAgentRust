@@ -22,7 +22,7 @@ mod streaming;
 mod thinking;
 
 pub struct Messages {
-    cache: Option<cache::Plan>,
+    cache: cache::Policy,
     client: Client,
     endpoint: Url,
     pub(super) model: String,
@@ -115,8 +115,10 @@ impl Messages {
                 })
             })
             .collect();
-        let cache =
-            cache::Plan::resolve(CacheTtl::default(), &endpoint, &model, &Default::default());
+        let cache = cache::Policy {
+            base_url: base_url.to_owned(),
+            ..cache::Policy::default()
+        };
         let thinking = ThinkingReplay::resolve(&endpoint, &model);
         Ok(Self {
             cache,
@@ -260,8 +262,74 @@ impl Messages {
         setting: CacheTtl,
         route_ceilings: &CacheTtlCeilings,
     ) -> Self {
-        self.cache = cache::Plan::resolve(setting, &self.endpoint, &self.model, route_ceilings);
+        self.cache.setting = setting;
+        self.cache.auto = setting == CacheTtl::Auto;
+        self.cache.route_ceilings = route_ceilings.clone();
         self
+    }
+
+    /// Apply provider identity, custom-provider capabilities and the session source used to resolve
+    /// an `auto` cache tier (human chats adaptive on 5m; machine-paced sessions fixed on 5m).
+    #[must_use]
+    pub fn with_cache_route(
+        mut self,
+        provider: Option<&str>,
+        custom_providers: Option<&hermes_config::providers::CustomProviders>,
+        source: Option<&str>,
+    ) -> Self {
+        self.cache.provider = provider.map(str::to_owned);
+        if let Some(providers) = custom_providers {
+            self.cache.custom_providers = providers.clone();
+        }
+        self.cache.apply_source(source);
+        self
+    }
+
+    /// Attach the stable system-prefix and session-prompt boundaries used for early breakpoints.
+    #[must_use]
+    pub fn with_cache_boundaries(
+        mut self,
+        static_system_prefix: Option<String>,
+        session_system_prompt: Option<String>,
+    ) -> Self {
+        self.cache.static_system_prefix = static_system_prefix;
+        self.cache.session_system_prompt = session_system_prompt;
+        self
+    }
+
+    /// Update the active cache tier (the adaptive `auto` upgrade or a resumed session's tier).
+    pub fn set_cache_ttl(&mut self, ttl: CacheTtl) {
+        self.cache.set_ttl(ttl);
+    }
+
+    /// Whether an `auto` session is awaiting its first 5m expiry to upgrade to 1h.
+    pub fn cache_tier_adaptive(&self) -> bool {
+        self.cache.adaptive
+    }
+
+    /// The active cache tier/disable setting.
+    pub fn cache_ttl(&self) -> CacheTtl {
+        self.cache.setting
+    }
+
+    /// Whether the setting came from `auto` (survives the adaptive tier change).
+    pub fn cache_ttl_auto(&self) -> bool {
+        self.cache.auto
+    }
+
+    /// Replace the static system prefix (after a prompt rebuild).
+    pub fn set_static_system_prefix(&mut self, prefix: Option<String>) {
+        self.cache.static_system_prefix = prefix;
+    }
+
+    /// Replace both cache boundaries after a session prompt rebuild/switch.
+    pub fn set_cache_boundaries(
+        &mut self,
+        static_prefix: Option<String>,
+        session_prompt: Option<String>,
+    ) {
+        self.cache.static_system_prefix = static_prefix;
+        self.cache.session_system_prompt = session_prompt;
     }
 
     /// The request body for a turn, with the prompt-cache breakpoints placed.
@@ -282,7 +350,11 @@ impl Messages {
             body["tools"] = json!(self.tools);
             body["tool_choice"] = json!({"type": "auto"});
         }
-        if let Some(plan) = &self.cache {
+        if let Some(plan) = self.cache.plan(
+            &self.endpoint,
+            &self.model,
+            crate::api_mode::ApiMode::AnthropicMessages,
+        ) {
             plan.decorate(&mut body, history, &carriers);
         }
         if self.stream {
@@ -1162,6 +1234,224 @@ mod tests {
         assert_eq!(
             merged[1],
             json!({"type": "text", "text": "more", "cache_control": marker})
+        );
+    }
+
+    #[test]
+    fn static_system_prefix_splits_into_prefix_and_suffix_breakpoints() {
+        let model = Messages::with_system_prompt(
+            "https://gateway.example/anthropic",
+            "claude-sonnet-4-6".into(),
+            false,
+            Vec::new(),
+            Some("stable prefix\nvolatile suffix".into()),
+        )
+        .unwrap()
+        .with_prompt_caching(CacheTtl::FiveMinutes, &CacheTtlCeilings::default())
+        .with_cache_boundaries(
+            Some("stable prefix".into()),
+            Some("stable prefix\nvolatile suffix".into()),
+        );
+        let history = [user("a"), assistant("b")];
+        let body = model.request_body(&history).unwrap();
+        let marker = json!({"type": "ephemeral"});
+        assert_eq!(
+            body["system"],
+            json!([
+                {"type": "text", "text": "stable prefix", "cache_control": marker},
+                {"type": "text", "text": "\nvolatile suffix", "cache_control": marker},
+            ])
+        );
+        // Two system breakpoints leave room for two history messages (total four).
+        assert_eq!(count_markers(&body), 4);
+    }
+
+    #[test]
+    fn session_prompt_boundary_marks_three_part_system_on_first_call() {
+        let static_prefix = "You are Hermes.\n";
+        let session = "You are Hermes.\n## Skills\n- alpha: does a thing\n";
+        let full =
+            format!("{session}\n\nYou are a focused subagent.\nCONTEXT:\ntask-specific text");
+        let model = Messages::with_system_prompt(
+            "https://gateway.example/anthropic",
+            "claude-sonnet-4-6".into(),
+            false,
+            Vec::new(),
+            Some(full),
+        )
+        .unwrap()
+        .with_prompt_caching(CacheTtl::FiveMinutes, &CacheTtlCeilings::default())
+        .with_cache_boundaries(Some(static_prefix.into()), Some(session.into()));
+        let marker = json!({"type": "ephemeral"});
+        let body = model.request_body(&[user("goal")]).unwrap();
+        let parts = body["system"].as_array().unwrap();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0]["text"], json!(static_prefix));
+        assert_eq!(
+            parts[1]["text"],
+            json!("## Skills\n- alpha: does a thing\n")
+        );
+        assert_eq!(
+            parts[2]["text"],
+            json!("\n\nYou are a focused subagent.\nCONTEXT:\ntask-specific text")
+        );
+        // First call has a spare breakpoint for the session boundary.
+        assert_eq!(parts[0]["cache_control"], marker);
+        assert_eq!(parts[1]["cache_control"], marker);
+        assert_eq!(parts[2]["cache_control"], marker);
+        assert_eq!(body["messages"][0]["content"][0]["cache_control"], marker);
+        assert_eq!(count_markers(&body), 4);
+        // With history already present the session boundary spends no breakpoint.
+        let history = [user("goal"), assistant("working"), user("more")];
+        let body = model.request_body(&history).unwrap();
+        let parts = body["system"].as_array().unwrap();
+        assert!(parts[0].get("cache_control").is_some());
+        assert!(parts[1].get("cache_control").is_none());
+        assert!(parts[2].get("cache_control").is_some());
+        assert_eq!(body["messages"][2]["content"][0]["cache_control"], marker);
+        assert_eq!(count_markers(&body), 4);
+    }
+
+    #[test]
+    fn blank_session_rest_falls_back_to_two_parts() {
+        let static_prefix = "You are Hermes.\n";
+        let session = "You are Hermes.\n  ";
+        let full = format!("{session}\n\ntail");
+        let model = Messages::with_system_prompt(
+            "https://gateway.example/anthropic",
+            "claude-sonnet-4-6".into(),
+            false,
+            Vec::new(),
+            Some(full),
+        )
+        .unwrap()
+        .with_prompt_caching(CacheTtl::FiveMinutes, &CacheTtlCeilings::default())
+        .with_cache_boundaries(Some(static_prefix.into()), Some(session.into()));
+        let body = model.request_body(&[user("goal")]).unwrap();
+        let parts = body["system"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert!(
+            parts
+                .iter()
+                .all(|part| !part["text"].as_str().unwrap().trim().is_empty())
+        );
+    }
+
+    #[test]
+    fn stable_scaffold_splits_marked_and_unmarked_across_the_loop() {
+        use crate::prompt_cache::{register_stable_prefix, registry_test_lock};
+
+        let _guard = registry_test_lock();
+        let scaffold = "stable skill scaffold\n\nINSTRUCTION\n";
+        register_stable_prefix(scaffold);
+        let original = format!("{scaffold}ticket=one time=10:00");
+        let model = model(
+            "https://gateway.example/anthropic",
+            "claude-sonnet-4-6",
+            Vec::new(),
+            CacheTtl::FiveMinutes,
+        );
+        let history = [user(&original)];
+        let body = model.request_body(&history).unwrap();
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([
+                {"type": "text", "text": scaffold, "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "ticket=one time=10:00"},
+            ])
+        );
+        // Outside the marker window the scaffold still splits identically, unmarked.
+        let mut long = vec![user(&original)];
+        for turn in 0..4 {
+            long.push(assistant(&format!("reply {turn}")));
+            long.push(user("next"));
+        }
+        let body = model.request_body(&long).unwrap();
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([
+                {"type": "text", "text": scaffold},
+                {"type": "text", "text": "ticket=one time=10:00"},
+            ])
+        );
+    }
+
+    #[test]
+    fn provider_name_and_custom_capability_drive_anthropic_cache_markers() {
+        let custom = hermes_config::model::ModelConfig::parse(
+            "custom_providers:\n  - name: proxy\n    base_url: https://gateway.example/anthropic\n    models:\n      fable: {prompt_caching: true}\n      claude-fable: {prompt_caching: false}\n",
+        )
+        .unwrap()
+        .custom_providers;
+        let render = |model_name: &str| {
+            Messages::with_system_prompt(
+                "https://gateway.example/anthropic",
+                model_name.into(),
+                false,
+                Vec::new(),
+                Some("SOUL".into()),
+            )
+            .unwrap()
+            .with_prompt_caching(CacheTtl::FiveMinutes, &CacheTtlCeilings::default())
+            .with_cache_route(Some("custom:proxy"), Some(&custom), Some("cli"))
+            .request_body(&[user("hi")])
+            .unwrap()
+        };
+        assert!(count_markers(&render("fable")) > 0);
+        assert_eq!(count_markers(&render("claude-fable")), 0);
+
+        // A provider named anthropic counts as native even on a proxy host.
+        let body = Messages::with_system_prompt(
+            "https://proxy.example/anthropic",
+            "custom-model".into(),
+            false,
+            Vec::new(),
+            Some("SOUL".into()),
+        )
+        .unwrap()
+        .with_prompt_caching(CacheTtl::OneHour, &CacheTtlCeilings::default())
+        .with_cache_route(Some("anthropic"), None, Some("cli"))
+        .request_body(&[user("hi")])
+        .unwrap();
+        assert_eq!(
+            body["system"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+    }
+
+    #[test]
+    fn auto_starts_adaptive_human_chats_on_five_minutes_and_upgrades_on_request() {
+        let build = |source: &str| {
+            Messages::with_system_prompt(
+                "https://api.anthropic.com",
+                "claude-sonnet-4-6".into(),
+                false,
+                Vec::new(),
+                Some("SOUL".into()),
+            )
+            .unwrap()
+            .with_prompt_caching(CacheTtl::Auto, &CacheTtlCeilings::default())
+            .with_cache_route(Some("anthropic"), None, Some(source))
+        };
+        let mut human = build("cli");
+        assert!(human.cache_tier_adaptive());
+        let body = human.request_body(&[user("hi")]).unwrap();
+        assert_eq!(
+            body["system"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        human.set_cache_ttl(CacheTtl::OneHour);
+        let body = human.request_body(&[user("hi")]).unwrap();
+        assert_eq!(
+            body["system"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        let machine = build("cron");
+        assert!(!machine.cache_tier_adaptive());
+        let body = machine.request_body(&[user("hi")]).unwrap();
+        assert_eq!(
+            body["system"][0]["cache_control"],
+            json!({"type": "ephemeral"})
         );
     }
 

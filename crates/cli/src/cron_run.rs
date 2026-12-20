@@ -245,15 +245,31 @@ pub(crate) fn build_model(
         None => ApiMode::resolve(None, config.api_mode.as_deref(), base_url)?,
     };
     let definitions = tools.definitions()?;
-    let system = tools.system_prompt(profiles::read_soul(root)?);
+    let soul = profiles::read_soul(root)?;
+    let static_prefix = tools.static_system_prefix(soul.as_deref());
+    let system = tools.system_prompt(soul);
     let main_model_name = model.clone();
+    let provider_name = custom
+        .as_ref()
+        .map(|route| route.provider.clone())
+        .or_else(|| {
+            config
+                .provider
+                .clone()
+                .filter(|name| !name.eq_ignore_ascii_case("auto"))
+        });
     let built = crate::providers::build(crate::providers::Build {
         base_url,
         model,
         mode,
         stream: false,
         definitions,
+        session_system_prompt: system.clone(),
         system_prompt: system,
+        static_system_prefix: static_prefix,
+        provider: provider_name.as_deref(),
+        session_source: Some("cron"),
+        custom_providers: Some(&config.custom_providers),
         cache_ttl: config.cache_ttl,
         route_ttl_ceilings: &config.route_ttl_ceilings,
         reasoning,

@@ -777,6 +777,8 @@ dependencies = [
  "regex",
  "rustix",
  "serde_json",
+ "sha2",
+ "tempfile",
  "tokio",
  "uuid",
 ]
