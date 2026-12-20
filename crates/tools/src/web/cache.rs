@@ -124,7 +124,7 @@ pub async fn memoized_search<F, Fut>(
 ) -> Result<Value, String>
 where
     F: FnOnce(usize) -> Fut,
-    Fut: Future<Output = Result<Value, String>>,
+    Fut: Future<Output = Result<(Value, bool), String>>,
 {
     let key = key(provider, query, limit);
     let response = match SEARCH_MEMO.lookup(config, &key) {
@@ -136,8 +136,10 @@ where
             match SEARCH_MEMO.lookup(config, &key) {
                 Some(hit) => hit,
                 None => {
-                    let response = paid(bucket_limit(limit)).await?;
-                    SEARCH_MEMO.put(config, key, &response);
+                    let (response, rescued) = paid(bucket_limit(limit)).await?;
+                    if !rescued {
+                        SEARCH_MEMO.put(config, key, &response);
+                    }
                     response
                 }
             }

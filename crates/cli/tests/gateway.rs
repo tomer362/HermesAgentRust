@@ -316,6 +316,7 @@ async fn gateway_chat_completions_uses_profile_provider_and_commits_session() {
             assert_eq!(
                 tool_names,
                 [
+                    "cronjob_manage",
                     "lsp_diagnostics",
                     "patch",
                     "read_file",
@@ -324,6 +325,8 @@ async fn gateway_chat_completions_uses_profile_provider_and_commits_session() {
                     "skill_view",
                     "skills_list",
                     "todo_list",
+                    "web_extract",
+                    "web_search",
                     "write_file"
                 ]
             );

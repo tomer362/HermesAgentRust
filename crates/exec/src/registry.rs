@@ -664,8 +664,7 @@ fn last_chars_front(text: &str, count: usize) -> String {
 }
 
 fn max_wait_timeout() -> i64 {
-    std::env::var("TERMINAL_TIMEOUT")
-        .ok()
+    hermes_config::credentials::get("TERMINAL_TIMEOUT")
         .and_then(|value| value.trim().parse().ok())
         .unwrap_or(180)
 }

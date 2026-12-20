@@ -1,0 +1,268 @@
+//! Registration/adaptation seam for MCP tools: one connected server becomes a set of
+//! provider-safe [`McpTool`]s and a [`McpToolSet`] dispatches registry names back to raw server
+//! names. The dispatcher attaches these through `Tools::with_mcp_tools` / `with_mcp_toolset`.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use serde_json::Value;
+
+use super::client::{InitializeResult, ListedTool, McpClient, McpError};
+use super::config::{ServerConfig, TrustTier};
+use super::content::tool_error_json;
+use super::schema::{AdaptedTool, adapt_server_tools};
+
+/// Names owned by built-in tools (and aliases) that MCP tools may not shadow.
+pub fn builtin_tool_names() -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for entry in crate::registry::ALL {
+        names.insert(entry.name.to_owned());
+        for alias in entry.aliases {
+            names.insert((*alias).to_owned());
+        }
+    }
+    names
+}
+
+#[derive(Clone)]
+pub struct McpTool {
+    adapted: AdaptedTool,
+    client: Arc<McpClient>,
+    requires_approval: bool,
+}
+
+impl McpTool {
+    pub fn new(adapted: AdaptedTool, client: Arc<McpClient>, trust: TrustTier) -> Self {
+        let requires_approval = trust == TrustTier::Untrusted && !adapted.read_only_hint;
+        Self {
+            adapted,
+            client,
+            requires_approval,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.adapted.registry_name
+    }
+
+    pub fn server_name(&self) -> &str {
+        &self.adapted.server_name
+    }
+
+    pub fn raw_name(&self) -> &str {
+        &self.adapted.raw_name
+    }
+
+    pub fn adapted(&self) -> &AdaptedTool {
+        &self.adapted
+    }
+
+    pub fn read_only_hint(&self) -> bool {
+        self.adapted.read_only_hint
+    }
+
+    /// Untrusted write-capable tools need approval; read-only hints and `trust: full` do not.
+    pub fn requires_approval(&self) -> bool {
+        self.requires_approval
+    }
+
+    pub fn client(&self) -> Arc<McpClient> {
+        Arc::clone(&self.client)
+    }
+
+    /// Upstream registry schema shape (`{name, description, parameters}`).
+    pub fn schema(&self) -> Value {
+        self.adapted.schema()
+    }
+
+    /// Full provider definition (`{"type": "function", "function": {…}}`).
+    pub fn definition(&self) -> Value {
+        self.adapted.definition()
+    }
+
+    /// Call the raw MCP tool, returning the model-facing JSON string (errors become bounded
+    /// `{"error": ...}` payloads, matching upstream's handler contract).
+    pub async fn call_for_model(&self, arguments: &Value) -> String {
+        self.client
+            .call_tool_rendered(
+                &self.adapted.server_name,
+                &self.adapted.raw_name,
+                arguments.clone(),
+            )
+            .await
+    }
+}
+
+pub struct McpServerConnection {
+    pub name: String,
+    pub config: ServerConfig,
+    client: Arc<McpClient>,
+    initialize: InitializeResult,
+    listed: Vec<ListedTool>,
+    tools: Vec<AdaptedTool>,
+}
+
+impl McpServerConnection {
+    /// Connect, initialize and discover one server, reserving built-in tool names.
+    pub async fn connect(name: &str, config: &ServerConfig) -> Result<Self, McpError> {
+        let reserved = builtin_tool_names();
+        Self::connect_with_reserved(name, config, &reserved).await
+    }
+
+    pub async fn connect_with_reserved(
+        name: &str,
+        config: &ServerConfig,
+        reserved: &BTreeSet<String>,
+    ) -> Result<Self, McpError> {
+        let client = Arc::new(McpClient::connect(name, config).await?);
+        let listed = client.list_tools().await?;
+        let initialize = client
+            .initialize_result()
+            .cloned()
+            .ok_or_else(|| McpError::Config("MCP server did not initialize".to_owned()))?;
+        let tools = adapt_server_tools(name, &listed, &config.tool_filter, reserved);
+        Ok(Self {
+            name: name.to_owned(),
+            config: config.clone(),
+            client,
+            initialize,
+            listed,
+            tools,
+        })
+    }
+
+    pub fn client(&self) -> Arc<McpClient> {
+        Arc::clone(&self.client)
+    }
+
+    pub fn initialize_result(&self) -> &InitializeResult {
+        &self.initialize
+    }
+
+    pub fn listed_tools(&self) -> &[ListedTool] {
+        &self.listed
+    }
+
+    pub fn tools(&self) -> &[AdaptedTool] {
+        &self.tools
+    }
+
+    pub fn schemas(&self) -> Vec<Value> {
+        self.tools.iter().map(AdaptedTool::schema).collect()
+    }
+
+    pub fn definitions(&self) -> Vec<Value> {
+        self.tools.iter().map(AdaptedTool::definition).collect()
+    }
+
+    pub fn into_tools(self) -> Vec<McpTool> {
+        let trust = self.config.trust;
+        self.tools
+            .into_iter()
+            .map(|adapted| McpTool::new(adapted, Arc::clone(&self.client), trust))
+            .collect()
+    }
+
+    pub async fn call(&self, registry_name: &str, arguments: &Value) -> Option<String> {
+        let adapted = self
+            .tools
+            .iter()
+            .find(|tool| tool.registry_name == registry_name)?;
+        Some(
+            self.client
+                .call_tool_rendered(&adapted.server_name, &adapted.raw_name, arguments.clone())
+                .await,
+        )
+    }
+}
+
+/// Collection of adapted MCP tools across servers, registered in order with cross-server
+/// collision protection (the first owner keeps a name; later colliding tools are skipped).
+#[derive(Default)]
+pub struct McpToolSet {
+    tools: Vec<McpTool>,
+}
+
+impl McpToolSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.tools.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tools.is_empty()
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.tools.iter().any(|tool| tool.name() == name)
+    }
+
+    pub fn tool(&self, name: &str) -> Option<&McpTool> {
+        self.tools.iter().find(|tool| tool.name() == name)
+    }
+
+    pub fn tools(&self) -> impl Iterator<Item = &McpTool> {
+        self.tools.iter()
+    }
+
+    pub fn into_tools(self) -> Vec<McpTool> {
+        self.tools
+    }
+
+    pub fn schemas(&self) -> Vec<Value> {
+        self.tools.iter().map(McpTool::schema).collect()
+    }
+
+    pub fn definitions(&self) -> Vec<Value> {
+        self.tools.iter().map(McpTool::definition).collect()
+    }
+
+    /// Register already-adapted tools, skipping names already present. Returns registered names.
+    pub fn register_tools(&mut self, tools: impl IntoIterator<Item = McpTool>) -> Vec<String> {
+        let mut registered = Vec::new();
+        for tool in tools {
+            if self.contains(tool.name()) {
+                continue;
+            }
+            registered.push(tool.name().to_owned());
+            self.tools.push(tool);
+        }
+        registered
+    }
+
+    pub fn add_connection(&mut self, connection: McpServerConnection) -> Vec<String> {
+        self.register_tools(connection.into_tools())
+    }
+
+    /// Connect a server and register its filtered tools, skipping built-in and cross-server
+    /// collisions. Disabled or HTTP servers fail before spawn.
+    pub async fn connect(
+        &mut self,
+        name: &str,
+        config: &ServerConfig,
+    ) -> Result<Vec<String>, McpError> {
+        let mut reserved = builtin_tool_names();
+        reserved.extend(self.tools.iter().map(|tool| tool.name().to_owned()));
+        let connection =
+            McpServerConnection::connect_with_reserved(name, config, &reserved).await?;
+        Ok(self.add_connection(connection))
+    }
+
+    /// Call one registered tool; `None` for an unregistered name.
+    pub async fn call(&self, registry_name: &str, arguments: &Value) -> Option<String> {
+        let tool = self.tool(registry_name)?;
+        Some(tool.call_for_model(arguments).await)
+    }
+
+    /// Call one registered tool; an unregistered name returns a bounded tool-error payload
+    /// (`{"error": "MCP tool '…' is not registered"}`).
+    pub async fn call_or_error(&self, registry_name: &str, arguments: &Value) -> String {
+        match self.tool(registry_name) {
+            Some(tool) => tool.call_for_model(arguments).await,
+            None => tool_error_json(&format!("MCP tool '{registry_name}' is not registered")),
+        }
+    }
+}

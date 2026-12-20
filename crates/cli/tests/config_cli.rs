@@ -1938,6 +1938,24 @@ fn config_check_resolves_dotenv_interpolation() {
 }
 
 #[test]
+fn config_get_resolves_dotenv_interpolation() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    std::fs::write(
+        profile.join(".env"),
+        "BASE=sk-live\nOPENROUTER_API_KEY=${BASE}-suffix\nMISSING=${UNSET:-fallback}\n",
+    )
+    .unwrap();
+    let key = cli(&state, &["get", "OPENROUTER_API_KEY", "--raw"]);
+    assert!(key.status.success(), "{}", stderr(&key));
+    assert_eq!(stdout(&key).trim(), "sk-live-suffix");
+    let missing = cli(&state, &["get", "MISSING", "--raw"]);
+    assert!(missing.status.success(), "{}", stderr(&missing));
+    assert_eq!(stdout(&missing).trim(), "fallback");
+}
+
+#[test]
 fn config_get_expands_config_env_references() {
     let temp = TempDir::new().unwrap();
     let state = temp.path().join("home");

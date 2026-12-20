@@ -12,6 +12,7 @@ workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 downcast-rs = "1.2"
+hermes-config.workspace = true
 portable-pty = "0.9"
 regex = "1"
 serde_json.workspace = true

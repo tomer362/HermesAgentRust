@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::clarify::{Clarify, ClarifyPrompt};
+use crate::cronjob_manage::CronjobManage;
 use crate::lsp::LspService;
 use crate::memory_tool::{self, MemoryStore, Target};
 use crate::registry::{self, BuildEnv, Toolset};
@@ -47,6 +48,7 @@ pub fn platform_default_toolsets(source: &str, platform: &str) -> io::Result<Vec
         ("clarify", Toolset::CLARIFY),
         ("memory", Toolset::MEMORY),
         ("skills", Toolset::SKILLS),
+        ("cronjob", Toolset::CRONJOB),
     ]
     .into_iter()
     .filter(|(name, _)| enabled(name))
@@ -58,6 +60,7 @@ pub enum Tool {
     FixtureEcho,
     TodoList,
     Clarify(Arc<Clarify>),
+    CronjobManage(Arc<CronjobManage>),
     SessionSearch(Arc<SessionSearch>),
     Memory(Arc<Mutex<MemoryStore>>),
     ReadFile(Arc<Workspace>),
@@ -83,14 +86,16 @@ pub enum Tool {
     SkillsList(Arc<SkillsTool>),
     SkillView(Arc<SkillsTool>),
     SkillManage(Arc<SkillManage>),
+    Mcp(Arc<crate::mcp::McpTool>),
 }
 
 impl Tool {
-    pub fn name(&self) -> &'static str {
+    pub fn name(&self) -> &str {
         match self {
             Self::FixtureEcho => "fixture_echo",
             Self::TodoList => "todo_list",
             Self::Clarify(_) => crate::clarify::TOOL,
+            Self::CronjobManage(_) => crate::cronjob_manage::TOOL,
             Self::SessionSearch(_) => crate::session_search::TOOL,
             Self::Memory(_) => "memory",
             Self::ReadFile(_) => "read_file",
@@ -105,6 +110,7 @@ impl Tool {
             Self::SkillsList(_) => skills_tool::LIST_TOOL,
             Self::SkillView(_) => skills_tool::VIEW_TOOL,
             Self::SkillManage(_) => skill_manage::TOOL,
+            Self::Mcp(tool) => tool.name(),
         }
     }
 
@@ -129,6 +135,7 @@ impl Tool {
             }),
             Self::TodoList => serde_json::from_str(include_str!("todo_schema.json"))?,
             Self::Clarify(_) => crate::clarify::definition(),
+            Self::CronjobManage(manage) => manage.definition(),
             Self::SessionSearch(_) => crate::session_search::definition(),
             Self::Memory(store) => memory_tool::schema(&lock(store).config()),
             Self::ReadFile(_) => read_file::definition(),
@@ -136,6 +143,7 @@ impl Tool {
             Self::LspDiagnostics { .. } => lsp_diagnostics::definition(),
             Self::WriteFile { .. } => write_file::definition(),
             Self::Patch { .. } => patch::definition(),
+            Self::Mcp(tool) => tool.schema(),
         };
         Ok(json!({"type": "function", "function": function}))
     }
@@ -307,6 +315,28 @@ impl Tools {
             }
         }
         self
+    }
+
+    /// Attach connected MCP tools to this tool set. Names are already prefixed and filtered by
+    /// [`crate::mcp::McpToolSet`]; they participate in `definitions`, `has_tool`, `prepare` and
+    /// `invoke` like built-in tools.
+    pub fn with_mcp_tools(mut self, tools: impl IntoIterator<Item = crate::mcp::McpTool>) -> Self {
+        for tool in tools {
+            if self
+                .tools
+                .iter()
+                .any(|existing| existing.name() == tool.name())
+            {
+                continue;
+            }
+            self.tools.push(Tool::Mcp(Arc::new(tool)));
+        }
+        self
+    }
+
+    /// Attach every registered tool from an [`crate::mcp::McpToolSet`].
+    pub fn with_mcp_toolset(self, toolset: crate::mcp::McpToolSet) -> Self {
+        self.with_mcp_tools(toolset.into_tools())
     }
 
     /// Let the terminal guard honor the interactive session's `/yolo` flag.
@@ -698,7 +728,7 @@ impl ToolDispatcher for Tools {
                     },
                 );
             }
-            Tool::Memory(_) | Tool::SkillManage(_) => {
+            Tool::Memory(_) | Tool::SkillManage(_) | Tool::CronjobManage(_) => {
                 return Ok(ToolPreparation::Ready(ToolEffect::External));
             }
             Tool::Clarify(_) => {
@@ -727,6 +757,9 @@ impl ToolDispatcher for Tools {
             // Local reads of profile files: a replay only repeats the read.
             Tool::SkillsList(_) | Tool::SkillView(_) => Ok(()),
             Tool::TodoList => Ok(()),
+            // MCP calls can have side effects; always ask the approval layer (which grants
+            // trust: full servers immediately and blocks untrusted write tools).
+            Tool::Mcp(_) => return Ok(ToolPreparation::Ready(ToolEffect::External)),
         };
         if let Err(error) = path_result {
             return Ok(ToolPreparation::Blocked(error.to_string()));
@@ -742,8 +775,19 @@ impl ToolDispatcher for Tools {
             }
             // Upstream's memory and skill write gates are off by default; an enabled skills
             // gate stages the write inside the tool instead of prompting.
-            Some(Tool::Memory(_) | Tool::SkillManage(_)) => ApprovalDecision::Approved,
+            Some(Tool::Memory(_) | Tool::SkillManage(_) | Tool::CronjobManage(_)) => {
+                ApprovalDecision::Approved
+            }
             Some(Tool::Clarify(_) | Tool::SessionSearch(_)) => ApprovalDecision::Unavailable,
+            Some(Tool::Mcp(tool)) => {
+                if tool.requires_approval() {
+                    // Upstream prompts for write-capable tools on `trust: untrusted`
+                    // servers; the MCP trust prompt surface is not ported yet, so fail closed.
+                    ApprovalDecision::Unavailable
+                } else {
+                    ApprovalDecision::Approved
+                }
+            }
             _ => ApprovalDecision::Unavailable,
         }
     }
@@ -760,6 +804,7 @@ impl ToolDispatcher for Tools {
             Some(Tool::Clarify(clarify)) => Ok(clarify.invoke(&call.arguments).await),
             Some(Tool::SessionSearch(search)) => Ok(search.invoke(&call.arguments)),
             Some(Tool::Memory(store)) => Ok(lock(store).call(&call.arguments)),
+            Some(Tool::CronjobManage(manage)) => Ok(manage.invoke(&call.arguments).await),
             Some(Tool::ReadFile(workspace)) => {
                 read_file::invoke(Arc::clone(workspace), &call.arguments).await
             }
@@ -791,6 +836,7 @@ impl ToolDispatcher for Tools {
                     ApprovalContext::UnattendedPlatform | ApprovalContext::Cron
                 ),
             )),
+            Some(Tool::Mcp(tool)) => Ok(tool.call_for_model(&call.arguments).await),
             None => Err(io::Error::other("cannot dispatch an unavailable tool").into()),
         }
     }

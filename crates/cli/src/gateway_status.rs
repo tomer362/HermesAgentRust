@@ -112,12 +112,16 @@ pub async fn stop(root: &Path) -> Result<i32> {
     Ok(1)
 }
 
-/// Blocking port probe for sync surfaces such as `hermes dump`.
+/// Blocking gateway process probe for sync surfaces such as `hermes dump`.
+///
+/// Maps the port's single manual pid-file gateway onto upstream `dump._gateway_status`'s
+/// `running (<manager>, pid N)` / `stopped (<manager>)` shape, while keeping the health-port
+/// fallback for a gateway whose PID cannot be read from this profile.
 pub fn probe_blocking(root: &Path) -> String {
     if let Some(pid) = hermes_config::gateway_pid::read(root)
         && hermes_config::gateway_pid::alive(&pid)
     {
-        return format!("running (pid {})", pid.pid);
+        return format!("running (manual process, pid {})", pid.pid);
     }
     let host = hermes_config::credentials::get("API_SERVER_HOST")
         .filter(|host| !host.trim().is_empty())
@@ -127,14 +131,14 @@ pub fn probe_blocking(root: &Path) -> String {
         .unwrap_or(DEFAULT_PORT);
     let address = format!("{host}:{port}");
     let Ok(addresses) = address.to_socket_addrs() else {
-        return format!("not running at {address}");
+        return format!("not running at {address} (stopped (manual process))");
     };
     for address in addresses {
         if TcpStream::connect_timeout(&address, std::time::Duration::from_secs(2)).is_ok() {
-            return format!("running (port open at {address})");
+            return format!("running (port open at {address}) (manual process)");
         }
     }
-    format!("not running at {address}")
+    format!("not running at {address} (stopped (manual process))")
 }
 
 /// Spawn a detached `gateway run` child and wait for its pid file.

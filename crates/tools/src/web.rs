@@ -6,9 +6,13 @@
 
 mod backends;
 mod cache;
+mod ddgs;
+mod keyless;
+mod managed;
 mod policy;
 mod safety;
 mod text;
+mod xai;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -110,6 +114,21 @@ pub struct Settings {
     pub parallel_url: Option<String>,
     pub keenable_url: Option<String>,
     pub brave_url: Option<String>,
+    pub exa_mcp_url: Option<String>,
+    pub parallel_mcp_url: Option<String>,
+    pub firecrawl_cloud_url: Option<String>,
+    pub ddgs_url: Option<String>,
+    /// DuckDuckGo is built in; tests disable it to exercise the keyless autodetect rung.
+    pub ddgs_available: bool,
+    /// xAI Web Search credentials (OAuth auth store or `XAI_API_KEY`).
+    pub xai_api_key: Option<String>,
+    pub xai_base_url: Option<String>,
+    /// openai-codex OAuth tokens present in the profile auth store.
+    pub codex_available: bool,
+    /// Nous Tool Gateway credentials / origins (`TOOL_GATEWAY_*`, `web.backend: nous`).
+    pub nous_token: Option<String>,
+    pub firecrawl_gateway_url: Option<String>,
+    pub perplexity_gateway_url: Option<String>,
     /// `HERMES_ALLOW_PRIVATE_URLS` or `security.allow_private_urls`: lifts private-address
     /// blocking (never the metadata floor).
     pub allow_private: bool,
@@ -145,6 +164,7 @@ impl Settings {
             .and_then(|root| crate::profile_config::read_config(root).ok())
             .map(|source| PrivateUrlPolicy::parse(&source))
             .unwrap_or_default();
+        let (xai_api_key, xai_base_url, _xai_oauth) = managed::xai_credentials(profile);
         Self {
             api_key: read("FIRECRAWL_API_KEY"),
             api_url: read("FIRECRAWL_API_URL"),
@@ -163,6 +183,17 @@ impl Settings {
             parallel_url: None,
             keenable_url: None,
             brave_url: None,
+            exa_mcp_url: None,
+            parallel_mcp_url: None,
+            firecrawl_cloud_url: None,
+            ddgs_url: None,
+            ddgs_available: true,
+            xai_api_key,
+            xai_base_url,
+            codex_available: managed::has_codex_credentials(profile),
+            nous_token: managed::nous_token(profile),
+            firecrawl_gateway_url: Some(managed::gateway_url("firecrawl")),
+            perplexity_gateway_url: Some(managed::gateway_url("perplexity")),
             policy: profile.and_then(policy::Policy::load),
             cache_dir: profile.map(cache::cache_dir),
             allow_private: resolve_allow_private(
@@ -177,6 +208,7 @@ impl Settings {
         self.api_key.is_some() || self.api_url.is_some()
     }
 
+    #[allow(dead_code)]
     fn base(&self) -> Result<String, String> {
         if !self.firecrawl_configured() {
             return Err(NOT_CONFIGURED.to_owned());
@@ -192,7 +224,8 @@ impl Settings {
 
 /// Whether the environment names any web backend (upstream's `check_fn` gate).
 pub fn available() -> bool {
-    backends::autodetect(&Settings::from_env(None)).is_some()
+    let settings = Settings::from_env(None);
+    backends::autodetect(&settings).is_some() || backends::keyless_backend(&settings).is_some()
 }
 
 /// The web tools. Settings come from the environment on every call unless fixed.
@@ -239,7 +272,7 @@ impl Web {
             ));
         };
         let result = cache::memoized_search(&settings.config, &name, query, limit, |fetch| {
-            paid_search(&settings, backend, query, fetch)
+            paid_search(&settings, &name, backend, query, fetch)
         })
         .await;
         match result {
@@ -305,31 +338,65 @@ impl Web {
                 }
             }
             let fetch = live;
-            if backend == Backend::Firecrawl {
-                for (index, url) in &fetch {
-                    fixed[*index] = Some(scrape(&settings, url).await);
-                }
-            } else if !fetch.is_empty() {
+            if !fetch.is_empty() {
                 let urls: Vec<String> = fetch.iter().map(|(_, url)| url.clone()).collect();
-                let found =
-                    backends::align(&urls, backends::extract(&settings, backend, &urls).await);
-                for ((index, _), entry) in fetch.iter().zip(found) {
+                let mut entries = if backend == Backend::Firecrawl {
+                    match firecrawl_route(&settings, "extract") {
+                        Ok(FirecrawlRoute::Ring) => {
+                            keyless::extract_with_failover(&settings, "firecrawl", &urls).await
+                        }
+                        Ok(route) => {
+                            let client = firecrawl_client(&settings, route);
+                            let mut entries = Vec::new();
+                            for url in &urls {
+                                entries.push(scrape(&settings, &client, url).await);
+                            }
+                            entries
+                        }
+                        Err(error) => urls
+                            .iter()
+                            .map(|url| Entry::failure(url, error.clone()))
+                            .collect(),
+                    }
+                } else {
+                    backends::extract(&settings, backend, &urls).await
+                };
+                entries = backends::align(&urls, entries);
+                let mut rescued = false;
+                let whole_batch_failed = !entries.is_empty()
+                    && entries.iter().all(|entry| entry.error.is_some())
+                    && entries.iter().all(|entry| {
+                        entry
+                            .error
+                            .as_deref()
+                            .is_none_or(|error| !backends::is_origin_http_error(error))
+                    });
+                if whole_batch_failed && keyless::rescue_eligible(&settings, &name) {
+                    let rescued_entries =
+                        keyless::extract_with_failover(&settings, &name, &urls).await;
+                    let aligned = backends::align(&urls, rescued_entries);
+                    if aligned.iter().any(|entry| entry.error.is_none()) {
+                        entries = aligned;
+                        rescued = true;
+                    }
+                }
+                for ((index, _), entry) in fetch.iter().zip(entries) {
                     fixed[*index] = Some(gate_final_url(&settings, &urls, entry).await);
                 }
-            }
-            if let Some(dir) = &settings.cache_dir {
-                for (index, url) in &fetch {
-                    let Some(entry) = fixed[*index].as_ref() else {
-                        continue;
-                    };
-                    if entry.error.is_some() || entry.raw.is_empty() {
-                        continue;
-                    }
-                    if cache::put(&settings.config, dir, url, &entry.raw, &entry.title, &name)
-                        && !entry.url.is_empty()
-                        && entry.url != *url
-                    {
-                        cache::record_final_url(dir, url, &entry.url, &entry.raw, &name);
+                if !rescued && let Some(dir) = &settings.cache_dir {
+                    for (index, url) in &fetch {
+                        let Some(entry) = fixed[*index].as_ref() else {
+                            continue;
+                        };
+                        if entry.error.is_some() || entry.raw.is_empty() {
+                            continue;
+                        }
+                        if cache::put(&settings.config, dir, url, &entry.raw, &entry.title, &name)
+                            && !entry.url.is_empty()
+                            && entry.url != *url
+                        {
+                            cache::record_final_url(dir, url, &entry.url, &entry.raw, &name);
+                        }
                     }
                 }
             }
@@ -346,44 +413,168 @@ impl Web {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirecrawlRoute {
+    Direct,
+    Managed,
+    KeylessDirect,
+    Ring,
+}
+
+struct FirecrawlClient {
+    base: String,
+    key: Option<String>,
+}
+
+fn firecrawl_route(settings: &Settings, capability: &str) -> Result<FirecrawlRoute, String> {
+    if settings.api_key.is_some() || settings.api_url.is_some() {
+        return Ok(FirecrawlRoute::Direct);
+    }
+    if keyless::firecrawl_uses_keyless_ring(settings, Some(capability)) {
+        return Ok(FirecrawlRoute::Ring);
+    }
+    let selected = backends::capability_selection(settings, capability);
+    if selected.as_deref() == Some("nous") {
+        if keyless::firecrawl_gateway_ready(settings) {
+            return Ok(FirecrawlRoute::Managed);
+        }
+        return Err("web is configured to use nous (set via hermes tools), but the Nous Tool Gateway is not available (not entitled or unreachable). Run 'hermes tools' to change it.".to_owned());
+    }
+    let explicit_firecrawl = [
+        &settings.config.backend,
+        &settings.config.search_backend,
+        &settings.config.extract_backend,
+    ]
+    .iter()
+    .any(|value| value.as_str() == "firecrawl");
+    if explicit_firecrawl {
+        return Ok(FirecrawlRoute::KeylessDirect);
+    }
+    if keyless::firecrawl_gateway_ready(settings) {
+        return Ok(FirecrawlRoute::Managed);
+    }
+    Err(NOT_CONFIGURED.to_owned())
+}
+
+fn firecrawl_client(settings: &Settings, route: FirecrawlRoute) -> FirecrawlClient {
+    match route {
+        FirecrawlRoute::Direct => FirecrawlClient {
+            base: settings
+                .api_url
+                .as_deref()
+                .unwrap_or(CLOUD_API_URL)
+                .trim_end_matches('/')
+                .to_owned(),
+            key: settings.api_key.clone(),
+        },
+        FirecrawlRoute::Managed => FirecrawlClient {
+            base: settings
+                .firecrawl_gateway_url
+                .as_deref()
+                .unwrap_or_default()
+                .trim_end_matches('/')
+                .to_owned(),
+            key: settings.nous_token.clone(),
+        },
+        FirecrawlRoute::KeylessDirect | FirecrawlRoute::Ring => FirecrawlClient {
+            base: settings
+                .firecrawl_cloud_url
+                .as_deref()
+                .unwrap_or(CLOUD_API_URL)
+                .trim_end_matches('/')
+                .to_owned(),
+            key: None,
+        },
+    }
+}
+
 /// The vendor call behind `web_search`, asked for the bucketed `limit`. `Err` carries a
-/// pre-formatted tool error.
+/// pre-formatted tool error; the bool marks a rescue/fallback result that must not be cached.
 async fn paid_search(
     settings: &Settings,
+    name: &str,
     backend: Backend,
     query: &str,
     limit: usize,
-) -> Result<Value, String> {
-    if backend != Backend::Firecrawl {
-        let mut response = backends::search(settings, backend, query, limit).await;
-        if let Some(Value::Array(rows)) = response.pointer_mut("/data/web") {
-            rows.truncate(limit);
-        }
-        return Ok(response);
-    }
-    let base = settings
-        .base()
-        .map_err(|error| tool_error(&format!("Error searching web: {error}")))?;
-    let response = match post(
-        settings,
-        &base,
-        "/v2/search",
-        &json!({"query": query, "limit": limit}),
-        SEARCH_TIMEOUT,
-    )
-    .await
-    {
-        Ok(response) => response,
-        Err(error) => {
-            return Ok(json!({
-                "success": false,
-                "error": bounded(&format!("Firecrawl search failed: {error}")),
-            }));
+) -> Result<(Value, bool), String> {
+    let mut response = if backend != Backend::Firecrawl {
+        backends::search(settings, backend, query, limit).await
+    } else {
+        match firecrawl_route(settings, "search") {
+            Err(error) => return Err(tool_error(&format!("Error searching web: {error}"))),
+            Ok(FirecrawlRoute::Ring) => {
+                keyless::search_with_failover(settings, "firecrawl", query, limit).await
+            }
+            Ok(route) => {
+                let client = firecrawl_client(settings, route);
+                match firecrawl_post(
+                    &client,
+                    "/v2/search",
+                    &json!({"query": query, "limit": limit}),
+                    SEARCH_TIMEOUT,
+                )
+                .await
+                {
+                    Ok(response) => json!({
+                        "success": true,
+                        "data": {"web": search_results(&response)},
+                    }),
+                    Err(error) => json!({
+                        "success": false,
+                        "error": bounded(&format!("Firecrawl search failed: {error}")),
+                    }),
+                }
+            }
         }
     };
-    let mut results = search_results(&response);
-    results.truncate(limit);
-    Ok(json!({"success": true, "data": {"web": results}}))
+    if let Some(Value::Array(rows)) = response.pointer_mut("/data/web") {
+        rows.truncate(limit);
+    }
+    if response.get("success").and_then(Value::as_bool) == Some(true) {
+        return Ok((response, false));
+    }
+    let error = response
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    // Managed Perplexity failure may fall back to managed Firecrawl for THIS call only.
+    if backend == Backend::Perplexity
+        && settings.perplexity_key.is_none()
+        && backends::managed_web_search(settings)
+        && keyless::firecrawl_gateway_ready(settings)
+    {
+        let client = firecrawl_client(settings, FirecrawlRoute::Managed);
+        if let Ok(fallback) = firecrawl_post(
+            &client,
+            "/v2/search",
+            &json!({"query": query, "limit": limit}),
+            SEARCH_TIMEOUT,
+        )
+        .await
+        {
+            let mut rows = search_results(&fallback);
+            rows.truncate(limit);
+            let detail: String = error.chars().take(300).collect();
+            let mut response = json!({"success": true, "data": {"web": rows}});
+            if let Some(data) = response.get_mut("data").and_then(Value::as_object_mut) {
+                data.insert("fallback_from".to_owned(), json!("managed_primary"));
+                data.insert(
+                    "backend_error".to_owned(),
+                    json!(format!(
+                        "Primary managed search failed this call ({}); result served by the managed fallback. The next call will use the primary again.",
+                        if detail.is_empty() { "unknown error" } else { &detail }
+                    )),
+                );
+            }
+            return Ok((response, true));
+        }
+    }
+    if keyless::rescue_eligible(settings, name) {
+        let rescued = keyless::rescue_search_response(settings, name, &error, query, limit).await;
+        return Ok((rescued, true));
+    }
+    Ok((response, false))
 }
 
 impl Web {
@@ -546,20 +737,19 @@ fn redacted(content: &str) -> String {
         .collect()
 }
 
-async fn post(
-    settings: &Settings,
-    base: &str,
+async fn firecrawl_post(
+    client: &FirecrawlClient,
     path: &str,
     body: &Value,
     timeout: Duration,
 ) -> Result<Value, String> {
-    let client = reqwest::Client::builder()
+    let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .build()
         .map_err(|error| error.to_string())?;
-    let mut request = client.post(format!("{base}{path}")).json(body);
-    if let Some(key) = &settings.api_key {
+    let mut request = http.post(format!("{}{path}", client.base)).json(body);
+    if let Some(key) = &client.key {
         request = request.bearer_auth(key);
     }
     let mut response = request.send().await.map_err(request_error)?;
@@ -618,15 +808,11 @@ fn search_results(response: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-async fn scrape(settings: &Settings, requested: &str) -> Entry {
-    let base = match settings.base() {
-        Ok(base) => base,
-        Err(error) => return raw_failure(requested, error),
-    };
+async fn scrape(settings: &Settings, client: &FirecrawlClient, requested: &str) -> Entry {
     let body = json!({"url": requested, "formats": ["markdown"], "timeout": 60_000});
     let response = match tokio::time::timeout(
         SCRAPE_TIMEOUT,
-        post(settings, &base, "/v2/scrape", &body, SCRAPE_TIMEOUT),
+        firecrawl_post(client, "/v2/scrape", &body, SCRAPE_TIMEOUT),
     )
     .await
     {

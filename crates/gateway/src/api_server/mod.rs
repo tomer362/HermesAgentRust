@@ -9,9 +9,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
+use axum::ServiceExt;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -28,7 +30,7 @@ use hermes_runtime::{
     AdapterError, ApprovalDecision, CommittedTurn, Session, ToolDispatcher, ToolPreparation,
     TurnError, TurnInput, TurnLimits, run_turn,
 };
-use hermes_sqlite::{SessionNotFound, SqliteSession};
+use hermes_sqlite::{SessionNotFound, SqliteResponseStore, SqliteSession};
 use hermes_tools::profile_config as profiles;
 use hermes_tools::workspace::Workspace;
 use hermes_tools::{Tools, Toolset};
@@ -40,11 +42,13 @@ use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use tower::Layer;
 
 mod approval;
 mod idempotency;
 mod messages;
 pub mod platform;
+mod responses;
 mod review;
 mod runs;
 mod tool_progress;
@@ -117,6 +121,8 @@ struct GatewayState {
     api_key: Arc<str>,
     model_name: Arc<str>,
     profile_root: PathBuf,
+    /// The profile this gateway serves, for `/p/<profile>/` route validation.
+    profile_name: Option<String>,
     /// Digest of the profile and API key that namespaces idempotency keys.
     idempotency_scope: Arc<str>,
     /// Streamed turns that can be answered at `/v1/runs/{id}/approval`.
@@ -125,6 +131,10 @@ struct GatewayState {
     runs: Arc<runs::RunRegistry>,
     /// Per process, in memory, as upstream's `_idem_cache`.
     idempotency: Arc<IdempotencyCache<CompletedTurn>>,
+    /// Responses API state in the profile's `response_store.db`.
+    responses: Arc<SqliteResponseStore>,
+    /// Single-flight locks for durable Responses idempotency keys.
+    response_locks: Arc<responses::ResponseLocks>,
     /// Terminal background processes, alive across requests and scoped per session. Killed on
     /// shutdown (and when the last state clone drops).
     processes: Arc<hermes_tools::terminal::background::Registry>,
@@ -144,6 +154,9 @@ impl GatewayState {
             hermes_config::credentials::get("API_SERVER_MODEL_NAME").as_deref(),
         );
         let idempotency_scope = idempotency::scope(profile_name, api_key.trim());
+        let served_profile = profile_name
+            .map(str::to_owned)
+            .or_else(|| selected_profile_name(&profile_root));
         // Unreadable config keeps upstream's default cap, as `_resolve_api_server_int` does.
         let max_concurrent_runs = profiles::read_config(&profile_root)
             .ok()
@@ -154,12 +167,18 @@ impl GatewayState {
             model_name: Arc::from(model_name),
             profile_root: profile_root.clone(),
             idempotency_scope: Arc::from(idempotency_scope),
+            profile_name: served_profile,
             approvals: Arc::new(ApprovalRegistry::default()),
             runs: Arc::new(
                 runs::RunRegistry::durable(max_concurrent_runs, profile_root.clone())
                     .map_err(|error| anyhow::anyhow!("open the run store: {error}"))?,
             ),
             idempotency: Arc::new(IdempotencyCache::new()),
+            responses: Arc::new(
+                SqliteResponseStore::open(profile_root.clone())
+                    .map_err(|error| anyhow::anyhow!("open the response store: {error}"))?,
+            ),
+            response_locks: Arc::default(),
             processes: Arc::default(),
             reviews: Arc::default(),
         })
@@ -254,7 +273,8 @@ where
         runs.interrupt_all().await;
         processes.kill_all();
     };
-    axum::serve(listener, router(state))
+    let app = middleware::from_fn_with_state(state.clone(), profile_prefix).layer(router(state));
+    axum::serve(listener, app.into_make_service())
         .with_graceful_shutdown(shutdown)
         .await
         .context("serve API gateway")
@@ -292,7 +312,103 @@ fn router(state: GatewayState) -> Router {
             "/v1/runs/{run_id}/approval",
             post(approval::answer).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
         )
+        .route(
+            "/v1/responses",
+            post(responses::create).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
+        .route(
+            "/v1/responses/{response_id}",
+            get(responses::get).delete(responses::delete),
+        )
         .with_state(state)
+}
+
+/// Resolve the shared-listener `/p/<profile>/` prefix like upstream's profile-prefix
+/// middleware. This port serves one profile per listener: a prefix naming that profile
+/// (normalized to its lowercase id) is stripped and served; any other prefix fails closed
+/// with upstream's 404 instead of answering with the wrong agent's configuration.
+async fn profile_prefix(
+    State(state): State<GatewayState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path().to_owned();
+    let Some(rest) = path.strip_prefix("/p/") else {
+        return next.run(request).await;
+    };
+    let (raw_profile, tail) = match rest.split_once('/') {
+        Some((profile, tail)) => (profile.trim(), Some(tail)),
+        None => (rest.trim(), None),
+    };
+    let normalized = if raw_profile.is_empty() {
+        String::new()
+    } else if raw_profile.eq_ignore_ascii_case("default") {
+        "default".to_owned()
+    } else {
+        raw_profile.to_ascii_lowercase()
+    };
+    let served = state
+        .profile_name
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "default".to_owned());
+    let alias_default = normalized == "hermes"
+        && served == "default"
+        && !profiles_root(&state.profile_root).join("hermes").exists();
+    let accepted =
+        !normalized.is_empty() && tail.is_some() && (normalized == served || alias_default);
+    if !accepted {
+        if normalized == "hermes"
+            && served != "hermes"
+            && profiles_root(&state.profile_root).join("hermes").exists()
+        {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": {
+                    "message": "Profile 'hermes' exists on this host but this gateway does not serve it",
+                    "code": "profile_not_served",
+                }})),
+            )
+                .into_response();
+        }
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "Unknown or unconfigured profile", "code": "profile_unknown"})),
+        )
+            .into_response();
+    }
+    let tail = tail.unwrap_or("");
+    let new_path = if tail.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{tail}")
+    };
+    let path_and_query = match request.uri().query() {
+        Some(query) => format!("{new_path}?{query}"),
+        None => new_path,
+    };
+    let Ok(uri) = path_and_query.parse::<Uri>() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Invalid path"})),
+        )
+            .into_response();
+    };
+    *request.uri_mut() = uri;
+    next.run(request).await
+}
+
+/// The directory holding named profiles for this gateway's profile root.
+fn profiles_root(profile_root: &Path) -> PathBuf {
+    if let Some(parent) = profile_root.parent()
+        && parent.file_name().and_then(|name| name.to_str()) == Some("profiles")
+    {
+        return parent.to_path_buf();
+    }
+    if profile_root.file_name().and_then(|name| name.to_str()) == Some("profiles") {
+        return profile_root.to_path_buf();
+    }
+    profile_root.join("profiles")
 }
 
 async fn chat_completions(
@@ -772,8 +888,11 @@ fn gateway_tools(profile_root: &Path, source: &str, platform: &str) -> Result<To
     if enabled("skills") {
         toolsets.push(Toolset::SKILLS);
     }
-    // An explicit `web` entry always offers the tools; the default set offers them only when
-    // a Firecrawl backend is configured, as upstream's `check_fn` does.
+    if enabled("cronjob") {
+        toolsets.push(Toolset::CRONJOB);
+    }
+    // An explicit `web` entry always offers the tools; the default set follows upstream's
+    // `check_fn`, which lights up on any available backend including the keyless tier.
     let explicit_web = selected
         .as_ref()
         .is_some_and(|names| names.iter().any(|name| name == "web"));
@@ -1274,13 +1393,13 @@ fn chat_usage_payload(usage: TokenUsage) -> Value {
     })
 }
 
-struct GatewayStreamTask {
+struct GatewayStreamTask<T: Send + 'static = Result<CommittedTurn, TurnError>> {
     cancel: CancellationToken,
-    task: Option<tokio::task::JoinHandle<Result<CommittedTurn, TurnError>>>,
+    task: Option<tokio::task::JoinHandle<T>>,
     cleanup_grace: Duration,
 }
 
-impl Drop for GatewayStreamTask {
+impl<T: Send + 'static> Drop for GatewayStreamTask<T> {
     fn drop(&mut self) {
         self.cancel.cancel();
         let Some(mut task) = self.task.take() else {
