@@ -92,7 +92,8 @@ fn list(root: &Path, platform: &str) -> Result<()> {
 
 /// Toolsets this port's runtime for `platform` does not pick up from `platform_toolsets`:
 /// the chat CLI offers `file`, `terminal`, `web` and `session_search` only behind their
-/// `--toolset` flags, and the API server offers only `todo`, `memory`, `skills` and `web`.
+/// `--toolset` flags, and the API server offers only `todo`, `memory`, `skills`, `web` and
+/// `cronjob`.
 fn not_offered_from_config(platform: &str, name: &str) -> bool {
     match platform {
         "cli" => !CLI_OFFERED.contains(&name),
@@ -271,7 +272,7 @@ mod tests {
     #[test]
     fn default_cli_toolsets_match_the_registry_defaults() {
         let enabled = enabled_toolsets("", "cli").unwrap();
-        assert_eq!(enabled, ["todo", "clarify", "memory", "skills"]);
+        assert_eq!(enabled, ["todo", "clarify", "memory", "skills", "cronjob"]);
     }
 
     #[test]
@@ -286,7 +287,7 @@ mod tests {
         );
         assert_eq!(
             enabled_toolsets("", "api_server").unwrap(),
-            ["todo", "memory", "skills", "web"]
+            ["todo", "memory", "skills", "web", "cronjob"]
         );
     }
 
@@ -295,12 +296,12 @@ mod tests {
         let raw = "platform_toolsets:\n  cli: [hermes-cli, file]\n";
         assert_eq!(
             enabled_toolsets(raw, "cli").unwrap(),
-            ["todo", "clarify", "memory", "skills", "file"]
+            ["todo", "clarify", "memory", "skills", "cronjob", "file"]
         );
         let raw = "platform_toolsets:\n  api_server: [hermes-api-server]\n";
         assert_eq!(
             enabled_toolsets(raw, "api_server").unwrap(),
-            ["todo", "memory", "skills", "web"]
+            ["todo", "memory", "skills", "web", "cronjob"]
         );
     }
 
