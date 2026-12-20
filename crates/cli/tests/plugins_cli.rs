@@ -681,7 +681,7 @@ fn plugins_pack_export_pins_git_plugins_and_warns_on_local_ones() {
     let plugins = doc["plugins"].as_array().unwrap();
     assert_eq!(plugins.len(), 1, "{yaml}");
     assert_eq!(plugins[0]["repo"], "owner/demo");
-    assert_eq!(plugins[0]["ref"].as_str().unwrap().len(), 40);
+    assert!(matches!(plugins[0]["ref"].as_str().unwrap().len(), 40 | 64));
 
     let all = cli(&state, &["pack", "export"]);
     assert!(all.status.success(), "{}", stderr(&all));
