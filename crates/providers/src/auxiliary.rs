@@ -1,17 +1,33 @@
-//! `auxiliary.<task>` routing (`agent/auxiliary_client.py::_resolve_task_provider_model`): a
-//! task with its own provider, `base_url` or `api_key` talks to that endpoint instead of the main
-//! one. The `compression` and `background_review` tasks have callers in the port.
+//! `auxiliary.<task>` routing (`agent/auxiliary_client.py::_resolve_task_provider_model` and
+//! `resolve_provider_client`): a task with its own provider, `base_url` or `api_key` talks to that
+//! endpoint instead of the main one. The `compression` and `background_review` tasks have callers
+//! in the port.
 //!
-//! Keys and `OPENAI_BASE_URL` resolve through the selected profile's `.env` (`credentials`), then the
-//! process environment. The key order is the route's `api_key`, its `key_env` variable, the
-//! provider's standard variable, then the adapter's ambient `HERMES_*_API_KEY`.
+//! Keys and `OPENAI_BASE_URL` resolve through the selected profile's `.env` (`credentials`), then
+//! the process environment. The route resolves named custom entries (with `key_cmd`, `extra_body`,
+//! TLS and `session_affinity_header`), OAuth providers, and built-in providers whose credential
+//! pool leases a rotating key. A key order is explicit task key, pooled entry, then the provider's
+//! environment variables.
 
+use std::path::{Path, PathBuf};
+
+use hermes_config::credentials;
 use hermes_config::model::{AuxiliaryRoute, CompressionConfig};
 use hermes_config::providers::{CustomProvider, CustomProviders};
+use serde_json::Value;
 
 use crate::api_mode::ApiMode;
+use crate::key_cmd::build_command_token_provider;
 use crate::model::ChatModel;
-use hermes_config::credentials;
+use crate::pool::{self, Credential};
+
+const DEFAULT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
+const DEFAULT_XAI_OAUTH_BASE_URL: &str = "https://api.x.ai/v1";
+const DEFAULT_QWEN_BASE_URL: &str = "https://portal.qwen.ai/v1";
+const DEFAULT_MINIMAX_OAUTH_BASE_URL: &str = "https://api.minimax.io/anthropic";
+const MINIMAX_OAUTH_CN_BASE_URL: &str = "https://api.minimaxi.com/anthropic";
+const NOUS_DEFAULT_BASE_URL: &str = "https://inference-api.nousresearch.com/v1";
+const NO_KEY_REQUIRED: &str = "no-key-required";
 
 /// Apply the profile's `auxiliary.compression` to `model`: the main-route summary model, or the
 /// task's own endpoint.
@@ -21,10 +37,48 @@ pub fn apply(
     config: &CompressionConfig,
     providers: &CustomProviders,
 ) -> ChatModel {
-    let route = config
-        .auxiliary
-        .as_ref()
-        .and_then(|route| resolve(route, main_model, providers, Vec::new(), None));
+    apply_at(None, None, model, main_model, config, providers)
+}
+
+/// [`apply`] with the selected profile root and conversation session id, so an auxiliary route
+/// can lease a credential pool and carry a custom provider's `session_affinity_header`.
+pub fn apply_for(
+    profile_root: &Path,
+    session_id: Option<&str>,
+    model: ChatModel,
+    main_model: &str,
+    config: &CompressionConfig,
+    providers: &CustomProviders,
+) -> ChatModel {
+    apply_at(
+        Some(profile_root),
+        session_id,
+        model,
+        main_model,
+        config,
+        providers,
+    )
+}
+
+fn apply_at(
+    profile_root: Option<&Path>,
+    session_id: Option<&str>,
+    model: ChatModel,
+    main_model: &str,
+    config: &CompressionConfig,
+    providers: &CustomProviders,
+) -> ChatModel {
+    let route = config.auxiliary.as_ref().and_then(|route| {
+        resolve_context(
+            profile_root,
+            session_id,
+            route,
+            main_model,
+            providers,
+            Vec::new(),
+            None,
+        )
+    });
     model
         .with_summary_model(config.summary_model.clone())
         .with_auxiliary(route)
@@ -43,60 +97,218 @@ pub fn resolve(
     definitions: Vec<serde_json::Value>,
     system_prompt: Option<String>,
 ) -> Option<(ChatModel, String)> {
-    let provider = route.provider.as_deref();
-    if let Some(entry) = provider.and_then(|name| crate::custom::find(providers, name)) {
-        return resolve_custom(route, main_model, entry, definitions, system_prompt);
-    }
-    let named = provider.and_then(crate::registry::profile);
-    let base_url = match (&route.base_url, named) {
-        (Some(url), _) => url.clone(),
-        (None, Some(profile)) => profile
-            .aux_base_url_env
-            .and_then(credentials::secret)
-            .map(|url| url.trim_end_matches('/').to_owned())
-            .filter(|url| !url.is_empty())
-            .unwrap_or_else(|| profile.base_url.to_owned()),
-        (None, None) => return None,
-    };
-    let model = route.model.clone().unwrap_or_else(|| main_model.to_owned());
-    let mode = ApiMode::resolve(None, route.api_mode.as_deref(), &base_url).ok()?;
-    let key = route
-        .api_key
-        .clone()
-        .or_else(|| route.key_env.as_deref().and_then(credentials::secret))
-        .or_else(|| named.and_then(|profile| credentials::secret(profile.key_env)));
-    let transport = crate::registry::transport(mode);
-    let mut chat = transport
-        .plain(&base_url, model, definitions, system_prompt)
-        .ok()?;
-    if let Some(key) = key {
-        chat = transport.with_key(chat, key).ok()?;
-    }
-    let label = provider.map_or_else(|| "custom".to_owned(), str::to_owned);
-    Some((chat, label))
+    resolve_context(
+        None,
+        None,
+        route,
+        main_model,
+        providers,
+        definitions,
+        system_prompt,
+    )
 }
 
-/// A route naming a `providers:` / `custom_providers:` entry: the route's own `base_url`, key and
-/// `api_mode` compose over the entry's, which supplies whatever the route leaves blank
-/// (`_resolve_named_custom_branch`). The route's `key_env` outranks the entry's own credential.
+/// [`resolve`] with the selected profile root and conversation session id.
+pub fn resolve_for(
+    profile_root: &Path,
+    session_id: Option<&str>,
+    route: &AuxiliaryRoute,
+    main_model: &str,
+    providers: &CustomProviders,
+    definitions: Vec<serde_json::Value>,
+    system_prompt: Option<String>,
+) -> Option<(ChatModel, String)> {
+    resolve_context(
+        Some(profile_root),
+        session_id,
+        route,
+        main_model,
+        providers,
+        definitions,
+        system_prompt,
+    )
+}
+
+fn resolve_context(
+    profile_root: Option<&Path>,
+    session_id: Option<&str>,
+    route: &AuxiliaryRoute,
+    main_model: &str,
+    providers: &CustomProviders,
+    definitions: Vec<serde_json::Value>,
+    system_prompt: Option<String>,
+) -> Option<(ChatModel, String)> {
+    let effective_root: Option<PathBuf> = profile_root
+        .map(Path::to_path_buf)
+        .or_else(credentials::active_root);
+    let root = effective_root.as_deref();
+    let provider = route.provider.as_deref();
+
+    // Named custom entries win over alias rewriting, matching `_resolve_named_custom_branch`.
+    if let Some(name) = provider
+        && let Some(entry) = crate::custom::find(providers, name)
+    {
+        return resolve_custom(
+            root,
+            session_id,
+            route,
+            main_model,
+            entry,
+            definitions,
+            system_prompt,
+            None,
+            false,
+        );
+    }
+
+    let normalized = provider.map(normalize_provider).unwrap_or_default();
+    if provider.is_none() {
+        return route.base_url.as_deref().and_then(|_| {
+            resolve_bare_custom(
+                root,
+                session_id,
+                route,
+                None,
+                main_model,
+                providers,
+                definitions,
+                system_prompt,
+            )
+        });
+    }
+    if normalized == "custom" || is_local_server_alias(&normalized) {
+        return resolve_bare_custom(
+            root,
+            session_id,
+            route,
+            provider,
+            main_model,
+            providers,
+            definitions,
+            system_prompt,
+        );
+    }
+
+    if is_oauth_provider(&normalized)
+        && let Some(resolved) = resolve_oauth(
+            root,
+            session_id,
+            &normalized,
+            route,
+            main_model,
+            definitions.clone(),
+            system_prompt.clone(),
+        )
+    {
+        return Some(resolved);
+    }
+
+    let profile = crate::registry::profile(&normalized)
+        .or_else(|| crate::registry::route_profile(&normalized));
+    if let Some(profile) = profile {
+        return resolve_profile_route(
+            root,
+            session_id,
+            profile,
+            provider,
+            route,
+            main_model,
+            definitions,
+            system_prompt,
+        );
+    }
+
+    if route.base_url.is_some() {
+        return resolve_bare_custom(
+            root,
+            session_id,
+            route,
+            provider,
+            main_model,
+            providers,
+            definitions,
+            system_prompt,
+        );
+    }
+    None
+}
+
+fn normalize_provider(raw: &str) -> String {
+    let mut normalized = raw.trim().to_ascii_lowercase();
+    if let Some(suffix) = normalized.strip_prefix("custom:") {
+        let suffix = suffix.trim();
+        return if suffix.is_empty() {
+            "custom".to_owned()
+        } else {
+            suffix.to_owned()
+        };
+    }
+    normalized = match normalized.as_str() {
+        "codex" | "chatgpt" | "chatgpt-codex" => "openai-codex".to_owned(),
+        "x-ai-oauth" | "grok-oauth" | "xai-grok-oauth" => "xai-oauth".to_owned(),
+        "minimax-portal" | "minimax-global" | "minimax_oauth" => "minimax-oauth".to_owned(),
+        "qwen-portal" | "qwen-cli" => "qwen-oauth".to_owned(),
+        other => other.to_owned(),
+    };
+    match normalized.as_str() {
+        "openai" => "openai".to_owned(),
+        other => crate::registry::route_profile(other)
+            .map_or_else(|| other.to_owned(), |profile| profile.name.to_owned()),
+    }
+}
+
+fn is_local_server_alias(provider: &str) -> bool {
+    matches!(
+        provider,
+        "ollama" | "vllm" | "llamacpp" | "llama.cpp" | "llama-cpp"
+    )
+}
+
+fn is_oauth_provider(provider: &str) -> bool {
+    matches!(
+        provider,
+        "nous" | "openai-codex" | "xai-oauth" | "qwen-oauth" | "minimax-oauth"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resolve_custom(
+    root: Option<&Path>,
+    session_id: Option<&str>,
     route: &AuxiliaryRoute,
     main_model: &str,
     entry: &CustomProvider,
     definitions: Vec<serde_json::Value>,
     system_prompt: Option<String>,
+    label_override: Option<String>,
+    local_alias: bool,
 ) -> Option<(ChatModel, String)> {
-    let key = route
+    let explicit_key = route
         .api_key
         .clone()
+        .filter(|key| !key.trim().is_empty())
         .or_else(|| route.key_env.as_deref().and_then(credentials::secret));
+    let mut binding = None;
+    let key_for_entry = if local_alias {
+        Some(explicit_key.unwrap_or_else(|| NO_KEY_REQUIRED.to_owned()))
+    } else if let Some(key) = explicit_key {
+        Some(key)
+    } else if let Some(root) = root {
+        let pool_key = pool::custom_pool_key(&entry.name, entry.provider_key.as_deref());
+        binding =
+            pool::lease(root, Some(&pool_key)).filter(|binding| !binding.key().trim().is_empty());
+        binding.as_ref().map(|binding| binding.key().to_owned())
+    } else {
+        None
+    };
     let resolved = crate::custom::route(
         entry,
         route.base_url.as_deref(),
-        key,
+        key_for_entry,
         None,
         route.api_mode.as_deref(),
-    );
+    )
+    .with_session_id(session_id);
     let model = route
         .model
         .clone()
@@ -107,5 +319,589 @@ fn resolve_custom(
         .plain(base_url, model, definitions, system_prompt)
         .ok()?;
     let chat = crate::custom::finish(chat, &resolved).ok()?;
-    Some((chat, resolved.provider))
+    let chat = match binding {
+        Some(binding) => chat.with_pool(Some(binding)).ok()?,
+        None => chat,
+    };
+    let label = label_override.unwrap_or_else(|| resolved.provider.clone());
+    Some((chat, label))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_bare_custom(
+    root: Option<&Path>,
+    session_id: Option<&str>,
+    route: &AuxiliaryRoute,
+    provider_label: Option<&str>,
+    main_model: &str,
+    providers: &CustomProviders,
+    definitions: Vec<serde_json::Value>,
+    system_prompt: Option<String>,
+) -> Option<(ChatModel, String)> {
+    let base_url = route
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())?
+        .trim_end_matches('/')
+        .to_owned();
+    let local_alias = provider_label.is_some_and(|label| {
+        let normalized = normalize_provider(label);
+        is_local_server_alias(&normalized)
+    });
+    if let Some(entry) = providers.find_by_base_url(&base_url) {
+        let label = provider_label.map_or_else(|| entry.name.clone(), str::to_owned);
+        return resolve_custom(
+            root,
+            session_id,
+            route,
+            main_model,
+            entry,
+            definitions,
+            system_prompt,
+            Some(label),
+            local_alias,
+        );
+    }
+    let explicit_key = route
+        .api_key
+        .clone()
+        .filter(|key| !key.trim().is_empty())
+        .or_else(|| route.key_env.as_deref().and_then(credentials::secret));
+    let key = explicit_key.or_else(|| local_alias.then(|| NO_KEY_REQUIRED.to_owned()));
+    let model = route.model.clone().unwrap_or_else(|| main_model.to_owned());
+    let mode = ApiMode::resolve(None, route.api_mode.as_deref(), &base_url).ok()?;
+    let transport = crate::registry::transport(mode);
+    let mut chat = transport
+        .plain(&base_url, model, definitions, system_prompt)
+        .ok()?;
+    if let Some(key) = key {
+        chat = transport.with_key(chat, key).ok()?;
+    }
+    let label = provider_label.map_or_else(|| "custom".to_owned(), str::to_owned);
+    Some((chat, label))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_profile_route(
+    root: Option<&Path>,
+    session_id: Option<&str>,
+    profile: &'static crate::registry::ProviderProfile,
+    requested_label: Option<&str>,
+    route: &AuxiliaryRoute,
+    main_model: &str,
+    definitions: Vec<serde_json::Value>,
+    system_prompt: Option<String>,
+) -> Option<(ChatModel, String)> {
+    let explicit_key = route
+        .api_key
+        .clone()
+        .filter(|key| !key.trim().is_empty())
+        .or_else(|| route.key_env.as_deref().and_then(credentials::secret));
+    let binding = if explicit_key.is_none() {
+        root.and_then(|root| pool::lease(root, Some(profile.name)))
+    } else {
+        None
+    };
+    let mut key = explicit_key;
+    if key.is_none()
+        && let Some(binding) = &binding
+        && !binding.key().trim().is_empty()
+    {
+        key = Some(binding.key().to_owned());
+    }
+    if key.is_none() {
+        let mut variables = vec![profile.key_env];
+        variables.extend(crate::registry::credential_envs(profile).iter().copied());
+        key = variables
+            .iter()
+            .find_map(|variable| credentials::secret(variable));
+    }
+    if key.is_none() {
+        if crate::registry::requires_credential(profile) {
+            return None;
+        }
+        key = Some(crate::custom::LMSTUDIO_NOAUTH_PLACEHOLDER.to_owned());
+    }
+    let key = key?;
+
+    let mut base_url = route
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(|url| url.trim_end_matches('/').to_owned());
+    if base_url.is_none()
+        && let Some(binding) = &binding
+        && let Some(url) = credential_base_url(binding.credential())
+    {
+        base_url = Some(url);
+    }
+    let base_url = base_url.unwrap_or_else(|| {
+        profile
+            .aux_base_url_env
+            .and_then(credentials::secret)
+            .map(|url| url.trim_end_matches('/').to_owned())
+            .filter(|url| !url.is_empty())
+            .unwrap_or_else(|| profile.base_url.to_owned())
+    });
+    let base_url = if profile.name == "lmstudio" {
+        crate::registry::normalize_lmstudio_base_url(&base_url)
+    } else {
+        base_url
+    };
+    let mode = route
+        .api_mode
+        .as_deref()
+        .and_then(|text| ApiMode::configured(Some(text)).ok())
+        .or_else(|| crate::registry::declared_api_mode(profile))
+        .unwrap_or_else(|| ApiMode::infer_from_url(&base_url));
+    let model = route.model.clone().unwrap_or_else(|| main_model.to_owned());
+    let transport = crate::registry::transport(mode);
+    let chat = transport
+        .plain(&base_url, model, definitions, system_prompt)
+        .ok()?;
+    let chat = transport.with_key(chat, key).ok()?;
+    let mut headers = Vec::new();
+    if is_opencode_target(profile.name, &base_url) {
+        let key = session_id
+            .map(crate::custom::affinity_key_from_session)
+            .filter(|key| !key.is_empty())
+            .unwrap_or_else(|| {
+                let id = uuid::Uuid::new_v4().simple().to_string();
+                format!("oneshot-{}", &id[..16])
+            });
+        headers.push(("x-opencode-session".to_owned(), key));
+    }
+    let chat = if headers.is_empty() {
+        chat
+    } else {
+        transport.with_headers(chat, &headers).ok()?
+    };
+    let chat = match binding {
+        Some(binding) => chat.with_pool(Some(binding)).ok()?,
+        None => chat,
+    };
+    let label = requested_label
+        .map(str::to_owned)
+        .unwrap_or_else(|| profile.name.to_owned());
+    Some((chat, label))
+}
+
+fn is_opencode_target(provider: &str, base_url: &str) -> bool {
+    provider.starts_with("opencode-")
+        || reqwest::Url::parse(base_url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+            .is_some_and(|host| host == "opencode.ai" || host.ends_with(".opencode.ai"))
+}
+
+fn credential_base_url(credential: &Credential) -> Option<String> {
+    credential
+        .inference_base_url
+        .as_deref()
+        .or(credential.base_url.as_deref())
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(|url| url.trim_end_matches('/').to_owned())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_oauth(
+    root: Option<&Path>,
+    session_id: Option<&str>,
+    canonical: &str,
+    route: &AuxiliaryRoute,
+    main_model: &str,
+    definitions: Vec<serde_json::Value>,
+    system_prompt: Option<String>,
+) -> Option<(ChatModel, String)> {
+    let binding = root.and_then(|root| pool::lease(root, Some(canonical)));
+    let mut key = None;
+    let mut stored_base = None;
+    if let Some(binding) = &binding {
+        if !binding.key().trim().is_empty() {
+            key = Some(binding.key().trim().to_owned());
+        }
+        stored_base = credential_base_url(binding.credential());
+    }
+    if key.is_none() {
+        let (state_key, state_base) = oauth_state_credentials(root, canonical);
+        key = state_key;
+        if stored_base.is_none() {
+            stored_base = state_base;
+        }
+    }
+    let key = key?;
+    let model = route.model.clone().unwrap_or_else(|| main_model.to_owned());
+    if model.trim().is_empty() {
+        return None;
+    }
+    let explicit_base = route
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(|url| url.trim_end_matches('/').to_owned());
+    let base_url = match canonical {
+        "nous" => explicit_base
+            .or_else(|| {
+                credentials::secret("NOUS_INFERENCE_BASE_URL")
+                    .map(|url| url.trim_end_matches('/').to_owned())
+            })
+            .or(stored_base)
+            .unwrap_or_else(|| NOUS_DEFAULT_BASE_URL.to_owned()),
+        "openai-codex" => explicit_base
+            .or_else(|| {
+                credentials::secret("HERMES_CODEX_BASE_URL")
+                    .map(|url| url.trim_end_matches('/').to_owned())
+            })
+            .or(stored_base)
+            .unwrap_or_else(|| DEFAULT_CODEX_BASE_URL.to_owned()),
+        "xai-oauth" => {
+            let candidate = explicit_base
+                .or_else(|| {
+                    credentials::secret("HERMES_XAI_BASE_URL")
+                        .or_else(|| credentials::secret("XAI_BASE_URL"))
+                        .map(|url| url.trim_end_matches('/').to_owned())
+                })
+                .or(stored_base)
+                .unwrap_or_default();
+            validate_xai_base_url(&candidate)
+        }
+        "qwen-oauth" => explicit_base
+            .or_else(|| {
+                credentials::secret("HERMES_QWEN_BASE_URL")
+                    .map(|url| url.trim_end_matches('/').to_owned())
+            })
+            .or(stored_base)
+            .unwrap_or_else(|| DEFAULT_QWEN_BASE_URL.to_owned()),
+        "minimax-oauth" => explicit_base
+            .or(stored_base)
+            .unwrap_or_else(|| DEFAULT_MINIMAX_OAUTH_BASE_URL.to_owned()),
+        _ => return None,
+    };
+    let mode = match canonical {
+        "openai-codex" | "xai-oauth" => ApiMode::CodexResponses,
+        "minimax-oauth" => ApiMode::AnthropicMessages,
+        "nous" | "qwen-oauth" => route
+            .api_mode
+            .as_deref()
+            .and_then(|text| ApiMode::configured(Some(text)).ok())
+            .unwrap_or_else(|| ApiMode::infer_from_url(&base_url)),
+        _ => return None,
+    };
+    let transport = crate::registry::transport(mode);
+    let chat = transport
+        .plain(&base_url, model, definitions, system_prompt)
+        .ok()?;
+    let chat = transport.with_key(chat, key).ok()?;
+    let mut headers = Vec::new();
+    if let Some(session_id) = session_id
+        && is_opencode_target(canonical, &base_url)
+    {
+        headers.push((
+            "x-opencode-session".to_owned(),
+            crate::custom::affinity_key_from_session(session_id),
+        ));
+    }
+    let chat = if headers.is_empty() {
+        chat
+    } else {
+        transport.with_headers(chat, &headers).ok()?
+    };
+    let chat = match binding {
+        Some(binding) => chat.with_pool(Some(binding)).ok()?,
+        None => chat,
+    };
+    Some((chat, canonical.to_owned()))
+}
+
+fn oauth_state_credentials(
+    root: Option<&Path>,
+    canonical: &str,
+) -> (Option<String>, Option<String>) {
+    let state = root.and_then(|root| provider_state(root, canonical));
+    match canonical {
+        "nous" => {
+            let token = state.as_ref().and_then(|state| {
+                ["agent_key", "access_token"]
+                    .into_iter()
+                    .find_map(|field| usable_token_field(state, field))
+            });
+            let base = state
+                .as_ref()
+                .and_then(|state| field_text(state, "inference_base_url"));
+            (token, base)
+        }
+        "openai-codex" => {
+            let token = state.as_ref().and_then(|state| {
+                usable_token_field(state.get("tokens").unwrap_or(&Value::Null), "access_token")
+                    .or_else(|| usable_token_field(state, "access_token"))
+            });
+            let base = state
+                .as_ref()
+                .and_then(|state| field_text(state, "base_url"))
+                .map(|url| url.trim_end_matches('/').to_owned());
+            (token, base)
+        }
+        "xai-oauth" => {
+            let token = state.as_ref().and_then(|state| {
+                usable_token_field(state.get("tokens").unwrap_or(&Value::Null), "access_token")
+                    .or_else(|| usable_token_field(state, "access_token"))
+            });
+            let base = state
+                .as_ref()
+                .and_then(|state| field_text(state, "base_url"))
+                .map(|url| url.trim_end_matches('/').to_owned());
+            (token, base)
+        }
+        "qwen-oauth" => {
+            let state_token = state.as_ref().and_then(|state| {
+                usable_token_field(state.get("tokens").unwrap_or(&Value::Null), "access_token")
+                    .or_else(|| usable_token_field(state, "access_token"))
+            });
+            let file_token = qwen_cli_access_token();
+            let token = state_token.or(file_token);
+            let base = state
+                .as_ref()
+                .and_then(|state| field_text(state, "base_url"))
+                .map(|url| url.trim_end_matches('/').to_owned());
+            (token, base)
+        }
+        "minimax-oauth" => {
+            let token = state.as_ref().and_then(|state| {
+                usable_token_field(state.get("tokens").unwrap_or(&Value::Null), "access_token")
+                    .or_else(|| usable_token_field(state, "access_token"))
+            });
+            let base = state.as_ref().and_then(|state| {
+                field_text(state, "inference_base_url").or_else(|| {
+                    (field_text(state, "region").as_deref() == Some("cn"))
+                        .then(|| MINIMAX_OAUTH_CN_BASE_URL.to_owned())
+                })
+            });
+            (token, base)
+        }
+        _ => (None, None),
+    }
+}
+
+fn qwen_cli_access_token() -> Option<String> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    let path = PathBuf::from(home).join(".qwen").join("oauth_creds.json");
+    let text = std::fs::read_to_string(path).ok()?;
+    let document: Value = serde_json::from_str(&text).ok()?;
+    usable_token_field(&document, "access_token")
+}
+
+fn provider_state(root: &Path, provider: &str) -> Option<Value> {
+    let text = std::fs::read_to_string(pool::auth_path(root)).ok()?;
+    let document: Value = serde_json::from_str(&text).ok()?;
+    document
+        .get("providers")
+        .and_then(|providers| providers.get(provider))
+        .filter(|value| value.is_object())
+        .cloned()
+}
+
+fn field_text(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+fn usable_token_field(value: &Value, key: &str) -> Option<String> {
+    let token = field_text(value, key)?;
+    (!jwt_expired(&token)).then_some(token)
+}
+
+/// Decode a JWT payload's `exp` and report a token that is already expired; opaque tokens count
+/// as usable.
+fn jwt_expired(token: &str) -> bool {
+    let Some(payload) = token.split('.').nth(1) else {
+        return false;
+    };
+    let Ok(bytes) = base64url_decode(payload) else {
+        return false;
+    };
+    let Ok(claims) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    let Some(exp) = claims.get("exp").and_then(Value::as_f64) else {
+        return false;
+    };
+    let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+    now > exp
+}
+
+fn base64url_decode(segment: &str) -> Result<Vec<u8>, ()> {
+    let mut bits = 0u32;
+    let mut count = 0;
+    let mut out = Vec::new();
+    for byte in segment.trim_end_matches('=').bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            _ => return Err(()),
+        };
+        bits = (bits << 6) | u32::from(value);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            out.push(u8::try_from((bits >> count) & 0xff).map_err(|_| ())?);
+        }
+    }
+    Ok(out)
+}
+
+fn validate_xai_base_url(candidate: &str) -> String {
+    let candidate = candidate.trim().trim_end_matches('/');
+    if candidate.is_empty() {
+        return DEFAULT_XAI_OAUTH_BASE_URL.to_owned();
+    }
+    let valid = reqwest::Url::parse(candidate).ok().is_some_and(|url| {
+        let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && (host == "x.ai" || host.ends_with(".x.ai"))
+    });
+    if valid {
+        candidate.to_owned()
+    } else {
+        eprintln!(
+            "Warning: refusing xAI base_url override {candidate} — the xai-oauth bearer is only valid against xAI's inference API; using {DEFAULT_XAI_OAUTH_BASE_URL} instead."
+        );
+        DEFAULT_XAI_OAUTH_BASE_URL.to_owned()
+    }
+}
+
+/// Route a one-off command token source onto a model (used by callers outside `custom::finish`,
+/// for example a main route assembled without a `Route`).
+pub fn key_source_for(
+    command: &str,
+    label: &str,
+) -> Option<std::sync::Arc<crate::key_cmd::CommandTokenSource>> {
+    build_command_token_provider(command, label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hermes_config::model::ModelConfig;
+    use serde_json::json;
+
+    fn route_of(yaml: &str) -> AuxiliaryRoute {
+        ModelConfig::parse(yaml)
+            .unwrap()
+            .compression
+            .auxiliary
+            .expect("auxiliary route")
+    }
+
+    #[test]
+    fn resolves_named_custom_with_extra_body_tls_and_affinity_metadata() {
+        let providers = ModelConfig::parse(
+            "providers:\n  proxy:\n    api: https://proxy.test/v1\n    api_key: sk-secret-key\n    extra_body: {user: proxy-user}\n    session_affinity_header: x-litellm-session-id\n    ssl_verify: false\n",
+        )
+        .unwrap()
+        .custom_providers;
+        let route = route_of("auxiliary:\n  compression:\n    provider: proxy\n");
+        let (model, label) =
+            resolve(&route, "main-model", &providers, Vec::new(), None).expect("resolved");
+        assert_eq!(label, "proxy");
+        assert!(model.name().is_some());
+    }
+
+    #[test]
+    fn oauth_state_seeds_nous_and_codex_routes() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            pool::auth_path(root.path()),
+            json!({"providers": {
+                "nous": {"access_token": "nous-access-token", "inference_base_url": "https://nous.test/v1"},
+                "openai-codex": {"tokens": {"access_token": "codex-token"}}
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let route =
+            route_of("auxiliary:\n  compression:\n    provider: nous\n    model: hermes-model\n");
+        let (_, label) = resolve_for(
+            root.path(),
+            None,
+            &route,
+            "main",
+            &CustomProviders::default(),
+            Vec::new(),
+            None,
+        )
+        .expect("nous resolves");
+        assert_eq!(label, "nous");
+
+        let route =
+            route_of("auxiliary:\n  compression:\n    provider: codex\n    model: gpt-5.4\n");
+        let (_, label) = resolve_for(
+            root.path(),
+            None,
+            &route,
+            "main",
+            &CustomProviders::default(),
+            Vec::new(),
+            None,
+        )
+        .expect("codex resolves");
+        assert_eq!(label, "openai-codex");
+    }
+
+    #[test]
+    fn builtin_provider_pool_leases_its_key_and_uses_its_base_url() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            pool::auth_path(root.path()),
+            json!({"credential_pool": {"openrouter": [{
+                "id": "ks", "label": "primary", "auth_type": "api_key",
+                "priority": 0, "source": "manual", "access_token": "sk-pooled-key",
+                "base_url": "https://openrouter.test/v1"
+            }]}})
+            .to_string(),
+        )
+        .unwrap();
+        let route =
+            route_of("auxiliary:\n  compression:\n    provider: openrouter\n    model: cheap\n");
+        let (model, label) = resolve_for(
+            root.path(),
+            None,
+            &route,
+            "main",
+            &CustomProviders::default(),
+            Vec::new(),
+            None,
+        )
+        .expect("resolved");
+        assert_eq!(label, "openrouter");
+        assert_eq!(model.name(), Some("cheap"));
+    }
+
+    #[test]
+    fn xai_oauth_base_override_rejects_non_xai_hosts() {
+        assert_eq!(
+            validate_xai_base_url("https://api.x.ai/v1"),
+            "https://api.x.ai/v1"
+        );
+        assert_eq!(
+            validate_xai_base_url("https://evil.example/v1"),
+            DEFAULT_XAI_OAUTH_BASE_URL
+        );
+        assert_eq!(
+            validate_xai_base_url("http://api.x.ai/v1"),
+            DEFAULT_XAI_OAUTH_BASE_URL
+        );
+    }
 }

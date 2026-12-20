@@ -244,6 +244,96 @@ fn explicit_base_url_composes_over_the_entry_and_keeps_its_key() {
     assert_eq!(seen[0].header("authorization"), Some("Bearer entry-key-1"));
 }
 
+#[test]
+fn key_cmd_mints_the_bearer_and_beats_a_static_key() {
+    let (address, task) = server(vec![completion("hello")]);
+    let state = tempdir().unwrap();
+    std::fs::write(
+        state.path().join("config.yaml"),
+        format!(
+            "model:\n  provider: box\n  default: m\ncustom_providers:\n  - name: box\n    base_url: http://{address}/v1\n    api_key: stale-static-key\n    key_cmd: \"echo minted-token\"\n"
+        ),
+    )
+    .unwrap();
+    let output = chat(state.path());
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let seen = task.join().unwrap();
+    assert_eq!(seen[0].header("authorization"), Some("Bearer minted-token"));
+}
+
+#[test]
+fn custom_entry_extra_body_merges_into_request_bodies() {
+    let (address, task) = server(vec![completion("hello")]);
+    let state = tempdir().unwrap();
+    std::fs::write(
+        state.path().join("config.yaml"),
+        format!(
+            "model:\n  provider: box\n  default: m\ncustom_providers:\n  - name: box\n    base_url: http://{address}/v1\n    api_key: box-key-1234\n    extra_body:\n      user: proxy-user\n      metadata:\n        tier: entry\n"
+        ),
+    )
+    .unwrap();
+    let output = chat(state.path());
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let seen = task.join().unwrap();
+    assert_eq!(seen[0].body["user"], "proxy-user");
+    assert_eq!(seen[0].body["metadata"], json!({"tier": "entry"}));
+    assert_eq!(seen[0].body["model"], "m");
+}
+
+#[test]
+fn session_affinity_header_carries_the_conversation_id() {
+    let (address, task) = server(vec![completion("hello"), completion("again")]);
+    let state = tempdir().unwrap();
+    std::fs::write(
+        state.path().join("config.yaml"),
+        format!(
+            "model:\n  provider: box\n  default: m\ncustom_providers:\n  - name: box\n    base_url: http://{address}/v1\n    api_key: box-key-1234\n    session_affinity_header: x-litellm-session-id\n"
+        ),
+    )
+    .unwrap();
+    let first = hermes(state.path())
+        .args(["chat", "-q", "Hi", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let session_id = String::from_utf8_lossy(&first.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|event| {
+            event
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .expect("chat json reports the session id");
+    let second = hermes(state.path())
+        .args(["chat", "--resume", &session_id, "-q", "Again", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let seen = task.join().unwrap();
+    assert_eq!(
+        seen[1].header("x-litellm-session-id"),
+        Some(session_id.as_str())
+    );
+}
+
 struct ChildGuard(Child);
 
 impl Drop for ChildGuard {
@@ -265,7 +355,7 @@ fn compression_route_can_name_a_custom_provider() {
     std::fs::write(
         state.path().join("config.yaml"),
         format!(
-            "model:\n  default: main-model\n  api_mode: chat_completions\n  base_url: http://{main_address}/v1\n  context_length: 4000\ncompression:\n  protect_first_n: 1\nauxiliary:\n  compression:\n    provider: summarizer\n    model: sum-model\ncustom_providers:\n  - name: Summarizer\n    base_url: http://{aux_address}/v1\n    key_env: SUM_KEY\n    extra_headers: {{X-Aux: \"yes\"}}\n"
+            "model:\n  default: main-model\n  api_mode: chat_completions\n  base_url: http://{main_address}/v1\n  context_length: 4000\ncompression:\n  protect_first_n: 1\nauxiliary:\n  compression:\n    provider: summarizer\n    model: sum-model\ncustom_providers:\n  - name: Summarizer\n    base_url: http://{aux_address}/v1\n    key_env: SUM_KEY\n    extra_headers: {{X-Aux: \"yes\"}}\n    extra_body: {{user: aux-proxy-user}}\n    session_affinity_header: x-aux-session-id\n"
         ),
     )
     .unwrap();
@@ -326,6 +416,12 @@ fn compression_route_can_name_a_custom_provider() {
         Some("Bearer summary-secret")
     );
     assert_eq!(aux[0].header("x-aux"), Some("yes"));
+    assert_eq!(aux[0].body["user"], "aux-proxy-user");
+    assert!(
+        aux[0]
+            .header("x-aux-session-id")
+            .is_some_and(|value| !value.is_empty())
+    );
     let main = main_task.join().unwrap();
     assert_eq!(main[0].header("authorization"), Some("Bearer main-key"));
     assert!(main[0].header("x-aux").is_none());

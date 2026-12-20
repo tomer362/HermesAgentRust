@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
@@ -14,6 +15,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::fixture::FixtureModel;
+use crate::key_cmd::CommandTokenSource;
+use crate::tls::TlsConfig;
 use truncation::{Attempt, Recovery, Step};
 
 mod anthropic;
@@ -107,6 +110,42 @@ impl ChatModel {
         Ok(self)
     }
 
+    /// Draw this client's bearer from a `key_cmd` token source on every request.
+    pub fn with_key_source(mut self, source: Arc<CommandTokenSource>) -> Self {
+        match &mut self {
+            Self::Fixture(_) => {}
+            Self::Completions(model) => model.key_source = Some(source),
+            Self::Messages(model) => model.key_source = Some(source),
+            Self::Responses(model) => model.key_source = Some(source),
+        }
+        self
+    }
+
+    /// Apply a custom provider's TLS settings to the HTTP client.
+    pub fn with_tls(mut self, tls: &TlsConfig) -> Result<Self> {
+        match &mut self {
+            Self::Fixture(_) => {}
+            Self::Completions(model) => model.apply_tls(tls)?,
+            Self::Messages(model) => model.apply_tls(tls)?,
+            Self::Responses(model) => model.apply_tls(tls)?,
+        }
+        Ok(self)
+    }
+
+    /// Merge a custom provider's `extra_body` into every request body.
+    pub fn with_extra_body(mut self, extra_body: Option<serde_json::Value>) -> Self {
+        let extra_body = extra_body
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        match &mut self {
+            Self::Fixture(_) => {}
+            Self::Completions(model) => model.extra_body = extra_body,
+            Self::Messages(model) => model.extra_body = extra_body,
+            Self::Responses(model) => model.extra_body = extra_body,
+        }
+        self
+    }
+
     /// The pool this client leases its key from, if any.
     pub fn pool(&self) -> Option<&crate::pool::Binding> {
         match self {
@@ -133,7 +172,10 @@ impl ChatModel {
     fn set_api_key(&mut self, key: &str) -> Result<(), AdapterError> {
         match self {
             Self::Fixture(_) => {}
-            Self::Completions(model) => model.key = Some(key.to_owned()),
+            Self::Completions(model) => {
+                model.key = Some(key.to_owned());
+                model.key_source = None;
+            }
             Self::Messages(model) => model
                 .set_api_key(key)
                 .map_err(|error| io::Error::other(error.to_string()))?,
@@ -207,6 +249,10 @@ pub struct Completions {
     system_prompt: Option<String>,
     reasoning_route: reasoning_replay::ChatRoute,
     summary_model: Option<String>,
+    headers: Vec<(String, String)>,
+    tls: TlsConfig,
+    extra_body: serde_json::Map<String, Value>,
+    key_source: Option<Arc<CommandTokenSource>>,
     pub(super) auxiliary: Option<Box<Auxiliary>>,
     pub(super) pool: Option<Box<crate::pool::Binding>>,
     pub(super) api_note: Option<String>,
@@ -249,6 +295,10 @@ impl Completions {
             system_prompt,
             reasoning_route,
             summary_model: None,
+            headers: Vec::new(),
+            tls: TlsConfig::default(),
+            extra_body: serde_json::Map::new(),
+            key_source: None,
             api_note: None,
             auxiliary: None,
             pool: None,
@@ -259,13 +309,35 @@ impl Completions {
     #[must_use]
     pub fn with_api_key(mut self, key: String) -> Self {
         self.key = Some(key);
+        self.key_source = None;
         self
     }
 
     /// Send a custom provider's `extra_headers` on every request.
     pub fn with_extra_headers(mut self, headers: &[(String, String)]) -> Result<Self> {
-        self.client = build_client(&self.endpoint, headers)?;
+        self.headers = headers.to_vec();
+        self.rebuild_client()?;
         Ok(self)
+    }
+
+    pub(super) fn apply_tls(&mut self, tls: &TlsConfig) -> Result<()> {
+        self.tls = tls.clone();
+        self.rebuild_client()
+    }
+
+    fn rebuild_client(&mut self) -> Result<()> {
+        self.client = build_client(&self.endpoint, &self.headers, &self.tls)?;
+        Ok(())
+    }
+
+    fn request_key(&self) -> Result<Option<String>, AdapterError> {
+        if let Some(source) = &self.key_source {
+            return source
+                .token()
+                .map(Some)
+                .map_err(|error| io::Error::other(error.to_string()).into());
+        }
+        Ok(self.key.clone())
     }
 
     /// Route summary calls to `auxiliary.compression.model`; a model equal to the main one is
@@ -299,9 +371,10 @@ impl Completions {
         route: SummaryRoute,
         messages: &[Value],
     ) -> Result<(String, Option<TokenUsage>), AdapterError> {
-        let body = json!({"model": self.summary_model_name(route), "messages": messages});
+        let mut body = json!({"model": self.summary_model_name(route), "messages": messages});
+        apply_extra_body(&mut body, &self.extra_body);
         let mut request = self.client.post(self.endpoint.clone()).json(&body);
-        if let Some(key) = &self.key {
+        if let Some(key) = self.request_key()? {
             request = request.bearer_auth(key);
         }
         let response = request.send().await.map_err(transport_failure)?;
@@ -412,8 +485,9 @@ impl Completions {
         if let Some(cap) = max_tokens {
             body["max_tokens"] = json!(cap);
         }
+        apply_extra_body(&mut body, &self.extra_body);
         let mut request = self.client.post(self.endpoint.clone()).json(&body);
-        if let Some(key) = &self.key {
+        if let Some(key) = self.request_key()? {
             request = request.bearer_auth(key);
         }
         let response = request.send().await.map_err(reqwest::Error::without_url)?;
@@ -500,8 +574,28 @@ fn is_content_filter(reason: &str) -> bool {
 
 fn model_endpoint(base_url: &str) -> Result<(Client, Url)> {
     let endpoint = Url::parse(base_url).context("invalid model base URL")?;
-    let client = build_client(&endpoint, &[])?;
+    let client = build_client(&endpoint, &[], &TlsConfig::default())?;
     Ok((client, endpoint))
+}
+
+fn apply_extra_body(body: &mut Value, extra_body: &serde_json::Map<String, Value>) {
+    if extra_body.is_empty() {
+        return;
+    }
+    if let Some(body) = body.as_object_mut() {
+        for (key, value) in extra_body {
+            body.insert(key.clone(), value.clone());
+        }
+    }
+}
+
+fn expand_home(path: &str) -> std::path::PathBuf {
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    {
+        return std::path::PathBuf::from(home).join(rest);
+    }
+    std::path::PathBuf::from(path)
 }
 
 fn is_loopback(endpoint: &Url) -> bool {
@@ -514,9 +608,14 @@ fn is_loopback(endpoint: &Url) -> bool {
     })
 }
 
-/// The HTTP client for `endpoint` with a custom provider's `extra_headers` on every request.
-/// Header values may carry credentials, so they are marked sensitive and never shown in errors.
-pub(super) fn build_client(endpoint: &Url, extra_headers: &[(String, String)]) -> Result<Client> {
+/// The HTTP client for `endpoint` with a custom provider's `extra_headers` and TLS settings
+/// on every request. Header values may carry credentials, so they are marked sensitive and
+/// never shown in errors.
+pub(super) fn build_client(
+    endpoint: &Url,
+    extra_headers: &[(String, String)],
+    tls: &TlsConfig,
+) -> Result<Client> {
     let loopback = is_loopback(endpoint);
     let mut headers = reqwest::header::HeaderMap::new();
     for (name, value) in extra_headers {
@@ -536,9 +635,62 @@ pub(super) fn build_client(endpoint: &Url, extra_headers: &[(String, String)]) -
             && endpoint.fragment().is_none(),
         "use an HTTPS base URL or loopback HTTP, without embedded credentials, query, or fragment"
     );
-    let builder = Client::builder()
+    let mut builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .default_headers(headers);
+    if tls.insecure {
+        eprintln!(
+            "Warning: TLS certificate verification DISABLED (ssl_verify: false) for {} — this is intended for local development only and is unsafe on any network you do not fully control.",
+            endpoint.as_str()
+        );
+        builder = builder.danger_accept_invalid_certs(true);
+    } else {
+        let explicit_ca = tls
+            .ca_bundle
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty());
+        let env_ca = std::env::var("SSL_CERT_FILE")
+            .ok()
+            .filter(|path| !path.trim().is_empty())
+            .or_else(|| {
+                std::env::var("HERMES_CA_BUNDLE")
+                    .ok()
+                    .filter(|path| !path.trim().is_empty())
+            });
+        if let Some(path) = explicit_ca {
+            let expanded = expand_home(path);
+            match std::fs::read(&expanded) {
+                Ok(pem) => match reqwest::Certificate::from_pem_bundle(&pem) {
+                    Ok(certs) if !certs.is_empty() => {
+                        // An explicit provider bundle replaces the built-in trust store.
+                        builder = builder.tls_built_in_root_certs(false);
+                        for cert in certs {
+                            builder = builder.add_root_certificate(cert);
+                        }
+                    }
+                    Ok(_) => eprintln!(
+                        "Warning: ssl_ca_cert {path} contained no certificates — using the OS trust store instead"
+                    ),
+                    Err(_) => eprintln!(
+                        "Warning: ssl_ca_cert {path} could not be parsed as PEM — using the OS trust store instead"
+                    ),
+                },
+                Err(_) => eprintln!(
+                    "Warning: ssl_ca_cert path does not exist: {path} — using the OS trust store instead"
+                ),
+            }
+        } else if let Some(path) = env_ca {
+            let expanded = expand_home(path.trim());
+            if let Ok(pem) = std::fs::read(&expanded)
+                && let Ok(certs) = reqwest::Certificate::from_pem_bundle(&pem)
+            {
+                for cert in certs {
+                    builder = builder.add_root_certificate(cert);
+                }
+            }
+        }
+    }
     Ok(if loopback {
         builder.no_proxy()
     } else {
