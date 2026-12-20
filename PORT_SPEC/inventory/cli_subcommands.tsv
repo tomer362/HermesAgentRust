@@ -143,7 +143,7 @@ cli:hooks list	cli_subcommand	hermes_cli/subcommands/hooks.py	done	crates/cli/sr
 cli:hooks revoke	cli_subcommand	hermes_cli/subcommands/hooks.py	done	crates/cli/src/hooks_cmd.rs	flock-style lock plus atomic rename
 cli:hooks test	cli_subcommand	hermes_cli/subcommands/hooks.py	done	crates/cli/src/hooks_cmd.rs	runs hooks, shows parsed Hermes wire shape (exit-2 block, fail_closed)
 cli:import	cli_subcommand	hermes_cli/subcommands/import_cmd.py	partial	crates/cli/src/main.rs	
-cli:insights	cli_subcommand	hermes_cli/subcommands/insights.py	none		upstream hermes_cli/subcommands/insights.py; needs agent runtime/CLI infra
+cli:insights	cli_subcommand	hermes_cli/subcommands/insights.py	partial	crates/cli/src/insights_cmd.rs	--days/--source over session started_at, per-model residual reconciliation, reasoning excluded from totals, NULL source = cli; format_terminal (agent/insights.py:404); pricing limited to the bundled snapshot, gateway formatter and tool_name result reconciliation open
 cli:journey	cli_subcommand	hermes_cli/subcommands/journey.py	none		upstream hermes_cli/subcommands/journey.py; needs agent runtime/CLI infra
 cli:login	cli_subcommand	hermes_cli/subcommands/login.py	done	crates/cli/src/auth_cmd.rs; crates/providers/src/pool.rs	upstream hermes_cli/auth.py:2336 deprecated notice, exit 0
 cli:logout	cli_subcommand	hermes_cli/subcommands/logout.py	done	crates/cli/src/auth_cmd.rs; crates/providers/src/pool.rs	upstream hermes_cli/auth.py:2357 logout_command (hermes logout [--provider])
@@ -306,7 +306,7 @@ cli:tools list	cli_subcommand	hermes_cli/subcommands/tools.py	partial	crates/cli
 cli:tools post-setup	cli_subcommand	hermes_cli/subcommands/tools.py	none		explicitly refused until provider install hooks are ported
 cli:uninstall	cli_subcommand	hermes_cli/subcommands/uninstall.py	none		upstream hermes_cli/subcommands/uninstall.py; needs installer/ops
 cli:update	cli_subcommand	hermes_cli/subcommands/update.py	none		upstream hermes_cli/subcommands/update.py; needs installer/ops
-cli:usage	cli_subcommand	hermes_cli/subcommands/usage.py	none		upstream hermes_cli/subcommands/usage.py; needs agent runtime/CLI infra
+cli:usage	cli_subcommand	hermes_cli/subcommands/usage.py	partial	crates/cli/src/usage_cmd.rs	account rate-limit view (--provider, --json, stderr line + exit 1) for openai-codex, anthropic, openrouter (agent/account_usage.py:632); 401 refresh retries, Claude Code Keychain/file login, plugin usage hooks and Nous credits open
 cli:vault	cli_subcommand	hermes_cli/subcommands/vault.py	none		upstream hermes_cli/subcommands/vault.py; needs vault backends
 cli:verify	cli_subcommand	hermes_cli/subcommands/verify.py	none		upstream hermes_cli/subcommands/verify.py; needs agent runtime/CLI infra
 cli:webapp	cli_subcommand	hermes_cli/subcommands/webapp.py	none		upstream hermes_cli/subcommands/webapp.py; needs web client

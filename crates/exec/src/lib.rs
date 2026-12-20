@@ -11,11 +11,13 @@ pub mod backend;
 pub mod capture;
 pub mod docker;
 pub mod local;
+#[cfg(unix)]
+pub mod pty;
 pub mod registry;
 
 pub use backend::{
-    BACKEND_NAMES, BackendRegistry, CommandSpec, ExecBackend, ExecError, RawOutcome, Signal,
-    Spawned, check_requirements, resolve, resolve_docker,
+    BACKEND_NAMES, BackendRegistry, CommandSpec, ExecBackend, ExecError, PtyControl, RawOutcome,
+    Signal, Spawned, check_requirements, resolve, resolve_docker,
 };
 pub use capture::strip_ansi;
 pub use docker::{
@@ -24,4 +26,6 @@ pub use docker::{
     sanitize_label_value, sanitize_task_id_for_path, translate_mounted_host_path,
 };
 pub use local::LocalBackend;
+#[cfg(unix)]
+pub use pty::PtyQueryResponder;
 pub use registry::{MAX_OUTPUT_CHARS, MAX_PROCESSES, Process, Redactor, Registry};

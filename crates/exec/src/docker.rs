@@ -1737,6 +1737,9 @@ impl ExecBackend for DockerBackend {
             pid,
             stdout,
             stderr,
+            control: None,
+            pty: false,
+            pty_fallback: None,
             exit: Box::pin(async move {
                 match child.wait().await {
                     Ok(status) => Ok(exit_code(status)),
@@ -2264,6 +2267,7 @@ esac
             command: "printf '%s:%s\\n' \"$FOO\" \"$FAKE_FORWARD_TOKEN\"".into(),
             cwd: workspace.path().to_path_buf(),
             env: Vec::new(),
+            pty: false,
             timeout: 5,
         };
         let outcome = backend.run(&spec).await.unwrap();
@@ -2371,6 +2375,7 @@ esac
             command: "true".into(),
             cwd: PathBuf::from("/"),
             env: Vec::new(),
+            pty: false,
             timeout: 5,
         };
         backend.run(&spec).await.unwrap();
@@ -2419,6 +2424,7 @@ esac
                 command: "sleep 30".into(),
                 cwd: PathBuf::from("/"),
                 env: Vec::new(),
+                pty: false,
                 timeout: 1,
             })
             .await
@@ -2441,6 +2447,7 @@ esac
                 command: "sleep 30".into(),
                 cwd: PathBuf::from("/"),
                 env: Vec::new(),
+                pty: false,
                 timeout: 0,
             })
             .unwrap();
@@ -2470,6 +2477,7 @@ esac
             command: "true".into(),
             cwd: PathBuf::from("/"),
             env: Vec::new(),
+            pty: false,
             timeout: 5,
         };
         backend.run(&spec).await.unwrap();
@@ -2527,6 +2535,7 @@ esac
                 command: "true".into(),
                 cwd: PathBuf::from("/"),
                 env: Vec::new(),
+                pty: false,
                 timeout: 5,
             })
             .await
@@ -2557,6 +2566,7 @@ esac
             command: "true".into(),
             cwd: PathBuf::from("/"),
             env: Vec::new(),
+            pty: false,
             timeout: 5,
         };
         backend.run(&spec).await.unwrap();
@@ -2644,6 +2654,7 @@ esac
                 command: "printf retried".into(),
                 cwd: PathBuf::from("/"),
                 env: Vec::new(),
+                pty: false,
                 timeout: 5,
             })
             .await

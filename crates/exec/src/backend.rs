@@ -33,6 +33,8 @@ pub struct CommandSpec {
     pub cwd: PathBuf,
     pub env: Vec<(String, String)>,
     pub timeout: u64,
+    /// Ask the local backend for a pseudo-terminal (background PTY sessions).
+    pub pty: bool,
 }
 
 pub struct RawOutcome {
@@ -48,12 +50,25 @@ pub enum Signal {
     Kill,
 }
 
+/// The writable master side of a PTY background process: raw stdin bytes, EOF and resize.
+pub trait PtyControl: Send + Sync {
+    fn write(&self, data: &[u8]) -> io::Result<()>;
+    fn send_eof(&self) -> io::Result<()>;
+    fn resize(&self, rows: u16, cols: u16) -> io::Result<()>;
+}
+
 /// A started background process: its streams and a future resolving to the exit code once the
 /// shell is gone. Dropping the future must not leave the process running.
 pub struct Spawned {
     pub pid: u32,
     pub stdout: Option<Box<dyn AsyncRead + Send + Unpin>>,
     pub stderr: Option<Box<dyn AsyncRead + Send + Unpin>>,
+    /// Present for a real PTY session; pipe-mode sessions have no live stdin.
+    pub control: Option<Arc<dyn PtyControl>>,
+    /// True when this process was actually allocated a PTY.
+    pub pty: bool,
+    /// Why a requested PTY fell back to pipe mode.
+    pub pty_fallback: Option<String>,
     pub exit: Pin<Box<dyn Future<Output = io::Result<i64>> + Send>>,
 }
 
@@ -113,6 +128,14 @@ pub trait ExecBackend: Send + Sync {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "this backend has no stdin channel",
+        ))
+    }
+
+    /// Resize a background process's PTY. Backends without a PTY say so.
+    fn resize(&self, _pid: u32, _rows: u16, _cols: u16) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this backend has no PTY to resize",
         ))
     }
 
