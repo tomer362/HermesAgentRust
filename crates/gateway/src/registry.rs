@@ -68,6 +68,7 @@ impl PlatformRegistry {
         let mut registry = Self::new();
         registry.register(crate::api_server::platform::entry());
         registry.register(crate::telegram::entry());
+        registry.register(crate::discord::entry());
         registry
     }
 
