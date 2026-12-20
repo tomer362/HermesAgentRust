@@ -12,6 +12,7 @@ mod response_store;
 mod run_idempotency;
 mod session_search;
 mod store_health;
+mod tool_pin;
 
 pub use approval::SqliteApprovalGrants;
 pub use cron_claims::{CronClaim, CronOutcome, SqliteCronClaims};
@@ -52,6 +53,7 @@ pub use session_search::{
 pub use store_health::{
     RecoveryInspection, fts_storage_compact, inspect_session_database, session_store_health,
 };
+pub use tool_pin::{stored_tool_pin, write_tool_pin};
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -116,6 +118,8 @@ pub struct SessionMetadata {
     pub model_config_json: Option<String>,
     /// The assembled system prompt Python persisted for the session.
     pub system_prompt: Option<String>,
+    /// Python's `tools[]` freeze pin text, retained as imported profile metadata.
+    pub tool_names: Option<String>,
     /// Native Python session archive state, retained as imported profile metadata.
     pub archived: bool,
     /// Whether native Python's idle sweep archived the session.
@@ -1328,7 +1332,7 @@ type ImportedSession = (
 );
 
 /// Columns added to `session_metadata` after the lineage slice: (name, SQL type).
-const EXTRA_METADATA_COLUMNS: [(&str, &str); 37] = [
+const EXTRA_METADATA_COLUMNS: [(&str, &str); 38] = [
     ("source", "TEXT"),
     ("title", "TEXT"),
     ("model", "TEXT"),
@@ -1361,6 +1365,7 @@ const EXTRA_METADATA_COLUMNS: [(&str, &str); 37] = [
     ("tool_call_count", "INTEGER"),
     ("memory_snapshot", "TEXT"),
     ("system_prompt", "TEXT"),
+    ("tool_names", "TEXT"),
     ("model_config", "TEXT"),
     ("archived", "INTEGER NOT NULL DEFAULT 0"),
     ("auto_archived", "INTEGER NOT NULL DEFAULT 0"),
@@ -1556,7 +1561,7 @@ enum SessionColumn {
 }
 
 /// Python `sessions` columns read for import, in selection order.
-const PYTHON_SESSION_COLUMNS: [(&str, SessionColumn); 36] = [
+const PYTHON_SESSION_COLUMNS: [(&str, SessionColumn); 37] = [
     ("source", SessionColumn::Text),
     ("parent_session_id", SessionColumn::Text),
     ("started_at", SessionColumn::Real),
@@ -1589,6 +1594,7 @@ const PYTHON_SESSION_COLUMNS: [(&str, SessionColumn); 36] = [
     ("display_name", SessionColumn::Text),
     ("origin_json", SessionColumn::Text),
     ("system_prompt", SessionColumn::Text),
+    ("tool_names", SessionColumn::Text),
     ("model_config", SessionColumn::JsonObject),
     ("archived", SessionColumn::Flag),
     ("auto_archived", SessionColumn::Flag),
@@ -1688,6 +1694,7 @@ fn python_session_metadata(
         display_name: text.remove("display_name"),
         origin_json: text.remove("origin_json"),
         system_prompt: text.remove("system_prompt"),
+        tool_names: text.remove("tool_names"),
         model_config_json: text.remove("model_config"),
         archived: flags.get("archived").copied().unwrap_or(false),
         auto_archived: flags.get("auto_archived").copied().unwrap_or(false),
@@ -2035,9 +2042,9 @@ fn import_python_sessions_impl(
              cost_status, cost_source, pricing_version, billing_provider, billing_base_url, \
              billing_mode, api_call_count, cwd, git_branch, git_repo_root, user_id, session_key, \
              chat_id, chat_type, thread_id, display_name, origin_json, message_count, \
-             tool_call_count, system_prompt, model_config, archived, auto_archived, pinned) \
+             tool_call_count, system_prompt, tool_names, model_config, archived, auto_archived, pinned) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39)",
+             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40)",
         )?;
         for (id, metadata, messages, _) in &sessions {
             let tool_calls: usize = messages
@@ -2083,6 +2090,7 @@ fn import_python_sessions_impl(
                 messages.len() as i64,
                 tool_calls as i64,
                 metadata.system_prompt.as_deref(),
+                metadata.tool_names.as_deref(),
                 metadata.model_config_json.as_deref(),
                 metadata.archived,
                 metadata.auto_archived,
@@ -2451,10 +2459,20 @@ fn metadata_row_state(connection: &Connection, id: &str) -> Result<MetadataRow, 
     }
     let bare = columns
         .iter()
-        .filter(|name| !matches!(name.as_str(), "session_id" | "system_prompt"))
-        .map(|name| {
-            let name = quote_identifier(name);
-            format!("({name} IS NULL OR {name} = 0)")
+        .filter(|name| !matches!(name.as_str(), "session_id" | "system_prompt" | "tool_names"))
+        .filter_map(|name| {
+            let quoted = quote_identifier(name);
+            if name == "model_config" {
+                // A freshly built session may stamp the refresh epoch before its metadata row is
+                // opened; that alone still leaves the row bare enough for a new-session open.
+                Some(format!(
+                    "({quoted} IS NULL OR (json_valid({quoted}) AND NOT EXISTS (SELECT 1 FROM json_each({quoted}) WHERE key != 'prompt_refresh_epoch')))"
+                ))
+            } else if name == "session_id" || name == "system_prompt" || name == "tool_names" {
+                None
+            } else {
+                Some(format!("({quoted} IS NULL OR {quoted} = 0)"))
+            }
         })
         .collect::<Vec<_>>()
         .join(" AND ");
@@ -2622,21 +2640,42 @@ impl SqliteSession {
     }
 }
 
-/// Session metadata used by Markdown/QMD exports.
+/// Session metadata used by `/save` and Markdown/QMD exports.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SessionExportMetadata {
     pub title: Option<String>,
     pub source: Option<String>,
+    pub parent_session_id: Option<String>,
     pub model: Option<String>,
+    pub model_config: Option<String>,
     pub provider: Option<String>,
+    pub billing_base_url: Option<String>,
+    pub billing_mode: Option<String>,
     pub cwd: Option<String>,
     pub git_branch: Option<String>,
+    pub git_repo_root: Option<String>,
     pub started_at: Option<f64>,
     pub ended_at: Option<f64>,
     pub last_active: Option<f64>,
+    pub end_reason: Option<String>,
     pub archived: bool,
+    pub auto_archived: bool,
+    pub pinned: bool,
+    pub rewind_count: u64,
     pub message_count: u64,
     pub tool_call_count: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub api_call_count: u64,
+    pub estimated_cost_usd: Option<f64>,
+    pub actual_cost_usd: Option<f64>,
+    pub cost_status: Option<String>,
+    pub cost_source: Option<String>,
+    pub pricing_version: Option<String>,
+    pub system_prompt: Option<String>,
 }
 
 pub async fn session_export_metadata(
@@ -2652,30 +2691,107 @@ pub async fn session_export_metadata(
         let connection = connect_existing(&db_path)?;
         let row = connection
             .query_row(
-                "SELECT title, source, model, billing_provider, cwd, git_branch, started_at, ended_at, \
-                 (SELECT MAX(timestamp) FROM messages WHERE session_id = ?1), \
-                 COALESCE(archived, 0), COALESCE(message_count, 0), COALESCE(tool_call_count, 0) \
+                "SELECT title, source, parent_session_id, model, model_config, billing_provider, \
+                 billing_base_url, billing_mode, cwd, git_branch, git_repo_root, started_at, ended_at, \
+                 (SELECT MAX(timestamp) FROM messages WHERE session_id = ?1), end_reason, \
+                 COALESCE(archived, 0), COALESCE(auto_archived, 0), COALESCE(pinned, 0), \
+                 COALESCE(rewind_count, 0), COALESCE(message_count, 0), COALESCE(tool_call_count, 0), \
+                 COALESCE(input_tokens, 0), COALESCE(output_tokens, 0), \
+                 COALESCE(cache_read_tokens, 0), COALESCE(cache_write_tokens, 0), \
+                 COALESCE(reasoning_tokens, 0), COALESCE(api_call_count, 0), \
+                 estimated_cost_usd, actual_cost_usd, cost_status, cost_source, pricing_version, \
+                 system_prompt \
                  FROM session_metadata WHERE session_id = ?1",
                 [id.as_str()],
                 |row| {
                     Ok(SessionExportMetadata {
                         title: row.get(0)?,
                         source: row.get(1)?,
-                        model: row.get(2)?,
-                        provider: row.get(3)?,
-                        cwd: row.get(4)?,
-                        git_branch: row.get(5)?,
-                        started_at: row.get(6)?,
-                        ended_at: row.get(7)?,
-                        last_active: row.get(8)?,
-                        archived: row.get::<_, i64>(9)? != 0,
-                        message_count: row.get::<_, i64>(10)?.max(0) as u64,
-                        tool_call_count: row.get::<_, i64>(11)?.max(0) as u64,
+                        parent_session_id: row.get(2)?,
+                        model: row.get(3)?,
+                        model_config: row.get(4)?,
+                        provider: row.get(5)?,
+                        billing_base_url: row.get(6)?,
+                        billing_mode: row.get(7)?,
+                        cwd: row.get(8)?,
+                        git_branch: row.get(9)?,
+                        git_repo_root: row.get(10)?,
+                        started_at: row.get(11)?,
+                        ended_at: row.get(12)?,
+                        last_active: row.get(13)?,
+                        end_reason: row.get(14)?,
+                        archived: row.get::<_, i64>(15)? != 0,
+                        auto_archived: row.get::<_, i64>(16)? != 0,
+                        pinned: row.get::<_, i64>(17)? != 0,
+                        rewind_count: row.get::<_, i64>(18)?.max(0) as u64,
+                        message_count: row.get::<_, i64>(19)?.max(0) as u64,
+                        tool_call_count: row.get::<_, i64>(20)?.max(0) as u64,
+                        input_tokens: row.get::<_, i64>(21)?.max(0) as u64,
+                        output_tokens: row.get::<_, i64>(22)?.max(0) as u64,
+                        cache_read_tokens: row.get::<_, i64>(23)?.max(0) as u64,
+                        cache_write_tokens: row.get::<_, i64>(24)?.max(0) as u64,
+                        reasoning_tokens: row.get::<_, i64>(25)?.max(0) as u64,
+                        api_call_count: row.get::<_, i64>(26)?.max(0) as u64,
+                        estimated_cost_usd: row.get(27)?,
+                        actual_cost_usd: row.get(28)?,
+                        cost_status: row.get(29)?,
+                        cost_source: row.get(30)?,
+                        pricing_version: row.get(31)?,
+                        system_prompt: row.get(32)?,
                     })
                 },
             )
             .optional()?;
         Ok(row)
+    })
+    .await?
+}
+
+/// One active stored message row for `/save` (id, timestamp and raw payload).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionExportMessage {
+    pub sequence: i64,
+    pub timestamp: Option<f64>,
+    pub payload: String,
+}
+
+/// Every active message row of a session in storage order, handshake-free read-only.
+pub async fn session_export_messages(
+    root: PathBuf,
+    id: SessionId,
+) -> Result<Vec<SessionExportMessage>, AdapterError> {
+    tokio::task::spawn_blocking(move || {
+        let (root, _) = prepare_profile_layout(&root)?;
+        let db_path = root.join("sessions.sqlite3");
+        if !db_path.is_file() {
+            return Ok(Vec::new());
+        }
+        let connection = connect_existing(&db_path)?;
+        let has_active: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'active')",
+            [],
+            |row| row.get(0),
+        )?;
+        let has_timestamp: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'timestamp')",
+            [],
+            |row| row.get(0),
+        )?;
+        let timestamp = if has_timestamp { "timestamp" } else { "NULL" };
+        let active = if has_active { " AND active = 1" } else { "" };
+        let sql = format!(
+            "SELECT sequence, {timestamp}, payload FROM messages WHERE session_id = ?1{active} ORDER BY sequence"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map([id.as_str()], |row| {
+            Ok(SessionExportMessage {
+                sequence: row.get(0)?,
+                timestamp: row.get(1)?,
+                payload: row.get(2)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(AdapterError::from)
     })
     .await?
 }
@@ -2703,6 +2819,50 @@ pub async fn stored_system_prompt(
         Ok(stored.filter(|prompt| !prompt.is_empty()))
     })
     .await?
+}
+
+/// Replace a session's stored system prompt unconditionally (a stale-runtime rebuild), creating
+/// its bare metadata row when needed.
+pub async fn replace_stored_system_prompt(
+    root: PathBuf,
+    id: SessionId,
+    prompt: String,
+) -> Result<(), AdapterError> {
+    tokio::task::spawn_blocking(move || {
+        let (root, _) = prepare_profile_layout(&root)?;
+        let mut connection = connect(&root.join("sessions.sqlite3"))?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        initialize_session_schema(&transaction)?;
+        transaction.execute(
+            "INSERT INTO session_metadata(session_id) VALUES (?1) \
+             ON CONFLICT(session_id) DO NOTHING",
+            [id.as_str()],
+        )?;
+        transaction.execute(
+            "UPDATE session_metadata SET system_prompt = ?2 WHERE session_id = ?1",
+            params![id.as_str(), prompt],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    })
+    .await?
+}
+
+/// The persisted `tools[]` freeze pin for a session, or `None` when absent/unusable.
+pub async fn stored_session_tool_pin(
+    root: PathBuf,
+    id: SessionId,
+) -> Result<Option<serde_json::Value>, AdapterError> {
+    tokio::task::spawn_blocking(move || stored_tool_pin(&root, id.as_str())).await?
+}
+
+/// Persist a session's `tools[]` freeze pin.
+pub async fn pin_session_tool_pin(
+    root: PathBuf,
+    id: SessionId,
+    pin: serde_json::Value,
+) -> Result<(), AdapterError> {
+    tokio::task::spawn_blocking(move || write_tool_pin(&root, id.as_str(), &pin)).await?
 }
 
 /// Record an imported session's provenance and workspace: `source` and `cwd` on the metadata

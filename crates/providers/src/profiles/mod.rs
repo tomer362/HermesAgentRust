@@ -24,6 +24,7 @@ mod novita;
 mod nvidia;
 mod ollama_cloud;
 mod openai;
+mod openai_api;
 mod opencode_go;
 mod opencode_zen;
 mod openrouter;
@@ -38,6 +39,7 @@ mod zai;
 pub static ALL: &[&ProviderProfile] = &[
     &anthropic::PROFILE,
     &openai::PROFILE,
+    &openai_api::PROFILE,
     &openrouter::PROFILE,
     &deepseek::PROFILE,
     &fireworks::PROFILE,

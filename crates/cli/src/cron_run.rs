@@ -222,7 +222,7 @@ pub(crate) fn adapter(error: hermes_runtime::AdapterError) -> anyhow::Error {
 pub(crate) fn build_model(
     root: &std::path::Path,
     config: &ModelConfig,
-    tools: &Tools,
+    tools: &mut Tools,
     fixture: Option<&std::path::Path>,
 ) -> Result<ChatModel> {
     if let Some(path) = fixture {
@@ -240,6 +240,20 @@ pub(crate) fn build_model(
         .or_else(|| custom.as_ref().and_then(|route| route.model.clone()))
         .context("set model.default in profile")?;
     let reasoning = config.reasoning_for_model(&model);
+    let provider = custom
+        .as_ref()
+        .map(|route| route.provider.clone())
+        .or_else(|| {
+            config
+                .provider
+                .clone()
+                .filter(|name| !name.eq_ignore_ascii_case("auto"))
+        });
+    tools.set_prompt_identity(hermes_tools::PromptIdentity::new(
+        Some(model.clone()),
+        provider,
+        "cron",
+    ));
     let mode = match &custom {
         Some(route) => route.mode,
         None => ApiMode::resolve(None, config.api_mode.as_deref(), base_url)?,
@@ -343,12 +357,20 @@ pub(crate) async fn execute_claimed(
             };
         }
     };
-    // Persist the prompt this run sends, as upstream does for every session it builds one for.
+    // Persist the prompt and tools[] pin this run sends, as upstream does for every session it
+    // builds one for.
     if let Some(prompt) = model.system_prompt() {
         hermes_sqlite::pin_system_prompt(root.clone(), session.id().clone(), prompt.to_owned())
             .await
             .map_err(adapter)?;
     }
+    let pin = serde_json::json!({
+        "version": hermes_tools::TOOL_PIN_VERSION,
+        "tools": tools.definitions()?,
+    });
+    hermes_sqlite::pin_session_tool_pin(root.clone(), session.id().clone(), pin)
+        .await
+        .map_err(adapter)?;
     let (tx, mut rx) = mpsc::channel(32);
     let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
     // `hermes cron cancel` releases this exact claim and records a terminal `cancelled` outcome
