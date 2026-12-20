@@ -1532,7 +1532,8 @@ async fn run() -> Result<()> {
                         &profile_config
                     };
                     let api_mode = api_mode.map(ApiMode::from);
-                    let custom = providers::main_route(config, base_url.as_deref(), api_mode);
+                    let custom = providers::main_route(config, base_url.as_deref(), api_mode)
+                        .map(|route| route.with_session_id(Some(id.as_str())));
                     let base_url = base_url
                         .or_else(|| custom.as_ref().map(|route| route.base_url.clone()))
                         .or(config.base_url.clone())
@@ -1595,7 +1596,14 @@ async fn run() -> Result<()> {
                         reasoning: profile_config.reasoning_for_model(&main_model_name),
                         custom: custom.map(std::sync::Arc::new),
                     });
-                    auxiliary::apply(built, &main_model_name, compression, &custom_providers)
+                    auxiliary::apply_for(
+                        &root,
+                        Some(id.as_str()),
+                        built,
+                        &main_model_name,
+                        compression,
+                        &custom_providers,
+                    )
                 }
             };
             let mut session = SqliteSession::open(root.clone(), id, is_resume)

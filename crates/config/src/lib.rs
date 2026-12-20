@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod approval;
+pub mod auxiliary_task;
 pub mod credentials;
 pub mod document;
 pub mod estop;

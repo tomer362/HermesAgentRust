@@ -400,6 +400,16 @@ fn scripted_with_aux(
     responses: Vec<(u16, Value)>,
     aux_responses: Vec<(u16, Value)>,
 ) -> (Vec<Value>, AuxRequests, String, TempDir) {
+    scripted_with_aux_state(extra_config, dotenv, None, responses, aux_responses)
+}
+
+fn scripted_with_aux_state(
+    extra_config: &str,
+    dotenv: &str,
+    auth_json: Option<&str>,
+    responses: Vec<(u16, Value)>,
+    aux_responses: Vec<(u16, Value)>,
+) -> (Vec<Value>, AuxRequests, String, TempDir) {
     let directory = TempDir::new().expect("temporary profile");
     let root = directory.path();
     std::fs::create_dir_all(root.join("state")).unwrap();
@@ -424,6 +434,13 @@ fn scripted_with_aux(
     let aux_base = format!("http://{}/v1", aux_listener.local_addr().unwrap());
     let extra_config = extra_config.replace("{AUX}", &aux_base);
     std::fs::write(root.join("state/.env"), dotenv).unwrap();
+    if let Some(auth_json) = auth_json {
+        std::fs::write(
+            root.join("state/auth.json"),
+            auth_json.replace("{AUX}", &aux_base),
+        )
+        .unwrap();
+    }
     std::fs::write(
         root.join("state/config.yaml"),
         format!(
@@ -677,4 +694,57 @@ fn a_key_env_value_that_only_the_profile_dotenv_defines_authenticates_the_auxili
         vec![(200, completion(AUX_SUMMARY, "stop"))],
     );
     assert_eq!(aux[0].1.as_deref(), Some("Bearer dotenv-secret"));
+}
+
+#[test]
+fn auxiliary_compression_provider_leases_its_credential_pool() {
+    let (_, aux, _, _directory) = scripted_with_aux_state(
+        "auxiliary: {compression: {provider: openrouter, model: aux-model}}\n",
+        "",
+        Some(
+            r#"{"credential_pool": {"openrouter": [{
+                "id": "pool-key", "label": "primary", "auth_type": "api_key",
+                "priority": 0, "source": "manual", "access_token": "pooled-aux-key",
+                "base_url": "{AUX}"
+            }]}}"#,
+        ),
+        vec![(200, completion("done", "stop"))],
+        vec![(200, completion(AUX_SUMMARY, "stop"))],
+    );
+    assert_eq!(aux.len(), 1);
+    assert_eq!(aux[0].0["model"], "aux-model");
+    assert_eq!(aux[0].1.as_deref(), Some("Bearer pooled-aux-key"));
+}
+
+#[test]
+fn auxiliary_compression_provider_reads_oauth_auth_state() {
+    let (_, aux, _, _directory) = scripted_with_aux_state(
+        "auxiliary: {compression: {provider: nous, model: nous-model}}\n",
+        "",
+        Some(
+            r#"{"providers": {"nous": {
+                "access_token": "nous-aux-token",
+                "inference_base_url": "{AUX}"
+            }}}"#,
+        ),
+        vec![(200, completion("done", "stop"))],
+        vec![(200, completion(AUX_SUMMARY, "stop"))],
+    );
+    assert_eq!(aux.len(), 1);
+    assert_eq!(aux[0].0["model"], "nous-model");
+    assert_eq!(aux[0].1.as_deref(), Some("Bearer nous-aux-token"));
+}
+
+#[test]
+fn auxiliary_named_custom_provider_runs_key_cmd() {
+    let (_, aux, _, _directory) = scripted_with_aux_state(
+        "auxiliary:\n  compression:\n    provider: box\n    model: box-model\ncustom_providers:\n  - name: box\n    base_url: '{AUX}'\n    key_cmd: \"echo aux-minted-token\"\n",
+        "",
+        None,
+        vec![(200, completion("done", "stop"))],
+        vec![(200, completion(AUX_SUMMARY, "stop"))],
+    );
+    assert_eq!(aux.len(), 1);
+    assert_eq!(aux[0].0["model"], "box-model");
+    assert_eq!(aux[0].1.as_deref(), Some("Bearer aux-minted-token"));
 }
