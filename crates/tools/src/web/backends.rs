@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
-use super::{Entry, MAX_RESPONSE_BYTES, Settings, bounded, request_error};
+use super::{Entry, MAX_RESPONSE_BYTES, Settings, bounded, ddgs, keyless, request_error, xai};
 
 const TAVILY_URL: &str = "https://api.tavily.com";
 const PERPLEXITY_URL: &str = "https://api.perplexity.ai";
@@ -35,6 +35,9 @@ pub(super) enum Backend {
     Keenable,
     Searxng,
     BraveFree,
+    Ddgs,
+    Xai,
+    OpenAiNative,
 }
 
 impl Backend {
@@ -48,6 +51,9 @@ impl Backend {
             "keenable" => Self::Keenable,
             "searxng" => Self::Searxng,
             "brave-free" => Self::BraveFree,
+            "ddgs" => Self::Ddgs,
+            "xai" => Self::Xai,
+            "openai-native" => Self::OpenAiNative,
             _ => return None,
         })
     }
@@ -62,18 +68,72 @@ impl Backend {
             Self::Keenable => "Keenable",
             Self::Searxng => "SearXNG",
             Self::BraveFree => "Brave Search (Free)",
+            Self::Ddgs => "DuckDuckGo (ddgs)",
+            Self::Xai => "xAI Web Search (Grok)",
+            Self::OpenAiNative => "OpenAI Native Web Search (Codex Responses)",
         }
     }
 
     pub(super) fn supports_extract(self) -> bool {
-        !matches!(self, Self::Searxng | Self::BraveFree)
+        !matches!(
+            self,
+            Self::Searxng | Self::BraveFree | Self::Ddgs | Self::Xai | Self::OpenAiNative
+        )
     }
 }
 
-/// `web.search_backend` > `web.backend` > the first backend with credentials > Firecrawl.
-pub(super) fn search_backend_name(settings: &Settings) -> String {
+/// The stored shared web selection (`web.backend`, or legacy `web.use_gateway`).
+pub(super) fn shared_selection(settings: &Settings) -> Option<String> {
+    if settings.config.use_gateway {
+        return Some("nous".to_owned());
+    }
+    if !settings.config.backend.is_empty() {
+        return Some(settings.config.backend.clone());
+    }
+    None
+}
+
+/// The stored selection deciding one capability (`web.<capability>_backend` > shared).
+pub(super) fn capability_selection(settings: &Settings, capability: &str) -> Option<String> {
+    let pin = match capability {
+        "search" => Some(&settings.config.search_backend),
+        "extract" => Some(&settings.config.extract_backend),
+        _ => None,
+    };
+    if let Some(pin) = pin
+        && !pin.is_empty()
+    {
+        return Some(pin.clone());
+    }
+    shared_selection(settings)
+}
+
+/// `_managed_web_search`: the `nous` pin/shared selection, or a never-configured install
+/// whose autodetect lands on the gateway / free Perplexity fast-search route.
+pub(super) fn managed_web_search(settings: &Settings) -> bool {
     if !settings.config.search_backend.is_empty() {
-        return settings.config.search_backend.clone();
+        return settings.config.search_backend == "nous";
+    }
+    if let Some(selected) = shared_selection(settings) {
+        return selected == "nous";
+    }
+    let backend = autodetect(settings);
+    if backend == Some("firecrawl") {
+        return !(settings.api_key.is_some() || settings.api_url.is_some())
+            && keyless::firecrawl_gateway_ready(settings);
+    }
+    backend.is_none() && keyless::perplexity_gateway_ready(settings)
+}
+
+/// `web.search_backend` (strict, `nous` served by managed Perplexity) > managed route >
+/// `web.backend` > autodetect > keyless tier > Firecrawl.
+pub(super) fn search_backend_name(settings: &Settings) -> String {
+    let pin = &settings.config.search_backend;
+    if !pin.is_empty() && pin != "nous" {
+        return pin.clone();
+    }
+    if managed_web_search(settings) {
+        return "perplexity".to_owned();
     }
     shared_backend_name(settings)
 }
@@ -88,14 +148,21 @@ pub(super) fn extract_backend_name(settings: &Settings) -> String {
 }
 
 fn shared_backend_name(settings: &Settings) -> String {
+    if settings.config.use_gateway {
+        return "firecrawl".to_owned();
+    }
     match settings.config.backend.as_str() {
-        "" => autodetect(settings).unwrap_or("firecrawl").to_owned(),
+        "" => autodetect(settings)
+            .or_else(|| keyless_backend(settings))
+            .unwrap_or("firecrawl")
+            .to_owned(),
         "nous" => "firecrawl".to_owned(),
         configured => configured.to_owned(),
     }
 }
 
-/// Upstream's autodetect order: paid keys first, free tiers last.
+/// Upstream's `_autodetect_backend` rungs: paid keys first, free tiers last. The
+/// keyless ring (`keyless_backend`) is a separate rung after this one.
 pub(super) fn autodetect(settings: &Settings) -> Option<&'static str> {
     [
         (settings.tavily_key.is_some(), "tavily"),
@@ -104,11 +171,38 @@ pub(super) fn autodetect(settings: &Settings) -> Option<&'static str> {
         (settings.parallel_key.is_some(), "parallel"),
         (settings.keenable_key.is_some(), "keenable"),
         (settings.firecrawl_configured(), "firecrawl"),
+        (keyless::firecrawl_gateway_ready(settings), "firecrawl"),
         (settings.searxng_url.is_some(), "searxng"),
         (settings.brave_key.is_some(), "brave-free"),
+        (settings.ddgs_available, "ddgs"),
     ]
     .into_iter()
     .find_map(|(present, name)| present.then_some(name))
+}
+
+/// `_keyless_backend`: strictly the last autodetect rung; disabled by
+/// `web.keyless_fallback: false` and skipping vendors pinned `paid`.
+pub(super) fn keyless_backend(settings: &Settings) -> Option<&'static str> {
+    if !settings.config.keyless_fallback {
+        return None;
+    }
+    keyless::keyless_preference(settings).into_iter().next()
+}
+
+pub(super) fn is_origin_http_error(error: &str) -> bool {
+    let trimmed = error.strip_prefix("HTTP ").unwrap_or(error);
+    if trimmed == error {
+        return false;
+    }
+    let mut parts = trimmed.splitn(2, ' ');
+    let Some(code) = parts.next() else {
+        return false;
+    };
+    code.len() == 3
+        && code.chars().all(|c| c.is_ascii_digit())
+        && parts
+            .next()
+            .is_some_and(|rest| rest == "from origin" || rest.starts_with("from origin:"))
 }
 
 /// The error for a stored backend name this port has no provider for.
@@ -237,11 +331,34 @@ pub(super) async fn search(
     match backend {
         Backend::Tavily => tavily_search(settings, query, limit).await,
         Backend::Perplexity => perplexity_search(settings, query, limit).await,
-        Backend::Exa => exa_search(settings, query, limit).await,
-        Backend::Parallel => parallel_search(settings, query, limit).await,
-        Backend::Keenable => keenable_search(settings, query, limit).await,
+        Backend::Exa => {
+            if keyless::use_keyless(settings, "exa") {
+                keyless::search_with_failover(settings, "exa", query, limit).await
+            } else {
+                exa_search(settings, query, limit).await
+            }
+        }
+        Backend::Parallel => {
+            if keyless::use_keyless(settings, "parallel") {
+                keyless::search_with_failover(settings, "parallel", query, limit).await
+            } else {
+                parallel_search(settings, query, limit).await
+            }
+        }
+        Backend::Keenable => {
+            if keyless::use_keyless(settings, "keenable") {
+                keyless::search_with_failover(settings, "keenable", query, limit).await
+            } else {
+                keenable_search(settings, query, limit).await
+            }
+        }
         Backend::Searxng => searxng_search(settings, query, limit).await,
         Backend::BraveFree => brave_search(settings, query, limit).await,
+        Backend::Ddgs => ddgs::search(settings, query, limit).await,
+        Backend::Xai => xai::search(settings, query, limit).await,
+        Backend::OpenAiNative => search_failure(
+            "openai-native declares OpenAI's server-side web_search tool; it cannot run as a client-side search and requires the Codex Responses transport (provider openai-codex). For client-side search use firecrawl (default) or another backend.",
+        ),
         Backend::Firecrawl => search_failure("Firecrawl is not served by this module"),
     }
 }
@@ -252,9 +369,25 @@ fn tavily_missing_key(action: &str) -> String {
     )
 }
 
+enum TavilyAuth {
+    Keyed(String),
+    Keyless,
+}
+
+fn tavily_auth(settings: &Settings, action: &str) -> Result<TavilyAuth, String> {
+    if keyless::use_keyless(settings, "tavily") {
+        return Ok(TavilyAuth::Keyless);
+    }
+    match &settings.tavily_key {
+        Some(key) => Ok(TavilyAuth::Keyed(key.clone())),
+        None => Err(tavily_missing_key(action)),
+    }
+}
+
 async fn tavily_search(settings: &Settings, query: &str, limit: usize) -> Value {
-    let Some(key) = &settings.tavily_key else {
-        return search_failure(&tavily_missing_key("search"));
+    let auth = match tavily_auth(settings, "search") {
+        Ok(auth) => auth,
+        Err(error) => return search_failure(&error),
     };
     let payload = json!({
         "query": query,
@@ -262,7 +395,7 @@ async fn tavily_search(settings: &Settings, query: &str, limit: usize) -> Value 
         "include_raw_content": false,
         "include_images": false,
     });
-    match tavily_request(settings, key, "search", &payload).await {
+    match tavily_request(settings, &auth, "search", &payload).await {
         Ok(Ok(response)) => search_ok(
             objects(response.get("results"))
                 .iter()
@@ -286,7 +419,7 @@ async fn tavily_search(settings: &Settings, query: &str, limit: usize) -> Value 
 /// transport and parse failures (wrapped by the caller).
 async fn tavily_request(
     settings: &Settings,
-    key: &str,
+    auth: &TavilyAuth,
     endpoint: &str,
     payload: &Value,
 ) -> Result<Result<Value, String>, String> {
@@ -294,11 +427,14 @@ async fn tavily_request(
         "{}/{endpoint}",
         base(settings.tavily_url.as_ref(), TAVILY_URL)
     );
-    let request = client(Duration::from_secs(60))?
+    let mut request = client(Duration::from_secs(60))?
         .post(url)
         .header("X-Client-Name", "hermes-agent")
-        .bearer_auth(key)
         .json(payload);
+    match auth {
+        TavilyAuth::Keyed(key) => request = request.bearer_auth(key),
+        TavilyAuth::Keyless => request = request.header("X-Tavily-Access-Mode", "keyless"),
+    }
     let reply = send(request).await?;
     if !reply.ok() {
         return Ok(Err(reply.detail()));
@@ -306,29 +442,28 @@ async fn tavily_request(
     reply.json().map(Ok)
 }
 
-async fn perplexity_request(
-    settings: &Settings,
+const PERPLEXITY_MISSING_KEY: &str =
+    "PERPLEXITY_API_KEY is not set. Get a key at https://www.perplexity.ai/account/api";
+
+async fn perplexity_post(
+    base_url: &str,
+    key: &str,
+    managed: bool,
     endpoint: &str,
     payload: &Value,
 ) -> Result<Result<Value, String>, String> {
-    let Some(key) = &settings.perplexity_key else {
-        return Ok(Err(
-            "PERPLEXITY_API_KEY is not set. Get a key at https://www.perplexity.ai/account/api"
-                .to_owned(),
-        ));
-    };
-    let url = format!(
-        "{}/{endpoint}",
-        base(settings.perplexity_url.as_ref(), PERPLEXITY_URL)
-    );
-    let request = client(Duration::from_secs(60))?
-        .post(url)
-        .bearer_auth(key)
-        .header("HTTP-Referer", "https://hermes-agent.nousresearch.com")
-        .header("X-Title", "Hermes Agent")
-        .header("X-Pplx-Integration", "hermes-agent")
-        .json(payload);
-    let reply = send(request).await?;
+    let url = format!("{}/{endpoint}", base_url.trim_end_matches('/'));
+    let mut request = client(Duration::from_secs(60))?.post(url).bearer_auth(key);
+    if managed {
+        // Nous-owned key behind the gateway: harness identity only, no per-user integration.
+        request = request.header("User-Agent", "Hermes-Agent");
+    } else {
+        request = request
+            .header("HTTP-Referer", "https://hermes-agent.nousresearch.com")
+            .header("X-Title", "Hermes Agent")
+            .header("X-Pplx-Integration", "hermes-agent");
+    }
+    let reply = send(request.json(payload)).await?;
     if !reply.ok() {
         return Ok(Err(reply.detail()));
     }
@@ -336,12 +471,44 @@ async fn perplexity_request(
 }
 
 async fn perplexity_search(settings: &Settings, query: &str, limit: usize) -> Value {
-    let payload = json!({
+    let managed = settings.perplexity_key.is_none() && managed_web_search(settings);
+    if managed && !keyless::perplexity_gateway_ready(settings) {
+        return search_failure(
+            "web is configured to use nous (set via hermes tools), but there is no usable Nous identity (sign in with `/login`). Run 'hermes tools' to change it.",
+        );
+    }
+    let mut payload = json!({
         "query": query,
         "max_results": limit.clamp(1, SEARCH_LIMIT_CAP),
         "search_context_size": "low",
     });
-    match perplexity_request(settings, "search", &payload).await {
+    let (base_url, key, managed) = if managed {
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("search_type".to_owned(), json!("fast"));
+        }
+        (
+            settings
+                .perplexity_gateway_url
+                .as_deref()
+                .unwrap_or_default()
+                .to_owned(),
+            settings
+                .nous_token
+                .as_deref()
+                .unwrap_or_default()
+                .to_owned(),
+            true,
+        )
+    } else if let Some(key) = &settings.perplexity_key {
+        (
+            base(settings.perplexity_url.as_ref(), PERPLEXITY_URL),
+            key.clone(),
+            false,
+        )
+    } else {
+        return search_failure(PERPLEXITY_MISSING_KEY);
+    };
+    match perplexity_post(&base_url, &key, managed, "search", &payload).await {
         Ok(Ok(response)) => search_ok(
             objects(response.get("results"))
                 .iter()
@@ -650,12 +817,33 @@ pub(super) async fn extract(settings: &Settings, backend: Backend, urls: &[Strin
     match backend {
         Backend::Tavily => tavily_extract(settings, urls).await,
         Backend::Perplexity => perplexity_extract(settings, urls).await,
-        Backend::Exa => exa_extract(settings, urls).await,
-        Backend::Parallel => parallel_extract(settings, urls).await,
-        Backend::Keenable => keenable_extract(settings, urls).await,
-        Backend::Firecrawl | Backend::Searxng | Backend::BraveFree => {
-            fail_all(urls, "this backend cannot extract")
+        Backend::Exa => {
+            if keyless::use_keyless(settings, "exa") {
+                keyless::extract_with_failover(settings, "exa", urls).await
+            } else {
+                exa_extract(settings, urls).await
+            }
         }
+        Backend::Parallel => {
+            if keyless::use_keyless(settings, "parallel") {
+                keyless::extract_with_failover(settings, "parallel", urls).await
+            } else {
+                parallel_extract(settings, urls).await
+            }
+        }
+        Backend::Keenable => {
+            if keyless::use_keyless(settings, "keenable") {
+                keyless::extract_with_failover(settings, "keenable", urls).await
+            } else {
+                keenable_extract(settings, urls).await
+            }
+        }
+        Backend::Firecrawl
+        | Backend::Searxng
+        | Backend::BraveFree
+        | Backend::Ddgs
+        | Backend::Xai
+        | Backend::OpenAiNative => fail_all(urls, "this backend cannot extract"),
     }
 }
 
@@ -702,11 +890,12 @@ fn vendor_error(url: &str, status: Option<i64>, reason: Option<&str>, body: Opti
 }
 
 async fn tavily_extract(settings: &Settings, urls: &[String]) -> Vec<Entry> {
-    let Some(key) = &settings.tavily_key else {
-        return fail_all(urls, &tavily_missing_key("extract"));
+    let auth = match tavily_auth(settings, "extract") {
+        Ok(auth) => auth,
+        Err(error) => return fail_all(urls, &error),
     };
     let payload = json!({"urls": urls, "include_images": false});
-    let response = match tavily_request(settings, key, "extract", &payload).await {
+    let response = match tavily_request(settings, &auth, "extract", &payload).await {
         Ok(Ok(response)) => response,
         Ok(Err(detail)) => return fail_all(urls, &detail),
         Err(error) => return fail_all(urls, &format!("Tavily extract failed: {error}")),
@@ -776,17 +965,22 @@ pub(super) fn query_for_urls(urls: &[String]) -> String {
 }
 
 async fn perplexity_extract(settings: &Settings, urls: &[String]) -> Vec<Entry> {
+    let Some(key) = &settings.perplexity_key else {
+        return fail_all(urls, PERPLEXITY_MISSING_KEY);
+    };
     let payload = json!({
         "query": query_for_urls(urls),
         "urls": urls,
         "max_tokens": PERPLEXITY_MAX_TOKENS,
         "max_tokens_per_page": PERPLEXITY_MAX_TOKENS_PER_PAGE,
     });
-    let response = match perplexity_request(settings, "sdk/content/snippets", &payload).await {
-        Ok(Ok(response)) => response,
-        Ok(Err(detail)) => return fail_all(urls, &detail),
-        Err(error) => return fail_all(urls, &format!("Perplexity extract failed: {error}")),
-    };
+    let base_url = base(settings.perplexity_url.as_ref(), PERPLEXITY_URL);
+    let response =
+        match perplexity_post(&base_url, key, false, "sdk/content/snippets", &payload).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(detail)) => return fail_all(urls, &detail),
+            Err(error) => return fail_all(urls, &format!("Perplexity extract failed: {error}")),
+        };
     let rows = objects(response.get("results"));
     urls.iter()
         .map(|url| {
