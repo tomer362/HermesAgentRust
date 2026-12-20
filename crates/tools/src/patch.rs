@@ -97,11 +97,18 @@ impl<'a> Replacement<'a> {
     }
 }
 
-pub fn preflight(arguments: &Value) -> io::Result<()> {
+pub fn preflight(workspace: &Workspace, arguments: &Value) -> io::Result<()> {
     match shape(arguments) {
         None => Err(io::Error::other(SHAPE_ERROR)),
-        Some(Shape::Replace) => Replacement::from_arguments(arguments).map(|_| ()),
-        Some(Shape::V4a) => v4a::preflight(arguments),
+        Some(Shape::Replace) => {
+            let replacement = Replacement::from_arguments(arguments)?;
+            let raw = arguments
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            write_file::check_write_target(workspace, &replacement.path, raw, true)
+        }
+        Some(Shape::V4a) => v4a::preflight(workspace, arguments),
     }
 }
 
@@ -130,8 +137,16 @@ pub async fn invoke_with_lsp(
         let result = match shape(&arguments) {
             None => Err(io::Error::other(SHAPE_ERROR)),
             Some(Shape::V4a) => v4a::apply(&workspace, &arguments, &cancel, &tools, &lsp),
-            Some(Shape::Replace) => Replacement::from_arguments(&arguments)
-                .and_then(|replacement| apply(&workspace, replacement, &cancel, &tools, &lsp)),
+            Some(Shape::Replace) => {
+                Replacement::from_arguments(&arguments).and_then(|replacement| {
+                    let raw = arguments
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    write_file::check_write_target(&workspace, &replacement.path, raw, true)?;
+                    apply(&workspace, replacement, &cancel, &tools, &lsp)
+                })
+            }
         };
         let mut result = match result {
             Ok(result) => result,
