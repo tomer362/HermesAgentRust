@@ -28,7 +28,10 @@ pub use delivery_ledger::{
     STALE_AFTER_SECONDS, SqliteDeliveryLedger,
 };
 pub use insights::{InsightsModel, InsightsReport, InsightsSession, insights_report};
-pub use run_idempotency::{Lookup, RETENTION_SECONDS, Reservation, RunRecord, SqliteRunStore};
+pub use run_idempotency::{
+    ACKNOWLEDGED_RETENTION_SECONDS, FindOrClose, Lookup, MAX_STATUS_GRANT_TTL_SECONDS,
+    RETENTION_SECONDS, Reservation, RunRecord, SqliteRunStore,
+};
 pub use session_search::{SessionSearchHit, search_sessions};
 pub use store_health::{
     RecoveryInspection, fts_storage_compact, inspect_session_database, session_store_health,
