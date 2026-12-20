@@ -394,6 +394,8 @@ struct Repl {
     reviewer: Option<crate::background_review::Reviewer>,
     /// `/model --once`: the reviewer's main route to put back with `restore`.
     review_restore: Option<crate::background_review::MainRoute>,
+    /// Completion time of the last model reply, for the adaptive `auto` 1h upgrade.
+    last_reply_at: Option<std::time::SystemTime>,
 }
 
 enum Restore {
@@ -467,6 +469,52 @@ fn rewind_error(error: &AdapterError) -> String {
 }
 
 impl Repl {
+    /// Upgrade an adaptive `auto` chat from the 5m start tier to 1h after its 5m entry first
+    /// expires (a pause over five minutes) or when its session already upgraded.
+    fn upgrade_cache_tier_if_paused(&mut self) {
+        if !self.model.cache_tier_adaptive() {
+            return;
+        }
+        let Some(mut ttl) = self.model.cache_ttl() else {
+            return;
+        };
+        let now = std::time::SystemTime::now();
+        let now_epoch = now
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |elapsed| elapsed.as_secs_f64());
+        let window = self.last_reply_at.and_then(|at| {
+            let refreshed = at.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64();
+            let deadline = refreshed + 300.0;
+            let mut coverage = std::collections::BTreeMap::new();
+            coverage.insert("5m".to_owned(), deadline);
+            Some(hermes_providers::prompt_cache_lifecycle::CacheWindow {
+                guaranteed_until: Some(deadline),
+                estimated_until: Some(deadline),
+                tier: Some("5m".to_owned()),
+                confidence: "declared".to_owned(),
+                reason: "anthropic_requested".to_owned(),
+                refreshed_at: Some(refreshed),
+                coverage,
+            })
+        });
+        let session_id = self.session.id().to_string();
+        let human = true;
+        if hermes_providers::prompt_cache_lifecycle::maybe_upgrade_cache_tier(
+            Some(&session_id),
+            true,
+            self.model.cache_ttl_auto(),
+            human,
+            &mut ttl,
+            window.as_ref(),
+            None,
+            false,
+            None,
+            now_epoch,
+        ) {
+            self.model.set_cache_ttl(ttl);
+        }
+    }
+
     async fn dispatch(
         &mut self,
         def: &'static crate::slash_registry::CommandDef,
@@ -770,6 +818,11 @@ impl Repl {
         self.pending_title = None;
         self.started = Instant::now();
         self.agent_started = false;
+        self.last_reply_at = None;
+        if self.model.cache_tier_adaptive() {
+            self.model
+                .set_cache_ttl(hermes_config::model::CacheTtl::FiveMinutes);
+        }
         Ok(())
     }
 
@@ -877,6 +930,7 @@ impl Repl {
             }
         };
         let previous_memory = self.tools.inner.frozen_memory_snapshot();
+        let target_static = self.tools.inner.static_system_prefix(soul.as_deref());
         self.tools.inner.clear_frozen_memory();
         let identity = self.prompt_identity();
         let target_prompt = match crate::session_prompt::resolve_with_identity(
@@ -921,9 +975,15 @@ impl Repl {
         }
         self.tools.inner.scope_process_registry(&id);
 
-        self.model.set_system_prompt(target_prompt);
+        self.model.set_system_prompt(target_prompt.clone());
+        self.model
+            .set_cache_boundaries(target_static, target_prompt);
         self.model
             .set_tool_definitions(self.tools.inner.definitions()?);
+        if self.model.cache_tier_adaptive() {
+            self.model
+                .set_cache_ttl(hermes_config::model::CacheTtl::FiveMinutes);
+        }
         self.tools.session_yolo.store(false, Ordering::Relaxed);
         self.tools.approvals = SessionApprovals::with_shared_grants(
             id.clone(),
@@ -934,6 +994,7 @@ impl Repl {
         self.pending_title = None;
         self.started = Instant::now();
         self.agent_started = false;
+        self.last_reply_at = None;
         say(
             self.json,
             &format!("  Resumed session {}.", id.as_str().escape_debug()),
@@ -1617,13 +1678,25 @@ impl Repl {
                     .map_err(|e| e.to_string())?,
             };
             let definitions = self.tools.inner.definitions().map_err(|e| e.to_string())?;
+            let prompt = self.model.system_prompt().map(str::to_owned);
+            let static_prefix = self.tools.inner.static_system_prefix(
+                crate::profiles::read_soul(&self.root)
+                    .ok()
+                    .flatten()
+                    .as_deref(),
+            );
             let built = crate::providers::build(crate::providers::Build {
                 base_url: &base,
                 model: target.clone(),
                 mode,
                 stream: self.stream,
                 definitions,
-                system_prompt: self.model.system_prompt().map(str::to_owned),
+                session_system_prompt: prompt.clone(),
+                system_prompt: prompt,
+                static_system_prefix: static_prefix,
+                provider: provider_name.as_deref(),
+                session_source: Some("cli"),
+                custom_providers: Some(&config.custom_providers),
                 cache_ttl: config.cache_ttl,
                 route_ttl_ceilings: &config.route_ttl_ceilings,
                 reasoning: config.reasoning_for_model(&target),
@@ -1653,6 +1726,7 @@ impl Repl {
                 base_url: base.clone(),
                 model: target.clone(),
                 mode,
+                provider: provider_name.clone(),
                 cache_ttl: config.cache_ttl,
                 route_ttl_ceilings: config.route_ttl_ceilings.clone(),
                 reasoning: config.reasoning_for_model(&target),
@@ -2145,6 +2219,7 @@ pub async fn run(setup: Setup) -> Result<()> {
         pending_note: None,
         reviewer,
         review_restore: None,
+        last_reply_at: None,
     };
     let tty = io::stdin().is_terminal();
     let mut delete = false;
@@ -2201,6 +2276,7 @@ pub async fn run(setup: Setup) -> Result<()> {
         }
         repl.model.set_api_note(repl.pending_note.take());
         repl.agent_started = true;
+        repl.upgrade_cache_tier_if_paused();
         let result = crate::run_one_turn(
             &repl.root,
             &mut repl.session,
@@ -2213,6 +2289,9 @@ pub async fn run(setup: Setup) -> Result<()> {
             repl.json,
         )
         .await;
+        if result.is_ok() {
+            repl.last_reply_at = Some(std::time::SystemTime::now());
+        }
         if let Err(error) = result {
             eprintln!("Error: {error:#}");
         } else if let Some(reviewer) = repl.reviewer.as_mut()
