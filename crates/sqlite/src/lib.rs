@@ -3,6 +3,7 @@
 mod approval;
 mod cron_claims;
 mod cron_history;
+mod cron_incidents;
 mod cron_notepad;
 mod delivery_ledger;
 mod insights;
@@ -13,6 +14,11 @@ mod store_health;
 pub use approval::SqliteApprovalGrants;
 pub use cron_claims::{CronClaim, CronOutcome, SqliteCronClaims};
 pub use cron_history::{CronRunRecord, cron_run_history};
+pub use cron_incidents::{
+    INCIDENT_STATES, Incident, ack_incident, classify_failure_type,
+    close_incidents_for_recovered_job, error_signature, get_incident, incident_id, list_incidents,
+    set_incident_state, upsert_incident,
+};
 pub use cron_notepad::{
     CronNotepad, MAX_JOB_TOTAL_BYTES, MAX_KEY_CHARS, MAX_VALUE_BYTES, Note, NotepadError,
     clear_notepad,
