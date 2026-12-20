@@ -109,7 +109,7 @@ fn parse_env_assignments(
 
 /// Upstream `_validate_or_warn`: every issue is a warning; true when the entry is clean.
 fn validate_or_warn(name: &str, entry: &Value) -> bool {
-    let issues = crate::mcp_security::entry_issues(entry);
+    let issues = crate::mcp_security::validate_mcp_server_entry(name, entry);
     for issue in &issues {
         warning(issue);
     }

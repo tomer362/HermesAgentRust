@@ -139,3 +139,40 @@ fn unknown_names_and_missing_files_fail_with_actionable_text() {
     assert!(!bad_since.status.success());
     assert!(String::from_utf8_lossy(&bad_since.stderr).contains("invalid --since"));
 }
+
+#[test]
+fn update_and_handoff_logs_read_the_home_directory() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile = seed(&state);
+    std::fs::create_dir_all(state.join("logs")).unwrap();
+    std::fs::write(state.join("logs/update.log"), "home update line\n").unwrap();
+    std::fs::write(
+        state.join("logs/desktop-update-handoff.log"),
+        "home handoff line\n",
+    )
+    .unwrap();
+    std::fs::write(profile.join("logs/update.log"), "profile update line\n").unwrap();
+
+    let update = stdout(&cli(&state, &["logs", "update"]));
+    assert!(update.contains("home update line"), "{update}");
+    assert!(!update.contains("profile update line"), "{update}");
+
+    let handoff = stdout(&cli(&state, &["logs", "handoff"]));
+    assert!(handoff.contains("home handoff line"), "{handoff}");
+}
+
+#[test]
+fn list_includes_home_logs_for_named_profiles() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile = seed(&state);
+    std::fs::write(profile.join("logs/agent.log"), "agent\n").unwrap();
+    std::fs::create_dir_all(state.join("logs")).unwrap();
+    std::fs::write(state.join("logs/update.log"), "update\n").unwrap();
+
+    let output = stdout(&cli(&state, &["logs", "list"]));
+    assert!(output.contains("agent.log"), "{output}");
+    assert!(output.contains("Home logs in"), "{output}");
+    assert!(output.contains("update.log"), "{output}");
+}

@@ -58,6 +58,80 @@ pub(crate) const PLATFORM_ENV: [(&str, &str); 9] = [
     ("mattermost", "MATTERMOST_URL"),
 ];
 
+/// Plugin names enabled in `plugins.enabled` plus installed `plugins/*/plugin.yaml` manifests.
+pub(crate) fn config_plugins(config: &Value, root: &Path) -> Vec<String> {
+    let mut names = doc::get_path(config, "plugins.enabled")
+        .ok()
+        .flatten()
+        .and_then(Value::as_array)
+        .map(|plugins| {
+            plugins
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if let Ok(entries) = fs::read_dir(root.join("plugins")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let manifest = ["plugin.yaml", "plugin.yml"]
+                .iter()
+                .map(|name| path.join(name))
+                .find(|manifest| manifest.is_file());
+            let Some(manifest) = manifest else {
+                continue;
+            };
+            let name = fs::read_to_string(&manifest)
+                .ok()
+                .and_then(|text| doc::parse_document(&text).ok())
+                .and_then(|manifest| {
+                    doc::get_path(&manifest, "name")
+                        .ok()
+                        .flatten()
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_owned)
+                })
+                .or_else(|| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .map(str::to_owned)
+                });
+            if let Some(name) = name {
+                names.push(name);
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Platforms enabled in `platforms.<name>.enabled`, sorted.
+pub(crate) fn config_platforms(config: &Value) -> Vec<String> {
+    let mut names = doc::get_path(config, "platforms")
+        .ok()
+        .flatten()
+        .and_then(Value::as_object)
+        .map(|platforms| {
+            platforms
+                .iter()
+                .filter(|(_, value)| value.get("enabled").and_then(Value::as_bool) == Some(true))
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
 const INTERESTING: [(&str, &str); 17] = [
     ("agent", "max_turns"),
     ("agent", "gateway_timeout"),
@@ -79,6 +153,12 @@ const INTERESTING: [(&str, &str); 17] = [
 ];
 
 pub fn run(root: &Path, show_keys: bool) -> Result<()> {
+    println!("{}", report(root, show_keys)?);
+    Ok(())
+}
+
+/// Render the dump report as text without printing it.
+pub(crate) fn report(root: &Path, show_keys: bool) -> Result<String> {
     let raw = read_config(root)?;
     let user = doc::parse_document(&raw)?;
     let merged = doc::merged_config(&raw)?;
@@ -115,12 +195,21 @@ pub fn run(root: &Path, show_keys: bool) -> Result<()> {
 
     let mut lines = vec![
         "--- hermes dump ---".to_owned(),
-        format!(
-            "version:          Hermes Agent v{} (Rust {}/{})",
-            env!("CARGO_PKG_VERSION"),
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        ),
+        {
+            let commit = option_env!("HERMES_GIT_COMMIT").unwrap_or("unknown");
+            let date = option_env!("HERMES_GIT_COMMIT_DATE").unwrap_or("");
+            let suffix = if date.is_empty() {
+                format!("[{commit}]")
+            } else {
+                format!("[{commit}] ({date})")
+            };
+            format!(
+                "version:          Hermes Agent v{} {suffix} (Rust {}/{})",
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            )
+        },
         format!(
             "os:               {} {} {}",
             std::env::consts::OS,
@@ -135,7 +224,7 @@ pub fn run(root: &Path, show_keys: bool) -> Result<()> {
         String::new(),
         "api_keys:".to_owned(),
     ];
-    lines.extend(api_key_lines(&env, show_keys));
+    lines.extend(api_key_lines(root, &env, show_keys));
 
     let toolsets = doc::get_path(&merged, "platform_toolsets.cli")?
         .and_then(Value::as_array)
@@ -168,27 +257,44 @@ pub fn run(root: &Path, show_keys: bool) -> Result<()> {
         .and_then(Value::as_str)
         .filter(|provider| !provider.is_empty())
         .unwrap_or("built-in");
-    let platforms: Vec<&str> = PLATFORM_ENV
+    let mut platforms = PLATFORM_ENV
         .iter()
         .filter(|(_, variable)| {
             env.resolve(variable, |name| std::env::var(name).ok())
                 .is_some_and(|value| !value.trim().is_empty())
         })
-        .map(|(platform, _)| *platform)
-        .collect();
+        .map(|(platform, _)| (*platform).to_owned())
+        .collect::<Vec<_>>();
+    for platform in config_platforms(&merged) {
+        if !platforms.contains(&platform) {
+            platforms.push(platform);
+        }
+    }
+    let plugins = config_plugins(&merged, root);
     lines.extend([
         String::new(),
         "features:".to_owned(),
         format!("  toolsets:           {toolsets}"),
         format!("  mcp_servers:        {mcp}"),
         format!("  memory_provider:    {memory}"),
-        "  gateway:            unknown (process status is not probed by this port)".to_owned(),
+        format!(
+            "  gateway:            {}",
+            crate::gateway_status::probe_blocking(root)
+        ),
         format!(
             "  platforms:          {}",
             if platforms.is_empty() {
                 "none".to_owned()
             } else {
                 platforms.join(", ")
+            }
+        ),
+        format!(
+            "  plugins:            {}",
+            if plugins.is_empty() {
+                "none".to_owned()
+            } else {
+                plugins.join(", ")
             }
         ),
         format!("  cron_jobs:          {}", cron_summary(root)),
@@ -204,8 +310,7 @@ pub fn run(root: &Path, show_keys: bool) -> Result<()> {
         }
     }
     lines.push("--- end dump ---".to_owned());
-    println!("{}", lines.join("\n"));
-    Ok(())
+    Ok(lines.join("\n"))
 }
 
 pub(crate) fn profile_name(root: &Path) -> String {
@@ -223,14 +328,84 @@ pub(crate) fn profile_name(root: &Path) -> String {
     }
 }
 
-fn api_key_lines(env: &ProfileEnv, show_keys: bool) -> Vec<String> {
+fn entry_has_secret(entry: &Value) -> bool {
+    ["access_token", "agent_key"].iter().any(|field| {
+        entry
+            .get(*field)
+            .and_then(Value::as_str)
+            .is_some_and(|token| !token.trim().is_empty())
+    })
+}
+
+fn provider_for_env(variable: &str) -> Option<&'static str> {
+    match variable {
+        "OPENROUTER_API_KEY" => Some("openrouter"),
+        "NOUS_API_KEY" => Some("nous"),
+        _ => hermes_providers::profiles::ALL
+            .iter()
+            .find(|profile| profile.key_env == variable)
+            .map(|profile| profile.name),
+    }
+}
+
+/// Whether the profile's `auth.json` credential pool holds a usable secret for the provider
+/// behind `variable`. A missing or unreadable store reports false rather than crashing a report.
+pub(crate) fn pool_holds_credential(root: &Path, variable: &str) -> bool {
+    let Some(provider) = provider_for_env(variable) else {
+        return false;
+    };
+    let Ok(text) = fs::read_to_string(root.join("auth.json")) else {
+        return false;
+    };
+    let Ok(store) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    store
+        .get("credential_pool")
+        .and_then(Value::as_object)
+        .and_then(|pool| pool.get(provider))
+        .and_then(Value::as_array)
+        .is_some_and(|entries| entries.iter().any(entry_has_secret))
+}
+
+fn env_file_keys(root: &Path) -> std::collections::HashSet<String> {
+    fs::read_to_string(root.join(".env"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            let body = trimmed.strip_prefix("export ").unwrap_or(trimmed);
+            let (name, _) = body.split_once('=')?;
+            Some(name.trim().to_owned())
+        })
+        .collect()
+}
+
+fn api_key_lines(root: &Path, env: &ProfileEnv, show_keys: bool) -> Vec<String> {
+    let dotenv = env_file_keys(root);
     API_KEYS
         .iter()
         .map(|(variable, label)| {
             let value = env.resolve(variable, |name| std::env::var(name).ok());
+            let shell_only = !dotenv.contains(*variable);
             let display = match value.as_deref().filter(|value| !value.trim().is_empty()) {
-                Some(value) if show_keys => doc::mask_secret(value),
-                Some(_) => "set".to_owned(),
+                Some(value) if show_keys => {
+                    let masked = doc::mask_secret(value);
+                    if shell_only {
+                        format!("{masked} (shell only — not in .env; managed/desktop backend may not see it)")
+                    } else {
+                        masked
+                    }
+                }
+                Some(_) => {
+                    if shell_only {
+                        "set (shell only — not in .env; managed/desktop backend may not see it)"
+                            .to_owned()
+                    } else {
+                        "set".to_owned()
+                    }
+                }
+                None if pool_holds_credential(root, variable) => "set (auth pool)".to_owned(),
                 None => "not set".to_owned(),
             };
             format!("  {label:<20} {display}")

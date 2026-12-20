@@ -248,8 +248,7 @@ upstream tool, command, route and key with its port status.
   - [x] Port `hermes dump` setup summaries: version/OS/profile/home, model and provider, effective
     terminal backend, API-key presence with optional redacted prefixes, toolsets, MCP servers,
     memory provider, platforms, cron and skill counts, and user config overrides.
-  - [ ] Port dump's gateway process status, git provenance, credential-pool key detection,
-    shell-versus-`.env` key warnings, and platform/plugin discovery.
+  - [ ] Port dump's git provenance and plugin versions/sources.
   - [x] Port `hermes completion bash|zsh|fish`: walk the live clap parser and print the
     upstream-style script, including top-level commands, subcommands and flags, and
     profile-name completion after `-p`/`--profile` and for profile actions that take a name.
@@ -261,13 +260,20 @@ upstream tool, command, route and key with its port status.
     backup and snapshot restore remain open.
   - [x] Port `hermes status`: the one-screen summary (model, provider, authenticated providers,
     gateway, platforms, jobs) and the environment, terminal, API-key, platform, cron and session
-    sections; `--full`/`--deep` print every ported section. Gateway process liveness, auth
-    providers and deep probes remain open.
+    sections; `--full`/`--deep` print every ported section. The Nous tool gateway, platform
+    connection probes and deep connectivity probes remain open.
   - [x] Port `hermes logs`: list profile log files with sizes and ages; tail the last N lines
     (chunked reads for files over 1 MiB) with level, session, `--since` and component filters,
-    carrying the verdict of unstamped continuation lines; live `--follow`. The Rust port does
-    not write these logs yet, and the root-home update/handoff logs are read from the selected
-    profile.
+    carrying the verdict of unstamped continuation lines; live `--follow`. Chat and cron turns
+    append `agent.log` with size rotation; the gateway.log writer (gateway feature) and the
+    root-home update/handoff logs (read from the selected profile) remain open.
+  - [x] Port the diagnostics commands: `doctor` (`--fix`, `--ack`, `--live` probes, model/provider/
+    auxiliary credential validation, advisories, OAuth rows, linger), `debug share|delete` (public
+    summary upload, `--nous`, pending sweep), `gateway status|start|restart|stop`, `monitoring
+    status`, `prompt-size --platform`, and `sessions refresh-prompts` with persistent epochs
+    (evidence in `parity.md` "Diagnostics commands").
+  - [ ] Diagnostics gaps: OTLP exporter for gateway monitoring, browser live probe, s6/Windows
+    supervision checks and `gateway install/uninstall/setup` (service management).
   - [x] Resolve credentials and env through the selected profile `.env` (python-dotenv syntax, `.env` beats process env, launch-only keys, profile isolation, no process-env mutation) for all three provider adapters, Firecrawl, the gateway API settings and yolo mode.
   - [ ] Credential gaps: `${VAR}` interpolation, project `.env`, `.op.env`/external secret sources, managed `.env`, credentials in `config.yaml`, remaining raw env reads (terminal timeout, proxies, skills platform).
   - [x] Preserve session parent IDs and timestamps in atomic imports.
@@ -518,5 +524,9 @@ behavior. Track external services by their exposed contracts. Record any
 required live validation as open until verified. Compare release builds for
 startup, first streamed response, large-session resume, peak memory, and gateway
 throughput. Verify that all accepted PRs are present on `dev/port`.
+
+## Profiles: non-Unix gaps
+- `profile create --clone/--clone-all` drops symlinks on non-Unix (upstream `copytree(symlinks=True)`, profiles.py:1155-1195, also re-creates NTFS junctions); `crates/config/src/profile_clone.rs:copy_tree`.
+- `profile_remove::force_kill` is a no-op off Unix; `gateway_pid::terminate` already uses `taskkill /T /F` there, so the SIGTERM-then-SIGKILL escalation (profiles.py:1597-1610) collapses to one forced kill.
 
 - [ ] Approvals, hooks, webhook and MCP config commands: `approvals suggest|test`, `hooks list|test|revoke|doctor`, `webhook subscribe|list|remove|test` and `mcp add|remove` are ported with upstream output (see the parity ledger). Open: MCP connection probe, tool discovery/selection, OAuth and presets (`hermes_cli/mcp_config.py:710-747`, needs an MCP client); the unported `redact_sensitive_text` passes listed in `redact/text.rs` and the parity ledger (YAML/spaced-config/Python-repr/credential-store assignments, PGP/PuTTY keys, strict URL and form-body passes, `file_read`/`code_file` modes); heredoc/eval handling in the `approvals.deny` projections (`approval/detection/deny_projection.py:32`); upstream's parser-budget scan-incomplete verdict (`approval/detection/patterns.py:414`) and the full sudo-stdin command-position walk (`approval/detection/sudo_stdin.py`).

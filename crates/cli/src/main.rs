@@ -18,9 +18,13 @@ mod cron_notepad_cmd;
 mod cron_run;
 mod cron_status;
 mod cron_tick;
+mod debug_cmd;
+mod doctor_cmd;
+mod doctor_live;
 mod dump_cmd;
 mod fallback_cmd;
 mod file_lock;
+mod gateway_status;
 mod hooks_cmd;
 mod interactive;
 mod logs_cmd;
@@ -31,13 +35,20 @@ mod memory_cmd;
 mod migrate_xai;
 mod moa_cmd;
 mod model_cmd;
+mod monitoring_cmd;
 mod pairing_cmd;
 mod plugins_cmd;
+mod profile_alias;
+mod profile_cmd;
+mod profile_info;
 mod profiles;
+mod prompt_size;
+mod refresh_prompts;
 mod save_transcript;
 mod skills_opt;
 mod skills_tap;
 mod skills_trust;
+mod skin_cmd;
 mod slash;
 mod slash_registry;
 mod status_cmd;
@@ -162,8 +173,45 @@ enum Action {
         #[command(subcommand)]
         action: ProfileAction,
     },
-    /// Serve the API server and configured messaging platforms (Telegram).
-    Gateway,
+    /// Serve the API server and messaging platforms, or manage the gateway process.
+    Gateway {
+        #[command(subcommand)]
+        action: Option<GatewayAction>,
+    },
+    /// Diagnose the selected profile.
+    Doctor {
+        /// Attempt to fix issues automatically.
+        #[arg(long)]
+        fix: bool,
+        /// Opt-in: run one bounded, read-only real-call health probe per configured tool backend
+        /// (Firecrawl/FAL/browser/MCP/TTS/STT) after the static checks. Makes real network calls.
+        #[arg(long)]
+        live: bool,
+        /// Acknowledge a security advisory by ID and exit. After ack, the advisory will no
+        /// longer trigger startup banners. Run `hermes doctor` first to see active advisories
+        /// and their IDs.
+        #[arg(long, value_name = "ADVISORY_ID")]
+        ack: Option<String>,
+    },
+    /// Debug tools: print a redacted support report locally.
+    Debug {
+        #[command(subcommand)]
+        action: Option<DebugAction>,
+    },
+    /// Inspect gateway monitoring (health and diagnostics export).
+    Monitoring {
+        #[command(subcommand)]
+        action: MonitoringAction,
+    },
+    /// Show a byte breakdown of the system prompt and tool schemas.
+    PromptSize {
+        /// Platform to simulate (cli, telegram, discord, ...).
+        #[arg(long, default_value = "cli")]
+        platform: String,
+        /// Emit the breakdown as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Deprecated login command (use auth/model/setup).
     Login {
         #[arg(long)]
@@ -257,6 +305,11 @@ enum Action {
         /// Show redacted API key prefixes instead of just set/not set.
         #[arg(long)]
         show_keys: bool,
+    },
+    /// List, switch and tweak display skins.
+    Skin {
+        #[command(subcommand)]
+        action: Option<SkinAction>,
     },
     /// Back up the profile's state files.
     Backup {
@@ -355,6 +408,67 @@ enum Action {
 }
 
 #[derive(Subcommand)]
+enum GatewayAction {
+    /// Run the gateway API server in the foreground.
+    Run {
+        /// Replace a running gateway for this profile instead of refusing to start.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Start a detached gateway and wait for its pid file.
+    Start,
+    /// Stop the pid-file gateway and start a fresh one.
+    Restart,
+    /// Stop the pid-file gateway.
+    Stop,
+    /// Show gateway status.
+    Status {
+        /// Deep status check.
+        #[arg(long)]
+        deep: bool,
+        /// Show full, untruncated service/log output where supported.
+        #[arg(short = 'l', long)]
+        full: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum DebugAction {
+    /// Upload an allowlisted debug summary to a public paste (full logs: --nous).
+    Share {
+        /// Log lines per file.
+        #[arg(long, default_value_t = 200)]
+        lines: usize,
+        /// dpaste.com fallback retention in days (minimum 1; default 1).
+        #[arg(long, default_value_t = 1)]
+        expire: u32,
+        /// Print the report locally instead of uploading.
+        #[arg(long)]
+        local: bool,
+        /// Skip the confirmation prompt when uploading.
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Upload the debug bundle to Nous-internal storage (private, auto-deletes in 14 days).
+        #[arg(long)]
+        nous: bool,
+        /// Disable secret redaction.
+        #[arg(long)]
+        no_redact: bool,
+    },
+    /// Delete a paste uploaded by 'hermes debug share'.
+    Delete {
+        /// Paste URLs to delete.
+        urls: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum MonitoringAction {
+    /// Show monitoring settings, export state and redaction posture.
+    Status,
+}
+
+#[derive(Subcommand)]
 enum CompactionAction {
     /// Print the trigger, kept window and summary request for a JSON message list.
     Plan {
@@ -398,6 +512,15 @@ enum SessionsAction {
     },
     /// Count sessions, messages, sources and database size without loading content.
     Stats,
+    /// Make continuing sessions rebuild their system prompt on their next turn.
+    RefreshPrompts {
+        /// Refresh only this session (id or unique prefix).
+        #[arg(long, value_name = "SESSION_ID")]
+        session: Option<String>,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn parse_catch_up(value: &str) -> Result<bool, String> {
@@ -1155,18 +1278,90 @@ impl From<ApiModeArg> for ApiMode {
 }
 
 #[derive(Subcommand)]
+enum SkinAction {
+    /// List available skins.
+    List,
+    /// Switch the active skin.
+    Use { name: String },
+    /// Set one color of the active skin in place.
+    Set {
+        /// Color key (e.g. ui_tool, ui_accent, background).
+        key: String,
+        /// Hex color (#rrggbb).
+        value: String,
+        /// Target a specific skin instead of the active one.
+        #[arg(long)]
+        skin: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum ProfileAction {
+    /// Create a new profile.
     Create {
         name: String,
+        /// Copy config.yaml, .env, SOUL.md and skills from the selected profile.
+        #[arg(long)]
+        clone: bool,
+        /// Full copy of the selected profile (all state, excluding per-profile history).
+        #[arg(long)]
+        clone_all: bool,
+        /// Source profile to clone from; implies --clone unless --clone-all is set.
+        #[arg(long, value_name = "SOURCE")]
+        clone_from: Option<String>,
+        /// Skip wrapper script creation.
+        #[arg(long)]
+        no_alias: bool,
+        /// Create an empty profile with no bundled skills.
+        #[arg(long)]
+        no_skills: bool,
+        /// One- or two-sentence description of what this profile is good at.
+        #[arg(long)]
+        description: Option<String>,
     },
-    Use {
-        name: String,
-    },
+    /// Set the sticky default profile.
+    Use { name: String },
+    /// List all profiles.
     List,
-    /// Show supported, non-secret profile details.
-    Show {
-        name: String,
+    /// Show profile details.
+    Show { name: String },
+    /// Delete a profile.
+    Delete {
+        profile_name: String,
+        /// Skip the confirmation prompt.
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
+    /// Read or set a profile's description.
+    Describe {
+        profile_name: Option<String>,
+        /// Set the description to this exact text.
+        #[arg(long)]
+        text: Option<String>,
+        /// Auto-generate the description via the auxiliary LLM (not ported).
+        #[arg(long)]
+        auto: bool,
+        /// With --auto, replace user-authored descriptions too.
+        #[arg(long)]
+        overwrite: bool,
+        /// With --auto, run on every profile missing a description.
+        #[arg(long = "all")]
+        all_missing: bool,
+    },
+    /// Manage wrapper scripts.
+    Alias {
+        profile_name: String,
+        /// Remove the wrapper script.
+        #[arg(long)]
+        remove: bool,
+        /// Custom alias name (default: profile name).
+        #[arg(long = "name", value_name = "NAME")]
+        alias_name: Option<String>,
+    },
+    /// Rename a profile ('default': sets a display name; id unchanged).
+    Rename { old_name: String, new_name: String },
+    /// Show a profile's distribution manifest.
+    Info { profile_name: String },
 }
 
 #[derive(Subcommand)]
@@ -1423,6 +1618,7 @@ async fn run() -> Result<()> {
             } else {
                 let input = query.map_or(TurnInput::Retry, TurnInput::New);
                 run_one_turn(
+                    &root,
                     &mut session,
                     &mut model,
                     &tools,
@@ -1594,6 +1790,14 @@ async fn run() -> Result<()> {
                 );
             }
         }
+        Action::Sessions {
+            action: SessionsAction::RefreshPrompts { session, json },
+        } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            if !refresh_prompts::run(&root, session, json).await? {
+                std::process::exit(1);
+            }
+        }
         Action::Approvals { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
             let open_grants = async {
@@ -1694,23 +1898,149 @@ async fn run() -> Result<()> {
                 profiles.select(Some(explicit))?;
             }
             match action {
-                ProfileAction::Create { name } => {
-                    let path = profiles.create(&name)?;
-                    println!("{}", path.display());
-                }
-                ProfileAction::Use { name } => profiles.set_active(&name)?,
+                ProfileAction::Create {
+                    name,
+                    clone,
+                    clone_all,
+                    clone_from,
+                    no_alias,
+                    no_skills,
+                    description,
+                } => profile_cmd::create(
+                    &profiles,
+                    cli.profile.as_deref(),
+                    profile_cmd::CreateArgs {
+                        name,
+                        clone,
+                        clone_all,
+                        clone_from,
+                        no_alias,
+                        no_skills,
+                        description,
+                    },
+                ),
+                ProfileAction::Use { name } => profile_cmd::use_profile(&profiles, &name),
                 ProfileAction::List => {
-                    for (name, active) in profiles.list(cli.profile.as_deref())? {
-                        println!("{name}{}", if active { " (active)" } else { "" });
-                    }
+                    profile_cmd::guard(profile_cmd::list(&profiles, cli.profile.as_deref()))
                 }
-                ProfileAction::Show { name } => show_profile(&profiles, &name)?,
+                ProfileAction::Show { name } => profile_cmd::show(&profiles, &name),
+                ProfileAction::Delete { profile_name, yes } => {
+                    profile_cmd::delete(&profiles, &profile_name, yes)
+                }
+                ProfileAction::Describe {
+                    profile_name,
+                    text,
+                    auto,
+                    overwrite,
+                    all_missing,
+                } => profile_cmd::describe(
+                    &profiles,
+                    profile_cmd::DescribeArgs {
+                        name: profile_name,
+                        text,
+                        auto,
+                        overwrite,
+                        all: all_missing,
+                    },
+                ),
+                ProfileAction::Alias {
+                    profile_name,
+                    remove,
+                    alias_name,
+                } => profile_cmd::alias(&profiles, &profile_name, alias_name.as_deref(), remove),
+                ProfileAction::Rename { old_name, new_name } => {
+                    profile_cmd::rename(&profiles, &old_name, &new_name)
+                }
+                ProfileAction::Info { profile_name } => {
+                    profile_cmd::guard(profile_info::info(profiles.state_root(), &profile_name))
+                }
             }
         }
-        Action::Gateway => {
-            let profile_root = profiles.select(cli.profile.as_deref())?;
-            let profile_name = gateway::selected_profile_name(&profile_root);
-            hermes_gateway::serve::run(profile_name.as_deref(), profile_root).await?;
+        Action::Gateway { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            match action {
+                Some(GatewayAction::Status { deep, full }) => {
+                    gateway_status::status(&root, deep, full).await?
+                }
+                Some(GatewayAction::Start) => {
+                    let code = gateway_status::start(
+                        profiles.state_root(),
+                        &root,
+                        gateway::selected_profile_name(&root).as_deref(),
+                    )?;
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                }
+                Some(GatewayAction::Restart) => {
+                    let code = gateway_status::restart(
+                        profiles.state_root(),
+                        &root,
+                        gateway::selected_profile_name(&root).as_deref(),
+                    )?;
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                }
+                Some(GatewayAction::Stop) => {
+                    let code = gateway_status::stop(&root).await?;
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                }
+                Some(GatewayAction::Run { .. }) | None => {
+                    if matches!(action, Some(GatewayAction::Run { replace: true })) {
+                        let _ = gateway_status::stop(&root).await?;
+                    }
+                    let profile_name = gateway::selected_profile_name(&root);
+                    hermes_gateway::serve::run(profile_name.as_deref(), root).await?;
+                }
+            }
+        }
+        Action::Doctor { fix, live, ack } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            if !doctor_cmd::run(&root, fix, live, ack.as_deref()).await? {
+                std::process::exit(1);
+            }
+        }
+        Action::Debug { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            debug_cmd::sweep_on_entry(&root).await;
+            match action {
+                None => println!("{}", debug_cmd::USAGE),
+                Some(DebugAction::Share {
+                    lines,
+                    expire,
+                    local,
+                    yes,
+                    nous,
+                    no_redact,
+                }) => {
+                    debug_cmd::share(
+                        &root,
+                        debug_cmd::ShareOptions {
+                            lines,
+                            expire,
+                            local,
+                            yes,
+                            nous,
+                            redact: !no_redact,
+                        },
+                    )
+                    .await?
+                }
+                Some(DebugAction::Delete { urls }) => debug_cmd::delete(&urls).await?,
+            }
+        }
+        Action::Monitoring { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            match action {
+                MonitoringAction::Status => monitoring_cmd::status(&root)?,
+            }
+        }
+        Action::PromptSize { platform, json } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            prompt_size::run(&root, &platform, json)?;
         }
         Action::Login { .. } => auth_cmd::login(),
         Action::Logout { provider } => {
@@ -2413,6 +2743,19 @@ async fn run() -> Result<()> {
             let root = profiles.select(cli.profile.as_deref())?;
             tools_cmd::run(&root, action, summary)?;
         }
+        Action::Skin { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            match action {
+                Some(SkinAction::Use { name }) => skin_cmd::use_skin(&root, &name)?,
+                Some(SkinAction::Set { key, value, skin }) => {
+                    let code = skin_cmd::set(&root, &key, &value, skin.as_deref())?;
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                }
+                Some(SkinAction::List) | None => skin_cmd::list(&root)?,
+            }
+        }
         Action::Backup {
             output,
             quick,
@@ -2428,7 +2771,7 @@ async fn run() -> Result<()> {
         }
         Action::Status { full, deep } => {
             let root = profiles.select(cli.profile.as_deref())?;
-            status_cmd::run(&root, full, deep)?;
+            status_cmd::run(&root, full, deep).await?;
         }
         Action::Logs {
             log_name,
@@ -2475,6 +2818,7 @@ async fn run() -> Result<()> {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_one_turn(
+    root: &std::path::Path,
     session: &mut SqliteSession,
     model: &mut ChatModel,
     tools: &impl hermes_runtime::ToolDispatcher,
@@ -2484,6 +2828,8 @@ async fn run_one_turn(
     compaction: Option<hermes_runtime::compaction::CompactionPolicy>,
     json: bool,
 ) -> Result<()> {
+    let session_label = session.id().as_str().to_owned();
+    let _ = logs_cmd::append(root, "INFO", "agent", &session_label, "turn started");
     let cancel = CancellationToken::new();
     let interrupt = cancel.clone();
     let signal = tokio::spawn(async move {
@@ -2515,6 +2861,16 @@ async fn run_one_turn(
             output
                 .with_context(output_error)?
                 .with_context(output_error)?;
+            let _ = logs_cmd::append(
+                root,
+                "INFO",
+                "agent",
+                committed.session_id.as_str(),
+                &format!(
+                    "turn committed ({} chars)",
+                    committed.response.chars().count()
+                ),
+            );
             write_event(
                 TurnEvent::Committed {
                     session_id: committed.session_id,
@@ -2528,38 +2884,10 @@ async fn run_one_turn(
         Err(error) => {
             output??;
             let id = session.id().as_str().escape_debug();
+            let _ = logs_cmd::append(root, "ERROR", "agent", session.id().as_str(), "turn failed");
             Err(anyhow::Error::from(error)).with_context(|| format!("session {id}"))
         }
     }
-}
-
-fn show_profile(profiles: &Profiles, name: &str) -> Result<()> {
-    let details = profiles.show_details(name)?;
-    let config = ModelConfig::parse(&profiles::read_config(&details.path)?)?;
-
-    println!("\nProfile: {}", details.name);
-    println!("Path:    {}", details.path.display());
-    if let Some(model) = config.model {
-        println!("Model:   {model}");
-    }
-    println!(
-        ".env:    {}",
-        if details.has_env {
-            "exists"
-        } else {
-            "not configured"
-        }
-    );
-    println!(
-        "SOUL.md: {}",
-        if details.has_soul {
-            "exists"
-        } else {
-            "not configured"
-        }
-    );
-    println!();
-    Ok(())
 }
 
 fn render(mut events: mpsc::Receiver<TurnEvent>, json: bool) -> Result<()> {
