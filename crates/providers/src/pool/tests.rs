@@ -321,3 +321,28 @@ fn debug_output_hides_secrets() {
     assert!(shown.contains("main"));
     assert!(!shown.contains("secret"), "{shown}");
 }
+
+#[test]
+fn label_from_token_reads_email_like_claims() {
+    // {"alg":"none"}.{"email":"me@example.com"}.
+    let token = "eyJhbGciOiJub25lIn0.eyJlbWFpbCI6Im1lQGV4YW1wbGUuY29tIn0.sig";
+    assert_eq!(super::label_from_token(token, "fallback"), "me@example.com");
+    assert_eq!(
+        super::label_from_token("sk-ant-oat01-x", "fallback"),
+        "fallback"
+    );
+}
+
+#[test]
+fn anthropic_priorities_keep_manual_entries_first() {
+    let mut seeded = Credential::api_key("seeded".into(), "k".into(), None);
+    seeded.source = "env:ANTHROPIC_API_KEY".into();
+    seeded.priority = 0;
+    let mut manual = Credential::api_key("manual".into(), "k".into(), None);
+    manual.priority = 1;
+    let mut entries = vec![seeded, manual];
+    assert!(super::normalize_priorities("anthropic", &mut entries));
+    assert_eq!(entries[1].priority, 0);
+    assert_eq!(entries[0].priority, 1);
+    assert!(!super::normalize_priorities("openrouter", &mut entries));
+}

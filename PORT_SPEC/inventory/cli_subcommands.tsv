@@ -7,13 +7,13 @@ cli-alias:cron rm	cli_alias	hermes_cli/subcommands/cron.py	done	crates/cli/src/m
 cli-alias:fallback ls	cli_alias	hermes_cli/subcommands/fallback.py	none		alias of fallback list; upstream hermes_cli/subcommands/fallback.py; needs providers fallback chains
 cli-alias:fallback rm	cli_alias	hermes_cli/subcommands/fallback.py	none		alias of fallback remove; upstream hermes_cli/subcommands/fallback.py; needs providers fallback chains
 cli-alias:gui	cli_alias	hermes_cli/subcommands/gui.py	none		alias of desktop; upstream hermes_cli/subcommands/gui.py; needs desktop client
-cli-alias:hooks ls	cli_alias	hermes_cli/subcommands/hooks.py	none		alias of hooks list; upstream hermes_cli/subcommands/hooks.py; needs agent runtime/CLI infra
-cli-alias:hooks remove	cli_alias	hermes_cli/subcommands/hooks.py	none		alias of hooks revoke; upstream hermes_cli/subcommands/hooks.py; needs agent runtime/CLI infra
-cli-alias:hooks rm	cli_alias	hermes_cli/subcommands/hooks.py	none		alias of hooks revoke; upstream hermes_cli/subcommands/hooks.py; needs agent runtime/CLI infra
+cli-alias:hooks ls	cli_alias	hermes_cli/subcommands/hooks.py	done	crates/cli/src/main.rs	alias of hooks list
+cli-alias:hooks remove	cli_alias	hermes_cli/subcommands/hooks.py	done	crates/cli/src/main.rs	alias of hooks revoke
+cli-alias:hooks rm	cli_alias	hermes_cli/subcommands/hooks.py	done	crates/cli/src/main.rs	alias of hooks revoke
 cli-alias:learning	cli_alias	hermes_cli/subcommands/journey.py	none		alias of journey; upstream hermes_cli/subcommands/journey.py; needs agent runtime/CLI infra
 cli-alias:mcp config	cli_alias	hermes_cli/subcommands/mcp.py	none		alias of mcp configure; upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
 cli-alias:mcp ls	cli_alias	hermes_cli/subcommands/mcp.py	none		alias of mcp list; upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
-cli-alias:mcp rm	cli_alias	hermes_cli/subcommands/mcp.py	none		alias of mcp remove; upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
+cli-alias:mcp rm	cli_alias	hermes_cli/subcommands/mcp.py	partial	crates/cli/src/main.rs	alias of mcp remove (confirmation prompt; no OAuth token cleanup)
 cli-alias:memory-graph	cli_alias	hermes_cli/subcommands/journey.py	none		alias of journey; upstream hermes_cli/subcommands/journey.py; needs agent runtime/CLI infra
 cli-alias:moa config	cli_alias	hermes_cli/subcommands/moa.py	none		alias of moa configure; upstream hermes_cli/subcommands/moa.py; needs agent runtime/CLI infra
 cli-alias:moa ls	cli_alias	hermes_cli/subcommands/moa.py	none		alias of moa list; upstream hermes_cli/subcommands/moa.py; needs agent runtime/CLI infra
@@ -32,27 +32,27 @@ cli-alias:plugins uninstall	cli_alias	hermes_cli/subcommands/plugins.py	none		al
 cli-alias:secrets 1password	cli_alias	hermes_cli/subcommands/secrets.py	none		alias of secrets onepassword; upstream hermes_cli/subcommands/secrets.py; needs secret sources
 cli-alias:secrets bw	cli_alias	hermes_cli/subcommands/secrets.py	none		alias of secrets bitwarden; upstream hermes_cli/subcommands/secrets.py; needs secret sources
 cli-alias:secrets op	cli_alias	hermes_cli/subcommands/secrets.py	none		alias of secrets onepassword; upstream hermes_cli/subcommands/secrets.py; needs secret sources
-cli-alias:webhook add	cli_alias	hermes_cli/subcommands/webhook.py	none		alias of webhook subscribe; upstream hermes_cli/subcommands/webhook.py; needs gateway webhooks
-cli-alias:webhook ls	cli_alias	hermes_cli/subcommands/webhook.py	none		alias of webhook list; upstream hermes_cli/subcommands/webhook.py; needs gateway webhooks
-cli-alias:webhook rm	cli_alias	hermes_cli/subcommands/webhook.py	none		alias of webhook remove; upstream hermes_cli/subcommands/webhook.py; needs gateway webhooks
+cli-alias:webhook add	cli_alias	hermes_cli/subcommands/webhook.py	done	crates/cli/src/main.rs	alias of webhook subscribe
+cli-alias:webhook ls	cli_alias	hermes_cli/subcommands/webhook.py	done	crates/cli/src/main.rs	alias of webhook list
+cli-alias:webhook rm	cli_alias	hermes_cli/subcommands/webhook.py	done	crates/cli/src/main.rs	alias of webhook remove
 cli-alias:worktree audit	cli_alias	hermes_cli/subcommands/worktree.py	none		alias of worktree list; upstream hermes_cli/subcommands/worktree.py; needs exec/worktree support
 cli-alias:worktree ls	cli_alias	hermes_cli/subcommands/worktree.py	none		alias of worktree list; upstream hermes_cli/subcommands/worktree.py; needs exec/worktree support
 cli:acp	cli_subcommand	hermes_cli/subcommands/acp.py	none		upstream hermes_cli/subcommands/acp.py; needs rpc crate (ACP)
 cli:approvals	cli_subcommand	hermes_cli/subcommands/approvals.py	partial	crates/cli/src/main.rs	
-cli:approvals suggest	cli_subcommand	hermes_cli/subcommands/approvals.py	none		upstream hermes_cli/subcommands/approvals.py; needs approval store (partly ported)
-cli:approvals test	cli_subcommand	hermes_cli/subcommands/approvals.py	none		upstream hermes_cli/subcommands/approvals.py; needs approval store (partly ported)
+cli:approvals suggest	cli_subcommand	hermes_cli/subcommands/approvals.py	partial	crates/cli/src/approvals_suggest.rs	mined from message payloads (timestamp window); examples redacted by the ported redact_sensitive_text passes (see text.rs doc for the unported ones); home folding for native absolute spellings
+cli:approvals test	cli_subcommand	hermes_cli/subcommands/approvals.py	partial	crates/cli/src/approvals_cmd.rs	upstream verdict/JSON shape, bypass order, sudo-stdin guard and approvals.deny (with basename/quote projections); no parser-budget scan-incomplete verdict, no heredoc/eval deny projections
 cli:auth	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/auth_cmd.rs; crates/providers/src/pool.rs	upstream hermes_cli/subcommands/auth.py; pool commands with upstream messages; OAuth login for nous only; no env/singleton seeding
-cli:auth add	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/auth_cmd.rs; crates/providers/src/pool.rs	upstream hermes_cli/subcommands/auth.py; pool commands with upstream messages; OAuth login for nous only; no env/singleton seeding
-cli:auth disconnect	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
+cli:auth add	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/auth_cmd.rs; crates/providers/src/pool.rs	upstream hermes_cli/subcommands/auth.py; pool commands with upstream messages; OAuth login for nous only; no env/singleton seeding; --priority placement (auth_commands.py:500); anthropic --type oauth = Hermes PKCE login (anthropic_credentials.py:951, oauth/anthropic.rs); suppressed sources cleared on add; other OAuth providers open
+cli:auth disconnect	cli_subcommand	hermes_cli/subcommands/auth.py	done	crates/cli/src/auth_cmd.rs; crates/providers/src/pool.rs	upstream hermes_cli/auth_commands.py:877; no built-in provider declares disconnect_account, so every provider gets the upstream "does not support remote account disconnection" refusal
 cli:auth list	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/auth_cmd.rs; crates/providers/src/pool.rs	upstream hermes_cli/subcommands/auth.py; pool commands with upstream messages; OAuth login for nous only; no env/singleton seeding
-cli:auth logout	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
-cli:auth priority	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
+cli:auth logout	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/auth_cmd.rs; crates/providers/src/pool.rs; crates/providers/src/registry.rs	upstream hermes_cli/auth_commands.py:833 + hermes_cli/auth.py:2357; providers/credential_pool/active_provider cleared, config reset, --sub refusal, Nous free-tier guard (FREE_TIER_NOT_SIGNED_IN) and shared nous_auth.json removal; display names from ProviderProfile.display_name/OAUTH_REGISTRY; plugin-provider dispatch not ported
+cli:auth priority	cli_subcommand	hermes_cli/subcommands/auth.py	done	crates/cli/src/auth_cmd.rs; crates/providers/src/pool.rs	upstream hermes_cli/auth_commands.py:578 + agent/credential_pool_admin.py:72 move_entry; clamped contiguous renumber, stderr notes
 cli:auth refresh	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/auth_cmd.rs; crates/providers/src/pool.rs	upstream hermes_cli/subcommands/auth.py; pool commands with upstream messages; OAuth login for nous only; no env/singleton seeding
-cli:auth remove	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/auth_cmd.rs; crates/providers/src/pool.rs	upstream hermes_cli/subcommands/auth.py; pool commands with upstream messages; OAuth login for nous only; no env/singleton seeding
+cli:auth remove	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/auth_cmd.rs; crates/providers/src/pool.rs	upstream hermes_cli/subcommands/auth.py; pool commands with upstream messages; OAuth login for nous only; no env/singleton seeding; env:<VAR> rows clear .env and record suppressed_sources (credential_sources.py:116)
 cli:auth reset	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/auth_cmd.rs; crates/providers/src/pool.rs	upstream hermes_cli/subcommands/auth.py; pool commands with upstream messages; OAuth login for nous only; no env/singleton seeding
-cli:auth status	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
-cli:auth upgrade	cli_subcommand	hermes_cli/subcommands/auth.py	none		upstream hermes_cli/subcommands/auth.py; needs providers auth flows
-cli:backup	cli_subcommand	hermes_cli/subcommands/backup.py	partial	crates/cli/src/backup_cmd.rs	quick snapshots with upstream-compatible manifest (id, timestamp, label, file_count, total_size, files, failed_dbs, oversized_skipped), staging, labels and pruning; full zip backup and restore remain open
+cli:auth status	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/auth_cmd.rs; crates/providers/src/pool.rs; crates/providers/src/registry.rs	upstream hermes_cli/auth_commands.py:789 auth_status_command; Nous (auth store/pool, free-tier lines) and direct-key providers (env then pool); OAuth-flow providers other than nous/anthropic report logged out (their logins are not ported); no grant-expiry/handoff lines (anon_auth.py handoff, auth_nous.py grant expiry)
+cli:auth upgrade	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/auth_cmd.rs; crates/providers/src/pool.rs; crates/providers/src/oauth.rs	upstream hermes_cli/auth_commands.py:1069 + anon_sign_in_cli.py:71; Already signed in / plain Nous device-code sign-in saved to the pool; guest mint (anon_auth.py, needs the deployment-secret NAS API) and connector handoff (guest_handoff.py) are not ported
+cli:backup	cli_subcommand	hermes_cli/subcommands/backup.py	partial	crates/cli/src/backup_cmd.rs	quick state snapshots with upstream-compatible manifest (id, timestamp, label, file_count, total_size, files, failed_dbs, oversized_skipped), staging, labels and pruning; full zip backup and restore remain open
 cli:browse	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
 cli:browser	cli_subcommand	hermes_cli/subcommands/browser.py	none		upstream hermes_cli/subcommands/browser.py; needs browser stack
 cli:browser close-profile	cli_subcommand	hermes_cli/subcommands/browser.py	none		upstream hermes_cli/subcommands/browser.py; needs browser stack
@@ -137,19 +137,19 @@ cli:gateway status	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstre
 cli:gateway stop	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
 cli:gateway tickets	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
 cli:gateway uninstall	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
-cli:hooks	cli_subcommand	hermes_cli/subcommands/hooks.py	none		upstream hermes_cli/subcommands/hooks.py; needs agent runtime/CLI infra
-cli:hooks doctor	cli_subcommand	hermes_cli/subcommands/hooks.py	none		upstream hermes_cli/subcommands/hooks.py; needs agent runtime/CLI infra
-cli:hooks list	cli_subcommand	hermes_cli/subcommands/hooks.py	none		upstream hermes_cli/subcommands/hooks.py; needs agent runtime/CLI infra
-cli:hooks revoke	cli_subcommand	hermes_cli/subcommands/hooks.py	none		upstream hermes_cli/subcommands/hooks.py; needs agent runtime/CLI infra
-cli:hooks test	cli_subcommand	hermes_cli/subcommands/hooks.py	none		upstream hermes_cli/subcommands/hooks.py; needs agent runtime/CLI infra
+cli:hooks	cli_subcommand	hermes_cli/subcommands/hooks.py	done	crates/cli/src/hooks_cmd.rs	bare invocation prints usage as upstream
+cli:hooks doctor	cli_subcommand	hermes_cli/subcommands/hooks.py	done	crates/cli/src/hooks_cmd.rs	script/allowlist/mtime/JSON smoke checks
+cli:hooks list	cli_subcommand	hermes_cli/subcommands/hooks.py	done	crates/cli/src/hooks_cmd.rs	shell hooks + outbound webhooks, mtime drift
+cli:hooks revoke	cli_subcommand	hermes_cli/subcommands/hooks.py	done	crates/cli/src/hooks_cmd.rs	flock-style lock plus atomic rename
+cli:hooks test	cli_subcommand	hermes_cli/subcommands/hooks.py	done	crates/cli/src/hooks_cmd.rs	runs hooks, shows parsed Hermes wire shape (exit-2 block, fail_closed)
 cli:import	cli_subcommand	hermes_cli/subcommands/import_cmd.py	partial	crates/cli/src/main.rs	
 cli:insights	cli_subcommand	hermes_cli/subcommands/insights.py	none		upstream hermes_cli/subcommands/insights.py; needs agent runtime/CLI infra
 cli:journey	cli_subcommand	hermes_cli/subcommands/journey.py	none		upstream hermes_cli/subcommands/journey.py; needs agent runtime/CLI infra
-cli:login	cli_subcommand	hermes_cli/subcommands/login.py	none		upstream hermes_cli/subcommands/login.py; needs providers auth flows
-cli:logout	cli_subcommand	hermes_cli/subcommands/logout.py	none		upstream hermes_cli/subcommands/logout.py; needs providers auth flows
+cli:login	cli_subcommand	hermes_cli/subcommands/login.py	done	crates/cli/src/auth_cmd.rs; crates/providers/src/pool.rs	upstream hermes_cli/auth.py:2336 deprecated notice, exit 0
+cli:logout	cli_subcommand	hermes_cli/subcommands/logout.py	done	crates/cli/src/auth_cmd.rs; crates/providers/src/pool.rs	upstream hermes_cli/auth.py:2357 logout_command (hermes logout [--provider])
 cli:logs	cli_subcommand	hermes_cli/subcommands/logs.py	partial	crates/cli/src/logs_cmd.rs	list/tail with level, session, since and component filters plus follow; no log writer yet and root-home update/handoff logs read from the selected profile
 cli:mcp	cli_subcommand	hermes_cli/subcommands/mcp.py	partial	crates/cli/src/main.rs	
-cli:mcp add	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
+cli:mcp add	cli_subcommand	hermes_cli/subcommands/mcp.py	partial	crates/cli/src/mcp_cmd.rs	suspicious-config validation, overwrite confirm, --env, header auth token to .env; live probe/tool discovery and selection/OAuth/presets need an MCP client (no MCP client in the port)
 cli:mcp catalog	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
 cli:mcp configure	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
 cli:mcp install	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
@@ -157,7 +157,7 @@ cli:mcp list	cli_subcommand	hermes_cli/subcommands/mcp.py	partial	crates/cli/src
 cli:mcp login	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
 cli:mcp picker	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
 cli:mcp reauth	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
-cli:mcp remove	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
+cli:mcp remove	cli_subcommand	hermes_cli/subcommands/mcp.py	partial	crates/cli/src/mcp_cmd.rs	confirmation (default yes), not-found listing; no OAuth token cleanup
 cli:mcp test	cli_subcommand	hermes_cli/subcommands/mcp.py	none		upstream hermes_cli/subcommands/mcp.py; needs MCP client in tools crate
 cli:memory	cli_subcommand	hermes_cli/subcommands/memory.py	partial	crates/cli/src/memory_cmd.rs	status/off/reset ported for built-in memory; external provider setup and plugin status remain open
 cli:memory off	cli_subcommand	hermes_cli/subcommands/memory.py	partial	crates/cli/src/memory_cmd.rs	clears memory.provider with comment-preserving config edits
@@ -310,11 +310,11 @@ cli:usage	cli_subcommand	hermes_cli/subcommands/usage.py	none		upstream hermes_c
 cli:vault	cli_subcommand	hermes_cli/subcommands/vault.py	none		upstream hermes_cli/subcommands/vault.py; needs vault backends
 cli:verify	cli_subcommand	hermes_cli/subcommands/verify.py	none		upstream hermes_cli/subcommands/verify.py; needs agent runtime/CLI infra
 cli:webapp	cli_subcommand	hermes_cli/subcommands/webapp.py	none		upstream hermes_cli/subcommands/webapp.py; needs web client
-cli:webhook	cli_subcommand	hermes_cli/subcommands/webhook.py	none		upstream hermes_cli/subcommands/webhook.py; needs gateway webhooks
-cli:webhook list	cli_subcommand	hermes_cli/subcommands/webhook.py	none		upstream hermes_cli/subcommands/webhook.py; needs gateway webhooks
-cli:webhook remove	cli_subcommand	hermes_cli/subcommands/webhook.py	none		upstream hermes_cli/subcommands/webhook.py; needs gateway webhooks
-cli:webhook subscribe	cli_subcommand	hermes_cli/subcommands/webhook.py	none		upstream hermes_cli/subcommands/webhook.py; needs gateway webhooks
-cli:webhook test	cli_subcommand	hermes_cli/subcommands/webhook.py	none		upstream hermes_cli/subcommands/webhook.py; needs gateway webhooks
+cli:webhook	cli_subcommand	hermes_cli/subcommands/webhook.py	done	crates/cli/src/webhook_cmd.rs	bare invocation prints usage
+cli:webhook list	cli_subcommand	hermes_cli/subcommands/webhook.py	done	crates/cli/src/webhook_cmd.rs	INVALID delivery fix hint; routes listed in file insertion order
+cli:webhook remove	cli_subcommand	hermes_cli/subcommands/webhook.py	done	crates/cli/src/webhook_cmd.rs	as upstream
+cli:webhook subscribe	cli_subcommand	hermes_cli/subcommands/webhook.py	partial	crates/cli/src/webhook_cmd.rs	delivery-target, route-profile and cron-job validation; read-modify-write held under a file lock instead of upstream compare-and-swap
+cli:webhook test	cli_subcommand	hermes_cli/subcommands/webhook.py	done	crates/cli/src/webhook_cmd.rs	signed POST like upstream
 cli:whatsapp	cli_subcommand	hermes_cli/subcommands/whatsapp.py	none		upstream hermes_cli/subcommands/whatsapp.py; needs platforms crate
 cli:whatsapp-cloud	cli_subcommand	hermes_cli/subcommands/whatsapp.py	none		upstream hermes_cli/subcommands/whatsapp.py; needs platforms crate
 cli:worktree	cli_subcommand	hermes_cli/subcommands/worktree.py	none		upstream hermes_cli/subcommands/worktree.py; needs exec/worktree support

@@ -238,7 +238,7 @@ pub fn expand_ansi_c_quotes(command: &str) -> String {
 // ---- fnmatch and shlex ----
 
 /// Python's `fnmatch.fnmatchcase(text, pattern)`.
-fn fnmatch(pattern: &str, text: &str) -> bool {
+pub fn fnmatch(pattern: &str, text: &str) -> bool {
     let mut regex = String::from("(?s)^");
     let chars: Vec<char> = pattern.chars().collect();
     let mut index = 0;
@@ -285,7 +285,7 @@ fn fnmatch(pattern: &str, text: &str) -> bool {
 }
 
 /// Python `shlex.split(..., posix=True)`; `None` where shlex raises `ValueError`.
-fn shlex_split(text: &str) -> Option<Vec<String>> {
+pub fn shlex_split(text: &str) -> Option<Vec<String>> {
     let mut out = Vec::new();
     let mut current = String::new();
     let mut started = false;
@@ -377,7 +377,7 @@ fn evaluates_quoted_subscript(command: &str) -> bool {
 
 /// `_has_allowlist_shell_operator`: true when a command is too compound for the allowlist
 /// shortcut. Quote-aware; see upstream for the reasoning behind each disqualifier.
-fn has_shell_operator(command: &str) -> bool {
+pub fn has_shell_operator(command: &str) -> bool {
     static REINTERPRETED: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?:^|[ \t])(?:-[^-\s]*[ce]|--(?:command|eval))(?:[= \t]|$)")
             .expect("reinterpreted argument pattern")

@@ -4,6 +4,7 @@ use crate::registry::ProviderProfile;
 /// loopback endpoint does not map every local server to LM Studio; `LM_BASE_URL` supplies it.
 pub static PROFILE: ProviderProfile = ProviderProfile {
     name: "lmstudio",
+    display_name: Some("LM Studio"),
     aliases: &["lm-studio", "lm_studio"],
     route_as: None,
     base_url: "http://127.0.0.1:1234/v1",

@@ -2,6 +2,7 @@ use crate::registry::ProviderProfile;
 
 pub static PROFILE: ProviderProfile = ProviderProfile {
     name: "minimax",
+    display_name: Some("MiniMax"),
     aliases: &["mini-max"],
     route_as: None,
     base_url: "https://api.minimax.io/anthropic",

@@ -19,6 +19,8 @@ pub const DEFAULT_NOUS_PORTAL_URL: &str = "https://portal.nousresearch.com";
 pub const DEFAULT_NOUS_INFERENCE_URL: &str = "https://inference-api.nousresearch.com/v1";
 pub const DEFAULT_NOUS_CLIENT_ID: &str = "hermes-cli";
 pub const DEFAULT_NOUS_SCOPE: &str = "inference:invoke";
+pub mod anthropic;
+
 pub const NOUS_DEVICE_CODE_SOURCE: &str = "device_code";
 /// Refresh an access token this long before it expires.
 pub const ACCESS_TOKEN_REFRESH_SKEW_SECONDS: f64 = 120.0;
@@ -78,9 +80,64 @@ pub struct DeviceCode {
     pub interval: u64,
 }
 
+/// Open `url` in the user's browser; false when no opener could be started.
+pub fn open_browser(url: &str) -> bool {
+    let mut command = if cfg!(target_os = "macos") {
+        let mut command = std::process::Command::new("open");
+        command.arg(url);
+        command
+    } else if cfg!(windows) {
+        // No shell: `cmd` would split the URL at `&`.
+        let mut command = std::process::Command::new("rundll32");
+        command.args(["url.dll,FileProtocolHandler", url]);
+        command
+    } else {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(url);
+        command
+    };
+    command
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
+/// `_is_remote_session`: an SSH login cannot open a local browser.
+pub fn is_remote_session() -> bool {
+    ["SSH_CLIENT", "SSH_TTY", "SSH_CONNECTION"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
+/// Per-login knobs (`--timeout`, `--no-browser`).
+#[derive(Clone, Copy, Debug)]
+pub struct LoginOptions {
+    pub timeout_seconds: f64,
+    pub open_browser: bool,
+}
+
+impl Default for LoginOptions {
+    fn default() -> Self {
+        Self {
+            timeout_seconds: 15.0,
+            open_browser: false,
+        }
+    }
+}
+
 fn http_client() -> Result<reqwest::Client, AuthError> {
+    http_client_with(15.0)
+}
+
+fn http_client_with(timeout_seconds: f64) -> Result<reqwest::Client, AuthError> {
+    let seconds = if timeout_seconds.is_finite() && timeout_seconds > 0.0 {
+        timeout_seconds
+    } else {
+        15.0
+    };
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs_f64(seconds))
         .build()
         .map_err(|error| transport(&error))
 }
@@ -451,8 +508,28 @@ pub async fn nous_device_login(
     position: usize,
     out: &mut dyn Write,
 ) -> Result<Credential, AuthError> {
+    nous_device_login_with(
+        portal,
+        inference,
+        label,
+        position,
+        out,
+        LoginOptions::default(),
+    )
+    .await
+}
+
+/// [`nous_device_login`] with a request timeout and optional browser launch.
+pub async fn nous_device_login_with(
+    portal: &str,
+    inference: &str,
+    label: Option<String>,
+    position: usize,
+    out: &mut dyn Write,
+    options: LoginOptions,
+) -> Result<Credential, AuthError> {
     let portal = portal.trim_end_matches('/');
-    let client = http_client()?;
+    let client = http_client_with(options.timeout_seconds)?;
     let _ = writeln!(out, "Starting Hermes login via Nous Portal...");
     let _ = writeln!(out, "Portal: {portal}");
     let device = request_device_code(
@@ -463,6 +540,9 @@ pub async fn nous_device_login(
     )
     .await?;
     print_instructions(out, &device.verification_uri_complete, &device.user_code);
+    if options.open_browser && open_browser(&device.verification_uri_complete) {
+        let _ = writeln!(out, "  (Browser opened automatically)");
+    }
     let interval = device
         .interval
         .clamp(1, DEVICE_AUTH_POLL_INTERVAL_CAP_SECONDS.max(1));
@@ -520,6 +600,11 @@ pub fn refresh_portal(credential: &Credential) -> Option<String> {
         .map(|portal| portal.trim_end_matches('/').to_owned())
 }
 
+/// Whether `credential` can be renewed: a portal grant, or a Hermes-minted Anthropic PKCE login.
+pub fn can_refresh(credential: &Credential) -> bool {
+    refresh_portal(credential).is_some() || anthropic::is_pkce_credential(credential)
+}
+
 /// Whether the access token expires within the refresh skew.
 pub fn is_expiring(credential: &Credential, now: f64) -> bool {
     credential
@@ -531,6 +616,9 @@ pub fn is_expiring(credential: &Credential, now: f64) -> bool {
 
 /// Refresh `credential` against its portal, returning the updated entry.
 pub async fn refresh_credential(credential: &Credential) -> Result<Credential, AuthError> {
+    if anthropic::is_pkce_credential(credential) {
+        return anthropic::refresh_credential(credential).await;
+    }
     let portal = refresh_portal(credential)
         .ok_or_else(|| AuthError::new("This credential cannot be refreshed."))?;
     let client_id = credential

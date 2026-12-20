@@ -2,6 +2,7 @@ use crate::registry::ProviderProfile;
 
 pub static PROFILE: ProviderProfile = ProviderProfile {
     name: "nebius-token-factory",
+    display_name: None,
     aliases: &[
         "nebius",
         "nebius-tokenfactory",
