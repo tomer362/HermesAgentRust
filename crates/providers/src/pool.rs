@@ -45,6 +45,16 @@ pub enum Strategy {
 }
 
 impl Strategy {
+    /// The config spelling.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::FillFirst => "fill_first",
+            Self::RoundRobin => "round_robin",
+            Self::Random => "random",
+            Self::LeastUsed => "least_used",
+        }
+    }
+
     /// `credential_pool_strategies.<provider>` from a parsed `config.yaml`; anything unknown is
     /// `fill_first`, as upstream's `get_pool_strategy`.
     pub fn from_config(config: &Value, provider: &str) -> Self {
@@ -303,6 +313,239 @@ pub fn lease(profile_root: &Path, key: Option<&str>) -> Option<Binding> {
             None
         }
     }
+}
+
+/// `clear_provider_auth`: drop `providers.<p>` and `credential_pool.<p>` from `auth.json`, and
+/// `active_provider` when it names `provider`. `provider` of `None` targets the active provider.
+/// Returns the provider acted on and whether anything was cleared (`None` when there was no
+/// provider to target).
+pub fn clear_provider_auth(
+    profile_root: &Path,
+    provider: Option<&str>,
+) -> io::Result<Option<(String, bool)>> {
+    let path = auth_path(profile_root);
+    let mut document = read_document(&path)?;
+    let target = match provider {
+        Some(provider) => provider.to_owned(),
+        None => match document.get("active_provider").and_then(Value::as_str) {
+            Some(active) if !active.is_empty() => active.to_owned(),
+            _ => return Ok(None),
+        },
+    };
+    let mut cleared = false;
+    for section in ["providers", "credential_pool"] {
+        if let Some(entries) = document.get_mut(section).and_then(Value::as_object_mut)
+            && entries.remove(&target).is_some()
+        {
+            cleared = true;
+        }
+    }
+    if document.get("active_provider").and_then(Value::as_str) == Some(target.as_str()) {
+        document.insert("active_provider".to_owned(), Value::Null);
+        cleared = true;
+    }
+    if cleared {
+        write_document(&path, &document)?;
+    }
+    Ok(Some((target, cleared)))
+}
+
+fn suppressed_list<'a>(
+    document: &'a mut Map<String, Value>,
+    provider: &str,
+) -> Option<&'a mut Vec<Value>> {
+    document
+        .get_mut("suppressed_sources")?
+        .as_object_mut()?
+        .get_mut(provider)?
+        .as_array_mut()
+}
+
+/// `suppress_credential_source`: mark `source` so it is not re-seeded into `provider`'s pool.
+pub fn suppress_credential_source(
+    profile_root: &Path,
+    provider: &str,
+    source: &str,
+) -> io::Result<()> {
+    let path = auth_path(profile_root);
+    let mut document = read_document(&path)?;
+    let section = document
+        .entry("suppressed_sources")
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !section.is_object() {
+        *section = Value::Object(Map::new());
+    }
+    if let Some(section) = section.as_object_mut() {
+        let list = section
+            .entry(provider)
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if !list.is_array() {
+            *list = Value::Array(Vec::new());
+        }
+        if let Some(list) = list.as_array_mut()
+            && !list.iter().any(|item| item.as_str() == Some(source))
+        {
+            list.push(Value::String(source.to_owned()));
+        }
+    }
+    write_document(&path, &document)
+}
+
+/// `suppressed_credential_sources`: every source suppressed for `provider`.
+pub fn suppressed_sources(profile_root: &Path, provider: &str) -> io::Result<Vec<String>> {
+    let mut document = read_document(&auth_path(profile_root))?;
+    Ok(suppressed_list(&mut document, provider)
+        .map(|list| {
+            list.iter()
+                .map(|item| {
+                    item.as_str()
+                        .map_or_else(|| item.to_string(), str::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// `is_source_suppressed`.
+pub fn is_source_suppressed(profile_root: &Path, provider: &str, source: &str) -> bool {
+    suppressed_sources(profile_root, provider).is_ok_and(|list| list.iter().any(|s| s == source))
+}
+
+/// `unsuppress_credential_source`: whether a marker was cleared. Empty lists and an empty
+/// section are dropped.
+pub fn unsuppress_credential_source(
+    profile_root: &Path,
+    provider: &str,
+    source: &str,
+) -> io::Result<bool> {
+    let path = auth_path(profile_root);
+    let mut document = read_document(&path)?;
+    let Some(list) = suppressed_list(&mut document, provider) else {
+        return Ok(false);
+    };
+    let before = list.len();
+    list.retain(|item| item.as_str() != Some(source));
+    if list.len() == before {
+        return Ok(false);
+    }
+    let emptied = list.is_empty();
+    if emptied
+        && let Some(section) = document
+            .get_mut("suppressed_sources")
+            .and_then(Value::as_object_mut)
+    {
+        section.remove(provider);
+        if section.is_empty() {
+            document.remove("suppressed_sources");
+        }
+    }
+    write_document(&path, &document)?;
+    Ok(true)
+}
+
+/// `get_active_provider`.
+pub fn active_provider(profile_root: &Path) -> io::Result<Option<String>> {
+    Ok(read_document(&auth_path(profile_root))?
+        .get("active_provider")
+        .and_then(Value::as_str)
+        .filter(|provider| !provider.is_empty())
+        .map(str::to_owned))
+}
+
+fn is_manual_source(source: &str) -> bool {
+    let normalized = source.trim().to_lowercase();
+    normalized == SOURCE_MANUAL || normalized.starts_with("manual:")
+}
+
+/// `_ANTHROPIC_SOURCE_RANK`.
+fn anthropic_source_rank(source: &str) -> usize {
+    match source {
+        "env:ANTHROPIC_TOKEN" => 0,
+        "env:CLAUDE_CODE_OAUTH_TOKEN" => 1,
+        "hermes_pkce" => 2,
+        "claude_code" => 3,
+        "env:ANTHROPIC_API_KEY" => 4,
+        _ => 5,
+    }
+}
+
+/// `_normalize_pool_priorities`: anthropic keeps manually added credentials ahead of seeded
+/// ones (seeded ordered by source rank, priority, label). Returns whether anything changed.
+pub fn normalize_priorities(provider: &str, entries: &mut [Credential]) -> bool {
+    if provider != "anthropic" {
+        return false;
+    }
+    let mut manual: Vec<usize> = (0..entries.len())
+        .filter(|&i| is_manual_source(&entries[i].source))
+        .collect();
+    manual.sort_by_key(|&i| entries[i].priority);
+    let mut seeded: Vec<usize> = (0..entries.len())
+        .filter(|&i| !is_manual_source(&entries[i].source))
+        .collect();
+    seeded.sort_by(|&a, &b| {
+        (
+            anthropic_source_rank(&entries[a].source),
+            entries[a].priority,
+            &entries[a].label,
+        )
+            .cmp(&(
+                anthropic_source_rank(&entries[b].source),
+                entries[b].priority,
+                &entries[b].label,
+            ))
+    });
+    let mut changed = false;
+    for (new_priority, index) in manual.into_iter().chain(seeded).enumerate() {
+        let new_priority = i64::try_from(new_priority).unwrap_or(i64::MAX);
+        if entries[index].priority != new_priority {
+            entries[index].priority = new_priority;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// `label_from_token`: the email-like claim of a JWT access token, else `fallback`.
+pub fn label_from_token(token: &str, fallback: &str) -> String {
+    fn decode(segment: &str) -> Option<Vec<u8>> {
+        let mut bits = 0u32;
+        let mut count = 0;
+        let mut out = Vec::new();
+        for byte in segment.trim_end_matches('=').bytes() {
+            let value = match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'-' | b'+' => 62,
+                b'_' | b'/' => 63,
+                _ => return None,
+            };
+            bits = (bits << 6) | u32::from(value);
+            count += 6;
+            if count >= 8 {
+                count -= 8;
+                out.push(u8::try_from((bits >> count) & 0xff).ok()?);
+            }
+        }
+        Some(out)
+    }
+    let claims: Option<Value> = token
+        .split('.')
+        .nth(1)
+        .and_then(decode)
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    ["email", "preferred_username", "upn"]
+        .iter()
+        .find_map(|key| {
+            claims
+                .as_ref()
+                .and_then(|claims| claims.get(*key))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| fallback.to_owned())
 }
 
 /// One provider's pool, loaded from `auth.json`.
@@ -614,6 +857,27 @@ impl Pool {
                 "Ambiguous credential label \"{raw}\". Use the numeric index or entry id instead."
             )),
         }
+    }
+
+    /// `move_entry`: place the entry `id` at a clamped zero-based position and persist
+    /// contiguous priorities. `None` when no entry has that id.
+    pub fn move_entry(&mut self, id: &str, priority: i64) -> io::Result<Option<Credential>> {
+        self.reload()?;
+        let Some(from) = self.entries.iter().position(|entry| entry.id == id) else {
+            return Ok(None);
+        };
+        let moved = self.entries.remove(from);
+        let at =
+            usize::try_from(priority.max(0)).map_or(usize::MAX, |at| at.min(self.entries.len()));
+        self.entries.insert(at, moved);
+        for (position, entry) in self.entries.iter_mut().enumerate() {
+            entry.priority = i64::try_from(position).unwrap_or(i64::MAX);
+        }
+        // Apply load-time ordering now so the reported position survives a reload.
+        normalize_priorities(&self.provider, &mut self.entries);
+        self.entries.sort_by_key(|entry| entry.priority);
+        self.persist()?;
+        Ok(self.entries.iter().find(|entry| entry.id == id).cloned())
     }
 
     /// Remove the entry at `index` and renumber priorities.
