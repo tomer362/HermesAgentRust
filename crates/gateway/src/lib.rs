@@ -9,6 +9,8 @@ pub mod background_review;
 pub mod chunking;
 pub mod compaction;
 pub mod delivery;
+pub mod logging;
+pub mod media;
 pub mod pairing;
 pub mod platform;
 pub mod registry;
