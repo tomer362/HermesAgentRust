@@ -5,6 +5,9 @@ use std::io::{self, Read, Seek, Write};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use unicode_normalization::UnicodeNormalization;
 
 #[cfg(unix)]
 use cap_fs_ext::OpenOptionsSyncExt;
@@ -97,6 +100,24 @@ pub enum SearchRoot {
         parent: Dir,
         name: std::ffi::OsString,
     },
+}
+
+/// Reject Windows NT/device namespace spellings on the raw model string before
+/// any resolution, ported from upstream `get_nt_namespace_error`.
+pub fn reject_nt_namespace(raw: &str, verb: &str) -> io::Result<()> {
+    let normalized = raw.replace('/', "\\");
+    let blocked = normalized.starts_with("\\??\\")
+        || normalized.starts_with("\\\\.\\")
+        || normalized.strip_prefix("\\\\?\\").is_some_and(|rest| {
+            let upper = rest.to_ascii_uppercase();
+            upper.starts_with("UNC\\") || upper.starts_with("GLOBALROOT\\")
+        });
+    if blocked {
+        return Err(scope_error_owned(&format!(
+            "{verb} denied: '{raw}' uses a Windows NT/device namespace prefix (\\??\\, \\\\.\\, \\\\?\\UNC\\, or GLOBALROOT). These paths bypass normal path normalization and can trigger outbound SMB authentication (NTLM credential leak) merely by being resolved. Use a normal absolute path instead."
+        )));
+    }
+    Ok(())
 }
 
 impl Workspace {
@@ -209,11 +230,289 @@ impl Workspace {
         }
     }
 
+    /// Context compaction starts a new dedup generation: the first read of each
+    /// page serves full content again while unchanged-file baselines survive.
+    pub fn reset_read_generation(&self) {
+        if let Ok(mut reads) = self.reads.lock() {
+            reads.reset_generation();
+        }
+    }
+
+    /// Count consecutive identical read/search calls for loop detection.
+    pub fn bump_action(&self, key: &str) -> usize {
+        self.reads
+            .lock()
+            .map(|mut reads| reads.bump_action(key))
+            .unwrap_or(1)
+    }
+
+    /// Upstream `_check_not_found_cache`: a fresh cached miss is served only
+    /// while the path still does not exist, so out-of-band creation wins.
+    pub fn cached_not_found(&self, op: &str, path: &Path) -> Option<String> {
+        let (recorded, payload) = self.reads.lock().ok()?.check_not_found(op, path)?;
+        if Instant::now().duration_since(recorded) > Duration::from_secs(60)
+            || self.path_exists(path)
+        {
+            if let Ok(mut reads) = self.reads.lock() {
+                reads.clear_not_found(op, path);
+            }
+            return None;
+        }
+        Some(payload)
+    }
+
+    pub fn record_not_found(&self, op: &str, path: &Path, payload: String) {
+        if let Ok(mut reads) = self.reads.lock() {
+            reads.record_not_found(op, path, payload, Instant::now());
+        }
+    }
+
+    pub fn clear_not_found(&self, op: &str, path: &Path) {
+        if let Ok(mut reads) = self.reads.lock() {
+            reads.clear_not_found(op, path);
+        }
+    }
+
+    /// Record that a path was read but did not yield whole-file knowledge
+    /// (redacted, truncated, or partial), so stale-edit warnings still fire.
+    pub fn record_partial_read(&self, path: &Path, version: &FileVersion) {
+        if let Ok(mut reads) = self.reads.lock() {
+            reads.note_seen(path, version.stamp.modified.into_std(), true);
+        }
+    }
+
+    /// Whether the current bytes on disk are exactly what a blind patch of
+    /// this task wrote (never a full-content baseline).
+    pub fn is_blind_patch(&self, path: &Path) -> bool {
+        let Some(digest) = self
+            .reads
+            .lock()
+            .ok()
+            .and_then(|reads| reads.blind_patch_digest(path))
+        else {
+            return false;
+        };
+        self.path_exists(path)
+            && self
+                .read(path, 16 * 1024 * 1024)
+                .ok()
+                .and_then(|read| match read {
+                    WorkspaceRead::File(snapshot) => {
+                        Some(Sha256::digest(&snapshot.bytes).as_slice() == digest)
+                    }
+                    _ => None,
+                })
+                .unwrap_or(false)
+    }
+
+    fn path_exists(&self, path: &Path) -> bool {
+        if path.as_os_str().is_empty() {
+            return true;
+        }
+        let Ok(Some((parent, name))) = self.parent_and_name(path, None) else {
+            return false;
+        };
+        parent.symlink_metadata(name).is_ok()
+    }
+
+    /// Human label for a FIFO, socket, or device entry, else `None`.
+    pub fn special_file_kind(&self, path: &Path) -> io::Result<Option<String>> {
+        let Some((parent, name)) = (match self.parent_and_name(path, None) {
+            Ok(parent) => parent,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        }) else {
+            return Ok(None);
+        };
+        let metadata = match parent.symlink_metadata(name) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if metadata.is_file() || metadata.is_dir() {
+            return Ok(None);
+        }
+        #[cfg(unix)]
+        {
+            use cap_std::fs::FileTypeExt;
+            let file_type = metadata.file_type();
+            if file_type.is_fifo() {
+                return Ok(Some("a FIFO (named pipe)".to_owned()));
+            }
+            if file_type.is_socket() {
+                return Ok(Some("a socket".to_owned()));
+            }
+            if file_type.is_char_device() {
+                return Ok(Some("a character device".to_owned()));
+            }
+            if file_type.is_block_device() {
+                return Ok(Some("a block device".to_owned()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Upstream `_unicode_variant_match`: the unique sibling whose name renders
+    /// identically but differs in NFC/NFD, space, or quote codepoints.
+    pub fn unicode_variant(&self, path: &Path) -> io::Result<Option<PathBuf>> {
+        let Some((parent, name)) = self.parent_and_name(path, None)? else {
+            return Ok(None);
+        };
+        let Some(filename) = name.to_str() else {
+            return Ok(None);
+        };
+        let target = filename_match_key(filename);
+        let mut matches = Vec::new();
+        let entries = match parent.entries() {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let Ok(entry) = entry else { continue };
+            let candidate = entry.file_name();
+            let Some(candidate) = candidate.to_str() else {
+                continue;
+            };
+            if candidate != filename && filename_match_key(candidate) == target {
+                matches.push(candidate.to_owned());
+            }
+        }
+        if matches.len() == 1 {
+            return Ok(Some(path.with_file_name(&matches[0])));
+        }
+        Ok(None)
+    }
+
+    /// Nearby entries for a missing search root, matching upstream
+    /// `_path_not_found_result`'s substring/prefix overlap rule.
+    pub fn path_suggestions(&self, path: &Path) -> Vec<PathBuf> {
+        let Some((parent, name)) = self.parent_and_name(path, None).ok().flatten() else {
+            return Vec::new();
+        };
+        let Some(query) = name.to_str() else {
+            return Vec::new();
+        };
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let lower_query = query.to_lowercase();
+        let prefix: String = lower_query.chars().take(3).collect();
+        let Ok(entries) = parent.entries() else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for (index, entry) in entries.enumerate() {
+            if index >= 20 {
+                break;
+            }
+            let Ok(entry) = entry else { continue };
+            let Ok(candidate) = entry.file_name().into_string() else {
+                continue;
+            };
+            let lower = candidate.to_lowercase();
+            if candidate.is_empty() {
+                continue;
+            }
+            if lower.contains(&lower_query)
+                || lower_query.contains(&lower)
+                || (!prefix.is_empty() && lower.starts_with(&prefix))
+            {
+                found.push(self.path.join(path).with_file_name(candidate));
+            }
+        }
+        found.truncate(5);
+        found
+    }
+
+    /// Upstream `_suggest_similar_files`: up to five same-directory near misses.
+    pub fn similar_files(&self, path: &Path) -> Vec<PathBuf> {
+        let Some((parent, name)) = self.parent_and_name(path, None).ok().flatten() else {
+            return Vec::new();
+        };
+        let Some(filename) = name.to_str() else {
+            return Vec::new();
+        };
+        let lower_name = filename.to_lowercase();
+        let stem = filename
+            .rsplit_once('.')
+            .map_or(filename, |(stem, _)| stem)
+            .to_lowercase();
+        let extension = filename
+            .rsplit_once('.')
+            .map(|(_, extension)| format!(".{}", extension.to_lowercase()))
+            .unwrap_or_default();
+        let mut scored: Vec<(i32, String)> = Vec::new();
+        let Ok(entries) = parent.entries() else {
+            return Vec::new();
+        };
+        for (index, entry) in entries.enumerate() {
+            if index >= 50 {
+                break;
+            }
+            let Ok(entry) = entry else { continue };
+            let Ok(candidate) = entry.file_name().into_string() else {
+                continue;
+            };
+            if candidate.is_empty() {
+                continue;
+            }
+            let lower = candidate.to_lowercase();
+            let candidate_stem = candidate
+                .rsplit_once('.')
+                .map_or(candidate.as_str(), |(stem, _)| stem)
+                .to_lowercase();
+            let candidate_extension = candidate
+                .rsplit_once('.')
+                .map(|(_, extension)| format!(".{}", extension.to_lowercase()))
+                .unwrap_or_default();
+            let mut score = 0i32;
+            if lower == lower_name {
+                score = 100;
+            } else if candidate_stem == stem {
+                score = 90;
+            } else if lower.starts_with(&lower_name) || lower_name.starts_with(&lower) {
+                score = 70;
+            } else if lower.contains(&lower_name) || lower_name.contains(&lower) {
+                if lower.contains(&lower_name) {
+                    score = 60;
+                } else if lower.len() > 2 {
+                    score = 40;
+                }
+            } else if !extension.is_empty() && candidate_extension == extension {
+                let common = lower_name
+                    .chars()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .intersection(&candidate.chars().collect())
+                    .count();
+                if common as f64
+                    >= lower_name.chars().count().max(lower.chars().count()) as f64 * 0.4
+                {
+                    score = 30;
+                }
+            }
+            if score == 0 && similarity_ratio(&lower_name, &lower) >= 0.8 {
+                score = 50;
+            }
+            if score > 0 {
+                scored.push((score, candidate));
+            }
+        }
+        scored.sort_by_key(|left| std::cmp::Reverse(left.0));
+        scored
+            .into_iter()
+            .take(5)
+            .map(|(_, candidate)| self.path.join(path).with_file_name(candidate))
+            .collect()
+    }
+
     /// Upstream `file_state.check_stale` for one path of this task: a model
     /// facing warning when the file changed on disk since it was last read or
     /// written, or was last read only in part. A never-read file has none.
     pub fn stale_warning(&self, path: &Path) -> Option<String> {
-        let (modified, partial) = self.reads.lock().ok()?.seen(path)?;
+        let reads = self.reads.lock().ok()?;
+        let (modified, partial) = reads.seen(path)?;
+        drop(reads);
         let (parent, name) = self.parent_and_name(path, None).ok()??;
         let current = parent
             .symlink_metadata(name)
@@ -307,6 +606,20 @@ impl Workspace {
         self.path.join(path)
     }
 
+    /// Whether an entry (file, directory, or symlink) exists at the target path.
+    pub fn target_exists(&self, path: &Path) -> io::Result<bool> {
+        match self.parent_and_name(path, None) {
+            Ok(Some((parent, name))) => match parent.symlink_metadata(name) {
+                Ok(_) => Ok(true),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error),
+            },
+            Ok(None) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Remove a regular file only while it still matches the read snapshot.
     pub fn remove_snapshot(
         &self,
@@ -333,6 +646,9 @@ impl Workspace {
         }
         check_cancelled(cancel)?;
         parent.remove_file(name)?;
+        if let Ok(mut reads) = self.reads.lock() {
+            reads.invalidate_path(path);
+        }
         Ok(WorkspaceWrite::Written {
             path: resolved,
             bytes_written: 0,
@@ -363,6 +679,9 @@ impl Workspace {
         }
         check_cancelled(cancel)?;
         parent.remove_file(name)?;
+        if let Ok(mut reads) = self.reads.lock() {
+            reads.invalidate_path(path);
+        }
         Ok(WorkspaceWrite::Written {
             path: resolved,
             bytes_written: 0,
@@ -413,6 +732,10 @@ impl Workspace {
         if let Err(error) = source_parent.remove_file(source_name) {
             let _ = target_parent.remove_file(target_name);
             return Err(error);
+        }
+        if let Ok(mut reads) = self.reads.lock() {
+            reads.invalidate_path(from);
+            reads.invalidate_path(to);
         }
         Ok(WorkspaceWrite::Written {
             path: resolved,
@@ -474,6 +797,8 @@ impl Workspace {
             record_baseline,
         } = publication;
         let resolved = self.path.join(path);
+        let replacing = existing.is_some();
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
         if bytes.len() as u64 > limit {
             return Err(io::Error::new(
                 io::ErrorKind::FileTooLarge,
@@ -555,7 +880,10 @@ impl Workspace {
             .and_then(|metadata| metadata.modified())
             && let Ok(mut reads) = self.reads.lock()
         {
+            reads.invalidate_path(path);
             reads.note_seen(path, modified.into_std(), false);
+        } else if let Ok(mut reads) = self.reads.lock() {
+            reads.invalidate_path(path);
         }
         if record_baseline
             && let Some(stamp) = staged_stamp
@@ -566,15 +894,18 @@ impl Workspace {
                 == Some(stamp)
             && let Ok(mut reads) = self.reads.lock()
         {
-            reads.record(
-                path,
-                FileVersion {
-                    stamp,
-                    digest: Sha256::digest(bytes).into(),
-                },
-                0..0,
-                0,
-            );
+            reads.clear_blind_patch(path);
+            reads.record(path, FileVersion { stamp, digest }, 0..0, 0);
+        } else if replacing
+            && !record_baseline
+            && parent
+                .symlink_metadata(name)
+                .ok()
+                .and_then(|metadata| FileStamp::from_metadata(&metadata))
+                .is_some()
+            && let Ok(mut reads) = self.reads.lock()
+        {
+            reads.note_blind_patch(path, digest);
         }
         Ok(WorkspaceWrite::Written {
             path: resolved,
@@ -614,6 +945,49 @@ impl Workspace {
         }
         Ok(Some((directory, name.as_os_str())))
     }
+}
+
+fn filename_match_key(name: &str) -> String {
+    let normalized: String = name.nfc().collect();
+    normalized
+        .chars()
+        .map(|character| match character {
+            '\u{2018}' | '\u{2019}' => '\'',
+            character if is_unicode_space(character) => ' ',
+            character => character,
+        })
+        .collect()
+}
+
+fn is_unicode_space(character: char) -> bool {
+    matches!(
+        character,
+        '\u{00a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+    )
+}
+
+/// LCS-based similarity ratio, close to `difflib.SequenceMatcher.ratio`.
+fn similarity_ratio(left: &str, right: &str) -> f64 {
+    let left: Vec<char> = left.chars().collect();
+    let right: Vec<char> = right.chars().collect();
+    if left.is_empty() && right.is_empty() {
+        return 1.0;
+    }
+    let mut previous = vec![0usize; right.len() + 1];
+    let mut current = vec![0usize; right.len() + 1];
+    for a in &left {
+        for (index, b) in right.iter().enumerate() {
+            current[index + 1] = if a == b {
+                previous[index] + 1
+            } else {
+                previous[index + 1].max(current[index])
+            };
+        }
+        std::mem::swap(&mut previous, &mut current);
+        current.fill(0);
+    }
+    let lcs = previous[right.len()];
+    (2 * lcs) as f64 / (left.len() + right.len()) as f64
 }
 
 fn preserve_text_layout<'a>(original: &[u8], candidate: &'a [u8]) -> Cow<'a, [u8]> {
@@ -807,6 +1181,10 @@ fn overlaps(workspace: &Path, state: &Path) -> bool {
 
 fn scope_error(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message)
+}
+
+fn scope_error_owned(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, message.to_owned())
 }
 
 #[cfg(test)]
