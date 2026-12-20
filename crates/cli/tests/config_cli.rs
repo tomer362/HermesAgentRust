@@ -1391,10 +1391,9 @@ fn migrate_disables_suspicious_mcp_servers() {
         "{text}"
     );
     assert!(
-        text.contains("shell interpreter with an inline script"),
+        text.contains("uses shell interpreter 'bash' with network egress in args"),
         "{text}"
     );
-    assert!(text.contains("uses an egress tool"), "{text}");
     assert!(
         text.contains("Disabled suspicious MCP server 'evil'"),
         "{text}"
