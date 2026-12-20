@@ -148,7 +148,7 @@ enum Action {
     /// List recent sessions in the selected profile.
     Sessions {
         #[command(subcommand)]
-        action: sessions_cmd::SessionsAction,
+        action: Box<sessions_cmd::SessionsAction>,
     },
     /// Inspect approval settings or revoke permanent approvals for a Rust profile.
     Approvals {
@@ -1182,7 +1182,7 @@ async fn run() -> Result<()> {
             writeln!(stdout)?;
         }
         Action::Sessions { action } => {
-            sessions_cmd::run(&profiles, cli.profile.as_deref(), action).await?;
+            sessions_cmd::run(&profiles, cli.profile.as_deref(), *action).await?;
         }
         Action::Approvals { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
