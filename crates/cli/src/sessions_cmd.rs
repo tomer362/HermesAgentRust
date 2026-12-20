@@ -270,7 +270,6 @@ pub async fn run(profiles: &Profiles, profile: Option<&str>, action: SessionsAct
             if !crate::refresh_prompts::run(&root, session, json).await? {
                 std::process::exit(1);
             }
-            Ok(())
         }
         SessionsAction::List {
             limit,
