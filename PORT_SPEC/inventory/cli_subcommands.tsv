@@ -1,9 +1,9 @@
 id	kind	upstream_source	status	port_ref	notes
 cli-alias:connectors ls	cli_alias	hermes_cli/subcommands/connectors.py	none		alias of connectors list; upstream hermes_cli/subcommands/connectors.py; needs agent runtime/CLI infra
-cli-alias:cron add	cli_alias	hermes_cli/subcommands/cron.py	none		alias of cron create; upstream hermes_cli/subcommands/cron.py; needs scheduler crate
-cli-alias:cron delete	cli_alias	hermes_cli/subcommands/cron.py	none		alias of cron remove; upstream hermes_cli/subcommands/cron.py; needs scheduler crate
-cli-alias:cron history	cli_alias	hermes_cli/subcommands/cron.py	none		alias of cron runs; upstream hermes_cli/subcommands/cron.py; needs scheduler crate
-cli-alias:cron rm	cli_alias	hermes_cli/subcommands/cron.py	none		alias of cron remove; upstream hermes_cli/subcommands/cron.py; needs scheduler crate
+cli-alias:cron add	cli_alias	hermes_cli/subcommands/cron.py	done	crates/cli/src/main.rs	alias of cron create; upstream hermes_cli/subcommands/cron.py
+cli-alias:cron delete	cli_alias	hermes_cli/subcommands/cron.py	done	crates/cli/src/main.rs	alias of cron remove; upstream hermes_cli/subcommands/cron.py
+cli-alias:cron history	cli_alias	hermes_cli/subcommands/cron.py	done	crates/cli/src/main.rs	alias of cron runs; upstream hermes_cli/subcommands/cron.py
+cli-alias:cron rm	cli_alias	hermes_cli/subcommands/cron.py	done	crates/cli/src/main.rs	alias of cron remove; upstream hermes_cli/subcommands/cron.py
 cli-alias:fallback ls	cli_alias	hermes_cli/subcommands/fallback.py	none		alias of fallback list; upstream hermes_cli/subcommands/fallback.py; needs providers fallback chains
 cli-alias:fallback rm	cli_alias	hermes_cli/subcommands/fallback.py	none		alias of fallback remove; upstream hermes_cli/subcommands/fallback.py; needs providers fallback chains
 cli-alias:gui	cli_alias	hermes_cli/subcommands/gui.py	none		alias of desktop; upstream hermes_cli/subcommands/gui.py; needs desktop client
@@ -89,21 +89,21 @@ cli:connectors disconnect	cli_subcommand	hermes_cli/subcommands/connectors.py	no
 cli:connectors list	cli_subcommand	hermes_cli/subcommands/connectors.py	none		upstream hermes_cli/subcommands/connectors.py; needs agent runtime/CLI infra
 cli:connectors rename	cli_subcommand	hermes_cli/subcommands/connectors.py	none		upstream hermes_cli/subcommands/connectors.py; needs agent runtime/CLI infra
 cli:console	cli_subcommand	hermes_cli/subcommands/console.py	none		upstream hermes_cli/subcommands/console.py; needs tui/rpc
-cli:cron	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/main.rs	
-cli:cron cancel	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
-cli:cron create	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
-cli:cron doctor	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
-cli:cron edit	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
-cli:cron incidents	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
-cli:cron list	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/main.rs	
-cli:cron notepad	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
-cli:cron pause	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
-cli:cron remove	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
-cli:cron resume	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
-cli:cron run	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/main.rs	
-cli:cron runs	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
-cli:cron status	cli_subcommand	hermes_cli/subcommands/cron.py	none		upstream hermes_cli/subcommands/cron.py; needs scheduler crate
-cli:cron tick	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/main.rs	
+cli:cron	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/main.rs	all upstream cron actions ported except delivery targets other than local, skills/no-agent/script/monitor/workdir/model-pinned job execution (create/edit store them; tick/run refuse with a clear message), cron.scheduler_provider, gateway-liveness probe and heartbeat in status
+cli:cron cancel	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/main.rs	cron/cancellation.py cancel_run; hermes_cli/cron.py:1001; ID-or-name lookup, token-fenced claim release + terminal cancelled outcome (hermes_sqlite cron_claims), live run interrupted by claim watcher; execution id is the run's session id and no pid is recorded (prints `pid None`), no cancel marker file (cron/cancellation.py:56-85)
+cli:cron create	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/cron_edit.rs	cron/jobs.py:1775 create_job, hermes_cli/cron.py:812; deliver/failure-deliver local only
+cli:cron doctor	cli_subcommand	hermes_cli/subcommands/cron.py	done	crates/cli/src/cron_doctor.rs	hermes_cli/cron.py:706-787
+cli:cron edit	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/cron_edit.rs	cron/jobs.py:2086 update_job, hermes_cli/cron.py:839; deliver local only
+cli:cron incidents	cli_subcommand	hermes_cli/subcommands/cron.py	done	crates/cli/src/cron_incidents_cmd.rs	hermes_cli/cron.py:364 over cron/incidents.py (hermes_sqlite cron_incidents, cron/executions.db); detected->alerted needs a non-local delivery target, which the port lacks (cron/scheduler.py:3064-3065, scheduler_bookkeeping.py:45-51)
+cli:cron list	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/cron_list.rs	hermes_cli/cron.py:180; plus --json
+cli:cron notepad	cli_subcommand	hermes_cli/subcommands/cron.py	done	crates/cli/src/cron_notepad_cmd.rs	hermes_cli/cron.py:955; cron/notepad.py; prompt injection in cron_run::notepad_prompt
+cli:cron pause	cli_subcommand	hermes_cli/subcommands/cron.py	done	crates/cli/src/cron_edit.rs	cron/jobs.py:2141 pause_job
+cli:cron remove	cli_subcommand	hermes_cli/subcommands/cron.py	done	crates/cli/src/cron_edit.rs	cron/jobs.py:2283 remove_job (notepad cleared, output dir removed)
+cli:cron resume	cli_subcommand	hermes_cli/subcommands/cron.py	done	crates/cli/src/cron_edit.rs	cron/jobs.py:2163 resume_job, :2248 rearm_oneshot (--at/--run-now)
+cli:cron run	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/cron_tick.rs	tools/cronjob_tools.py _action_run + cron/jobs.py:2710 claim_job_for_fire(manual) + extra_fire.py; paused/disabled refused with NOT_RUNNABLE_ERROR as upstream; prompt-only jobs; no delivery
+cli:cron runs	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/main.rs	hermes_cli/cron.py:345; merged from cron_claims/cron_outcomes rather than the executions ledger
+cli:cron status	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/cron_status.rs	hermes_cli/cron.py:520; gateway pid + estop; no ticker heartbeat or provider probe
+cli:cron tick	cli_subcommand	hermes_cli/subcommands/cron.py	partial	crates/cli/src/cron_tick.rs	cron/scheduler.py tick; explicit opt-in flags; prompt-only jobs; incidents recorded
 cli:curator	cli_subcommand	hermes_cli/subcommands/curator.py	none		upstream hermes_cli/subcommands/curator.py; needs agent runtime/CLI infra
 cli:dashboard	cli_subcommand	hermes_cli/subcommands/dashboard.py	none		upstream hermes_cli/subcommands/dashboard.py; needs web client + gateway
 cli:dashboard password	cli_subcommand	hermes_cli/subcommands/dashboard.py	none		upstream hermes_cli/subcommands/dashboard.py; needs web client + gateway
@@ -179,7 +179,7 @@ cli:pairing approve	cli_subcommand	hermes_cli/subcommands/pairing.py	partial	cra
 cli:pairing clear-pending	cli_subcommand	hermes_cli/subcommands/pairing.py	partial	crates/cli/src/pairing_cmd.rs; crates/gateway/src/pairing.rs	upstream hermes_cli/subcommands/pairing.py; no cross-process lock or allowlist mirroring
 cli:pairing list	cli_subcommand	hermes_cli/subcommands/pairing.py	partial	crates/cli/src/pairing_cmd.rs; crates/gateway/src/pairing.rs	upstream hermes_cli/subcommands/pairing.py; no cross-process lock or allowlist mirroring
 cli:pairing revoke	cli_subcommand	hermes_cli/subcommands/pairing.py	partial	crates/cli/src/pairing_cmd.rs; crates/gateway/src/pairing.rs	upstream hermes_cli/subcommands/pairing.py; no cross-process lock or allowlist mirroring
-cli:pause	cli_subcommand	hermes_cli/subcommands/pause.py	none		upstream hermes_cli/subcommands/pause.py; needs agent runtime/CLI infra
+cli:pause	cli_subcommand	hermes_cli/subcommands/pause.py	done	crates/cli/src/main.rs	hermes_cli/subcommands/pause.py:17-37; ESTOP sentinel via hermes_config::estop; cron run/tick honor it
 cli:peer	cli_subcommand	hermes_cli/subcommands/peer.py	none		upstream hermes_cli/subcommands/peer.py; needs gateway
 cli:peer add	cli_subcommand	hermes_cli/subcommands/peer.py	none		upstream hermes_cli/subcommands/peer.py; needs gateway
 cli:peer list	cli_subcommand	hermes_cli/subcommands/peer.py	none		upstream hermes_cli/subcommands/peer.py; needs gateway
@@ -231,7 +231,7 @@ cli:proxy start	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream 
 cli:proxy status	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
 cli:refresh-prompts	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
 cli:rename	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
-cli:resume	cli_subcommand	hermes_cli/subcommands/pause.py	none		upstream hermes_cli/subcommands/pause.py; needs agent runtime/CLI infra
+cli:resume	cli_subcommand	hermes_cli/subcommands/pause.py	done	crates/cli/src/main.rs	hermes_cli/subcommands/pause.py:17-37; ESTOP sentinel via hermes_config::estop; cron run/tick honor it
 cli:screen	cli_subcommand	hermes_cli/subcommands/computer_use_screen.py	none		upstream hermes_cli/subcommands/computer_use_screen.py; needs computer-use backend
 cli:screen install	cli_subcommand	hermes_cli/subcommands/computer_use_screen.py	none		upstream hermes_cli/subcommands/computer_use_screen.py; needs computer-use backend
 cli:screen start	cli_subcommand	hermes_cli/subcommands/computer_use_screen.py	none		upstream hermes_cli/subcommands/computer_use_screen.py; needs computer-use backend
@@ -321,3 +321,6 @@ cli:worktree	cli_subcommand	hermes_cli/subcommands/worktree.py	none		upstream he
 cli:worktree list	cli_subcommand	hermes_cli/subcommands/worktree.py	none		upstream hermes_cli/subcommands/worktree.py; needs exec/worktree support
 cli:worktree prune	cli_subcommand	hermes_cli/subcommands/worktree.py	none		upstream hermes_cli/subcommands/worktree.py; needs exec/worktree support
 cli:worktree restore	cli_subcommand	hermes_cli/subcommands/worktree.py	none		upstream hermes_cli/subcommands/worktree.py; needs exec/worktree support
+cli:cron outcome	cli_subcommand	none (Rust-only)	done	crates/cli/src/cron_run.rs	inspect the terminal outcome of an occurrence in cron_outcomes; no upstream equivalent (upstream uses the executions ledger)
+cli:cron claim	cli_subcommand	none (Rust-only)	done	crates/cli/src/cron_run.rs	inspect an unfinished durable claim after interruption
+cli:cron resolve	cli_subcommand	none (Rust-only)	done	crates/cli/src/cron_run.rs	resolve a stopped claim with its token

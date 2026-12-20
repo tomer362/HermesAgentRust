@@ -5,8 +5,13 @@ mod backup_cmd;
 mod compaction;
 mod completion;
 mod config_cmd;
+mod cron_doctor;
+mod cron_edit;
+mod cron_incidents_cmd;
 mod cron_list;
+mod cron_notepad_cmd;
 mod cron_run;
+mod cron_status;
 mod cron_tick;
 mod dump_cmd;
 mod interactive;
@@ -54,6 +59,7 @@ struct Cli {
     action: Action,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Action {
     /// Run a model turn, or a line-oriented interactive session without `-q`.
@@ -137,6 +143,14 @@ enum Action {
         #[command(subcommand)]
         action: pairing_cmd::PairingAction,
     },
+    /// Engage the global emergency stop (halt new cron dispatch).
+    Pause {
+        /// Optional reason stored in the sentinel and shown to users.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Lift the emergency stop set by `hermes pause`.
+    Resume,
     /// Inspect cron jobs stored in the selected Rust profile.
     Cron {
         #[command(subcommand)]
@@ -277,6 +291,14 @@ enum SessionsAction {
     Stats,
 }
 
+fn parse_catch_up(value: &str) -> Result<bool, String> {
+    match value {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err("use 'on' (run missed runs once) or 'off' (skip them)".to_owned()),
+    }
+}
+
 #[derive(Subcommand)]
 enum CronAction {
     /// Run the current occurrence of a prompt-only job once, without tools or delivery.
@@ -308,8 +330,53 @@ enum CronAction {
         #[arg(long, default_value_t = cron_tick::DEFAULT_CLAIM_TTL_SECONDS)]
         claim_ttl_seconds: i64,
     },
+    /// Read or write a job's durable key/value notepad.
+    Notepad {
+        /// Job ID the notepad belongs to.
+        job_id: String,
+        /// Action to perform; defaults to list.
+        #[arg(value_enum, default_value_t = cron_notepad_cmd::NotepadAction::List)]
+        notepad_action: cron_notepad_cmd::NotepadAction,
+        /// Notepad key (get/set/delete).
+        key: Option<String>,
+        /// Value to store (set).
+        value: Option<String>,
+    },
+    /// List or acknowledge durable cron failure incidents.
+    Incidents {
+        /// Action (default: list).
+        #[arg(value_enum, default_value_t = cron_incidents_cmd::IncidentAction::List)]
+        incident_action: cron_incidents_cmd::IncidentAction,
+        /// Incident ID to acknowledge (ack).
+        incident_id: Option<String>,
+        /// Filter incidents by lifecycle state.
+        #[arg(long, value_parser = ["detected", "alerted", "resolved", "closed"])]
+        state: Option<String>,
+    },
+    /// Release a job's outstanding durable claim (live-process cancellation is not ported).
+    Cancel {
+        /// Job ID whose claim to release.
+        job: String,
+        /// Optional note recorded with the cancellation.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// List durable cron execution attempts.
+    #[command(visible_alias = "history")]
+    Runs {
+        /// Only attempts for this job ID.
+        job: Option<String>,
+        /// Maximum number of attempts to print.
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+    },
+    /// Show the local scheduler status for active jobs.
+    #[command(name = "status")]
+    CronStatus,
+    /// Run read-only health checks over active jobs.
+    Doctor,
     /// Inspect the Rust outcome for the current job occurrence.
-    Status {
+    Outcome {
         job: String,
         /// Inspect a specific RFC 3339 occurrence, even after the job changes or is deleted.
         #[arg(long)]
@@ -328,6 +395,193 @@ enum CronAction {
         #[arg(long, required = true)]
         confirm_stopped: bool,
     },
+    /// Pause a scheduled job.
+    Pause { job: String },
+    /// Resume a paused job or re-arm a completed one-shot.
+    Resume {
+        job: String,
+        /// Re-arm a one-shot at this schedule (timestamp or 'in 30m').
+        #[arg(long)]
+        at: Option<String>,
+        /// Re-arm a one-shot to run now.
+        #[arg(long)]
+        run_now: bool,
+    },
+    /// Create a scheduled job from a schedule and prompt.
+    #[command(visible_alias = "add")]
+    Create {
+        /// Schedule like '30m', 'every 2h', 'in 30m', an ISO timestamp or '0 9 * * *'.
+        schedule: String,
+        /// Optional self-contained prompt or task instruction.
+        prompt: Option<String>,
+        /// Optional human-friendly job name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Delivery target; only local is ported.
+        #[arg(long)]
+        deliver: Option<String>,
+        /// Override the failure delivery target; only local is ported.
+        #[arg(long)]
+        failure_deliver: Option<String>,
+        /// Optional repeat count.
+        #[arg(long)]
+        repeat: Option<i64>,
+        /// Runs missed while the machine was off: 'on' runs once on return, 'off' skips them.
+        #[arg(long, value_parser = parse_catch_up)]
+        catch_up: Option<bool>,
+        /// Wrap this job's output in the cron header/footer.
+        #[arg(long, conflicts_with = "no_wrap_response")]
+        wrap_response: bool,
+        /// Deliver this job's output raw, without the cron header/footer.
+        #[arg(long)]
+        no_wrap_response: bool,
+        /// Attach a skill (repeatable).
+        #[arg(long = "skill")]
+        skills: Vec<String>,
+        /// Path to a script under the profile's scripts directory.
+        #[arg(long)]
+        script: Option<String>,
+        /// Skip the LLM: run --script on schedule and deliver its stdout.
+        #[arg(long)]
+        no_agent: bool,
+        /// Monitor source script run before the agent each tick.
+        #[arg(long)]
+        monitor_script: Option<String>,
+        /// Monitor source URL fetched before the agent each tick.
+        #[arg(long)]
+        monitor_url: Option<String>,
+        /// Absolute working directory for the job.
+        #[arg(long)]
+        workdir: Option<String>,
+        /// Pin this job to a specific inference model.
+        #[arg(long)]
+        model: Option<String>,
+        /// Lock the current main agent model (and its provider) onto this job; ignored when --model is given.
+        #[arg(long)]
+        pin: bool,
+        /// Inference provider paired with --model.
+        #[arg(long)]
+        provider: Option<String>,
+        /// Pin this job's reasoning effort (none, minimal, low, medium, high, xhigh, max, ultra).
+        #[arg(long)]
+        reasoning_effort: Option<String>,
+        /// Python interpreter for .py scripts.
+        #[arg(long)]
+        interpreter: Option<String>,
+        /// IANA zone for this job's schedule (omit to inherit the profile timezone).
+        #[arg(long)]
+        timezone: Option<String>,
+        /// Catch-up window override in minutes (0-1440) for a cron schedule; 0 = never catch up.
+        #[arg(long)]
+        grace_minutes: Option<String>,
+        /// Each run sees the job's own previous output.
+        #[arg(long)]
+        continuity: bool,
+        /// Create the job paused.
+        #[arg(long)]
+        paused: bool,
+        /// Auditable reason recorded with --paused.
+        #[arg(long)]
+        paused_reason: Option<String>,
+    },
+    /// Edit an existing scheduled job.
+    Edit {
+        /// Job ID or name.
+        job: String,
+        /// New schedule.
+        #[arg(long)]
+        schedule: Option<String>,
+        /// New prompt or task instruction.
+        #[arg(long)]
+        prompt: Option<String>,
+        /// New human-friendly job name.
+        #[arg(long)]
+        name: Option<String>,
+        /// New delivery target; only local is ported.
+        #[arg(long)]
+        deliver: Option<String>,
+        /// Override the failure delivery target ('' clears it).
+        #[arg(long)]
+        failure_deliver: Option<String>,
+        /// New repeat count.
+        #[arg(long)]
+        repeat: Option<i64>,
+        /// Runs missed while the machine was off: 'on' runs once on return, 'off' skips them.
+        #[arg(long, value_parser = parse_catch_up)]
+        catch_up: Option<bool>,
+        /// Wrap this job's output in the cron header/footer.
+        #[arg(long, conflicts_with_all = ["no_wrap_response", "inherit_wrap_response"])]
+        wrap_response: bool,
+        /// Deliver this job's output raw, without the cron header/footer.
+        #[arg(long, conflicts_with = "inherit_wrap_response")]
+        no_wrap_response: bool,
+        /// Remove this job's override so it follows the global cron.wrap_response again.
+        #[arg(long)]
+        inherit_wrap_response: bool,
+        /// Replace the job's skills with this set (repeatable).
+        #[arg(long = "skill")]
+        skills: Vec<String>,
+        /// Append a skill without replacing the existing list (repeatable).
+        #[arg(long = "add-skill")]
+        add_skills: Vec<String>,
+        /// Remove a specific attached skill (repeatable).
+        #[arg(long = "remove-skill")]
+        remove_skills: Vec<String>,
+        /// Remove all attached skills from the job.
+        #[arg(long)]
+        clear_skills: bool,
+        /// New script path (empty clears it).
+        #[arg(long)]
+        script: Option<String>,
+        /// Enable no-agent mode (requires a script).
+        #[arg(long, conflicts_with = "agent")]
+        no_agent: bool,
+        /// Disable no-agent mode.
+        #[arg(long)]
+        agent: bool,
+        /// Turn on run-to-run continuity.
+        #[arg(long, conflicts_with = "no_continuity")]
+        continuity: bool,
+        /// Turn off run-to-run continuity (other context_from refs are preserved).
+        #[arg(long)]
+        no_continuity: bool,
+        /// New monitor source script (empty clears it).
+        #[arg(long)]
+        monitor_script: Option<String>,
+        /// New monitor source URL (empty clears it).
+        #[arg(long)]
+        monitor_url: Option<String>,
+        /// New absolute working directory (empty clears it).
+        #[arg(long)]
+        workdir: Option<String>,
+        /// Pin this job to a specific inference model (empty clears the pin).
+        #[arg(long)]
+        model: Option<String>,
+        /// Lock the current main agent model (and its provider) onto this job.
+        #[arg(long, conflicts_with = "unpin")]
+        pin: bool,
+        /// Release the job's model pin so it follows the main agent model again.
+        #[arg(long)]
+        unpin: bool,
+        /// Inference provider paired with --model (empty clears it).
+        #[arg(long)]
+        provider: Option<String>,
+        /// Pin this job's reasoning effort (empty clears it).
+        #[arg(long)]
+        reasoning_effort: Option<String>,
+        /// New Python interpreter (empty clears it).
+        #[arg(long)]
+        interpreter: Option<String>,
+        /// IANA zone for this job's schedule (empty clears the pin).
+        #[arg(long)]
+        timezone: Option<String>,
+        /// Catch-up window override in minutes (0-1440); empty restores the computed window.
+        #[arg(long)]
+        grace_minutes: Option<String>,
+    },
+    /// Remove a scheduled job by id or name.
+    #[command(visible_aliases = ["rm", "delete"])]
+    Remove { job: String },
     /// List scheduled jobs from the selected profile's local cron store.
     List {
         /// Include disabled and completed jobs.
@@ -443,8 +697,27 @@ enum ApprovalAction {
     },
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+/// Stack size for the thread that runs the CLI. Windows gives the main thread
+/// only 1 MiB, which the clap command tree and the async state machines outgrow.
+const MAIN_STACK_BYTES: usize = 16 * 1024 * 1024;
+
+fn main() -> Result<()> {
+    std::thread::Builder::new()
+        .name("hermes-main".into())
+        .stack_size(MAIN_STACK_BYTES)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("build the tokio runtime")?
+                .block_on(run())
+        })
+        .context("spawn the main thread")?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+async fn run() -> Result<()> {
     let cli = Cli::parse();
     // Completion needs no profile or state directory, as upstream.
     if let Action::Completion { shell } = &cli.action {
@@ -885,6 +1158,42 @@ async fn main() -> Result<()> {
             let profile_name = gateway::selected_profile_name(&root);
             pairing_cmd::run(&root, profile_name.as_deref(), action)?;
         }
+        Action::Pause { reason } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            let already = hermes_config::estop::is_engaged(&root);
+            let path = hermes_config::estop::engage(&root, reason.as_deref());
+            let state = hermes_config::estop::state(&root);
+            let detail = state
+                .as_ref()
+                .and_then(|state| state.reason.as_deref())
+                .map(|reason| format!(" \u{2014} reason: {reason}"))
+                .unwrap_or_default();
+            println!(
+                "\u{23f8}\u{fe0f}  {}{detail}",
+                if already {
+                    "Still paused"
+                } else {
+                    "Hermes paused"
+                }
+            );
+            println!("    sentinel: {}", path.display());
+            println!(
+                "    Cron dispatch, kanban dispatch, and new gateway turns (messaging and interactive\n    CLI, TUI and Desktop turns alike) are on hold. In-flight work keeps running.\n    Run `hermes resume` to lift the pause."
+            );
+        }
+        Action::Resume => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            if hermes_config::estop::disengage(&root) {
+                println!(
+                    "\u{25b6}\u{fe0f}  Hermes resumed \u{2014} dispatch picks up on the next tick."
+                );
+            } else {
+                println!(
+                    "Hermes is not paused (no sentinel at {}).",
+                    root.join("ESTOP").display()
+                );
+            }
+        }
         Action::Cron { action } => match action {
             CronAction::Run {
                 job,
@@ -892,7 +1201,27 @@ async fn main() -> Result<()> {
                 confirm_python_scheduler_stopped: _,
             } => {
                 let root = profiles.select(cli.profile.as_deref())?;
-                cron_run::run(root, &job, fixture).await?;
+                if let Some(reply) = hermes_config::estop::paused_reply(&root) {
+                    println!("{reply}");
+                    return Ok(());
+                }
+                let report = cron_tick::run_manual(
+                    root,
+                    chrono::Utc::now(),
+                    fixture,
+                    cron_tick::DEFAULT_CLAIM_TTL_SECONDS,
+                    &job,
+                )
+                .await?;
+                for line in &report.lines {
+                    println!("{line}");
+                }
+                if let Some(response) = &report.response {
+                    println!("{response}");
+                }
+                if !report.success {
+                    std::process::exit(1);
+                }
             }
             CronAction::Tick {
                 enable_scheduler_tick: _,
@@ -902,6 +1231,10 @@ async fn main() -> Result<()> {
                 claim_ttl_seconds,
             } => {
                 let root = profiles.select(cli.profile.as_deref())?;
+                if let Some(reply) = hermes_config::estop::paused_reply(&root) {
+                    println!("{reply}");
+                    return Ok(());
+                }
                 let now = match now {
                     Some(value) => chrono::DateTime::parse_from_rfc3339(&value)
                         .context("--now must be RFC 3339 with an offset")?
@@ -912,7 +1245,7 @@ async fn main() -> Result<()> {
                     println!("{line}");
                 }
             }
-            CronAction::Status { job, occurrence } => {
+            CronAction::Outcome { job, occurrence } => {
                 let root = profiles.select(cli.profile.as_deref())?;
                 cron_run::status(root, &job, occurrence.as_deref()).await?;
             }
@@ -929,9 +1262,302 @@ async fn main() -> Result<()> {
                 let root = profiles.select(cli.profile.as_deref())?;
                 cron_run::resolve(root, &job, &token, outcome).await?;
             }
+            CronAction::Pause { job } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                cron_edit::pause(&root, &job)?;
+            }
+            CronAction::Resume { job, at, run_now } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                cron_edit::resume(&root, &job, at.as_deref(), run_now)?;
+            }
+            CronAction::Create {
+                schedule,
+                prompt,
+                name,
+                deliver,
+                failure_deliver,
+                repeat,
+                catch_up,
+                wrap_response,
+                no_wrap_response,
+                skills,
+                script,
+                no_agent,
+                monitor_script,
+                monitor_url,
+                workdir,
+                model,
+                pin,
+                provider,
+                reasoning_effort,
+                interpreter,
+                timezone,
+                grace_minutes,
+                continuity,
+                paused,
+                paused_reason,
+            } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                cron_edit::create(
+                    &root,
+                    cron_edit::CreateRequest {
+                        schedule,
+                        prompt,
+                        name,
+                        deliver,
+                        repeat,
+                        paused,
+                        paused_reason,
+                        timezone,
+                        grace_minutes,
+                        catch_up,
+                        wrap_response: if wrap_response {
+                            Some(true)
+                        } else if no_wrap_response {
+                            Some(false)
+                        } else {
+                            None
+                        },
+                        model,
+                        provider,
+                        pinned: pin,
+                        skills,
+                        script,
+                        no_agent,
+                        monitor_script,
+                        monitor_url,
+                        workdir,
+                        interpreter,
+                        continuity,
+                        failure_deliver,
+                        reasoning_effort,
+                    },
+                )?;
+            }
+            CronAction::Edit {
+                job,
+                schedule,
+                prompt,
+                name,
+                deliver,
+                failure_deliver,
+                repeat,
+                catch_up,
+                wrap_response,
+                no_wrap_response,
+                inherit_wrap_response,
+                skills,
+                add_skills,
+                remove_skills,
+                clear_skills,
+                script,
+                no_agent,
+                agent,
+                continuity,
+                no_continuity,
+                monitor_script,
+                monitor_url,
+                workdir,
+                model,
+                pin,
+                unpin,
+                provider,
+                reasoning_effort,
+                interpreter,
+                timezone,
+                grace_minutes,
+            } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                cron_edit::edit(
+                    &root,
+                    cron_edit::EditRequest {
+                        job,
+                        schedule,
+                        prompt,
+                        name,
+                        deliver,
+                        repeat,
+                        timezone,
+                        grace_minutes,
+                        catch_up,
+                        wrap_response: if wrap_response {
+                            Some(Some(true))
+                        } else if no_wrap_response {
+                            Some(Some(false))
+                        } else if inherit_wrap_response {
+                            Some(None)
+                        } else {
+                            None
+                        },
+                        model,
+                        provider,
+                        pinned: if pin {
+                            Some(true)
+                        } else if unpin {
+                            Some(false)
+                        } else {
+                            None
+                        },
+                        skills: if skills.is_empty() {
+                            None
+                        } else {
+                            Some(skills)
+                        },
+                        add_skills,
+                        remove_skills,
+                        clear_skills,
+                        script,
+                        no_agent: if no_agent {
+                            Some(true)
+                        } else if agent {
+                            Some(false)
+                        } else {
+                            None
+                        },
+                        monitor_script,
+                        monitor_url,
+                        workdir,
+                        interpreter,
+                        continuity: if continuity {
+                            Some(true)
+                        } else if no_continuity {
+                            Some(false)
+                        } else {
+                            None
+                        },
+                        failure_deliver,
+                        reasoning_effort,
+                    },
+                )?;
+            }
+            CronAction::Remove { job } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                cron_edit::remove(&root, &job)?;
+            }
             CronAction::List { all, json } => {
                 let root = profiles.select(cli.profile.as_deref())?;
                 cron_list::list(&root, all, json)?;
+            }
+            CronAction::Notepad {
+                job_id,
+                notepad_action,
+                key,
+                value,
+            } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                if !cron_notepad_cmd::run(
+                    &root,
+                    &job_id,
+                    notepad_action,
+                    key.as_deref(),
+                    value.as_deref(),
+                )? {
+                    std::process::exit(1);
+                }
+            }
+            CronAction::Incidents {
+                incident_action,
+                incident_id,
+                state,
+            } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                if !cron_incidents_cmd::run(
+                    &root,
+                    incident_action,
+                    incident_id.as_deref(),
+                    state.as_deref(),
+                )? {
+                    std::process::exit(1);
+                }
+            }
+            CronAction::Cancel { job, reason } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                // Upstream resolves the job by ID or name first (tools/cronjob_tools.py
+                // _resolve_job_or_error) and reports it by name. A job already removed from
+                // the store can still have a claim to clear, so fall back to the literal ID.
+                let resolved = cron_list::resolve_job(&root, &job)?;
+                let id = resolved
+                    .as_ref()
+                    .and_then(|found| found.get("id"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(&job)
+                    .to_owned();
+                let label = format!(
+                    "{} ({job})",
+                    resolved
+                        .as_ref()
+                        .and_then(|found| found.get("name"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(&job)
+                );
+                let claims = hermes_sqlite::SqliteCronClaims::open(root)
+                    .await
+                    .map_err(anyhow::Error::from_boxed)
+                    .context("open profile cron claims")?;
+                // Token-fenced: only the claim observed inside the cancel transaction is
+                // released, and a terminal `cancelled` outcome is recorded for it.
+                match claims
+                    .cancel(&id, reason.as_deref())
+                    .await
+                    .map_err(anyhow::Error::from_boxed)
+                    .context("cancel the cron run")?
+                {
+                    Some(claim) => {
+                        // Upstream prints the execution id and pid of the in-flight attempt
+                        // (hermes_cli/cron.py:1013-1016). The port's execution id is the run's
+                        // session id (`cron-<claim token>`); it records no pid, so upstream's
+                        // own `None` spelling is used.
+                        println!("Cancel requested for {label}");
+                        println!("  Execution: cron-{} (pid None)", claim.token);
+                        println!("  Cancel requested; the run stops at its next cancel check.");
+                    }
+                    None if resolved.is_none() => {
+                        println!(
+                            "Failed to cancel run: Job with ID or name '{job}' not found. Use cronjob(action='list') to inspect jobs."
+                        );
+                        std::process::exit(1);
+                    }
+                    None => println!("Nothing to cancel for {label}"),
+                }
+            }
+            CronAction::Runs { job, limit } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                let records = tokio::task::spawn_blocking(move || {
+                    hermes_sqlite::cron_run_history(&root, job.as_deref(), limit)
+                })
+                .await?
+                .map_err(anyhow::Error::from_boxed)
+                .context("read cron execution history")?;
+                if records.is_empty() {
+                    println!("No cron execution attempts recorded.");
+                } else {
+                    for record in records {
+                        let claimed = record
+                            .claimed_at
+                            .and_then(|stamp| chrono::DateTime::from_timestamp(stamp, 0))
+                            .map(|stamp| stamp.to_rfc3339())
+                            .unwrap_or_else(|| "—".to_owned());
+                        let reason = record
+                            .reason
+                            .as_deref()
+                            .map(|reason| format!("  reason={reason}"))
+                            .unwrap_or_default();
+                        println!(
+                            "{}  {:<9}  job={}  claimed_at={claimed}{reason}",
+                            record.occurrence, record.status, record.job_id
+                        );
+                    }
+                }
+            }
+            CronAction::CronStatus => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                cron_status::status(&root)?;
+            }
+            CronAction::Doctor => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                if cron_doctor::doctor(&root)? {
+                    std::process::exit(1);
+                }
             }
         },
         Action::Mcp { action } => match action {
