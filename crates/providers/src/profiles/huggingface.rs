@@ -8,5 +8,5 @@ pub static PROFILE: ProviderProfile = ProviderProfile {
     base_url: "https://router.huggingface.co/v1",
     key_env: "HF_TOKEN",
     aux_base_url_env: None,
-    route_base_url_env: None,
+    route_base_url_env: Some("HF_BASE_URL"),
 };

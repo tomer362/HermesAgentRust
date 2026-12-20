@@ -8,5 +8,5 @@ pub static PROFILE: ProviderProfile = ProviderProfile {
     base_url: "https://api.stepfun.ai/step_plan/v1",
     key_env: "STEPFUN_API_KEY",
     aux_base_url_env: None,
-    route_base_url_env: None,
+    route_base_url_env: Some("STEPFUN_BASE_URL"),
 };

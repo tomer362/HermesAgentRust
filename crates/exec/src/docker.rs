@@ -2074,6 +2074,11 @@ esac
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
+        // On Linux, a child forked by another parallel test while this script was open for
+        // writing briefly inherits the write descriptor and can make exec return ETXTBSY.
+        // Let those children reach exec before this script is executed.
+        #[cfg(target_os = "linux")]
+        std::thread::sleep(std::time::Duration::from_millis(10));
         FakeDocker {
             _dir: dir,
             path,
