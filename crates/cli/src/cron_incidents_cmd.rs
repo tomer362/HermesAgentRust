@@ -1,0 +1,184 @@
+//! `hermes cron incidents` and the scheduler-side incident hooks.
+//!
+//! Ports `hermes_cli/cron.py::cron_incidents` (lines 364-401) over `hermes_sqlite`'s port of
+//! `cron/incidents.py`, plus the scheduler helpers `_upsert_incident_for_failure`,
+//! `_resolve_incidents_for_recovered_job` and `_mark_incident_alerted`
+//! (`cron/scheduler.py:359-404`). Incidents live in `<profile>/cron/executions.db`.
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use clap::ValueEnum;
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum IncidentAction {
+    List,
+    Ack,
+}
+
+fn cron_dir(root: &Path) -> std::path::PathBuf {
+    root.join("cron")
+}
+
+/// Force-redact text that will be persisted (upstream `_redact_error`, `incidents.py:128`).
+fn redact(text: &str) -> String {
+    let redacted: Vec<String> = text
+        .split('\n')
+        .map(|line| {
+            let line = hermes_tools::redact::file_line(line).into_owned();
+            mask_url_password(&line)
+        })
+        .collect();
+    redacted.join("\n")
+}
+
+fn mask_url_password(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(at) = rest.find("://") {
+        let (head, tail) = rest.split_at(at + 3);
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| c.is_whitespace() || c == '/')
+            .unwrap_or(tail.len());
+        let authority = &tail[..end];
+        match authority.rfind('@') {
+            Some(pos) if authority[..pos].contains(':') => {
+                let user = authority[..pos].split(':').next().unwrap_or("");
+                out.push_str(&format!("{user}:***{}", &authority[pos..]));
+            }
+            _ => out.push_str(authority),
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Upstream `_repeat_alert_withheld` cooldown, `cron.failure_repeat_alert_hours` default 6.
+const DEFAULT_FAILURE_REPEAT_ALERT_HOURS: f64 = 6.0;
+
+fn repeat_alert_withheld(incident: &hermes_sqlite::Incident) -> bool {
+    let Some(alerted) = incident.alerted_at.as_deref() else {
+        return false;
+    };
+    let Ok(alerted) = chrono::DateTime::parse_from_rfc3339(alerted) else {
+        return false;
+    };
+    let elapsed = (chrono::Utc::now() - alerted.with_timezone(&chrono::Utc)).num_seconds() as f64;
+    elapsed < DEFAULT_FAILURE_REPEAT_ALERT_HOURS * 3600.0
+}
+
+/// Upstream `_upsert_incident_for_failure`: record the failure; returns `(withheld, incident_id)`.
+/// Store errors never fail the run (upstream logs at debug and delivers as if none existed).
+pub fn record_failure(root: &Path, job_id: &str, error: &str) -> (bool, Option<String>) {
+    let dir = cron_dir(root);
+    let stored = redact(error);
+    let Ok((id, _new)) = hermes_sqlite::upsert_incident(&dir, job_id, error, &stored, None, None)
+    else {
+        return (false, None);
+    };
+    let incident = hermes_sqlite::get_incident(&dir, &id).ok().flatten();
+    let withheld = incident.is_some_and(|incident| {
+        incident.state == "closed"
+            || (incident.state == "alerted" && repeat_alert_withheld(&incident))
+    });
+    (withheld, Some(id))
+}
+
+/// Upstream `_resolve_incidents_for_recovered_job` (never touches an operator `closed` ack).
+pub fn record_recovery(root: &Path, job_id: &str) {
+    let _ = hermes_sqlite::close_incidents_for_recovered_job(&cron_dir(root), job_id);
+}
+
+fn banner(title: &str) {
+    let rule = "─".repeat(73);
+    println!();
+    println!("┌{rule}┐");
+    println!("│{}{title:<48}│", " ".repeat(25));
+    println!("└{rule}┘");
+    println!();
+}
+
+/// Returns false for a usage error (exit code 1).
+pub fn run(
+    root: &Path,
+    action: IncidentAction,
+    incident_id: Option<&str>,
+    state: Option<&str>,
+) -> Result<bool> {
+    let dir = cron_dir(root);
+    if matches!(action, IncidentAction::Ack) {
+        let Some(id) = incident_id else {
+            println!("✗ Incident ID required: hermes cron incidents ack <incident_id>");
+            return Ok(false);
+        };
+        if hermes_sqlite::ack_incident(&dir, id)
+            .map_err(anyhow::Error::from_boxed)
+            .context("acknowledge cron incident")?
+        {
+            println!("✓ Incident {id} acknowledged (closed).");
+        } else {
+            println!("Incident {id} not found or already closed.");
+        }
+        return Ok(true);
+    }
+    let incidents = hermes_sqlite::list_incidents(&dir, state)
+        .map_err(anyhow::Error::from_boxed)
+        .context("list cron incidents")?;
+    if incidents.is_empty() {
+        println!("No cron failure incidents recorded.");
+        if let Some(state) = state {
+            println!("  (filtered by state '{state}')");
+        }
+        return Ok(true);
+    }
+    banner("Cron Failure Incidents");
+    for incident in &incidents {
+        let error = incident
+            .error
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let error = if error.chars().count() > 160 {
+            format!(
+                "{}...",
+                error.chars().take(157).collect::<String>().trim_end()
+            )
+        } else {
+            error
+        };
+        println!("  {}  {}", incident.id, incident.state);
+        let mut rows = vec![
+            ("Job", incident.job_id.clone()),
+            ("Type", incident.failure_type.clone()),
+            ("First seen", incident.first_seen_at.clone()),
+            ("Last seen", incident.last_seen_at.clone()),
+            ("Error", error),
+        ];
+        if let Some(output) = incident.output_file.as_deref().filter(|o| !o.is_empty()) {
+            rows.push(("Output", output.to_owned()));
+        }
+        for (label, value) in rows {
+            println!("    {:<12}{value}", format!("{label}:"));
+        }
+        println!();
+    }
+    println!(
+        "  {} incident(s)  |  ack one with: hermes cron incidents ack <id>",
+        incidents.len()
+    );
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masks_url_passwords() {
+        assert_eq!(
+            mask_url_password("fetch https://bob:hunter2@host/x failed"),
+            "fetch https://bob:***@host/x failed"
+        );
+    }
+}
