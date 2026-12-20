@@ -1,8 +1,8 @@
 //! `hermes status` — a one-screen component status with a full report.
 //!
 //! Mirrors the pinned upstream `hermes_cli/status.py` summary and the sections the port can
-//! back: environment, terminal, API keys, platforms, cron and sessions. Gateway process
-//! liveness, auth providers, Nous gateway state and deep connectivity probes remain gaps.
+//! back: environment, terminal, API keys, auth providers, platforms, cron, sessions, a gateway
+//! health probe and deep store checks. PID/lock liveness and network probes remain gaps.
 
 use std::path::Path;
 
@@ -19,9 +19,10 @@ fn kv(label: &str, value: &str) {
     println!("  {label:<14}{value}");
 }
 
-fn configured(env: &ProfileEnv, name: &str) -> bool {
+fn configured(root: &Path, env: &ProfileEnv, name: &str) -> bool {
     env.resolve(name, |name| std::env::var(name).ok())
         .is_some_and(|value| !value.trim().is_empty())
+        || crate::dump_cmd::pool_holds_credential(root, name)
 }
 
 fn model_label(config: &Value) -> String {
@@ -57,7 +58,7 @@ fn present(root: &Path, name: &str) -> bool {
 }
 
 /// Print the summary, and with `full`/`deep` every ported section.
-pub fn run(root: &Path, full: bool, deep: bool) -> Result<()> {
+pub async fn run(root: &Path, full: bool, deep: bool) -> Result<()> {
     let source = read_config(root)?;
     let config = doc::merged_config(&source).unwrap_or(Value::Null);
     let env = ProfileEnv::load(root);
@@ -66,11 +67,15 @@ pub fn run(root: &Path, full: bool, deep: bool) -> Result<()> {
     println!("│                 ☤ Hermes Agent Status                  │");
     println!("└─────────────────────────────────────────────────────────┘");
     println!();
+    if let Some(reply) = hermes_config::estop::paused_reply(root) {
+        println!("{reply}");
+        println!();
+    }
     kv("Model:", &model_label(&config));
     kv("Provider:", &provider_label(&config));
     let providers = API_KEYS
         .iter()
-        .filter(|(name, _)| configured(&env, name))
+        .filter(|(name, _)| configured(root, &env, name))
         .map(|(_, label)| *label)
         .collect::<Vec<_>>();
     let provider_text = if providers.is_empty() {
@@ -79,15 +84,17 @@ pub fn run(root: &Path, full: bool, deep: bool) -> Result<()> {
         providers.join(", ")
     };
     kv("Providers:", &provider_text);
-    kv(
-        "Gateway:",
-        "unknown (no process liveness tracking in this port)",
-    );
-    let platforms = PLATFORM_ENV
+    kv("Gateway:", &crate::gateway_status::probe(root).await);
+    let mut platforms = PLATFORM_ENV
         .iter()
-        .filter(|(_, name)| configured(&env, name))
-        .map(|(platform, _)| *platform)
+        .filter(|(_, name)| configured(root, &env, name))
+        .map(|(platform, _)| (*platform).to_owned())
         .collect::<Vec<_>>();
+    for platform in crate::dump_cmd::config_platforms(&config) {
+        if !platforms.contains(&platform) {
+            platforms.push(platform);
+        }
+    }
     let platform_text = if platforms.is_empty() {
         "none configured".to_owned()
     } else {
@@ -121,9 +128,14 @@ pub fn run(root: &Path, full: bool, deep: bool) -> Result<()> {
         kv("Skills:", &skill_count(root).to_string());
 
         let terminal = TerminalConfig::parse(&source).context("read terminal settings")?;
+        let backend = env
+            .resolve("TERMINAL_ENV", |name| std::env::var(name).ok())
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| terminal.backend.clone());
         println!();
         println!("◆ Terminal");
-        kv("Backend:", &terminal.backend);
+        kv("Backend:", &backend);
         kv("Timeout:", &format!("{}s", terminal.timeout));
         kv("Cwd:", &terminal.cwd);
 
@@ -132,12 +144,73 @@ pub fn run(root: &Path, full: bool, deep: bool) -> Result<()> {
         for (name, label) in API_KEYS {
             kv(
                 &format!("{label}:"),
-                if configured(&env, name) {
+                if configured(root, &env, name) {
                     "configured"
                 } else {
                     "not configured"
                 },
             );
+        }
+
+        println!();
+        println!("◆ Auth Providers");
+        let store = auth_store(root);
+        let mut providers = store
+            .as_ref()
+            .and_then(|store| store.get("providers"))
+            .and_then(serde_json::Value::as_object)
+            .map(|providers| providers.keys().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        if let Some(pool) = store
+            .as_ref()
+            .and_then(|store| store.get("credential_pool"))
+            .and_then(serde_json::Value::as_object)
+        {
+            for name in pool.keys() {
+                if !providers.contains(name) {
+                    providers.push(name.clone());
+                }
+            }
+        }
+        providers.sort();
+        if providers.is_empty() {
+            kv("Providers:", "none stored");
+        } else {
+            for provider in &providers {
+                let state = store
+                    .as_ref()
+                    .and_then(|store| store.get("providers"))
+                    .and_then(serde_json::Value::as_object)
+                    .and_then(|providers| providers.get(provider));
+                let logged_in = state
+                    .and_then(|state| state.get("logged_in"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let account = state
+                    .and_then(|state| {
+                        ["account", "email", "label"]
+                            .iter()
+                            .find_map(|key| state.get(*key).and_then(serde_json::Value::as_str))
+                    })
+                    .unwrap_or("");
+                let pool = store
+                    .as_ref()
+                    .and_then(|store| store.get("credential_pool"))
+                    .and_then(serde_json::Value::as_object)
+                    .and_then(|pool| pool.get(provider))
+                    .and_then(serde_json::Value::as_array)
+                    .map_or(0, Vec::len);
+                let status = if logged_in { "logged in" } else { "stored" };
+                let mut line = format!("{provider} ({status}");
+                if !account.is_empty() {
+                    line.push_str(&format!(", {account}"));
+                }
+                if pool > 0 {
+                    line.push_str(&format!(", pool={pool}"));
+                }
+                line.push(')');
+                kv("Provider:", &line);
+            }
         }
 
         println!();
@@ -174,13 +247,62 @@ pub fn run(root: &Path, full: bool, deep: bool) -> Result<()> {
         if deep {
             println!();
             println!("◆ Deep checks");
-            kv("Probes:", "not ported in this build");
+            let db = root.join("sessions.sqlite3");
+            if !db.is_file() {
+                kv("Session store:", "not created");
+            } else {
+                match hermes_sqlite::session_store_health(&db) {
+                    Ok(None) => kv("Session store:", "opens cleanly"),
+                    Ok(Some(reason)) => kv("Session store:", &reason),
+                    Err(error) => kv("Session store:", &format!("could not check: {error}")),
+                }
+            }
+            match crate::cron_list::read_jobs(root) {
+                Ok(jobs) => kv("Cron store:", &format!("parses {} job(s)", jobs.len())),
+                Err(error) => kv("Cron store:", &format!("could not read: {error:#}")),
+            }
+            match hermes_config::credentials::secret("OPENROUTER_API_KEY") {
+                Some(key) => {
+                    let client = reqwest::Client::builder()
+                        .timeout(std::time::Duration::from_secs(10))
+                        .build();
+                    match client {
+                        Ok(client) => match client
+                            .get("https://openrouter.ai/api/v1/models")
+                            .bearer_auth(key)
+                            .send()
+                            .await
+                        {
+                            Ok(response) if response.status().is_success() => {
+                                kv("OpenRouter:", "reachable")
+                            }
+                            Ok(response) => {
+                                kv("OpenRouter:", &format!("error ({})", response.status()))
+                            }
+                            Err(error) => kv("OpenRouter:", &format!("error: {error}")),
+                        },
+                        Err(error) => kv("OpenRouter:", &format!("error: {error}")),
+                    }
+                }
+                None => kv("OpenRouter:", "no key configured"),
+            }
+            let address = std::net::SocketAddr::from(([127, 0, 0, 1], 18789));
+            let in_use =
+                std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(1))
+                    .is_ok();
+            kv("Port 18789:", if in_use { "in use" } else { "available" });
         }
     } else {
         println!("  Run 'hermes status --full' for every section");
     }
     println!();
     Ok(())
+}
+
+fn auth_store(root: &Path) -> Option<serde_json::Value> {
+    std::fs::read_to_string(root.join("auth.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
 }
 
 #[cfg(test)]

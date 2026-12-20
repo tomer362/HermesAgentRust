@@ -78,6 +78,31 @@ fn api_server_wanted(settings: &GatewaySettings, env: &dyn Fn(&str) -> Option<St
 }
 
 pub async fn run(profile_name: Option<&str>, profile_root: PathBuf) -> Result<()> {
+    // Upstream `_guard_existing_gateway_process_conflict` (hermes_cli/gateway.py:4278-4311): a
+    // live pid-file record means a gateway already serves this profile.
+    if let Some(record) = hermes_config::gateway_pid::read(&profile_root)
+        && record.pid != std::process::id()
+        && hermes_config::gateway_pid::alive(&record)
+    {
+        anyhow::bail!(
+            "A gateway is already running (PID {}), so your bots are most likely online already.\n  Check with `hermes gateway status`.\n  To restart it: `hermes gateway restart`. To stop it: `hermes gateway stop`.\n  To replace it from here: `hermes gateway run --replace`.",
+            record.pid
+        );
+    }
+    // The pid file (with its start-time fingerprint) is what `gateway status/stop` verify.
+    let _ = hermes_config::gateway_pid::write(&profile_root, std::process::id());
+    let pid_root = profile_root.clone();
+    let result = run_serving(profile_name, profile_root).await;
+    // Remove only our own record: a replacement gateway may already have written its own.
+    if hermes_config::gateway_pid::read(&pid_root)
+        .is_some_and(|record| record.pid == std::process::id())
+    {
+        hermes_config::gateway_pid::remove(&pid_root);
+    }
+    result
+}
+
+async fn run_serving(profile_name: Option<&str>, profile_root: PathBuf) -> Result<()> {
     let env: SharedEnv = Arc::new(hermes_config::credentials::get);
     let settings = GatewaySettings::load(&profile_root, &*env)?;
     let registry = PlatformRegistry::with_builtin();
