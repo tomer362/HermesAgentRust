@@ -21,6 +21,8 @@ impl Transport for AnthropicMessages {
                 args.system_prompt,
             )?
             .with_prompt_caching(args.cache_ttl, args.route_ttl_ceilings)
+            .with_cache_route(args.provider, args.custom_providers, args.session_source)
+            .with_cache_boundaries(args.static_system_prefix, args.session_system_prompt)
             .with_reasoning(args.reasoning),
         ))
     }

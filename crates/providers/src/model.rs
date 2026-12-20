@@ -875,6 +875,42 @@ impl ChatModel {
         }
     }
 
+    /// Update the active prompt-cache tier (the adaptive `auto` upgrade or a reset).
+    pub fn set_cache_ttl(&mut self, ttl: hermes_config::model::CacheTtl) {
+        if let Self::Messages(model) = self {
+            model.set_cache_ttl(ttl);
+        }
+    }
+
+    /// The active prompt-cache tier/disable setting of an Anthropic Messages client.
+    pub fn cache_ttl(&self) -> Option<hermes_config::model::CacheTtl> {
+        match self {
+            Self::Messages(model) => Some(model.cache_ttl()),
+            _ => None,
+        }
+    }
+
+    /// Whether this client was configured with `prompt_caching.cache_ttl: auto`.
+    pub fn cache_ttl_auto(&self) -> bool {
+        matches!(self, Self::Messages(model) if model.cache_ttl_auto())
+    }
+
+    /// Whether an `auto` session is awaiting its first 5m expiry to upgrade to 1h.
+    pub fn cache_tier_adaptive(&self) -> bool {
+        matches!(self, Self::Messages(model) if model.cache_tier_adaptive())
+    }
+
+    /// Replace the static prefix and session-prompt boundaries used for early breakpoints.
+    pub fn set_cache_boundaries(
+        &mut self,
+        static_prefix: Option<String>,
+        session_prompt: Option<String>,
+    ) {
+        if let Self::Messages(model) = self {
+            model.set_cache_boundaries(static_prefix, session_prompt);
+        }
+    }
+
     /// Replace the session-pinned prompt when the interactive REPL switches sessions.
     pub fn set_system_prompt(&mut self, prompt: Option<String>) {
         let slot = match self {
