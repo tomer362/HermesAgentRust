@@ -1,20 +1,21 @@
 use std::{
     collections::{BTreeMap, HashSet},
     io,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use anyhow::{Result, ensure};
 use futures_util::StreamExt;
 use hermes_config::model::ReasoningConfig;
 use hermes_contracts::{Message, ModelReply, ToolCall};
-use hermes_runtime::compaction::FailureKind;
+use hermes_runtime::compaction::{FailureKind, ModelFailure};
 use hermes_runtime::{AdapterError, SummaryRoute, TextOutput};
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 mod reasoning;
+mod route;
 
 use super::truncation::{
     EmptyLadder, INCOMPLETE_NUDGE, content_policy_reply, runaway_stop_copy, terminal_notice,
@@ -44,6 +45,11 @@ pub struct Responses {
     pub(super) auxiliary: Option<Box<super::Auxiliary>>,
     pub(super) pool: Option<Box<crate::pool::Binding>>,
     pub(super) api_note: Option<String>,
+    pub(super) provider: Option<String>,
+    pub(super) cache_scope: Option<String>,
+    pub(super) profile_reasoning_payload: Option<Value>,
+    pub(super) all_turns_rejected: Mutex<HashSet<String>>,
+    pub(super) replay_rejected: Mutex<HashSet<String>>,
 }
 
 impl Responses {
@@ -113,7 +119,47 @@ impl Responses {
             api_note: None,
             auxiliary: None,
             pool: None,
+            provider: None,
+            cache_scope: None,
+            profile_reasoning_payload: None,
+            all_turns_rejected: Mutex::new(HashSet::new()),
+            replay_rejected: Mutex::new(HashSet::new()),
         })
+    }
+
+    /// Rank the Responses endpoint route with the provider identity (`classify_responses_route`).
+    #[must_use]
+    pub fn with_provider(mut self, provider: Option<String>) -> Self {
+        self.provider = provider.map(|name| name.trim().to_ascii_lowercase());
+        self
+    }
+
+    /// Logical cache scope for `prompt_cache_key` / `x-client-request-id` (session or lineage id).
+    #[must_use]
+    pub fn with_cache_scope(mut self, scope: Option<String>) -> Self {
+        self.cache_scope = scope.filter(|scope| !scope.trim().is_empty());
+        self
+    }
+
+    /// The claiming profile's verbatim `reasoning` payload for `responses_profile_reasoning` routes.
+    #[must_use]
+    pub fn with_profile_reasoning(mut self, payload: Option<Value>) -> Self {
+        self.profile_reasoning_payload = payload;
+        self
+    }
+
+    pub(super) fn route(&self) -> (bool, bool, route::ResponsesQuirks, String) {
+        let base_url = &self.base_url;
+        let provider = self.provider.as_deref().unwrap_or("");
+        let is_xai = matches!(provider, "xai" | "xai-oauth") || route::is_xai_responses(base_url);
+        let is_codex = provider == "openai-codex" || route::is_codex_backend(base_url);
+        let quirks = route::endpoint_quirks(base_url);
+        let issuer = route::classify_issuer(base_url, is_xai, is_codex, quirks);
+        (is_xai, is_codex, quirks, issuer)
+    }
+
+    pub(super) fn wire_model(&self) -> String {
+        route::wire_model(&self.model)
     }
 
     /// Send requests with an explicit API key instead of the ambient one.
@@ -184,7 +230,7 @@ impl Responses {
     /// The summary request body (`_CodexCompletionsAdapter._build_responses_kwargs`).
     pub fn summary_body(&self, wire: &[Value]) -> io::Result<Value> {
         let (system, history) = super::summary_history(wire)?;
-        let mut input = responses_input(&history, true)?;
+        let mut input = responses_input(&history, true, false, true, true, None, None)?;
         if input.is_empty() {
             input.push(json!({"type":"message","role":"user","content":""}));
         }
@@ -274,9 +320,61 @@ impl Responses {
         let mut hint = None;
         let mut partials: Vec<String> = Vec::new();
         let mut continuations = 0;
+        let mut history = history.to_vec();
+        let mut replay_enabled = true;
+        let mut stripped_all = false;
+        let mut retries = 0usize;
         loop {
             let extra = continuation_items(&partials);
-            match self.attempt(history, output, hint, &extra).await? {
+            let attempt_result = self
+                .attempt(&history, output, hint, &extra, replay_enabled)
+                .await;
+            let result = match attempt_result {
+                Ok(result) => result,
+                Err(error) => {
+                    if retries >= 5 {
+                        return Err(error);
+                    }
+                    if self.all_turns_retryable(&error) {
+                        retries += 1;
+                        let wire = self.wire_model();
+                        self.all_turns_rejected
+                            .lock()
+                            .expect("all-turns set")
+                            .insert(wire);
+                        continue;
+                    }
+                    if self.encrypted_retryable(&error, &history) {
+                        let (_, _, _, issuer) = self.route();
+                        let model = route::wire_model_identity(&self.model);
+                        if replay_enabled
+                            && route::strip_unverified_reasoning_items(
+                                &mut history,
+                                Some(&issuer),
+                                model.as_deref(),
+                            ) > 0
+                        {
+                            retries += 1;
+                            continue;
+                        }
+                        if !stripped_all && route::strip_all_reasoning(&mut history) > 0 {
+                            stripped_all = true;
+                            retries += 1;
+                            continue;
+                        }
+                        if replay_enabled {
+                            replay_enabled = false;
+                            self.replay_rejected.lock().expect("replay set").insert(
+                                route::wire_model_identity(&self.model).unwrap_or_default(),
+                            );
+                            retries += 1;
+                            continue;
+                        }
+                    }
+                    return Err(error);
+                }
+            };
+            match result {
                 Attempt::Reply(reply, thinking_only) => match thinking_only
                     .then(|| ladder.next(after_tool, true, false))
                     .flatten()
@@ -318,6 +416,66 @@ impl Responses {
         }
     }
 
+    fn sends_all_turns(&self, is_codex: bool, wire_model: &str) -> bool {
+        if is_codex || !route::is_openai_api_origin(&self.base_url) {
+            return false;
+        }
+        if route::openai_reasoning_family(wire_model).is_none() {
+            return false;
+        }
+        if self
+            .all_turns_rejected
+            .lock()
+            .expect("all-turns set")
+            .contains(wire_model)
+        {
+            return false;
+        }
+        reasoning::enabled(&self.model, &self.base_url, self.reasoning.as_ref(), false)
+    }
+
+    fn all_turns_retryable(&self, error: &AdapterError) -> bool {
+        let Some(failure) = error.downcast_ref::<ModelFailure>() else {
+            return false;
+        };
+        if failure.status != Some(400) {
+            return false;
+        }
+        let text = failure.message.to_ascii_lowercase();
+        (text.contains("reasoning.context") || text.contains("all_turns"))
+            && self.sends_all_turns(self.route().1, &self.wire_model())
+            && !self
+                .all_turns_rejected
+                .lock()
+                .expect("all-turns set")
+                .contains(&self.wire_model())
+    }
+
+    fn encrypted_retryable(&self, error: &AdapterError, history: &[Message]) -> bool {
+        let Some(failure) = error.downcast_ref::<ModelFailure>() else {
+            return false;
+        };
+        let has_reasoning = history.iter().any(|message| {
+            route::reasoning_items(message).iter().any(|item| {
+                item.get("encrypted_content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| !text.trim().is_empty())
+            })
+        });
+        let text = failure.message.to_ascii_lowercase();
+        let invalid = failure.status == Some(400)
+            && (text.contains("invalid_encrypted_content")
+                || (text.contains("encrypted content for item")
+                    && text.contains("could not be verified"))
+                || text.contains("could not decrypt the provided encrypted_content")
+                || text.contains("encrypted content could not be decrypted or parsed")
+                || (text.contains("encrypted_content")
+                    && text.contains("was not issued to this caller"))
+                || text.contains("conflicting authenticated continuation identities"));
+        let token_expired = failure.status == Some(401) && text.contains("token_expired");
+        (invalid || token_expired) && has_reasoning
+    }
+
     /// Prefix the buffered reply with the partials kept across continuations (streamed
     /// partials already went to the output).
     fn stitch(&self, reply: ModelReply, partials: &[String]) -> ModelReply {
@@ -348,16 +506,39 @@ impl Responses {
         output: &mut TextOutput<'_>,
         hint: Option<&str>,
         extra: &[Value],
+        replay_enabled: bool,
     ) -> Result<Attempt, AdapterError> {
         let tools_enabled = !self.tools.is_empty();
-        let mut input = responses_input(history, tools_enabled)?;
+        let (is_xai, is_codex, quirks, issuer) = self.route();
+        let wire_model = self.wire_model();
+        let issuer_model = route::wire_model_identity(&self.model);
+        let all_turns = self.sends_all_turns(is_codex, &wire_model);
+        let mut input = responses_input(
+            history,
+            tools_enabled,
+            is_codex,
+            quirks.replay_item_ids,
+            replay_enabled,
+            Some(&issuer),
+            issuer_model.as_deref(),
+        )?;
         if let Some(hint) = hint {
             append_hint(&mut input, hint);
         }
         input.extend_from_slice(extra);
-        let (reasoning_field, include) =
-            reasoning::fields(&self.model, &self.base_url, self.reasoning.as_ref());
-        let mut body = json!({"model": self.model, "input": input, "store": false});
+        let (reasoning_field, mut include) = reasoning::fields_for(
+            &self.model,
+            &self.base_url,
+            self.reasoning.as_ref(),
+            is_xai,
+            quirks.profile_reasoning,
+            self.profile_reasoning_payload.as_ref(),
+            all_turns,
+        );
+        if !replay_enabled {
+            include.clear();
+        }
+        let mut body = json!({"model": wire_model, "input": input, "store": false});
         if let Some(field) = reasoning_field {
             body["reasoning"] = field;
         }
@@ -371,6 +552,21 @@ impl Responses {
         if tools_enabled {
             body["tools"] = json!(self.tools);
         }
+        if let Some(scope) = self.cache_scope.as_deref() {
+            let scope = cache_scope_from_session_id(scope);
+            let cache_key = content_cache_key(
+                self.system_prompt.as_deref().unwrap_or(""),
+                &self.tools,
+                &scope,
+            )
+            .unwrap_or_else(|| scope.clone());
+            if !cache_key.is_empty() && (is_xai || quirks.prompt_cache_key) {
+                body["prompt_cache_key"] = json!(cache_key);
+            }
+        }
+        if let Some(retention) = default_prompt_cache_retention(&self.model, &self.base_url) {
+            body["prompt_cache_retention"] = json!(retention);
+        }
         apply_extra_body(&mut body, &self.extra_body);
         let mut request = self.client.post(self.endpoint.clone()).json(&body);
         if let Some(key) = self.request_key()? {
@@ -378,10 +574,26 @@ impl Responses {
         }
         let response = request.send().await.map_err(reqwest::Error::without_url)?;
         if !response.status().is_success() {
-            return Err(super::http_failure(response.status()));
+            let status = response.status();
+            let bytes = response.bytes().await.unwrap_or_default();
+            let detail = String::from_utf8_lossy(&bytes);
+            let detail: String = detail.chars().take(2000).collect();
+            return Err(ModelFailure::http(
+                status.as_u16(),
+                format!("model HTTP status {status}: {detail}"),
+            )
+            .into());
         }
         if self.stream {
-            return self.read_stream(response, output, tools_enabled).await;
+            return self
+                .read_stream(
+                    response,
+                    output,
+                    tools_enabled,
+                    &issuer,
+                    issuer_model.as_deref(),
+                )
+                .await;
         }
         let bytes = read_response(response).await?;
         let response: ApiResponse = serde_json::from_slice(&bytes)
@@ -412,13 +624,22 @@ impl Responses {
         let mut saw_reasoning = false;
         for (index, item) in response.output.into_iter().enumerate() {
             match item.kind.as_str() {
-                "reasoning" => {
-                    saw_reasoning = true;
-                    reasoning.extend(capture_reasoning(&item, index, calls.len()));
+                "reasoning" | "compaction" => {
+                    if item.kind == "reasoning" {
+                        saw_reasoning = true;
+                    }
+                    reasoning.extend(capture_encrypted_item(
+                        &item,
+                        index,
+                        calls.len(),
+                        &issuer,
+                        issuer_model.as_deref(),
+                    ));
                 }
                 "message" if item.role.as_deref().is_none_or(|r| r == "assistant") => {
                     let parts: Vec<String> = item
                         .content
+                        .clone()
                         .unwrap_or_default()
                         .into_iter()
                         .filter_map(|p| match p.kind.as_str() {
@@ -430,6 +651,7 @@ impl Responses {
                     if !text.trim().is_empty() {
                         text_parts.push(text.trim().to_owned());
                     }
+                    reasoning.extend(capture_message_item(&item, &parts, index, calls.len()));
                 }
                 "function_call" => {
                     if item
@@ -492,6 +714,8 @@ impl Responses {
         response: reqwest::Response,
         output: &mut TextOutput<'_>,
         tools_enabled: bool,
+        issuer: &str,
+        issuer_model: Option<&str>,
     ) -> Result<Attempt, AdapterError> {
         let mut events = Box::pin(response_events(response));
         let mut terminal = false;
@@ -675,13 +899,22 @@ impl Responses {
         let mut saw_reasoning = false;
         for (index, item) in completed_items {
             match item.kind.as_str() {
-                "reasoning" => {
-                    saw_reasoning = true;
-                    reasoning.extend(capture_reasoning(&item, index, calls.len()));
+                "reasoning" | "compaction" => {
+                    if item.kind == "reasoning" {
+                        saw_reasoning = true;
+                    }
+                    reasoning.extend(capture_encrypted_item(
+                        &item,
+                        index,
+                        calls.len(),
+                        issuer,
+                        issuer_model,
+                    ));
                 }
                 "message" if item.role.as_deref().is_none_or(|r| r == "assistant") => {
-                    let item_text = item
+                    let parts: Vec<String> = item
                         .content
+                        .clone()
                         .unwrap_or_default()
                         .into_iter()
                         .filter_map(|p| {
@@ -691,10 +924,12 @@ impl Responses {
                                 None
                             }
                         })
-                        .collect::<String>();
+                        .collect();
+                    let item_text = parts.concat();
                     if !item_text.is_empty() {
                         terminal_text.push_str(&item_text);
                     }
+                    reasoning.extend(capture_message_item(&item, &parts, index, calls.len()));
                 }
                 "function_call" => {
                     if item
@@ -888,114 +1123,82 @@ fn nonempty_text(parts: Vec<String>) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-fn has_encrypted_reasoning(reasoning: &[Value]) -> bool {
-    reasoning.iter().any(|item| {
-        item.get("encrypted_content")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty())
-    })
-}
-
-const MAX_RESPONSES_ITEM_ID_LENGTH: usize = 64;
-
-/// `_replay_message_items`: replay exact assistant `message` items stored in
-/// `codex_message_items` instead of regenerating the turn's message from `content`.
-fn replay_message_items(items: &[Value], linked_to_reasoning: bool) -> Vec<Value> {
-    let mut replayed = Vec::new();
-    for raw in items {
-        let Some(object) = raw.as_object() else {
-            continue;
+fn text_content(role: &str, text: &str, typed_text_only: bool) -> Value {
+    if typed_text_only {
+        let kind = if role == "assistant" {
+            "output_text"
+        } else {
+            "input_text"
         };
-        if object.get("type").and_then(Value::as_str) != Some("message")
-            || object.get("role").and_then(Value::as_str) != Some("assistant")
-        {
-            continue;
-        }
-        let content: Vec<Value> = object
-            .get("content")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|part| {
-                let part = part.as_object()?;
-                let kind = part.get("type").and_then(Value::as_str)?.trim();
-                if !matches!(kind, "output_text" | "text") {
-                    return None;
-                }
-                let text = part.get("text").and_then(Value::as_str).unwrap_or("");
-                Some(json!({"type": "output_text", "text": text}))
-            })
-            .collect();
-        if content.is_empty() {
-            continue;
-        }
-        let status = object
-            .get("status")
-            .and_then(Value::as_str)
-            .map(|status| status.trim().to_lowercase().replace(['-', ' '], "_"));
-        let status = match status.as_deref() {
-            Some("incomplete") => "incomplete",
-            Some("in_progress") => "in_progress",
-            _ => "completed",
-        };
-        let mut wire = serde_json::Map::new();
-        wire.insert("type".into(), json!("message"));
-        wire.insert("role".into(), json!("assistant"));
-        wire.insert("status".into(), json!(status));
-        wire.insert("content".into(), Value::Array(content));
-        if let Some(id) = object
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|id| !id.is_empty() && id.chars().count() <= MAX_RESPONSES_ITEM_ID_LENGTH)
-            && !linked_to_reasoning
-        {
-            wire.insert("id".into(), json!(id));
-        }
-        if let Some(phase) = object
-            .get("phase")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|phase| !phase.is_empty())
-        {
-            wire.insert("phase".into(), json!(phase));
-        }
-        replayed.push(Value::Object(wire));
+        json!([{"type": kind, "text": text}])
+    } else {
+        Value::String(text.to_owned())
     }
-    replayed
 }
 
-fn responses_input(history: &[Message], tools_enabled: bool) -> io::Result<Vec<Value>> {
+fn responses_input(
+    history: &[Message],
+    tools_enabled: bool,
+    typed_text_only: bool,
+    drop_replay_item_ids: bool,
+    replay_enabled: bool,
+    issuer_kind: Option<&str>,
+    issuer_model: Option<&str>,
+) -> io::Result<Vec<Value>> {
     let mut input = Vec::new();
     let mut seen = HashSet::new();
     for message in history {
         match message {
-            Message::User { content } => {
-                input.push(json!({"type":"message","role":"user","content":content}))
-            }
+            Message::User { content } => input.push(json!({
+                "type":"message",
+                "role":"user",
+                "content": text_content("user", content, typed_text_only),
+            })),
             Message::Assistant { content, reasoning } => {
-                let replayed = replay_reasoning(reasoning, &mut seen);
-                let had_replayed = !replayed.is_empty();
-                let linked = has_encrypted_reasoning(reasoning);
-                let exact = super::reasoning_replay::message_items(reasoning)
-                    .map(|items| replay_message_items(items, linked))
-                    .unwrap_or_default();
-                input.extend(replayed.into_iter().map(|(_, item)| item));
-                if !exact.is_empty() {
-                    input.extend(exact);
-                    continue;
-                }
+                let reasoning_items = if replay_enabled {
+                    replay_reasoning(reasoning, &mut seen, issuer_kind, issuer_model, false)
+                } else {
+                    Vec::new()
+                };
+                let linked_to_reasoning = reasoning.iter().any(|item| {
+                    item.get("type").and_then(Value::as_str) != Some("message")
+                        && item
+                            .get("encrypted_content")
+                            .and_then(Value::as_str)
+                            .is_some_and(|text| !text.trim().is_empty())
+                });
+                let message_items = replay_message_items(
+                    super::reasoning_replay::message_items(reasoning).unwrap_or(reasoning),
+                    drop_replay_item_ids,
+                    typed_text_only,
+                    issuer_kind,
+                    linked_to_reasoning,
+                );
+                let mut replay = reasoning_items;
+                replay.extend(message_items);
+                replay.sort_by_key(|item| item.index);
+                let has_message_item = !replay.is_empty()
+                    && replay.iter().any(|item| {
+                        item.wire.get("type").and_then(Value::as_str) == Some("message")
+                    });
                 // Upstream emits no message for empty content without replayed
                 // reasoning, and a single space after reasoning.
-                let content = if !content.trim().is_empty() {
+                let content = if has_message_item {
+                    None
+                } else if !content.trim().is_empty() {
                     Some(content.as_str())
-                } else if !had_replayed {
+                } else if replay.is_empty() {
                     None
                 } else {
                     Some(" ")
                 };
+                input.extend(replay.into_iter().map(|item| item.wire));
                 if let Some(content) = content {
-                    input.push(json!({"type":"message","role":"assistant","content":content}));
+                    input.push(json!({
+                        "type":"message",
+                        "role":"assistant",
+                        "content": text_content("assistant", content, typed_text_only),
+                    }));
                 }
             }
             Message::AssistantToolCalls {
@@ -1003,31 +1206,52 @@ fn responses_input(history: &[Message], tools_enabled: bool) -> io::Result<Vec<V
                 content,
                 reasoning,
             } if tools_enabled => {
-                let linked = has_encrypted_reasoning(reasoning);
-                let exact = super::reasoning_replay::message_items(reasoning)
-                    .map(|items| replay_message_items(items, linked))
-                    .unwrap_or_default();
-                // Upstream sorts reasoning, message and call items by output index;
-                // a reasoning item that followed calls stays after them.
-                let mut replayed = replay_reasoning(reasoning, &mut seen)
-                    .into_iter()
-                    .peekable();
-                while let Some((_, item)) = replayed.next_if(|(before, _)| *before == 0) {
-                    input.push(item);
+                let reasoning_items = if replay_enabled {
+                    replay_reasoning(reasoning, &mut seen, issuer_kind, issuer_model, false)
+                } else {
+                    Vec::new()
+                };
+                let linked_to_reasoning = reasoning.iter().any(|item| {
+                    item.get("type").and_then(Value::as_str) != Some("message")
+                        && item
+                            .get("encrypted_content")
+                            .and_then(Value::as_str)
+                            .is_some_and(|text| !text.trim().is_empty())
+                });
+                let message_items = replay_message_items(
+                    super::reasoning_replay::message_items(reasoning).unwrap_or(reasoning),
+                    drop_replay_item_ids,
+                    typed_text_only,
+                    issuer_kind,
+                    linked_to_reasoning,
+                );
+                let mut replayed = reasoning_items;
+                replayed.extend(message_items);
+                replayed.sort_by_key(|item| item.index);
+                let has_message_item = replayed
+                    .iter()
+                    .any(|item| item.wire.get("type").and_then(Value::as_str) == Some("message"));
+                let mut replayed = replayed.into_iter().peekable();
+                while let Some(item) = replayed.next_if(|item| item.calls_before == 0) {
+                    input.push(item.wire);
                 }
-                if !exact.is_empty() {
-                    input.extend(exact);
-                } else if let Some(content) = content.as_ref().filter(|s| !s.trim().is_empty()) {
-                    input.push(json!({"type":"message","role":"assistant","content":content}));
+                if !has_message_item
+                    && let Some(content) = content.as_ref().filter(|s| !s.trim().is_empty())
+                {
+                    input.push(json!({
+                        "type":"message",
+                        "role":"assistant",
+                        "content": text_content("assistant", content, typed_text_only),
+                    }));
                 }
                 for (position, call) in calls.iter().enumerate() {
                     input.push(json!({"type":"function_call","call_id":call.id,"name":call.name,"arguments":call.arguments.to_string()}));
                     let done = position + 1;
                     let last = done == calls.len();
-                    while let Some((_, item)) =
-                        replayed.next_if(|(before, _)| last || *before <= done as u64)
+                    while let Some(item) =
+                        replayed.next_if(|item| last || item.calls_before <= done as u64)
                     {
-                        input.push(item);
+                        input.push(item.wire);
                     }
                 }
             }
@@ -1050,21 +1274,53 @@ fn responses_input(history: &[Message], tools_enabled: bool) -> io::Result<Vec<V
     Ok(input)
 }
 
-/// Mirrors `_capture_encrypted_item`: keep reasoning items that carry an
-/// encrypted blob (skipping transient `rs_tmp_` ids) with their output index.
-fn capture_reasoning(item: &OutputItem, index: usize, calls_before: usize) -> Option<Value> {
+struct ReplayItem {
+    index: u64,
+    calls_before: u64,
+    wire: Value,
+}
+
+/// Mirrors `_capture_encrypted_item`: keep reasoning/compaction items carrying an
+/// encrypted blob (skipping transient `rs_tmp_` ids), stamped with issuer provenance.
+fn capture_encrypted_item(
+    item: &OutputItem,
+    index: usize,
+    calls_before: usize,
+    issuer_kind: &str,
+    issuer_model: Option<&str>,
+) -> Option<Value> {
     let encrypted = item
         .encrypted_content
         .as_deref()
         .filter(|s| !s.trim().is_empty())?;
-    if item
-        .id
-        .as_deref()
-        .is_some_and(|id| id.starts_with("rs_tmp_"))
+    if item.kind == "reasoning"
+        && item
+            .id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("rs_tmp_"))
     {
         return None;
     }
-    let mut raw = json!({"type": "reasoning", "encrypted_content": encrypted, "_codex_output_index": index, "_codex_calls_before": calls_before});
+    let kind = if item.kind == "compaction" {
+        "compaction"
+    } else {
+        "reasoning"
+    };
+    let mut raw = json!({
+        "type": kind,
+        "encrypted_content": encrypted,
+        "_codex_output_index": index,
+        "_codex_calls_before": calls_before,
+    });
+    if !issuer_kind.is_empty() {
+        raw["_issuer_kind"] = json!(issuer_kind);
+    }
+    if let Some(model) = issuer_model.filter(|model| !model.trim().is_empty()) {
+        raw["_issuer_model"] = json!(model);
+    }
+    if kind == "compaction" {
+        return Some(raw);
+    }
     if let Some(id) = item.id.as_deref().filter(|s| !s.trim().is_empty()) {
         raw["id"] = json!(id);
     }
@@ -1078,12 +1334,76 @@ fn capture_reasoning(item: &OutputItem, index: usize, calls_before: usize) -> Op
     Some(raw)
 }
 
-/// Mirrors `_replay_reasoning_items` plus `_preflight_encrypted`: drop
-/// blob-less or duplicate-id items, strip `id` and Hermes provenance fields,
-/// and order by the captured output index.
-fn replay_reasoning(items: &[Value], seen: &mut HashSet<String>) -> Vec<(u64, Value)> {
-    let mut wire = Vec::new();
+/// Capture assistant `message` output items with an id/phase so later turns replay the
+/// exact item (prefix-cache hit) subject to endpoint item-id policy.
+fn capture_message_item(
+    item: &OutputItem,
+    parts: &[String],
+    index: usize,
+    calls_before: usize,
+) -> Option<Value> {
+    let id = item.id.as_deref().filter(|id| !id.trim().is_empty());
+    let phase = item
+        .phase
+        .as_deref()
+        .map(|phase| phase.trim().to_ascii_lowercase())
+        .filter(|phase| !phase.is_empty());
+    if id.is_none() && phase.is_none() {
+        return None;
+    }
+    let status = normalize_message_status(item.status.as_deref());
+    let mut raw = json!({
+        "type": "message",
+        "role": "assistant",
+        "status": status,
+        "content": parts.iter().map(|text| json!({"type":"output_text","text":text})).collect::<Vec<_>>(),
+        "_codex_output_index": index,
+        "_codex_calls_before": calls_before,
+    });
+    if let Some(id) = id {
+        raw["id"] = json!(id.trim());
+    }
+    if let Some(phase) = phase {
+        raw["phase"] = json!(phase);
+    }
+    Some(raw)
+}
+
+fn normalize_message_status(value: Option<&str>) -> String {
+    let normalized = value
+        .unwrap_or("completed")
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['-', ' '], "_");
+    if matches!(
+        normalized.as_str(),
+        "completed" | "incomplete" | "in_progress"
+    ) {
+        normalized
+    } else {
+        "completed".to_owned()
+    }
+}
+
+/// Mirrors `_replay_reasoning_items` plus `_preflight_encrypted`: drop blob-less,
+/// duplicate-id, compaction (unless native compaction is active), foreign-issuer and
+/// foreign-model items; strip `id` and Hermes provenance fields.
+fn replay_reasoning(
+    items: &[Value],
+    seen: &mut HashSet<String>,
+    current_issuer_kind: Option<&str>,
+    current_issuer_model: Option<&str>,
+    native_compaction_eligible: bool,
+) -> Vec<ReplayItem> {
+    let mut replayed = Vec::new();
     for item in items {
+        let kind = item
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("reasoning");
+        if kind != "reasoning" && kind != "compaction" {
+            continue;
+        }
         let Some(encrypted) = item
             .get("encrypted_content")
             .and_then(Value::as_str)
@@ -1091,6 +1411,9 @@ fn replay_reasoning(items: &[Value], seen: &mut HashSet<String>) -> Vec<(u64, Va
         else {
             continue;
         };
+        if kind == "compaction" && !native_compaction_eligible {
+            continue;
+        }
         if let Some(id) = item
             .get("id")
             .and_then(Value::as_str)
@@ -1099,29 +1422,135 @@ fn replay_reasoning(items: &[Value], seen: &mut HashSet<String>) -> Vec<(u64, Va
         {
             continue;
         }
+        let item_issuer =
+            route::canonical_issuer_kind(item.get("_issuer_kind").and_then(Value::as_str));
+        let item_model = item.get("_issuer_model").and_then(Value::as_str);
+        let foreign_issuer = current_issuer_kind.is_some()
+            && item_issuer.is_some()
+            && item_issuer.as_deref() != current_issuer_kind;
+        let foreign_model =
+            !route::model_can_read_blob(current_issuer_kind, item_model, current_issuer_model);
+        if foreign_issuer || foreign_model {
+            continue;
+        }
+        let wire = if kind == "compaction" {
+            json!({"type":"compaction","encrypted_content":encrypted})
+        } else {
+            let summary = item
+                .get("summary")
+                .filter(|value| value.is_array())
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            json!({"type":"reasoning","encrypted_content":encrypted,"summary":summary})
+        };
         let index = item
             .get("_codex_output_index")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let summary = item
-            .get("summary")
-            .filter(|v| v.is_array())
-            .cloned()
-            .unwrap_or_else(|| json!([]));
         let calls_before = item
             .get("_codex_calls_before")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        wire.push((
+        replayed.push(ReplayItem {
             index,
             calls_before,
-            json!({"type":"reasoning","encrypted_content":encrypted,"summary":summary}),
-        ));
+            wire,
+        });
     }
-    wire.sort_by_key(|(index, _, _)| *index);
-    wire.into_iter()
-        .map(|(_, before, item)| (before, item))
-        .collect()
+    replayed
+}
+
+/// `_replay_message_items`: replay stored assistant message items, dropping their id when
+/// the turn carries encrypted reasoning (the bound reasoning item id is stripped with
+/// store=false) or the endpoint binds replayed ids to a connection.
+fn replay_message_items(
+    items: &[Value],
+    drop_replay_item_ids: bool,
+    typed_text_only: bool,
+    current_issuer_kind: Option<&str>,
+    linked_to_reasoning: bool,
+) -> Vec<ReplayItem> {
+    let mut replayed = Vec::new();
+    for raw_item in items {
+        if raw_item.get("type").and_then(Value::as_str) != Some("message")
+            || raw_item.get("role").and_then(Value::as_str) != Some("assistant")
+        {
+            continue;
+        }
+        let parts: Vec<String> = raw_item
+            .get("content")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|part| {
+                matches!(
+                    part.get("type").and_then(Value::as_str),
+                    Some("output_text" | "text")
+                )
+            })
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let item_id = raw_item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let mut keep_id = !drop_replay_item_ids
+            && !linked_to_reasoning
+            && item_id.is_some_and(|id| id.chars().count() <= 64);
+        if keep_id
+            && current_issuer_kind == Some("codex_backend")
+            && !item_id.is_some_and(|id| id.starts_with("msg"))
+        {
+            keep_id = false;
+        }
+        let content = if typed_text_only {
+            json!(
+                parts
+                    .iter()
+                    .map(|text| json!({"type":"output_text","text":text}))
+                    .collect::<Vec<_>>()
+            )
+        } else {
+            Value::String(parts.concat())
+        };
+        let mut wire = json!({
+            "type": "message",
+            "role": "assistant",
+            "status": normalize_message_status(raw_item.get("status").and_then(Value::as_str)),
+            "content": content,
+        });
+        if keep_id && let Some(id) = item_id {
+            wire["id"] = json!(id);
+        }
+        if let Some(phase) = raw_item
+            .get("phase")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .filter(|phase| matches!(phase.as_str(), "commentary" | "final_answer"))
+        {
+            wire["phase"] = json!(phase);
+        }
+        let index = raw_item
+            .get("_codex_output_index")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let calls_before = raw_item
+            .get("_codex_calls_before")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        replayed.push(ReplayItem {
+            index,
+            calls_before,
+            wire,
+        });
+    }
+    replayed
 }
 
 fn parse_tool_call(id: String, name: String, arguments: &str) -> io::Result<ToolCall> {
@@ -1162,8 +1591,9 @@ struct OutputItem {
     content: Option<Vec<OutputPart>>,
     encrypted_content: Option<String>,
     summary: Option<Vec<Value>>,
+    phase: Option<String>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct OutputPart {
     #[serde(rename = "type", default)]
     kind: String,
@@ -1225,6 +1655,114 @@ fn terminal_failure(
     }
 }
 
+/// `_cache_scope_from_session_id`: strip cron per-fire timestamp so repeat fires share a scope.
+fn cache_scope_from_session_id(session_id: &str) -> String {
+    let sid = session_id.trim();
+    if sid.starts_with("cron_")
+        && let Some((head, seconds)) = sid.rsplit_once('_')
+        && seconds.len() == 6
+        && seconds.bytes().all(|b| b.is_ascii_digit())
+        && let Some((base, date)) = head.rsplit_once('_')
+        && date.len() == 8
+        && date.bytes().all(|b| b.is_ascii_digit())
+    {
+        return base.to_owned();
+    }
+    sid.to_owned()
+}
+
+/// `_content_cache_key`: `pck_<sha256[:24]>` of (scope, instructions, name-sorted tools).
+fn content_cache_key(instructions: &str, tools: &[Value], scope: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if instructions.is_empty() && tools.is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<&Value> = tools.iter().collect();
+    sorted.sort_by_key(|tool| {
+        tool.get("name")
+            .and_then(Value::as_str)
+            .or_else(|| tool.get("type").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_owned()
+    });
+    let tools_part = if sorted.is_empty() {
+        String::new()
+    } else {
+        serde_json::to_string(&sorted).unwrap_or_default()
+    };
+    let content = format!("{scope}\0{instructions}\0{tools_part}");
+    let digest = Sha256::digest(content.as_bytes());
+    let hex: String = digest
+        .iter()
+        .take(12)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Some(format!("pck_{hex}"))
+}
+
+const EXTENDED_PROMPT_CACHE_MODELS: [&str; 12] = [
+    "gpt-5.5-pro",
+    "gpt-5.5",
+    "gpt-5.4",
+    "gpt-5.2",
+    "gpt-5.1-codex-max",
+    "gpt-5.1-codex-mini",
+    "gpt-5.1-chat-latest",
+    "gpt-5.1-codex",
+    "gpt-5.1",
+    "gpt-5-codex",
+    "gpt-5",
+    "gpt-4.1",
+];
+
+/// `_default_prompt_cache_retention_for_request`: Meta Model API and Bedrock Mantle models.
+fn default_prompt_cache_retention(model: &str, base_url: &str) -> Option<&'static str> {
+    let host = reqwest::Url::parse(base_url.trim())
+        .ok()
+        .and_then(|url| {
+            url.host_str()
+                .map(|host| host.trim_end_matches('.').to_ascii_lowercase())
+        })
+        .unwrap_or_default();
+    if host == "api.meta.ai" {
+        return Some("24h");
+    }
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() != 4
+        || parts[0] != "bedrock-mantle"
+        || parts[1].is_empty()
+        || parts[2] != "api"
+        || parts[3] != "aws"
+    {
+        return None;
+    }
+    let normalized = model.trim().to_ascii_lowercase().replace('_', "-");
+    let base = if normalized.len() > 11 {
+        let (head, date) = normalized.split_at(normalized.len() - 11);
+        let valid_date = date.starts_with('-')
+            && date.as_bytes()[5] == b'-'
+            && date.as_bytes()[8] == b'-'
+            && date
+                .bytes()
+                .enumerate()
+                .all(|(i, b)| i == 0 || i == 5 || i == 8 || b.is_ascii_digit());
+        if valid_date {
+            head
+        } else {
+            normalized.as_str()
+        }
+    } else {
+        normalized.as_str()
+    };
+    let matched = EXTENDED_PROMPT_CACHE_MODELS.iter().any(|name| {
+        base == *name
+            || ['.', '/', ':']
+                .iter()
+                .any(|sep| base.ends_with(&format!("{sep}{name}")))
+    });
+    matched.then_some("24h")
+}
+
 #[cfg(test)]
 mod auth_tests {
     use super::official_openai_api_host;
@@ -1241,5 +1779,452 @@ mod auth_tests {
         assert!(!official_openai_api_host(
             "https://proxy.test/api.openai.com/v1"
         ));
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    use hermes_config::model::ReasoningConfig;
+
+    fn user(text: &str) -> Message {
+        Message::User {
+            content: text.to_owned(),
+        }
+    }
+
+    fn assistant(content: &str, reasoning: Vec<Value>) -> Message {
+        Message::Assistant {
+            content: content.to_owned(),
+            reasoning,
+        }
+    }
+
+    #[test]
+    fn codex_backend_sends_typed_text_parts_and_other_routes_strings() {
+        let history = [user("hi"), assistant("pong", Vec::new()), user("again")];
+        let codex = responses_input(
+            &history,
+            false,
+            true,
+            false,
+            true,
+            Some("codex_backend"),
+            Some("m"),
+        )
+        .unwrap();
+        assert_eq!(
+            codex[0]["content"],
+            json!([{"type":"input_text","text":"hi"}])
+        );
+        assert_eq!(
+            codex[1]["content"],
+            json!([{"type":"output_text","text":"pong"}])
+        );
+        let generic = responses_input(
+            &history,
+            false,
+            false,
+            false,
+            true,
+            Some("other:x"),
+            Some("m"),
+        )
+        .unwrap();
+        assert_eq!(generic[0]["content"], "hi");
+        assert_eq!(generic[1]["content"], "pong");
+    }
+
+    #[test]
+    fn message_item_ids_replay_per_endpoint_and_drop_when_linked_to_reasoning() {
+        let message = json!({
+            "type":"message","role":"assistant","status":"completed","id":"msg_short",
+            "phase":"final_answer","content":[{"type":"output_text","text":"pong"}],
+            "_codex_output_index":1
+        });
+        let history = [
+            user("hi"),
+            assistant("pong", vec![message.clone()]),
+            user("again"),
+        ];
+        let generic = responses_input(
+            &history,
+            false,
+            false,
+            false,
+            true,
+            Some("other:x"),
+            Some("m"),
+        )
+        .unwrap();
+        let replayed = generic
+            .iter()
+            .find(|item| item["type"] == "message" && item["role"] == "assistant")
+            .unwrap();
+        assert_eq!(replayed["id"], "msg_short");
+        assert_eq!(replayed["phase"], "final_answer");
+        assert_eq!(replayed["status"], "completed");
+        assert_eq!(replayed["content"], "pong");
+
+        let dropped = responses_input(
+            &history,
+            false,
+            false,
+            true,
+            true,
+            Some("other:x"),
+            Some("m"),
+        )
+        .unwrap();
+        let replayed = dropped
+            .iter()
+            .find(|item| item["type"] == "message" && item["role"] == "assistant")
+            .unwrap();
+        assert!(replayed.get("id").is_none());
+
+        // Codex backend only accepts msg-prefixed item ids.
+        let mut foreign = message.clone();
+        foreign["id"] = json!("123e4567-e89b-12d3-a456-426614174000");
+        let foreign_history = [user("hi"), assistant("pong", vec![foreign]), user("again")];
+        let codex = responses_input(
+            &foreign_history,
+            false,
+            true,
+            false,
+            true,
+            Some("codex_backend"),
+            Some("m"),
+        )
+        .unwrap();
+        let replayed = codex
+            .iter()
+            .find(|item| item["type"] == "message" && item["role"] == "assistant")
+            .unwrap();
+        assert!(replayed.get("id").is_none());
+        assert_eq!(
+            replayed["content"],
+            json!([{"type":"output_text","text":"pong"}])
+        );
+
+        // A turn carrying encrypted reasoning drops its message id (orphan rs_* id stripped).
+        let reasoning = json!({"type":"reasoning","encrypted_content":"blob","summary":[]});
+        let linked_history = [
+            user("hi"),
+            assistant("pong", vec![reasoning, message]),
+            user("again"),
+        ];
+        let linked = responses_input(
+            &linked_history,
+            false,
+            false,
+            false,
+            true,
+            Some("other:x"),
+            Some("m"),
+        )
+        .unwrap();
+        let replayed = linked
+            .iter()
+            .find(|item| item["type"] == "message" && item["role"] == "assistant")
+            .unwrap();
+        assert!(replayed.get("id").is_none());
+        assert_eq!(
+            linked
+                .iter()
+                .filter(|item| item["type"] == "reasoning")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn reasoning_replay_requires_matching_issuer_and_model_but_keeps_legacy_items() {
+        let issuer = "other:https://responses.example.com/v1";
+        let stamped = json!({
+            "type":"reasoning","encrypted_content":"model-a-blob",
+            "_issuer_kind":issuer,"_issuer_model":"gpt-5.6-sol"
+        });
+        let legacy =
+            json!({"type":"reasoning","encrypted_content":"legacy-blob","_issuer_kind":issuer});
+        let unstamped = json!({"type":"reasoning","encrypted_content":"unstamped-blob"});
+        let history = [assistant("done", vec![stamped, legacy, unstamped])];
+
+        let same = responses_input(
+            &history,
+            false,
+            false,
+            false,
+            true,
+            Some(issuer),
+            Some("gpt-5.6-sol"),
+        )
+        .unwrap();
+        let blobs: Vec<_> = same
+            .iter()
+            .filter(|item| item["type"] == "reasoning")
+            .map(|item| item["encrypted_content"].as_str().unwrap())
+            .collect();
+        assert_eq!(blobs, ["model-a-blob", "legacy-blob", "unstamped-blob"]);
+        assert!(
+            same.iter()
+                .all(|item| item.get("_issuer_kind").is_none()
+                    && item.get("_issuer_model").is_none())
+        );
+
+        let other_model = responses_input(
+            &history,
+            false,
+            false,
+            false,
+            true,
+            Some(issuer),
+            Some("gpt-5.7-sol"),
+        )
+        .unwrap();
+        let blobs: Vec<_> = other_model
+            .iter()
+            .filter(|item| item["type"] == "reasoning")
+            .map(|item| item["encrypted_content"].as_str().unwrap())
+            .collect();
+        assert_eq!(blobs, ["legacy-blob", "unstamped-blob"]);
+
+        // Endpoint-stamped legacy items replay only on the matching issuer; unstamped
+        // items stay backwards-compatible and replay everywhere.
+        let foreign_issuer = responses_input(
+            &history,
+            false,
+            false,
+            false,
+            true,
+            Some("codex_backend"),
+            Some("gpt-5.6-sol"),
+        )
+        .unwrap();
+        let blobs: Vec<_> = foreign_issuer
+            .iter()
+            .filter(|item| item["type"] == "reasoning")
+            .map(|item| item["encrypted_content"].as_str().unwrap())
+            .collect();
+        assert_eq!(blobs, ["unstamped-blob"]);
+    }
+
+    #[test]
+    fn compaction_items_are_recorded_but_not_replayed_without_native_compaction() {
+        let compaction = json!({
+            "type":"compaction","encrypted_content":"checkpoint",
+            "_issuer_kind":"other:x","_issuer_model":"m"
+        });
+        let history = [assistant("done", vec![compaction.clone()])];
+        let items = responses_input(
+            &history,
+            false,
+            false,
+            false,
+            true,
+            Some("other:x"),
+            Some("m"),
+        )
+        .unwrap();
+        assert!(items.iter().all(|item| item["type"] != "compaction"));
+        let mut seen = HashSet::new();
+        assert!(
+            replay_reasoning(
+                std::slice::from_ref(&compaction),
+                &mut seen,
+                Some("other:x"),
+                Some("m"),
+                false
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            replay_reasoning(&[compaction], &mut seen, Some("other:x"), Some("m"), true).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn first_encrypted_rung_only_strips_unverified_but_sent_items() {
+        let own = "other:https://api.openai.com/v1";
+        let items = vec![
+            json!({"type":"reasoning","encrypted_content":"OWN","_issuer_kind":own,"_issuer_model":"gpt-5.5"}),
+            json!({"type":"reasoning","encrypted_content":"LEGACY"}),
+            json!({"type":"reasoning","encrypted_content":"XAI","_issuer_kind":"xai_responses","_issuer_model":"grok-4.3"}),
+            json!({"type":"reasoning","encrypted_content":"O4","_issuer_kind":own,"_issuer_model":"o4-mini"}),
+            json!({"type":"compaction","encrypted_content":"CHECKPOINT"}),
+        ];
+        let mut history = vec![assistant("a", items)];
+        let removed =
+            route::strip_unverified_reasoning_items(&mut history, Some(own), Some("gpt-5.5"));
+        assert_eq!(removed, 1);
+        let kept: Vec<_> = route::reasoning_items(&history[0])
+            .iter()
+            .map(|item| item["encrypted_content"].as_str().unwrap())
+            .collect();
+        assert_eq!(kept, ["OWN", "XAI", "O4", "CHECKPOINT"]);
+        assert_eq!(
+            route::strip_unverified_reasoning_items(&mut history, Some(own), Some("gpt-5.5")),
+            0
+        );
+    }
+
+    #[test]
+    fn xai_and_profile_reasoning_routes_shape_fields() {
+        let include = vec!["reasoning.encrypted_content"];
+        let (reasoning, inc) = reasoning::fields_for(
+            "grok-4.6",
+            "https://api.x.ai/v1",
+            None,
+            true,
+            false,
+            None,
+            false,
+        );
+        assert_eq!(reasoning, Some(json!({"effort":"medium"})));
+        assert_eq!(inc, include);
+        let (reasoning, inc) = reasoning::fields_for(
+            "grok-4.20-0309",
+            "https://api.x.ai/v1",
+            Some(&ReasoningConfig::Effort("high".into())),
+            true,
+            false,
+            None,
+            false,
+        );
+        assert_eq!(reasoning, None);
+        assert_eq!(inc, include);
+        let (reasoning, inc) = reasoning::fields_for(
+            "grok-4.6",
+            "https://api.x.ai/v1",
+            Some(&ReasoningConfig::Disabled),
+            true,
+            false,
+            None,
+            false,
+        );
+        assert_eq!(reasoning, None);
+        assert!(inc.is_empty());
+
+        let payload = json!({"effort":"low"});
+        let (reasoning, inc) = reasoning::fields_for(
+            "gpt-5.4",
+            "https://api.githubcopilot.com",
+            None,
+            false,
+            true,
+            Some(&payload),
+            false,
+        );
+        assert_eq!(reasoning, Some(json!({"effort":"low","summary":"auto"})));
+        assert!(inc.is_empty());
+
+        let (reasoning, _) = reasoning::fields_for(
+            "gpt-5.5",
+            "https://api.openai.com/v1",
+            None,
+            false,
+            false,
+            None,
+            true,
+        );
+        assert_eq!(
+            reasoning,
+            Some(json!({"effort":"medium","summary":"auto","context":"all_turns"}))
+        );
+    }
+
+    #[test]
+    fn all_turns_only_on_verified_openai_models() {
+        let model = |name: &str| {
+            Responses::with_system_prompt(
+                "https://api.openai.com/v1",
+                name.to_owned(),
+                false,
+                Vec::new(),
+                None,
+            )
+            .unwrap()
+        };
+        for (name, codex, expected) in [
+            ("gpt-5.5", false, true),
+            ("gpt-6.1-sol", false, true),
+            ("o4-mini", false, false),
+            ("gpt-5-mini", false, false),
+            ("gpt-5.5", true, false),
+        ] {
+            let client = model(name);
+            assert_eq!(
+                client.sends_all_turns(codex, name),
+                expected,
+                "{name}/{codex}"
+            );
+        }
+        let relay = Responses::with_system_prompt(
+            "https://relay.example.com/v1",
+            "gpt-5.5".into(),
+            false,
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        assert!(!relay.sends_all_turns(false, "gpt-5.5"));
+        let client = model("gpt-5.5");
+        client
+            .all_turns_rejected
+            .lock()
+            .unwrap()
+            .insert("gpt-5.5".to_owned());
+        assert!(!client.sends_all_turns(false, "gpt-5.5"));
+    }
+
+    #[test]
+    fn cache_controls_follow_meta_mantle_hosts_and_content_hash() {
+        assert_eq!(
+            default_prompt_cache_retention("anything", "https://api.meta.ai/v1"),
+            Some("24h")
+        );
+        assert_eq!(
+            default_prompt_cache_retention("anything", "https://API.META.AI:443/v1"),
+            Some("24h")
+        );
+        assert_eq!(
+            default_prompt_cache_retention("gpt-5.5", "https://generic.example/v1"),
+            None
+        );
+        let mantle = "https://bedrock-mantle.us-east-1.api.aws/v1";
+        assert_eq!(
+            default_prompt_cache_retention("openai.gpt-5.5-pro", mantle),
+            Some("24h")
+        );
+        assert_eq!(
+            default_prompt_cache_retention("openai/gpt-5.1-codex-2026-01-01", mantle),
+            Some("24h")
+        );
+        assert_eq!(default_prompt_cache_retention("gpt-4o", mantle), None);
+        assert_eq!(
+            default_prompt_cache_retention("gpt-5.5", "https://bedrock-mantle.api.aws/v1"),
+            None
+        );
+
+        assert_eq!(
+            cache_scope_from_session_id("cron_job_20260624_143000"),
+            "cron_job"
+        );
+        assert_eq!(cache_scope_from_session_id("conv-1"), "conv-1");
+        let tools = vec![
+            json!({"type":"function","name":"b"}),
+            json!({"type":"function","name":"a"}),
+        ];
+        let one = content_cache_key("Stay concise.", &tools, "conv-1").unwrap();
+        assert!(one.starts_with("pck_") && one.len() == 28);
+        let two = content_cache_key(
+            "Stay concise.",
+            &[tools[1].clone(), tools[0].clone()],
+            "conv-1",
+        )
+        .unwrap();
+        assert_eq!(one, two);
+        let other = content_cache_key("Stay concise.", &tools, "conv-2").unwrap();
+        assert_ne!(one, other);
     }
 }

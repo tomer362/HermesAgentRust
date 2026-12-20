@@ -8,5 +8,5 @@ pub static PROFILE: ProviderProfile = ProviderProfile {
     base_url: "https://integrate.api.nvidia.com/v1",
     key_env: "NVIDIA_API_KEY",
     aux_base_url_env: None,
-    route_base_url_env: None,
+    route_base_url_env: Some("NVIDIA_BASE_URL"),
 };

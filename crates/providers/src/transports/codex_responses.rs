@@ -20,7 +20,8 @@ impl Transport for CodexResponses {
                 args.definitions,
                 args.system_prompt,
             )?
-            .with_reasoning(args.reasoning),
+            .with_reasoning(args.reasoning)
+            .with_provider(args.provider.map(str::to_owned)),
         ))
     }
 
