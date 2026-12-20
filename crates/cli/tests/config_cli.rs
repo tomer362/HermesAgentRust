@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
 
-use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -2343,6 +2342,7 @@ fn config_check_reports_disabled_platform_plugins_with_credentials() {
 #[cfg(unix)]
 #[test]
 fn config_set_notifies_a_live_gateway_only_for_platform_keys() {
+    use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
 
     let temp = TempDir::new().unwrap();
