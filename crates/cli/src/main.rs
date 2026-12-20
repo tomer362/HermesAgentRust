@@ -169,7 +169,7 @@ enum Action {
     /// Inspect cron jobs stored in the selected Rust profile.
     Cron {
         #[command(subcommand)]
-        action: CronAction,
+        action: Box<CronAction>,
     },
     /// Inspect configured MCP server summaries without connecting to them.
     Mcp {
@@ -1214,7 +1214,7 @@ async fn run() -> Result<()> {
                 );
             }
         }
-        Action::Cron { action } => match action {
+        Action::Cron { action } => match *action {
             CronAction::Run {
                 job,
                 fixture,
