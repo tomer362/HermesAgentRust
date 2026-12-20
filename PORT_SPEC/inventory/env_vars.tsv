@@ -206,7 +206,10 @@ env:HERMES_DEV_BILLING_FIXTURE	env_var	agent/billing_view.py	none
 env:HERMES_DEV_CREDITS	env_var	agent/credits_tracker.py (+2 more)	none		
 env:HERMES_DEV_CREDITS_FIXTURE	env_var	agent/billing_usage.py (+1 more)	none		
 env:HERMES_DEV_SUBSCRIPTION_FIXTURE	env_var	agent/subscription_view.py	none		
-env:HERMES_DIAGNOSTICS_BASE_URL	env_var	hermes_cli/diagnostics_upload.py	none		
+env:HERMES_DEBUG_DPASTE_URL	env_var	hermes_cli/debug.py	partial	crates/cli/src/debug_cmd.rs	test-only override of the dpaste.com endpoint; not an upstream variable (upstream hardcodes https://dpaste.com/api/)
+env:HERMES_DEBUG_PASTE_RS_URL	env_var	hermes_cli/debug.py	partial	crates/cli/src/debug_cmd.rs	test-only override of the paste.rs endpoint; not an upstream variable (upstream hardcodes https://paste.rs/)
+env:HERMES_DOCTOR_LIVE_<NAME>_URL	env_var	hermes_cli/doctor_live.py	partial	crates/cli/src/doctor_live.rs	test-only override of a live probe URL (FIRECRAWL, FAL, OPENAI, GROQ, ELEVENLABS); not an upstream variable
+env:HERMES_DIAGNOSTICS_BASE_URL	env_var	hermes_cli/diagnostics_upload.py	partial	crates/cli/src/debug_cmd.rs	base URL of the Nous diagnostics upload used by `debug share --nous`
 env:HERMES_DISABLE_FAST_CHAT_LAUNCH	env_var	hermes_cli/main.py	none		
 env:HERMES_DISABLE_FAST_SERVE_LAUNCH	env_var	hermes_cli/main.py	none		
 env:HERMES_DISABLE_FILE_STATE_GUARD	env_var	tools/file_state.py	none		
