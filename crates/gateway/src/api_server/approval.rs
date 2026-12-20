@@ -39,7 +39,7 @@ struct Pending {
 struct Run {
     owner: Arc<str>,
     active: bool,
-    pending: Option<Pending>,
+    pending: VecDeque<Pending>,
 }
 
 #[derive(Default)]
@@ -52,7 +52,7 @@ pub enum Resolution {
     NotFound,
     NotActive,
     NotPending,
-    Resolved,
+    Resolved(usize),
 }
 
 /// Streamed turns awaiting approval, each owned by the auth scope that started it.
@@ -77,7 +77,7 @@ impl ApprovalRegistry {
             Run {
                 owner: Arc::clone(owner),
                 active: true,
-                pending: None,
+                pending: VecDeque::new(),
             },
         );
         while runs.order.len() > RETAINED_RUNS {
@@ -96,7 +96,7 @@ impl ApprovalRegistry {
     pub fn finish(&self, run_id: &str) {
         if let Some(run) = self.lock().runs.get_mut(run_id) {
             run.active = false;
-            run.pending = None;
+            run.pending.clear();
         }
     }
 
@@ -122,7 +122,7 @@ impl ApprovalRegistry {
             .map(|byte| format!("{byte:02x}"))
             .collect();
         let (answer, receiver) = oneshot::channel();
-        run.pending = Some(Pending {
+        run.pending.push_back(Pending {
             request_id: request_id.clone(),
             answer,
         });
@@ -131,12 +131,12 @@ impl ApprovalRegistry {
 
     fn withdraw(&self, run_id: &str, request_id: &str) {
         if let Some(run) = self.lock().runs.get_mut(run_id)
-            && run
+            && let Some(index) = run
                 .pending
-                .as_ref()
-                .is_some_and(|pending| pending.request_id == request_id)
+                .iter()
+                .position(|pending| pending.request_id == request_id)
         {
-            run.pending = None;
+            run.pending.remove(index);
         }
     }
 
@@ -145,6 +145,7 @@ impl ApprovalRegistry {
         run_id: &str,
         owner: &str,
         request_id: Option<&str>,
+        resolve_all: bool,
         choice: PromptChoice,
     ) -> Resolution {
         let mut runs = self.lock();
@@ -158,20 +159,43 @@ impl ApprovalRegistry {
         if !run.active {
             return Resolution::NotActive;
         }
-        let matches = run.pending.as_ref().is_some_and(|pending| {
-            request_id.is_none_or(|requested| requested == pending.request_id)
-        });
-        if !matches {
+        let targets: Vec<Pending> = if let Some(requested) = request_id {
+            let Some(index) = run
+                .pending
+                .iter()
+                .position(|pending| pending.request_id == requested)
+            else {
+                return Resolution::NotPending;
+            };
+            vec![
+                run.pending
+                    .remove(index)
+                    .expect("index came from the queue"),
+            ]
+        } else if resolve_all {
+            run.pending.drain(..).collect()
+        } else {
+            run.pending.pop_front().into_iter().collect()
+        };
+        if targets.is_empty() {
             return Resolution::NotPending;
         }
-        match run
-            .pending
-            .take()
-            .map(|pending| pending.answer.send(choice))
-        {
-            Some(Ok(())) => Resolution::Resolved,
-            _ => Resolution::NotPending,
+        let resolved = targets.len();
+        for pending in targets {
+            let _ = pending.answer.send(clone_choice(&choice));
         }
+        Resolution::Resolved(resolved)
+    }
+}
+
+/// `PromptChoice` is not `Clone`; resolve-all sends one copy to each pending waiter.
+fn clone_choice(choice: &PromptChoice) -> PromptChoice {
+    match choice {
+        PromptChoice::Once => PromptChoice::Once,
+        PromptChoice::Session => PromptChoice::Session,
+        PromptChoice::Always => PromptChoice::Always,
+        PromptChoice::Deny => PromptChoice::Deny,
+        PromptChoice::Unavailable => PromptChoice::Unavailable,
     }
 }
 
@@ -340,11 +364,15 @@ pub async fn answer(
             Some("invalid_approval_choice"),
         );
     };
-    // `all`/`resolve_all` have nothing more to resolve: one call prompts at a time.
-    match state
-        .approvals
-        .resolve(&run_id, owner, request_id.as_deref(), prompt_choice)
-    {
+    let resolve_all = super::messages::coerce_request_bool(body.get("all"))
+        || super::messages::coerce_request_bool(body.get("resolve_all"));
+    match state.approvals.resolve(
+        &run_id,
+        owner,
+        request_id.as_deref(),
+        resolve_all,
+        prompt_choice,
+    ) {
         Resolution::NotFound => openai_error(
             StatusCode::NOT_FOUND,
             &format!("Run not found: {run_id}"),
@@ -360,7 +388,7 @@ pub async fn answer(
             &format!("Run has no pending approval: {run_id}"),
             Some("approval_not_pending"),
         ),
-        Resolution::Resolved => {
+        Resolution::Resolved(resolved) => {
             let mut response = json!({
                 "object": "hermes.run.approval_response",
                 "run_id": run_id,
@@ -369,9 +397,66 @@ pub async fn answer(
             if let Some(request_id) = request_id {
                 response["request_id"] = Value::String(request_id);
             }
-            response["resolved"] = json!(1);
+            response["resolved"] = json!(resolved);
             state.runs.approval_responded(&run_id, &response);
             Json(response).into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{ApprovalRegistry, Resolution};
+    use hermes_runtime::approval::PromptChoice;
+
+    #[test]
+    fn resolve_all_drains_every_pending_approval_for_the_run() {
+        let registry = ApprovalRegistry::default();
+        let owner: Arc<str> = Arc::from("scope");
+        registry.register("run_1", &owner);
+        let (first_id, mut first) = registry.begin("run_1").unwrap();
+        let (second_id, mut second) = registry.begin("run_1").unwrap();
+        assert_ne!(first_id, second_id);
+
+        assert!(matches!(
+            registry.resolve("run_1", &owner, Some("missing"), true, PromptChoice::Deny),
+            Resolution::NotPending
+        ));
+        let Resolution::Resolved(resolved) =
+            registry.resolve("run_1", &owner, None, true, PromptChoice::Once)
+        else {
+            panic!("resolve_all did not resolve pending approvals");
+        };
+        assert_eq!(resolved, 2);
+        assert!(matches!(first.try_recv(), Ok(PromptChoice::Once)));
+        assert!(matches!(second.try_recv(), Ok(PromptChoice::Once)));
+        assert!(matches!(
+            registry.resolve("run_1", &owner, None, true, PromptChoice::Deny),
+            Resolution::NotPending
+        ));
+
+        registry.register("run_2", &owner);
+        let (wanted_id, mut wanted) = registry.begin("run_2").unwrap();
+        let (_other_id, mut other) = registry.begin("run_2").unwrap();
+        // An explicit request_id wins over resolve_all, as upstream's gate does.
+        let Resolution::Resolved(resolved) = registry.resolve(
+            "run_2",
+            &owner,
+            Some(&wanted_id),
+            true,
+            PromptChoice::Always,
+        ) else {
+            panic!("explicit request_id did not resolve");
+        };
+        assert_eq!(resolved, 1);
+        assert!(matches!(wanted.try_recv(), Ok(PromptChoice::Always)));
+        assert!(other.try_recv().is_err());
+        registry.finish("run_2");
+        assert!(matches!(
+            registry.resolve("run_2", &owner, None, false, PromptChoice::Once),
+            Resolution::NotActive
+        ));
     }
 }
