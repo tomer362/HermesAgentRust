@@ -1251,10 +1251,14 @@ fn browser_config_decided(key: &str, current: Option<&Value>) -> bool {
 }
 
 fn expand_tilde(value: &str) -> String {
-    if let Some(rest) = value.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME")
+    if let Some(rest) = value.strip_prefix('~')
+        && (rest.is_empty() || rest.starts_with(['/', '\\']))
+        && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
     {
-        return Path::new(&home).join(rest).display().to_string();
+        return Path::new(&home)
+            .join(rest.trim_start_matches(['/', '\\']))
+            .display()
+            .to_string();
     }
     value.to_owned()
 }

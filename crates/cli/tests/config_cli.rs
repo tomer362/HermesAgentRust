@@ -1140,17 +1140,10 @@ fn migrate_strips_the_legacy_bot_mode_section_from_roster_souls() {
     let legacy = "# Persona\n\nSome text.\n\n## Messaging other agents\nMessage your teammates.\n\n## Keep this\nStill here.\n";
     std::fs::write(state.join("SOUL.md"), legacy).unwrap();
     std::fs::write(profile.join("SOUL.md"), legacy).unwrap();
-    std::fs::create_dir_all(state.join("profiles/clean")).unwrap();
-    std::fs::write(
-        state.join("profiles/clean/SOUL.md"),
-        "# Clean\nNo legacy section.\n",
-    )
-    .unwrap();
-    std::fs::write(
-        state.join("profiles/clean/config.yaml"),
-        "_config_version: 40\n",
-    )
-    .unwrap();
+    let clean = state.join("profiles").join("clean");
+    std::fs::create_dir_all(&clean).unwrap();
+    std::fs::write(clean.join("SOUL.md"), "# Clean\nNo legacy section.\n").unwrap();
+    std::fs::write(clean.join("config.yaml"), "_config_version: 40\n").unwrap();
 
     let output = cli(&state, &["migrate"]);
     assert!(output.status.success(), "{}", stderr(&output));
@@ -1168,7 +1161,7 @@ fn migrate_strips_the_legacy_bot_mode_section_from_roster_souls() {
         );
     }
     assert_eq!(
-        std::fs::read_to_string(state.join("profiles/clean/SOUL.md")).unwrap(),
+        std::fs::read_to_string(state.join("profiles").join("clean").join("SOUL.md")).unwrap(),
         "# Clean\nNo legacy section.\n"
     );
 }
@@ -1459,7 +1452,7 @@ fn migrate_moves_agent_browser_env_and_drops_the_retired_keys() {
     let user_data_dir = config["browser"]["user_data_dir"].as_str().unwrap();
     assert!(Path::new(user_data_dir).is_absolute(), "{user_data_dir}");
     assert!(
-        user_data_dir.ends_with("profiles/browser"),
+        Path::new(user_data_dir).ends_with(Path::new("profiles").join("browser")),
         "{user_data_dir}"
     );
     let merged = hermes_config::document::merged_config(
