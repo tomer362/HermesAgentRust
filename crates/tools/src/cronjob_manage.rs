@@ -382,16 +382,15 @@ fn effective_job_state(job: &Map<String, Value>) -> String {
         Some(value) => py_truthy(Some(value)),
     };
     if !enabled {
-        if has_pause_marker(job) || stored == "paused" {
-            "paused".to_owned()
-        } else if stored.is_empty() {
+        if has_pause_marker(job) || stored == "paused" || stored.is_empty() {
             "paused".to_owned()
         } else {
             stored
         }
-    } else if stored == "paused" || job.get("paused_at").is_some_and(|v| py_truthy(Some(v))) {
-        "scheduled".to_owned()
-    } else if stored.is_empty() {
+    } else if stored == "paused"
+        || job.get("paused_at").is_some_and(|v| py_truthy(Some(v)))
+        || stored.is_empty()
+    {
         "scheduled".to_owned()
     } else {
         stored
@@ -685,24 +684,22 @@ fn normalize_timezone(value: &str) -> Result<Option<String>, String> {
 
 fn normalize_grace_minutes(value: &Value) -> Result<Option<i64>, String> {
     match value {
-        Value::Null => return Ok(None),
-        Value::Bool(_) => {
-            return Err(
-                "grace_minutes must be a whole number of minutes (0 = never catch up), not a boolean."
-                    .to_owned(),
-            );
-        }
+        Value::Null => Ok(None),
+        Value::Bool(_) => Err(
+            "grace_minutes must be a whole number of minutes (0 = never catch up), not a boolean."
+                .to_owned(),
+        ),
         Value::String(raw) => {
             let text = raw.trim();
             if text.is_empty() {
                 return Ok(None);
             }
-            let Ok(minutes) = text.parse::<i64>() else {
-                return Err(format!(
+            match text.parse::<i64>() {
+                Ok(minutes) => check_grace_range(minutes),
+                Err(_) => Err(format!(
                     "grace_minutes must be a whole number of minutes, not '{raw}'."
-                ));
-            };
-            return check_grace_range(minutes);
+                )),
+            }
         }
         Value::Number(number) => {
             if let Some(minutes) = number.as_i64() {
@@ -713,17 +710,16 @@ fn normalize_grace_minutes(value: &Value) -> Result<Option<i64>, String> {
                 && float >= i64::MIN as f64
                 && float <= i64::MAX as f64
             {
-                return check_grace_range(float as i64);
+                check_grace_range(float as i64)
+            } else {
+                Err(format!(
+                    "grace_minutes must be a whole number of minutes, not '{number}'."
+                ))
             }
-            return Err(format!(
-                "grace_minutes must be a whole number of minutes, not '{number}'."
-            ));
         }
-        other => {
-            return Err(format!(
-                "grace_minutes must be a whole number of minutes, not '{other}'."
-            ));
-        }
+        other => Err(format!(
+            "grace_minutes must be a whole number of minutes, not '{other}'."
+        )),
     }
 }
 
@@ -1302,9 +1298,10 @@ fn cron_secret_var() -> &'static str {
     r"\$\{?\w*(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|API)\w*\}?"
 }
 
-fn cron_patterns() -> &'static (Vec<(Regex, &'static str)>, Vec<(Regex, &'static str)>) {
-    static PATTERNS: OnceLock<(Vec<(Regex, &'static str)>, Vec<(Regex, &'static str)>)> =
-        OnceLock::new();
+type CronPatternList = Vec<(Regex, &'static str)>;
+
+fn cron_patterns() -> &'static (CronPatternList, CronPatternList) {
+    static PATTERNS: OnceLock<(CronPatternList, CronPatternList)> = OnceLock::new();
     PATTERNS.get_or_init(|| {
         let compile = |pattern: String| Regex::new(&format!("(?i){pattern}")).expect("cron threat pattern");
         let threats = vec![
@@ -1851,7 +1848,7 @@ fn validate_cron_base_url(
                 .map(|label| label.to_uppercase().replace('-', "_"))
                 .collect();
             let candidates = [
-                host.to_uppercase().replace('.', "_").replace('-', "_"),
+                host.to_uppercase().replace(['.', '-'], "_"),
                 labels.first().cloned().unwrap_or_default(),
                 labels
                     .get(labels.len().saturating_sub(2))
@@ -2140,35 +2137,34 @@ fn origin_from_env(root: &Path, schedule: Option<&str>) -> Option<Value> {
             .filter(|value| !value.is_empty())
     };
     let mut thread_id = env_opt("HERMES_SESSION_THREAD_ID");
-    if platform.trim() == "slack" {
-        if let (Some(thread), Some(message_id)) =
+    if platform.trim() == "slack"
+        && let (Some(thread), Some(message_id)) =
             (thread_id.clone(), env_opt("HERMES_SESSION_MESSAGE_ID"))
-            && thread == message_id
-        {
-            let keep = schedule.is_some_and(|schedule| {
-                let Ok((now, profile_zone)) = local_now(root) else {
-                    return false;
-                };
-                let Ok((parsed, _, _)) = parse_schedule(schedule, now, profile_zone, profile_zone)
-                else {
-                    return false;
-                };
-                if schedule_kind(&parsed) != "once" {
-                    return false;
-                }
-                let Some(run_at) = parsed
-                    .get("run_at")
-                    .and_then(Value::as_str)
-                    .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
-                else {
-                    return false;
-                };
-                let delta = run_at.signed_duration_since(now);
-                delta >= Duration::zero() && delta <= Duration::minutes(60)
-            });
-            if !keep {
-                thread_id = None;
+        && thread == message_id
+    {
+        let keep = schedule.is_some_and(|schedule| {
+            let Ok((now, profile_zone)) = local_now(root) else {
+                return false;
+            };
+            let Ok((parsed, _, _)) = parse_schedule(schedule, now, profile_zone, profile_zone)
+            else {
+                return false;
+            };
+            if schedule_kind(&parsed) != "once" {
+                return false;
             }
+            let Some(run_at) = parsed
+                .get("run_at")
+                .and_then(Value::as_str)
+                .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+            else {
+                return false;
+            };
+            let delta = run_at.signed_duration_since(now);
+            delta >= Duration::zero() && delta <= Duration::minutes(60)
+        });
+        if !keep {
+            thread_id = None;
         }
     }
     Some(json!({
