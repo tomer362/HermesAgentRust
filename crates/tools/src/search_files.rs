@@ -24,27 +24,40 @@ pub fn path(arguments: &Value) -> io::Result<PathBuf> {
         Some(Value::String(raw)) => raw,
         _ => return Err(io::Error::other("expected one workspace search path")),
     };
+    crate::workspace::reject_nt_namespace(raw, "Search")?;
     Workspace::relative_path(raw)
 }
 
 pub async fn invoke(workspace: Arc<Workspace>, arguments: &Value) -> Result<String, AdapterError> {
-    if arguments
+    let order = arguments
         .get("order")
-        .is_some_and(|value| value != "discovery")
-    {
+        .and_then(Value::as_str)
+        .unwrap_or("discovery")
+        .to_owned();
+    if !matches!(order.as_str(), "discovery" | "modified") {
         return Ok(json!({"error": "Workspace search supports discovery order."}).to_string());
     }
+    let raw_path = match arguments.get("path") {
+        None | Some(Value::Null) => ".".to_owned(),
+        Some(Value::String(raw)) if raw.trim().is_empty() => ".".to_owned(),
+        Some(Value::String(raw)) => raw.clone(),
+        _ => return Err(io::Error::other("expected one workspace search path").into()),
+    };
     let pattern = arguments
         .get("pattern")
         .and_then(Value::as_str)
-        .unwrap_or_default();
-    let query = match arguments.get("target").and_then(Value::as_str) {
-        Some("files" | "find") => filename_glob(pattern)
+        .unwrap_or_default()
+        .to_owned();
+    let target_raw = arguments
+        .get("target")
+        .and_then(Value::as_str)
+        .unwrap_or("content")
+        .to_owned();
+    let query = match target_raw.as_str() {
+        "files" | "find" => filename_glob(&pattern)
             .map(Query::Names)
             .map_err(|_| "Invalid filename glob."),
-        Some("content" | "grep") | None => {
-            ContentQuery::parse(arguments, pattern).map(Query::Content)
-        }
+        "content" | "grep" => ContentQuery::parse(arguments, &pattern).map(Query::Content),
         _ => Err("Unsupported search target."),
     };
     let query = match query {
@@ -63,16 +76,99 @@ pub async fn invoke(workspace: Arc<Workspace>, arguments: &Value) -> Result<Stri
         .max(1) as u64)
         .min(MAX_PAGE);
     let root = path(arguments)?;
+    let file_glob = arguments
+        .get("file_glob")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let key =
+        format!("search|{pattern}|{target_raw}|{raw_path}|{file_glob}|{limit}|{offset}|{order}");
+    let count = workspace.bump_action(&key);
+    if count >= 4 {
+        return Ok(json!({
+            "error": format!(
+                "BLOCKED: You have run this exact search {count} times in a row. The results have NOT changed. You already have this information. STOP re-searching and proceed with your task."
+            ),
+            "pattern": pattern,
+            "already_searched": count,
+            "guardrail_refusal": true,
+        })
+        .to_string());
+    }
     let cancellation = CancellationToken::new();
     let _cancel_on_drop = cancellation.clone().drop_guard();
-    let result = tokio::task::spawn_blocking(move || match query {
-        Query::Names(matcher) => search(&workspace, &root, &matcher, offset, limit, &cancellation),
-        Query::Content(query) => query.search(&workspace, &root, offset, limit, &cancellation),
+    let cache_workspace = Arc::clone(&workspace);
+    let cache_root = root.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        if let Some(cached) = workspace.cached_not_found("search", &root) {
+            return Ok::<Value, io::Error>(json!({"cached": cached}));
+        }
+        let _ = &target_raw;
+        let query = query;
+        let outcome = match query {
+            Query::Names(matcher) => search(
+                &workspace,
+                &root,
+                &raw_path,
+                &matcher,
+                offset,
+                limit,
+                order == "modified",
+                &cancellation,
+            ),
+            Query::Content(query) => {
+                match query.search(&workspace, &root, offset, limit, &cancellation) {
+                    Ok(value) => Ok(value),
+                    Err(error) => path_error_or_error(&workspace, &root, &raw_path, error),
+                }
+            }
+        };
+        Ok(match outcome {
+            Ok(value) => value,
+            Err(error) => json!({"total_count": 0, "error": error.to_string()}),
+        })
     })
-    .await?;
-    Ok(result
-        .unwrap_or_else(|error| json!({"total_count": 0, "error": error.to_string()}))
-        .to_string())
+    .await??;
+    let mut result = match result {
+        value if value.get("cached").is_some() => {
+            return Ok(value["cached"].as_str().unwrap_or_default().to_owned());
+        }
+        value => value,
+    };
+    if result
+        .get("error")
+        .and_then(Value::as_str)
+        .is_some_and(|error| error.starts_with("Path not found:"))
+    {
+        cache_workspace.record_not_found("search", &cache_root, result.to_string());
+    }
+    if count >= 3 && result.is_object() {
+        result["_warning"] = json!(format!(
+            "You have run this exact search {count} times consecutively. The results have not changed. Use the information you already have."
+        ));
+    }
+    Ok(result.to_string())
+}
+
+fn path_error_or_error(
+    workspace: &Workspace,
+    root: &Path,
+    raw_path: &str,
+    error: io::Error,
+) -> io::Result<Value> {
+    if error.kind() == io::ErrorKind::NotFound {
+        let suggestions: Vec<String> = workspace
+            .path_suggestions(root)
+            .into_iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        let mut message = format!("Path not found: {raw_path}");
+        if !suggestions.is_empty() {
+            message.push_str(". Similar paths: ");
+            message.push_str(&suggestions.join(", "));
+        }
+        return Ok(json!({"total_count": 0, "error": message}));
+    }
+    Err(error)
 }
 
 fn filename_glob(pattern: &str) -> Result<GlobSet, globset::Error> {
@@ -86,30 +182,61 @@ fn filename_glob(pattern: &str) -> Result<GlobSet, globset::Error> {
     GlobSetBuilder::new().add(glob).build()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn search(
     workspace: &Workspace,
     root: &Path,
+    raw_path: &str,
     matcher: &GlobSet,
     offset: u64,
     limit: u64,
+    modified: bool,
     cancel: &CancellationToken,
 ) -> io::Result<Value> {
-    let last = offset + limit;
-    let mut count = 0;
-    let mut files = Vec::new();
-    walk(workspace, root, cancel, |entry| {
+    if !modified {
+        let last = offset + limit;
+        let mut count = 0;
+        let mut files = Vec::new();
+        let walked = walk(workspace, root, cancel, |entry| {
+            if entry.explicit || matcher.is_match(entry.name) {
+                count += 1;
+                if count > last {
+                    return Ok(false);
+                }
+                if count > offset {
+                    files.push(entry.path.to_owned());
+                }
+            }
+            Ok(true)
+        });
+        if let Err(error) = walked {
+            return path_error_or_error(workspace, root, raw_path, error);
+        }
+        let mut result = result_page(count, count > last, last);
+        if !files.is_empty() {
+            result["files"] = json!(files);
+        }
+        return Ok(result);
+    }
+    let mut matched: Vec<(Option<std::time::SystemTime>, PathBuf)> = Vec::new();
+    if let Err(error) = walk(workspace, root, cancel, |entry| {
         if entry.explicit || matcher.is_match(entry.name) {
-            count += 1;
-            if count > last {
-                return Ok(false);
-            }
-            if count > offset {
-                files.push(entry.path.to_owned());
-            }
+            matched.push((entry.mtime, entry.path.to_owned()));
         }
         Ok(true)
-    })?;
-    let mut result = result_page(count, count > last, last);
+    }) {
+        return path_error_or_error(workspace, root, raw_path, error);
+    }
+    matched.sort_by_key(|left| std::cmp::Reverse(left.0));
+    let total = matched.len() as u64;
+    let files: Vec<PathBuf> = matched
+        .into_iter()
+        .skip(offset as usize)
+        .take(limit as usize)
+        .map(|(_, path)| path)
+        .collect();
+    let truncated = total > offset + limit;
+    let mut result = result_page(total, truncated, offset + limit);
     if !files.is_empty() {
         result["files"] = json!(files);
     }
@@ -139,6 +266,7 @@ struct Entry<'a> {
     path: &'a Path,
     is_directory: bool,
     explicit: bool,
+    mtime: Option<std::time::SystemTime>,
 }
 
 fn walk(
@@ -155,12 +283,18 @@ fn walk(
     };
     match workspace.search_root(root)? {
         SearchRoot::File { parent, name } => {
+            let mtime = parent
+                .metadata(&name)
+                .ok()
+                .and_then(|metadata| metadata.modified().ok())
+                .map(|time| time.into_std());
             visit(Entry {
                 parent: &parent,
                 name: &name,
                 path: &display,
                 is_directory: false,
                 explicit: true,
+                mtime,
             })?;
         }
         SearchRoot::Directory(directory) => {
@@ -176,15 +310,24 @@ fn walk(
                 if !permitted_component(&name) {
                     continue;
                 }
+                let is_hidden = name.to_string_lossy().starts_with('.');
                 let entry_type = match entry.file_type() {
                     Ok(entry_type) => entry_type,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                     Err(error) => return Err(error),
                 };
-                let is_directory = entry_type.is_dir() && !name.to_string_lossy().starts_with('.');
+                if is_hidden {
+                    continue;
+                }
+                let is_directory = entry_type.is_dir();
                 if !is_directory && !entry_type.is_file() {
                     continue;
                 }
+                let mtime = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|metadata| metadata.modified().ok())
+                    .map(|time| time.into_std());
                 let path = frame.path.join(&name);
                 if !visit(Entry {
                     parent: &frame.handle,
@@ -192,6 +335,7 @@ fn walk(
                     path: &path,
                     is_directory,
                     explicit: false,
+                    mtime,
                 })? {
                     break;
                 }
@@ -279,8 +423,28 @@ mod tests {
         let workspace = Workspace::open(&project, &root.path().join("state")).unwrap();
         let matcher = filename_glob("*.rs").unwrap();
         let cancel = CancellationToken::new();
-        let first = search(&workspace, Path::new(""), &matcher, 0, 1, &cancel).unwrap();
-        let second = search(&workspace, Path::new(""), &matcher, 1, 1, &cancel).unwrap();
+        let first = search(
+            &workspace,
+            Path::new(""),
+            "",
+            &matcher,
+            0,
+            1,
+            false,
+            &cancel,
+        )
+        .unwrap();
+        let second = search(
+            &workspace,
+            Path::new(""),
+            "",
+            &matcher,
+            1,
+            1,
+            false,
+            &cancel,
+        )
+        .unwrap();
         assert_eq!(first["truncated"], true);
         assert_eq!(first["total_count"], 2);
         assert_eq!(second["total_count"], 2);
@@ -297,9 +461,18 @@ mod tests {
         );
         cancel.cancel();
         assert_eq!(
-            search(&workspace, Path::new(""), &matcher, 0, 1, &cancel)
-                .unwrap_err()
-                .kind(),
+            search(
+                &workspace,
+                Path::new(""),
+                "",
+                &matcher,
+                0,
+                1,
+                false,
+                &cancel
+            )
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::Interrupted
         );
     }
