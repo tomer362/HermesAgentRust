@@ -525,12 +525,14 @@ mod tests {
         (bin, tools)
     }
 
+    #[cfg(unix)]
     fn git_repo() -> tempfile::TempDir {
         let repo = tempfile::tempdir().unwrap();
         std::fs::create_dir(repo.path().join(".git")).unwrap();
         repo
     }
 
+    #[cfg(unix)]
     fn trusted_tools(bin: &Path, repo: &Path) -> Toolchain {
         let mut tools = Toolchain::with_path(bin).with_cwd(repo);
         let config = lsp::servers::config_from_source("lsp: {enabled: false}");
