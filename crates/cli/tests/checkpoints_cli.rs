@@ -16,6 +16,30 @@ fn cli(state: &Path, arguments: &[&str]) -> Output {
         .unwrap()
 }
 
+/// Run the CLI with no ambient git identity, as on CI runners without a global git config.
+fn cli_without_git_identity(state: &Path, arguments: &[&str]) -> Output {
+    let empty_config = state.join("empty.gitconfig");
+    std::fs::create_dir_all(state).unwrap();
+    std::fs::write(&empty_config, "").unwrap();
+    Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(state)
+        .arg("--profile")
+        .arg("coder")
+        .args(arguments)
+        .env("GIT_CONFIG_GLOBAL", &empty_config)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_AUTHOR_NAME")
+        .env_remove("GIT_AUTHOR_EMAIL")
+        .env_remove("GIT_COMMITTER_NAME")
+        .env_remove("GIT_COMMITTER_EMAIL")
+        .env_remove("EMAIL")
+        .output()
+        .unwrap()
+}
+
 fn stdout(output: &Output) -> String {
     String::from_utf8(output.stdout.clone()).unwrap()
 }
@@ -417,7 +441,7 @@ fn checkpoints_prune_enforces_the_size_cap_by_dropping_oldest_snapshots() {
         .as_secs_f64();
     write_meta(&store, "big", &live, now);
 
-    let output = cli(
+    let output = cli_without_git_identity(
         &state,
         &["checkpoints", "prune", "--force", "--max-size-mb", "1"],
     );
@@ -434,6 +458,15 @@ fn checkpoints_prune_enforces_the_size_cap_by_dropping_oldest_snapshots() {
         .output()
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&count.stdout).trim(), "1");
+    let identity = Command::new("git")
+        .arg(format!("--git-dir={}", store.display()))
+        .args(["log", "-1", "--format=%an|%ae|%cn|%ce", "refs/hermes/big"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&identity.stdout).trim(),
+        "Bot|bot@example.invalid|Bot|bot@example.invalid"
+    );
 }
 
 #[cfg(unix)]

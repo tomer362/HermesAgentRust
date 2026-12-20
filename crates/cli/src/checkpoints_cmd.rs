@@ -260,13 +260,34 @@ impl Pruner<'_> {
     ) -> Result<(), PruneError> {
         let mut parent: Option<String> = None;
         for sha in keep {
-            let metadata = self.git(&["log", "-1", "--format=%T%x00%aI%x00%cI%x00%B", sha], &[])?;
-            let fields = metadata.splitn(4, '\0').collect::<Vec<_>>();
-            if fields.len() != 4 {
+            // Preserve the original identities: CI runners may have no ambient git user.name/email,
+            // and rewritten history must not depend on the host's git configuration.
+            let metadata = self.git(
+                &[
+                    "log",
+                    "-1",
+                    "--format=%T%x00%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI%x00%B",
+                    sha,
+                ],
+                &[],
+            )?;
+            let fields = metadata.splitn(8, '\0').collect::<Vec<_>>();
+            if fields.len() != 8 {
                 return Err(PruneError(format!("invalid checkpoint metadata: {sha}")));
             }
-            let (tree, author_date, committer_date, message) =
-                (fields[0], fields[1], fields[2], fields[3]);
+            let (
+                tree,
+                author_name,
+                author_email,
+                author_date,
+                committer_name,
+                committer_email,
+                committer_date,
+                message,
+            ) = (
+                fields[0], fields[1], fields[2], fields[3], fields[4], fields[5], fields[6],
+                fields[7],
+            );
             let mut args = vec!["commit-tree", tree, "--no-gpg-sign", "-m", message];
             if let Some(parent) = parent.as_deref() {
                 args.extend(["-p", parent]);
@@ -274,7 +295,11 @@ impl Pruner<'_> {
             let created = self.git(
                 &args,
                 &[
+                    ("GIT_AUTHOR_NAME", author_name),
+                    ("GIT_AUTHOR_EMAIL", author_email),
                     ("GIT_AUTHOR_DATE", author_date),
+                    ("GIT_COMMITTER_NAME", committer_name),
+                    ("GIT_COMMITTER_EMAIL", committer_email),
                     ("GIT_COMMITTER_DATE", committer_date),
                 ],
             )?;
