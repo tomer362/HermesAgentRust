@@ -149,6 +149,7 @@ def compare(upstream, binary, root):
             baseline["path"] = str(Path(baseline["path"]).relative_to(project))
         if case.get("target") == "content":
             baseline.pop("complete", None)
+            result.pop("complete", None)
         for match in baseline.get("matches", []):
             match["path"] = str(Path(match["path"]).relative_to(project))
         if "matches_text" in baseline:

@@ -690,11 +690,18 @@ pub async fn run_turn_steered(
                         },
                     };
                     if let Some((summary, used_fallback)) = chosen {
-                        let replacement = compaction::assemble(&transcript, &window, &summary);
+                        let (replacement, archives) = compaction::assemble_with_archive(
+                            &transcript,
+                            &window,
+                            &summary,
+                            policy,
+                            session.id().as_str(),
+                        );
                         if compaction::estimate_messages_tokens(&replacement)
                             >= compaction::estimate_messages_tokens(&transcript)
                         {
                             // A compaction that would grow the transcript is rejected before commit.
+                            compaction::discard_archives(&archives.paths);
                             guard.record_rejected();
                         } else {
                             let covered = stored_base + (transcript.len() - view_base);
