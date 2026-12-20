@@ -400,6 +400,12 @@ impl Tools {
         )
     }
 
+    /// The stable prefix of [`Self::system_prompt`] (persona and guidance, ahead of the volatile
+    /// skills index and memory blocks) used for an early prompt-cache breakpoint.
+    pub fn static_system_prefix(&self, soul: Option<&str>) -> Option<String> {
+        join_prompt(soul.map(str::to_owned), self.memory_guidance())
+    }
+
     /// The `## Skills` index, offered only with a skills tool. Upstream places it before
     /// the memory blocks and uses a shorter variant for a single-query (`chat -q`) session.
     pub fn skills_index(&self) -> Option<String> {

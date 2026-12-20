@@ -69,6 +69,7 @@ impl PlatformRegistry {
         registry.register(crate::api_server::platform::entry());
         registry.register(crate::slack::entry());
         registry.register(crate::telegram::entry());
+        registry.register(crate::discord::entry());
         registry
     }
 

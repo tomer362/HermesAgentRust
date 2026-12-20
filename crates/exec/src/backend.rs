@@ -12,6 +12,7 @@ use std::sync::{Arc, OnceLock};
 use async_trait::async_trait;
 use tokio::io::AsyncRead;
 
+use crate::docker::{DockerBackend, DockerConfig};
 use crate::local::LocalBackend;
 
 /// Backends upstream's `_ENV_BUILDERS` knows, in its order.
@@ -77,6 +78,10 @@ pub enum ExecError {
     Unknown(String),
     /// A real upstream backend this port has not implemented.
     NotPorted(String),
+    /// The backend's runtime requirement is unavailable (missing CLI, daemon down).
+    Unavailable { reason: String, hint: String },
+    /// Invalid backend configuration that would fail at start (e.g. contradictory network flags).
+    Invalid(String),
 }
 
 impl fmt::Display for ExecError {
@@ -92,8 +97,10 @@ impl fmt::Display for ExecError {
             }
             Self::NotPorted(name) => write!(
                 f,
-                "Terminal backend '{name}' is not ported yet; only 'local' is implemented in this port. Set terminal.backend to 'local'."
+                "Terminal backend '{name}' is not ported yet; only 'local' and 'docker' are implemented in this port. Set terminal.backend to 'local' or 'docker'."
             ),
+            Self::Unavailable { reason, hint } => write!(f, "{reason} {hint}"),
+            Self::Invalid(message) => write!(f, "{message}"),
         }
     }
 }
@@ -153,6 +160,7 @@ impl BackendRegistry {
             backends: HashMap::new(),
         };
         registry.register(Arc::new(LocalBackend));
+        registry.register(Arc::new(DockerBackend::new(DockerConfig::default())));
         registry
     }
 
@@ -182,6 +190,24 @@ pub fn resolve(name: &str) -> Result<Arc<dyn ExecBackend>, ExecError> {
     BUILTIN.get_or_init(BackendRegistry::builtin).get(name)
 }
 
+/// Resolve a backend with Docker configuration (the terminal tool's path). Other backends ignore
+/// the Docker config and resolve through the built-in registry.
+pub fn resolve_docker(config: DockerConfig) -> Result<Arc<dyn ExecBackend>, ExecError> {
+    Ok(Arc::new(DockerBackend::new(config)))
+}
+
+/// Check upstream's terminal-backend requirements for `name` (currently the Docker CLI/daemon).
+pub fn check_requirements(name: &str) -> Result<(), ExecError> {
+    let name = name.trim();
+    let name = if name.is_empty() { "local" } else { name };
+    match name {
+        "local" => Ok(()),
+        "docker" => DockerBackend::new(DockerConfig::default()).check_requirements(),
+        other if BACKEND_NAMES.contains(&other) => Err(ExecError::NotPorted(other.to_owned())),
+        other => Err(ExecError::Unknown(other.to_owned())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,8 +219,14 @@ mod tests {
     }
 
     #[test]
+    fn docker_is_registered() {
+        assert_eq!(resolve("docker").unwrap().name(), "docker");
+        assert_eq!(check_requirements("local"), Ok(()));
+    }
+
+    #[test]
     fn unported_and_unknown_backends_fail_explicitly() {
-        for name in ["docker", "ssh", "modal", "daytona", "vercel_sandbox"] {
+        for name in ["ssh", "modal", "daytona", "vercel_sandbox"] {
             let error = resolve(name).err().expect("unported");
             assert_eq!(error, ExecError::NotPorted(name.into()));
             assert!(error.to_string().contains("not ported"));
