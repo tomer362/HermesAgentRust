@@ -1167,12 +1167,14 @@ fn responses_input(
                             .and_then(Value::as_str)
                             .is_some_and(|text| !text.trim().is_empty())
                 });
+                let imported_items = super::reasoning_replay::message_items(reasoning);
                 let message_items = replay_message_items(
-                    super::reasoning_replay::message_items(reasoning).unwrap_or(reasoning),
+                    imported_items.unwrap_or(reasoning),
                     drop_replay_item_ids,
                     typed_text_only,
                     issuer_kind,
                     linked_to_reasoning,
+                    imported_items.is_some(),
                 );
                 let mut replay = reasoning_items;
                 replay.extend(message_items);
@@ -1218,12 +1220,14 @@ fn responses_input(
                             .and_then(Value::as_str)
                             .is_some_and(|text| !text.trim().is_empty())
                 });
+                let imported_items = super::reasoning_replay::message_items(reasoning);
                 let message_items = replay_message_items(
-                    super::reasoning_replay::message_items(reasoning).unwrap_or(reasoning),
+                    imported_items.unwrap_or(reasoning),
                     drop_replay_item_ids,
                     typed_text_only,
                     issuer_kind,
                     linked_to_reasoning,
+                    imported_items.is_some(),
                 );
                 let mut replayed = reasoning_items;
                 replayed.extend(message_items);
@@ -1469,6 +1473,7 @@ fn replay_message_items(
     typed_text_only: bool,
     current_issuer_kind: Option<&str>,
     linked_to_reasoning: bool,
+    preserve_content_array: bool,
 ) -> Vec<ReplayItem> {
     let mut replayed = Vec::new();
     for raw_item in items {
@@ -1508,7 +1513,7 @@ fn replay_message_items(
         {
             keep_id = false;
         }
-        let content = if typed_text_only {
+        let content = if typed_text_only || preserve_content_array {
             json!(
                 parts
                     .iter()
