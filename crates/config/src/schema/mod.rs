@@ -55,6 +55,45 @@ impl Value {
         matches!(self, Self::Map(map) if map.is_empty())
     }
 
+    fn to_json(&self) -> serde_json::Value {
+        match self {
+            Self::Null => serde_json::Value::Null,
+            Self::Bool(flag) => serde_json::Value::Bool(*flag),
+            Self::Int(number) => serde_json::Value::Number((*number).into()),
+            Self::Float(number) => serde_json::Number::from_f64(*number)
+                .map(serde_json::Value::Number)
+                .unwrap_or(serde_json::Value::Null),
+            Self::Str(text) => serde_json::Value::String(text.clone()),
+            Self::Seq(items) => serde_json::Value::Array(items.iter().map(Self::to_json).collect()),
+            Self::Map(map) => serde_json::Value::Object(
+                map.iter()
+                    .map(|(key, value)| (key.clone(), value.to_json()))
+                    .collect(),
+            ),
+        }
+    }
+
+    fn from_json(value: &serde_json::Value) -> Self {
+        match value {
+            serde_json::Value::Null => Self::Null,
+            serde_json::Value::Bool(flag) => Self::Bool(*flag),
+            serde_json::Value::Number(number) => number
+                .as_i64()
+                .map(Self::Int)
+                .or_else(|| number.as_f64().map(Self::Float))
+                .unwrap_or(Self::Null),
+            serde_json::Value::String(text) => Self::Str(text.clone()),
+            serde_json::Value::Array(items) => {
+                Self::Seq(items.iter().map(Self::from_json).collect())
+            }
+            serde_json::Value::Object(map) => Self::Map(
+                map.iter()
+                    .map(|(key, value)| (key.clone(), Self::from_json(value)))
+                    .collect(),
+            ),
+        }
+    }
+
     fn from_yaml(node: &Yaml<'_>) -> Self {
         if let Some(items) = node.as_sequence() {
             return Self::Seq(items.iter().map(Self::from_yaml).collect());
@@ -241,7 +280,9 @@ impl Config {
         Self::parse_with_env(document, &|_| None)
     }
 
-    /// Parse `config.yaml` text; `env` resolves `${VAR}` / `${env:VAR}` references.
+    /// Parse `config.yaml` text; `env` resolves `${VAR}` / `${env:VAR}` references, and the
+    /// administrator-managed overlay is applied last (managed values expand against the process
+    /// environment only).
     pub fn parse_with_env(
         document: &str,
         env: &dyn Fn(&str) -> Option<String>,
@@ -255,7 +296,9 @@ impl Config {
         };
         let mut merged = normalize(user);
         merged.expand_env(env);
-        Ok(Self::from_value(&merged).unwrap_or_default())
+        let mut json = merged.to_json();
+        crate::managed::apply_managed_overlay(&mut json);
+        Ok(Self::from_value(&Value::from_json(&json)).unwrap_or_default())
     }
 }
 

@@ -144,21 +144,190 @@ fn type_name(value: &Value) -> &'static str {
     }
 }
 
-/// `DEFAULT_CONFIG` deep-merged with the raw profile document (raw values win), then `${VAR}` /
-/// `${env:VAR}` references expanded. The managed scope remains a recorded gap.
+/// `DEFAULT_CONFIG` deep-merged with the raw profile document (raw values win), canonicalized,
+/// `${VAR}` / `${env:VAR}` references expanded, then the administrator-managed overlay applied.
 pub fn merged_config(raw: &str) -> Result<Value> {
     let mut merged = defaults().clone();
     let user = parse_document(raw)?;
     deep_merge(&mut merged, user);
+    canonicalize_config(&mut merged);
     // Upstream `load_config` expands `${VAR}` / `${env:VAR}` after the merge. Editing paths write
     // raw text, so the template survives a later save.
-    Ok(crate::credentials::expand_env_refs(
-        &merged,
-        crate::credentials::get,
-    ))
+    let mut expanded = crate::credentials::expand_env_refs(&merged, crate::credentials::get);
+    crate::managed::apply_managed_overlay(&mut expanded);
+    Ok(expanded)
 }
 
-fn deep_merge(base: &mut Value, overlay: Value) {
+fn is_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => number.as_f64().is_some_and(|value| value != 0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+    }
+}
+
+fn canonicalize_config(config: &mut Value) {
+    // Legacy root `max_turns` moves under `agent` unless `agent.max_turns` is already set.
+    if let Some(Value::Object(map)) = Some(&mut *config) {
+        if let Some(legacy) = map.remove("max_turns") {
+            let agent = map
+                .entry("agent".to_owned())
+                .or_insert_with(|| Value::Object(Map::new()));
+            match agent {
+                Value::Object(agent) => {
+                    agent.entry("max_turns".to_owned()).or_insert(legacy);
+                }
+                Value::Null => {
+                    let mut agent_map = Map::new();
+                    agent_map.insert("max_turns".to_owned(), legacy);
+                    *agent = Value::Object(agent_map);
+                }
+                _ => {}
+            }
+        }
+    }
+    normalize_root_model_keys(config);
+}
+
+/// Upstream `_normalize_root_model_keys`: canonicalize the `model` section at the load/save
+/// chokepoint (root provider/base_url/context_length relocation, `api_base` alias, dict-valued
+/// model ids flattened, `model.model`/`model.name` aliases, provider identity as string).
+pub(crate) fn normalize_root_model_keys(config: &mut Value) {
+    let Some(root) = config.as_object() else {
+        return;
+    };
+    let model_in = root.get("model").cloned();
+    let model_provider_non_string = model_in
+        .as_ref()
+        .and_then(Value::as_object)
+        .and_then(|model| model.get("provider"))
+        .is_some_and(|provider| !provider.is_string() && !provider.is_null());
+    let needs_model_work = model_provider_non_string
+        || model_in
+            .as_ref()
+            .and_then(Value::as_object)
+            .is_some_and(|model| {
+                is_truthy(model.get("api_base").unwrap_or(&Value::Null))
+                    || is_truthy(model.get("model").unwrap_or(&Value::Null))
+                    || is_truthy(model.get("name").unwrap_or(&Value::Null))
+                    || ["default", "model", "name"]
+                        .iter()
+                        .any(|key| model.get(*key).is_some_and(Value::is_object))
+            });
+    let has_root = ["provider", "base_url", "context_length", "api_base"]
+        .iter()
+        .any(|key| root.get(*key).is_some_and(is_truthy));
+    if !has_root && !needs_model_work {
+        return;
+    }
+    let Some(root) = config.as_object_mut() else {
+        return;
+    };
+    let mut model = match model_in {
+        Some(Value::Object(map)) => map,
+        Some(Value::String(text)) if !text.is_empty() => {
+            let mut map = Map::new();
+            map.insert("default".to_owned(), Value::String(text));
+            map
+        }
+        _ => Map::new(),
+    };
+    for key in ["default", "model", "name"] {
+        if let Some(Value::Object(nested)) = model.get(key).cloned() {
+            let nested_model = nested
+                .get("model")
+                .filter(|value| is_truthy(value))
+                .or_else(|| nested.get("default").filter(|value| is_truthy(value)));
+            let model_text = match nested_model {
+                Some(Value::String(text)) => text.trim().to_owned(),
+                Some(other) => py_str(other).trim().to_owned(),
+                None => String::new(),
+            };
+            let nested_provider = nested
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_owned();
+            model.insert(key.to_owned(), Value::String(model_text));
+            if !nested_provider.is_empty() {
+                let outer = model
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default();
+                if outer.is_empty() || outer == "auto" {
+                    model.insert("provider".to_owned(), Value::String(nested_provider));
+                }
+            }
+        }
+    }
+    for key in ["provider", "base_url", "context_length"] {
+        if let Some(root_val) = root.get(key).filter(|value| is_truthy(value)).cloned()
+            && !model.get(key).is_some_and(is_truthy)
+        {
+            model.insert(key.to_owned(), root_val);
+        }
+        root.remove(key);
+    }
+    if let Some(provider) = model
+        .get("provider")
+        .filter(|value| !value.is_null())
+        .cloned()
+    {
+        let coerced = match provider {
+            Value::String(text) => text.trim().to_owned(),
+            Value::Number(number) => number.to_string(),
+            Value::Bool(flag) => if flag { "True" } else { "False" }.to_owned(),
+            _ => String::new(),
+        };
+        model.insert("provider".to_owned(), Value::String(coerced));
+    }
+    let alias_candidates = [
+        root.get("api_base").cloned(),
+        model.get("api_base").cloned(),
+    ];
+    for alias in alias_candidates.into_iter().flatten() {
+        if is_truthy(&alias) && !model.get("base_url").is_some_and(is_truthy) {
+            model.insert("base_url".to_owned(), alias);
+        }
+    }
+    root.remove("api_base");
+    model.remove("api_base");
+    let alias = model
+        .get("model")
+        .filter(|value| is_truthy(value))
+        .cloned()
+        .or_else(|| model.get("name").filter(|value| is_truthy(value)).cloned());
+    if !model.get("default").is_some_and(is_truthy)
+        && let Some(alias) = alias
+    {
+        model.insert("default".to_owned(), alias);
+    }
+    if model.get("default").is_some_and(is_truthy) {
+        model.remove("model");
+        model.remove("name");
+    }
+    if !model.is_empty() {
+        root.insert("model".to_owned(), Value::Object(model));
+    }
+}
+
+fn py_str(value: &Value) -> String {
+    match value {
+        Value::Null => "None".to_owned(),
+        Value::Bool(true) => "True".to_owned(),
+        Value::Bool(false) => "False".to_owned(),
+        Value::String(text) => text.clone(),
+        Value::Number(number) => number.to_string(),
+        other => other.to_string(),
+    }
+}
+
+pub(crate) fn deep_merge(base: &mut Value, overlay: Value) {
     match (base, overlay) {
         (Value::Object(base), Value::Object(overlay)) => {
             for (key, value) in overlay {

@@ -5,7 +5,7 @@
 //! and launch-only keys can only come from the real process environment. Values are resolved
 //! into an explicit map; the process environment is never mutated.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
@@ -61,7 +61,12 @@ impl ProfileEnv {
             eprintln!("Warning: profile .env is unreadable; ignoring it");
             return Self::default();
         }
-        Self::parse(&decode(&bytes))
+        let mut env = Self::parse(&decode(&bytes));
+        // The administrator-managed .env applies last, with override, so it beats the user's.
+        for (name, value) in crate::managed::load_managed_env() {
+            env.values.insert(name, value);
+        }
+        env
     }
 
     pub fn parse(text: &str) -> Self {
@@ -105,6 +110,20 @@ fn clean(name: &str, value: String) -> String {
     }
     eprintln!("Warning: {name} contained non-ASCII characters; they were stripped");
     value.chars().filter(char::is_ascii).collect()
+}
+
+/// Parse `.env` text into a key/value map (used by the managed-scope `.env` loader).
+pub fn parse_env_map(text: &str) -> BTreeMap<String, String> {
+    parse_dotenv(text)
+        .into_iter()
+        .filter_map(|(name, value)| {
+            let value = value?;
+            if LAUNCH_ONLY.contains(&name.to_ascii_uppercase().as_str()) {
+                return None;
+            }
+            Some((name, value))
+        })
+        .collect()
 }
 
 fn decode(bytes: &[u8]) -> String {
@@ -386,7 +405,7 @@ fn is_non_env_secret_ref(body: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
 
     fn proc(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let map: HashMap<String, String> = pairs
