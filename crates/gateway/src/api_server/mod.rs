@@ -895,7 +895,8 @@ async fn prepare_gateway_turn(
     let streaming = stream.is_some();
     let config = ModelConfig::parse(&profiles::read_config(profile_root)?)
         .context("read selected profile model settings")?;
-    let compaction = crate::compaction::policy(&config);
+    let mut compaction = crate::compaction::policy(&config);
+    compaction.archive_root = Some(profile_root.to_path_buf());
     let custom = providers::main_route(&config, None, None);
     let base_url = custom
         .as_ref()
