@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use hermes_tools::documents::extract_document_bytes;
@@ -514,13 +514,26 @@ async fn modified_file_order_returns_newest_first() {
         json!({"pattern": "*.rs", "target": "files", "order": "modified"}),
     )
     .await;
-    let files: Vec<&str> = result["files"]
+    let files: Vec<String> = result["files"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|value| value.as_str().unwrap().trim_start_matches("./"))
+        .map(|value| relative_path(value.as_str().unwrap()))
         .collect();
     assert_eq!(files, ["new.rs", "mid.rs", "old.rs"]);
+}
+
+/// Normalize a workspace-relative search result path across Unix (`./a/b`) and
+/// Windows (`.\a\b`) separators.
+fn relative_path(value: &str) -> String {
+    Path::new(value)
+        .components()
+        .filter_map(|component| match component {
+            Component::CurDir => None,
+            other => Some(other.as_os_str().to_string_lossy().into_owned()),
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 #[cfg(unix)]

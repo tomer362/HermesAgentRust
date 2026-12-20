@@ -451,7 +451,7 @@ mod tests {
         let mut found = [&first["files"][0], &second["files"][0]].map(|path| {
             Path::new(path.as_str().unwrap())
                 .components()
-                .skip(1)
+                .filter(|component| !matches!(component, std::path::Component::CurDir))
                 .collect::<PathBuf>()
         });
         found.sort();
