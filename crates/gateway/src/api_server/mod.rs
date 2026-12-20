@@ -66,8 +66,8 @@ struct CompletedTurn {
 }
 
 const MAX_REQUEST_BYTES: usize = 10_000_000;
-const DEFAULT_HOST: &str = "127.0.0.1";
-const DEFAULT_PORT: u16 = 8642;
+pub const DEFAULT_HOST: &str = "127.0.0.1";
+pub const DEFAULT_PORT: u16 = 8642;
 const VERSION: &str = match option_env!("HERMES_VERSION") {
     Some(version) => version,
     None => "unknown",
@@ -303,6 +303,11 @@ async fn chat_completions(
     if !authorized(&headers, &state.api_key) {
         return auth_error();
     }
+    // Chat Completions turns share `max_concurrent_runs` with `/v1/runs`, as upstream's
+    // `active_agent_work_count` counts every live API turn.
+    let Some(slot) = state.runs.begin_turn() else {
+        return runs::limited(state.runs.limit());
+    };
     let Ok(body) = serde_json::from_slice::<Value>(&body) else {
         return chat_request_error(ChatRequestError::openai(
             "Invalid JSON in request body",
@@ -378,6 +383,7 @@ async fn chat_completions(
                     completion_id,
                     approval_events,
                     guard,
+                    slot,
                 );
                 echo_session_key(&mut response, session_key);
                 response
@@ -393,6 +399,7 @@ async fn chat_completions(
     let reviews = Arc::clone(&state.reviews);
     let owned_turn = turn.clone();
     let compute = async move {
+        let _slot = slot;
         let (session_id, answer, usage) =
             run_gateway_turn(&root, &processes, &reviews, &owned_turn, session_id).await?;
         Ok(CompletedTurn {
@@ -1392,6 +1399,7 @@ fn stream_gateway_turn(
     completion_id: String,
     approval_events: mpsc::UnboundedReceiver<Value>,
     run: RunGuard,
+    slot: runs::TurnSlot,
 ) -> Response {
     let session_id = prepared.session_id.clone();
     let calls = Arc::clone(&prepared.tools.calls);
@@ -1403,6 +1411,7 @@ fn stream_gateway_turn(
     let task_cancel = cancel.clone();
     let (sender, receiver) = mpsc::channel(16);
     let task = tokio::spawn(async move {
+        let _slot = slot;
         let result = run_turn(
             &mut prepared.session,
             &mut prepared.model,

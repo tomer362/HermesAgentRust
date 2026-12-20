@@ -7,6 +7,7 @@ mod cron_incidents;
 mod cron_notepad;
 mod delivery_ledger;
 mod insights;
+mod prompt_refresh;
 mod run_idempotency;
 mod session_search;
 mod store_health;
@@ -27,8 +28,19 @@ pub use delivery_ledger::{
     ABANDONED_RETENTION_SECONDS, DeliveryLedgerRecord, DeliveryState, MAX_ATTEMPTS,
     STALE_AFTER_SECONDS, SqliteDeliveryLedger,
 };
-pub use insights::{InsightsModel, InsightsReport, InsightsSession, insights_report};
-pub use run_idempotency::{Lookup, RETENTION_SECONDS, Reservation, RunRecord, SqliteRunStore};
+pub use insights::{
+    InsightsActivity, InsightsModel, InsightsOverview, InsightsPlatform, InsightsReport,
+    InsightsSkill, InsightsSkills, InsightsTool, InsightsTopSession, day_label,
+    format_duration_compact, insights_report, thousands,
+};
+pub use prompt_refresh::{
+    applied_prompt_epoch, compression_tip, count_sessions_with_stored_prompt, prompt_refresh_epoch,
+    request_prompt_refresh, stamp_prompt_epoch,
+};
+pub use run_idempotency::{
+    ACKNOWLEDGED_RETENTION_SECONDS, FindOrClose, Lookup, MAX_STATUS_GRANT_TTL_SECONDS,
+    RETENTION_SECONDS, Reservation, RunRecord, SqliteRunStore,
+};
 pub use session_search::{SessionSearchHit, search_sessions};
 pub use store_health::{
     RecoveryInspection, fts_storage_compact, inspect_session_database, session_store_health,

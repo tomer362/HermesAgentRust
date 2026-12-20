@@ -362,7 +362,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn render(data: &mut Value, format: &str, redact: bool) -> Result<String> {
+pub(crate) fn render(data: &mut Value, format: &str, redact: bool) -> Result<String> {
     if redact {
         redact_value(data);
     }
@@ -378,7 +378,7 @@ fn redact_text(text: &str) -> String {
     hermes_tools::redact::redact_sensitive_text(text, true)
 }
 
-fn redact_value(value: &mut Value) {
+pub(crate) fn redact_value(value: &mut Value) {
     match value {
         Value::String(text) => {
             *text = redact_text(text);
@@ -520,6 +520,22 @@ fn escape_html(input: &str) -> String {
             _ => c.to_string(),
         })
         .collect()
+}
+
+/// Markdown prompt-only view: one section per user prompt.
+pub(crate) fn render_prompts_markdown(id: &str, prompts: &[String]) -> String {
+    let mut out = format!("# User prompts for session {id}\n\n");
+    if prompts.is_empty() {
+        out.push_str("_No user prompts found._\n");
+        return out;
+    }
+    for (index, prompt) in prompts.iter().enumerate() {
+        out.push_str(&format!(
+            "## {}. timestamp unavailable\n\n{prompt}\n\n",
+            index + 1
+        ));
+    }
+    out.trim_end().to_owned() + "\n"
 }
 
 #[cfg(test)]
