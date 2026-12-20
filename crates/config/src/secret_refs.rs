@@ -167,7 +167,7 @@ pub fn is_env_reference(value: &Value) -> bool {
     !inner.is_empty() && !inner.contains('}')
 }
 
-fn greedy_literal<'a>(object: &'a Map<String, Value>, parts: &[String]) -> Option<(String, usize)> {
+fn greedy_literal(object: &Map<String, Value>, parts: &[String]) -> Option<(String, usize)> {
     for consumed in (1..=parts.len()).rev() {
         let candidate = parts[..consumed].join(".");
         if object.contains_key(&candidate) {

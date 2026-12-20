@@ -171,22 +171,22 @@ fn is_truthy(value: &Value) -> bool {
 
 fn canonicalize_config(config: &mut Value) {
     // Legacy root `max_turns` moves under `agent` unless `agent.max_turns` is already set.
-    if let Some(Value::Object(map)) = Some(&mut *config) {
-        if let Some(legacy) = map.remove("max_turns") {
-            let agent = map
-                .entry("agent".to_owned())
-                .or_insert_with(|| Value::Object(Map::new()));
-            match agent {
-                Value::Object(agent) => {
-                    agent.entry("max_turns".to_owned()).or_insert(legacy);
-                }
-                Value::Null => {
-                    let mut agent_map = Map::new();
-                    agent_map.insert("max_turns".to_owned(), legacy);
-                    *agent = Value::Object(agent_map);
-                }
-                _ => {}
+    if let Some(Value::Object(map)) = Some(&mut *config)
+        && let Some(legacy) = map.remove("max_turns")
+    {
+        let agent = map
+            .entry("agent".to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        match agent {
+            Value::Object(agent) => {
+                agent.entry("max_turns".to_owned()).or_insert(legacy);
             }
+            Value::Null => {
+                let mut agent_map = Map::new();
+                agent_map.insert("max_turns".to_owned(), legacy);
+                *agent = Value::Object(agent_map);
+            }
+            _ => {}
         }
     }
     normalize_root_model_keys(config);
