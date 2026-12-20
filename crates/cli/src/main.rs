@@ -140,6 +140,33 @@ enum Action {
     },
     /// Serve the API server and configured messaging platforms (Telegram).
     Gateway,
+    /// Deprecated login command (use auth/model/setup).
+    Login {
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        portal_url: Option<String>,
+        #[arg(long)]
+        inference_url: Option<String>,
+        #[arg(long)]
+        client_id: Option<String>,
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        no_browser: bool,
+        #[arg(long, default_value_t = 15.0)]
+        timeout: f64,
+        #[arg(long)]
+        ca_bundle: Option<String>,
+        #[arg(long)]
+        insecure: bool,
+    },
+    /// Clear authentication for an inference provider.
+    Logout {
+        /// Provider to log out from (default: the active provider).
+        #[arg(long)]
+        provider: Option<String>,
+    },
     /// Manage pooled provider credentials.
     Auth {
         #[command(subcommand)]
@@ -1345,9 +1372,14 @@ async fn run() -> Result<()> {
             let profile_name = gateway::selected_profile_name(&profile_root);
             hermes_gateway::serve::run(profile_name.as_deref(), profile_root).await?;
         }
+        Action::Login { .. } => auth_cmd::login(),
+        Action::Logout { provider } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            auth_cmd::logout(&root, profiles.state_root(), provider.as_deref(), false)?;
+        }
         Action::Auth { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
-            auth_cmd::run(&root, action).await?;
+            auth_cmd::run(&root, profiles.state_root(), action).await?;
         }
         Action::Pairing { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
