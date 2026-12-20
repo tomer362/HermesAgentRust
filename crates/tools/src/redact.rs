@@ -6,9 +6,90 @@ use regex::Regex;
 mod provider_tokens;
 mod text;
 
-pub use text::redact_sensitive_text;
+pub use text::{redact_file_text, redact_sensitive_text};
 
 pub const PRIVATE_KEY_MARKER: &str = "[REDACTED PRIVATE KEY]";
+
+const SECRET_FILE_BASENAMES: &[&str] = &[
+    ".env",
+    ".env.local",
+    ".env.development",
+    ".env.production",
+    ".env.test",
+    ".env.staging",
+    ".envrc",
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".profile",
+    ".zshrc",
+    ".zprofile",
+    ".zlogin",
+    ".zshenv",
+    ".netrc",
+    "_netrc",
+    ".pgpass",
+    ".npmrc",
+    ".pypirc",
+    ".git-credentials",
+];
+
+/// Upstream `_is_secret_file_arg`: env files, shell rc files, credential-store
+/// basenames, `.aws/credentials|config`, and `config.yaml` under a Hermes home.
+pub fn is_secret_file_path(path: &str) -> bool {
+    let normalized = path.trim_matches(['"', '\'']).replace('\\', "/");
+    let parts: Vec<String> = normalized
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let Some(basename) = parts.last() else {
+        return false;
+    };
+    if SECRET_FILE_BASENAMES.contains(&basename.as_str()) {
+        return true;
+    }
+    let length = parts.len();
+    if length >= 2
+        && parts[length - 2] == ".aws"
+        && matches!(basename.as_str(), "credentials" | "config")
+    {
+        return true;
+    }
+    let config_copy = basename == "config.yaml"
+        || basename.starts_with("config.yaml.good.")
+        || basename.starts_with("config.yaml.corrupt.");
+    if !config_copy {
+        return false;
+    }
+    if parts[..length - 1].iter().any(|part| part == ".hermes") {
+        return true;
+    }
+    for variable in ["HERMES_HOME", "HOME", "USERPROFILE"] {
+        if let Ok(home) = std::env::var(variable) {
+            let home = home.replace('\\', "/").trim_end_matches('/').to_owned();
+            let home_lower = home.to_ascii_lowercase();
+            if !home_lower.is_empty()
+                && normalized
+                    .to_ascii_lowercase()
+                    .starts_with(&format!("{home_lower}/"))
+            {
+                let under_home = &normalized[home.len() + 1..];
+                let depth = under_home
+                    .split('/')
+                    .filter(|part| !part.is_empty())
+                    .count();
+                if depth == 1 {
+                    return true;
+                }
+                if parts.iter().any(|part| part == "hermes") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
 
 static KEY_DELIMITER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"-----(BEGIN|END)(?:[A-Z ]*PRIVATE KEY| PGP PRIVATE KEY BLOCK)-----")

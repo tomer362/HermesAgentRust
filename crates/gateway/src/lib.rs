@@ -20,4 +20,5 @@ pub mod serve;
 pub mod session_key;
 pub mod session_prompt;
 pub mod settings;
+pub mod slack;
 pub mod telegram;
