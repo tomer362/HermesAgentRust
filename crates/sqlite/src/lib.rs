@@ -11,6 +11,7 @@ mod prompt_refresh;
 mod run_idempotency;
 mod session_search;
 mod store_health;
+mod tool_pin;
 
 pub use approval::SqliteApprovalGrants;
 pub use cron_claims::{CronClaim, CronOutcome, SqliteCronClaims};
@@ -50,6 +51,7 @@ pub use session_search::{
 pub use store_health::{
     RecoveryInspection, fts_storage_compact, inspect_session_database, session_store_health,
 };
+pub use tool_pin::{stored_tool_pin, write_tool_pin};
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -114,6 +116,8 @@ pub struct SessionMetadata {
     pub model_config_json: Option<String>,
     /// The assembled system prompt Python persisted for the session.
     pub system_prompt: Option<String>,
+    /// Python's `tools[]` freeze pin text, retained as imported profile metadata.
+    pub tool_names: Option<String>,
     /// Native Python session archive state, retained as imported profile metadata.
     pub archived: bool,
     /// Whether native Python's idle sweep archived the session.
@@ -1326,7 +1330,7 @@ type ImportedSession = (
 );
 
 /// Columns added to `session_metadata` after the lineage slice: (name, SQL type).
-const EXTRA_METADATA_COLUMNS: [(&str, &str); 37] = [
+const EXTRA_METADATA_COLUMNS: [(&str, &str); 38] = [
     ("source", "TEXT"),
     ("title", "TEXT"),
     ("model", "TEXT"),
@@ -1359,6 +1363,7 @@ const EXTRA_METADATA_COLUMNS: [(&str, &str); 37] = [
     ("tool_call_count", "INTEGER"),
     ("memory_snapshot", "TEXT"),
     ("system_prompt", "TEXT"),
+    ("tool_names", "TEXT"),
     ("model_config", "TEXT"),
     ("archived", "INTEGER NOT NULL DEFAULT 0"),
     ("auto_archived", "INTEGER NOT NULL DEFAULT 0"),
@@ -1554,7 +1559,7 @@ enum SessionColumn {
 }
 
 /// Python `sessions` columns read for import, in selection order.
-const PYTHON_SESSION_COLUMNS: [(&str, SessionColumn); 36] = [
+const PYTHON_SESSION_COLUMNS: [(&str, SessionColumn); 37] = [
     ("source", SessionColumn::Text),
     ("parent_session_id", SessionColumn::Text),
     ("started_at", SessionColumn::Real),
@@ -1587,6 +1592,7 @@ const PYTHON_SESSION_COLUMNS: [(&str, SessionColumn); 36] = [
     ("display_name", SessionColumn::Text),
     ("origin_json", SessionColumn::Text),
     ("system_prompt", SessionColumn::Text),
+    ("tool_names", SessionColumn::Text),
     ("model_config", SessionColumn::JsonObject),
     ("archived", SessionColumn::Flag),
     ("auto_archived", SessionColumn::Flag),
@@ -1686,6 +1692,7 @@ fn python_session_metadata(
         display_name: text.remove("display_name"),
         origin_json: text.remove("origin_json"),
         system_prompt: text.remove("system_prompt"),
+        tool_names: text.remove("tool_names"),
         model_config_json: text.remove("model_config"),
         archived: flags.get("archived").copied().unwrap_or(false),
         auto_archived: flags.get("auto_archived").copied().unwrap_or(false),
@@ -2033,9 +2040,9 @@ fn import_python_sessions_impl(
              cost_status, cost_source, pricing_version, billing_provider, billing_base_url, \
              billing_mode, api_call_count, cwd, git_branch, git_repo_root, user_id, session_key, \
              chat_id, chat_type, thread_id, display_name, origin_json, message_count, \
-             tool_call_count, system_prompt, model_config, archived, auto_archived, pinned) \
+             tool_call_count, system_prompt, tool_names, model_config, archived, auto_archived, pinned) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39)",
+             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40)",
         )?;
         for (id, metadata, messages, _) in &sessions {
             let tool_calls: usize = messages
@@ -2081,6 +2088,7 @@ fn import_python_sessions_impl(
                 messages.len() as i64,
                 tool_calls as i64,
                 metadata.system_prompt.as_deref(),
+                metadata.tool_names.as_deref(),
                 metadata.model_config_json.as_deref(),
                 metadata.archived,
                 metadata.auto_archived,
@@ -2449,10 +2457,20 @@ fn metadata_row_state(connection: &Connection, id: &str) -> Result<MetadataRow, 
     }
     let bare = columns
         .iter()
-        .filter(|name| !matches!(name.as_str(), "session_id" | "system_prompt"))
-        .map(|name| {
-            let name = quote_identifier(name);
-            format!("({name} IS NULL OR {name} = 0)")
+        .filter(|name| !matches!(name.as_str(), "session_id" | "system_prompt" | "tool_names"))
+        .filter_map(|name| {
+            let quoted = quote_identifier(name);
+            if name == "model_config" {
+                // A freshly built session may stamp the refresh epoch before its metadata row is
+                // opened; that alone still leaves the row bare enough for a new-session open.
+                Some(format!(
+                    "({quoted} IS NULL OR (json_valid({quoted}) AND NOT EXISTS (SELECT 1 FROM json_each({quoted}) WHERE key != 'prompt_refresh_epoch')))"
+                ))
+            } else if name == "session_id" || name == "system_prompt" || name == "tool_names" {
+                None
+            } else {
+                Some(format!("({quoted} IS NULL OR {quoted} = 0)"))
+            }
         })
         .collect::<Vec<_>>()
         .join(" AND ");
@@ -2799,6 +2817,50 @@ pub async fn stored_system_prompt(
         Ok(stored.filter(|prompt| !prompt.is_empty()))
     })
     .await?
+}
+
+/// Replace a session's stored system prompt unconditionally (a stale-runtime rebuild), creating
+/// its bare metadata row when needed.
+pub async fn replace_stored_system_prompt(
+    root: PathBuf,
+    id: SessionId,
+    prompt: String,
+) -> Result<(), AdapterError> {
+    tokio::task::spawn_blocking(move || {
+        let (root, _) = prepare_profile_layout(&root)?;
+        let mut connection = connect(&root.join("sessions.sqlite3"))?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        initialize_session_schema(&transaction)?;
+        transaction.execute(
+            "INSERT INTO session_metadata(session_id) VALUES (?1) \
+             ON CONFLICT(session_id) DO NOTHING",
+            [id.as_str()],
+        )?;
+        transaction.execute(
+            "UPDATE session_metadata SET system_prompt = ?2 WHERE session_id = ?1",
+            params![id.as_str(), prompt],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    })
+    .await?
+}
+
+/// The persisted `tools[]` freeze pin for a session, or `None` when absent/unusable.
+pub async fn stored_session_tool_pin(
+    root: PathBuf,
+    id: SessionId,
+) -> Result<Option<serde_json::Value>, AdapterError> {
+    tokio::task::spawn_blocking(move || stored_tool_pin(&root, id.as_str())).await?
+}
+
+/// Persist a session's `tools[]` freeze pin.
+pub async fn pin_session_tool_pin(
+    root: PathBuf,
+    id: SessionId,
+    pin: serde_json::Value,
+) -> Result<(), AdapterError> {
+    tokio::task::spawn_blocking(move || write_tool_pin(&root, id.as_str(), &pin)).await?
 }
 
 /// Record an imported session's provenance and workspace: `source` and `cwd` on the metadata

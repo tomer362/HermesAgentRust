@@ -2,7 +2,7 @@
 //!
 //! Ports `hermes_cli/sessions_cmd.py::_cmd_refresh_prompts`: records a refresh epoch in the
 //! profile's store (profile-wide, or for one session resolved through its compression tip).
-//! Sessions adopt it on their next turn in `hermes_gateway::session_prompt::resolve`.
+//! Sessions adopt it on their next turn in `hermes_gateway::session_prompt::resolve*`.
 
 use std::path::Path;
 

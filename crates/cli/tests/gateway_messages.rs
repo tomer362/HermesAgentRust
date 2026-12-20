@@ -201,7 +201,7 @@ async fn multi_message_request_layers_system_and_stores_only_the_current_turn() 
     assert_eq!(
         requests[0]["messages"],
         json!([
-            {"role":"system","content":"Persona\n\nWhen you work out a non-trivial workflow, record it with skill_manage for future reuse.\n\nRule A\nRule B"},
+            {"role":"system","content":"Persona\n\nWhen you work out a non-trivial workflow, record it with skill_manage for future reuse.\n\nModel: profile-model\nPlatform: api_server\n\nRule A\nRule B"},
             {"role":"user","content":"first\nmore"},
             {"role":"assistant","content":"earlier"},
             {"role":"user","content":"second"},
@@ -210,7 +210,7 @@ async fn multi_message_request_layers_system_and_stores_only_the_current_turn() 
     assert_eq!(
         requests[1]["messages"],
         json!([
-            {"role":"system","content":"Persona\n\nWhen you work out a non-trivial workflow, record it with skill_manage for future reuse.\n\nRule C"},
+            {"role":"system","content":"Persona\n\nWhen you work out a non-trivial workflow, record it with skill_manage for future reuse.\n\nModel: profile-model\nPlatform: api_server\n\nRule C"},
             {"role":"user","content":"second"},
             {"role":"assistant","content":"Answer"},
             {"role":"user","content":"third"},
@@ -219,7 +219,7 @@ async fn multi_message_request_layers_system_and_stores_only_the_current_turn() 
     assert_eq!(
         requests[2]["messages"],
         json!([
-            {"role":"system","content":"Persona\n\nWhen you work out a non-trivial workflow, record it with skill_manage for future reuse."},
+            {"role":"system","content":"Persona\n\nWhen you work out a non-trivial workflow, record it with skill_manage for future reuse.\n\nModel: profile-model\nPlatform: api_server"},
             {"role":"user","content":"q"},
             {"role":"user","content":"tail"},
         ])
