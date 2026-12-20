@@ -218,9 +218,9 @@ impl ProfileEnv {
                     continue;
                 }
                 let value = clean(&name, value.clone());
-                if layer.override_layer {
-                    current.insert(name, value);
-                } else if !current.contains_key(&name) && process(&name).is_none() {
+                if layer.override_layer
+                    || (!current.contains_key(&name) && process(&name).is_none())
+                {
                     current.insert(name, value);
                 }
             }
