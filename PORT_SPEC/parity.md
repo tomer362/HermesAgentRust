@@ -1788,9 +1788,9 @@ note, API-key presence for the upstream catalog (optionally redacted prefixes wi
 counts, skill counts and non-default config overrides. Evidence:
 `dump_cli::{dump_reports_the_supported_setup_fields_without_secrets,
 show_keys_masks_credentials}` and `dump_cmd` unit tests. Upstream source:
-`hermes_cli/dump.py::run_dump` at the pinned commit. Open gaps: gateway process status, git
-provenance, credential-pool key detection, shell-versus-`.env` key warnings, Python/openai
-SDK versions, platform/plugin discovery and redacted fallback-provider projections.
+`hermes_cli/dump.py::run_dump` at the pinned commit. Gateway state comes from the
+fingerprinted pid file, then a port probe. Open gaps: git provenance, Python/openai SDK
+versions, plugin versions/sources and redacted fallback-provider projections.
 
 ## Shell completion
 
@@ -2588,7 +2588,10 @@ files over 1 MiB, level/session/`--since`/component filters, unstamped continuat
 inheriting the record verdict above them, and a live `--follow` loop. Evidence:
 `logs_cli::{list_reports_log_files_with_sizes,tail_prints_the_last_lines_and_a_header,
 level_session_and_component_filters_keep_continuations,since_shows_only_recent_records,
-unknown_names_and_missing_files_fail_with_actionable_text}`.
+unknown_names_and_missing_files_fail_with_actionable_text}`. Chat/cron turns append `agent.log`
+with size-based rotation from `logging.max_size_mb`/`logging.backup_count`
+(`logs_cmd::tests::{appended_lines_use_the_upstream_format_and_are_redacted,appends_rotate_when_the_size_limit_is_crossed,zero_backups_truncate_the_current_log}`);
+the gateway.log writer and age retention remain open.
 
 Open gaps: the Rust port does not write these logs yet; the root-home `update`/`handoff` logs
 are read from the selected profile rather than the default root; canonical logger-name mapping
@@ -2645,9 +2648,11 @@ counts/size; `--deep` implies `--full` and reports that probes are not ported. E
 `status_cli::{summary_reports_model_providers_platforms_and_jobs,
 full_report_adds_environment_terminal_keys_and_sessions,deep_marks_the_unported_probes}`.
 
-Open gaps: gateway process liveness and pid state, auth-provider/OAuth sections, the Nous tool
-gateway, apikey-provider detail rows, platform connection probes, the footer, config drift and
-deep connectivity probes.
+Gateway liveness uses the fingerprinted pid file (`hermes_config::gateway_pid`), model providers
+are real providers (not key labels), `TERMINAL_ENV` overrides the backend, and an engaged ESTOP
+prints its banner (`status_cli::status_shows_estop_and_terminal_env_override`). Open gaps: the
+Nous tool gateway, apikey-provider detail rows, platform connection probes, the footer, config
+drift and deep connectivity probes.
 
 ## Backup snapshot
 
@@ -2999,6 +3004,84 @@ Source: `agent/credential_pool.py`, `agent/credential_pool_selection.py`,
 - Record format, bare-int parsing, `O_EXCL` create and the "both start times known and differ" conflict rule follow `gateway/status.py` (`_build_pid_record`, `write_pid_file`, `_start_times_conflict`, `_read_json_file`).
 - Deviation: the conflict rule tolerates the 2 s drift of `START_TIME_DRIFT_TOLERANCE` (`status.py:452-463`) instead of exact equality, so a macOS boot-time adjustment cannot make a live gateway look dead; a recycled pid is never that close.
 - Deviation: on macOS/BSD the start time (centiseconds of `ps -o lstart=`, C locale) and zombie state come from `ps`, because the workspace forbids `unsafe_code` and so `proc_pidinfo`/`sysctl` FFI. Liveness uses `kill(pid, 0)` via rustix with `EPERM` counted as alive. Windows records no start time.
+
+## Sessions command surface
+
+Rust: `crates/cli/src/sessions_cmd.rs`, `sessions_export.rs`, `sessions_filters.rs`, `qmd_export.rs`,
+`trace_export.rs`, `sessions_import.rs`, `sessions_retitle.rs`, `sessions_repair_prompts.rs`.
+Upstream: `hermes_cli/sessions_cmd.py`, `session_filters.py`, `session_export_md.py`,
+`subcommands/sessions.py`.
+
+- Not-found text, confirmation wording (`Cancelled.`; no-answer stdin exits 1 and names `--yes`),
+  rename/pin/delete messages and the pinned table follow `_not_found`, `_confirm_or_exit_code`,
+  `_cmd_rename`, `_cmd_pin`, `_cmd_pinned` (sessions_cmd.py:74, 55, 928, 949, 967).
+- `archive`/`prune`/`export` share one filter set (`--older-than`, `--newer-than`, `--before`,
+  `--after`, `--source`, `--title`, ... `--max-tool-calls`, `--dry-run`, `--yes`) with duration
+  parsing and window validation from `session_filters.py`. Bare `prune` defaults to 90 days; any
+  filter suppresses it. `archive` refuses to run without a filter. `--newer-than` bounds last
+  activity, `--before`/`--after` bound start time in every command.
+- Bulk archive/prune/pinned/export read every session the store lists (no 200-row cap).
+- `export` md and qmd share one renderer (frontmatter, `## Export verification`, SHA256 over the
+  body with the digest line set to `pending`), write `<id>-<title-slug>.<fmt>` plus a
+  `manifest.jsonl` entry, and refuse to overwrite without `--force`. The id is made path-safe.
+- `retitle-skills` considers only each session's first non-rewound user row.
+- Gaps: ended-only prune/archive selection (the Rust runtime records no `ended_at`),
+  compression-lineage exports, Hugging Face trace upload, multi-session themed HTML,
+  `repair-routing`, `repair-profiles`, `discard`, `adopt`, `browse`, gateway-owner prune.
+## Diagnostics commands
+
+Rust: `crates/cli/src/{doctor_cmd,doctor_live,debug_cmd,gateway_status,monitoring_cmd,
+prompt_size,refresh_prompts}.rs`, `crates/sqlite/src/prompt_refresh.rs`,
+`crates/gateway/src/session_prompt.rs`. Upstream pinned at `403e21026342e4fb5856fee10926213e10b9e678`.
+
+- `hermes doctor [--fix] [--live] [--ack ID]` (`hermes_cli/subcommands/doctor.py:9-20`,
+  `doctor.py:134-198` `_ack_advisory`/`_print_summary`/`run_doctor`, `DOCTOR_CHECKS` at
+  `doctor.py:117-149`): config/.env/terminal/directory/state/skills/profile/key/auth checks, model,
+  provider and auxiliary credential validation (a missing key is a failure), `--fix` migrations,
+  seeding and scalar `model:` coercion, unknown-advisory exit 2, summary wording and exit 1 on any
+  issue. Security Advisories (`doctor_platform.py:407-424`): the catalog lists PyPI packages, which
+  a Rust binary cannot have installed, so the row always reads "No active security advisories".
+  Auth rows follow `doctor.py:69-91` (`Nous Portal auth`, `OpenAI Codex auth`, `MiniMax OAuth`,
+  `xAI OAuth`, the codex-CLI hint). Gateway supervision (`doctor_platform.py:273-299`): the systemd
+  linger check runs when a `hermes-gateway*.service` user unit exists; s6 and Windows autostart
+  have no Rust service to check. Evidence: `doctor_cli::*` including
+  `validates_model_provider_credentials_and_coerces_scalar_model` and
+  `doctor_reports_advisories_and_oauth_logins`.
+- `doctor --live` (`doctor_live.py:119-176`): Firecrawl/FAL keyed metadata probes, MCP
+  `initialize`+`tools/list` (stdio and HTTP), TTS/STT provider probes, `doctor.live_probe_timeout`,
+  failed probes become issues. Probe URLs can be overridden with `HERMES_DOCTOR_LIVE_<NAME>_URL`;
+  the browser probe reports "not configured" (no Chromium launcher in the port). Evidence:
+  `doctor_cli::live_probes_report_each_backend_and_fail_on_bad_credentials`.
+- `hermes debug [share|delete]` (`debug.py:508-705`, `debug_summary.py:collect_public_summary`,
+  `diagnostics_upload.py`): `share --local` prints the redacted bundle; `share` prints the privacy
+  notice, requires `--yes` without a TTY (exit 1), uploads the allowlisted public summary to
+  paste.rs with the dpaste.com fallback (`--expire`), records `pastes/pending.json` and sweeps
+  expired pastes on every `debug` call (`debug.py:73-120`); `share --nous` mints an upload URL and
+  PUTs a gzip envelope (`hermes-debug-share/1`); `delete` removes paste.rs pastes and explains dpaste
+  and foreign URLs. Endpoints are overridable with `HERMES_DEBUG_PASTE_RS_URL`,
+  `HERMES_DEBUG_DPASTE_URL` and upstream's `HERMES_DIAGNOSTICS_BASE_URL`. Differences: logger and
+  exception labels in the summary use a fixed root/builtin allowlist instead of on-disk Python
+  module checks; the gzip is stored-block deflate (no compression crate); `pending.json` is
+  rewritten atomically without a cross-process lock. Evidence: `debug_cli::*` against a loopback
+  server.
+- `hermes gateway status [--deep] [-l/--full]` (`gateway.py:5474-5560`, `3810-3815`): upstream's
+  no-service wording, pid-file liveness with a start-time fingerprint (a reused pid is refused),
+  `--deep` appends the recent gateway log lines (analog of the journal tail). `gateway
+  start/restart/stop` and the pid file written by `serve::run` (removed only when it is this
+  process's own record). Evidence: `gateway_status::*`.
+- `hermes monitoring status` (`main_agent_cmds.py:144-179`): config posture only. Upstream's
+  command path never exports; the OTLP exporter lives in the gateway (`agent/monitoring/
+  otlp_exporter.py`) and is not ported, so the SDK row reads "not installed".
+- `hermes prompt-size [--platform] [--json]` (`subcommands/prompt_size.py`): honors the platform's
+  toolsets. Evidence: `prompt_size::platform_flag_resolves_that_platforms_toolsets`.
+- `hermes sessions refresh-prompts [--session] [--json]` (`sessions_cmd.py:1392-1426`,
+  `_store/prompt_refresh.py:15-45`, `agent/prompt_refresh.py:54-70`, `conversation_loop.py:889-894`):
+  records an epoch in `state_meta` (profile-wide or per session, resolved through the compression
+  tip, `compression.py:720`), so it survives restarts; the next turn rebuilds the stored prompt once
+  and stamps `model_config.prompt_refresh_epoch`. Evidence:
+  `refresh_prompts::{refresh_records_an_epoch_and_keeps_stored_prompts,
+  one_session_refresh_resolves_through_the_compression_tip,
+  a_session_rebuilds_its_prompt_once_after_a_request_and_across_restarts}`.
 
 ## Approvals suggest/test, hooks, webhook and MCP add/remove
 
