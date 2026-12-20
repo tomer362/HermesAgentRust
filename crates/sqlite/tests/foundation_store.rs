@@ -155,7 +155,7 @@ fn a_null_source_counts_as_cli_in_stats_list_and_insights() {
     let stats = session_stats(&root).unwrap();
     assert_eq!(stats.sources, vec![("cli".to_owned(), 30)]);
     let report = insights_report(&root, 36_500, Some("cli")).unwrap();
-    assert_eq!(report.sessions, 30);
+    assert_eq!(report.overview.total_sessions, 30);
 }
 
 #[tokio::test]
