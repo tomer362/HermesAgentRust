@@ -32,7 +32,7 @@ pub struct Responses {
     endpoint: Url,
     pub(super) model: String,
     key: Option<String>,
-    tools: Vec<Value>,
+    pub(super) tools: Vec<Value>,
     stream: bool,
     pub(super) system_prompt: Option<String>,
     base_url: String,

@@ -370,7 +370,7 @@ async fn a_run_streams_its_events_and_settles_to_a_pollable_record() {
     assert_eq!(
         requests[0]["messages"],
         json!([
-            {"role": "system", "content": "When you work out a non-trivial workflow, record it with skill_manage for future reuse.\n\nBe brief"},
+            {"role": "system", "content": "When you work out a non-trivial workflow, record it with skill_manage for future reuse.\n\nModel: profile-model\nPlatform: api_server\n\nBe brief"},
             {"role": "user", "content": "earlier"},
             {"role": "user", "content": "Say hi"}
         ])
@@ -1038,12 +1038,12 @@ async fn a_named_run_session_reuses_its_stored_system_prompt() {
     let system = |index: usize| requests[index]["messages"][0]["content"].as_str().unwrap();
     assert_eq!(
         system(0),
-        "Original persona\n\nWhen you work out a non-trivial workflow, record it with skill_manage for future reuse.\n\nFirst ask"
+        "Original persona\n\nWhen you work out a non-trivial workflow, record it with skill_manage for future reuse.\n\nModel: profile-model\nPlatform: api_server\n\nFirst ask"
     );
     // The persona is the stored one; only the request-level text follows it afresh.
     assert_eq!(
         system(1),
-        "Original persona\n\nWhen you work out a non-trivial workflow, record it with skill_manage for future reuse.\n\nSecond ask"
+        "Original persona\n\nWhen you work out a non-trivial workflow, record it with skill_manage for future reuse.\n\nModel: profile-model\nPlatform: api_server\n\nSecond ask"
     );
 }
 

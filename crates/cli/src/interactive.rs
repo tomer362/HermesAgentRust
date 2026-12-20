@@ -29,7 +29,7 @@ use hermes_sqlite::{
 use tokio::sync::{Mutex, mpsc};
 
 use hermes_providers::ChatModel;
-use hermes_tools::Tools;
+use hermes_tools::{PromptIdentity, Tools};
 
 /// Human waits do not count against the turn deadline upstream; this port has no
 /// pause for them, so an interactive turn gets a deadline no approval can reach.
@@ -877,20 +877,34 @@ impl Repl {
             .await
             .map_err(anyhow::Error::from_boxed)
             .context("open session")?;
-        let previous =
-            hermes_sqlite::stored_system_prompt(self.root.clone(), self.session.id().clone())
-                .await
-                .map_err(anyhow::Error::from_boxed)
-                .context("read stored session system prompt")?;
-        if let Some(fresh) = self.tools.inner.rebuilt_system_prompt() {
-            hermes_sqlite::pin_system_prompt(self.root.clone(), id.clone(), fresh.clone())
-                .await
-                .map_err(anyhow::Error::from_boxed)
-                .context("persist session system prompt")?;
-            if let Some(previous) = previous {
-                self.model.replace_system_prompt(&previous, &fresh);
+        let identity = self.prompt_identity();
+        self.tools.inner.clear_frozen_memory();
+        let soul = crate::profiles::read_soul(&self.root)?;
+        let fresh = crate::session_prompt::resolve_with_identity(
+            &self.root,
+            &id,
+            &mut self.tools.inner,
+            soul,
+            &identity,
+        )
+        .await?;
+        let previous = self.model.system_prompt().map(str::to_owned);
+        match fresh {
+            Some(fresh) => match previous {
+                Some(previous) if previous != fresh => {
+                    self.model.replace_system_prompt(&previous, &fresh);
+                }
+                Some(_) => {}
+                None => self.model.set_system_prompt(Some(fresh)),
+            },
+            None => {
+                if previous.is_some() {
+                    self.model.set_system_prompt(None);
+                }
             }
         }
+        self.model
+            .set_tool_definitions(self.tools.inner.definitions()?);
         self.tools.session_yolo.store(false, Ordering::Relaxed);
         self.tools.approvals =
             SessionApprovals::with_shared_grants(id, self.timeout, Arc::clone(&self.grants) as _);
@@ -1152,11 +1166,13 @@ impl Repl {
         let previous_memory = self.tools.inner.frozen_memory_snapshot();
         let target_static = self.tools.inner.static_system_prefix(soul.as_deref());
         self.tools.inner.clear_frozen_memory();
-        let target_prompt = match crate::session_prompt::resolve(
+        let identity = self.prompt_identity();
+        let target_prompt = match crate::session_prompt::resolve_with_identity(
             &self.root,
             &id,
             &mut self.tools.inner,
             soul,
+            &identity,
         )
         .await
         {
@@ -1196,6 +1212,8 @@ impl Repl {
         self.model.set_system_prompt(target_prompt.clone());
         self.model
             .set_cache_boundaries(target_static, target_prompt);
+        self.model
+            .set_tool_definitions(self.tools.inner.definitions()?);
         if self.model.cache_tier_adaptive() {
             self.model
                 .set_cache_ttl(hermes_config::model::CacheTtl::FiveMinutes);
@@ -2354,6 +2372,11 @@ impl Repl {
             self.review_restore = None;
         }
         self.provider = provider_name.clone();
+        self.tools.inner.set_prompt_identity(PromptIdentity::new(
+            Some(target.clone()),
+            provider_name.clone(),
+            "cli",
+        ));
 
         let label = provider_name
             .clone()
@@ -2487,6 +2510,40 @@ impl Repl {
         if let Some(reasoning) = self.reasoning_restore.take() {
             self.model.set_reasoning(reasoning);
         }
+        self.tools.inner.set_prompt_identity(self.prompt_identity());
+    }
+
+    fn prompt_identity(&self) -> PromptIdentity {
+        PromptIdentity::new(
+            self.model.name().map(str::to_owned),
+            self.provider.clone(),
+            "cli",
+        )
+    }
+
+    /// Adopt an operator prompt-refresh request recorded after this warm session's prompt was
+    /// built, as upstream `refresh_warm_prompt` does for a warm agent.
+    async fn refresh_prompt_if_requested(&mut self) -> Result<()> {
+        let identity = self.prompt_identity();
+        self.tools.inner.set_prompt_identity(identity);
+        let soul = crate::profiles::read_soul(&self.root)?;
+        if let Some(fresh) = crate::session_prompt::apply_refresh_epoch(
+            &self.root,
+            self.session.id(),
+            &self.tools.inner,
+            soul,
+        )
+        .await?
+        {
+            match self.model.system_prompt().map(str::to_owned) {
+                Some(previous) if previous != fresh => {
+                    self.model.replace_system_prompt(&previous, &fresh);
+                }
+                None => self.model.set_system_prompt(Some(fresh)),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// Rough tokens in the frozen prompt, tool schemas and transcript.
@@ -3136,6 +3193,9 @@ pub async fn run(setup: Setup) -> Result<()> {
             }
         }
         let text = resend.as_deref().unwrap_or(text);
+        if let Err(error) = repl.refresh_prompt_if_requested().await {
+            eprintln!("Error: {error:#}");
+        }
         repl.model.set_api_note(repl.pending_note.take());
         repl.agent_started = true;
         repl.upgrade_cache_tier_if_paused();

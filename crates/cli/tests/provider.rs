@@ -435,10 +435,12 @@ fn anthropic_messages_replays_parallel_tool_results_in_one_user_message() {
             } else {
                 assert_eq!(messages.len(), 3);
                 assert_eq!(messages[1]["content"][0]["id"], "toolu_first");
-                // Claude on a non-Anthropic host takes the system-and-3 layout: the last four
-                // history messages (user, tool-calling turn, two tool results) carry markers.
+                // The persisted runtime identity gives Anthropic a system block, so the system
+                // consumes one of the four breakpoints and the last three history messages
+                // carry the rest.
                 let marker = json!({"type":"ephemeral"});
-                assert_eq!(messages[0]["content"][0]["cache_control"], marker);
+                assert_eq!(request["system"][0]["cache_control"], marker);
+                assert!(messages[0]["content"][0].get("cache_control").is_none());
                 assert_eq!(messages[1]["content"][1]["cache_control"], marker);
                 assert_eq!(messages[2], json!({"role":"user","content":[
                     {"type":"tool_result","tool_use_id":"toolu_first","content":"a","cache_control":marker},
@@ -1079,7 +1081,11 @@ fn custom_provider_ignores_ambient_openai_key() {
                 .iter()
                 .all(|line| !line.to_ascii_lowercase().starts_with("authorization:"))
         );
-        assert_eq!(request["messages"][0]["content"], "Hi");
+        assert_eq!(
+            request["messages"][0]["content"],
+            "Model: test\nPlatform: cli"
+        );
+        assert_eq!(request["messages"][1]["content"], "Hi");
         assert_eq!(request["stream"], false);
         assert!(request.get("tools").is_none());
         let body = r#"{"choices":[{"finish_reason":"STOP","message":{"role":"assistant","content":"Hello","tool_calls":null}}]}"#;
@@ -1236,16 +1242,17 @@ fn streamed_tool_fragments_replay_in_call_index_order() {
                 ]
             } else {
                 let messages = request["messages"].as_array().unwrap();
-                assert_eq!(messages.len(), 4);
-                assert_eq!(messages[1]["content"], "Checking twice.");
-                assert_eq!(messages[1]["tool_calls"][0]["id"], "first");
-                assert_eq!(messages[1]["tool_calls"][1]["id"], "second");
+                assert_eq!(messages.len(), 5);
+                assert_eq!(messages[0]["role"], "system");
+                assert_eq!(messages[2]["content"], "Checking twice.");
+                assert_eq!(messages[2]["tool_calls"][0]["id"], "first");
+                assert_eq!(messages[2]["tool_calls"][1]["id"], "second");
                 assert_eq!(
-                    messages[2],
+                    messages[3],
                     json!({"role":"tool","tool_call_id":"first","content":"a"})
                 );
                 assert_eq!(
-                    messages[3],
+                    messages[4],
                     json!({"role":"tool","tool_call_id":"second","content":"b"})
                 );
                 vec![
@@ -1319,15 +1326,17 @@ fn provider_advertises_and_invokes_only_the_selected_native_toolset() {
                 serde_json::json!([{"type": "function", "function": schema}])
             );
             if step == 1 {
-                assert_eq!(request["messages"][1]["content"], "I will check the list.");
-                let blocked = &request["messages"][2];
+                assert_eq!(request["messages"][0]["role"], "system");
+                assert_eq!(request["messages"][1]["content"], "List tasks");
+                assert_eq!(request["messages"][2]["content"], "I will check the list.");
+                let blocked = &request["messages"][3];
                 assert_eq!(blocked["role"], "tool");
                 assert_eq!(blocked["tool_call_id"], "out-of-scope");
                 let refusal: serde_json::Value =
                     serde_json::from_str(blocked["content"].as_str().unwrap()).unwrap();
                 assert!(refusal["error"].as_str().unwrap().contains("fixture_echo"));
 
-                let result = &request["messages"][3];
+                let result = &request["messages"][4];
                 assert_eq!(result["role"], "tool");
                 assert_eq!(result["tool_call_id"], "todo-1");
                 let content: serde_json::Value =

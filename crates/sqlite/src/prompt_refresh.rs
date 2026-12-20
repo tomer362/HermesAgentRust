@@ -4,10 +4,10 @@
 //! epoch kept in `state_meta` (`prompt_refresh.epoch` profile-wide, or
 //! `prompt_refresh.epoch:<session>`), so it survives restarts. A session adopts it on its next
 //! turn: its stored prompt is rebuilt once and the epoch is stamped in `model_config`
-//! (`prompt_refresh_epoch`, as in `agent/prompt_refresh.py`).  `compression_tip` mirrors
+//! (`prompt_refresh_epoch`, as in `agent/prompt_refresh.py`). `compression_tip` mirrors
 //! `get_compression_tip` for resolving a compressed conversation to the session it continues on.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use hermes_runtime::AdapterError;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
@@ -21,7 +21,7 @@ const SESSION_EPOCH_KEY: &str = "prompt_refresh_epoch";
 
 const STATE_META: &str = "CREATE TABLE IF NOT EXISTS state_meta (key TEXT PRIMARY KEY, value TEXT)";
 
-fn db(root: &Path) -> std::path::PathBuf {
+fn db(root: &Path) -> PathBuf {
     root.join("sessions.sqlite3")
 }
 
@@ -32,9 +32,11 @@ pub fn request_prompt_refresh(root: &Path, session_id: Option<&str>) -> Result<i
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     initialize_session_schema(&transaction)?;
     transaction.execute(STATE_META, [])?;
-    let newest: Option<i64> = transaction.query_row(
+    let mut statement = transaction.prepare(
         "SELECT MAX(CAST(value AS INTEGER)) FROM state_meta \
          WHERE key = ?1 OR substr(key, 1, ?2) = ?3",
+    )?;
+    let newest: Option<i64> = statement.query_row(
         params![
             PROFILE_KEY,
             SESSION_KEY_PREFIX.len() as i64,
@@ -42,6 +44,7 @@ pub fn request_prompt_refresh(root: &Path, session_id: Option<&str>) -> Result<i
         ],
         |row| row.get(0),
     )?;
+    drop(statement);
     let epoch = newest.unwrap_or(0) + 1;
     let key = match session_id {
         None => PROFILE_KEY.to_owned(),
@@ -86,14 +89,22 @@ pub fn applied_prompt_epoch(root: &Path, session_id: &str) -> Result<i64, Adapte
         return Ok(0);
     }
     let connection = connect_existing(&path)?;
+    let has_table: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+         WHERE type='table' AND name='session_metadata')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(0);
+    }
     let stored: Option<Option<String>> = connection
         .query_row(
             "SELECT model_config FROM session_metadata WHERE session_id = ?1",
             [session_id],
             |row| row.get(0),
         )
-        .optional()
-        .unwrap_or(None);
+        .optional()?;
     Ok(stored
         .flatten()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -102,7 +113,7 @@ pub fn applied_prompt_epoch(root: &Path, session_id: &str) -> Result<i64, Adapte
 }
 
 /// Record that the session's prompt satisfies `epoch`; with `prompt`, also replace the stored
-/// prompt (the one-time rebuild).  Both land in one transaction.
+/// prompt (the one-time rebuild). Both land in one transaction.
 pub fn stamp_prompt_epoch(
     root: &Path,
     session_id: &str,
@@ -149,21 +160,21 @@ pub fn count_sessions_with_stored_prompt(root: &Path) -> Result<u64, AdapterErro
     }
     let connection = connect_existing(&path)?;
     let has_table: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_metadata')",
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+         WHERE type='table' AND name='session_metadata')",
         [],
         |row| row.get(0),
     )?;
     if !has_table {
         return Ok(0);
     }
-    let count: i64 = connection
-        .query_row(
-            "SELECT COUNT(*) FROM session_metadata WHERE system_prompt IS NOT NULL",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap_or(0);
-    Ok(count as u64)
+    let count: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM session_metadata \
+         WHERE system_prompt IS NOT NULL AND TRIM(system_prompt) != ''",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(count.max(0) as u64)
 }
 
 /// Live tip of a compression chain (`get_compression_tip`); the input id when no continuation
@@ -174,6 +185,15 @@ pub fn compression_tip(root: &Path, session_id: &str) -> Result<String, AdapterE
         return Ok(session_id.to_owned());
     }
     let connection = connect_existing(&path)?;
+    let has_table: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+         WHERE type='table' AND name='session_metadata')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(session_id.to_owned());
+    }
     let mut current = session_id.to_owned();
     let mut seen = std::collections::BTreeSet::from([current.clone()]);
     loop {
@@ -192,8 +212,7 @@ pub fn compression_tip(root: &Path, session_id: &str) -> Result<String, AdapterE
                 [&current],
                 |row| row.get(0),
             )
-            .optional()
-            .unwrap_or(None);
+            .optional()?;
         match next {
             Some(next) if seen.insert(next.clone()) => current = next,
             _ => return Ok(current),
