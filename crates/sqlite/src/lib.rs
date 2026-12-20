@@ -8,6 +8,7 @@ mod cron_notepad;
 mod delivery_ledger;
 mod insights;
 mod prompt_refresh;
+mod response_store;
 mod run_idempotency;
 mod session_search;
 mod store_health;
@@ -37,6 +38,7 @@ pub use prompt_refresh::{
     applied_prompt_epoch, compression_tip, count_sessions_with_stored_prompt, prompt_refresh_epoch,
     request_prompt_refresh, stamp_prompt_epoch,
 };
+pub use response_store::{IDENTITY_RETENTION_FACTOR, MAX_STORED_RESPONSES, SqliteResponseStore};
 pub use run_idempotency::{
     ACKNOWLEDGED_RETENTION_SECONDS, FindOrClose, Lookup, MAX_STATUS_GRANT_TTL_SECONDS,
     RETENTION_SECONDS, Reservation, RunRecord, SqliteRunStore,
