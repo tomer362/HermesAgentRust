@@ -337,7 +337,16 @@ pub fn sweep_failed_for_runtime(
     now: f64,
     profile: Option<&str>,
 ) -> Result<Vec<ClaimedObligation>, AdapterError> {
-    let owner = owner_stamp();
+    sweep_failed_for_runtime_with_owner(ledger, platform, now, profile, owner_stamp())
+}
+
+fn sweep_failed_for_runtime_with_owner(
+    ledger: &SqliteDeliveryLedger,
+    platform: &str,
+    now: f64,
+    profile: Option<&str>,
+    owner: OwnerStamp,
+) -> Result<Vec<ClaimedObligation>, AdapterError> {
     if owner.started_at.is_none() {
         return Ok(Vec::new());
     }
@@ -368,7 +377,14 @@ pub fn pending_retries(
     ledger: &SqliteDeliveryLedger,
     now: f64,
 ) -> Result<Vec<PendingRetry>, AdapterError> {
-    let owner = owner_stamp();
+    pending_retries_for(ledger, now, owner_stamp())
+}
+
+fn pending_retries_for(
+    ledger: &SqliteDeliveryLedger,
+    now: f64,
+    owner: OwnerStamp,
+) -> Result<Vec<PendingRetry>, AdapterError> {
     if owner.started_at.is_none() {
         return Ok(Vec::new());
     }
@@ -418,7 +434,16 @@ pub fn release_runtime_claim(
     error: &str,
     now: f64,
 ) -> Result<bool, AdapterError> {
-    let owner = owner_stamp();
+    release_runtime_claim_with_owner(ledger, obligation_id, error, now, owner_stamp())
+}
+
+fn release_runtime_claim_with_owner(
+    ledger: &SqliteDeliveryLedger,
+    obligation_id: &str,
+    error: &str,
+    now: f64,
+    owner: OwnerStamp,
+) -> Result<bool, AdapterError> {
     if owner.started_at.is_none() {
         return Ok(false);
     }
@@ -832,11 +857,12 @@ mod tests {
     fn runtime_sweep_and_pending_retries_follow_deadlines_and_profiles() {
         let temporary = tempfile::tempdir().unwrap();
         let ledger = SqliteDeliveryLedger::open(temporary.path().to_owned());
-        let now = owner_stamp();
-        assert!(
-            now.started_at.is_some(),
-            "process start time expected on this platform"
-        );
+        // Use an explicit stamp: Windows' process-start probe is unavailable in this port, and
+        // runtime recovery fails closed when the owner stamp has no start time.
+        let now = OwnerStamp {
+            pid: i64::from(std::process::id()),
+            started_at: Some(123_456),
+        };
 
         record_full(&ledger, "degraded", "telegram", None, now, "hello", 1000.0);
         ledger
@@ -864,7 +890,7 @@ mod tests {
             .unwrap();
 
         // Reconnect-only rows are never timer driven; other rows wait their tier/penalty.
-        let pending = pending_retries(&ledger, 1060.0).unwrap();
+        let pending = pending_retries_for(&ledger, 1060.0, now).unwrap();
         assert_eq!(
             pending,
             vec![PendingRetry {
@@ -874,7 +900,24 @@ mod tests {
             }]
         );
 
-        let claimed = sweep_failed_for_runtime(&ledger, "telegram", 1000.0, None).unwrap();
+        // A missing start-time stamp fails closed (matching Windows' unreadable probe).
+        let no_start = OwnerStamp {
+            pid: now.pid,
+            started_at: None,
+        };
+        assert!(
+            pending_retries_for(&ledger, 1060.0, no_start)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            sweep_failed_for_runtime_with_owner(&ledger, "telegram", 1000.0, None, no_start)
+                .unwrap()
+                .is_empty()
+        );
+
+        let claimed =
+            sweep_failed_for_runtime_with_owner(&ledger, "telegram", 1000.0, None, now).unwrap();
         assert_eq!(
             claimed
                 .iter()
@@ -887,11 +930,12 @@ mod tests {
 
         // Before its deadline the backoff/flood rows are left failed; after it, claimed.
         assert!(
-            sweep_failed_for_runtime(&ledger, "telegram", 1010.0, None)
+            sweep_failed_for_runtime_with_owner(&ledger, "telegram", 1010.0, None, now)
                 .unwrap()
                 .is_empty()
         );
-        let claimed = sweep_failed_for_runtime(&ledger, "telegram", 1031.0, None).unwrap();
+        let claimed =
+            sweep_failed_for_runtime_with_owner(&ledger, "telegram", 1031.0, None, now).unwrap();
         let by_id: BTreeMap<_, _> = claimed
             .iter()
             .map(|row| (row.obligation_id.as_str(), row))
@@ -909,14 +953,31 @@ mod tests {
 
         // The reviewer profile is scoped to its own bot identity.
         let claimed =
-            sweep_failed_for_runtime(&ledger, "telegram", 1000.0, Some("reviewer")).unwrap();
+            sweep_failed_for_runtime_with_owner(&ledger, "telegram", 1000.0, Some("reviewer"), now)
+                .unwrap();
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].obligation_id, "reviewer");
         assert_eq!(claimed[0].profile, "reviewer");
 
         // An unsent claim releases back to failed without spending the attempt.
-        let released =
-            release_runtime_claim(&ledger, "degraded", "send_path_degraded", 1020.0).unwrap();
+        assert!(
+            !release_runtime_claim_with_owner(
+                &ledger,
+                "degraded",
+                "send_path_degraded",
+                1020.0,
+                no_start
+            )
+            .unwrap()
+        );
+        let released = release_runtime_claim_with_owner(
+            &ledger,
+            "degraded",
+            "send_path_degraded",
+            1020.0,
+            now,
+        )
+        .unwrap();
         assert!(released);
         let row = ledger.get("degraded").unwrap().unwrap();
         assert_eq!(row.state, hermes_sqlite::DeliveryState::Failed);
