@@ -558,6 +558,47 @@ fn background_process_groups_are_killed_when_the_session_ends() {
 }
 
 #[test]
+fn pty_background_allocates_a_real_terminal_without_a_fallback_note() {
+    let fixture = Fixture::new("{}\n");
+    let marker = fixture.home.join("pty.marker");
+    let command = format!("test -t 0 && test -t 1 && tty > {}; exit", marker.display());
+    let wait = format!(
+        "i=0; while [ ! -s {m} ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done; [ -s {m} ]",
+        m = marker.display()
+    );
+    let results = fixture.run_calls(&[
+        (
+            "terminal",
+            json!({"command": command, "background": true, "pty": true}),
+        ),
+        ("terminal", json!({"command": wait, "timeout": 120})),
+    ]);
+    assert_eq!(results[0]["exit_code"], 0, "{results:?}");
+    assert!(results[0].get("pty_note").is_none(), "{}", results[0]);
+    assert_eq!(results[1]["exit_code"], 0, "{}", results[1]);
+    let tty = std::fs::read_to_string(&marker).unwrap();
+    assert!(tty.starts_with("/dev/"), "not a pty: {tty:?}");
+}
+
+#[test]
+fn pty_is_disabled_with_upstream_note_for_token_login_commands() {
+    let fixture = Fixture::new("{}\n");
+    let result = fixture.run(json!({
+        "command": "gh auth login --with-token",
+        "background": true,
+        "pty": true
+    }));
+    assert_eq!(result["exit_code"], 0, "{result}");
+    assert!(
+        result["pty_note"]
+            .as_str()
+            .unwrap()
+            .starts_with("PTY disabled for this command because it expects piped stdin/EOF"),
+        "{result}"
+    );
+}
+
+#[test]
 fn over_cap_foreground_timeouts_are_promoted_to_background() {
     let fixture = Fixture::new("{}\n");
     let result = fixture.run(json!({"command": "sleep 1", "timeout": 601}));

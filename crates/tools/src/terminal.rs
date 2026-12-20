@@ -3,8 +3,9 @@
 //! Ports the schema of upstream `tools/terminal_tool.py`, its foreground argument rules, the
 //! result envelope, head/tail truncation with redaction, and the approval flow of
 //! `approval/gate.py::check_all_command_guards`. Background processes live in `background`
-//! and are managed by the `process` module's `process_manage` tool. PTYs, persistent shell
-//! state and non-local backends are recorded as gaps in the parity ledger.
+//! and are managed by the `process` module's `process_manage` tool. Background `pty=true`
+//! allocates a real PTY on the local backend; persistent shell state and non-local backends are
+//! recorded as gaps in the parity ledger.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -616,6 +617,7 @@ impl Terminal {
             cwd,
             env: Vec::new(),
             timeout: request.timeout,
+            pty: false,
         };
         match backend.run(&spec).await {
             Ok(outcome) => finalize(&request.command, outcome, note),
@@ -633,8 +635,18 @@ const ASYNC_UNSUPPORTED_NOTE: &str = "notify_on_complete / watch_patterns are no
 
 const PROMOTED_NOTE_POLL_ONLY: &str = "Requested foreground timeout {requested}s exceeds the {cap}s cap, so this command was started as a tracked background process instead of being refused. Do NOT re-run it. This session cannot receive completion notifications, so poll it with process_manage(action=\"poll\", session_id=...) until it exits.";
 
-const PTY_UNSUPPORTED_NOTE: &str =
-    "pty=true is not supported by this port, so the process runs in pipe mode without stdin.";
+const PTY_DISABLED_REASON: &str = "PTY disabled for this command because it expects piped stdin/EOF (for example gh auth login --with-token). For local background processes, call process_manage(action='close') after writing so it receives EOF.";
+
+/// Upstream's `_command_requires_pipe_stdin`: `gh auth login --with-token` waits for EOF on
+/// piped stdin, which a PTY would keep open after `submit`.
+fn command_requires_pipe_stdin(command: &str) -> bool {
+    let normalized = command
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ");
+    normalized.starts_with("gh auth login") && normalized.contains("--with-token")
+}
 
 impl Terminal {
     /// `spawn_background_process`: start a tracked process and return its result. No
@@ -654,7 +666,12 @@ impl Terminal {
                 Some("error"),
             );
         }
-        let process = match self.registry.spawn(backend, command, cwd) {
+        let pty_disabled = options.pty && command_requires_pipe_stdin(command);
+        let effective_pty = options.pty && !pty_disabled;
+        let process = match self
+            .registry
+            .spawn_with_pty(backend, command, cwd, effective_pty)
+        {
             Ok(process) => process,
             Err(error) => {
                 return json!({
@@ -675,8 +692,8 @@ impl Terminal {
         if let Some(note) = approval {
             result["approval"] = json!(note);
         }
-        if options.pty {
-            result["pty_note"] = json!(PTY_UNSUPPORTED_NOTE);
+        if pty_disabled {
+            result["pty_note"] = json!(PTY_DISABLED_REASON);
         }
         if !options.notify && !options.patterns {
             result["hint"] = json!(SILENT_BACKGROUND_HINT);
@@ -860,6 +877,20 @@ fn finalize(command: &str, outcome: RawOutcome, approval: Option<String>) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pty_pipe_stdin_detection_matches_upstream() {
+        assert!(command_requires_pipe_stdin(
+            "gh auth login --hostname github.com --git-protocol https --with-token"
+        ));
+        assert!(command_requires_pipe_stdin(
+            "  GH auth   login --with-token"
+        ));
+        assert!(!command_requires_pipe_stdin("gh auth login --web"));
+        assert!(!command_requires_pipe_stdin(
+            "echo gh auth login --with-token"
+        ));
+    }
 
     #[test]
     fn schema_matches_upstream_shape() {
