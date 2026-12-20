@@ -9,12 +9,12 @@ pub use crate::profile_config::{
     CONFIG_MARKER, read_config, read_soul, set_approval_mode, set_config_value, unset_config_value,
 };
 
-const DEFAULT: &str = "default";
+pub(crate) const DEFAULT: &str = "default";
 const ACTIVE_MARKER: &str = "active_profile";
 
 pub struct Profiles {
-    root: PathBuf,
-    pinned: Option<String>,
+    pub(crate) root: PathBuf,
+    pub(crate) pinned: Option<String>,
 }
 
 pub struct ProfileShowDetails {
@@ -80,26 +80,7 @@ impl Profiles {
     }
 
     pub fn create(&self, name: &str) -> Result<PathBuf> {
-        let name = normalize(name)?;
-        ensure!(name != DEFAULT, "default is the built-in profile");
-        fs::create_dir_all(self.root.join("profiles"))?;
-        let path = self.named_base()?.join(&name);
-
-        #[cfg(unix)]
-        let created = {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new().mode(0o700).create(&path)
-        };
-        #[cfg(not(unix))]
-        let created = fs::create_dir(&path);
-        created.with_context(|| format!("create profile {name}"))?;
-
-        if let Err(error) = initialize(&path) {
-            let _ = fs::remove_dir(&path);
-            return Err(error).with_context(|| format!("initialize profile {name}"));
-        }
-
-        Ok(path)
+        self.create_with(name, &crate::profile_create::CreateOptions::default())
     }
 
     pub fn set_active(&self, name: &str) -> Result<()> {
@@ -164,7 +145,7 @@ impl Profiles {
             .collect())
     }
 
-    fn active(&self) -> Result<String> {
+    pub(crate) fn active(&self) -> Result<String> {
         let marker = self.root.join(ACTIVE_MARKER);
         match fs::symlink_metadata(&marker) {
             Ok(metadata) => ensure!(
@@ -194,7 +175,7 @@ impl Profiles {
         }
     }
 
-    fn named_base(&self) -> Result<PathBuf> {
+    pub(crate) fn named_base(&self) -> Result<PathBuf> {
         let root = fs::canonicalize(&self.root)?;
         let expected = root.join("profiles");
         let resolved = fs::canonicalize(&expected)?;
@@ -205,7 +186,7 @@ impl Profiles {
         Ok(resolved)
     }
 
-    fn resolve(&self, name: &str) -> Result<PathBuf> {
+    pub(crate) fn resolve(&self, name: &str) -> Result<PathBuf> {
         if name == DEFAULT {
             return Ok(self.root.clone());
         }
@@ -225,22 +206,11 @@ impl Profiles {
     }
 }
 
-fn initialize(path: &Path) -> Result<()> {
-    let mut tmp = NamedTempFile::new_in(path)?;
-    // Block-style seed: `{}` is a flow-style root the comment-preserving writer refuses to edit,
-    // which made every fresh profile unusable for `config set`/`migrate`.
-    writeln!(tmp, "model:")?;
-    writeln!(tmp, "  provider: auto")?;
-    writeln!(tmp, "  default: \"\"")?;
-    tmp.persist_noclobber(path.join(CONFIG_MARKER))?;
-    Ok(())
-}
-
-fn regular_file(path: &Path) -> bool {
+pub(crate) fn regular_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
 }
 
-fn normalize(name: &str) -> Result<String> {
+pub(crate) fn normalize(name: &str) -> Result<String> {
     let name = name.trim().to_lowercase();
     let bytes = name.as_bytes();
     if bytes.len() > 64
