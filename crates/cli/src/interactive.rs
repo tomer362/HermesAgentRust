@@ -2211,6 +2211,7 @@ pub async fn run(setup: Setup) -> Result<()> {
         repl.agent_started = true;
         repl.upgrade_cache_tier_if_paused();
         let result = crate::run_one_turn(
+            &repl.root,
             &mut repl.session,
             &mut repl.model,
             &repl.tools,
