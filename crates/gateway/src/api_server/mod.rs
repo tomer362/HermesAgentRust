@@ -975,9 +975,11 @@ async fn prepare_gateway_turn(
             }
         }
     };
+    let session_id = session.id().to_string();
+    let custom = custom.map(|route| route.with_session_id(Some(&session_id)));
     // The session keeps the prompt it started with; request system text is added per turn,
     // after the stored prompt, as upstream's ephemeral prompt is.
-    let mut tools = tools.with_process_registry(processes.scoped(&session.id().to_string()));
+    let mut tools = tools.with_process_registry(processes.scoped(&session_id));
     let soul = profiles::read_soul(profile_root)?;
     let static_system_prefix = tools.static_system_prefix(soul.as_deref());
     let stored =
@@ -1037,7 +1039,9 @@ async fn prepare_gateway_turn(
         reasoning: config.reasoning_for_model(&main_model_name),
         custom: custom.map(Arc::new),
     };
-    let model = auxiliary::apply(
+    let model = auxiliary::apply_for(
+        profile_root,
+        Some(&session_id),
         model,
         &main_model_name,
         &config.compression,

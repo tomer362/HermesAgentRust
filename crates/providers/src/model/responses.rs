@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     io,
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 use anyhow::{Result, ensure};
@@ -20,7 +20,12 @@ mod route;
 use super::truncation::{
     EmptyLadder, INCOMPLETE_NUDGE, content_policy_reply, runaway_stop_copy, terminal_notice,
 };
-use super::{UsageMode, model_endpoint, read_response, report_normalized_usage, response_events};
+use super::{
+    UsageMode, apply_extra_body, model_endpoint, read_response, report_normalized_usage,
+    response_events,
+};
+use crate::key_cmd::CommandTokenSource;
+use crate::tls::TlsConfig;
 
 pub struct Responses {
     client: Client,
@@ -33,6 +38,10 @@ pub struct Responses {
     base_url: String,
     pub(super) reasoning: Option<ReasoningConfig>,
     pub(super) summary_model: Option<String>,
+    headers: Vec<(String, String)>,
+    tls: TlsConfig,
+    pub(super) extra_body: serde_json::Map<String, Value>,
+    pub(super) key_source: Option<Arc<CommandTokenSource>>,
     pub(super) auxiliary: Option<Box<super::Auxiliary>>,
     pub(super) pool: Option<Box<crate::pool::Binding>>,
     pub(super) api_note: Option<String>,
@@ -103,6 +112,10 @@ impl Responses {
             base_url: base_url.to_owned(),
             reasoning: None,
             summary_model: None,
+            headers: Vec::new(),
+            tls: TlsConfig::default(),
+            extra_body: serde_json::Map::new(),
+            key_source: None,
             api_note: None,
             auxiliary: None,
             pool: None,
@@ -153,17 +166,40 @@ impl Responses {
     #[must_use]
     pub fn with_api_key(mut self, key: String) -> Self {
         self.key = Some(key);
+        self.key_source = None;
         self
     }
 
     pub(super) fn set_api_key(&mut self, key: &str) {
         self.key = Some(key.to_owned());
+        self.key_source = None;
+    }
+
+    fn request_key(&self) -> Result<Option<String>, AdapterError> {
+        if let Some(source) = &self.key_source {
+            return source
+                .token()
+                .map(Some)
+                .map_err(|error| io::Error::other(error.to_string()).into());
+        }
+        Ok(self.key.clone())
     }
 
     /// Send a custom provider's `extra_headers` on every request.
     pub fn with_extra_headers(mut self, headers: &[(String, String)]) -> Result<Self> {
-        self.client = super::build_client(&self.endpoint, headers)?;
+        self.headers = headers.to_vec();
+        self.rebuild_client()?;
         Ok(self)
+    }
+
+    pub(super) fn apply_tls(&mut self, tls: &TlsConfig) -> Result<()> {
+        self.tls = tls.clone();
+        self.rebuild_client()
+    }
+
+    fn rebuild_client(&mut self) -> Result<()> {
+        self.client = super::build_client(&self.endpoint, &self.headers, &self.tls)?;
+        Ok(())
     }
 
     /// Route summary calls to `auxiliary.compression.model`; a model equal to the main one is
@@ -198,12 +234,14 @@ impl Responses {
         if input.is_empty() {
             input.push(json!({"type":"message","role":"user","content":""}));
         }
-        Ok(json!({
+        let mut body = json!({
             "model": self.model,
             "instructions": system.unwrap_or_else(|| "You are a helpful assistant.".to_owned()),
             "input": input,
             "store": false,
-        }))
+        });
+        apply_extra_body(&mut body, &self.extra_body);
+        Ok(body)
     }
 
     /// One non-streaming, tool-less summary call: upstream's `_CodexCompletionsAdapter` body
@@ -217,7 +255,7 @@ impl Responses {
         let mut body = self.summary_body(wire)?;
         body["model"] = json!(self.summary_model_name(route));
         let mut request = self.client.post(self.endpoint.clone()).json(&body);
-        if let Some(key) = &self.key {
+        if let Some(key) = self.request_key()? {
             request = request.bearer_auth(key);
         }
         let response = request.send().await.map_err(super::transport_failure)?;
@@ -529,8 +567,9 @@ impl Responses {
         if let Some(retention) = default_prompt_cache_retention(&self.model, &self.base_url) {
             body["prompt_cache_retention"] = json!(retention);
         }
+        apply_extra_body(&mut body, &self.extra_body);
         let mut request = self.client.post(self.endpoint.clone()).json(&body);
-        if let Some(key) = &self.key {
+        if let Some(key) = self.request_key()? {
             request = request.bearer_auth(key);
         }
         let response = request.send().await.map_err(reqwest::Error::without_url)?;
