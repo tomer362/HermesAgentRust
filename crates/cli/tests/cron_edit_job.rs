@@ -561,8 +561,13 @@ fn monitor_workdir_and_interpreter_are_edited() {
     );
     assert!(output.status.success(), "{}", stderr(&output));
     let job = &read_jobs(&profile)[0];
+    let expected_workdir = workdir.to_str().unwrap();
+    let expected_workdir = match expected_workdir.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC\\") => rest,
+        _ => expected_workdir,
+    };
     assert_eq!(job["monitor_url"], "https://example.com/monitor");
-    assert_eq!(job["workdir"], workdir.to_str().unwrap());
+    assert_eq!(job["workdir"], expected_workdir);
     assert_eq!(job["interpreter"], "/usr/bin/python3");
 
     let conflict = cli(
