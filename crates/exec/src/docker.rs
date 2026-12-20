@@ -204,21 +204,17 @@ fn find_on_path_in(name: &str, path_env: &OsStr) -> Option<PathBuf> {
 }
 
 fn is_executable(path: &Path) -> bool {
-    let metadata = match std::fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(_) => return false,
-    };
-    if !metadata.is_file() {
+    let Ok(metadata) = std::fs::metadata(path) else {
         return false;
-    }
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        metadata.is_file()
     }
 }
 
@@ -1550,8 +1546,8 @@ fn exit_code(status: std::process::ExitStatus) -> i64 {
     }
 }
 
+#[cfg(unix)]
 fn signal_group(pid: u32, signal: Signal) {
-    #[cfg(unix)]
     if let Some(pid) = i32::try_from(pid)
         .ok()
         .and_then(rustix::process::Pid::from_raw)
@@ -1563,6 +1559,9 @@ fn signal_group(pid: u32, signal: Signal) {
         let _ = rustix::process::kill_process_group(pid, signal);
     }
 }
+
+#[cfg(not(unix))]
+fn signal_group(_pid: u32, _signal: Signal) {}
 
 struct GroupKill(Option<u32>);
 
