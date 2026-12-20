@@ -1594,7 +1594,7 @@ impl Repl {
         };
         let mut window = c::plan_window(&head, &policy);
         if window.is_none() && (request.partial || request.focus_topic.is_some()) {
-            window = c::whole_window(&head, request.focus_topic.clone());
+            window = c::whole_window(&head, request.focus_topic.clone(), &policy);
         }
         let Some(mut window) = window else {
             report(
@@ -1671,14 +1671,30 @@ impl Repl {
                 )
             }
         };
-        let compressed_head = c::assemble(&head, &window, &summary);
-        let replacement = if partial {
-            crate::manual_compress::rejoin_compressed_head_and_tail(compressed_head, tail)
+        let (replacement, archives) = if partial {
+            let (compressed_head, archives) = c::assemble_with_archive(
+                &head,
+                &window,
+                &summary,
+                &policy,
+                self.session.id().as_str(),
+            );
+            (
+                crate::manual_compress::rejoin_compressed_head_and_tail(compressed_head, tail),
+                archives,
+            )
         } else {
-            compressed_head
+            c::assemble_with_archive(
+                &transcript,
+                &window,
+                &summary,
+                &policy,
+                self.session.id().as_str(),
+            )
         };
         let after_tokens = self.request_tokens(&replacement)?;
         if after_tokens >= before_tokens {
+            c::discard_archives(&archives.paths);
             report(
                 "\u{26a0}\u{fe0f}",
                 format!(

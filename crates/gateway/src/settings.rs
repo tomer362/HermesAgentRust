@@ -15,7 +15,7 @@ use serde_json::{Map, Value};
 use crate::platform::PlatformConfig;
 
 /// Platforms whose `gateway.<name>` shorthand block is honoured.
-const SHORTHAND_PLATFORMS: &[&str] = &["telegram", "api_server"];
+const SHORTHAND_PLATFORMS: &[&str] = &["telegram", "slack", "api_server"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DmBehavior {
@@ -199,6 +199,10 @@ fn merge_platforms(
             }
         }
     };
+    // Legacy top-level `slack:` settings block, lowest precedence.
+    if let Some(block) = config.get("slack") {
+        merge_block("slack", block);
+    }
     if let Some(blocks) = gateway
         .and_then(|section| section.get("platforms"))
         .and_then(Value::as_object)

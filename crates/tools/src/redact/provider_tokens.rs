@@ -92,6 +92,18 @@ const LABELS: &[&str] = &[
     "pk-lf-",
 ];
 
+/// Redact a prefix-matched credential to a non-reusable sentinel: no head/tail
+/// characters, only the vendor prefix label so the credential kind stays visible.
+pub(crate) fn nonreusable(token: &str) -> String {
+    if token.is_empty() {
+        return "«redacted-secret»".to_owned();
+    }
+    match LABELS.iter().find(|label| token.starts_with(**label)) {
+        Some(label) => format!("«redacted:{label}…»"),
+        None => "«redacted-secret»".to_owned(),
+    }
+}
+
 pub fn mask(line: &str) -> Cow<'_, str> {
     let bytes = line.as_bytes();
     let mut output = None::<String>;

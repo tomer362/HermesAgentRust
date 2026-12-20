@@ -21,10 +21,34 @@ enum ContentMode {
 }
 
 pub(super) struct ContentQuery {
+    pattern: String,
     regex: Regex,
     file_glob: Option<GlobSet>,
     mode: ContentMode,
     context: usize,
+    multiline: bool,
+}
+
+fn pattern_has_regex_newline(pattern: &str) -> bool {
+    if pattern.contains('\n') {
+        return true;
+    }
+    let bytes = pattern.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            let start = index;
+            while index < bytes.len() && bytes[index] == b'\\' {
+                index += 1;
+            }
+            if index < bytes.len() && bytes[index] == b'n' && (index - start) % 2 == 1 {
+                return true;
+            }
+            continue;
+        }
+        index += 1;
+    }
+    false
 }
 
 impl ContentQuery {
@@ -32,13 +56,7 @@ impl ContentQuery {
         if pattern.is_empty() {
             return Err("Content search requires a nonempty pattern.");
         }
-        let mut escaped = false;
-        for character in pattern.chars() {
-            if character == '\n' || escaped && character == 'n' {
-                return Err("Workspace content search supports single-line patterns.");
-            }
-            escaped = !escaped && character == '\\';
-        }
+        let multiline = pattern_has_regex_newline(pattern);
         let mode = match arguments.get("output_mode").and_then(Value::as_str) {
             Some("files_only") => ContentMode::FilesOnly,
             Some("count") => ContentMode::Count,
@@ -54,10 +72,13 @@ impl ContentQuery {
             .size_limit(10 * 1024 * 1024)
             .build()
             .map_err(|_| "Invalid content regex.")?;
-        let file_glob = arguments
+        let file_glob_raw = arguments
             .get("file_glob")
             .and_then(Value::as_str)
             .filter(|glob| !glob.is_empty())
+            .map(str::to_owned);
+        let file_glob = file_glob_raw
+            .as_deref()
             .map(|glob| {
                 let glob = GlobBuilder::new(glob)
                     .backslash_escape(true)
@@ -68,10 +89,12 @@ impl ContentQuery {
             .transpose()
             .map_err(|_| "Invalid content file glob.")?;
         Ok(Self {
+            pattern: pattern.to_owned(),
             regex,
             file_glob,
             mode,
             context,
+            multiline,
         })
     }
 
@@ -91,11 +114,33 @@ impl ContentQuery {
         let mut rows = Vec::new();
         let skipped_files = self.walk_text(workspace, root, cancel, |path, text| {
             if matches!(self.mode, ContentMode::Lines) {
+                if self.multiline {
+                    let blocked = private_key_lines(text);
+                    let matches = self.multiline_matches(text, path, &blocked, cancel)?;
+                    let observation_limit = last + if self.context == 0 { 1 } else { 201 };
+                    for (line, contents) in matches {
+                        matched_lines += 1;
+                        if matched_lines > offset && matched_lines <= last {
+                            rows.push(MatchRow {
+                                path: path.to_owned(),
+                                line,
+                                content: contents.chars().take(500).collect(),
+                            });
+                        }
+                        if matched_lines >= observation_limit {
+                            return Ok(false);
+                        }
+                    }
+                    return Ok(true);
+                }
                 let observation_limit = last + if self.context == 0 { 1 } else { 201 };
                 return self.visit_rows(text, cancel, |line, contents| {
                     matched_lines += 1;
                     if matched_lines > offset && matched_lines <= last {
-                        let safe = crate::redact::file_line(contents);
+                        let safe = crate::redact::redact_file_text(
+                            contents,
+                            crate::redact::is_secret_file_path(&path.to_string_lossy()),
+                        );
                         rows.push(MatchRow {
                             path: path.to_owned(),
                             line,
@@ -106,18 +151,30 @@ impl ContentQuery {
                 });
             }
             let mut count = 0;
-            let mut keys = PrivateKeyBlocks::default();
-            for line in text.lines() {
-                check_cancelled(cancel)?;
-                if matches!(keys.observe(line), KeyLine::Ordinary) && self.regex.is_match(line) {
-                    count += 1;
-                    if matches!(self.mode, ContentMode::FilesOnly) {
-                        break;
+            if self.multiline {
+                let blocked = private_key_lines(text);
+                for found in self.regex.find_iter(text) {
+                    check_cancelled(cancel)?;
+                    let line = text[..found.start()].matches('\n').count();
+                    if !blocked.get(line).copied().unwrap_or(false) {
+                        count += 1;
+                    }
+                }
+            } else {
+                let mut keys = PrivateKeyBlocks::default();
+                for line in text.lines() {
+                    check_cancelled(cancel)?;
+                    if matches!(keys.observe(line), KeyLine::Ordinary) && self.regex.is_match(line)
+                    {
+                        count += 1;
                     }
                 }
             }
             if count == 0 {
                 return Ok(true);
+            }
+            if matches!(self.mode, ContentMode::FilesOnly) {
+                count = 1;
             }
 
             matched_files += 1;
@@ -144,20 +201,314 @@ impl ContentQuery {
             matched_files
         };
         let mut result = result_page(total, rows_seen > last, last);
+        let visible_paths: std::collections::BTreeSet<PathBuf> = match self.mode {
+            ContentMode::Lines => rows.iter().map(|row| row.path.clone()).collect(),
+            ContentMode::Count => counts.keys().cloned().collect(),
+            ContentMode::FilesOnly => files.iter().cloned().collect(),
+        };
         render_rows(&mut result, rows);
         if !files.is_empty() {
             result["files"] = json!(files);
         }
-        if !counts.is_empty()
-            || matches!(self.mode, ContentMode::Count) && offset == 0 && !skipped_files
-        {
-            result["counts"] = json!(counts);
+        if matches!(self.mode, ContentMode::Count) {
+            let sorted: std::collections::BTreeMap<_, _> = counts
+                .iter()
+                .map(|(path, count)| (path.clone(), *count))
+                .collect();
+            let mut ordered: Vec<(PathBuf, u64)> = sorted.into_iter().collect();
+            ordered.sort_by(|(left_path, left), (right_path, right)| {
+                right.cmp(left).then_with(|| left_path.cmp(right_path))
+            });
+            if !ordered.is_empty() || offset == 0 && !skipped_files {
+                let ordered: serde_json::Map<String, Value> = ordered
+                    .into_iter()
+                    .map(|(path, count)| (path.to_string_lossy().into_owned(), json!(count)))
+                    .collect();
+                result["counts"] = Value::Object(ordered);
+            }
+        }
+        if self.multiline {
+            result["warning"] = json!(
+                "Pattern contains \\n — multiline mode (-U) was enabled automatically so the regex can match across line boundaries."
+            );
         }
         if skipped_files {
             result["warning"] =
                 json!("Some files were too large or unavailable in this workspace.");
         }
+        if total == 0
+            && !skipped_files
+            && offset == 0
+            && let Some(hint) = self.zero_match_hint(workspace, root, cancel)
+        {
+            result["warning"] = json!(hint);
+        }
+        if offset == 0 && !result.get("truncated").is_some() && result.get("warning").is_none() {
+            self.add_complete_note(workspace, root, &mut result, visible_paths, cancel);
+        }
         Ok(result)
+    }
+
+    fn multiline_matches(
+        &self,
+        text: &str,
+        path: &Path,
+        blocked: &[bool],
+        cancel: &CancellationToken,
+    ) -> io::Result<Vec<(usize, String)>> {
+        let mut out = Vec::new();
+        let lines: Vec<&str> = text.lines().collect();
+        for found in self.regex.find_iter(text) {
+            check_cancelled(cancel)?;
+            let start_line = text[..found.start()].matches('\n').count();
+            if blocked.get(start_line).copied().unwrap_or(false) {
+                continue;
+            }
+            let contents = lines.get(start_line).copied().unwrap_or("");
+            let safe = crate::redact::redact_file_text(
+                contents,
+                crate::redact::is_secret_file_path(&path.to_string_lossy()),
+            );
+            out.push((start_line + 1, safe));
+        }
+        Ok(out)
+    }
+
+    fn zero_match_hint(
+        &self,
+        workspace: &Workspace,
+        root: &Path,
+        cancel: &CancellationToken,
+    ) -> Option<String> {
+        let case = RegexBuilder::new(&self.pattern)
+            .case_insensitive(true)
+            .size_limit(10 * 1024 * 1024)
+            .build()
+            .ok();
+        if let Some(regex) = case {
+            let (total, files) = self.probe(workspace, root, &regex, false, cancel);
+            if total > 0 {
+                let (paths, more) = display_probe_paths(&files);
+                return Some(format!(
+                    "0 exact matches, but {total} case-insensitive match(es) in {} file(s): {paths}{more} — the pattern's casing may be wrong.",
+                    files.len()
+                ));
+            }
+        }
+        let (total, files) = self.probe(workspace, root, &self.regex, true, cancel);
+        if total > 0 {
+            let (paths, more) = display_probe_paths(&files);
+            return Some(format!(
+                "0 matches in visible files, but {total} match(es) in {} hidden or gitignored file(s): {paths}{more} — these are excluded by default.",
+                files.len()
+            ));
+        }
+        if self.pattern.chars().any(|character| {
+            matches!(
+                character,
+                '.' | '[' | ']' | '(' | ')' | '{' | '}' | '?' | '*' | '+' | '^' | '$' | '\\' | '|'
+            )
+        }) && let Ok(literal) = RegexBuilder::new(&regex::escape(&self.pattern))
+            .size_limit(10 * 1024 * 1024)
+            .build()
+        {
+            let (total, files) = self.probe(workspace, root, &literal, false, cancel);
+            if total > 0 {
+                let (paths, more) = display_probe_paths(&files);
+                return Some(format!(
+                    "0 regex matches, but {total} literal match(es) in {} file(s): {paths}{more} — the pattern contains regex metacharacters that likely need escaping (or pass a simpler substring).",
+                    files.len()
+                ));
+            }
+        }
+        None
+    }
+
+    fn probe(
+        &self,
+        workspace: &Workspace,
+        root: &Path,
+        regex: &Regex,
+        hidden: bool,
+        cancel: &CancellationToken,
+    ) -> (usize, Vec<PathBuf>) {
+        let mut total = 0usize;
+        let mut files = Vec::new();
+        let _ = self.walk_text_including_hidden(workspace, root, hidden, cancel, |path, text| {
+            let count = regex.find_iter(text).count();
+            if count > 0 {
+                total += count;
+                files.push(path.to_owned());
+            }
+            Ok(true)
+        });
+        (total, files)
+    }
+
+    fn add_complete_note(
+        &self,
+        workspace: &Workspace,
+        root: &Path,
+        result: &mut Value,
+        visible: std::collections::BTreeSet<PathBuf>,
+        cancel: &CancellationToken,
+    ) {
+        let shown = match self.mode {
+            ContentMode::Count => format!("{} matching lines in ", result["total_count"]),
+            ContentMode::Lines => format!("{} result rows in ", result["total_count"]),
+            ContentMode::FilesOnly => String::new(),
+        };
+        let display_root = if root.as_os_str().is_empty() {
+            ".".to_owned()
+        } else {
+            root.display().to_string()
+        };
+        let mut note = format!(
+            "Complete: {shown}{} files in the requested search scope under {display_root}",
+            visible.len()
+        );
+        let mut everywhere: BTreeMap<PathBuf, usize> = BTreeMap::new();
+        let _ = self.walk_text_including_hidden(workspace, root, true, cancel, |path, text| {
+            let count = self.regex.find_iter(text).count();
+            if count > 0 {
+                everywhere.insert(path.to_owned(), count);
+            }
+            Ok(true)
+        });
+        let skipped: Vec<PathBuf> = everywhere
+            .keys()
+            .filter(|path| !visible.contains(*path))
+            .cloned()
+            .collect();
+        if skipped.is_empty() {
+            note.push_str(" (hidden and gitignored files checked too, except dependency/build trees such as .git, node_modules, .venv, build, dist, vendor): none match among the additional files checked.");
+        } else {
+            let names: Vec<String> = skipped
+                .iter()
+                .take(5)
+                .map(|path| path.display().to_string())
+                .collect();
+            let more = if skipped.len() > 5 { " (+more)" } else { "" };
+            note.push_str(&format!(
+                " (hidden and gitignored files checked too, except dependency/build trees such as .git, node_modules, .venv, build, dist, vendor): {} more file(s) match there, not shown: {}{more}",
+                skipped.len(),
+                names.join(", ")
+            ));
+        }
+        result["complete"] = json!(note);
+    }
+
+    fn walk_text_including_hidden(
+        &self,
+        workspace: &Workspace,
+        root: &Path,
+        include_hidden: bool,
+        cancel: &CancellationToken,
+        mut visit: impl FnMut(&Path, &str) -> io::Result<bool>,
+    ) -> io::Result<()> {
+        use cap_fs_ext::DirExt;
+        if include_hidden {
+            let display = if root.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                root.to_path_buf()
+            };
+            match workspace.search_root(root)? {
+                crate::workspace::SearchRoot::File { parent, name } => {
+                    if self.accepts_hidden(&name.to_string_lossy(), &display) {
+                        self.visit_file(&parent, &name, &display, cancel, &mut visit)?;
+                    }
+                }
+                crate::workspace::SearchRoot::Directory(directory) => {
+                    let mut frames = vec![(directory, display)];
+                    while let Some((handle, path)) = frames.pop() {
+                        check_cancelled(cancel)?;
+                        let entries = handle.entries()?;
+                        for entry in entries {
+                            let entry = entry?;
+                            let name = entry.file_name();
+                            if !crate::workspace::permitted_component(&name) {
+                                continue;
+                            }
+                            let name_text = name.to_string_lossy();
+                            if matches!(
+                                name_text.as_ref(),
+                                ".git" | "node_modules" | ".venv" | "build" | "dist" | "vendor"
+                            ) {
+                                continue;
+                            }
+                            let entry_type = match entry.file_type() {
+                                Ok(entry_type) => entry_type,
+                                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                                Err(error) => return Err(error),
+                            };
+                            let child_path = path.join(&name);
+                            if entry_type.is_dir() {
+                                if let Ok(child) = handle.open_dir_nofollow(&name) {
+                                    frames.push((child, child_path));
+                                }
+                            } else if entry_type.is_file()
+                                && self.accepts_hidden(&name_text, &child_path)
+                            {
+                                self.visit_file(&handle, &name, &child_path, cancel, &mut visit)?;
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        // Visible-only probe walks the normal search space (hidden entries skipped).
+        let mut skipped = false;
+        super::walk(workspace, root, cancel, |entry| {
+            if entry.is_directory || !self.accepts(&entry) {
+                return Ok(true);
+            }
+            let Ok(bytes) =
+                crate::workspace::read_regular(entry.parent, entry.name, MAX_FILE_BYTES)
+            else {
+                skipped = true;
+                return Ok(true);
+            };
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                return Ok(true);
+            };
+            if bytes.contains(&0) {
+                return Ok(true);
+            }
+            visit(entry.path, text)
+        })?;
+        let _ = skipped;
+        Ok(())
+    }
+
+    fn visit_file(
+        &self,
+        parent: &cap_std::fs::Dir,
+        name: &std::ffi::OsStr,
+        path: &Path,
+        cancel: &CancellationToken,
+        visit: &mut impl FnMut(&Path, &str) -> io::Result<bool>,
+    ) -> io::Result<()> {
+        check_cancelled(cancel)?;
+        let Ok(bytes) = crate::workspace::read_regular(parent, name, MAX_FILE_BYTES) else {
+            return Ok(());
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return Ok(());
+        };
+        if bytes.contains(&0) {
+            return Ok(());
+        }
+        visit(path, text)?;
+        Ok(())
+    }
+
+    fn accepts_hidden(&self, name: &str, path: &Path) -> bool {
+        if let Some(glob) = &self.file_glob {
+            return glob.is_match(name) || glob.is_match(path);
+        }
+        true
     }
 
     fn visit_rows(
@@ -246,6 +597,27 @@ impl ContentQuery {
         }
         !entry.name.to_string_lossy().starts_with('.')
     }
+}
+
+fn private_key_lines(text: &str) -> Vec<bool> {
+    let mut blocks = PrivateKeyBlocks::default();
+    text.lines()
+        .map(|line| !matches!(blocks.observe(line), KeyLine::Ordinary))
+        .collect()
+}
+
+fn display_probe_paths(paths: &[PathBuf]) -> (String, String) {
+    let shown: Vec<String> = paths
+        .iter()
+        .take(5)
+        .map(|path| path.display().to_string())
+        .collect();
+    let more = if paths.len() > 5 {
+        format!(" (+{} more)", paths.len() - 5)
+    } else {
+        String::new()
+    };
+    (shown.join(", "), more)
 }
 
 #[derive(Serialize)]

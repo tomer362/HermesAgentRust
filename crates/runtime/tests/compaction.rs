@@ -445,6 +445,74 @@ async fn long_history_is_summarized_before_the_model_call_and_rows_stay_stored()
 }
 
 #[tokio::test]
+async fn compaction_archives_pruned_tool_results_under_the_profile() {
+    let root = std::env::temp_dir().join(format!(
+        "hermes-runtime-compaction-archive-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let body = "ARCHIVED_TOOL_BODY ".repeat(80);
+    let mut rows = vec![
+        Message::User {
+            content: "start".into(),
+        },
+        Message::Assistant {
+            content: "ok".into(),
+            reasoning: Vec::new(),
+        },
+        Message::AssistantToolCalls {
+            calls: vec![ToolCall {
+                id: "call-a".into(),
+                name: "lookup".into(),
+                arguments: json!({"query": "archive"}),
+            }],
+            content: None,
+            reasoning: Vec::new(),
+        },
+        Message::Tool {
+            tool_call_id: "call-a".into(),
+            content: body.clone(),
+            effect_disposition: None,
+        },
+    ];
+    for index in 0..6 {
+        rows.push(Message::User {
+            content: long(&format!("question {index}")),
+        });
+        rows.push(Message::Assistant {
+            content: long(&format!("answer {index}")),
+            reasoning: Vec::new(),
+        });
+    }
+    let mut policy = policy();
+    policy.archive_root = Some(root.clone());
+    let (mut session, state) = store(rows);
+    let mut model = Script::new(Some(Ok("SUMMARY BODY".into())), text("fine"));
+    turn(&mut session, &mut model, "next question", Some(policy))
+        .await
+        .unwrap();
+    let archived: Vec<_> = std::fs::read_dir(root.join("cache/pruned"))
+        .expect("archive directory")
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert!(!archived.is_empty(), "no archive written");
+    let bodies: Vec<String> = archived
+        .iter()
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect();
+    assert!(bodies.iter().any(|content| content == &body));
+    let saved = state.lock().unwrap().compaction.clone().unwrap();
+    let replacement = format!("{saved:?}");
+    assert!(replacement.contains("cache/pruned/"), "{replacement}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn resume_reads_the_compacted_history_without_summarizing_again() {
     let (mut session, state) = store(history());
     let mut first = Script::new(Some(Ok("SUMMARY BODY".into())), text("one"));
