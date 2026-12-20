@@ -420,14 +420,19 @@ mod tests {
     #[test]
     fn home_credentials_are_denied() {
         let temporary = TempDir::new().unwrap();
-        let profile = temporary.path();
-        let home = std::env::var("HOME").unwrap();
-        let ssh = PathBuf::from(&home).join(".ssh");
-        let policy = policy(profile, "");
-        if ssh.is_dir() {
-            let candidate = ssh.join("id_rsa");
-            assert_eq!(policy.validate(candidate.to_str().unwrap(), now()), None);
-        }
+        let profile = temporary.path().join("profile");
+        let home = temporary.path().join("account-home");
+        let ssh = home.join(".ssh");
+        fs::create_dir_all(&ssh).unwrap();
+        let candidate = ssh.join("id_rsa");
+        fs::write(&candidate, b"secret").unwrap();
+        let mut policy = policy(&profile, "");
+        policy.home = Some(home);
+        assert_eq!(
+            policy.validate(candidate.to_str().unwrap(), now()),
+            None,
+            "home SSH credentials must be denied even outside strict mode"
+        );
     }
 
     #[test]
