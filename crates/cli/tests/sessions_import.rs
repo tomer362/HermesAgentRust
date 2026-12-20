@@ -68,24 +68,27 @@ fn imports_a_claude_session_with_merged_turns() {
     let state = temporary.path().join("home");
     let profile = seed(&state);
     let foreign = temporary.path().join("claude.jsonl");
-    std::fs::write(
-        &foreign,
+    let workspace = temporary.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cwd = serde_json::to_string(workspace.to_str().unwrap()).unwrap();
+    let contents = format!(
         concat!(
-            r#"{"type":"summary","summary":"A summary"}"#,
+            r#"{{"type":"summary","summary":"A summary"}}"#,
             "\n",
-            r#"{"type":"user","cwd":"/tmp","sessionId":"claude-1","message":{"role":"user","content":"Hello from Claude"}}"#,
+            r#"{{"type":"user","cwd":{cwd},"sessionId":"claude-1","message":{{"role":"user","content":"Hello from Claude"}}}}"#,
             "\n",
-            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Hi there"},{"type":"tool_use","name":"Read"}]}}"#,
+            r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"Hi there"}},{{"type":"tool_use","name":"Read"}}]}}}}"#,
             "\n",
-            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"ignored"}]}}"#,
+            r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","content":"ignored"}}]}}}}"#,
             "\n",
-            r#"{"type":"user","message":{"role":"user","content":"<system-reminder>hidden</system-reminder>"}}"#,
+            r#"{{"type":"user","message":{{"role":"user","content":"<system-reminder>hidden</system-reminder>"}}}}"#,
             "\n",
-            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Second reply"}]}}"#,
+            r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"Second reply"}}]}}}}"#,
             "\n",
         ),
-    )
-    .unwrap();
+        cwd = cwd,
+    );
+    std::fs::write(&foreign, contents).unwrap();
 
     let output = cli(
         &state,
@@ -122,7 +125,7 @@ fn imports_a_claude_session_with_merged_turns() {
     );
     let (source, cwd, title, count) = metadata(&profile, &id);
     assert_eq!(source, "cli");
-    assert_eq!(cwd.as_deref(), Some("/tmp"));
+    assert_eq!(cwd.as_deref(), workspace.to_str());
     assert_eq!(
         title.as_deref(),
         Some("Imported from Claude Code: Hello from Claude")
