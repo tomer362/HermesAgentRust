@@ -864,6 +864,7 @@ dependencies = [
  "hermes-contracts",
  "hermes-runtime",
  "hex",
+ "regex",
  "rusqlite",
  "serde_json",
  "sha2",

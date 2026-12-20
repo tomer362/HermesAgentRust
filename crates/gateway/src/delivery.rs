@@ -1,11 +1,36 @@
 //! Delivery contract modelled on upstream `gateway/delivery.py` (`DeliveryTarget`,
-//! `DeliveryRouter`) and `gateway/delivery_ledger.py`. Outbound delivery is disabled: the
-//! router reports every non-local target as failed without touching any platform, and the
-//! ledger types are record shapes only (no store).
+//! `DeliveryRouter`) and `gateway/delivery_ledger.py`. Outbound transports are disabled: the
+//! router reports every non-local target as failed without touching any platform. The durable
+//! ledger wiring records obligations/states, claims dead owners' rows and applies the redelivery
+//! policy (markers, flood waits, reconnect-only rows, dead-target filtering and backoff tiers).
 
-use hermes_sqlite::SqliteDeliveryLedger;
+use std::collections::{BTreeMap, HashSet};
+
+use hermes_config::gateway_pid;
+use hermes_runtime::AdapterError;
+use hermes_sqlite::{
+    ClaimedObligation, NewObligation, OwnerStamp, RecordedOwner, RetryDue, SqliteDeliveryLedger,
+};
+use sha2::{Digest, Sha256};
+
+pub use hermes_sqlite::{
+    FLOOD_MARKER, RECONNECTED_MARKER, RECOVERED_MARKER, flood_not_before, flood_retry_delay,
+    flood_wait_seconds, is_flood_error,
+};
 
 use crate::platform::{PlatformId, SessionSource};
+
+/// Upstream `_RETRY_BACKOFF_SECONDS`: one tier per in-process retry.
+pub const RETRY_BACKOFF_SECONDS: [f64; 2] = [30.0, 120.0];
+const RECONNECT_ONLY: &str = "send_path_degraded";
+const CHAT_LEVEL_NOT_FOUND: &[&str] = &["chat not found"];
+const SUBCHAT_NOT_FOUND: &[&str] = &[
+    "message to edit not found",
+    "message to reply not found",
+    "thread not found",
+    "topic_deleted",
+    "message_id_invalid",
+];
 
 /// One delivery destination: `origin`, `local`, `<platform>` (home channel) or
 /// `<platform>:<chat_id>[:<thread_id>]`.
@@ -112,6 +137,304 @@ pub struct DeliveryResult {
     pub error: Option<String>,
 }
 
+/// Upstream `is_reconnect_only`: a row only an adapter reconnect may retry (no timer/backoff).
+pub fn is_reconnect_only(error: &str) -> bool {
+    error.trim().eq_ignore_ascii_case(RECONNECT_ONLY)
+}
+
+fn any_in(blob: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| blob.contains(needle))
+}
+
+/// Upstream `classify_send_error`: first match in the ordered platform-neutral table.
+pub fn classify_send_error(error_text: &str) -> &'static str {
+    let blob = error_text.to_ascii_lowercase();
+    if any_in(
+        &blob,
+        &["message_too_long", "too long", "message is too long"],
+    ) {
+        "too_long"
+    } else if any_in(
+        &blob,
+        &[
+            "can't parse entities",
+            "cant parse entities",
+            "can't find end",
+            "unsupported start tag",
+        ],
+    ) || (blob.contains("entity") && blob.contains("parse"))
+        || (blob.contains("bad request") && blob.contains("entit"))
+    {
+        "bad_format"
+    } else if any_in(
+        &blob,
+        &[
+            "forbidden",
+            "bot was blocked",
+            "blocked by the user",
+            "user is deactivated",
+            "not enough rights",
+            "have no rights",
+            "not a member",
+        ],
+    ) {
+        "forbidden"
+    } else if any_in(&blob, CHAT_LEVEL_NOT_FOUND) || any_in(&blob, SUBCHAT_NOT_FOUND) {
+        "not_found"
+    } else if any_in(
+        &blob,
+        &["flood", "too many requests", "retry after", "rate limit"],
+    ) {
+        "rate_limited"
+    } else if any_in(
+        &blob,
+        &[
+            "connecterror",
+            "connectionerror",
+            "connectionreset",
+            "connectionrefused",
+            "connecttimeout",
+            "network",
+            "broken pipe",
+            "remotedisconnected",
+            "eoferror",
+        ],
+    ) {
+        "transient"
+    } else {
+        "unknown"
+    }
+}
+
+/// Upstream `is_chat_level_not_found`: only a whole-chat not-found means the target is dead;
+/// a deleted topic/message leaves the parent chat reachable and wins when both markers appear.
+pub fn is_chat_level_not_found(error_text: &str) -> bool {
+    let blob = error_text.to_ascii_lowercase();
+    !any_in(&blob, SUBCHAT_NOT_FOUND) && any_in(&blob, CHAT_LEVEL_NOT_FOUND)
+}
+
+/// Upstream `classify_dead_error`: `Some("forbidden"|"not_found")` for a whole-chat death.
+pub fn classify_dead_error(error_text: &str) -> Option<&'static str> {
+    let kind = classify_send_error(error_text);
+    let dead = matches!(kind, "forbidden" | "not_found")
+        && (kind != "not_found" || is_chat_level_not_found(error_text));
+    dead.then_some(kind)
+}
+
+/// Upstream `retry_not_before`: earliest resend of a failed row, or `None` for a row the
+/// runtime must leave alone (dead target, or the last budgeted attempt kept for the boot sweep).
+pub fn retry_not_before(updated_at: f64, last_error: Option<&str>, attempts: u32) -> Option<f64> {
+    let text = last_error.unwrap_or("").trim().to_ascii_lowercase();
+    if is_flood_error(&text) {
+        return Some(flood_not_before(updated_at, &text));
+    }
+    if is_reconnect_only(&text) {
+        return Some(updated_at);
+    }
+    if classify_dead_error(&text).is_some() {
+        return None;
+    }
+    let spent = attempts as usize;
+    if spent >= RETRY_BACKOFF_SECONDS.len() {
+        return None;
+    }
+    Some(updated_at + RETRY_BACKOFF_SECONDS[spent])
+}
+
+/// Upstream `compute_obligation_id`: stable id for the same turn/content (24 hex chars).
+pub fn compute_obligation_id(session_key: &str, message_ref: &str, content: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(format!("{session_key}|{message_ref}|{content}").as_bytes());
+    to_hex(&hasher.finalize())[..24].to_owned()
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Upstream `_owner_stamp`: this process's pid and start-time fingerprint.
+pub fn owner_stamp() -> OwnerStamp {
+    let pid = std::process::id();
+    OwnerStamp {
+        pid: i64::from(pid),
+        started_at: gateway_pid::process_start_time(pid),
+    }
+}
+
+/// Upstream `_owner_alive`: true when the recorded owning process still exists (pid + start
+/// time); unreadable start time falls back to the pid probe, and a probe error reads as dead.
+pub fn owner_alive(pid: Option<i64>, started_at: Option<i64>) -> bool {
+    owner_alive_with(
+        pid,
+        started_at,
+        gateway_pid::process_start_time,
+        gateway_pid::is_alive,
+    )
+}
+
+/// `owner_alive` with injectable probes, mirroring upstream's monkeypatched status helpers.
+pub fn owner_alive_with(
+    pid: Option<i64>,
+    started_at: Option<i64>,
+    start_time: impl Fn(u32) -> Option<i64>,
+    pid_exists: impl Fn(u32) -> bool,
+) -> bool {
+    let Some(pid) = pid.filter(|pid| *pid > 0) else {
+        return false;
+    };
+    let Ok(pid) = u32::try_from(pid) else {
+        return false;
+    };
+    match start_time(pid) {
+        None => pid_exists(pid),
+        Some(current) => match started_at {
+            None => true,
+            Some(started) => gateway_pid::start_times_match(
+                started,
+                current,
+                gateway_pid::START_TIME_DRIFT_TOLERANCE,
+            ),
+        },
+    }
+}
+
+/// One adapter identity's earliest pending redelivery deadline (`pending_retries`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingRetry {
+    pub platform: String,
+    pub profile: String,
+    pub not_before: f64,
+}
+
+/// Upstream `sweep_recoverable`: probe recorded owners outside the transaction, then claim dead
+/// owners' rows for redelivery.
+pub fn sweep_recoverable(
+    ledger: &SqliteDeliveryLedger,
+    now: f64,
+    deliverable_platforms: Option<&HashSet<String>>,
+    deliverable_targets: Option<&HashSet<(String, Option<String>)>>,
+) -> Result<Vec<ClaimedObligation>, AdapterError> {
+    let owner = owner_stamp();
+    let dead: HashSet<RecordedOwner> = ledger
+        .list_obligation_owners()?
+        .into_iter()
+        .filter(|recorded| !owner_alive(recorded.pid, recorded.started_at))
+        .collect();
+    ledger.sweep_recoverable_obligations(
+        now,
+        deliverable_platforms,
+        deliverable_targets,
+        owner,
+        &dead,
+    )
+}
+
+/// Upstream `sweep_failed_for_runtime`: compute deadlines from this owner's failed candidates on
+/// one adapter, then claim the unchanged due rows.
+pub fn sweep_failed_for_runtime(
+    ledger: &SqliteDeliveryLedger,
+    platform: &str,
+    now: f64,
+    profile: Option<&str>,
+) -> Result<Vec<ClaimedObligation>, AdapterError> {
+    let owner = owner_stamp();
+    if owner.started_at.is_none() {
+        return Ok(Vec::new());
+    }
+    let due: Vec<RetryDue> = ledger
+        .list_runtime_retry_candidates(platform, profile, owner)?
+        .into_iter()
+        .filter_map(|candidate| {
+            retry_not_before(
+                candidate.updated_at,
+                candidate.last_error.as_deref(),
+                candidate.attempts,
+            )
+            .map(|not_before| RetryDue {
+                obligation_id: candidate.obligation_id,
+                updated_at: candidate.updated_at,
+                last_error: candidate.last_error,
+                attempts: candidate.attempts,
+                not_before,
+            })
+        })
+        .collect();
+    ledger.sweep_failed_obligations_for_runtime(platform, now, profile, owner, &due)
+}
+
+/// Upstream `pending_retries`: this process's failed rows awaiting redelivery, one entry per
+/// adapter identity with the earliest deadline.
+pub fn pending_retries(
+    ledger: &SqliteDeliveryLedger,
+    now: f64,
+) -> Result<Vec<PendingRetry>, AdapterError> {
+    let owner = owner_stamp();
+    if owner.started_at.is_none() {
+        return Ok(Vec::new());
+    }
+    let rows = ledger.list_owned_failed_obligations(owner)?;
+    let mut earliest: BTreeMap<(String, String), f64> = BTreeMap::new();
+    for row in rows {
+        let last_error = row.last_error.as_deref();
+        if is_reconnect_only(last_error.unwrap_or("")) {
+            continue;
+        }
+        let Some(due) = retry_not_before(row.updated_at, last_error, row.attempts) else {
+            continue;
+        };
+        if row.attempts >= hermes_sqlite::MAX_ATTEMPTS
+            || (now - row.created_at) > hermes_sqlite::STALE_AFTER_SECONDS
+        {
+            continue;
+        }
+        let profile = row
+            .adapter_profile
+            .filter(|profile| !profile.is_empty())
+            .unwrap_or_else(|| "default".to_owned());
+        let key = (row.platform, profile);
+        match earliest.get_mut(&key) {
+            Some(current) if due < *current => *current = due,
+            Some(_) => {}
+            None => {
+                earliest.insert(key, due);
+            }
+        }
+    }
+    Ok(earliest
+        .into_iter()
+        .map(|((platform, profile), not_before)| PendingRetry {
+            platform,
+            profile,
+            not_before,
+        })
+        .collect())
+}
+
+/// Upstream `release_runtime_claim`: return an unsent claim to `failed` without spending an
+/// attempt (fail-closed when this process's start-time stamp is unreadable).
+pub fn release_runtime_claim(
+    ledger: &SqliteDeliveryLedger,
+    obligation_id: &str,
+    error: &str,
+    now: f64,
+) -> Result<bool, AdapterError> {
+    let owner = owner_stamp();
+    if owner.started_at.is_none() {
+        return Ok(false);
+    }
+    ledger.release_runtime_obligation_claim(obligation_id, error, owner, now)
+}
+
+/// The content a claimed row is redelivered with: marked when the platform may already have the
+/// original (boot recovery of `attempting`/`failed`, reconnect replay, or a flood redelivery).
+pub fn redelivery_content(claimed: &ClaimedObligation) -> String {
+    if !claimed.needs_marker {
+        return claimed.content.clone();
+    }
+    let marker = claimed.marker.as_deref().unwrap_or(RECOVERED_MARKER);
+    format!("{marker}{}", claimed.content)
+}
+
 /// Lifecycle of a ledger record (upstream `delivery_ledger.py`, simplified).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LedgerState {
@@ -173,7 +496,22 @@ impl DeliveryRouter {
             .map(|target| {
                 let id = format!("delivery-{}", uuid::Uuid::new_v4());
                 if let Some(ledger) = &self.ledger {
-                    let _ = ledger.record(&id, &target.to_target_string(), None, now);
+                    let target_string = target.to_target_string();
+                    let _ = ledger.record_obligation(
+                        &NewObligation {
+                            obligation_id: &id,
+                            target: &target_string,
+                            job_id: None,
+                            session_key: "",
+                            platform: target.platform.as_str(),
+                            chat_id: target.chat_id.as_deref().unwrap_or(""),
+                            thread_id: target.thread_id.as_deref(),
+                            content: "",
+                            adapter_profile: None,
+                            owner: owner_stamp(),
+                        },
+                        now,
+                    );
                     let _ = ledger.mark_attempting(&id, now);
                 }
                 let result = send(target);
@@ -182,7 +520,37 @@ impl DeliveryRouter {
                         let _ = ledger.mark_delivered(&id, now);
                     } else {
                         let error = result.error.as_deref().unwrap_or("delivery failed");
-                        let _ = ledger.mark_failed(&id, error, Some(now + 30.0), now);
+                        let attempts = ledger.get(&id).ok().flatten().map_or(1, |row| row.attempts);
+                        let next_attempt_at = retry_not_before(now, Some(error), attempts);
+                        let _ = ledger.mark_failed(&id, error, next_attempt_at, now);
+                    }
+                }
+                result
+            })
+            .collect()
+    }
+
+    /// Redeliver claimed ledger rows through `send`, applying the visible duplicate marker and
+    /// recording delivered/failed outcomes. Adopted flood rows are left for the flood timer.
+    pub fn redeliver_claimed(
+        &self,
+        claimed: &[ClaimedObligation],
+        send: impl Fn(&ClaimedObligation, &str) -> DeliveryResult,
+        now: f64,
+    ) -> Vec<DeliveryResult> {
+        claimed
+            .iter()
+            .filter(|row| !row.adopted)
+            .map(|row| {
+                let content = redelivery_content(row);
+                let result = send(row, &content);
+                if let Some(ledger) = &self.ledger {
+                    if result.success {
+                        let _ = ledger.mark_delivered(&row.obligation_id, now);
+                    } else {
+                        let error = result.error.as_deref().unwrap_or("delivery failed");
+                        let next_attempt_at = retry_not_before(now, Some(error), row.attempts);
+                        let _ = ledger.mark_failed(&row.obligation_id, error, next_attempt_at, now);
                     }
                 }
                 result
@@ -307,6 +675,306 @@ mod tests {
         let failed = rows.iter().find(|row| row.target == "nope:1").unwrap();
         assert_eq!(failed.state, hermes_sqlite::DeliveryState::Failed);
         assert_eq!(failed.last_error.as_deref(), Some("unknown platform"));
-        assert_eq!(failed.next_attempt_at, Some(130.0));
+        // One attempt spent: the second backoff tier (120 s).
+        assert_eq!(failed.next_attempt_at, Some(220.0));
+    }
+
+    fn record_full(
+        ledger: &SqliteDeliveryLedger,
+        id: &str,
+        platform: &str,
+        profile: Option<&str>,
+        owner: OwnerStamp,
+        content: &str,
+        now: f64,
+    ) {
+        ledger
+            .record_obligation(
+                &NewObligation {
+                    obligation_id: id,
+                    target: &format!("{platform}:42"),
+                    job_id: None,
+                    session_key: &format!("sk-{id}"),
+                    platform,
+                    chat_id: "42",
+                    thread_id: None,
+                    content,
+                    adapter_profile: profile,
+                    owner,
+                },
+                now,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn dead_errors_are_classified_with_chat_level_not_found() {
+        assert_eq!(
+            classify_dead_error("Forbidden: bot was blocked by the user"),
+            Some("forbidden")
+        );
+        assert_eq!(
+            classify_dead_error("Bad Request: chat not found"),
+            Some("not_found")
+        );
+        assert_eq!(
+            classify_dead_error("Bad Request: message to edit not found"),
+            None
+        );
+        assert_eq!(classify_dead_error("Bad Request: thread not found"), None);
+        // A sub-chat marker wins when both appear.
+        assert_eq!(
+            classify_dead_error("chat not found: message to edit not found"),
+            None
+        );
+        assert_eq!(classify_dead_error("503 Service Unavailable"), None);
+        assert!(is_chat_level_not_found("chat not found"));
+        assert!(!is_chat_level_not_found("thread not found"));
+    }
+
+    #[test]
+    fn retry_policy_applies_backoff_flood_reconnect_and_dead_rules() {
+        assert!(is_reconnect_only(" send_path_degraded "));
+        assert_eq!(
+            retry_not_before(1000.0, Some("503 Service Unavailable"), 0),
+            Some(1030.0)
+        );
+        assert_eq!(
+            retry_not_before(1000.0, Some("503 Service Unavailable"), 1),
+            Some(1120.0)
+        );
+        assert_eq!(
+            retry_not_before(1000.0, Some("503 Service Unavailable"), 2),
+            None
+        );
+        assert_eq!(
+            retry_not_before(1000.0, Some("send_path_degraded"), 1),
+            Some(1000.0)
+        );
+        assert_eq!(
+            retry_not_before(1000.0, Some("flood_control:30"), 1),
+            Some(1030.0)
+        );
+        assert_eq!(
+            retry_not_before(
+                1000.0,
+                Some("Flood control exceeded. Retry in 7 seconds"),
+                0
+            ),
+            Some(1007.0)
+        );
+        assert_eq!(
+            retry_not_before(1000.0, Some("Forbidden: bot was blocked"), 0),
+            None
+        );
+        assert_eq!(retry_not_before(1000.0, None, 0), Some(1030.0));
+    }
+
+    #[test]
+    fn owner_liveness_uses_pid_and_start_time_fingerprint() {
+        assert!(!owner_alive_with(None, None, |_| Some(1), |_| true));
+        assert!(!owner_alive_with(Some(0), None, |_| Some(1), |_| true));
+        // Unreadable start time falls back to the cross-platform pid probe.
+        assert!(owner_alive_with(Some(123), Some(99), |_| None, |_| true));
+        assert!(!owner_alive_with(Some(123), Some(99), |_| None, |_| false));
+        // Readable start time: exact incarnation or drift tolerance matches; recycled pid does not.
+        assert!(owner_alive_with(
+            Some(123),
+            Some(1000),
+            |_| Some(1100),
+            |_| true
+        ));
+        assert!(!owner_alive_with(
+            Some(123),
+            Some(1000),
+            |_| Some(1300),
+            |_| true
+        ));
+        assert!(owner_alive_with(Some(123), None, |_| Some(1100), |_| false));
+        // Current process is alive; an impossible pid/start is dead.
+        assert!(owner_alive(Some(i64::from(std::process::id())), None));
+        assert!(!owner_alive(Some(999_999_999), Some(1)));
+    }
+
+    #[test]
+    fn recoverable_sweep_claims_dead_owner_rows_with_markers() {
+        let temporary = tempfile::tempdir().unwrap();
+        let ledger = SqliteDeliveryLedger::open(temporary.path().to_owned());
+        let dead = OwnerStamp {
+            pid: 999_999_999,
+            started_at: Some(1),
+        };
+        record_full(&ledger, "plain", "telegram", None, dead, "hello", 100.0);
+        record_full(&ledger, "crashed", "telegram", None, dead, "world", 100.0);
+        ledger.mark_obligation_attempting("crashed", 101.0).unwrap();
+
+        let claimed = sweep_recoverable(&ledger, 110.0, None, None).unwrap();
+        let by_id: BTreeMap<_, _> = claimed
+            .into_iter()
+            .map(|row| (row.obligation_id.clone(), row))
+            .collect();
+        assert_eq!(by_id["plain"].content, "hello");
+        assert!(!by_id["plain"].needs_marker);
+        assert_eq!(redelivery_content(&by_id["plain"]), "hello");
+        assert!(by_id["crashed"].needs_marker);
+        assert_eq!(
+            redelivery_content(&by_id["crashed"]),
+            format!("{RECOVERED_MARKER}world")
+        );
+        assert!(
+            sweep_recoverable(&ledger, 111.0, None, None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn runtime_sweep_and_pending_retries_follow_deadlines_and_profiles() {
+        let temporary = tempfile::tempdir().unwrap();
+        let ledger = SqliteDeliveryLedger::open(temporary.path().to_owned());
+        let now = owner_stamp();
+        assert!(
+            now.started_at.is_some(),
+            "process start time expected on this platform"
+        );
+
+        record_full(&ledger, "degraded", "telegram", None, now, "hello", 1000.0);
+        ledger
+            .mark_obligation_failed("degraded", "send_path_degraded", 1000.0)
+            .unwrap();
+        record_full(&ledger, "busy", "telegram", None, now, "hello", 1000.0);
+        ledger
+            .mark_obligation_failed("busy", "503 Service Unavailable", 1000.0)
+            .unwrap();
+        record_full(
+            &ledger,
+            "reviewer",
+            "telegram",
+            Some("reviewer"),
+            now,
+            "hi",
+            1000.0,
+        );
+        ledger
+            .mark_obligation_failed("reviewer", "send_path_degraded", 1000.0)
+            .unwrap();
+        record_full(&ledger, "flood", "telegram", None, now, "flood", 1000.0);
+        ledger
+            .mark_obligation_failed("flood", "flood_control:30", 1000.0)
+            .unwrap();
+
+        // Reconnect-only rows are never timer driven; other rows wait their tier/penalty.
+        let pending = pending_retries(&ledger, 1060.0).unwrap();
+        assert_eq!(
+            pending,
+            vec![PendingRetry {
+                platform: "telegram".into(),
+                profile: "default".into(),
+                not_before: 1030.0,
+            }]
+        );
+
+        let claimed = sweep_failed_for_runtime(&ledger, "telegram", 1000.0, None).unwrap();
+        assert_eq!(
+            claimed
+                .iter()
+                .map(|row| row.obligation_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["degraded"]
+        );
+        assert_eq!(claimed[0].marker.as_deref(), Some(RECONNECTED_MARKER));
+        assert_eq!(claimed[0].last_error.as_deref(), Some("send_path_degraded"));
+
+        // Before its deadline the backoff/flood rows are left failed; after it, claimed.
+        assert!(
+            sweep_failed_for_runtime(&ledger, "telegram", 1010.0, None)
+                .unwrap()
+                .is_empty()
+        );
+        let claimed = sweep_failed_for_runtime(&ledger, "telegram", 1031.0, None).unwrap();
+        let by_id: BTreeMap<_, _> = claimed
+            .iter()
+            .map(|row| (row.obligation_id.as_str(), row))
+            .collect();
+        assert_eq!(
+            by_id.keys().copied().collect::<HashSet<_>>(),
+            HashSet::from(["busy", "flood"])
+        );
+        assert_eq!(by_id["busy"].marker.as_deref(), Some(RECONNECTED_MARKER));
+        assert_eq!(by_id["flood"].marker.as_deref(), Some(FLOOD_MARKER));
+        assert_eq!(
+            redelivery_content(by_id["flood"]),
+            format!("{FLOOD_MARKER}flood")
+        );
+
+        // The reviewer profile is scoped to its own bot identity.
+        let claimed =
+            sweep_failed_for_runtime(&ledger, "telegram", 1000.0, Some("reviewer")).unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].obligation_id, "reviewer");
+        assert_eq!(claimed[0].profile, "reviewer");
+
+        // An unsent claim releases back to failed without spending the attempt.
+        let released =
+            release_runtime_claim(&ledger, "degraded", "send_path_degraded", 1020.0).unwrap();
+        assert!(released);
+        let row = ledger.get("degraded").unwrap().unwrap();
+        assert_eq!(row.state, hermes_sqlite::DeliveryState::Failed);
+        assert_eq!(row.attempts, 0);
+        assert_eq!(row.last_error.as_deref(), Some("send_path_degraded"));
+    }
+
+    #[test]
+    fn router_redelivers_claimed_rows_with_markers_and_records_outcome() {
+        let temporary = tempfile::tempdir().unwrap();
+        let ledger = SqliteDeliveryLedger::open(temporary.path().to_owned());
+        let dead = OwnerStamp {
+            pid: 999_999_999,
+            started_at: Some(1),
+        };
+        record_full(&ledger, "ok", "telegram", None, dead, "hello", 100.0);
+        record_full(&ledger, "bad", "telegram", None, dead, "world", 100.0);
+        ledger.mark_obligation_attempting("bad", 101.0).unwrap();
+        let claimed = sweep_recoverable(&ledger, 110.0, None, None).unwrap();
+        let router = DeliveryRouter::with_ledger(ledger.clone());
+        let results = router.redeliver_claimed(
+            &claimed,
+            |row, content| {
+                if row.obligation_id == "ok" {
+                    assert_eq!(content, "hello");
+                    DeliveryResult {
+                        target: row.platform.clone(),
+                        success: true,
+                        message_id: Some("m1".into()),
+                        error: None,
+                    }
+                } else {
+                    assert_eq!(content, format!("{RECOVERED_MARKER}world"));
+                    DeliveryResult {
+                        target: row.platform.clone(),
+                        success: false,
+                        message_id: None,
+                        error: Some("flood_control:10".into()),
+                    }
+                }
+            },
+            120.0,
+        );
+        assert_eq!(results.len(), 2);
+        let ok = ledger.get("ok").unwrap().unwrap();
+        assert_eq!(ok.state, hermes_sqlite::DeliveryState::Delivered);
+        let bad = ledger.get("bad").unwrap().unwrap();
+        assert_eq!(bad.state, hermes_sqlite::DeliveryState::Failed);
+        assert_eq!(bad.next_attempt_at, Some(130.0));
+    }
+
+    #[test]
+    fn obligation_id_is_stable_and_distinct() {
+        let a = compute_obligation_id("sk1", "msg1", "hello");
+        assert_eq!(a, compute_obligation_id("sk1", "msg1", "hello"));
+        assert_ne!(a, compute_obligation_id("sk1:threadB", "msg1", "hello"));
+        assert_ne!(a, compute_obligation_id("sk1", "msg2", "hello"));
+        assert_ne!(a, compute_obligation_id("sk1", "msg1", "other"));
+        assert_eq!(a.len(), 24);
     }
 }
