@@ -21,38 +21,12 @@ use hermes_runtime::cron_planning::{
 use hermes_sqlite::{CronOutcome, SqliteCronClaims};
 use serde_json::{Map, Value, json};
 
-use crate::cron_run::{adapter, build_model, execute_claimed};
+use crate::cron_incidents_cmd;
+use crate::cron_run::{Cancelled, adapter, build_model, execute_claimed, require_prompt_only};
 use crate::{Tools, cron_list, profiles};
 
 /// Upstream's `ONESHOT_RUN_CLAIM_TTL_SECONDS`.
 pub const DEFAULT_CLAIM_TTL_SECONDS: i64 = 1800;
-
-const ALLOWED: &[&str] = &[
-    "id",
-    "name",
-    "prompt",
-    "enabled",
-    "state",
-    "paused_at",
-    "paused_reason",
-    "schedule",
-    "schedule_display",
-    "next_run_at",
-    "last_run_at",
-    "created_at",
-    "updated_at",
-    "catch_up",
-    "grace_minutes",
-    "repeat",
-    "failure_streak",
-    "last_status",
-    "last_error",
-    "last_failure",
-    "last_run_silent",
-    "last_dispatch",
-    "deliver",
-    "timezone",
-];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -115,27 +89,25 @@ fn jobs_mut(doc: &mut Value) -> Result<&mut Vec<Value>> {
     }
 }
 
-/// Apply `f` to one job record and atomically rewrite the store.
+/// Apply `f` to one job record and atomically rewrite the store. The whole read-modify-write
+/// runs under the upstream jobs lock (`cron/jobs.py:_jobs_lock`).
 fn update(ctx: &Ctx, id: &str, f: impl FnOnce(&mut Map<String, Value>)) -> Result<()> {
-    let mut doc = read_doc(&ctx.root)?;
-    let job = jobs_mut(&mut doc)?
-        .iter_mut()
-        .filter_map(Value::as_object_mut)
-        .find(|j| j.get("id").and_then(Value::as_str) == Some(id))
-        .context("job disappeared during tick")?;
-    f(job);
-    if let Value::Object(map) = &mut doc {
-        map.insert(
-            "updated_at".into(),
-            Value::String(ctx.now_local().to_rfc3339()),
-        );
-    }
-    let path = jobs_path(&ctx.root);
-    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("cron dir")?)?;
-    serde_json::to_writer_pretty(&mut tmp, &doc)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(&path).map_err(|e| e.error)?;
-    Ok(())
+    cron_list::with_jobs_lock(&ctx.root, || {
+        let mut doc = read_doc(&ctx.root)?;
+        let job = jobs_mut(&mut doc)?
+            .iter_mut()
+            .filter_map(Value::as_object_mut)
+            .find(|j| j.get("id").and_then(Value::as_str) == Some(id))
+            .context("job disappeared during tick")?;
+        f(job);
+        if let Value::Object(map) = &mut doc {
+            map.insert(
+                "updated_at".into(),
+                Value::String(ctx.now_local().to_rfc3339()),
+            );
+        }
+        cron_list::write_jobs(&ctx.root, &doc)
+    })
 }
 
 fn parse_instant(value: &Value, field: &str) -> Result<DateTime<Utc>> {
@@ -149,18 +121,7 @@ fn parse_instant(value: &Value, field: &str) -> Result<DateTime<Utc>> {
 }
 
 fn spec(ctx: &Ctx, object: &Map<String, Value>) -> Result<Spec> {
-    for (key, value) in object {
-        ensure!(
-            ALLOWED.contains(&key.as_str()) || value.is_null(),
-            "unsupported job field: {key}"
-        );
-    }
-    ensure!(
-        object
-            .get("deliver")
-            .is_none_or(|v| v.is_null() || v.as_str() == Some("local")),
-        "unsupported job field: deliver"
-    );
+    require_prompt_only(object)?;
     let prompt = object
         .get("prompt")
         .and_then(Value::as_str)
@@ -604,29 +565,96 @@ async fn job(ctx: &Ctx, id: &str) -> Result<Vec<String>> {
             return Ok(out);
         }
     };
-    let ok = outcome.is_ok();
-    let detail = outcome.as_ref().err().map(|e| {
-        let text = format!("{e:#}");
-        text.chars().take(500).collect::<String>()
-    });
+    let verdict = Verdict::of(&outcome);
+    record_run(ctx, id, &spec, &verdict, false)?;
+    out.push(format!("{id}: ran {occurrence}: {}", verdict.label()));
+    if let Ok(response) = outcome {
+        out.push(format!("{id}: response: {response}"));
+    }
+    Ok(out)
+}
+
+/// How a run ended. A `cron cancel` is a terminal outcome but not a failure.
+enum Verdict {
+    Ok,
+    Failed(String),
+    Cancelled,
+}
+
+impl Verdict {
+    fn of(outcome: &Result<String>) -> Self {
+        match outcome {
+            Ok(_) => Self::Ok,
+            Err(error) if error.downcast_ref::<Cancelled>().is_some() => Self::Cancelled,
+            Err(error) => Self::Failed(format!("{error:#}").chars().take(500).collect()),
+        }
+    }
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Ok => "succeeded",
+            Self::Failed(_) => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Upstream `mark_job_run` (`cron/jobs.py:2466`): stamp the outcome, bump `repeat.completed`,
+/// recompute `next_run_at` or retire the record. An `extra` (manual, off-slot) run leaves the
+/// repeat budget and the pending occurrence alone (`cron/extra_fire.py:settle`). Incident
+/// bookkeeping follows `cron/scheduler.py:2823-2827`.
+fn record_run(ctx: &Ctx, id: &str, spec: &Spec, verdict: &Verdict, extra: bool) -> Result<()> {
+    let recurring = spec.kind != Kind::Once;
     let finished = ctx.now_local().to_rfc3339();
-    let fresh_next = next_recurring(ctx, &spec, ctx.now);
+    let fresh_next = next_recurring(ctx, spec, ctx.now);
+    let now = ctx.now_local();
     update(ctx, id, |j| {
         j.insert("last_run_at".into(), json!(finished));
         j.insert("last_run_silent".into(), json!(false));
-        j.insert("last_status".into(), json!(if ok { "ok" } else { "error" }));
-        j.insert("last_error".into(), json!(detail));
+        j.remove("manual_run_at");
         let streak = j.get("failure_streak").and_then(Value::as_u64).unwrap_or(0);
-        if ok {
-            j.insert("failure_streak".into(), json!(0));
-        } else {
-            j.insert("failure_streak".into(), json!(streak + 1));
-            j.insert(
-                "last_failure".into(),
-                json!({"at": finished, "detail": detail}),
-            );
+        match verdict {
+            Verdict::Ok => {
+                j.insert("last_status".into(), json!("ok"));
+                j.insert("last_error".into(), Value::Null);
+                j.insert("failure_streak".into(), json!(0));
+            }
+            Verdict::Cancelled => {
+                j.insert("last_status".into(), json!("cancelled"));
+                j.insert("last_error".into(), Value::Null);
+            }
+            Verdict::Failed(detail) => {
+                j.insert("last_status".into(), json!("error"));
+                j.insert("last_error".into(), json!(detail));
+                j.insert("failure_streak".into(), json!(streak + 1));
+                j.insert(
+                    "last_failure".into(),
+                    json!({"at": finished, "detail": detail}),
+                );
+            }
         }
         j.remove("fire_claim");
+        j.remove("pending_slot");
+        if extra {
+            let pending = j
+                .get("next_run_at")
+                .and_then(Value::as_str)
+                .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+                .is_some_and(|at| at > now);
+            if !pending {
+                // The slot passed while the run was in flight: a one-shot fires at once, a
+                // recurring job drops it for its next natural occurrence.
+                match (recurring, fresh_next) {
+                    (false, _) => {
+                        j.insert("next_run_at".into(), json!(finished));
+                    }
+                    (true, Some(next)) => {
+                        j.insert("next_run_at".into(), json!(next.to_rfc3339()));
+                    }
+                    (true, None) => {}
+                }
+            }
+            return;
+        }
         let mut done = !recurring;
         if let Some(repeat) = j.get_mut("repeat").and_then(Value::as_object_mut) {
             let completed = repeat.get("completed").and_then(Value::as_u64).unwrap_or(0) + 1;
@@ -642,7 +670,9 @@ async fn job(ctx: &Ctx, id: &str) -> Result<Vec<String>> {
             complete(j);
         } else if let Some(n) = fresh_next {
             j.insert("next_run_at".into(), json!(n.to_rfc3339()));
-            j.insert("state".into(), json!("scheduled"));
+            if j.get("state").and_then(Value::as_str) != Some("paused") {
+                j.insert("state".into(), json!("scheduled"));
+            }
         } else {
             j.insert("state".into(), json!("error"));
             j.insert(
@@ -651,12 +681,192 @@ async fn job(ctx: &Ctx, id: &str) -> Result<Vec<String>> {
             );
         }
     })?;
-    out.push(format!(
-        "{id}: ran {occurrence}: {}",
-        if ok { "succeeded" } else { "failed" }
-    ));
-    if let Ok(response) = outcome {
-        out.push(format!("{id}: response: {response}"));
+    match verdict {
+        Verdict::Ok => cron_incidents_cmd::record_recovery(&ctx.root, id),
+        Verdict::Failed(detail) => {
+            cron_incidents_cmd::record_failure(&ctx.root, id, detail);
+        }
+        Verdict::Cancelled => {}
     }
-    Ok(out)
+    Ok(())
+}
+
+/// Result of `hermes cron run`.
+pub struct ManualRun {
+    pub lines: Vec<String>,
+    pub response: Option<String>,
+    pub success: bool,
+}
+
+/// `hermes cron run`: upstream `_job_action("run")` -> `_action_run` -> `claim_job_for_fire(manual=True)`
+/// (`cron/jobs.py:2710`) -> `run_one_job`. A paused/disabled/finished job is refused with
+/// upstream's `NOT_RUNNABLE_ERROR` (`cron/constants.py`); a live claim refuses a double fire. A run
+/// before the stored slot is an extra fire that preserves the slot and repeat budget; a run once
+/// the slot is due (or when none is stored) IS the occurrence and advances the record.
+pub async fn run_manual(
+    root: PathBuf,
+    now: DateTime<Utc>,
+    fixture: Option<PathBuf>,
+    ttl: i64,
+    reference: &str,
+) -> Result<ManualRun> {
+    let config = ModelConfig::parse(&profiles::read_config(&root)?)
+        .context("read profile model settings")?;
+    let profile_zone = config
+        .timezone
+        .as_deref()
+        .map(str::parse::<Tz>)
+        .transpose()
+        .context("profile timezone must be a valid IANA timezone")?;
+    let jobs = cron_list::read_jobs(&root)?;
+    let index = cron_list::resolve_job_index(&jobs, reference)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "Failed to run job: Job with ID or name '{reference}' not found. Use `hermes cron list` to inspect jobs."
+        )
+    })?;
+    let object = jobs[index].as_object().context("invalid job")?.clone();
+    let id = object
+        .get("id")
+        .and_then(Value::as_str)
+        .context("job has no id")?
+        .to_owned();
+    let label = format!(
+        "{} ({reference})",
+        object
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(reference)
+    );
+    let mut lines = vec![format!("Triggered job: {label}")];
+    let skipped = |mut lines: Vec<String>, why: &str| {
+        lines.push(format!("  {why}"));
+        ManualRun {
+            lines,
+            response: None,
+            success: true,
+        }
+    };
+    // is_job_runnable (jobs.py:540): enabled, with no pause marker.
+    let enabled = !matches!(object.get("enabled"), Some(Value::Bool(false)));
+    let paused = object.get("state").and_then(Value::as_str) == Some("paused")
+        || object
+            .get("paused_at")
+            .is_some_and(|v| !v.is_null() && v != "");
+    if !enabled || paused {
+        return Ok(skipped(
+            lines,
+            "Job is paused/disabled; resume it before running.",
+        ));
+    }
+    // Refuse unsupported jobs before any store is created.
+    require_prompt_only(&object)?;
+    let ctx = Ctx {
+        claims: SqliteCronClaims::open(root.clone())
+            .await
+            .map_err(adapter)?,
+        root: root.clone(),
+        now,
+        profile_zone,
+        ttl,
+        config,
+        fixture,
+    };
+    let spec = spec(&ctx, &object)?;
+    let state = object.get("state").and_then(Value::as_str).unwrap_or("");
+    ensure!(
+        state != "error" || spec.kind != Kind::Once,
+        "one-shot job is in error state"
+    );
+
+    // Live claim -> refuse; a stale one is fenced as failed and recovered (as the tick does).
+    if let Some(claim) = ctx.claims.get(&id).await.map_err(adapter)? {
+        let stamp = ctx.claims.claimed_at(&id).await.map_err(adapter)?;
+        let age = stamp.map(|t| now.timestamp() - t);
+        if !age.is_some_and(|a| a < 0 || a >= ttl) {
+            return Ok(skipped(
+                lines,
+                "Job is already being fired by the scheduler; not run again.",
+            ));
+        }
+        ensure!(
+            ctx.claims
+                .finish(&claim, CronOutcome::Failed)
+                .await
+                .map_err(adapter)?,
+            "stale claim changed during recovery"
+        );
+    }
+
+    let tools = Tools::new(false, &[], None, &root).in_cron();
+    let mut model = build_model(&root, &ctx.config, &tools, ctx.fixture.as_deref())?;
+    let occurrence = now.to_rfc3339_opts(chrono::SecondsFormat::Micros, false);
+    let Some(claim) = ctx
+        .claims
+        .try_claim_at(&id, &occurrence, now.timestamp())
+        .await
+        .map_err(adapter)?
+    else {
+        return Ok(skipped(
+            lines,
+            "Job is already being fired by the scheduler; not run again.",
+        ));
+    };
+
+    let stored_next = match object.get("next_run_at") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(parse_instant(value, "next_run_at")?),
+    };
+    let extra = stored_next.is_some_and(|next| next > now);
+    if !extra && spec.kind != Kind::Once {
+        // Claiming the due occurrence advances the schedule before dispatch (jobs.py:2766-2775).
+        if let Some(next) = next_recurring(&ctx, &spec, now) {
+            let advance = update(&ctx, &id, |j| {
+                j.insert("next_run_at".into(), json!(next.to_rfc3339()));
+            });
+            if let Err(error) = advance {
+                ctx.claims.release(&claim).await.map_err(adapter)?;
+                return Err(error.context("could not persist advancement; claim released"));
+            }
+        }
+    }
+    let executed = execute_claimed(
+        root.clone(),
+        &ctx.claims,
+        &claim,
+        &mut model,
+        &tools,
+        &ctx.config,
+        spec.prompt.clone(),
+    )
+    .await;
+    let outcome = match executed {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            lines.push(format!("  Job could not be dispatched: {error:#}"));
+            return Ok(ManualRun {
+                lines,
+                response: None,
+                success: false,
+            });
+        }
+    };
+    let verdict = Verdict::of(&outcome);
+    record_run(&ctx, &id, &spec, &verdict, extra)?;
+    let next = cron_list::resolve_job(&root, &id)?.and_then(|job| {
+        job.get("next_run_at")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    });
+    if let Some(next) = next {
+        lines.push(format!("  Next run: {next}"));
+    }
+    lines.push(match &verdict {
+        Verdict::Cancelled => "  Ran now: cancelled.".to_owned(),
+        v => format!("  Ran now: {}.", v.label()),
+    });
+    Ok(ManualRun {
+        lines,
+        response: outcome.ok(),
+        success: !matches!(verdict, Verdict::Failed(_)),
+    })
 }
