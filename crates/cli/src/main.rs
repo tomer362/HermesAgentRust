@@ -1495,10 +1495,10 @@ async fn run() -> Result<()> {
             );
             let is_resume = resume.is_some();
             let id = resume.unwrap_or_else(SessionId::new_interactive);
+            let soul = profiles::read_soul(&root)?;
+            let static_system_prefix = tools.static_system_prefix(soul.as_deref());
             // A session keeps the system prompt it started with; a new one assembles it fresh.
-            let system_prompt =
-                session_prompt::resolve(&root, &id, &mut tools, profiles::read_soul(&root)?)
-                    .await?;
+            let system_prompt = session_prompt::resolve(&root, &id, &mut tools, soul).await?;
             let profile_config = ModelConfig::parse(&profiles::read_config(&root)?)
                 .context("read selected profile model settings")?;
             let max_model_calls = max_turns
@@ -1562,7 +1562,12 @@ async fn run() -> Result<()> {
                         mode: api_mode,
                         stream,
                         definitions,
+                        session_system_prompt: system_prompt.clone(),
                         system_prompt,
+                        static_system_prefix: static_system_prefix.clone(),
+                        provider: provider_name.as_deref(),
+                        session_source: Some(if interactive_chat { "cli" } else { "oneshot" }),
+                        custom_providers: Some(&custom_providers),
                         cache_ttl,
                         route_ttl_ceilings: &route_ttl_ceilings,
                         reasoning: profile_config.reasoning_for_model(&main_model_name),
@@ -1581,6 +1586,7 @@ async fn run() -> Result<()> {
                         base_url: base_url.clone(),
                         model: main_model_name.clone(),
                         mode: api_mode,
+                        provider: provider_name.clone(),
                         cache_ttl,
                         route_ttl_ceilings: route_ttl_ceilings.clone(),
                         reasoning: profile_config.reasoning_for_model(&main_model_name),

@@ -6,9 +6,21 @@
 //! credential values themselves belongs to the caller, so this module never touches the
 //! environment.
 
+use std::collections::BTreeMap;
+
 use saphyr::{Scalar, Yaml};
 
 use crate::yaml::{field, scalar};
+
+/// Per-model settings on a custom provider (`providers.<name>.models.<model>`,
+/// `custom_providers[].models.<model>`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ModelCapabilities {
+    /// Explicit `prompt_caching` opt-in/out; non-boolean values are ignored as upstream does.
+    pub prompt_caching: Option<bool>,
+    /// `context_length` override, when a positive integer.
+    pub context_length: Option<u64>,
+}
 
 /// A normalized custom provider entry, in the legacy `custom_providers` shape.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -25,10 +37,23 @@ pub struct CustomProvider {
     pub api_mode: Option<String>,
     /// `model` / `default_model`.
     pub model: Option<String>,
+    /// `models.<model>` capabilities, keyed by exact runtime model id.
+    pub models: BTreeMap<String, ModelCapabilities>,
     /// `extra_headers`; values may carry credentials and must never be logged.
     pub extra_headers: Vec<(String, String)>,
     /// A `key_cmd` is declared (the port never runs it, but it counts as a declared credential).
     pub key_cmd: bool,
+}
+
+impl CustomProvider {
+    /// Explicit boolean capability declared for exactly `model`, or `None`.
+    pub fn model_capability(&self, model: &str, capability: &str) -> Option<bool> {
+        let model_cfg = self.models.get(model)?;
+        match capability {
+            "prompt_caching" => model_cfg.prompt_caching,
+            _ => None,
+        }
+    }
 }
 
 /// What `custom_providers:` / `providers:` contributed to a profile.
@@ -82,6 +107,37 @@ fn pick_base_url(entry: &Yaml<'_>) -> Option<String> {
         .find(|candidate| plausible_url(candidate))
 }
 
+fn models(entry: &Yaml<'_>) -> BTreeMap<String, ModelCapabilities> {
+    let Some(mapping) = field(entry, "models").and_then(Yaml::as_mapping) else {
+        return BTreeMap::new();
+    };
+    mapping
+        .iter()
+        .filter_map(|(key, value)| {
+            // Keep raw model ids: YAML 1.1 would otherwise turn ids like `off` into booleans.
+            let key = match key {
+                Yaml::Representation(text, _, _) => text.as_ref().to_owned(),
+                _ => return None,
+            };
+            let prompt_caching = match field(value, "prompt_caching").and_then(scalar) {
+                Some(Scalar::Boolean(value)) => Some(value),
+                _ => None,
+            };
+            let context_length = match field(value, "context_length").and_then(scalar) {
+                Some(Scalar::Integer(value)) if value > 0 => u64::try_from(value).ok(),
+                _ => None,
+            };
+            Some((
+                key,
+                ModelCapabilities {
+                    prompt_caching,
+                    context_length,
+                },
+            ))
+        })
+        .collect()
+}
+
 fn headers(entry: &Yaml<'_>) -> Vec<(String, String)> {
     let Some(mapping) = field(entry, "extra_headers").and_then(Yaml::as_mapping) else {
         return Vec::new();
@@ -119,6 +175,7 @@ fn normalize(entry: &Yaml<'_>, provider_key: Option<&str>) -> Option<CustomProvi
         key_env: setting(entry, "key_env").or_else(|| setting(entry, "api_key_env")),
         api_mode: setting(entry, "api_mode").or_else(|| setting(entry, "transport")),
         model: setting(entry, "model").or_else(|| setting(entry, "default_model")),
+        models: models(entry),
         extra_headers: headers(entry),
         key_cmd: setting(entry, "key_cmd").is_some(),
     })
@@ -230,6 +287,67 @@ pub fn normalize_name(value: &str) -> String {
     lower(value).replace(' ', "-")
 }
 
+/// Canonicalize only proven-equivalent route URL components: lowercase scheme and host, drop
+/// default ports, drop trailing slash. Mirrors `hermes_cli.route_identity.normalize_route_base_url`
+/// for the shapes custom-provider routes use.
+pub fn normalize_route_base_url(base_url: &str) -> String {
+    let raw = base_url;
+    if raw.is_empty() || raw.chars().any(|c| c <= ' ') {
+        return raw.to_owned();
+    }
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return raw.to_owned();
+    };
+    let (authority, tail) = rest
+        .split_once('/')
+        .map_or((rest, ""), |(authority, path)| (authority, path));
+    let host = authority.to_ascii_lowercase();
+    let host = if scheme.eq_ignore_ascii_case("http") {
+        host.strip_suffix(":80").unwrap_or(&host).to_owned()
+    } else if scheme.eq_ignore_ascii_case("https") {
+        host.strip_suffix(":443").unwrap_or(&host).to_owned()
+    } else {
+        host
+    };
+    let mut path = if tail.is_empty() {
+        String::new()
+    } else {
+        format!("/{tail}")
+    };
+    if path.ends_with('/') {
+        path.pop();
+    }
+    format!("{}://{}{}", scheme.to_ascii_lowercase(), host, path)
+}
+
+impl CustomProviders {
+    /// Explicit boolean capability for `model` on any entry serving `base_url`, matching the
+    /// normalized route identity. Mirrors `get_custom_provider_model_capability`.
+    pub fn model_capability(&self, model: &str, base_url: &str, capability: &str) -> Option<bool> {
+        if model.is_empty() || base_url.is_empty() || capability.is_empty() {
+            return None;
+        }
+        let target = normalize_route_base_url(base_url);
+        if target.is_empty() {
+            return None;
+        }
+        for entry in &self.entries {
+            if normalize_route_base_url(&entry.base_url) != target {
+                continue;
+            }
+            if let Some(value) = entry.model_capability(model, capability) {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    /// `get_custom_provider_model_capability(..., capability="prompt_caching")`.
+    pub fn prompt_caching(&self, model: &str, base_url: &str) -> Option<bool> {
+        self.model_capability(model, base_url, "prompt_caching")
+    }
+}
+
 impl CustomProviders {
     /// The entry a named provider routes through, or `None`.
     ///
@@ -310,6 +428,53 @@ mod tests {
             "custom_providers:\n  - {name: A, base_url: 'http://h/v1/', model: m}\n  - {name: a, base_url: 'http://H/v1', model: M}\n  - {name: a, base_url: 'http://h/v1', model: other}\nproviders:\n  k: {base_url: 'http://k/v1'}\n  K: {base_url: 'http://k2/v1'}\n",
         );
         assert_eq!(found.entries.len(), 3);
+    }
+
+    #[test]
+    fn reads_per_model_prompt_caching_capabilities_and_context_length() {
+        let found = parse(
+            "providers:\n  proxy:\n    api: 'https://Gateway.Example/v1/'\n    models:\n      fable: {prompt_caching: true, context_length: 1000000}\n      off: {prompt_caching: false}\n      invalid: {prompt_caching: 'true'}\n",
+        );
+        let entry = &found.entries[0];
+        assert_eq!(entry.models["fable"].prompt_caching, Some(true));
+        assert_eq!(entry.models["fable"].context_length, Some(1_000_000));
+        assert_eq!(entry.models["off"].prompt_caching, Some(false));
+        assert_eq!(entry.models["invalid"].prompt_caching, None);
+        assert_eq!(
+            found.prompt_caching("fable", "https://gateway.example/v1"),
+            Some(true)
+        );
+        assert_eq!(
+            found.prompt_caching("off", "https://gateway.example/v1/"),
+            Some(false)
+        );
+        assert_eq!(
+            found.prompt_caching("invalid", "https://gateway.example/v1"),
+            None
+        );
+        assert_eq!(
+            found.prompt_caching("fable", "https://other.example/v1"),
+            None
+        );
+        assert_eq!(found.prompt_caching("", "https://gateway.example/v1"), None);
+    }
+
+    #[test]
+    fn normalizes_route_urls_without_changing_path_case() {
+        use super::normalize_route_base_url;
+        assert_eq!(
+            normalize_route_base_url("HTTPS://Gateway.Example.COM:443/Anthropic/"),
+            "https://gateway.example.com/Anthropic"
+        );
+        assert_eq!(
+            normalize_route_base_url("http://localhost:80/v1/"),
+            "http://localhost/v1"
+        );
+        assert_eq!(
+            normalize_route_base_url("http://localhost:8080/v1/"),
+            "http://localhost:8080/v1"
+        );
+        assert_eq!(normalize_route_base_url(""), "");
     }
 
     #[test]
