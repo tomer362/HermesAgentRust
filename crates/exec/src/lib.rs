@@ -10,6 +10,7 @@
 pub mod backend;
 pub mod capture;
 pub mod local;
+#[cfg(unix)]
 pub mod pty;
 pub mod registry;
 
@@ -19,5 +20,6 @@ pub use backend::{
 };
 pub use capture::strip_ansi;
 pub use local::LocalBackend;
+#[cfg(unix)]
 pub use pty::PtyQueryResponder;
 pub use registry::{MAX_OUTPUT_CHARS, MAX_PROCESSES, Process, Redactor, Registry};
