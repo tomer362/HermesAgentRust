@@ -60,7 +60,7 @@ fn without_a_state_dir_the_home_default_is_used() {
     let bash = stdout(&completion(None, Some(&home), "bash"));
     let expected = format!(
         "local profiles_dir='{}'",
-        home.join(".hermes/profiles").display()
+        home.join(".hermes").join("profiles").display()
     );
     assert!(bash.contains(&expected), "{bash}");
 }
