@@ -99,6 +99,41 @@ fn snapshot(path: &Path) {
     }
 }
 
+/// Same snapshot with stored protocol sidecars on the tool-calling turn and the text turn.
+fn snapshot_with_sidecars(path: &Path) {
+    snapshot(path);
+    let connection = Connection::open(path).unwrap();
+    connection
+        .execute_batch(
+            "ALTER TABLE messages ADD COLUMN codex_message_items TEXT;
+             ALTER TABLE messages ADD COLUMN anthropic_content_blocks TEXT;",
+        )
+        .unwrap();
+    let ordered = json!([
+        {"type":"thinking","thinking":"ordered","signature":"sig-ordered"},
+        {"type":"tool_use","id":"call_1","name":"fixture_echo","input":{"text":"RAW"}},
+        {"type":"text","text":"Between"}
+    ])
+    .to_string();
+    let message_items = json!([{
+        "id":"msg_1","type":"message","role":"assistant","phase":"final_answer",
+        "status":"completed","content":[{"type":"output_text","text":"Exact done."}]
+    }])
+    .to_string();
+    connection
+        .execute(
+            "UPDATE messages SET anthropic_content_blocks = ?1 WHERE id = 2",
+            [ordered],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE messages SET codex_message_items = ?1 WHERE id = 4",
+            [message_items],
+        )
+        .unwrap();
+}
+
 fn read_request(socket: &std::net::TcpStream) -> Value {
     let mut reader = BufReader::new(socket);
     let headers: Vec<_> = (&mut reader)
@@ -121,9 +156,19 @@ fn read_request(socket: &std::net::TcpStream) -> Value {
 
 /// Import the snapshot, resume it against a loopback server, and return the one request.
 fn resumed_request(api_mode: &str, model: &str, path: &str, reply: Value) -> Value {
+    resumed_request_with(snapshot, api_mode, model, path, reply)
+}
+
+fn resumed_request_with(
+    make_snapshot: fn(&Path),
+    api_mode: &str,
+    model: &str,
+    path: &str,
+    reply: Value,
+) -> Value {
     let home = tempfile::tempdir().unwrap();
     let source = home.path().join("python.sqlite3");
-    snapshot(&source);
+    make_snapshot(&source);
     let state = home.path().join("state");
     let imported = Command::new(env!("CARGO_BIN_EXE_hermes"))
         .arg("--state-dir")
@@ -309,6 +354,53 @@ fn responses_replays_imported_encrypted_reasoning_items() {
             {"type":"function_call_output","call_id":"call_1","output":"Echo result"},
             {"type":"reasoning","encrypted_content":"blob","summary":[]},
             {"type":"message","role":"assistant","content":"Done."},
+            {"type":"message","role":"user","content":"More"},
+            {"type":"message","role":"assistant","content":"Fine."},
+            {"type":"message","role":"user","content":"Again"},
+        ])
+    );
+}
+
+#[test]
+fn anthropic_ordered_sidecar_replays_stored_block_order() {
+    let request = resumed_request_with(
+        snapshot_with_sidecars,
+        "anthropic_messages",
+        "kimi-k2",
+        "",
+        anthropic_reply(),
+    );
+    let messages = request["messages"].as_array().unwrap();
+    assert_eq!(
+        messages[1],
+        json!({"role":"assistant","content":[
+            {"type":"thinking","thinking":"ordered","signature":"sig-ordered"},
+            {"type":"tool_use","id":"call_1","name":"fixture_echo","input":{"text":"Echo result"}},
+            {"type":"text","text":"Between"},
+        ]})
+    );
+}
+
+#[test]
+fn responses_replays_imported_codex_message_items_sidecar() {
+    let request = resumed_request_with(
+        snapshot_with_sidecars,
+        "codex_responses",
+        "test",
+        "/v1",
+        json!({"status":"completed","output":[
+            {"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}
+        ]}),
+    );
+    assert_eq!(
+        request["input"],
+        json!([
+            {"type":"message","role":"user","content":"Hi"},
+            {"type":"function_call","call_id":"call_1","name":"fixture_echo","arguments":"{\"text\":\"Echo result\"}"},
+            {"type":"function_call_output","call_id":"call_1","output":"Echo result"},
+            {"type":"reasoning","encrypted_content":"blob","summary":[]},
+            {"type":"message","role":"assistant","status":"completed",
+             "content":[{"type":"output_text","text":"Exact done."}],"phase":"final_answer"},
             {"type":"message","role":"user","content":"More"},
             {"type":"message","role":"assistant","content":"Fine."},
             {"type":"message","role":"user","content":"Again"},

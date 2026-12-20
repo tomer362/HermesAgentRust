@@ -120,6 +120,34 @@ pub struct SessionMetadata {
     pub auto_archived: bool,
     /// Native Python session pin state, retained as imported profile metadata.
     pub pinned: bool,
+    /// Python activity/compression/handoff and session-state columns (all optional or
+    /// defaulted, matching the upstream schema).
+    pub created_source: Option<String>,
+    pub expiry_finalized: bool,
+    pub runtime_revision: Option<i64>,
+    pub runtime_generation: Option<i64>,
+    pub git_metadata_generation: Option<i64>,
+    pub title_source: Option<String>,
+    pub last_activity_at: Option<f64>,
+    pub last_activity_description: Option<String>,
+    pub last_activity_provenance: Option<String>,
+    pub handoff_state: Option<String>,
+    pub handoff_platform: Option<String>,
+    pub handoff_error: Option<String>,
+    pub compression_failure_cooldown_until: Option<f64>,
+    pub compression_failure_error: Option<String>,
+    pub compression_fallback_streak: Option<i64>,
+    pub compression_ineffective_count: Option<i64>,
+    pub compression_recovery_deadline: Option<f64>,
+    pub compression_overload_streak: Option<i64>,
+    pub profile_name: Option<String>,
+    pub transport_profile: Option<String>,
+    pub rewind_count: Option<i64>,
+    pub hidden: bool,
+    pub last_read_at: Option<f64>,
+    pub tool_names: Option<String>,
+    pub transcript_revision: Option<i64>,
+    pub prompt_cache_clock: Option<String>,
 }
 
 /// Metadata-only row returned by the profile-local session inventory.
@@ -1302,13 +1330,17 @@ pub struct MessageMetadata {
     pub reasoning_details: Option<String>,
     /// JSON array text exactly as stored by Python (Responses reasoning items).
     pub codex_reasoning_items: Option<String>,
+    /// JSON array text exactly as stored by Python (Responses assistant message items).
+    pub codex_message_items: Option<String>,
+    /// JSON array text exactly as stored by Python (ordered Anthropic content blocks).
+    pub anthropic_content_blocks: Option<String>,
 }
 
 /// Type tag of the private reasoning carrier an import stores on assistant messages.
 pub const IMPORTED_REASONING_TYPE: &str = "hermes.imported_reasoning";
 
 /// Columns added to the Rust `messages` table after the initial schema: (name, SQL type).
-const EXTRA_MESSAGE_COLUMNS: [(&str, &str); 7] = [
+const EXTRA_MESSAGE_COLUMNS: [(&str, &str); 9] = [
     ("timestamp", "REAL"),
     ("token_count", "INTEGER"),
     ("finish_reason", "TEXT"),
@@ -1316,6 +1348,8 @@ const EXTRA_MESSAGE_COLUMNS: [(&str, &str); 7] = [
     ("reasoning_content", "TEXT"),
     ("reasoning_details", "TEXT"),
     ("codex_reasoning_items", "TEXT"),
+    ("codex_message_items", "TEXT"),
+    ("anthropic_content_blocks", "TEXT"),
 ];
 
 type ImportedSession = (
@@ -1326,7 +1360,7 @@ type ImportedSession = (
 );
 
 /// Columns added to `session_metadata` after the lineage slice: (name, SQL type).
-const EXTRA_METADATA_COLUMNS: [(&str, &str); 37] = [
+const EXTRA_METADATA_COLUMNS: [(&str, &str); 62] = [
     ("source", "TEXT"),
     ("title", "TEXT"),
     ("model", "TEXT"),
@@ -1364,6 +1398,31 @@ const EXTRA_METADATA_COLUMNS: [(&str, &str); 37] = [
     ("auto_archived", "INTEGER NOT NULL DEFAULT 0"),
     ("pinned", "INTEGER NOT NULL DEFAULT 0"),
     ("rewind_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("created_source", "TEXT"),
+    ("expiry_finalized", "INTEGER NOT NULL DEFAULT 0"),
+    ("runtime_revision", "INTEGER"),
+    ("runtime_generation", "INTEGER"),
+    ("git_metadata_generation", "INTEGER"),
+    ("title_source", "TEXT"),
+    ("last_activity_at", "REAL"),
+    ("last_activity_description", "TEXT"),
+    ("last_activity_provenance", "TEXT"),
+    ("handoff_state", "TEXT"),
+    ("handoff_platform", "TEXT"),
+    ("handoff_error", "TEXT"),
+    ("compression_failure_cooldown_until", "REAL"),
+    ("compression_failure_error", "TEXT"),
+    ("compression_fallback_streak", "INTEGER"),
+    ("compression_ineffective_count", "INTEGER"),
+    ("compression_recovery_deadline", "REAL"),
+    ("compression_overload_streak", "INTEGER"),
+    ("profile_name", "TEXT"),
+    ("transport_profile", "TEXT"),
+    ("hidden", "INTEGER NOT NULL DEFAULT 0"),
+    ("last_read_at", "REAL"),
+    ("tool_names", "TEXT"),
+    ("transcript_revision", "INTEGER"),
+    ("prompt_cache_clock", "TEXT"),
 ];
 
 /// Read the pinned Python Hermes SQLite session format without opening it for writes.
@@ -1409,26 +1468,32 @@ fn read_python_sessions_with_metadata(
             return Err(io::Error::other("Python snapshot cannot have hard links").into());
         }
     }
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let sidecar = sqlite_sidecar(&source, suffix);
-        match fs::symlink_metadata(sidecar) {
-            Ok(_) => {
-                return Err(io::Error::other(format!(
-                    "Python source is not a standalone SQLite snapshot: {suffix} sidecar exists"
-                ))
-                .into());
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+    let journal = sqlite_sidecar(&source, "-journal");
+    if fs::symlink_metadata(&journal).is_ok() {
+        return Err(io::Error::other(
+            "Python source is not a standalone SQLite snapshot: -journal sidecar exists",
+        )
+        .into());
     }
-    let uri = immutable_sqlite_uri(&source)?;
-    let mut connection = Connection::open_with_flags(
-        uri,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_URI
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
+    // A WAL-mode store can be read as a coherent snapshot only with its committed WAL frames.
+    // Copy the main file and sidecars into an isolated temporary directory and read that copy,
+    // so SQLite's WAL recovery never writes the user's source files or directory.
+    let snapshot = prepare_python_snapshot(&source)?;
+    let readable = snapshot.path();
+    let mut connection = if snapshot.copied {
+        Connection::open_with_flags(
+            readable,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?
+    } else {
+        let uri = immutable_sqlite_uri(readable)?;
+        Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?
+    };
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
     let columns = {
         let mut statement = transaction.prepare("PRAGMA table_info(messages)")?;
@@ -1554,7 +1619,7 @@ enum SessionColumn {
 }
 
 /// Python `sessions` columns read for import, in selection order.
-const PYTHON_SESSION_COLUMNS: [(&str, SessionColumn); 36] = [
+const PYTHON_SESSION_COLUMNS: [(&str, SessionColumn); 62] = [
     ("source", SessionColumn::Text),
     ("parent_session_id", SessionColumn::Text),
     ("started_at", SessionColumn::Real),
@@ -1591,6 +1656,32 @@ const PYTHON_SESSION_COLUMNS: [(&str, SessionColumn); 36] = [
     ("archived", SessionColumn::Flag),
     ("auto_archived", SessionColumn::Flag),
     ("pinned", SessionColumn::Flag),
+    ("created_source", SessionColumn::Text),
+    ("expiry_finalized", SessionColumn::Flag),
+    ("runtime_revision", SessionColumn::Count),
+    ("runtime_generation", SessionColumn::Count),
+    ("git_metadata_generation", SessionColumn::Count),
+    ("title_source", SessionColumn::Text),
+    ("last_activity_at", SessionColumn::Real),
+    ("last_activity_description", SessionColumn::Text),
+    ("last_activity_provenance", SessionColumn::Text),
+    ("handoff_state", SessionColumn::Text),
+    ("handoff_platform", SessionColumn::Text),
+    ("handoff_error", SessionColumn::Text),
+    ("compression_failure_cooldown_until", SessionColumn::Real),
+    ("compression_failure_error", SessionColumn::Text),
+    ("compression_fallback_streak", SessionColumn::Count),
+    ("compression_ineffective_count", SessionColumn::Count),
+    ("compression_recovery_deadline", SessionColumn::Real),
+    ("compression_overload_streak", SessionColumn::Count),
+    ("profile_name", SessionColumn::Text),
+    ("transport_profile", SessionColumn::Text),
+    ("rewind_count", SessionColumn::Count),
+    ("hidden", SessionColumn::Flag),
+    ("last_read_at", SessionColumn::Real),
+    ("tool_names", SessionColumn::Text),
+    ("transcript_revision", SessionColumn::Count),
+    ("prompt_cache_clock", SessionColumn::Text),
 ];
 
 fn python_session_metadata(
@@ -1690,6 +1781,32 @@ fn python_session_metadata(
         archived: flags.get("archived").copied().unwrap_or(false),
         auto_archived: flags.get("auto_archived").copied().unwrap_or(false),
         pinned: flags.get("pinned").copied().unwrap_or(false),
+        created_source: text.remove("created_source"),
+        expiry_finalized: flags.get("expiry_finalized").copied().unwrap_or(false),
+        runtime_revision: count.remove("runtime_revision"),
+        runtime_generation: count.remove("runtime_generation"),
+        git_metadata_generation: count.remove("git_metadata_generation"),
+        title_source: text.remove("title_source"),
+        last_activity_at: real.remove("last_activity_at"),
+        last_activity_description: text.remove("last_activity_description"),
+        last_activity_provenance: text.remove("last_activity_provenance"),
+        handoff_state: text.remove("handoff_state"),
+        handoff_platform: text.remove("handoff_platform"),
+        handoff_error: text.remove("handoff_error"),
+        compression_failure_cooldown_until: real.remove("compression_failure_cooldown_until"),
+        compression_failure_error: text.remove("compression_failure_error"),
+        compression_fallback_streak: count.remove("compression_fallback_streak"),
+        compression_ineffective_count: count.remove("compression_ineffective_count"),
+        compression_recovery_deadline: real.remove("compression_recovery_deadline"),
+        compression_overload_streak: count.remove("compression_overload_streak"),
+        profile_name: text.remove("profile_name"),
+        transport_profile: text.remove("transport_profile"),
+        rewind_count: count.remove("rewind_count"),
+        hidden: flags.get("hidden").copied().unwrap_or(false),
+        last_read_at: real.remove("last_read_at"),
+        tool_names: text.remove("tool_names"),
+        transcript_revision: count.remove("transcript_revision"),
+        prompt_cache_clock: text.remove("prompt_cache_clock"),
     })
 }
 
@@ -1714,6 +1831,8 @@ fn read_python_session_messages(
                 row.get::<_, rusqlite::types::Value>(11)?,
                 row.get::<_, rusqlite::types::Value>(12)?,
                 row.get::<_, rusqlite::types::Value>(13)?,
+                row.get::<_, rusqlite::types::Value>(14)?,
+                row.get::<_, rusqlite::types::Value>(15)?,
             ],
         ))
     })?;
@@ -1864,7 +1983,7 @@ fn read_python_session_messages(
 }
 
 fn python_message_metadata(
-    raw: [rusqlite::types::Value; 7],
+    raw: [rusqlite::types::Value; 9],
     row_id: i64,
 ) -> io::Result<MessageMetadata> {
     use rusqlite::types::Value;
@@ -1876,6 +1995,8 @@ fn python_message_metadata(
         reasoning_content,
         reasoning_details,
         codex_reasoning_items,
+        codex_message_items,
+        anthropic_content_blocks,
     ] = raw;
     let timestamp = match timestamp {
         Value::Null => None,
@@ -1906,12 +2027,22 @@ fn python_message_metadata(
     }
     let codex_reasoning_items =
         python_optional_text(codex_reasoning_items, "codex_reasoning_items", row_id)?;
-    if let Some(items) = &codex_reasoning_items
-        && !serde_json::from_str::<serde_json::Value>(items).is_ok_and(|v| v.is_array())
-    {
-        return Err(io::Error::other(format!(
-            "malformed Python message at row {row_id}: codex_reasoning_items is not a JSON array"
-        )));
+    let codex_message_items =
+        python_optional_text(codex_message_items, "codex_message_items", row_id)?;
+    let anthropic_content_blocks =
+        python_optional_text(anthropic_content_blocks, "anthropic_content_blocks", row_id)?;
+    for (field, value) in [
+        ("codex_reasoning_items", &codex_reasoning_items),
+        ("codex_message_items", &codex_message_items),
+        ("anthropic_content_blocks", &anthropic_content_blocks),
+    ] {
+        if let Some(items) = value
+            && !serde_json::from_str::<serde_json::Value>(items).is_ok_and(|v| v.is_array())
+        {
+            return Err(io::Error::other(format!(
+                "malformed Python message at row {row_id}: {field} is not a JSON array"
+            )));
+        }
     }
     Ok(MessageMetadata {
         timestamp,
@@ -1921,6 +2052,8 @@ fn python_message_metadata(
         reasoning_content: python_optional_text(reasoning_content, "reasoning_content", row_id)?,
         reasoning_details,
         codex_reasoning_items,
+        codex_message_items,
+        anthropic_content_blocks,
     })
 }
 
@@ -1946,6 +2079,18 @@ fn imported_reasoning(meta: &MessageMetadata) -> Vec<serde_json::Value> {
         .filter(|value| !value.is_null())
     {
         carrier.insert("reasoning_details".into(), details);
+    }
+    for (key, value) in [
+        ("codex_message_items", &meta.codex_message_items),
+        ("anthropic_content_blocks", &meta.anthropic_content_blocks),
+    ] {
+        if let Some(parsed) = value
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+            .filter(|value| !value.is_null())
+        {
+            carrier.insert(key.into(), parsed);
+        }
     }
     if carrier.len() > 1 {
         items.push(serde_json::Value::Object(carrier));
@@ -2033,9 +2178,18 @@ fn import_python_sessions_impl(
              cost_status, cost_source, pricing_version, billing_provider, billing_base_url, \
              billing_mode, api_call_count, cwd, git_branch, git_repo_root, user_id, session_key, \
              chat_id, chat_type, thread_id, display_name, origin_json, message_count, \
-             tool_call_count, system_prompt, model_config, archived, auto_archived, pinned) \
+             tool_call_count, system_prompt, model_config, archived, auto_archived, pinned, \
+             created_source, expiry_finalized, runtime_revision, runtime_generation, \
+             git_metadata_generation, title_source, last_activity_at, last_activity_description, \
+             last_activity_provenance, handoff_state, handoff_platform, handoff_error, \
+             compression_failure_cooldown_until, compression_failure_error, \
+             compression_fallback_streak, compression_ineffective_count, \
+             compression_recovery_deadline, compression_overload_streak, profile_name, \
+             transport_profile, rewind_count, hidden, last_read_at, tool_names, \
+             transcript_revision, prompt_cache_clock) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39)",
+             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, \
+             ?40, ?41, ?42, ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50, ?51, ?52, ?53, ?54, ?55, ?56, ?57, ?58, ?59, ?60, ?61, ?62, ?63, ?64, ?65)",
         )?;
         for (id, metadata, messages, _) in &sessions {
             let tool_calls: usize = messages
@@ -2085,14 +2239,41 @@ fn import_python_sessions_impl(
                 metadata.archived,
                 metadata.auto_archived,
                 metadata.pinned,
+                metadata.created_source.as_deref(),
+                metadata.expiry_finalized,
+                metadata.runtime_revision,
+                metadata.runtime_generation,
+                metadata.git_metadata_generation,
+                metadata.title_source.as_deref(),
+                metadata.last_activity_at,
+                metadata.last_activity_description.as_deref(),
+                metadata.last_activity_provenance.as_deref(),
+                metadata.handoff_state.as_deref(),
+                metadata.handoff_platform.as_deref(),
+                metadata.handoff_error.as_deref(),
+                metadata.compression_failure_cooldown_until,
+                metadata.compression_failure_error.as_deref(),
+                metadata.compression_fallback_streak,
+                metadata.compression_ineffective_count,
+                metadata.compression_recovery_deadline,
+                metadata.compression_overload_streak,
+                metadata.profile_name.as_deref(),
+                metadata.transport_profile.as_deref(),
+                metadata.rewind_count.unwrap_or(0),
+                metadata.hidden,
+                metadata.last_read_at,
+                metadata.tool_names.as_deref(),
+                metadata.transcript_revision,
+                metadata.prompt_cache_clock.as_deref(),
             ])?;
         }
     }
     {
         let mut insert = transaction.prepare(
             "INSERT INTO messages(session_id, payload, timestamp, token_count, finish_reason, \
-             reasoning, reasoning_content, reasoning_details, codex_reasoning_items) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             reasoning, reasoning_content, reasoning_details, codex_reasoning_items, \
+             codex_message_items, anthropic_content_blocks) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?;
         for (id, _, messages, message_metadata) in &sessions {
             for (message, meta) in messages.iter().zip(message_metadata) {
@@ -2106,6 +2287,8 @@ fn import_python_sessions_impl(
                     meta.reasoning_content.as_deref(),
                     meta.reasoning_details.as_deref(),
                     meta.codex_reasoning_items.as_deref(),
+                    meta.codex_message_items.as_deref(),
+                    meta.anthropic_content_blocks.as_deref(),
                 ])?;
             }
         }
@@ -2284,6 +2467,110 @@ fn sqlite_sidecar(source: &Path, suffix: &str) -> PathBuf {
     let mut path = source.as_os_str().to_os_string();
     path.push(suffix);
     PathBuf::from(path)
+}
+
+/// A private copy of a WAL-backed Python snapshot. Dropping it removes the copy and any
+/// recovered SQLite sidecars; the original source files are only ever read.
+struct PreparedPythonSnapshot {
+    copied: bool,
+    dir: Option<PathBuf>,
+    path: PathBuf,
+}
+
+impl PreparedPythonSnapshot {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for PreparedPythonSnapshot {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.dir {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn validate_python_sidecar(path: &Path, suffix: &str) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.nlink() != 1 {
+                    return Err(io::Error::other(format!(
+                        "Python snapshot sidecar {suffix} cannot have hard links"
+                    )));
+                }
+            }
+            Ok(true)
+        }
+        Ok(_) => Err(io::Error::other(format!(
+            "Python snapshot sidecar {suffix} must be a regular file"
+        ))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn unique_snapshot_dir() -> io::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let base = std::env::temp_dir();
+    let base = fs::canonicalize(&base).unwrap_or(base);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    for _ in 0..128 {
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = base.join(format!(
+            "hermes-python-snapshot-{}-{nanos}-{serial}",
+            std::process::id()
+        ));
+        match fs::create_dir(&path) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+                }
+                return Ok(path);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other(
+        "could not allocate a temporary Python snapshot directory",
+    ))
+}
+
+fn prepare_python_snapshot(source: &Path) -> io::Result<PreparedPythonSnapshot> {
+    let wal = sqlite_sidecar(source, "-wal");
+    let shm = sqlite_sidecar(source, "-shm");
+    let has_wal = validate_python_sidecar(&wal, "-wal")?;
+    let has_shm = validate_python_sidecar(&shm, "-shm")?;
+    if !has_wal && !has_shm {
+        return Ok(PreparedPythonSnapshot {
+            copied: false,
+            dir: None,
+            path: source.to_path_buf(),
+        });
+    }
+    let dir = unique_snapshot_dir()?;
+    let snapshot = PreparedPythonSnapshot {
+        copied: true,
+        dir: Some(dir.clone()),
+        path: dir.join("snapshot.sqlite3"),
+    };
+    fs::copy(source, &snapshot.path)?;
+    if has_wal {
+        fs::copy(&wal, sqlite_sidecar(&snapshot.path, "-wal"))?;
+    }
+    if has_shm {
+        fs::copy(&shm, sqlite_sidecar(&snapshot.path, "-shm"))?;
+    }
+    Ok(snapshot)
 }
 
 fn immutable_sqlite_uri(source: &Path) -> io::Result<String> {

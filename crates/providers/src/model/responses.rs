@@ -888,6 +888,83 @@ fn nonempty_text(parts: Vec<String>) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+fn has_encrypted_reasoning(reasoning: &[Value]) -> bool {
+    reasoning.iter().any(|item| {
+        item.get("encrypted_content")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    })
+}
+
+const MAX_RESPONSES_ITEM_ID_LENGTH: usize = 64;
+
+/// `_replay_message_items`: replay exact assistant `message` items stored in
+/// `codex_message_items` instead of regenerating the turn's message from `content`.
+fn replay_message_items(items: &[Value], linked_to_reasoning: bool) -> Vec<Value> {
+    let mut replayed = Vec::new();
+    for raw in items {
+        let Some(object) = raw.as_object() else {
+            continue;
+        };
+        if object.get("type").and_then(Value::as_str) != Some("message")
+            || object.get("role").and_then(Value::as_str) != Some("assistant")
+        {
+            continue;
+        }
+        let content: Vec<Value> = object
+            .get("content")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|part| {
+                let part = part.as_object()?;
+                let kind = part.get("type").and_then(Value::as_str)?.trim();
+                if !matches!(kind, "output_text" | "text") {
+                    return None;
+                }
+                let text = part.get("text").and_then(Value::as_str).unwrap_or("");
+                Some(json!({"type": "output_text", "text": text}))
+            })
+            .collect();
+        if content.is_empty() {
+            continue;
+        }
+        let status = object
+            .get("status")
+            .and_then(Value::as_str)
+            .map(|status| status.trim().to_lowercase().replace(['-', ' '], "_"));
+        let status = match status.as_deref() {
+            Some("incomplete") => "incomplete",
+            Some("in_progress") => "in_progress",
+            _ => "completed",
+        };
+        let mut wire = serde_json::Map::new();
+        wire.insert("type".into(), json!("message"));
+        wire.insert("role".into(), json!("assistant"));
+        wire.insert("status".into(), json!(status));
+        wire.insert("content".into(), Value::Array(content));
+        if let Some(id) = object
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && id.chars().count() <= MAX_RESPONSES_ITEM_ID_LENGTH)
+            && !linked_to_reasoning
+        {
+            wire.insert("id".into(), json!(id));
+        }
+        if let Some(phase) = object
+            .get("phase")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|phase| !phase.is_empty())
+        {
+            wire.insert("phase".into(), json!(phase));
+        }
+        replayed.push(Value::Object(wire));
+    }
+    replayed
+}
+
 fn responses_input(history: &[Message], tools_enabled: bool) -> io::Result<Vec<Value>> {
     let mut input = Vec::new();
     let mut seen = HashSet::new();
@@ -898,16 +975,25 @@ fn responses_input(history: &[Message], tools_enabled: bool) -> io::Result<Vec<V
             }
             Message::Assistant { content, reasoning } => {
                 let replayed = replay_reasoning(reasoning, &mut seen);
+                let had_replayed = !replayed.is_empty();
+                let linked = has_encrypted_reasoning(reasoning);
+                let exact = super::reasoning_replay::message_items(reasoning)
+                    .map(|items| replay_message_items(items, linked))
+                    .unwrap_or_default();
+                input.extend(replayed.into_iter().map(|(_, item)| item));
+                if !exact.is_empty() {
+                    input.extend(exact);
+                    continue;
+                }
                 // Upstream emits no message for empty content without replayed
                 // reasoning, and a single space after reasoning.
                 let content = if !content.trim().is_empty() {
                     Some(content.as_str())
-                } else if replayed.is_empty() {
+                } else if !had_replayed {
                     None
                 } else {
                     Some(" ")
                 };
-                input.extend(replayed.into_iter().map(|(_, item)| item));
                 if let Some(content) = content {
                     input.push(json!({"type":"message","role":"assistant","content":content}));
                 }
@@ -917,6 +1003,10 @@ fn responses_input(history: &[Message], tools_enabled: bool) -> io::Result<Vec<V
                 content,
                 reasoning,
             } if tools_enabled => {
+                let linked = has_encrypted_reasoning(reasoning);
+                let exact = super::reasoning_replay::message_items(reasoning)
+                    .map(|items| replay_message_items(items, linked))
+                    .unwrap_or_default();
                 // Upstream sorts reasoning, message and call items by output index;
                 // a reasoning item that followed calls stays after them.
                 let mut replayed = replay_reasoning(reasoning, &mut seen)
@@ -925,7 +1015,9 @@ fn responses_input(history: &[Message], tools_enabled: bool) -> io::Result<Vec<V
                 while let Some((_, item)) = replayed.next_if(|(before, _)| *before == 0) {
                     input.push(item);
                 }
-                if let Some(content) = content.as_ref().filter(|s| !s.trim().is_empty()) {
+                if !exact.is_empty() {
+                    input.extend(exact);
+                } else if let Some(content) = content.as_ref().filter(|s| !s.trim().is_empty()) {
                     input.push(json!({"type":"message","role":"assistant","content":content}));
                 }
                 for (position, call) in calls.iter().enumerate() {
