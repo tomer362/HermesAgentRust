@@ -9,6 +9,9 @@ use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use crate::binary_extensions::{
+    has_binary_extension, has_opaque_document_extension, is_pdf_path, is_sqlite_sidecar,
+};
 use crate::profile_config;
 use crate::read_file::{MAX_FILE_BYTES, UNCHANGED_MESSAGE};
 use crate::workspace::{Workspace, WorkspaceRead, WorkspaceWrite};
@@ -22,6 +25,18 @@ pub fn preflight(arguments: &Value) -> io::Result<()> {
         ));
     }
     validate_syntax(&path, content)
+}
+
+/// Preflight with the workspace's target existence, applying the overwrite-only
+/// binary/PDF document guard before approval.
+pub fn preflight_with_workspace(workspace: &Workspace, arguments: &Value) -> io::Result<()> {
+    preflight(arguments)?;
+    let raw = arguments
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let path = target(arguments)?;
+    check_write_target(workspace, &path, raw, true)
 }
 
 fn is_read_display(content: &str) -> bool {
@@ -71,6 +86,7 @@ pub fn target(arguments: &Value) -> io::Result<PathBuf> {
 /// `text_write` also applies the binary-document extension refusal, which
 /// upstream skips for entry-level Delete and Move.
 pub fn target_path(raw: &str, text_write: bool) -> io::Result<PathBuf> {
+    crate::workspace::reject_nt_namespace(raw, "Write")?;
     let path = Workspace::relative_path(raw)?;
     let name = path
         .file_name()
@@ -102,32 +118,76 @@ pub fn target_path(raw: &str, text_write: bool) -> io::Result<PathBuf> {
             "workspace writes to this filename require additional authorization",
         ));
     }
-    if text_write
-        && Path::new(raw)
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| {
-                matches!(
-                    extension.to_ascii_lowercase().as_str(),
-                    "docx"
-                        | "xlsx"
-                        | "pptx"
-                        | "pdf"
-                        | "odt"
-                        | "ods"
-                        | "epub"
-                        | "db"
-                        | "sqlite"
-                        | "sqlite3"
-                )
-            })
-    {
+    if !text_write {
+        return Ok(path);
+    }
+    if has_opaque_document_extension(raw) {
+        let ext = crate::binary_extensions::extension(raw);
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "workspace writes support UTF-8 text files",
+            format!(
+                "Refusing to write plain text to binary document '{raw}' ({ext}). A text write cannot produce a valid document container and would corrupt the file (read_file showed you EXTRACTED text, not the real bytes). Use the microsoft-office skill or a library like python-docx/openpyxl/python-pptx via the terminal to create or edit this document."
+            ),
+        ));
+    }
+    if is_sqlite_sidecar(raw) {
+        let ext = crate::binary_extensions::extension(raw);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Refusing to write plain text to binary SQLite sidecar '{raw}' ({ext}). A -wal/-shm/-journal file holds raw database pages that SQLite reads on the next open; text there corrupts the database. Use the sqlite3 CLI or a SQLite library via the terminal to modify the database instead."
+            ),
         ));
     }
     Ok(path)
+}
+
+/// The overwrite-only half of upstream's binary-document write guard: PDF and
+/// other BINARY_EXTENSIONS targets are refused only when a regular file already
+/// exists where the write will execute (creating a new `.pdf` or text fixture
+/// named `*.db` stays allowed).
+pub fn check_write_target(
+    workspace: &Workspace,
+    path: &Path,
+    raw: &str,
+    text_write: bool,
+) -> io::Result<()> {
+    if !text_write {
+        return Ok(());
+    }
+    if has_opaque_document_extension(raw) || is_sqlite_sidecar(raw) {
+        target_path(raw, true)?;
+    }
+    let pdf = is_pdf_path(raw);
+    if !pdf && !has_binary_extension(raw) {
+        return Ok(());
+    }
+    let exists = match workspace.target_exists(path) {
+        Ok(exists) => exists,
+        Err(_error) => {
+            return Err(io::Error::other(format!(
+                "Refusing to write to '{raw}': could not establish whether the target file already exists where this write would execute (the terminal environment may be starting, unreachable, or was removed). The file was NOT modified — retry once the environment is reachable."
+            )));
+        }
+    };
+    if !exists {
+        return Ok(());
+    }
+    let ext = crate::binary_extensions::extension(raw);
+    if pdf {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Refusing to overwrite existing PDF '{raw}' with plain text. read_file showed you EXTRACTED text, not the real bytes — writing text back would destroy the document. Use the pdf skill or a PDF library via the terminal to modify it. (Creating a NEW .pdf file is allowed.)"
+            ),
+        ));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "Refusing to overwrite existing binary file '{raw}' ({ext}) with plain text — read_file showed you extracted or mojibake text, not the real bytes, and writing text back would destroy the file. Use a binary-aware tool via the terminal to modify it (for SQLite databases, the sqlite3 CLI or a SQLite library). (Creating a NEW file with this extension is allowed.)"
+        ),
+    ))
 }
 
 fn validate(arguments: &Value) -> io::Result<(PathBuf, &str)> {
@@ -271,32 +331,62 @@ pub async fn approval(profile: PathBuf, context: ApprovalContext) -> ApprovalDec
 }
 
 pub async fn invoke(workspace: Arc<Workspace>, arguments: &Value) -> Result<String, AdapterError> {
-    let (path, content) = validate(arguments)?;
+    let (path, content) = match validate(arguments) {
+        Ok(values) => values,
+        Err(error) => return Ok(json!({"error": error.to_string()}).to_string()),
+    };
     let content = content.to_owned();
     let raw = arguments["path"].as_str().unwrap_or_default().to_owned();
     let cancel = CancellationToken::new();
     let _cancel_on_drop = cancel.clone().drop_guard();
     let result = tokio::task::spawn_blocking(move || {
+        if let Err(error) = check_write_target(&workspace, &path, &raw, true) {
+            return json!({"error": error.to_string()});
+        }
+        let previous = match workspace.read(&path, MAX_FILE_BYTES) {
+            Ok(WorkspaceRead::File(snapshot)) => String::from_utf8(snapshot.bytes).ok(),
+            _ => None,
+        };
+        let rewrite_hint = previous
+            .as_deref()
+            .and_then(|old| whole_file_rewrite_hint(old, &content));
         let pre = lint_pre_content(&workspace, &path);
         match workspace.write_file(&path, content.as_bytes(), MAX_FILE_BYTES, &cancel) {
             Ok(WorkspaceWrite::Written {
                 path: resolved,
                 bytes_written,
-            }) => json!({
-                "bytes_written": bytes_written,
-                "dirs_created": true,
-                "verified": true,
-                "resolved_path": resolved,
-                "files_modified": [resolved],
-                "lint": lint_result(&resolved, pre.as_deref(), Some(&content)),
-            }),
+            }) => {
+                let mut result = json!({
+                    "bytes_written": bytes_written,
+                    "dirs_created": true,
+                    "verified": true,
+                    "resolved_path": resolved,
+                    "files_modified": [resolved],
+                    "lint": lint_result(&resolved, pre.as_deref(), Some(&content)),
+                });
+                if let Some(hint) = rewrite_hint {
+                    result["hint"] = json!(hint);
+                }
+                result
+            }
             Ok(WorkspaceWrite::NeedsRead(resolved)) => {
-                stale_refusal(&raw, &resolved, "the full current file has not been read")
+                let reason = if workspace.is_blind_patch(&path) {
+                    "Your patch changed this file without a full view of its current content. Read the current file in full before a whole-file overwrite, or continue with targeted patches.".to_owned()
+                } else {
+                    format!(
+                        "{} exists but this task has not seen its full current content (never read, patched without a prior full read, or only a redacted/partial view). Read the file — every page of it, if it needs offset/limit — or use patch for a targeted edit; a stale conversation copy must not overwrite the current disk content.",
+                        resolved.display()
+                    )
+                };
+                stale_refusal(&raw, &resolved, &reason)
             }
             Ok(WorkspaceWrite::Stale(resolved)) => stale_refusal(
                 &raw,
                 &resolved,
-                "the file changed since it was read or written",
+                &format!(
+                    "{} was modified since you last read it on disk (external edit or unrecorded writer). Re-read the file before writing.",
+                    resolved.display()
+                ),
             ),
             Err(error) => json!({"error": error.to_string()}),
         }
@@ -305,9 +395,56 @@ pub async fn invoke(workspace: Arc<Workspace>, arguments: &Value) -> Result<Stri
     Ok(result.to_string())
 }
 
+fn whole_file_rewrite_hint(old: &str, new_content: &str) -> Option<String> {
+    const MIN_CHARS: usize = 20_000;
+    const MAX_CHARS: usize = 400_000;
+    const MIN_UNCHANGED: f64 = 0.80;
+    let new_chars = new_content.chars().count();
+    let old_chars = old.chars().count();
+    if !(MIN_CHARS..=MAX_CHARS).contains(&new_chars)
+        || !(MIN_CHARS..=MAX_CHARS).contains(&old_chars)
+    {
+        return None;
+    }
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new_content.lines().collect();
+    if old_lines.is_empty() {
+        return None;
+    }
+    let mut counts = std::collections::HashMap::<&str, usize>::new();
+    for line in &old_lines {
+        *counts.entry(line).or_default() += 1;
+    }
+    let mut unchanged = 0usize;
+    for line in &new_lines {
+        if let Some(count) = counts.get_mut(line)
+            && *count > 0
+        {
+            *count -= 1;
+            unchanged += 1;
+        }
+    }
+    let total = old_lines.len().max(new_lines.len());
+    let ratio = unchanged as f64 / total as f64;
+    if ratio < MIN_UNCHANGED {
+        return None;
+    }
+    let changed = total - unchanged;
+    Some(format!(
+        "{} of {} lines were already on disk ({:.0}% unchanged); ~{} line(s) actually changed. Re-sending a {} -char file costs output tokens for every unchanged line; for edits like this use patch (old_string/new_string), which sends only the changed region.",
+        crate::documents::comma_number(unchanged),
+        crate::documents::comma_number(new_lines.len()),
+        ratio * 100.0,
+        crate::documents::comma_number(changed),
+        crate::documents::comma_number(new_chars),
+    ).replace(" -char", "-char"))
+}
+
 fn stale_refusal(raw: &str, resolved: &Path, reason: &str) -> Value {
     json!({
-        "error": format!("Refusing to overwrite {raw} because {reason}. Read the complete current file with read_file, merge your change, and retry."),
+        "error": format!(
+            "Refusing to overwrite {raw}: {reason} The file was NOT modified. Reload the current contents with read_file (every page, for a file that needs offset/limit), merge the requested change, then call write_file again. For small edits, prefer patch so existing unrelated changes are preserved."
+        ),
         "stale_write_blocked": true,
         "path": raw,
         "resolved_path": resolved,
