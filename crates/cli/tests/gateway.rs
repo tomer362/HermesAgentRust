@@ -324,6 +324,8 @@ async fn gateway_chat_completions_uses_profile_provider_and_commits_session() {
                     "skill_view",
                     "skills_list",
                     "todo_list",
+                    "web_extract",
+                    "web_search",
                     "write_file"
                 ]
             );
