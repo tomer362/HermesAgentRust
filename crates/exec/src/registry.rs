@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use crate::backend::{CommandSpec, ExecBackend, Signal, Spawned};
+use crate::backend::{CommandSpec, ExecBackend, PtyControl, Signal, Spawned};
 use crate::capture::{decode, strip_ansi};
 
 /// Rolling output buffer, in characters (`MAX_OUTPUT_CHARS`).
@@ -109,6 +109,9 @@ pub struct Process {
     cwd: String,
     pid: u32,
     backend: Arc<dyn ExecBackend>,
+    pty: bool,
+    control: Mutex<Option<Arc<dyn PtyControl>>>,
+    pty_fallback: Option<String>,
     started: Instant,
     started_at: f64,
     state: Mutex<State>,
@@ -118,7 +121,8 @@ pub struct Process {
 impl Process {
     fn append(&self, text: &str) {
         let mut state = lock(&self.state);
-        if !state.exited {
+        // Once a kill has been requested, its snapshot is final: ignore output that races in.
+        if !state.exited && state.kill_source.is_none() {
             state.buffer.push(text);
         }
     }
@@ -139,6 +143,10 @@ impl Process {
         state.source = source;
         state.exited_at = now();
         drop(state);
+        // Release finished handles now rather than at TTL prune (upstream
+        // `_release_finished_handles`): a blocking reader still holding its clone keeps the
+        // master open until its read ends.
+        let _ = lock(&self.control).take();
         self.exit.send_replace(true);
     }
 
@@ -188,6 +196,10 @@ impl Process {
 
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    pub fn is_pty(&self) -> bool {
+        self.pty
     }
 }
 
@@ -264,21 +276,36 @@ impl Registry {
         self.owner.is_empty() || process.owner.is_empty() || self.owner == process.owner
     }
 
-    /// Start `command` on `backend` and track it.
+    /// Start `command` on `backend` and track it (pipe mode).
     pub fn spawn(
         &self,
         backend: &Arc<dyn ExecBackend>,
         command: &str,
         cwd: &Path,
     ) -> io::Result<Arc<Process>> {
+        self.spawn_with_pty(backend, command, cwd, false)
+    }
+
+    /// Start `command` on `backend`, asking the local backend for a PTY when `pty` is true.
+    pub fn spawn_with_pty(
+        &self,
+        backend: &Arc<dyn ExecBackend>,
+        command: &str,
+        cwd: &Path,
+        pty: bool,
+    ) -> io::Result<Arc<Process>> {
         let spec = CommandSpec {
             command: command.to_owned(),
             cwd: cwd.to_owned(),
+            pty,
             ..CommandSpec::default()
         };
-        let child = backend.spawn(&spec)?;
+        let mut child = backend.spawn(&spec)?;
         let (exit, _) = watch::channel(false);
         let pid = child.pid;
+        let pty = child.pty;
+        let control = child.control.take();
+        let pty_fallback = child.pty_fallback.take();
         let process = Arc::new(Process {
             owner: self.owner.clone(),
             id: format!("proc_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
@@ -286,6 +313,9 @@ impl Registry {
             cwd: cwd.display().to_string(),
             pid,
             backend: Arc::clone(backend),
+            pty,
+            control: Mutex::new(control),
+            pty_fallback,
             started: Instant::now(),
             started_at: now(),
             state: Mutex::new(State {
@@ -479,21 +509,99 @@ impl Registry {
         redacted(self.redactor, kill_process(&process, "process.kill").await)
     }
 
-    /// Stdin actions: a background process runs with stdin on `/dev/null`, as upstream's pipe
-    /// mode does, and this port has no PTY to relaunch it with.
-    pub fn stdin(&self, session_id: &str) -> Value {
+    /// Send raw bytes to a running PTY process's stdin (no newline appended).
+    pub fn write_stdin(&self, session_id: &str, data: &str) -> Value {
         let Some(process) = self.get(session_id) else {
             return not_found(session_id);
         };
-        let reason = "this port has no PTY support";
         if process.exited() {
-            return json!({"status": "already_exited", "error": format!(
-                "Process has already finished. It ran without stdin ({reason}), so if it read stdin, it got end-of-file at once. {NON_INTERACTIVE}"
-            )});
+            return json!({
+                "status": "already_exited",
+                "error": already_exited_stdin_error(&process),
+            });
         }
-        json!({"status": "error", "error": format!(
-            "This process has no stdin: {reason}. Relaunching with pty=true would not help. {NON_INTERACTIVE}"
-        )})
+        let control = lock(&process.control).clone();
+        let Some(control) = control else {
+            return json!({
+                "status": "error",
+                "error": stdin_unavailable_error(&process),
+            });
+        };
+        match control.write(data.as_bytes()) {
+            Ok(()) => json!({"status": "ok", "bytes_written": data.chars().count()}),
+            Err(error) => json!({"status": "error", "error": error.to_string()}),
+        }
+    }
+
+    /// Send data plus Enter: CR on a POSIX PTY (what a keyboard sends), LF on a pipe.
+    pub fn submit_stdin(&self, session_id: &str, data: &str) -> Value {
+        let session = self.get(session_id);
+        let enter = if session.as_ref().is_some_and(|process| process.pty) {
+            "\r"
+        } else {
+            "\n"
+        };
+        self.write_stdin(session_id, &format!("{data}{enter}"))
+    }
+
+    /// Close a running process's stdin / send EOF without killing the process.
+    pub fn close_stdin(&self, session_id: &str) -> Value {
+        let Some(process) = self.get(session_id) else {
+            return not_found(session_id);
+        };
+        let message = if process.pty {
+            "EOF sent"
+        } else {
+            "stdin closed"
+        };
+        if process.exited() {
+            return json!({
+                "status": "already_exited",
+                "error": already_exited_stdin_error(&process),
+            });
+        }
+        let control = lock(&process.control).clone();
+        let Some(control) = control else {
+            return json!({
+                "status": "error",
+                "error": stdin_unavailable_error(&process),
+            });
+        };
+        match control.send_eof() {
+            Ok(()) => json!({"status": "ok", "message": message}),
+            Err(error) => json!({"status": "error", "error": error.to_string()}),
+        }
+    }
+
+    /// Resize a PTY process's terminal window (rows and columns clamped to sane bounds).
+    pub fn resize(&self, session_id: &str, rows: u16, cols: u16) -> Value {
+        let Some(process) = self.get(session_id) else {
+            return not_found(session_id);
+        };
+        if process.exited() {
+            return json!({
+                "status": "already_exited",
+                "error": "Process has already finished",
+            });
+        }
+        let control = lock(&process.control).clone();
+        let Some(control) = control else {
+            return json!({
+                "status": "error",
+                "error": stdin_unavailable_error(&process),
+            });
+        };
+        let rows = rows.clamp(1, 1000);
+        let cols = cols.clamp(1, 2000);
+        match control.resize(rows, cols) {
+            Ok(()) => json!({"status": "ok", "rows": rows, "cols": cols}),
+            Err(error) => json!({"status": "error", "error": error.to_string()}),
+        }
+    }
+
+    /// Backwards-compatible alias for an empty raw write.
+    pub fn stdin(&self, session_id: &str) -> Value {
+        self.write_stdin(session_id, "")
     }
 
     /// Kill every process group still alive. Also run when the registry is dropped.
@@ -517,6 +625,39 @@ impl Drop for Registry {
 
 const NON_INTERACTIVE: &str =
     "Pass input non-interactively instead (arguments, a here-doc, or `printf ... | cmd`).";
+
+fn pty_fallback_reason(process: &Process) -> Option<String> {
+    process
+        .pty_fallback
+        .as_ref()
+        .map(|reason| format!("pty=true was requested but {reason}, so it runs without stdin"))
+}
+
+fn already_exited_stdin_error(process: &Process) -> String {
+    if process.pty || process.backend.name() != "local" {
+        return "Process has already finished".into();
+    }
+    if let Some(reason) = pty_fallback_reason(process) {
+        return format!(
+            "Process has already finished. It ran without stdin ({reason}), so if it read stdin, it got end-of-file at once. {NON_INTERACTIVE}"
+        );
+    }
+    "Process has already finished. It was started without stdin (terminal background=true without pty=true), so if it read stdin, it got end-of-file at once. Relaunch it with terminal(background=true, pty=true) to send input.".into()
+}
+
+fn stdin_unavailable_error(process: &Process) -> String {
+    if process.backend.name() != "local" {
+        return format!(
+            "Process stdin not available: it runs on a non-local terminal backend (or was recovered after a restart), which has no live stdin. {NON_INTERACTIVE}"
+        );
+    }
+    if let Some(reason) = pty_fallback_reason(process) {
+        return format!(
+            "This process has no stdin: {reason}. Relaunching with pty=true would not help. {NON_INTERACTIVE}"
+        );
+    }
+    "This process was started without stdin (terminal background=true without pty=true). Relaunch it with terminal(background=true, pty=true) to send input.".into()
+}
 
 fn last_chars_front(text: &str, count: usize) -> String {
     text.chars().take(count).collect()
@@ -828,6 +969,187 @@ mod tests {
         }
         assert!(lock(&registry.inner).processes.len() <= MAX_PROCESSES);
         assert_eq!(registry.poll(&first)["status"], "not_found");
+    }
+
+    async fn wait_for_output(registry: &Registry, id: &str, needle: &str) {
+        for _ in 0..100 {
+            let log = registry.read_log(id, None, 0);
+            for key in ["output", "output_preview"] {
+                if let Some(text) = log.get(key).and_then(Value::as_str)
+                    && text.contains(needle)
+                {
+                    return;
+                }
+            }
+            let poll = registry.poll(id);
+            if poll["output_preview"]
+                .as_str()
+                .is_some_and(|text| text.contains(needle))
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("output never contained {needle:?}: {}", registry.poll(id));
+    }
+
+    #[tokio::test]
+    async fn pty_background_runs_with_a_real_terminal_and_default_size() {
+        let registry = Registry::default();
+        let process = registry
+            .spawn_with_pty(
+                &local(),
+                "stty size; test -t 0 && echo IS_TTY",
+                &cwd(),
+                true,
+            )
+            .unwrap();
+        assert!(process.is_pty());
+        until_exited(&process).await;
+        let log = registry.read_log(process.id(), None, 200);
+        let output = log["output"].as_str().unwrap();
+        assert!(output.contains("30 120"), "{output:?}");
+        assert!(output.contains("IS_TTY"), "{output:?}");
+    }
+
+    #[tokio::test]
+    async fn pty_accepts_raw_stdin_submit_and_eof() {
+        let registry = Registry::default();
+        let process = registry
+            .spawn_with_pty(&local(), "IFS= read -r line; echo GOT:$line", &cwd(), true)
+            .unwrap();
+        let written = registry.write_stdin(process.id(), "hello");
+        assert_eq!(written["status"], "ok");
+        assert_eq!(written["bytes_written"], 5);
+        let submitted = registry.submit_stdin(process.id(), "");
+        assert_eq!(submitted["status"], "ok");
+        assert_eq!(submitted["bytes_written"], 1);
+        until_exited(&process).await;
+        let log = registry.read_log(process.id(), None, 200);
+        assert!(
+            log["output"].as_str().unwrap().contains("GOT:hello"),
+            "{log}"
+        );
+
+        let eof = registry
+            .spawn_with_pty(&local(), "cat", &cwd(), true)
+            .unwrap();
+        assert_eq!(registry.submit_stdin(eof.id(), "ping")["status"], "ok");
+        wait_for_output(&registry, eof.id(), "ping").await;
+        let closed = registry.close_stdin(eof.id());
+        assert_eq!(closed["status"], "ok");
+        assert_eq!(closed["message"], "EOF sent");
+        until_exited(&eof).await;
+        assert_eq!(registry.poll(eof.id())["exit_code"], 0);
+    }
+
+    #[tokio::test]
+    async fn pty_resize_updates_the_window_size() {
+        let registry = Registry::default();
+        let process = registry
+            .spawn_with_pty(
+                &local(),
+                "exec /bin/bash --noprofile --norc -i",
+                &cwd(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            registry.write_stdin(process.id(), "stty size\r")["status"],
+            "ok"
+        );
+        wait_for_output(&registry, process.id(), "30 120").await;
+        let resized = registry.resize(process.id(), 40, 100);
+        assert_eq!(resized["status"], "ok");
+        assert_eq!(resized["rows"], 40);
+        assert_eq!(resized["cols"], 100);
+        assert_eq!(
+            registry.write_stdin(process.id(), "stty size\r")["status"],
+            "ok"
+        );
+        wait_for_output(&registry, process.id(), "40 100").await;
+        assert_eq!(registry.kill(process.id()).await["status"], "killed");
+    }
+
+    #[tokio::test]
+    async fn pty_answers_terminal_queries_without_leaking_them() {
+        let registry = Registry::default();
+        let process = registry
+            .spawn_with_pty(
+                &local(),
+                "stty -echo -icanon; printf 'alpha\\033[6n'; dd bs=1 count=6 2>/dev/null; printf '\\nok'",
+                &cwd(),
+                true,
+            )
+            .unwrap();
+        let waited = registry.wait(process.id(), Some(5)).await;
+        assert_eq!(waited["status"], "exited", "{waited}");
+        let output = waited["output"].as_str().unwrap();
+        assert!(output.contains("alpha"), "{output:?}");
+        assert!(output.contains("ok"), "{output:?}");
+        assert!(!output.contains("\x1b[6n"), "{output:?}");
+    }
+
+    #[tokio::test]
+    async fn pty_kill_takes_the_group_and_preserves_exit_metadata() {
+        let registry = Registry::default();
+        let process = registry
+            .spawn_with_pty(&local(), "sleep 300", &cwd(), true)
+            .unwrap();
+        let pid = rustix::process::Pid::from_raw(i32::try_from(process.pid()).unwrap()).unwrap();
+        assert!(rustix::process::test_kill_process(pid).is_ok());
+        let killed = registry.kill(process.id()).await;
+        assert_eq!(killed["status"], "killed", "{killed}");
+        assert_eq!(killed["completion_reason"], "killed");
+        assert_eq!(killed["termination_source"], "process.kill");
+        let poll = registry.poll(process.id());
+        assert_eq!(poll["exit_code"], -15);
+    }
+
+    #[tokio::test]
+    async fn pty_output_is_capped_to_the_rolling_tail() {
+        let registry = Registry::default();
+        let process = registry
+            .spawn_with_pty(
+                &local(),
+                "head -c 300000 /dev/zero | tr '\\0' a; echo END",
+                &cwd(),
+                true,
+            )
+            .unwrap();
+        until_exited(&process).await;
+        assert_eq!(lock(&process.state).buffer.chars, MAX_OUTPUT_CHARS);
+        let waited = registry.wait(process.id(), Some(5)).await;
+        assert!(
+            waited["output"].as_str().unwrap().ends_with("aaaEND\r\n"),
+            "{waited}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pipe_mode_stdin_errors_name_the_pty_fix() {
+        let registry = Registry::default();
+        let running = registry.spawn(&local(), "sleep 30", &cwd()).unwrap();
+        let write = registry.write_stdin(running.id(), "hello\n");
+        assert_eq!(write["status"], "error");
+        let error = write["error"].as_str().unwrap();
+        assert!(error.contains("started without stdin"), "{error}");
+        assert!(error.contains("pty=true"), "{error}");
+        assert!(!error.contains("would not help"), "{error}");
+        let submit = registry.submit_stdin(running.id(), "hello");
+        assert_eq!(submit["status"], "error");
+        let close = registry.close_stdin(running.id());
+        assert_eq!(close["status"], "error");
+        assert_eq!(registry.kill(running.id()).await["status"], "killed");
+
+        let exited = registry.spawn(&local(), "true", &cwd()).unwrap();
+        until_exited(&exited).await;
+        let after = registry.write_stdin(exited.id(), "hello\n");
+        assert_eq!(after["status"], "already_exited");
+        let error = after["error"].as_str().unwrap();
+        assert!(error.contains("started without stdin"), "{error}");
+        assert!(error.contains("got end-of-file at once"), "{error}");
+        assert!(error.contains("pty=true"), "{error}");
     }
 
     #[test]
