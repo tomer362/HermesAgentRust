@@ -621,8 +621,13 @@ fn monitor_workdir_and_interpreter_are_stored_and_validated() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stored = jobs(&profile);
+    let expected_workdir = workdir.to_str().unwrap();
+    let expected_workdir = match expected_workdir.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC\\") => rest,
+        _ => expected_workdir,
+    };
     assert_eq!(stored[0]["monitor_script"], "monitor.sh");
-    assert_eq!(stored[0]["workdir"], workdir.to_str().unwrap());
+    assert_eq!(stored[0]["workdir"], expected_workdir);
     assert_eq!(stored[0]["interpreter"], "/usr/bin/python3");
 
     let both = cli(
