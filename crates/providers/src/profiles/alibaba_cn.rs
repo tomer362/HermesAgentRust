@@ -2,6 +2,7 @@ use crate::registry::ProviderProfile;
 
 pub static PROFILE: ProviderProfile = ProviderProfile {
     name: "alibaba-cn",
+    display_name: None,
     aliases: &["dashscope-cn", "alibaba-cloud-cn"],
     route_as: None,
     base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",

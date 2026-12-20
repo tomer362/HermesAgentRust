@@ -512,3 +512,5 @@ behavior. Track external services by their exposed contracts. Record any
 required live validation as open until verified. Compare release builds for
 startup, first streamed response, large-session resume, peak memory, and gateway
 throughput. Verify that all accepted PRs are present on `dev/port`.
+
+- [ ] Approvals, hooks, webhook and MCP config commands: `approvals suggest|test`, `hooks list|test|revoke|doctor`, `webhook subscribe|list|remove|test` and `mcp add|remove` are ported with upstream output (see the parity ledger). Open: MCP connection probe, tool discovery/selection, OAuth and presets (`hermes_cli/mcp_config.py:710-747`, needs an MCP client); the unported `redact_sensitive_text` passes listed in `redact/text.rs` and the parity ledger (YAML/spaced-config/Python-repr/credential-store assignments, PGP/PuTTY keys, strict URL and form-body passes, `file_read`/`code_file` modes); heredoc/eval handling in the `approvals.deny` projections (`approval/detection/deny_projection.py:32`); upstream's parser-budget scan-incomplete verdict (`approval/detection/patterns.py:414`) and the full sudo-stdin command-position walk (`approval/detection/sudo_stdin.py`).

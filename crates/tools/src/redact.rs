@@ -4,6 +4,9 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 mod provider_tokens;
+mod text;
+
+pub use text::redact_sensitive_text;
 
 pub const PRIVATE_KEY_MARKER: &str = "[REDACTED PRIVATE KEY]";
 
