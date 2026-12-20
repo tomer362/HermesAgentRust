@@ -2,6 +2,7 @@ use crate::registry::ProviderProfile;
 
 pub static PROFILE: ProviderProfile = ProviderProfile {
     name: "gmi",
+    display_name: Some("GMI Cloud"),
     aliases: &["gmi-cloud", "gmicloud"],
     route_as: None,
     base_url: "https://api.gmi-serving.com/v1",

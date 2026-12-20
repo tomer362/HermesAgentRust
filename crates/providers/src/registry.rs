@@ -17,6 +17,9 @@ use crate::model::ChatModel;
 #[derive(Debug)]
 pub struct ProviderProfile {
     pub name: &'static str,
+    /// The `PROVIDER_REGISTRY` display name (`hermes_cli/auth.py`); `None` for providers upstream
+    /// keeps outside that registry.
+    pub display_name: Option<&'static str>,
     /// Extra spellings that select this provider as a `--provider` route.
     pub aliases: &'static [&'static str],
     /// When set, a `--provider` route naming this provider resolves to the named profile instead
@@ -99,6 +102,7 @@ pub fn credential_envs(profile: &ProviderProfile) -> &'static [&'static str] {
     match profile.name {
         "meta-ai" => &["META_API_KEY", "META_MODEL_API_KEY"],
         "router" => &["ROUTER_API_KEY"],
+        "anthropic" => &["ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"],
         _ => &[],
     }
 }
@@ -138,6 +142,33 @@ pub fn normalize_lmstudio_base_url(base_url: &str) -> String {
 /// Whether `name` (already normalized) is a built-in provider name.
 pub fn is_builtin_name(name: &str) -> bool {
     profile(name).is_some()
+}
+
+/// `PROVIDER_REGISTRY` rows that are OAuth flows rather than direct-key profiles:
+/// `(id, display name)` (`hermes_cli/auth.py` `_REGISTRY_ROWS`).
+pub const OAUTH_REGISTRY: &[(&str, &str)] = &[
+    ("nous", "Nous Portal"),
+    ("openai-codex", "OpenAI Codex"),
+    ("xai-oauth", "xAI Grok OAuth (SuperGrok / Premium+)"),
+    ("qwen-oauth", "Qwen OAuth"),
+    ("minimax-oauth", "MiniMax (OAuth \u{b7} minimax.io)"),
+];
+
+/// `get_auth_provider_display_name`'s registry lookup: the display name of a `PROVIDER_REGISTRY`
+/// id, if it has one.
+pub fn registry_display_name(id: &str) -> Option<&'static str> {
+    OAUTH_REGISTRY
+        .iter()
+        .find(|(name, _)| *name == id)
+        .map(|(_, name)| *name)
+        .or_else(|| profile(id).and_then(|profile| profile.display_name))
+}
+
+/// `is_known_auth_provider`: a registry id or a built-in provider route.
+pub fn is_known_auth_provider(id: &str) -> bool {
+    let normalized = id.trim().to_lowercase();
+    registry_display_name(&normalized).is_some()
+        || route_profile(&hermes_config::providers::normalize_name(&normalized)).is_some()
 }
 
 #[cfg(test)]

@@ -1,0 +1,216 @@
+use std::io::{BufRead, Read, Write};
+use std::sync::{Arc, Mutex};
+
+use axum::Json;
+use axum::extract::State;
+use axum::routing::post;
+use serde_json::{Value, json};
+
+use super::*;
+
+#[derive(Clone)]
+struct Shared(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Shared {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A user who pastes `<code>#<state>` copied from the printed authorize link.
+struct Pasting(Shared, String);
+
+impl Read for Pasting {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        Ok(0)
+    }
+}
+
+impl BufRead for Pasting {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        Ok(&[])
+    }
+    fn consume(&mut self, _: usize) {}
+    fn read_line(&mut self, buf: &mut String) -> std::io::Result<usize> {
+        let printed = String::from_utf8(self.0.0.lock().unwrap().clone()).unwrap();
+        let url = printed
+            .lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("https://claude.ai/oauth/authorize?")
+            })
+            .unwrap();
+        let state = reqwest::Url::parse(&format!("https://x/?{url}"))
+            .unwrap()
+            .query_pairs()
+            .find(|(key, _)| key == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let state = if self.1.is_empty() {
+            state
+        } else {
+            self.1.clone()
+        };
+        buf.push_str(&format!("authcode123#{state}\n"));
+        Ok(buf.len())
+    }
+}
+
+type Seen = Arc<Mutex<Vec<Value>>>;
+
+async fn serve(status_ok: bool) -> (String, Seen) {
+    let seen: Seen = Arc::default();
+    async fn token(
+        State((ok, seen)): State<(bool, Seen)>,
+        Json(body): Json<Value>,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        seen.lock().unwrap().push(body);
+        if ok {
+            Json(json!({"access_token": "sk-ant-oat01-new", "refresh_token": "r-new", "expires_in": 7200, "scope": "user:inference user:profile"})).into_response()
+        } else {
+            (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(json!({"error": "invalid_grant", "error_description": "gone"})),
+            )
+                .into_response()
+        }
+    }
+    let app = axum::Router::new()
+        .route("/v1/oauth/token", post(token))
+        .with_state((status_ok, seen.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{address}/v1/oauth/token"), seen)
+}
+
+#[test]
+fn pkce_challenge_is_the_s256_of_the_verifier() {
+    let (verifier, challenge) = generate_pkce();
+    assert_eq!(challenge, base64url(&Sha256::digest(verifier.as_bytes())));
+    assert_eq!(verifier.len(), 43);
+    // RFC 7636 appendix B vector.
+    assert_eq!(
+        base64url(&Sha256::digest(
+            b"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+        )),
+        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    );
+}
+
+#[tokio::test]
+async fn login_exchanges_the_pasted_code_at_the_token_endpoint() {
+    let (url, seen) = serve(true).await;
+    let shared = Shared(Arc::default());
+    let mut out = shared.clone();
+    let mut input = Pasting(shared.clone(), String::new());
+    let state = login(&mut input, &mut out, &[url], false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.access_token, "sk-ant-oat01-new");
+    assert_eq!(state.refresh_token, "r-new");
+    assert_eq!(state.scopes, ["user:inference", "user:profile"]);
+    assert!(state.expires_at_ms > now_ms() + 7_000_000);
+    let body = seen.lock().unwrap()[0].clone();
+    assert_eq!(body["grant_type"], "authorization_code");
+    assert_eq!(body["client_id"], CLIENT_ID);
+    assert_eq!(body["code"], "authcode123");
+    assert_eq!(body["redirect_uri"], REDIRECT_URI);
+    // The verifier hashes to the challenge in the printed link.
+    let printed = String::from_utf8(shared.0.lock().unwrap().clone()).unwrap();
+    let link = printed
+        .lines()
+        .find(|l| l.trim().starts_with("https://claude.ai"))
+        .unwrap();
+    let challenge = reqwest::Url::parse(link.trim())
+        .unwrap()
+        .query_pairs()
+        .find(|(key, _)| key == "code_challenge")
+        .unwrap()
+        .1
+        .into_owned();
+    let verifier = body["code_verifier"].as_str().unwrap();
+    assert_eq!(base64url(&Sha256::digest(verifier.as_bytes())), challenge);
+    let credential = pool_credential(&state, "me".into());
+    assert_eq!(credential.source, PKCE_SOURCE);
+    assert!(is_pkce_credential(&credential));
+}
+
+#[tokio::test]
+async fn a_state_mismatch_aborts_without_calling_the_endpoint() {
+    let (url, seen) = serve(true).await;
+    let shared = Shared(Arc::default());
+    let mut out = shared.clone();
+    let mut input = Pasting(shared, "forged".into());
+    assert!(
+        login(&mut input, &mut out, &[url], false)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_rejected_exchange_reports_and_a_dead_refresh_is_terminal() {
+    let (url, _) = serve(false).await;
+    let shared = Shared(Arc::default());
+    let mut out = shared.clone();
+    let mut input = Pasting(shared.clone(), String::new());
+    assert!(
+        login(&mut input, &mut out, std::slice::from_ref(&url), false)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let printed = String::from_utf8(shared.0.lock().unwrap().clone()).unwrap();
+    assert!(printed.contains("Token exchange failed"), "{printed}");
+    let credential = pool_credential(&token_state(&json!({"access_token": "a"}), "r"), "x".into());
+    let error = refresh_with(&credential, &[url]).await.unwrap_err();
+    assert!(error.terminal);
+    assert_eq!(error.code.as_deref(), Some("invalid_grant"));
+}
+
+#[tokio::test]
+async fn refresh_rotates_the_pair() {
+    let (url, seen) = serve(true).await;
+    let credential = pool_credential(
+        &token_state(&json!({"access_token": "a", "refresh_token": "r-old"}), ""),
+        "x".into(),
+    );
+    let updated = refresh_with(&credential, &[url]).await.unwrap();
+    assert_eq!(updated.access_token, "sk-ant-oat01-new");
+    assert_eq!(updated.refresh_token.as_deref(), Some("r-new"));
+    assert_eq!(seen.lock().unwrap()[0]["refresh_token"], "r-old");
+}
+
+#[test]
+fn claude_code_credentials_file_is_read_and_validated() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".credentials.json");
+    let future = now_ms() + 3_600_000;
+    std::fs::write(
+        &path,
+        json!({"claudeAiOauth": {"accessToken": "tok", "refreshToken": "ref", "expiresAt": future}}).to_string(),
+    )
+    .unwrap();
+    let creds = read_credentials_file(&path).unwrap();
+    assert_eq!(creds.access_token, "tok");
+    assert_eq!(creds.refresh_token.as_deref(), Some("ref"));
+    assert!(creds.is_valid());
+    std::fs::write(
+        &path,
+        json!({"claudeAiOauth": {"accessToken": "tok", "expiresAt": 5}}).to_string(),
+    )
+    .unwrap();
+    assert!(!read_credentials_file(&path).unwrap().is_valid());
+    std::fs::write(&path, "{}").unwrap();
+    assert!(read_credentials_file(&path).is_none());
+}

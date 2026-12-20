@@ -2,6 +2,7 @@ use crate::registry::ProviderProfile;
 
 pub static PROFILE: ProviderProfile = ProviderProfile {
     name: "openai",
+    display_name: None,
     aliases: &[],
     route_as: Some("openrouter"),
     base_url: "https://api.openai.com/v1",

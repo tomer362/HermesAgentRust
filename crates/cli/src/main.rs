@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod approvals_cmd;
+mod approvals_suggest;
 mod auth_cmd;
 mod backup_cmd;
 mod compaction;
@@ -14,8 +16,11 @@ mod cron_run;
 mod cron_status;
 mod cron_tick;
 mod dump_cmd;
+mod file_lock;
+mod hooks_cmd;
 mod interactive;
 mod logs_cmd;
+mod mcp_cmd;
 mod mcp_list;
 mod mcp_security;
 mod memory_cmd;
@@ -27,6 +32,7 @@ mod slash;
 mod slash_registry;
 mod status_cmd;
 mod tools_cmd;
+mod webhook_cmd;
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -148,6 +154,33 @@ enum Action {
     },
     /// Serve the API server and configured messaging platforms (Telegram).
     Gateway,
+    /// Deprecated login command (use auth/model/setup).
+    Login {
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        portal_url: Option<String>,
+        #[arg(long)]
+        inference_url: Option<String>,
+        #[arg(long)]
+        client_id: Option<String>,
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        no_browser: bool,
+        #[arg(long, default_value_t = 15.0)]
+        timeout: f64,
+        #[arg(long)]
+        ca_bundle: Option<String>,
+        #[arg(long)]
+        insecure: bool,
+    },
+    /// Clear authentication for an inference provider.
+    Logout {
+        /// Provider to log out from (default: the active provider).
+        #[arg(long)]
+        provider: Option<String>,
+    },
     /// Manage pooled provider credentials.
     Auth {
         #[command(subcommand)]
@@ -171,7 +204,17 @@ enum Action {
         #[command(subcommand)]
         action: Box<CronAction>,
     },
-    /// Inspect configured MCP server summaries without connecting to them.
+    /// Manage dynamic webhook subscriptions.
+    Webhook {
+        #[command(subcommand)]
+        action: WebhookAction,
+    },
+    /// Inspect and revoke shell-script hook approvals.
+    Hooks {
+        #[command(subcommand)]
+        action: Option<HooksAction>,
+    },
+    /// Manage MCP server configuration entries.
     Mcp {
         #[command(subcommand)]
         action: McpAction,
@@ -615,12 +658,124 @@ enum CronAction {
 
 #[derive(Subcommand)]
 enum McpAction {
+    /// Add an MCP server entry to config.yaml.
+    Add {
+        /// Server name used as the config key.
+        name: String,
+        /// HTTP/SSE endpoint URL.
+        #[arg(long)]
+        url: Option<String>,
+        /// Stdio command (e.g. npx).
+        #[arg(long)]
+        command: Option<String>,
+        /// Arguments for the stdio command.
+        #[arg(long, num_args = 0.., allow_hyphen_values = true)]
+        args: Vec<String>,
+        /// Environment variables for stdio servers (KEY=VALUE).
+        #[arg(long, num_args = 0.., value_name = "KEY=VALUE")]
+        env: Vec<String>,
+        /// Auth method (oauth or header).
+        #[arg(long, value_parser = ["oauth", "header"])]
+        auth: Option<String>,
+        /// Timeout in seconds for the initial connection and tool discovery.
+        #[arg(long)]
+        connect_timeout: Option<f64>,
+    },
+    /// Remove an MCP server entry by name.
+    #[command(visible_alias = "rm")]
+    Remove { name: String },
     /// List configured MCP servers using safe summary fields.
+    #[command(visible_alias = "ls")]
     List {
         /// Print stable JSON metadata for scripting.
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
+enum WebhookAction {
+    /// Create or update a webhook subscription.
+    #[command(visible_alias = "add")]
+    Subscribe {
+        /// Route name used in the URL: /webhooks/<name>.
+        name: String,
+        /// Prompt template with {dot.notation} payload references.
+        #[arg(long, default_value = "")]
+        prompt: String,
+        /// Comma-separated event types to accept.
+        #[arg(long, default_value = "")]
+        events: String,
+        /// What this subscription does.
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Comma-separated skill names to load.
+        #[arg(long, default_value = "")]
+        skills: String,
+        /// Delivery target name (log, telegram, discord, slack, ...).
+        #[arg(long, default_value = "log")]
+        deliver: String,
+        /// Target chat ID for cross-platform delivery.
+        #[arg(long, default_value = "")]
+        deliver_chat_id: String,
+        /// HMAC secret (auto-generated if omitted).
+        #[arg(long, default_value = "")]
+        secret: String,
+        /// Signature scheme this route accepts.
+        #[arg(long, value_parser = ["generic", "github", "gitlab", "linear"])]
+        signature: Option<String>,
+        /// Bind the route to a multiplexed profile.
+        #[arg(long)]
+        route_profile: Option<String>,
+        /// Skip the agent and deliver the rendered prompt directly.
+        #[arg(long)]
+        deliver_only: bool,
+        /// Also write each delivered message into the target chat's session.
+        #[arg(long)]
+        mirror_to_session: bool,
+        /// Filter/transform script under the profile's scripts directory.
+        #[arg(long, default_value = "")]
+        script: String,
+        /// Fire an existing cron job when this route receives an event.
+        #[arg(long, default_value = "")]
+        cron_job: String,
+    },
+    /// List all dynamic subscriptions.
+    #[command(visible_alias = "ls")]
+    List,
+    /// Remove a subscription.
+    #[command(visible_alias = "rm")]
+    Remove { name: String },
+    /// Send a test POST to a webhook route (not ported).
+    Test {
+        name: String,
+        #[arg(long, default_value = "")]
+        payload: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum HooksAction {
+    /// List configured hooks with matcher, timeout and consent state.
+    #[command(visible_alias = "ls")]
+    List,
+    /// Remove a command's allowlist entries.
+    #[command(visible_aliases = ["remove", "rm"])]
+    Revoke { command: String },
+    /// Fire the configured hooks for one event with a synthetic payload.
+    Test {
+        /// Hook event to fire.
+        event: String,
+        /// Override the synthetic tool name and apply tool matchers.
+        #[arg(long)]
+        for_tool: Option<String>,
+        /// JSON object merged into the synthetic payload.
+        #[arg(long)]
+        payload_file: Option<PathBuf>,
+    },
+    /// Check each hook's script and allowlist state without running it.
+    Doctor,
 }
 
 #[derive(Subcommand)]
@@ -705,6 +860,37 @@ enum ApprovalAction {
     /// Show the selected profile's approval policy as JSON.
     Policy,
     List,
+    /// Dry-run the approval verdict for a command.
+    Test {
+        /// Terminal backend type to evaluate against (only local is ported).
+        #[arg(long, default_value = "local")]
+        env_type: String,
+        #[arg(long)]
+        json: bool,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// Propose command_allowlist entries from past approvals.
+    Suggest {
+        /// Merge the numbered proposals (from a prior run) into command_allowlist.
+        #[arg(long)]
+        apply: Option<String>,
+        /// Emit machine-readable JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
+        /// How far back to scan session history (0 = all).
+        #[arg(long, default_value_t = 90)]
+        days: i64,
+        /// Minimum approval count for a pattern to be proposed.
+        #[arg(long, default_value_t = 2)]
+        min_count: i64,
+        /// Maximum number of proposals to show.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Path to an alternate session database.
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
     /// Import `command_allowlist` from an upstream profile's config.yaml as permanent grants.
     ImportAllowlist {
         /// The upstream profile's config.yaml.
@@ -1096,6 +1282,42 @@ async fn run() -> Result<()> {
                     .context("open profile approval store")
             };
             match action {
+                ApprovalAction::Suggest {
+                    apply,
+                    json,
+                    days,
+                    min_count,
+                    limit,
+                    db,
+                } => {
+                    let code =
+                        approvals_suggest::run(&root, db, apply, json, days, min_count, limit)?;
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                }
+                ApprovalAction::Test {
+                    env_type,
+                    json,
+                    command,
+                } => {
+                    let mut words = command.as_slice();
+                    if words.first().is_some_and(|word| word == "--") {
+                        words = &words[1..];
+                    }
+                    if words.is_empty() {
+                        println!(
+                            "usage: hermes approvals test [--env-type TYPE] [--json] -- <command...>"
+                        );
+                        std::process::exit(1);
+                    }
+                    let command = words.join(" ");
+                    match approvals_cmd::test(&root, &command, &env_type, json)? {
+                        approvals_cmd::Verdict::Allow => {}
+                        approvals_cmd::Verdict::Ask => std::process::exit(2),
+                        approvals_cmd::Verdict::Deny => std::process::exit(3),
+                    }
+                }
                 ApprovalAction::Policy => {
                     let source = profiles::read_config(&root)?;
                     let policy = ApprovalPolicy::parse(&source)?;
@@ -1169,9 +1391,14 @@ async fn run() -> Result<()> {
             let profile_name = gateway::selected_profile_name(&profile_root);
             hermes_gateway::serve::run(profile_name.as_deref(), profile_root).await?;
         }
+        Action::Login { .. } => auth_cmd::login(),
+        Action::Logout { provider } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            auth_cmd::logout(&root, profiles.state_root(), provider.as_deref(), false)?;
+        }
         Action::Auth { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
-            auth_cmd::run(&root, action).await?;
+            auth_cmd::run(&root, profiles.state_root(), action).await?;
         }
         Action::Pairing { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
@@ -1581,11 +1808,109 @@ async fn run() -> Result<()> {
             }
         },
         Action::Mcp { action } => match action {
+            McpAction::Add {
+                name,
+                url,
+                command,
+                args,
+                env,
+                auth,
+                connect_timeout,
+            } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                mcp_cmd::add(
+                    &root,
+                    &name,
+                    url.as_deref(),
+                    command.as_deref(),
+                    &args,
+                    &env,
+                    auth.as_deref(),
+                    connect_timeout,
+                )?;
+            }
+            McpAction::Remove { name } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                mcp_cmd::remove(&root, &name)?;
+            }
             McpAction::List { json } => {
                 let root = profiles.select(cli.profile.as_deref())?;
                 mcp_list::list(&root, json)?;
             }
         },
+        Action::Webhook { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            let code = match action {
+                WebhookAction::Subscribe {
+                    name,
+                    prompt,
+                    events,
+                    description,
+                    skills,
+                    deliver,
+                    deliver_chat_id,
+                    secret,
+                    signature,
+                    route_profile,
+                    deliver_only,
+                    mirror_to_session,
+                    script,
+                    cron_job,
+                } => webhook_cmd::subscribe(
+                    &root,
+                    profiles.state_root(),
+                    webhook_cmd::SubscribeArgs {
+                        name,
+                        prompt,
+                        events,
+                        description,
+                        skills,
+                        deliver,
+                        deliver_chat_id,
+                        secret,
+                        signature,
+                        route_profile,
+                        deliver_only,
+                        mirror_to_session,
+                        script,
+                        cron_job,
+                    },
+                )?,
+                WebhookAction::List => webhook_cmd::list(&root)?,
+                WebhookAction::Remove { name } => webhook_cmd::remove(&root, &name)?,
+                WebhookAction::Test { name, payload } => {
+                    webhook_cmd::test(&root, &name, &payload).await?
+                }
+            };
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Action::Hooks { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            let Some(action) = action else {
+                println!("Usage: hermes hooks {{list|test|revoke|doctor}}");
+                println!("Run 'hermes hooks --help' for details.");
+                return Ok(());
+            };
+            match action {
+                HooksAction::List => hooks_cmd::list(&root)?,
+                HooksAction::Revoke { command } => hooks_cmd::revoke(&root, &command)?,
+                HooksAction::Test {
+                    event,
+                    for_tool,
+                    payload_file,
+                } => {
+                    hooks_cmd::test(&root, &event, for_tool.as_deref(), payload_file.as_deref())
+                        .await?
+                }
+                HooksAction::Doctor => {
+                    if !hooks_cmd::doctor(&root).await? {
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
         Action::Skills { action } => match action {
             SkillsAction::List {
                 source,
