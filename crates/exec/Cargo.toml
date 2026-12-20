@@ -18,3 +18,5 @@ uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", default-features = false, features = ["process", "std"] }
+portable-pty = "0.9"
+downcast-rs = "1.2"

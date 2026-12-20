@@ -89,9 +89,10 @@ const PERSISTED_FIELDS: [&str; 6] = [
     "shutdown_requested_at",
 ];
 
-/// Work for the thread that owns the SQLite writes of run statuses.
+/// Work for the thread that owns the SQLite writes of run statuses and events.
 enum Write {
     Status(String, Value),
+    Event(String, u64, Option<Value>),
     /// Acknowledge once every earlier write has landed.
     Flush(Sender<()>),
 }
@@ -133,6 +134,18 @@ impl Durable {
                             if let Err(error) = writer.update_status(&run_id, &status, now()) {
                                 eprintln!(
                                     "[api_server] failed to persist idempotent run status {run_id}: {error}"
+                                );
+                            }
+                        }
+                        Write::Event(run_id, seq, event) => {
+                            if let Err(error) = writer.append_event(
+                                &run_id,
+                                seq,
+                                event.as_ref(),
+                                now(),
+                            ) {
+                                eprintln!(
+                                    "[api_server] failed to persist run event {run_id}/{seq}: {error}"
                                 );
                             }
                         }
@@ -248,6 +261,11 @@ impl Run {
         let seq = self.next_seq;
         self.next_seq += 1;
         self.terminal = event.is_none();
+        if let Some(writes) = &self.persist
+            && let Some(run_id) = self.status.get("run_id").and_then(Value::as_str)
+        {
+            let _ = writes.send(Write::Event(run_id.to_owned(), seq, event.clone()));
+        }
         self.backlog.push_back((seq, event));
         while self.backlog.len() > BACKLOG_LIMIT {
             self.backlog.pop_front();
@@ -282,6 +300,8 @@ impl Run {
 struct Inner {
     runs: HashMap<String, Run>,
     order: VecDeque<String>,
+    /// Live chat completions turns counted toward the same cap as runs.
+    turns: usize,
 }
 
 impl Inner {
@@ -373,6 +393,10 @@ impl RunRegistry {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub(super) fn limit(&self) -> usize {
+        self.limit
+    }
+
     /// Load a run this process no longer (or never) held from the durable store, so
     /// status, stop and replay answer after a restart.
     pub(super) async fn hydrate(&self, run_id: &str, scope: &str) {
@@ -384,12 +408,33 @@ impl RunRegistry {
         }
         let writes = durable.writes.clone();
         let (id, owner) = (run_id.to_owned(), scope.to_owned());
-        let Ok(Some(status)) =
-            tokio::task::spawn_blocking(move || durable.recover(&owner, &id)).await
+        let Ok((Some(status), events)) = tokio::task::spawn_blocking(move || {
+            let status = durable.recover(&owner, &id);
+            let events = if status.is_some() {
+                durable
+                    .store
+                    .events_for_run(&id)
+                    .unwrap_or_else(|_| Vec::new())
+            } else {
+                Vec::new()
+            };
+            (status, events)
+        })
+        .await
         else {
             return;
         };
         let mut run = Run::new(Arc::from(scope), status);
+        if !events.is_empty() {
+            run.next_seq = events
+                .last()
+                .and_then(|(seq, _)| seq.checked_add(1))
+                .unwrap_or(0);
+            run.backlog = VecDeque::from(events);
+            while run.backlog.len() > BACKLOG_LIMIT {
+                run.backlog.pop_front();
+            }
+        }
         run.hydrated = true;
         run.terminal = true;
         run.persist = Some(writes);
@@ -505,7 +550,20 @@ impl RunRegistry {
     /// Upstream counts `queued`, `running`, `waiting_for_approval` and `stopping` runs as
     /// live work: a stopping run still holds its slot until the turn notices.
     fn at_limit(&self, inner: &Inner) -> bool {
-        self.limit > 0 && inner.runs.values().filter(|run| !run.finished()).count() >= self.limit
+        self.limit > 0
+            && inner.runs.values().filter(|run| !run.finished()).count() + inner.turns >= self.limit
+    }
+
+    /// Reserve a slot for a chat-completions turn under the shared agent-work cap.
+    pub(super) fn begin_turn(self: &Arc<Self>) -> Option<TurnSlot> {
+        let mut inner = self.lock();
+        if self.at_limit(&inner) {
+            return None;
+        }
+        inner.turns += 1;
+        Some(TurnSlot {
+            registry: Arc::clone(self),
+        })
     }
 
     /// Back to `running` unless the run is stopping or settled.
@@ -640,7 +698,7 @@ impl RunRegistry {
         self.lock()
             .runs
             .get(run_id)
-            .filter(|run| run.owner.as_ref() == owner && !run.hydrated)
+            .filter(|run| run.owner.as_ref() == owner && (!run.hydrated || !run.backlog.is_empty()))
             .map(|run| run.version.subscribe())
     }
 
@@ -686,6 +744,18 @@ impl RunRegistry {
         run.set_status("stopping", fields([("last_event", json!("run.stopping"))]));
         run.cancel.cancel();
         Stop::Stopping(json!({"run_id": run_id, "status": "stopping"}))
+    }
+}
+
+/// Holds one chat-completions turn against `max_concurrent_runs` until dropped.
+pub(super) struct TurnSlot {
+    registry: Arc<RunRegistry>,
+}
+
+impl Drop for TurnSlot {
+    fn drop(&mut self) {
+        let mut inner = self.registry.lock();
+        inner.turns = inner.turns.saturating_sub(1);
     }
 }
 
@@ -993,6 +1063,7 @@ pub(super) async fn events(
     if !authorized(&headers, &state.api_key) {
         return auth_error();
     }
+    state.runs.hydrate(&run_id, &state.idempotency_scope).await;
     let Some(version) = state.runs.subscribe(&run_id, &state.idempotency_scope) else {
         return run_not_found(&run_id);
     };
@@ -1276,7 +1347,7 @@ pub(super) async fn create(
 }
 
 /// Upstream `_concurrency_limited_response`: 429 with `Retry-After: 1`.
-fn limited(limit: usize) -> Response {
+pub(super) fn limited(limit: usize) -> Response {
     let mut response = (
         StatusCode::TOO_MANY_REQUESTS,
         Json(json!({"error": {
@@ -1622,6 +1693,17 @@ mod tests {
         let status = registry.owned_status("r", &owner).unwrap();
         assert_eq!(status["status"], "running");
         assert_eq!(status.get("last_event"), None);
+    }
+
+    #[test]
+    fn chat_turns_hold_the_shared_agent_work_cap_until_released() {
+        let registry = Arc::new(RunRegistry::with_limit(1));
+        let slot = registry.begin_turn().expect("first turn fits");
+        assert!(registry.begin_turn().is_none());
+        drop(slot);
+        assert!(registry.begin_turn().is_some());
+        let disabled = Arc::new(RunRegistry::with_limit(0));
+        assert!(disabled.begin_turn().is_some());
     }
 
     #[test]
