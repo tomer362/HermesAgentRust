@@ -67,7 +67,8 @@ fn show_reports_supported_profile_fields_without_reading_secrets() {
             "unexpected secret in output: {secret}"
         );
     }
-    for unsupported in ["Gateway:", "Skills:", "Distribution:", "Alias:"] {
+    assert!(stdout.contains("Gateway: stopped") && stdout.contains("Skills:  0"));
+    for unsupported in ["Distribution:", "Alias:"] {
         assert!(!stdout.contains(unsupported));
     }
 

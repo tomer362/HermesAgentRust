@@ -52,7 +52,7 @@ cli:auth remove	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli
 cli:auth reset	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/auth_cmd.rs; crates/providers/src/pool.rs	upstream hermes_cli/subcommands/auth.py; pool commands with upstream messages; OAuth login for nous only; no env/singleton seeding
 cli:auth status	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/auth_cmd.rs; crates/providers/src/pool.rs; crates/providers/src/registry.rs	upstream hermes_cli/auth_commands.py:789 auth_status_command; Nous (auth store/pool, free-tier lines) and direct-key providers (env then pool); OAuth-flow providers other than nous/anthropic report logged out (their logins are not ported); no grant-expiry/handoff lines (anon_auth.py handoff, auth_nous.py grant expiry)
 cli:auth upgrade	cli_subcommand	hermes_cli/subcommands/auth.py	partial	crates/cli/src/auth_cmd.rs; crates/providers/src/pool.rs; crates/providers/src/oauth.rs	upstream hermes_cli/auth_commands.py:1069 + anon_sign_in_cli.py:71; Already signed in / plain Nous device-code sign-in saved to the pool; guest mint (anon_auth.py, needs the deployment-secret NAS API) and connector handoff (guest_handoff.py) are not ported
-cli:backup	cli_subcommand	hermes_cli/subcommands/backup.py	partial	crates/cli/src/backup_cmd.rs	quick state snapshots with manifest, staging, labels and pruning; full zip backup and restore remain open
+cli:backup	cli_subcommand	hermes_cli/subcommands/backup.py	partial	crates/cli/src/backup_cmd.rs	quick state snapshots with upstream-compatible manifest (id, timestamp, label, file_count, total_size, files, failed_dbs, oversized_skipped), staging, labels and pruning; full zip backup and restore remain open
 cli:browse	cli_subcommand	hermes_cli/subcommands/sessions.py	none		upstream hermes_cli/subcommands/sessions.py; needs sqlite store retention/lineage
 cli:browser	cli_subcommand	hermes_cli/subcommands/browser.py	none		upstream hermes_cli/subcommands/browser.py; needs browser stack
 cli:browser close-profile	cli_subcommand	hermes_cli/subcommands/browser.py	none		upstream hermes_cli/subcommands/browser.py; needs browser stack
@@ -209,21 +209,21 @@ cli:plugins trust-update-url	cli_subcommand	hermes_cli/subcommands/plugins.py	no
 cli:plugins update	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
 cli:plugins validate	cli_subcommand	hermes_cli/subcommands/plugins.py	none		upstream hermes_cli/subcommands/plugins.py; needs plugins crate
 cli:profile	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/main.rs	
-cli:profile alias	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
-cli:profile create	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/main.rs	
-cli:profile delete	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
-cli:profile describe	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
+cli:profile alias	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/profile_alias.rs	collision checks (reserved/subcommands/PATH/foreign file), --name, --remove (profiles.py:522-654); wrapper under ~/.local/bin
+cli:profile create	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/profile_cmd.rs	staged build + atomic rename; --clone/--clone-all (root-only excludes, symlinks kept, OAuth grants stripped, 0600 .env/auth.json), --clone-from/--no-skills/--no-alias/--description; channel stripping, --sync-imports, credential mirroring, bundled-skill seeding open
+cli:profile delete	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/profile_cmd.rs	typed-name confirmation, gateway stop, active reset, wrapper removal; s6/systemd/launchd service cleanup, tombstones and identity purge open
+cli:profile describe	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/profile_cmd.rs	show/--text via comment-preserving profile.yaml edit (block scalars safe); --auto/--all LLM describer open
 cli:profile export	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
 cli:profile import	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
-cli:profile info	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
+cli:profile info	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/profile_info.rs	distribution.yaml manifest; install/update open
 cli:profile install	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
-cli:profile list	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/main.rs	
+cli:profile list	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/profile_cmd.rs	upstream table; unfinished-delete and shared-credential warnings open
 cli:profile migrate-identity	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
 cli:profile purge-identity	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
-cli:profile rename	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
-cli:profile show	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/main.rs	
+cli:profile rename	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/profile_cmd.rs	dir move, previous_names, wrapper/active updates, default sets display_name; multiplexer/service/identity migration open
+cli:profile show	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/profile_cmd.rs	upstream fields incl. Gateway/Skills/Distribution/Alias
 cli:profile update	cli_subcommand	hermes_cli/subcommands/profile.py	none		upstream hermes_cli/subcommands/profile.py; needs config crate profiles
-cli:profile use	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/main.rs	
+cli:profile use	cli_subcommand	hermes_cli/subcommands/profile.py	partial	crates/cli/src/profile_cmd.rs	prints Switched to
 cli:prompt-size	cli_subcommand	hermes_cli/subcommands/prompt_size.py	none		upstream hermes_cli/subcommands/prompt_size.py; needs agent runtime/CLI infra
 cli:proxy	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
 cli:proxy providers	cli_subcommand	hermes_cli/subcommands/gateway.py	none		upstream hermes_cli/subcommands/gateway.py; needs gateway crate + platforms
@@ -292,10 +292,10 @@ cli:skills trust	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream 
 cli:skills uninstall	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
 cli:skills untrust	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
 cli:skills update	cli_subcommand	hermes_cli/subcommands/skills.py	none		upstream hermes_cli/subcommands/skills.py; needs skills hub (tools crate)
-cli:skin	cli_subcommand	hermes_cli/subcommands/skin.py	none		upstream hermes_cli/subcommands/skin.py; needs agent runtime/CLI infra
-cli:skin list	cli_subcommand	hermes_cli/subcommands/skin.py	none		upstream hermes_cli/subcommands/skin.py; needs agent runtime/CLI infra
-cli:skin set	cli_subcommand	hermes_cli/subcommands/skin.py	none		upstream hermes_cli/subcommands/skin.py; needs agent runtime/CLI infra
-cli:skin use	cli_subcommand	hermes_cli/subcommands/skin.py	none		upstream hermes_cli/subcommands/skin.py; needs agent runtime/CLI infra
+cli:skin	cli_subcommand	hermes_cli/subcommands/skin.py	partial	crates/cli/src/skin_cmd.rs	config/file slice; set rejects path-escaping names; built-in palette forking and live watcher open
+cli:skin list	cli_subcommand	hermes_cli/subcommands/skin.py	partial	crates/cli/src/skin_cmd.rs	config/file slice; set rejects path-escaping names; built-in palette forking and live watcher open
+cli:skin set	cli_subcommand	hermes_cli/subcommands/skin.py	partial	crates/cli/src/skin_cmd.rs	config/file slice; set rejects path-escaping names; built-in palette forking and live watcher open
+cli:skin use	cli_subcommand	hermes_cli/subcommands/skin.py	partial	crates/cli/src/skin_cmd.rs	config/file slice; set rejects path-escaping names; built-in palette forking and live watcher open
 cli:slack	cli_subcommand	hermes_cli/subcommands/slack.py	none		upstream hermes_cli/subcommands/slack.py; needs platforms crate
 cli:slack manifest	cli_subcommand	hermes_cli/subcommands/slack.py	none		upstream hermes_cli/subcommands/slack.py; needs platforms crate
 cli:status	cli_subcommand	hermes_cli/subcommands/status.py	partial	crates/cli/src/status_cmd.rs	summary plus environment/terminal/API-key/platform/cron/session sections; gateway liveness, auth providers and deep probes remain open
