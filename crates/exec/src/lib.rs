@@ -10,12 +10,14 @@
 pub mod backend;
 pub mod capture;
 pub mod local;
+pub mod pty;
 pub mod registry;
 
 pub use backend::{
-    BACKEND_NAMES, BackendRegistry, CommandSpec, ExecBackend, ExecError, RawOutcome, Signal,
-    Spawned, resolve,
+    BACKEND_NAMES, BackendRegistry, CommandSpec, ExecBackend, ExecError, PtyControl, RawOutcome,
+    Signal, Spawned, resolve,
 };
 pub use capture::strip_ansi;
 pub use local::LocalBackend;
+pub use pty::PtyQueryResponder;
 pub use registry::{MAX_OUTPUT_CHARS, MAX_PROCESSES, Process, Redactor, Registry};

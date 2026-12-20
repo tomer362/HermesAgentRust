@@ -50,6 +50,9 @@ impl ExecBackend for LocalBackend {
 }
 
 #[cfg(unix)]
+pub(crate) use unix::signal_group;
+
+#[cfg(unix)]
 mod unix {
     use std::io;
     use std::os::unix::process::ExitStatusExt;
@@ -126,6 +129,20 @@ mod unix {
     }
 
     pub fn spawn(spec: &CommandSpec) -> io::Result<Spawned> {
+        if spec.pty {
+            match crate::pty::spawn(spec) {
+                Ok(spawned) => return Ok(spawned),
+                Err(error) => {
+                    let mut fallback = spawn_pipe(spec)?;
+                    fallback.pty_fallback = Some(format!("the PTY spawn failed ({error})"));
+                    return Ok(fallback);
+                }
+            }
+        }
+        spawn_pipe(spec)
+    }
+
+    fn spawn_pipe(spec: &CommandSpec) -> io::Result<Spawned> {
         let mut child = command(spec).spawn()?;
         let pid = child.id().unwrap_or(0);
         let stdout = child
@@ -140,6 +157,9 @@ mod unix {
             pid,
             stdout,
             stderr,
+            control: None,
+            pty: false,
+            pty_fallback: None,
             exit: Box::pin(async move {
                 match child.wait().await {
                     Ok(status) => Ok(exit_code(status)),
