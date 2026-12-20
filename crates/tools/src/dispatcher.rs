@@ -26,7 +26,12 @@ use hermes_config::memory::MemoryConfig;
 /// resolves `platform_toolsets.cli` and falls back to `hermes-cli`; the workspace-bound `file`
 /// and `terminal` toolsets and `web` stay behind their explicit flags in this port.
 pub fn cli_default_toolsets(source: &str) -> io::Result<Vec<Toolset>> {
-    let selected = hermes_config::toolsets::platform_toolsets(source, "cli")?;
+    platform_default_toolsets(source, "cli")
+}
+
+/// Same defaults as [`cli_default_toolsets`], resolved for an arbitrary platform key.
+pub fn platform_default_toolsets(source: &str, platform: &str) -> io::Result<Vec<Toolset>> {
+    let selected = hermes_config::toolsets::platform_toolsets(source, platform)?;
     let enabled = |name: &str| {
         selected.as_ref().is_none_or(|names| {
             names.iter().any(|candidate| {
