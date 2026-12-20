@@ -270,7 +270,7 @@ fn unsupported_job_is_contained_and_siblings_still_run() {
     let f = prepare(root, vec![bad, interval("2030-01-01T10:00:00+00:00")]);
     let out = tick(root, &f, "2030-01-01T10:00:00Z");
     assert!(
-        out.contains("bad: skipped: unsupported job field: script"),
+        out.contains("bad: skipped: job runs a script, which the Rust scheduler cannot run"),
         "{out}"
     );
     assert!(out.contains("j: ran"), "{out}");
@@ -321,9 +321,15 @@ fn manual_run_accepts_tick_written_fields_and_refuses_retired_one_shot() {
             "{id}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "done\n");
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(text.contains("Ran now: succeeded."), "{text}");
+        assert!(text.ends_with("done\n"), "{text}");
     }
     let out = manual_run(root, good.to_str().unwrap(), "o");
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("job is completed"));
+    // A retired (completed, disabled) job is not runnable: upstream NOT_RUNNABLE_ERROR.
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout)
+            .contains("Job is paused/disabled; resume it before running.")
+    );
 }
