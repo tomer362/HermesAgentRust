@@ -295,26 +295,39 @@ mod tests {
             Some("openrouter".to_owned()),
             "cli",
         );
-        let stored = "Host: Linux\nUser home directory: /home/u\nCurrent working directory: /project/current\n\n\
-            Model: test/model\nProvider: openrouter\n\n\
-            # AGENTS.md\n\nCurrent working directory: /srv/decoy\n";
         let current = std::env::current_dir().unwrap();
-        let stored = if current == Path::new("/project/current") {
-            stored.to_owned()
-        } else {
-            stored.replacen("/project/current", &current.to_string_lossy(), 1)
-        };
+        let current_text = current.to_string_lossy();
+        let drifted_text = current.join("old").to_string_lossy().into_owned();
+        let decoy = current.join("decoy");
+        let stored = format!(
+            "Host: Linux\nUser home directory: /home/u\nCurrent working directory: {current_text}\n\n\
+             Model: test/model\nProvider: openrouter\n\n\
+             # AGENTS.md\n\nCurrent working directory: {}\n",
+            decoy.to_string_lossy()
+        );
         assert!(stored_prompt_matches_runtime(
             &stored,
             &identity,
             "session-1"
         ));
+        // A project file merely naming the current cwd cannot mask real host drift.
+        let masked = format!(
+            "Host: Linux\nUser home directory: /home/u\nCurrent working directory: {drifted_text}\n\n\
+             Model: test/model\nProvider: openrouter\n\n\
+             # AGENTS.md\n\nCurrent working directory: {current_text}\n"
+        );
         assert!(!stored_prompt_matches_runtime(
-            &stored.replacen(
-                "Current working directory: /",
-                "Current working directory: /old",
-                1
-            ),
+            &masked,
+            &identity,
+            "session-1"
+        ));
+        let drifted = stored.replacen(
+            &format!("Current working directory: {current_text}"),
+            &format!("Current working directory: {drifted_text}"),
+            1,
+        );
+        assert!(!stored_prompt_matches_runtime(
+            &drifted,
             &identity,
             "session-1"
         ));
