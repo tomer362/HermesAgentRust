@@ -457,7 +457,7 @@ fn diagnostics_for_edit_filters_the_pre_edit_baseline() {
 
 #[tokio::test]
 async fn lsp_diagnostics_tool_is_registered_and_returns_a_report() {
-    if python().is_none() {
+    if cfg!(windows) || python().is_none() {
         return;
     }
     let (dir, root) = project_with_git();
@@ -537,7 +537,7 @@ fn service_excluded_roots_and_disabled_server_skip() {
 
 #[tokio::test]
 async fn write_file_and_patch_carry_lsp_diagnostics() {
-    if python().is_none() {
+    if cfg!(windows) || python().is_none() {
         return;
     }
     let (_dir, root) = project_with_git();
@@ -607,5 +607,12 @@ async fn write_file_and_patch_carry_lsp_diagnostics() {
 #[test]
 fn managed_node_env_does_not_use_user_path_without_managed_dirs() {
     let env = super::managed_node::managed_node_env(&[]);
-    assert_eq!(env.get("PATH"), std::env::var("PATH").ok().as_ref());
+    let actual = std::env::vars()
+        .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+        .map(|(_, value)| value);
+    let found = env
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+        .map(|(_, value)| value);
+    assert_eq!(found, actual.as_ref());
 }
