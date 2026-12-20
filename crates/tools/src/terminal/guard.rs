@@ -829,6 +829,11 @@ fn scan<'a>(rules: &'a [Rule], command: &str) -> Vec<&'a str> {
     hits
 }
 
+/// The normalized forms the detectors evaluate (upstream `_command_detection_variants`).
+pub fn detection_variants(command: &str) -> Vec<String> {
+    variants(command)
+}
+
 /// The unconditional blocklist, which not even `HERMES_YOLO_MODE` bypasses.
 pub fn hardline(command: &str) -> Option<String> {
     scan(&HARDLINE, command).first().map(|d| (*d).to_owned())

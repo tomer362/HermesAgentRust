@@ -2,6 +2,7 @@ use crate::registry::ProviderProfile;
 
 pub static PROFILE: ProviderProfile = ProviderProfile {
     name: "xiaomi",
+    display_name: Some("Xiaomi MiMo"),
     aliases: &["mimo", "xiaomi-mimo"],
     route_as: None,
     base_url: "https://api.xiaomimimo.com/v1",

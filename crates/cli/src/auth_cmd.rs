@@ -11,7 +11,7 @@ use std::path::Path;
 use anyhow::{Result, bail};
 use clap::{Subcommand, ValueEnum};
 use hermes_config::model::ModelConfig;
-use hermes_providers::oauth;
+use hermes_providers::oauth::{self, anthropic};
 use hermes_providers::pool::{
     self, AUTH_TYPE_OAUTH, Credential, Pool, STATUS_DEAD, STATUS_EXHAUSTED, Strategy,
 };
@@ -38,6 +38,16 @@ pub enum AuthAction {
         /// API key value (otherwise read from standard input).
         #[arg(long)]
         api_key: Option<String>,
+        /// Place the new credential at this priority (0 = tried first under fill_first);
+        /// appends last when omitted.
+        #[arg(long)]
+        priority: Option<i64>,
+        /// Do not auto-open a browser for OAuth login.
+        #[arg(long)]
+        no_browser: bool,
+        /// OAuth/network timeout in seconds.
+        #[arg(long)]
+        timeout: Option<f64>,
         /// Nous portal base URL.
         #[arg(long)]
         portal_url: Option<String>,
@@ -57,6 +67,40 @@ pub enum AuthAction {
         provider: String,
         target: Option<String>,
     },
+    /// Move a pooled credential to a priority (0 = tried first under fill_first).
+    Priority {
+        provider: String,
+        /// Credential index, entry id, or exact label.
+        target: String,
+        /// New priority; the others are renumbered.
+        #[arg(allow_negative_numbers = true)]
+        priority: i64,
+    },
+    /// Show auth status for a provider.
+    Status { provider: String },
+    /// Log out a provider and clear stored auth state.
+    Logout {
+        provider: String,
+        /// Target account subject ID (for multi-account providers).
+        #[arg(long)]
+        sub: Option<String>,
+    },
+    /// Revoke provider account access and clear local credentials.
+    Disconnect {
+        provider: String,
+        /// Target account subject ID (for multi-account providers).
+        #[arg(long)]
+        sub: Option<String>,
+    },
+    /// Sign in with a Nous account, keeping your connectors.
+    Upgrade {
+        /// Do not auto-open a browser for sign-in.
+        #[arg(long)]
+        no_browser: bool,
+        /// Network timeout in seconds.
+        #[arg(long)]
+        timeout: Option<f64>,
+    },
     /// Refresh a pooled OAuth credential's tokens and clear its cooldown.
     Refresh {
         provider: String,
@@ -64,8 +108,15 @@ pub enum AuthAction {
     },
 }
 
-/// Providers whose `auth add` defaults to OAuth (the ones this port can log in to).
-const OAUTH_DEFAULT_PROVIDERS: [&str; 1] = ["nous"];
+/// `_OAUTH_DEFAULT_PROVIDERS`: providers whose `auth add` defaults to OAuth.
+const OAUTH_DEFAULT_PROVIDERS: [&str; 6] = [
+    "anthropic",
+    "nous",
+    "openai-codex",
+    "xai-oauth",
+    "qwen-oauth",
+    "minimax-oauth",
+];
 
 fn unknown_provider(provider: &str) -> anyhow::Error {
     anyhow::anyhow!(
@@ -246,7 +297,419 @@ fn read_key(out: &mut dyn Write) -> Result<Option<String>> {
     Ok((!line.is_empty()).then_some(line))
 }
 
-pub async fn run(root: &Path, action: AuthAction) -> Result<()> {
+/// `_report_priority`: the effective priority, and why it differs from the request.
+fn report_move(
+    root: &Path,
+    out: &mut dyn Write,
+    pool: &mut Pool,
+    provider: &str,
+    id: &str,
+    requested: i64,
+    (verb, preposition): (&str, &str),
+) -> Result<()> {
+    let Some(moved) = pool.move_entry(id, requested)? else {
+        bail!("No credential matching \"{id}\" for provider {provider}.");
+    };
+    writeln!(
+        out,
+        "{verb} {provider} credential \"{}\" {preposition} priority {} (#{} in `hermes auth list {provider}`)",
+        moved.label,
+        moved.priority,
+        moved.priority + 1
+    )?;
+    let size = pool.entries().len();
+    if moved.priority != requested {
+        let reason = if requested < 0 || usize::try_from(requested).is_ok_and(|at| at >= size) {
+            format!("the pool has {size} credentials, so it was clamped")
+        } else {
+            "anthropic keeps manually added credentials ahead of seeded ones".to_owned()
+        };
+        eprintln!(
+            "note: requested priority {requested}; effective priority is {} because {reason}.",
+            moved.priority
+        );
+    }
+    let strategy = Strategy::for_profile(root, provider);
+    if strategy != Strategy::FillFirst {
+        eprintln!(
+            "note: {provider} uses the {} strategy; priority only orders fill_first selection.",
+            strategy.name()
+        );
+    }
+    Ok(())
+}
+
+/// `_remove_env_source`: removing an `env:<VAR>` credential clears the variable from `.env`
+/// and suppresses the source so it is not re-seeded.
+fn remove_env_source(
+    root: &Path,
+    out: &mut dyn Write,
+    provider: &str,
+    removed: &Credential,
+) -> Result<()> {
+    let Some(variable) = removed
+        .source
+        .strip_prefix("env:")
+        .filter(|v| !v.is_empty())
+    else {
+        return Ok(());
+    };
+    let in_process = std::env::var_os(variable).is_some_and(|value| !value.is_empty());
+    let in_dotenv = std::fs::read_to_string(root.join(".env")).is_ok_and(|text| {
+        text.lines()
+            .any(|line| line.trim().starts_with(&format!("{variable}=")))
+    });
+    if crate::config_cmd::unset_env_value(root, variable).unwrap_or(false) {
+        writeln!(out, "Cleared {variable} from .env")?;
+    }
+    pool::suppress_credential_source(root, provider, &removed.source)?;
+    if in_process && !in_dotenv {
+        writeln!(
+            out,
+            "Note: {variable} is still set in your shell environment (not in ~/.hermes/.env)."
+        )?;
+        writeln!(
+            out,
+            "  Unset it there (shell profile, systemd EnvironmentFile, launchd plist, etc.) or it will keep being visible to Hermes."
+        )?;
+        writeln!(
+            out,
+            "  The pool entry is now suppressed \u{2014} Hermes will ignore {variable} until you run `hermes auth add {provider}`."
+        )?;
+    } else {
+        writeln!(
+            out,
+            "Suppressed env:{variable} \u{2014} it will not be re-seeded even if the variable is re-exported later."
+        )?;
+    }
+    Ok(())
+}
+
+/// `OAUTH_PROVIDER_FLOWS[...].logout_from_config`.
+const LOGOUT_FROM_CONFIG: [&str; 3] = ["nous", "openai-codex", "xai-oauth"];
+
+fn config_provider(root: &Path) -> Option<String> {
+    let text = hermes_config::profile_config::read_config(root).ok()?;
+    let config = hermes_config::document::parse_document(&text).ok()?;
+    hermes_config::document::get_path(&config, "model.provider")
+        .ok()
+        .flatten()
+        .and_then(serde_json::Value::as_str)
+        .map(|provider| provider.trim().to_lowercase())
+        .filter(|provider| !provider.is_empty())
+}
+
+/// `_reset_config_provider`: `model.provider` back to auto (a present `base_url` to OpenRouter).
+fn reset_config_provider(root: &Path) -> Result<()> {
+    let source = hermes_config::profile_config::read_config(root)?;
+    if source.trim().is_empty() {
+        return Ok(());
+    }
+    let config = hermes_config::document::parse_document(&source)?;
+    if !hermes_config::document::get_path(&config, "model")
+        .ok()
+        .flatten()
+        .is_some_and(serde_json::Value::is_object)
+    {
+        return Ok(());
+    }
+    let mut updated = hermes_config::document::set_text(
+        &source,
+        "model.provider",
+        &serde_json::Value::String("auto".to_owned()),
+        false,
+    )?;
+    if hermes_config::document::get_path(&config, "model.base_url")
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        updated = hermes_config::document::set_text(
+            &updated,
+            "model.base_url",
+            &serde_json::Value::String("https://openrouter.ai/api/v1".to_owned()),
+            false,
+        )?;
+    }
+    crate::config_cmd::write_config(root, &updated)
+}
+
+/// `hermes logout [--provider P]` / `hermes auth logout P`: `auth.logout_command`.
+pub fn logout(
+    root: &Path,
+    state_root: &Path,
+    provider: Option<&str>,
+    validated: bool,
+) -> Result<()> {
+    let provider = provider
+        .map(str::trim)
+        .filter(|provider| !provider.is_empty());
+    if let Some(provider) = provider
+        && !validated
+        && !hermes_providers::registry::is_known_auth_provider(provider)
+    {
+        println!("Unknown provider: {provider}");
+        std::process::exit(1);
+    }
+    let target = match provider {
+        Some(provider) => Some(provider.to_lowercase()),
+        None => pool::active_provider(root)?.or_else(|| {
+            config_provider(root).filter(|name| LOGOUT_FROM_CONFIG.contains(&name.as_str()))
+        }),
+    };
+    let Some(target) = target else {
+        println!("No provider is currently logged in.");
+        return Ok(());
+    };
+    if target == "nous" && is_guest_state(&provider_state(root, "nous")) {
+        // Free tier is not a login; nothing is cleared.
+        println!("{FREE_TIER_NOT_SIGNED_IN}");
+        return Ok(());
+    }
+    let reset_config = hermes_providers::registry::registry_display_name(&target).is_some()
+        && config_provider(root).as_deref() == Some(&target);
+    let name = hermes_providers::registry::registry_display_name(&target)
+        .unwrap_or(&target)
+        .to_owned();
+    let cleared =
+        pool::clear_provider_auth(root, Some(&target))?.is_some_and(|(_, cleared)| cleared);
+    if !(cleared || reset_config) {
+        println!("No auth state found for {name}.");
+        return Ok(());
+    }
+    if target == "nous" {
+        // A profile logout must not be re-adopted from the cross-profile store on the next boot.
+        clear_shared_nous_state(state_root);
+    }
+    if reset_config {
+        reset_config_provider(root)?;
+    }
+    println!("Logged out of {name}.");
+    if !reset_config {
+        println!("Model provider configuration was unchanged.");
+    } else if hermes_config::credentials::get("OPENROUTER_API_KEY").is_some_and(|k| !k.is_empty()) {
+        println!("Hermes will use OpenRouter for inference.");
+    } else {
+        println!("Run `hermes model` or configure an API key to use Hermes.");
+    }
+    Ok(())
+}
+
+/// `login_command`: removed upstream; points at `auth`, `model` and `setup`.
+pub fn login() {
+    println!(
+        "The 'hermes login' command has been removed.\nUse 'hermes auth' to manage credentials,\n'hermes model' to select a provider, or 'hermes setup' for full setup."
+    );
+}
+
+const FREE_TIER_NOT_SIGNED_IN: &str = "You're not signed in. Free inference and connectors are always on. Run `hermes auth` to sign in with a Nous account.";
+const FREE_TIER_LABEL: &str = "Nous \u{b7} free tier";
+const GUEST_MODEL: &str = "nous/welcome";
+const UPGRADE_HINT: &str =
+    "Run `hermes auth upgrade` to sign in with a Nous account, or /login inside a chat.";
+
+/// The `--timeout` / `--no-browser` knobs: `timeout_seconds or 15`, and no browser on a remote
+/// session (`upgrade_guest`, anon_sign_in_cli.py:81).
+fn login_options(timeout: Option<f64>, no_browser: bool) -> oauth::LoginOptions {
+    oauth::LoginOptions {
+        timeout_seconds: timeout.filter(|t| *t > 0.0).unwrap_or(15.0),
+        open_browser: !no_browser && !oauth::is_remote_session() && io::stdout().is_terminal(),
+    }
+}
+
+/// `get_provider_auth_state`: `providers.<provider>` of the profile's `auth.json`.
+fn provider_state(root: &Path, provider: &str) -> serde_json::Value {
+    std::fs::read_to_string(pool::auth_path(root))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|document| document["providers"].get(provider).cloned())
+        .unwrap_or(serde_json::Value::Null)
+}
+
+/// `is_guest_state`: the free tier's anonymous credential.
+fn is_guest_state(state: &serde_json::Value) -> bool {
+    state["auth_method"].as_str() == Some("anonymous")
+}
+
+/// `_clear_shared_nous_state`: the cross-profile store lives in `HERMES_SHARED_AUTH_DIR` or
+/// `<root>/shared/nous_auth.json`.
+fn clear_shared_nous_state(state_root: &Path) {
+    let dir = match std::env::var("HERMES_SHARED_AUTH_DIR") {
+        Ok(dir) if !dir.trim().is_empty() => std::path::PathBuf::from(dir.trim()),
+        _ => state_root.join("shared"),
+    };
+    let _ = std::fs::remove_file(dir.join("nous_auth.json"));
+}
+
+/// `hermes auth status <provider>`: `auth_status_command` over the port's `get_auth_status`
+/// (Nous from the auth store or pool; every direct-key provider from its env variables or pool).
+fn status(root: &Path, out: &mut dyn Write, provider: &str) -> Result<()> {
+    let pool = Pool::load(root, provider, Strategy::for_profile(root, provider))?;
+    let (logged_in, free_tier) = if provider == "nous" {
+        let state = provider_state(root, "nous");
+        let free = is_guest_state(&state);
+        let account = !free
+            && (state["access_token"]
+                .as_str()
+                .is_some_and(|t| !t.is_empty())
+                || pool
+                    .entries()
+                    .iter()
+                    .any(|entry| entry.auth_type == AUTH_TYPE_OAUTH));
+        (account, free)
+    } else if let Some(profile) = hermes_providers::registry::route_profile(provider) {
+        let mut variables = vec![profile.key_env];
+        variables.extend(hermes_providers::registry::credential_envs(profile));
+        let from_env = variables
+            .iter()
+            .any(|variable| hermes_config::credentials::secret(variable).is_some());
+        let no_auth = !hermes_providers::registry::requires_credential(profile);
+        (from_env || !pool.is_empty() || no_auth, false)
+    } else {
+        (!pool.is_empty(), false)
+    };
+    if free_tier {
+        writeln!(out, "{provider}: {FREE_TIER_LABEL} \u{b7} {GUEST_MODEL}")?;
+        writeln!(out, "  {UPGRADE_HINT}")?;
+        return Ok(());
+    }
+    if !logged_in {
+        // The status dict's `error`: why every pooled credential is unusable, when one says.
+        let reason = pool
+            .entries()
+            .iter()
+            .filter(|entry| entry.last_status.as_deref() == Some(STATUS_DEAD))
+            .find_map(|entry| {
+                entry
+                    .last_error_message
+                    .as_deref()
+                    .or(entry.last_error_reason.as_deref())
+            })
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty());
+        match reason {
+            Some(reason)
+                if pool
+                    .entries()
+                    .iter()
+                    .all(|e| e.last_status.as_deref() == Some(STATUS_DEAD)) =>
+            {
+                writeln!(out, "{provider}: logged out ({reason})")?;
+            }
+            _ => writeln!(out, "{provider}: logged out")?,
+        }
+        return Ok(());
+    }
+    writeln!(out, "{provider}: logged in")?;
+    // `auth_type`, `client_id`, `redirect_uri`, `scope`, `expires_at`, `api_base_url`.
+    if let Some(entry) = pool
+        .entries()
+        .iter()
+        .find(|entry| entry.auth_type == AUTH_TYPE_OAUTH)
+    {
+        let pkce = anthropic::is_pkce_credential(entry);
+        let extra = |key: &str| {
+            entry
+                .extra
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        };
+        let fields = [
+            ("auth_type", Some(entry.auth_type.clone())),
+            (
+                "client_id",
+                extra("client_id").or_else(|| pkce.then(|| anthropic::CLIENT_ID.to_owned())),
+            ),
+            (
+                "redirect_uri",
+                pkce.then(|| anthropic::REDIRECT_URI.to_owned()),
+            ),
+            (
+                "scope",
+                extra("scope").or_else(|| pkce.then(|| anthropic::SCOPES.to_owned())),
+            ),
+            ("expires_at", entry.expires_at.clone()),
+            (
+                "api_base_url",
+                entry
+                    .inference_base_url
+                    .clone()
+                    .or_else(|| entry.base_url.clone()),
+            ),
+        ];
+        for (key, value) in fields {
+            if let Some(value) = value.filter(|value| !value.is_empty()) {
+                writeln!(out, "  {key}: {value}")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `hermes auth upgrade`: `upgrade_guest` / `run_sign_in` as a plain Nous device-code login.
+/// Returns the exit code. The free tier's connector handoff and guest minting are not ported.
+async fn upgrade(
+    root: &Path,
+    out: &mut dyn Write,
+    timeout: Option<f64>,
+    no_browser: bool,
+) -> Result<i32> {
+    let state = provider_state(root, "nous");
+    let pool = load(root, "nous")?;
+    let signed_in = !is_guest_state(&state)
+        && (state["access_token"]
+            .as_str()
+            .is_some_and(|t| !t.is_empty())
+            || pool
+                .entries()
+                .iter()
+                .any(|entry| entry.auth_type == AUTH_TYPE_OAUTH));
+    if signed_in {
+        writeln!(out, "Already signed in.")?;
+        return Ok(0);
+    }
+    writeln!(
+        out,
+        "Sign in with a Nous account to unlock more models and tools."
+    )?;
+    let portal = hermes_config::credentials::secret("HERMES_PORTAL_BASE_URL")
+        .or_else(|| hermes_config::credentials::secret("NOUS_PORTAL_BASE_URL"))
+        .unwrap_or_else(|| oauth::DEFAULT_NOUS_PORTAL_URL.to_owned());
+    let inference = hermes_config::credentials::secret("NOUS_INFERENCE_BASE_URL")
+        .unwrap_or_else(|| oauth::DEFAULT_NOUS_INFERENCE_URL.to_owned());
+    let mut pool = pool;
+    let options = login_options(timeout, no_browser);
+    match oauth::nous_device_login_with(
+        &portal,
+        &inference,
+        None,
+        pool.entries().len() + 1,
+        out,
+        options,
+    )
+    .await
+    {
+        Ok(credential) => {
+            pool.add(credential)?;
+            writeln!(out, "Signed in.")?;
+            Ok(0)
+        }
+        Err(error) if error.message.starts_with("Timed out") => {
+            writeln!(
+                out,
+                "That sign-in link has expired. Start again whenever you're ready."
+            )?;
+            Ok(1)
+        }
+        Err(error) => {
+            writeln!(out, "Sign-in failed: {error}")?;
+            Ok(1)
+        }
+    }
+}
+
+pub async fn run(root: &Path, state_root: &Path, action: AuthAction) -> Result<()> {
     let mut out = io::stdout().lock();
     let now = pool::now();
     match action {
@@ -255,6 +718,9 @@ pub async fn run(root: &Path, action: AuthAction) -> Result<()> {
             auth_type,
             label,
             api_key,
+            priority,
+            no_browser,
+            timeout,
             portal_url,
             inference_url,
         } => {
@@ -266,6 +732,13 @@ pub async fn run(root: &Path, action: AuthAction) -> Result<()> {
                 AuthType::Oauth
             });
             let mut pool = load(root, &key)?;
+            if !key.starts_with(pool::CUSTOM_POOL_PREFIX) {
+                // `_unsuppress_provider_sources`: re-adding a credential re-enables every source.
+                for source in pool::suppressed_sources(root, &key)? {
+                    pool::unsuppress_credential_source(root, &key, &source)?;
+                }
+            }
+            let added_id;
             match auth_type {
                 AuthType::ApiKey => {
                     let token = match api_key.map(|key| key.trim().to_owned()) {
@@ -277,7 +750,8 @@ pub async fn run(root: &Path, action: AuthAction) -> Result<()> {
                         .map(|label| label.trim().to_owned())
                         .filter(|label| !label.is_empty())
                         .unwrap_or_else(|| format!("api-key-{}", pool.entries().len() + 1));
-                    pool.add(Credential::api_key(label.clone(), token, None))?;
+                    let added = pool.add(Credential::api_key(label.clone(), token, None))?;
+                    added_id = added.id;
                     writeln!(
                         out,
                         "Added {key} credential #{}: \"{label}\"",
@@ -292,25 +766,121 @@ pub async fn run(root: &Path, action: AuthAction) -> Result<()> {
                     let inference = inference_url
                         .or_else(|| hermes_config::credentials::secret("NOUS_INFERENCE_BASE_URL"))
                         .unwrap_or_else(|| oauth::DEFAULT_NOUS_INFERENCE_URL.to_owned());
-                    let credential = oauth::nous_device_login(
+                    let credential = oauth::nous_device_login_with(
                         &portal,
                         &inference,
                         label,
                         pool.entries().len() + 1,
                         &mut out,
+                        login_options(timeout, no_browser),
                     )
                     .await
                     .map_err(|error| anyhow::anyhow!("Login failed: {error}"))?;
                     let saved = pool.add(credential)?;
+                    added_id = saved.id.clone();
                     writeln!(
                         out,
                         "Saved {key} OAuth device-code credentials: \"{}\"",
                         saved.label
                     )?;
                 }
+                AuthType::Oauth if key == "anthropic" => {
+                    let urls = anthropic::default_token_urls();
+                    let browser = !no_browser && io::stdout().is_terminal();
+                    let stdin = io::stdin();
+                    let state = anthropic::login(&mut stdin.lock(), &mut out, &urls, browser)
+                        .await
+                        .map_err(|error| anyhow::anyhow!("Login failed: {error}"))?
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("Anthropic OAuth login did not return credentials.")
+                        })?;
+                    let label = label
+                        .map(|label| label.trim().to_owned())
+                        .filter(|label| !label.is_empty())
+                        .unwrap_or_else(|| {
+                            pool::label_from_token(
+                                &state.access_token,
+                                &format!("anthropic-oauth-{}", pool.entries().len() + 1),
+                            )
+                        });
+                    let saved = pool.add(anthropic::pool_credential(&state, label))?;
+                    added_id = saved.id.clone();
+                    writeln!(
+                        out,
+                        "Added anthropic OAuth credential #{}: \"{}\"",
+                        pool.entries().len(),
+                        saved.label
+                    )?;
+                }
                 AuthType::Oauth => bail!(
                     "OAuth login for {key} is not available in this port; add an API key with `hermes auth add {key} --type api-key`."
                 ),
+            }
+            if let Some(requested) = priority {
+                let id = added_id;
+                let mut placed = load(root, &key)?;
+                report_move(
+                    root,
+                    &mut out,
+                    &mut placed,
+                    &key,
+                    &id,
+                    requested,
+                    ("Placed", "at"),
+                )?;
+            }
+        }
+        AuthAction::Priority {
+            provider,
+            target,
+            priority,
+        } => {
+            let key = pool_key(root, &provider, true)?;
+            let mut pool = load(root, &key)?;
+            let index = pool
+                .resolve_target(&target)
+                .map_err(|error| anyhow::anyhow!("{error} Provider: {key}."))?;
+            let id = pool.entries()[index].id.clone();
+            report_move(
+                root,
+                &mut out,
+                &mut pool,
+                &key,
+                &id,
+                priority,
+                ("Set", "to"),
+            )?;
+        }
+        AuthAction::Logout { provider, sub } => {
+            let key = pool_key(root, &provider, true)?;
+            if let Some(sub) = sub.as_deref().map(str::trim).filter(|sub| !sub.is_empty()) {
+                // The built-in logout clears the provider's whole credential set.
+                bail!(
+                    "Provider '{key}' does not support targeted logout with --sub {sub:?}; nothing was changed. Use `hermes auth remove {key} <target>` to remove one credential, or run `hermes auth logout {key}` without --sub to log out entirely."
+                );
+            }
+            out.flush()?;
+            logout(root, state_root, Some(&key), true)?;
+        }
+        AuthAction::Disconnect { provider, .. } => {
+            let raw = provider.trim().to_owned();
+            let name = pool_key(root, &raw, true).unwrap_or_else(|_| raw.clone());
+            bail!(
+                "Provider '{name}' does not support remote account disconnection via `hermes auth disconnect`. Use `hermes auth logout {name}` instead."
+            );
+        }
+        AuthAction::Status { provider } => {
+            let key = pool_key(root, &provider, true)?;
+            status(root, &mut out, &key)?;
+        }
+        AuthAction::Upgrade {
+            timeout,
+            no_browser,
+        } => {
+            let code = upgrade(root, &mut out, timeout, no_browser).await?;
+            if code != 0 {
+                out.flush()?;
+                std::process::exit(code);
             }
         }
         AuthAction::List { provider } => {
@@ -361,6 +931,7 @@ pub async fn run(root: &Path, action: AuthAction) -> Result<()> {
                 index + 1,
                 removed.label
             )?;
+            remove_env_source(root, &mut out, &key, &removed)?;
         }
         AuthAction::Reset { provider, target } => {
             let key = pool_key(root, &provider, true)?;
@@ -406,7 +977,7 @@ pub async fn run(root: &Path, action: AuthAction) -> Result<()> {
                     .map_err(|error| anyhow::anyhow!("{error} Provider: {key}."))?,
             };
             let matched = entries[index].clone();
-            if matched.auth_type != AUTH_TYPE_OAUTH || oauth::refresh_portal(&matched).is_none() {
+            if matched.auth_type != AUTH_TYPE_OAUTH || !oauth::can_refresh(&matched) {
                 bail!(
                     "{key} credential #{} ({}) is not a refreshable OAuth credential.",
                     index + 1,

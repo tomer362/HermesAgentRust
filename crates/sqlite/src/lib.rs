@@ -1237,7 +1237,7 @@ pub fn message_payloads_from_db(db_path: &Path, days: u32) -> Result<Vec<String>
     }
     check_local_file(db_path)?;
     let connection = Connection::open_with_flags(
-        db_path,
+        resolve_parent(db_path),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     let has_table = |name: &str| -> rusqlite::Result<bool> {
