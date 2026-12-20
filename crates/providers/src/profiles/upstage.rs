@@ -2,6 +2,7 @@ use crate::registry::ProviderProfile;
 
 pub static PROFILE: ProviderProfile = ProviderProfile {
     name: "upstage",
+    display_name: None,
     aliases: &["solar"],
     route_as: None,
     base_url: "https://api.upstage.ai/v1",

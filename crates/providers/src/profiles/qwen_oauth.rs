@@ -2,6 +2,7 @@ use crate::registry::ProviderProfile;
 
 pub static PROFILE: ProviderProfile = ProviderProfile {
     name: "qwen-oauth",
+    display_name: Some("Qwen OAuth"),
     aliases: &["qwen", "qwen-portal", "qwen-cli"],
     route_as: None,
     base_url: "https://portal.qwen.ai/v1",

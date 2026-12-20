@@ -2,6 +2,7 @@ use crate::registry::ProviderProfile;
 
 pub static PROFILE: ProviderProfile = ProviderProfile {
     name: "kilocode",
+    display_name: Some("Kilo Code"),
     aliases: &["kilo-code", "kilo", "kilo-gateway"],
     route_as: None,
     base_url: "https://api.kilo.ai/api/gateway",

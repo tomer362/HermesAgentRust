@@ -2,6 +2,7 @@ use crate::registry::ProviderProfile;
 
 pub static PROFILE: ProviderProfile = ProviderProfile {
     name: "ollama-cloud",
+    display_name: Some("Ollama Cloud"),
     aliases: &["ollama_cloud"],
     route_as: None,
     base_url: "https://ollama.com/v1",

@@ -2,6 +2,7 @@ use crate::registry::ProviderProfile;
 
 pub static PROFILE: ProviderProfile = ProviderProfile {
     name: "huggingface",
+    display_name: Some("Hugging Face"),
     aliases: &["hf", "hugging-face", "huggingface-hub"],
     route_as: None,
     base_url: "https://router.huggingface.co/v1",
