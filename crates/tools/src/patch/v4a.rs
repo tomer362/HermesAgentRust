@@ -204,8 +204,9 @@ fn body(arguments: &Value) -> io::Result<&str> {
 }
 
 /// Every path named by a header anywhere in the text, in upstream's order:
-/// Update/Add/Delete headers first, then both ends of each Move.
-fn header_paths(patch: &str) -> io::Result<Vec<(PathBuf, String)>> {
+/// Update/Add/Delete headers first, then both ends of each Move. The boolean is
+/// whether the header writes text content (Update/Add).
+fn header_entries(patch: &str) -> io::Result<Vec<(PathBuf, String, bool)>> {
     let mut headers: Vec<(String, bool)> = SINGLE_HEADER
         .captures_iter(patch)
         .map(|found| (found[2].to_owned(), matches!(&found[1], "Update" | "Add")))
@@ -229,13 +230,29 @@ fn header_paths(patch: &str) -> io::Result<Vec<(PathBuf, String)>> {
         if raw.is_empty() {
             continue; // reported as a parse error with upstream's wording
         }
-        paths.push((write_file::target_path(raw, text_write)?, raw.to_owned()));
+        paths.push((
+            write_file::target_path(raw, text_write)?,
+            raw.to_owned(),
+            text_write,
+        ));
     }
     Ok(paths)
 }
 
-pub(super) fn preflight(arguments: &Value) -> io::Result<()> {
-    header_paths(body(arguments)?).map(|_| ())
+fn header_paths(patch: &str) -> io::Result<Vec<(PathBuf, String)>> {
+    header_entries(patch).map(|entries| {
+        entries
+            .into_iter()
+            .map(|(path, raw, _)| (path, raw))
+            .collect()
+    })
+}
+
+pub(super) fn preflight(workspace: &Workspace, arguments: &Value) -> io::Result<()> {
+    for (path, raw, text_write) in header_entries(body(arguments)?)? {
+        write_file::check_write_target(workspace, &path, &raw, text_write)?;
+    }
+    Ok(())
 }
 
 struct Planned {
@@ -253,6 +270,9 @@ fn plan(workspace: &Workspace, operations: Vec<Op>) -> io::Result<Vec<Planned>> 
         .map(|op| {
             let text_write = matches!(op.kind, Kind::Add | Kind::Update);
             let rel = write_file::target_path(&op.path, text_write)?;
+            if text_write {
+                write_file::check_write_target(workspace, &rel, &op.path, true)?;
+            }
             let new_rel = op
                 .new_path
                 .as_deref()
@@ -1034,7 +1054,8 @@ mod tests {
         assert!(header_paths("*** Add File: /etc/passwd\n").is_err());
         assert!(header_paths("*** Delete File: .git/config\n").is_err());
         assert!(header_paths("*** Move File: a.txt -> .env\n").is_err());
-        assert!(header_paths("*** Add File: report.pdf\n").is_err());
+        assert!(header_paths("*** Add File: report.docx\n").is_err());
+        assert!(header_paths("*** Add File: report.pdf\n").is_ok());
         assert!(header_paths("*** Delete File: report.pdf\n").is_ok());
         let paths = header_paths("*** Move File: a -> b\n*** Add File: c\n").unwrap();
         let raw: Vec<_> = paths.iter().map(|(_, raw)| raw.as_str()).collect();

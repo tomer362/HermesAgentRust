@@ -1077,9 +1077,21 @@ async fn assert_interrupted(base: &str, run_id: &str, error: &str) {
     assert_eq!(record["error"], error);
     assert_eq!(record["last_event"], "run.interrupted");
     assert_eq!(record["run_id"], run_id);
-    // Events are not durable: upstream answers 404 for a stream that is gone.
+    // Events survive when the run emitted any before it stopped; a run with no
+    // recorded events still has no stream to attach to.
     let response = events(base, run_id).await;
-    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+    if response.status() == reqwest::StatusCode::OK {
+        let mut body = String::new();
+        let mut response = response;
+        read_to_end(&mut response, &mut body).await;
+        let all = payloads(&body);
+        assert!(
+            all.iter().any(|event| event["event"] == "run.interrupted"),
+            "{body}"
+        );
+    } else {
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+    }
     // A stop on a settled run reports its record.
     let (code, stopped) = post(base, &format!("/v1/runs/{run_id}/stop"), json!({})).await;
     assert_eq!(code, reqwest::StatusCode::OK);
@@ -1228,4 +1240,151 @@ async fn a_graceful_shutdown_interrupts_unfinished_runs_durably() {
     let (_second, base) = restart(state.path(), workspace.path()).await;
     assert_interrupted(&base, &run_id, "Gateway shutdown interrupted the run.").await;
     assert_replays(&base, &run_id, "interrupted").await;
+}
+
+#[tokio::test]
+async fn durable_run_events_replay_after_a_restart() {
+    let gateway = gateway_with(vec![stream_text("Stored")], "").await;
+    let run_id = keyed_run_id(&gateway.base).await;
+    let record = settled(&gateway.base, &run_id).await;
+    assert_eq!(record["status"], "completed");
+    let database = gateway
+        ._state
+        .path()
+        .join("profiles/coder/sessions.sqlite3");
+    for _ in 0..100 {
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        let count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM run_events WHERE run_id = ?1",
+                [&run_id],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        if count >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let Gateway {
+        workspace,
+        _state,
+        provider,
+        _child,
+        ..
+    } = gateway;
+    drop(_child);
+    provider.abort();
+
+    let (_second, base) = restart(_state.path(), workspace.path()).await;
+    let mut response = events(&base, &run_id).await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let mut seen = String::new();
+    read_to_end(&mut response, &mut seen).await;
+    assert_eq!(names(&payloads(&seen)), ["message.delta", "run.completed"]);
+    assert!(seen.ends_with(": stream closed\n\n"), "{seen}");
+    let mut resumed = auth(client().get(format!("{base}/v1/runs/{run_id}/events")))
+        .header("Last-Event-ID", "0")
+        .send()
+        .await
+        .unwrap();
+    let mut seen = String::new();
+    read_to_end(&mut resumed, &mut seen).await;
+    let all = payloads(&seen);
+    assert_eq!(names(&all), ["run.completed"]);
+    assert_eq!(all[0]["seq"], 1);
+}
+
+#[tokio::test]
+async fn approval_resolve_all_accepts_the_alias_and_answers_count() {
+    let gateway = gateway_with(
+        vec![write_call("call_1", "out.txt"), stream_text("Done")],
+        "",
+    )
+    .await;
+    let base = &gateway.base;
+    let run_id = start(base, &json!({"input": "Write it"})).await;
+    let mut response = events(base, &run_id).await;
+    let mut seen = String::new();
+    read_until(&mut response, &mut seen, PROMPT_COMPLETE).await;
+    read_until(&mut response, &mut seen, "}\n\n").await;
+    let prompt = payloads(&seen)
+        .into_iter()
+        .find(|event| event["event"] == "approval.request")
+        .unwrap();
+    // An explicit request_id still wins over resolve_all and must match.
+    let (code, body) = post(
+        base,
+        &format!("/v1/runs/{run_id}/approval"),
+        json!({"choice": "once", "request_id": "other", "resolve_all": true}),
+    )
+    .await;
+    assert_eq!(code, reqwest::StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "approval_not_pending");
+    let (code, body) = post(
+        base,
+        &format!("/v1/runs/{run_id}/approval"),
+        json!({"choice": "once", "resolve_all": "yes"}),
+    )
+    .await;
+    assert_eq!(code, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(body["resolved"], 1);
+    assert!(body.get("request_id").is_none());
+    read_to_end(&mut response, &mut seen).await;
+    assert_eq!(payloads(&seen).last().unwrap()["event"], "run.completed");
+    let record = settled(base, &run_id).await;
+    assert_eq!(record["status"], "completed");
+    assert_eq!(prompt["run_id"], run_id);
+    gateway.provider.await.unwrap();
+}
+
+#[tokio::test]
+async fn chat_completions_turns_share_the_concurrent_run_cap() {
+    let received = std::sync::Arc::new(tokio::sync::Notify::new());
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    let chat_reply = Reply {
+        content_type: "application/json",
+        body: json!({"choices":[{"message":{"role":"assistant","content":"Chat answer"},
+            "finish_reason":"stop"}]})
+        .to_string(),
+        hold: Some(std::sync::Arc::clone(&gate)),
+        request_received: Some(std::sync::Arc::clone(&received)),
+    };
+    let gateway = gateway_with(
+        vec![chat_reply, stream_text("Run answer")],
+        "gateway:\n  api_server:\n    max_concurrent_runs: 1\n",
+    )
+    .await;
+    let base = gateway.base.clone();
+    let chat = tokio::spawn(async move {
+        auth(client().post(format!("{base}/v1/chat/completions")))
+            .json(&json!({"messages":[{"role":"user","content":"Hi"}]}))
+            .send()
+            .await
+            .unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(10), received.notified())
+        .await
+        .expect("chat request reached the provider");
+    let refused = create(&gateway.base, &json!({"input": "Another"})).await;
+    assert_eq!(refused.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(refused.headers()["retry-after"], "1");
+    let body: Value = refused.json().await.unwrap();
+    assert_eq!(body["error"]["message"], "Too many concurrent runs (max 1)");
+    // A second streamed chat request is refused by the same cap before its turn starts.
+    let streamed = auth(client().post(format!("{}/v1/chat/completions", gateway.base)))
+        .json(&json!({"stream": true, "messages":[{"role":"user","content":"Hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(streamed.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    gate.notify_one();
+    let response = chat.await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let _: Value = response.json().await.unwrap();
+    let run_id = start(&gateway.base, &json!({"input": "Now"})).await;
+    let record = settled(&gateway.base, &run_id).await;
+    assert_eq!(record["status"], "completed");
+    let requests = gateway.provider.await.unwrap();
+    assert_eq!(requests.len(), 2);
 }

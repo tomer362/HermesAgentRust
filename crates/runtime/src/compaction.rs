@@ -5,15 +5,24 @@
 //! transcripts. Token estimates run over upstream-shaped message dicts so they equal
 //! `estimate_messages_tokens_rough`.
 
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
 use hermes_contracts::{Message, ToolCall};
 use serde_json::{Value, json};
 
+mod archive;
 pub mod failure;
 mod fallback;
 pub mod guard;
+mod media;
 mod scaffold;
 mod summarize;
 
+pub use archive::{
+    ARCHIVE_LIST_HEADING, ARCHIVE_POINTER_SEP, PRUNED_SUBDIR, WrittenArchives, discard_archives,
+    strip_archive_list, write_pruned_original,
+};
 pub use failure::{FailureKind, ModelFailure, SummaryFailure};
 pub use fallback::build_static_fallback_summary;
 pub use guard::CompactionGuard;
@@ -97,6 +106,9 @@ pub struct CompactionPolicy {
     pub redact: fn(&str) -> String,
     /// `YYYY-MM-DD` for the summarizer's temporal anchoring rule; empty omits the rule.
     pub today: String,
+    /// Profile root whose `cache/pruned/` archives shortened tool results. `None` disables
+    /// archiving (the CLI `compaction plan` path stays write-free).
+    pub archive_root: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for CompactionPolicy {
@@ -121,6 +133,7 @@ impl Default for CompactionPolicy {
             max_tokens: None,
             redact: str::to_owned,
             today: String::new(),
+            archive_root: None,
         }
     }
 }
@@ -644,6 +657,9 @@ pub struct Window {
     pub has_user_turn: bool,
     /// `_derive_auto_focus_topic` over the whole transcript.
     pub focus: Option<String>,
+    /// `_spared_pending_tool_round(messages)`: the unread pending round fit the input window's
+    /// hard share, so final assembly leaves its image payloads verbatim.
+    spare_pending_images: bool,
 }
 
 /// `_derive_auto_focus_topic`: the newest user turns as a compact focus hint.
@@ -748,11 +764,16 @@ pub fn plan_window(messages: &[Message], policy: &CompactionPolicy) -> Option<Wi
         previous_summary: None,
         has_user_turn,
         focus: derive_auto_focus(messages),
+        spare_pending_images: spared_pending_tool_round(messages, policy).is_some(),
     };
     if let Some(&summary_idx) = hits.last() {
         let bodies: Vec<String> = hits
             .iter()
-            .map(|&i| strip_summary_prefix(text_of(&window.planned_messages[i])))
+            .map(|&i| {
+                archive::strip_archive_list(&strip_summary_prefix(text_of(
+                    &window.planned_messages[i],
+                )))
+            })
             .filter(|body| !body.is_empty())
             .collect();
         window.previous_summary = (!bodies.is_empty()).then(|| bodies.join("\n\n"));
@@ -780,9 +801,157 @@ pub fn plan_window(messages: &[Message], policy: &CompactionPolicy) -> Option<Wi
     (!window.turns.is_empty()).then_some(window)
 }
 
-/// Compact only old, plain-text tool results before selecting the window with the upstream
-/// one-line summaries (see `summarize`). Results of tools whose summarizer is not ported and
-/// multimodal payloads stay untouched.
+const DUPLICATE_TOOL_RESULT_STUB: &str =
+    "[Duplicate tool output — same content as a more recent call]";
+const PRUNED_TOOL_PLACEHOLDER: &str = "[Old tool output cleared to save context space]";
+const SKILL_PRUNE_RECENT_WINDOW: usize = 10;
+
+fn pending_tool_round(messages: &[Message]) -> Option<(usize, usize)> {
+    let mut end = messages.len();
+    while end > 0 && !is_assistant(&messages[end - 1]) && !is_tool(&messages[end - 1]) {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && is_tool(&messages[start - 1]) {
+        start -= 1;
+    }
+    (start < end).then_some((start, end))
+}
+
+fn effective_input_window(policy: &CompactionPolicy) -> u64 {
+    let reserved = policy.max_tokens.unwrap_or(0);
+    if policy.context_length > reserved {
+        policy.context_length - reserved
+    } else {
+        policy.context_length
+    }
+}
+
+/// `_spared_pending_tool_round`: the unread round, owning assistant(tool_calls) row included,
+/// only when it fits the input window's hard share.
+fn spared_pending_tool_round(
+    messages: &[Message],
+    policy: &CompactionPolicy,
+) -> Option<(usize, usize)> {
+    let (start, end) = pending_tool_round(messages)?;
+    let start = if start > 0 && !calls_of(&messages[start - 1]).is_empty() {
+        start - 1
+    } else {
+        start
+    };
+    let hard_share = (effective_input_window(policy) as f64 * TAIL_MAX_CONTEXT_FRACTION) as u64;
+    let tokens: u64 = (start..end)
+        .map(|index| budget_tokens(&messages[index]))
+        .sum();
+    (tokens <= hard_share).then_some((start, end))
+}
+
+/// `_collect_protected_skill_names`: skill names whose bodies survive Phase-1 demotion.
+fn collect_protected_skill_names(messages: &[Message], prune_boundary: usize) -> HashSet<String> {
+    let total = messages.len();
+    if total == 0 {
+        return HashSet::new();
+    }
+    let recent_start = total.saturating_sub(SKILL_PRUNE_RECENT_WINDOW);
+    let tail_start = prune_boundary.min(total);
+    let tail_user_texts: Vec<String> = messages[tail_start..]
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content } if !content.is_empty() => Some(content.to_lowercase()),
+            _ => None,
+        })
+        .collect();
+    let min_start = recent_start.min(tail_start);
+    let mut protected = HashSet::new();
+    for (index, message) in messages.iter().enumerate() {
+        for call in calls_of(message) {
+            if call.name != "skill_view" {
+                continue;
+            }
+            let Some(skill) = call
+                .arguments
+                .as_object()
+                .and_then(|arguments| arguments.get("name"))
+                .and_then(Value::as_str)
+                .filter(|skill| !skill.is_empty())
+            else {
+                continue;
+            };
+            let lower = skill.to_lowercase();
+            if index >= min_start || tail_user_texts.iter().any(|text| text.contains(&lower)) {
+                protected.insert(lower);
+            }
+        }
+    }
+    protected
+}
+
+fn is_protected_skill_row(
+    tool_name: &str,
+    arguments: Option<&Value>,
+    protected_skills: &HashSet<String>,
+) -> bool {
+    if protected_skills.is_empty() || tool_name != "skill_view" {
+        return false;
+    }
+    arguments
+        .and_then(Value::as_object)
+        .and_then(|arguments| arguments.get("name"))
+        .and_then(Value::as_str)
+        .filter(|skill| !skill.is_empty())
+        .is_some_and(|skill| protected_skills.contains(&skill.to_lowercase()))
+}
+
+/// `_is_demotable_text`: a string tool body the prune may still shorten.
+fn is_demotable_text(content: &str) -> bool {
+    !content.is_empty()
+        && char_len(content) > PRUNE_MIN_CHARS
+        && content != PRUNED_TOOL_PLACEHOLDER
+        && !content.starts_with("[Duplicate tool output")
+        && !content.starts_with("[screenshot removed")
+        && !summarize::is_summary_stub(content)
+        && !archive::has_archive_pointer(content)
+}
+
+/// Pass 1: keep the newest copy of identical tool results, back-reference older ones anywhere in
+/// the list (including the protected tail), so no unique content is ever lost.
+fn dedupe_tool_results(messages: &mut [Message]) -> usize {
+    let mut content_hashes: HashSet<String> = HashSet::new();
+    let mut pruned = 0usize;
+    for index in (0..messages.len()).rev() {
+        let Message::Tool { content, .. } = &mut messages[index] else {
+            continue;
+        };
+        if char_len(content) < PRUNE_MIN_CHARS {
+            continue;
+        }
+        let hash = archive::dedupe_hash(content);
+        if content_hashes.contains(&hash) {
+            *content = DUPLICATE_TOOL_RESULT_STUB.to_owned();
+            pruned += 1;
+        }
+        content_hashes.insert(hash);
+    }
+    pruned
+}
+
+fn tool_call_map(messages: &[Message]) -> HashMap<String, (String, Option<Value>)> {
+    let mut map = HashMap::new();
+    for message in messages {
+        for call in calls_of(message) {
+            map.insert(
+                call.id.clone(),
+                (call.name.clone(), Some(call.arguments.clone())),
+            );
+        }
+    }
+    map
+}
+
+/// Compact old tool results before selecting the window with the upstream prune passes:
+/// duplicate back-references, one-line summaries (sparing the pending round and recently loaded
+/// skills), and stale tool-image retirement. Multimodal bodies are JSON-encoded strings in this
+/// transcript model (see `media`).
 fn prune_old_tool_results(messages: &mut [Message], policy: &CompactionPolicy) {
     if messages.is_empty() {
         return;
@@ -791,55 +960,50 @@ fn prune_old_tool_results(messages: &mut [Message], policy: &CompactionPolicy) {
         .protect_last_n
         .min(messages.len())
         .min(MAX_TAIL_MESSAGE_FLOOR);
-    let boundary = if count_floor == 0 {
-        messages.len()
-    } else {
-        let budget = policy.tail_token_budget();
-        let (cut, _) = walk_tail(messages, 0, budget, count_floor, true, &|i| {
-            budget_tokens(&messages[i])
-        });
-        cut.min(messages.len().saturating_sub(count_floor))
-    };
-    let calls: std::collections::HashMap<&str, &ToolCall> = messages
-        .iter()
-        .flat_map(calls_of)
-        .map(|call| (call.id.as_str(), call))
-        .collect();
-    let mut replacements = Vec::new();
-    for (index, message) in messages.iter().take(boundary).enumerate() {
+    let budget = policy.tail_token_budget();
+    let (cut, _) = walk_tail(messages, 0, budget, count_floor, true, &|i| {
+        budget_tokens(&messages[i])
+    });
+    let boundary = cut.min(messages.len().saturating_sub(count_floor));
+    let spared_images = spared_pending_tool_round(messages, policy);
+    dedupe_tool_results(messages);
+    let protected_skills = collect_protected_skill_names(messages, boundary);
+    let calls = tool_call_map(messages);
+    for index in 0..boundary.min(messages.len()) {
         let Message::Tool {
             tool_call_id,
             content,
             ..
-        } = message
+        } = &messages[index]
         else {
             continue;
         };
-        let char_count = content.chars().count();
-        let summary_stub = content.starts_with('[')
-            && (content.contains(" chars)") || content.contains(" chars result)"))
-            && char_count < 400;
-        if char_count <= PRUNE_MIN_CHARS
-            || content.starts_with("[Duplicate tool output")
-            || content.starts_with("[screenshot removed")
-            || content.starts_with("[Old tool output cleared")
-            || summary_stub
-        {
+        if media::tool_content_has_images(content) {
+            if let Some(stripped) = media::strip_images_from_tool_content(content)
+                && let Message::Tool { content, .. } = &mut messages[index]
+            {
+                *content = stripped;
+            }
             continue;
         }
-        let call = calls.get(tool_call_id.as_str()).copied();
-        let (name, arguments) = call.map_or(("unknown", None), |call| {
-            (call.name.as_str(), Some(&call.arguments))
-        });
-        if let Some(summary) = summarize::summarize_tool_result(name, arguments, content) {
-            replacements.push((index, summary));
+        if !is_demotable_text(content) {
+            continue;
+        }
+        let (name, arguments) = calls
+            .get(tool_call_id)
+            .cloned()
+            .unwrap_or_else(|| ("unknown".to_owned(), None));
+        if is_protected_skill_row(&name, arguments.as_ref(), &protected_skills) {
+            continue;
+        }
+        if let Some(summary) = summarize::summarize_tool_result(&name, arguments.as_ref(), content)
+            && let Message::Tool { content, .. } = &mut messages[index]
+        {
+            *content = summary;
         }
     }
-    for (index, content) in replacements {
-        if let Message::Tool { content: old, .. } = &mut messages[index] {
-            *old = content;
-        }
-    }
+    // Pass 3: retire stale image payloads inside the protected tail; newest frames stay live.
+    media::retire_stale_tool_result_images(messages, media::MAX_KEEP_TOOL_IMAGES, spared_images);
 }
 
 #[cfg(test)]
@@ -983,7 +1147,12 @@ mod pruning_tests {
                 "t".repeat(500),
                 "[todo] updated task list",
             ),
-            ("browser_click", json!({"ref": "e1"}), "b".repeat(500), ""),
+            (
+                "browser_click",
+                json!({"ref": "e1"}),
+                "b".repeat(500),
+                "[browser_click] ref=e1 (500 chars)",
+            ),
         ];
         for (name, arguments, content, expected) in cases {
             let original = content.clone();
@@ -1171,6 +1340,235 @@ mod pruning_tests {
     }
 
     #[test]
+    fn duplicate_tool_results_back_reference_the_newest_copy_anywhere() {
+        // An empty prune boundary (all rows fit the tail) is still tail-agnostic for dedup.
+        let policy = CompactionPolicy {
+            protect_last_n: 20,
+            ..CompactionPolicy::default()
+        };
+        let body = "D".repeat(300);
+        let mut messages = Vec::new();
+        for index in 0..3 {
+            messages.push(Message::AssistantToolCalls {
+                calls: vec![ToolCall {
+                    id: format!("call-{index}"),
+                    name: "lookup".into(),
+                    arguments: json!({"query": index}),
+                }],
+                content: None,
+                reasoning: Vec::new(),
+            });
+            messages.push(Message::Tool {
+                tool_call_id: format!("call-{index}"),
+                content: body.clone(),
+                effect_disposition: None,
+            });
+        }
+        // A short duplicate is below the prune floor and stays untouched.
+        for index in 3..5 {
+            messages.push(Message::Tool {
+                tool_call_id: format!("call-{index}"),
+                content: "short".into(),
+                effect_disposition: None,
+            });
+        }
+        prune_old_tool_results(&mut messages, &policy);
+        assert_eq!(text_of(&messages[1]), DUPLICATE_TOOL_RESULT_STUB);
+        assert_eq!(text_of(&messages[3]), DUPLICATE_TOOL_RESULT_STUB);
+        assert_eq!(text_of(&messages[5]), body, "the newest copy stays whole");
+        assert_eq!(text_of(&messages[6]), "short");
+        assert_eq!(text_of(&messages[7]), "short");
+    }
+
+    #[test]
+    fn a_just_loaded_skill_body_survives_the_ordinary_prune() {
+        let policy = CompactionPolicy {
+            protect_last_n: 1,
+            ..CompactionPolicy::default()
+        };
+        let mut messages: Vec<Message> = (0..10)
+            .map(|index| Message::User {
+                content: format!("filler {index}"),
+            })
+            .collect();
+        let skill_body = format!("# fresh-skill instructions\n{}", "x".repeat(600));
+        messages.push(Message::AssistantToolCalls {
+            calls: vec![ToolCall {
+                id: "call-skill".into(),
+                name: "skill_view".into(),
+                arguments: json!({"name": "fresh-skill"}),
+            }],
+            content: None,
+            reasoning: Vec::new(),
+        });
+        messages.push(Message::Tool {
+            tool_call_id: "call-skill".into(),
+            content: skill_body.clone(),
+            effect_disposition: None,
+        });
+        for index in 0..5 {
+            messages.push(Message::User {
+                content: format!("tail {index}"),
+            });
+        }
+        messages.push(Message::User {
+            content: "y".repeat(50_000),
+        });
+        prune_old_tool_results(&mut messages, &policy);
+        assert_eq!(text_of(&messages[11]), skill_body);
+    }
+
+    #[test]
+    fn pruning_retires_stale_tool_images_inside_the_protected_tail() {
+        use serde_json::json as value;
+        let policy = CompactionPolicy {
+            protect_last_n: 20,
+            ..CompactionPolicy::default()
+        };
+        let mut messages = vec![Message::User {
+            content: "look at screenshots".into(),
+        }];
+        for index in 0..5 {
+            messages.push(Message::AssistantToolCalls {
+                calls: vec![ToolCall {
+                    id: format!("shot-{index}"),
+                    name: "vision_analyze".into(),
+                    arguments: value!({"question": "what is this"}),
+                }],
+                content: None,
+                reasoning: Vec::new(),
+            });
+            messages.push(Message::Tool {
+                tool_call_id: format!("shot-{index}"),
+                content: value!([
+                    {"type": "text", "text": format!("shot {index}")},
+                    {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,AAA{index}")}}
+                ])
+                .to_string(),
+                effect_disposition: None,
+            });
+        }
+        messages.push(Message::Assistant {
+            content: "all done".into(),
+            reasoning: Vec::new(),
+        });
+        prune_old_tool_results(&mut messages, &policy);
+        let kept: Vec<_> = messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::Tool {
+                    tool_call_id,
+                    content,
+                    ..
+                } if content.contains("data:image") => Some(tool_call_id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kept, ["shot-2", "shot-3", "shot-4"]);
+        let oldest = messages
+            .iter()
+            .find_map(|message| match message {
+                Message::Tool {
+                    tool_call_id,
+                    content,
+                    ..
+                } if tool_call_id == "shot-0" => Some(content),
+                _ => None,
+            })
+            .unwrap();
+        assert!(oldest.contains("[screenshot removed to save context]"));
+    }
+
+    #[test]
+    fn assemble_with_archive_writes_originals_points_stubs_and_lists_dropped_archives() {
+        let root = std::env::temp_dir().join(format!(
+            "hermes-compaction-archive-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let long = |label: &str| format!("{label}: {}", "lorem ipsum dolor sit amet ".repeat(80));
+        let original_body = "ORIGINAL_WINDOW_BODY ".repeat(20);
+        let mut messages = vec![
+            Message::User {
+                content: "start".into(),
+            },
+            Message::Assistant {
+                content: "hi".into(),
+                reasoning: Vec::new(),
+            },
+            Message::User {
+                content: "ask".into(),
+            },
+            Message::AssistantToolCalls {
+                calls: vec![ToolCall {
+                    id: "call-old".into(),
+                    name: "lookup".into(),
+                    arguments: json!({"query": "old"}),
+                }],
+                content: None,
+                reasoning: Vec::new(),
+            },
+            Message::Tool {
+                tool_call_id: "call-old".into(),
+                content: original_body.clone(),
+                effect_disposition: None,
+            },
+        ];
+        for index in 0..10 {
+            messages.push(Message::User {
+                content: long(&format!("band {index}")),
+            });
+            messages.push(Message::Assistant {
+                content: long(&format!("reply {index}")),
+                reasoning: Vec::new(),
+            });
+        }
+        let policy = CompactionPolicy {
+            protect_first_n: 3,
+            protect_last_n: 1,
+            context_length: 4_000,
+            archive_root: Some(root.clone()),
+            ..CompactionPolicy::default()
+        };
+        let window = plan_window(&messages, &policy).expect("compaction window");
+        let (compacted, archives) =
+            assemble_with_archive(&messages, &window, "SUMMARY BODY", &policy, "session-1");
+        assert_eq!(archives.paths.len(), 1, "{archives:?}");
+        let archived = &archives.paths[0];
+        assert!(archived.starts_with(root.join(PRUNED_SUBDIR)));
+        assert_eq!(
+            std::fs::read_to_string(archived).unwrap(),
+            original_body,
+            "archive holds the byte-exact original"
+        );
+        let archived_name = archived.file_name().unwrap().to_string_lossy();
+        let summary_row = compacted
+            .iter()
+            .find(|message| match message {
+                Message::User { content }
+                | Message::Assistant { content, .. }
+                | Message::Tool { content, .. } => content.contains("SUMMARY BODY"),
+                Message::AssistantToolCalls { content, .. } => content
+                    .as_deref()
+                    .is_some_and(|content| content.contains("SUMMARY BODY")),
+            })
+            .expect("summary row");
+        let text = text_of(summary_row);
+        assert!(text.contains(ARCHIVE_LIST_HEADING), "{text}");
+        assert!(
+            text.contains(&format!("cache/pruned/{archived_name}")),
+            "{text}"
+        );
+        drop(archives);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn issue_anchor_index_preserves_existing_index_and_empty_summaries() {
         let turns = vec![Message::User {
             content: "#1234".into(),
@@ -1225,6 +1623,24 @@ fn elide_middle(text: &str, head: usize, tail: usize) -> String {
     out.push_str(&marker);
     out.extend(&chars[chars.len() - tail..]);
     out
+}
+
+/// Upstream `compression_marker.elide`: cap `text` at `limit` chars with the elision marker.
+pub(super) fn elide(text: &str, limit: usize) -> String {
+    let total = char_len(text);
+    if total <= limit {
+        return text.to_owned();
+    }
+    let marker = elision_marker(total, total);
+    let marker_len = char_len(&marker);
+    if limit <= marker_len {
+        return marker;
+    }
+    let head_len = limit - marker_len;
+    let head = slice_chars(text, 0, head_len);
+    let kept = trim_end_chars(&head);
+    let marker = elision_marker(total.saturating_sub(char_len(&kept)), total);
+    format!("{kept}{marker}")
 }
 
 fn replace_media(text: &str) -> String {
@@ -2362,7 +2778,106 @@ pub fn assemble(_messages: &[Message], window: &Window, summary: &str) -> Vec<Me
         tail[target] = merge_summary(&tail[target], &summary, role, force_user_leading);
     }
     head.extend(tail);
-    sanitize_tool_pairs(head)
+    let assembled = sanitize_tool_pairs(head);
+    let pending = window
+        .spare_pending_images
+        .then(|| pending_tool_round(&assembled))
+        .flatten();
+    media::strip_historical_media(assembled, pending)
+}
+
+/// Head + summary + tail, committing archive-before-stub first when `policy.archive_root` is set.
+///
+/// Mirrors upstream `_commit_window`: pruned originals are archived and their stubs gain file
+/// pointers before assembly; tool results the summary replaces in the window are archived as well;
+/// and the committed summary lists every archive no kept row still names. A failed write keeps the
+/// original body whole. Returns the replacement history and the files written (for cleanup when the
+/// caller rejects the compaction).
+pub fn assemble_with_archive(
+    messages: &[Message],
+    window: &Window,
+    summary: &str,
+    policy: &CompactionPolicy,
+    session_id: &str,
+) -> (Vec<Message>, WrittenArchives) {
+    let Some(root) = policy.archive_root.as_deref() else {
+        return (
+            assemble(messages, window, summary),
+            WrittenArchives::default(),
+        );
+    };
+    let mut planned = window.planned_messages.clone();
+    let mut written = Vec::new();
+    if messages.len() == planned.len() {
+        let archived = archive::archive_pruned_originals(root, messages, &planned, session_id);
+        let _reverted = archived.reverted;
+        planned = archived.rows;
+        written.extend(archived.written);
+    }
+
+    // `_offload_window_results`: the tool results the summary replaces are archived once too.
+    let calls = tool_call_map(&planned);
+    let mut demoted = planned.clone();
+    let mut changed = 0usize;
+    for index in window.start..window.end.min(planned.len()) {
+        let Message::Tool {
+            tool_call_id,
+            content,
+            ..
+        } = &planned[index]
+        else {
+            continue;
+        };
+        let replacement = if media::tool_content_has_images(content) {
+            media::strip_images_from_tool_content(content)
+        } else if is_demotable_text(content) {
+            let (name, arguments) = calls
+                .get(tool_call_id)
+                .cloned()
+                .unwrap_or_else(|| ("unknown".to_owned(), None));
+            Some(
+                summarize::summarize_tool_result(&name, arguments.as_ref(), content)
+                    .unwrap_or_else(|| "[Tool output archived]".to_owned()),
+            )
+        } else if !content.is_empty() && !archive::has_archive_pointer(content) {
+            Some("[Tool output archived]".to_owned())
+        } else {
+            None
+        };
+        if let Some(replacement) = replacement
+            && replacement != *content
+        {
+            if let Message::Tool { content, .. } = &mut demoted[index] {
+                *content = replacement;
+            }
+            changed += 1;
+        }
+    }
+    if changed > 0 {
+        let archived = archive::archive_pruned_originals(root, &planned, &demoted, session_id);
+        let _reverted = archived.reverted;
+        planned = archived.rows;
+        written.extend(archived.written);
+    }
+
+    let named_rows: Vec<Message> = planned
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !window.summary_indices.contains(index))
+        .map(|(_, message)| message.clone())
+        .collect();
+    let named = archive::pruned_archive_refs(&named_rows);
+    let mut updated = window.clone();
+    updated.planned_messages = planned;
+    let assembled = assemble(messages, &updated, summary);
+    let list = archive::archive_list_for_summary(root, &named, &assembled);
+    let assembled = if list.is_empty() {
+        assembled
+    } else {
+        let summary = format!("{summary}{list}");
+        assemble(messages, &updated, &summary)
+    };
+    (assembled, WrittenArchives { paths: written })
 }
 
 /// A persisted compaction: the model-visible replacement for the first `covered` stored rows.

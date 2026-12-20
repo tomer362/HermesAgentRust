@@ -4,6 +4,9 @@ mod approvals_cmd;
 mod approvals_suggest;
 mod auth_cmd;
 mod backup_cmd;
+mod bundles_cmd;
+mod checkpoints_cmd;
+mod clipboard_cmd;
 mod compaction;
 mod completion;
 mod config_cmd;
@@ -19,6 +22,7 @@ mod debug_cmd;
 mod doctor_cmd;
 mod doctor_live;
 mod dump_cmd;
+mod fallback_cmd;
 mod file_lock;
 mod gateway_status;
 mod hooks_cmd;
@@ -30,8 +34,11 @@ mod mcp_list;
 mod mcp_security;
 mod memory_cmd;
 mod migrate_xai;
+mod moa_cmd;
+mod model_cmd;
 mod monitoring_cmd;
 mod pairing_cmd;
+mod plugins_cmd;
 mod profile_alias;
 mod profile_cmd;
 mod profile_info;
@@ -46,6 +53,9 @@ mod sessions_filters;
 mod sessions_import;
 mod sessions_repair_prompts;
 mod sessions_retitle;
+mod skills_opt;
+mod skills_tap;
+mod skills_trust;
 mod skin_cmd;
 mod slash;
 mod slash_registry;
@@ -381,6 +391,42 @@ enum Action {
     Memory {
         #[command(subcommand)]
         action: MemoryAction,
+    },
+    /// List, inspect, enable or disable installed plugins.
+    Plugins {
+        #[command(subcommand)]
+        action: PluginsAction,
+    },
+    /// Read this machine's clipboard (device-local).
+    Clipboard {
+        #[command(subcommand)]
+        action: ClipboardAction,
+    },
+    /// Configure Mixture of Agents provider/model slots.
+    Moa {
+        #[command(subcommand)]
+        action: Option<MoaAction>,
+    },
+    /// Create, list, show or delete skill bundles.
+    Bundles {
+        #[command(subcommand)]
+        action: Option<BundlesAction>,
+    },
+    /// Inspect or clear the filesystem checkpoint store.
+    Checkpoints {
+        #[command(subcommand)]
+        action: Option<CheckpointsAction>,
+    },
+    /// Show the selected default model and registered providers.
+    Model {
+        /// Also note that live catalog refresh is not ported.
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Inspect the fallback provider chain.
+    Fallback {
+        #[command(subcommand)]
+        action: Option<FallbackAction>,
     },
     /// Print a shell completion script for bash, zsh or fish.
     Completion {
@@ -844,7 +890,7 @@ enum WebhookAction {
         #[arg(long, default_value = "")]
         deliver_chat_id: String,
         /// HMAC secret (auto-generated if omitted).
-        #[arg(long, default_value = "")]
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
         secret: String,
         /// Signature scheme this route accepts.
         #[arg(long, value_parser = ["generic", "github", "gitlab", "linear"])]
@@ -904,6 +950,36 @@ enum HooksAction {
 
 #[derive(Subcommand)]
 enum SkillsAction {
+    /// Stop bundled skills from being seeded into this profile.
+    OptOut {
+        /// Also delete already-present unmodified bundled skills (not ported).
+        #[arg(long)]
+        remove: bool,
+        /// Skip confirmation when using --remove.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Re-enable bundled-skill seeding (undo opt-out).
+    OptIn {
+        /// Re-seed bundled skills after removing the marker (not ported).
+        #[arg(long)]
+        sync: bool,
+    },
+    /// Trust a project so its repo-local skills load.
+    Trust {
+        /// Project root (default: nearest ancestor with .git).
+        path: Option<String>,
+    },
+    /// Revoke project-skill trust for a repo.
+    Untrust {
+        /// Project root (default: nearest ancestor with .git).
+        path: Option<String>,
+    },
+    /// Manage custom GitHub skill sources.
+    Tap {
+        #[command(subcommand)]
+        action: SkillsTapAction,
+    },
     /// List installed skills from the selected profile's skills directory.
     List {
         /// Restrict to installed source types; only profile-local skills are loaded by this port.
@@ -924,6 +1000,244 @@ enum SkillsAction {
         /// Print stable JSON metadata and the bounded SKILL.md preview.
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PluginsAction {
+    /// List installed plugins.
+    #[command(alias = "ls")]
+    List {
+        /// Show only enabled plugins.
+        #[arg(long)]
+        enabled: bool,
+        /// Show only user-installed plugins (hides bundled).
+        #[arg(long)]
+        user: bool,
+        /// Hide bundled plugins.
+        #[arg(long)]
+        no_bundled: bool,
+        /// Print compact plain-text output instead of the table view.
+        #[arg(long)]
+        plain: bool,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show details for one plugin.
+    #[command(alias = "info")]
+    Show {
+        /// Plugin name or key to show.
+        name: String,
+    },
+    /// Enable a disabled plugin.
+    Enable {
+        /// Plugin name or key to enable.
+        name: String,
+    },
+    /// Disable a plugin without removing it.
+    Disable {
+        /// Plugin name or key to disable.
+        name: String,
+    },
+    /// View a plugin's declared settings.
+    #[command(alias = "configure", alias = "settings")]
+    Config {
+        /// Plugin name or key to configure.
+        name: String,
+    },
+    /// Show declared vs granted capabilities per plugin.
+    Capabilities {
+        /// Plugin id to inspect (omit to list all).
+        name: Option<String>,
+    },
+    /// Show or set unattended plugin updates (plugins.auto_apply).
+    #[command(alias = "autoupdate")]
+    AutoUpdate {
+        /// on or off (omit to show the current setting).
+        #[arg(value_parser = ["on", "off"])]
+        state: Option<String>,
+    },
+    /// Remove an installed plugin.
+    #[command(alias = "rm", alias = "uninstall")]
+    Remove {
+        /// Plugin directory name or key to remove.
+        name: String,
+    },
+    /// Declarative, shareable plugin sets (hermes-pack.yaml).
+    Pack {
+        #[command(subcommand)]
+        action: PackAction,
+    },
+    /// Validate a plugin directory for catalog admission.
+    Validate {
+        /// Path to the plugin directory.
+        path: String,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List plugin idle tasks or pause/resume one.
+    IdleTasks {
+        /// Plugin id (required with --pause/--resume).
+        plugin: Option<String>,
+        /// Stop running TASK until resumed.
+        #[arg(long, conflicts_with = "resume")]
+        pause: Option<String>,
+        /// Resume a paused TASK.
+        #[arg(long, conflicts_with = "pause")]
+        resume: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum PackAction {
+    /// Emit a pack YAML for the current install on stdout.
+    Export {
+        /// Only include plugins currently in plugins.enabled.
+        #[arg(long)]
+        enabled_only: bool,
+        /// Pack name to embed in the exported YAML.
+        #[arg(long, default_value = "my-hermes-pack")]
+        name: String,
+    },
+    /// Dry-run: parse and display a pack without installing.
+    Show {
+        /// Path to a hermes-pack.yaml file.
+        source: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum CheckpointsAction {
+    /// Show total size, project count and per-project breakdown.
+    #[command(alias = "list")]
+    Status {
+        /// Max projects to list.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Delete orphan/stale checkpoints and reclaim store space.
+    Prune {
+        /// Drop projects whose last_touch is older than N days.
+        #[arg(long, default_value_t = 7)]
+        retention_days: i64,
+        /// Store size cap in MB (reported; history shrinking remains unported).
+        #[arg(long, default_value_t = 500)]
+        max_size_mb: i64,
+        /// Skip deleting projects whose workdir no longer exists.
+        #[arg(long)]
+        keep_orphans: bool,
+        /// Skip the orphan-deletion confirmation.
+        #[arg(short = 'f', long)]
+        force: bool,
+    },
+    /// Delete the entire checkpoint base (all /rollback history).
+    Clear {
+        /// Skip the confirmation.
+        #[arg(short = 'f', long)]
+        force: bool,
+    },
+    /// Delete only the legacy-<ts>/ archives from v1 migration.
+    ClearLegacy {
+        /// Skip the confirmation.
+        #[arg(short = 'f', long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ClipboardAction {
+    /// Write the clipboard image to a file.
+    Image {
+        /// File to write (overwritten).
+        #[arg(long)]
+        out: PathBuf,
+        /// Print one JSON object on stdout.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum MoaAction {
+    /// Show current MoA model slots.
+    #[command(visible_alias = "ls")]
+    List,
+    /// Interactively pick MoA models (not ported).
+    #[command(visible_alias = "config")]
+    Configure { name: Option<String> },
+    /// Delete a MoA preset.
+    #[command(visible_alias = "rm")]
+    Delete { name: String },
+}
+
+#[derive(Subcommand)]
+enum BundlesAction {
+    /// List installed skill bundles.
+    List,
+    /// Show one bundle's contents.
+    Show { name: String },
+    /// Create a bundle from one or more skills.
+    Create {
+        name: String,
+        /// Skill name to include (repeatable).
+        #[arg(short = 's', long = "skill")]
+        skills: Vec<String>,
+        /// Human-readable description shown in listings.
+        #[arg(short = 'd', long, default_value = "")]
+        description: String,
+        /// Extra guidance prepended to the loaded skill content.
+        #[arg(short = 'i', long, default_value = "")]
+        instruction: String,
+        /// Overwrite an existing bundle with the same name.
+        #[arg(short = 'f', long)]
+        force: bool,
+    },
+    /// Delete a skill bundle.
+    Delete { name: String },
+    /// Re-scan the bundles directory and report changes.
+    Reload,
+}
+
+#[derive(Subcommand)]
+enum SkillsTapAction {
+    /// List configured taps.
+    List,
+    /// Add a GitHub repo as a skill source.
+    Add {
+        /// GitHub repo (e.g. owner/repo).
+        repo: String,
+    },
+    /// Remove a tap.
+    Remove {
+        /// Tap name to remove.
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum FallbackAction {
+    /// Show the current fallback chain.
+    #[command(visible_alias = "ls")]
+    List,
+    /// Check each entry's provider and credential without starting a session.
+    Check {
+        /// Also send one live inference request per entry.
+        #[arg(long)]
+        live: bool,
+        /// Print the results as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pick an entry to delete from the chain.
+    #[command(visible_alias = "rm")]
+    Remove,
+    /// Remove all fallback entries.
+    Clear {
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -1121,14 +1435,21 @@ fn main() -> Result<()> {
 
 async fn run() -> Result<()> {
     let cli = Cli::parse();
-    // Completion needs no profile or state directory, as upstream.
+    // Completion needs no profile, but names profiles under the selected (or default) state dir.
     if let Action::Completion { shell } = &cli.action {
-        println!("{}", completion::script(*shell));
+        let root = cli.state_dir.clone().unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_default()
+                .join(".hermes")
+        });
+        println!("{}", completion::script(*shell, &root.join("profiles")));
         return Ok(());
     }
     let root = cli
         .state_dir
         .context("set --state-dir or HERMES_RUST_HOME")?;
+    let profiles_dir = root.join("profiles");
 
     let profiles = Profiles::at(root)?;
 
@@ -1192,7 +1513,10 @@ async fn run() -> Result<()> {
                 .unwrap_or(32);
             let cache_ttl = profile_config.cache_ttl;
             let route_ttl_ceilings = profile_config.route_ttl_ceilings.clone();
-            let compaction = Some(compaction::policy(&profile_config));
+            let mut compaction = Some(compaction::policy(&profile_config));
+            if let Some(policy) = compaction.as_mut() {
+                policy.archive_root = Some(root.clone());
+            }
             let mut provider_name: Option<String> = None;
             let mut review_main: Option<background_review::MainRoute> = None;
             let mut model = match fixture {
@@ -2164,11 +2488,159 @@ async fn run() -> Result<()> {
                 let root = profiles.select(cli.profile.as_deref())?;
                 skills_list::list(&root, &source, enabled_only, json)?;
             }
+            SkillsAction::OptOut { remove, yes } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                let _ = yes;
+                skills_opt::opt_out(&root, remove)?;
+            }
+            SkillsAction::OptIn { sync } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                skills_opt::opt_in(&root, sync)?;
+            }
+            SkillsAction::Trust { path } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                skills_trust::trust(&root, path.as_deref())?;
+            }
+            SkillsAction::Untrust { path } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                skills_trust::untrust(&root, path.as_deref())?;
+            }
+            SkillsAction::Tap { action } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                match action {
+                    SkillsTapAction::List => skills_tap::list(&root)?,
+                    SkillsTapAction::Add { repo } => skills_tap::add(&root, &repo)?,
+                    SkillsTapAction::Remove { name } => skills_tap::remove(&root, &name)?,
+                }
+            }
             SkillsAction::Inspect { identifier, json } => {
                 let root = profiles.select(cli.profile.as_deref())?;
                 skills_list::inspect(&root, &identifier, json)?;
             }
         },
+        Action::Plugins { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            match action {
+                PluginsAction::List {
+                    enabled,
+                    user,
+                    no_bundled,
+                    plain,
+                    json,
+                } => plugins_cmd::list(&root, enabled, user || no_bundled, plain, json)?,
+                PluginsAction::Show { name } => plugins_cmd::show(&root, &name)?,
+                PluginsAction::Enable { name } => plugins_cmd::enable(&root, &name)?,
+                PluginsAction::Disable { name } => plugins_cmd::disable(&root, &name)?,
+                PluginsAction::Config { name } => plugins_cmd::config(&root, &name)?,
+                PluginsAction::Capabilities { name } => {
+                    plugins_cmd::capabilities(&root, name.as_deref())?
+                }
+                PluginsAction::AutoUpdate { state } => {
+                    plugins_cmd::auto_update(&root, state.as_deref())?
+                }
+                PluginsAction::Remove { name } => plugins_cmd::remove(&root, &name)?,
+                PluginsAction::Pack { action } => match action {
+                    PackAction::Export { enabled_only, name } => {
+                        plugins_cmd::pack_export(&root, enabled_only, &name)?
+                    }
+                    PackAction::Show { source } => plugins_cmd::pack_show(&source)?,
+                },
+                PluginsAction::Validate { path, json } => {
+                    if !plugins_cmd::validate(&path, json)? {
+                        std::process::exit(1);
+                    }
+                }
+                PluginsAction::IdleTasks {
+                    plugin,
+                    pause,
+                    resume,
+                } => plugins_cmd::idle_tasks(
+                    &root,
+                    plugin.as_deref(),
+                    pause.as_deref(),
+                    resume.as_deref(),
+                )?,
+            }
+        }
+        Action::Clipboard { action } => match action {
+            ClipboardAction::Image { out, json } => {
+                let code = clipboard_cmd::image(&out, json)?;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+            }
+        },
+        Action::Moa { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            match action {
+                Some(MoaAction::Delete { name }) => moa_cmd::delete(&root, &name)?,
+                Some(MoaAction::Configure { name }) => {
+                    let _ = name;
+                    println!("interactive MoA configure is not ported");
+                    std::process::exit(1);
+                }
+                Some(MoaAction::List) | None => moa_cmd::list(&root)?,
+            }
+        }
+        Action::Bundles { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            match action {
+                Some(BundlesAction::Show { name }) => bundles_cmd::show(&root, &name)?,
+                Some(BundlesAction::Create {
+                    name,
+                    skills,
+                    description,
+                    instruction,
+                    force,
+                }) => {
+                    bundles_cmd::create(&root, &name, &skills, &description, &instruction, force)?
+                }
+                Some(BundlesAction::Delete { name }) => bundles_cmd::delete(&root, &name)?,
+                Some(BundlesAction::Reload) => bundles_cmd::reload(&root)?,
+                Some(BundlesAction::List) | None => bundles_cmd::list(&root)?,
+            }
+        }
+        Action::Checkpoints { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            let code = match action.unwrap_or(CheckpointsAction::Status { limit: 20 }) {
+                CheckpointsAction::Status { limit } => {
+                    checkpoints_cmd::status(&root, limit)?;
+                    0
+                }
+                CheckpointsAction::Prune {
+                    retention_days,
+                    max_size_mb,
+                    keep_orphans,
+                    force,
+                } => {
+                    checkpoints_cmd::prune(&root, retention_days, max_size_mb, keep_orphans, force)?
+                }
+                CheckpointsAction::Clear { force } => checkpoints_cmd::clear(&root, force)?,
+                CheckpointsAction::ClearLegacy { force } => {
+                    checkpoints_cmd::clear_legacy(&root, force)?
+                }
+            };
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Action::Model { refresh } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            model_cmd::run(&root, refresh)?;
+        }
+        Action::Fallback { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            match action {
+                Some(FallbackAction::Remove) => fallback_cmd::remove(&root)?,
+                Some(FallbackAction::Clear { yes }) => fallback_cmd::clear(&root, yes)?,
+                Some(FallbackAction::Check { live, json }) => {
+                    if !fallback_cmd::run(&root, json, live).await? {
+                        std::process::exit(1);
+                    }
+                }
+                Some(FallbackAction::List) | None => fallback_cmd::list(&root)?,
+            }
+        }
         Action::Migrate { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
             match action {
@@ -2265,7 +2737,7 @@ async fn run() -> Result<()> {
             }
         }
         Action::Completion { shell } => {
-            println!("{}", completion::script(shell));
+            println!("{}", completion::script(shell, &profiles_dir));
         }
     }
 

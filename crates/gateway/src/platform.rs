@@ -294,6 +294,11 @@ pub trait Platform: Send + Sync {
         Ok(())
     }
 
+    /// Typing indicator with the outbound metadata (`thread_id` for threaded platforms).
+    async fn send_typing_in(&self, chat_id: &str, _metadata: Option<&Value>) -> anyhow::Result<()> {
+        self.send_typing(chat_id).await
+    }
+
     async fn send_media(
         &self,
         _chat_id: &str,
