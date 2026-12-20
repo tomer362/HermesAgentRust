@@ -60,6 +60,10 @@ fn seed(state: &Path) -> PathBuf {
     profile
 }
 
+fn json_path(path: &Path) -> String {
+    serde_json::to_string(&path.to_string_lossy()).unwrap()
+}
+
 #[test]
 fn checkpoints_status_reports_projects_and_legacy_archives() {
     let temp = TempDir::new().unwrap();
@@ -79,8 +83,8 @@ fn checkpoints_status_reports_projects_and_legacy_archives() {
     std::fs::write(
         projects.join("abc123.json"),
         format!(
-            "{{\"workdir\":\"{}\",\"last_touch\":{},\"created_at\":{}}}\n",
-            live.display(),
+            "{{\"workdir\":{},\"last_touch\":{},\"created_at\":{}}}\n",
+            json_path(&live),
             now - 3600.0,
             now - 7200.0
         ),
@@ -89,8 +93,8 @@ fn checkpoints_status_reports_projects_and_legacy_archives() {
     std::fs::write(
         projects.join("missing.json"),
         format!(
-            "{{\"workdir\":\"{}\",\"last_touch\":{},\"created_at\":{}}}\n",
-            temp.path().join("gone").display(),
+            "{{\"workdir\":{},\"last_touch\":{},\"created_at\":{}}}\n",
+            json_path(&temp.path().join("gone")),
             now - 90.0,
             now - 90.0
         ),
@@ -240,8 +244,8 @@ fn write_meta(store: &Path, hash: &str, workdir: &Path, last_touch: f64) {
     std::fs::write(
         store.join("projects").join(format!("{hash}.json")),
         format!(
-            "{{\"workdir\":\"{}\",\"last_touch\":{},\"created_at\":{},\"workdir_parent_dev\":{},\"workdir_parent_ino\":{}}}\n",
-            workdir.display(),
+            "{{\"workdir\":{},\"last_touch\":{},\"created_at\":{},\"workdir_parent_dev\":{},\"workdir_parent_ino\":{}}}\n",
+            json_path(workdir),
             last_touch,
             last_touch,
             parent.dev(),
@@ -351,8 +355,8 @@ fn checkpoints_prune_keeps_orphans_without_a_recorded_parent_identity() {
     std::fs::write(
         store.join("projects/orphan.json"),
         format!(
-            "{{\"workdir\":\"{}\",\"last_touch\":{now}}}\n",
-            temp.path().join("gone").display()
+            "{{\"workdir\":{},\"last_touch\":{now}}}\n",
+            json_path(&temp.path().join("gone"))
         ),
     )
     .unwrap();
