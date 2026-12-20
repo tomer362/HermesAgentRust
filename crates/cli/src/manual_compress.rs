@@ -47,8 +47,9 @@ fn parse_partial(raw: &str) -> (bool, usize, Option<String>) {
         return (false, DEFAULT_KEEP_LAST, None);
     }
     let lowered = text.to_lowercase();
-    let (lowered, text) = if let Some(rest) = lowered.strip_prefix("up to here") {
-        (rest.to_owned(), text["up to ".len()..].to_owned())
+    let (lowered, text) = if lowered.starts_with("up to ") {
+        let text = text["up to ".len()..].to_owned();
+        (text.to_lowercase(), text)
     } else {
         (lowered, text.to_owned())
     };
