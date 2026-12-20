@@ -3,9 +3,10 @@
 //!
 //! Order: `{PLATFORM}_ALLOW_ALL_USERS`, the pairing store, then the platform, group and global
 //! (`GATEWAY_ALLOWED_USERS`) allowlists; with no allowlist at all, `GATEWAY_ALLOW_ALL_USERS`
-//! decides; default deny. Not ported: chat-scoped config grants, adapter role auth (Discord),
-//! own-policy adapters, `{PLATFORM}_ALLOW_BOTS` and the bot loop guard (bot-authored messages
-//! are refused), WhatsApp/SimpleX alias matching, and the legacy Telegram group chat grant.
+//! decides; default deny. A declared `{PLATFORM}_ALLOW_BOTS` of `all` or `mentions` admits
+//! bot-authored senders before the human allowlist (upstream Slack workflow bypass). Not ported:
+//! chat-scoped config grants, adapter role auth (Discord), own-policy adapters, the bot loop
+//! guard, WhatsApp/SimpleX alias matching, and the legacy Telegram group chat grant.
 
 use serde_json::Value;
 
@@ -18,6 +19,8 @@ use crate::settings::{DmBehavior, GatewaySettings};
 pub struct AuthzNames {
     pub allowed_users_env: Option<String>,
     pub allow_all_env: Option<String>,
+    /// Bot-sender policy (`SLACK_ALLOW_BOTS`: `none`, `mentions`, `all`).
+    pub allow_bots_env: Option<String>,
     /// Group-scoped sender allowlist (`TELEGRAM_GROUP_ALLOWED_USERS`).
     pub group_users_env: Option<String>,
     /// Group chat-id allowlist (`TELEGRAM_GROUP_ALLOWED_CHATS`).
@@ -87,7 +90,32 @@ pub fn is_authorized(
     pairing: Option<&PairingStore>,
     env: Env<'_>,
 ) -> bool {
+    is_authorized_with_config(source, names, pairing, env, None)
+}
+
+/// [`is_authorized`] with the platform's config block consulted for the bot policy when the env
+/// override is unset (upstream `config.extra.allow_bots` fallback).
+pub fn is_authorized_with_config(
+    source: &SessionSource,
+    names: &AuthzNames,
+    pairing: Option<&PairingStore>,
+    env: Env<'_>,
+    config: Option<&PlatformConfig>,
+) -> bool {
     if source.is_bot {
+        if let Some(env_name) = names.allow_bots_env.as_deref() {
+            let configured = env(env_name).filter(|value| !value.trim().is_empty());
+            let raw = configured.or_else(|| {
+                config
+                    .and_then(|config| config.extra.get("allow_bots"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
+            let mode = raw.unwrap_or_default().trim().to_ascii_lowercase();
+            if matches!(mode.as_str(), "all" | "mentions") {
+                return true;
+            }
+        }
         return false;
     }
     let Some(user_id) = source.user_id.as_deref().filter(|id| !id.is_empty()) else {
