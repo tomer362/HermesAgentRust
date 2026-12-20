@@ -30,6 +30,7 @@ mod profile_alias;
 mod profile_cmd;
 mod profile_info;
 mod profiles;
+mod refresh_prompts;
 mod save_transcript;
 mod skin_cmd;
 mod slash;
@@ -55,7 +56,9 @@ use hermes_runtime::{Session, TurnInput, TurnLimits, run_turn};
 use hermes_sqlite::{
     SqliteApprovalGrants, SqliteSession, import_python_session, import_python_sessions,
 };
-use hermes_tools::{Tools, Toolset, skill_manage, skills_list, workspace::Workspace};
+use hermes_tools::{
+    PromptIdentity, Tools, Toolset, skill_manage, skills_list, workspace::Workspace,
+};
 use profiles::Profiles;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -361,6 +364,15 @@ enum SessionsAction {
     },
     /// Count sessions, messages, sources and database size without loading content.
     Stats,
+    /// Make continuing sessions rebuild their system prompt on their next turn.
+    RefreshPrompts {
+        /// Refresh only this session (id or unique prefix).
+        #[arg(long, value_name = "SESSION_ID")]
+        session: Option<String>,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn parse_catch_up(value: &str) -> Result<bool, String> {
@@ -1059,12 +1071,43 @@ async fn run() -> Result<()> {
             );
             let is_resume = resume.is_some();
             let id = resume.unwrap_or_else(SessionId::new_interactive);
-            // A session keeps the system prompt it started with; a new one assembles it fresh.
-            let system_prompt =
-                session_prompt::resolve(&root, &id, &mut tools, profiles::read_soul(&root)?)
-                    .await?;
             let profile_config = ModelConfig::parse(&profiles::read_config(&root)?)
                 .context("read selected profile model settings")?;
+            let prompt_identity = if fixture.is_some() {
+                PromptIdentity::new(None, None, "cli")
+            } else {
+                let explicit_config = ModelConfig::default();
+                let config = if model.is_some() && base_url.is_some() {
+                    &explicit_config
+                } else {
+                    &profile_config
+                };
+                let custom =
+                    providers::main_route(config, base_url.as_deref(), api_mode.map(ApiMode::from));
+                let identity_model = model
+                    .clone()
+                    .or_else(|| config.model.clone())
+                    .or_else(|| custom.as_ref().and_then(|route| route.model.clone()));
+                let identity_provider = custom
+                    .as_ref()
+                    .map(|route| route.provider.clone())
+                    .or_else(|| {
+                        config
+                            .provider
+                            .clone()
+                            .filter(|name| !name.eq_ignore_ascii_case("auto"))
+                    });
+                PromptIdentity::new(identity_model, identity_provider, "cli")
+            };
+            // A session keeps the system prompt it started with; a new one assembles it fresh.
+            let system_prompt = session_prompt::resolve_with_identity(
+                &root,
+                &id,
+                &mut tools,
+                profiles::read_soul(&root)?,
+                &prompt_identity,
+            )
+            .await?;
             let max_model_calls = max_turns
                 .map(|value| {
                     if value <= 0 {
@@ -1352,6 +1395,14 @@ async fn run() -> Result<()> {
                     "Database size: {:.1} MB",
                     stats.database_bytes as f64 / 1024.0 / 1024.0
                 );
+            }
+        }
+        Action::Sessions {
+            action: SessionsAction::RefreshPrompts { session, json },
+        } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            if !refresh_prompts::run(&root, session, json).await? {
+                std::process::exit(1);
             }
         }
         Action::Approvals { action } => {

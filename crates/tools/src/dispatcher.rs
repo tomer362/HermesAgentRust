@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -129,6 +130,89 @@ impl Tool {
 const SKILLS_GUIDANCE: &str =
     "When you work out a non-trivial workflow, record it with skill_manage for future reuse.";
 
+/// Code identity stored with a `tools[]` pin, like upstream `tool_snapshot.tool_pin_version`.
+/// A pin written by the same code keeps its per-tool definition bytes; another code identity
+/// (an update or imported legacy pin) takes the current definitions instead.
+pub const TOOL_PIN_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Runtime identity trailer embedded in the persisted system prompt. Upstream persists
+/// `Model:`, `Provider:` and `Platform:` lines so a stored prompt is reused until the runtime
+/// identity changes; `Session ID` is checked when present in a stored prompt but not emitted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PromptIdentity {
+    pub model: Option<String>,
+    pub provider: Option<String>,
+    pub platform: Option<String>,
+    pub session_id: Option<String>,
+}
+
+impl PromptIdentity {
+    pub fn new(model: Option<String>, provider: Option<String>, platform: &str) -> Self {
+        let clean = |value: Option<String>| {
+            value
+                .map(|text| text.trim().to_owned())
+                .filter(|text| !text.is_empty())
+        };
+        Self {
+            model: clean(model),
+            provider: clean(provider),
+            platform: clean(Some(platform.to_owned())),
+            session_id: None,
+        }
+    }
+
+    /// The trailer paragraph appended to the volatile end of the prompt, as upstream
+    /// `_timestamp_line`'s trailer lines.
+    pub fn trailer(&self) -> Option<String> {
+        let mut lines = Vec::new();
+        if let Some(model) = self
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            lines.push(format!("Model: {model}"));
+        }
+        if let Some(provider) = self
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            lines.push(format!("Provider: {provider}"));
+        }
+        if let Some(platform) = self
+            .platform
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            lines.push(format!("Platform: {platform}"));
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+}
+
+/// Result of folding a session's persisted `tools[]` pin onto the freshly built tool set.
+pub struct ToolPinOutcome {
+    /// The wire definitions changed away from this build's natural array.
+    pub changed: bool,
+    /// The pin to persist, or `None` when the existing pin already matches byte-for-byte.
+    pub persist: Option<Value>,
+}
+
+/// The definition object `{"type":"function","function":{"name":...}}` or legacy name string.
+fn tool_definition_name(definition: &Value) -> Option<&str> {
+    match definition {
+        Value::String(name) => Some(name.as_str()).filter(|name| !name.is_empty()),
+        _ => definition
+            .get("function")
+            .and_then(|function| function.get("name"))
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty()),
+    }
+}
+
 pub struct Tools {
     tools: Vec<Tool>,
     /// CLI-owned root. Session-scoped views prevent one REPL session from managing another's
@@ -139,6 +223,9 @@ pub struct Tools {
     frozen_memory: Option<String>,
     context: ApprovalContext,
     profile: PathBuf,
+    identity: PromptIdentity,
+    /// Restored `tools[]` wire array (pinned order and bytes); `None` uses the fresh build.
+    wire_definitions: Option<Vec<Value>>,
 }
 
 /// What a trusted prompt shows for one external call, and its grant identity.
@@ -166,7 +253,19 @@ impl Tools {
             frozen_memory: None,
             context: ApprovalContext::SingleQuery,
             profile: profile.to_owned(),
+            identity: PromptIdentity::default(),
+            wire_definitions: None,
         }
+    }
+
+    /// Set the runtime identity lines appended to the persisted system prompt and used by
+    /// compaction rebuilds.
+    pub fn set_prompt_identity(&mut self, identity: PromptIdentity) {
+        self.identity = identity;
+    }
+
+    pub fn prompt_identity(&self) -> &PromptIdentity {
+        &self.identity
     }
 
     /// Run background processes in `registry` (a view scoped to the calling session) instead of
@@ -374,15 +473,24 @@ impl Tools {
     }
 
     /// The system prompt for a turn without request-level system text: persona, memory
-    /// guidance, then the frozen memory blocks.
+    /// guidance, skills index, frozen memory blocks and the runtime identity trailer.
     pub fn system_prompt(&self, soul: Option<String>) -> Option<String> {
-        join_prompt(
+        self.assemble_system_prompt(soul, self.memory_blocks())
+    }
+
+    fn assemble_system_prompt(
+        &self,
+        soul: Option<String>,
+        memory_blocks: Option<String>,
+    ) -> Option<String> {
+        let base = join_prompt(
             join_prompt(
                 join_prompt(soul, self.memory_guidance()),
                 self.skills_index(),
             ),
-            self.memory_blocks(),
-        )
+            memory_blocks,
+        );
+        join_prompt(base, self.identity.trailer()).filter(|prompt| !prompt.is_empty())
     }
 
     /// The `## Skills` index, offered only with a skills tool. Upstream places it before
@@ -399,28 +507,107 @@ impl Tools {
     /// The system prompt rebuilt at a compaction boundary: the persona is read again and the
     /// memory blocks are reloaded from disk, replacing any snapshot pinned from an older build.
     pub fn rebuilt_system_prompt(&self) -> Option<String> {
-        let blocks = self.memory.as_ref().and_then(|store| {
-            let mut store = lock(store);
-            store.reload();
-            let blocks: Vec<String> = [Target::Memory, Target::User]
-                .into_iter()
-                .filter_map(|target| store.format_for_system_prompt(target))
-                .collect();
-            (!blocks.is_empty()).then(|| blocks.join("\n\n"))
-        });
         let soul = profile_config::read_soul(&self.profile).ok().flatten();
-        join_prompt(
-            join_prompt(
-                join_prompt(soul, self.memory_guidance()),
-                self.skills_index(),
-            ),
-            blocks,
-        )
-        .filter(|prompt| !prompt.is_empty())
+        self.rebuilt_system_prompt_with_soul(soul)
+    }
+
+    /// Rebuild from an already-read persona while reloading memory from disk, as the prompt
+    /// refresh epoch path does.
+    pub fn rebuilt_system_prompt_with_soul(&self, soul: Option<String>) -> Option<String> {
+        let blocks = self.reload_memory_blocks();
+        self.assemble_system_prompt(soul, blocks)
+    }
+
+    fn reload_memory_blocks(&self) -> Option<String> {
+        let store = self.memory.as_ref()?;
+        let mut store = lock(store);
+        store.reload();
+        let blocks: Vec<String> = [Target::Memory, Target::User]
+            .into_iter()
+            .filter_map(|target| store.format_for_system_prompt(target))
+            .collect();
+        (!blocks.is_empty()).then(|| blocks.join("\n\n"))
+    }
+
+    fn raw_definitions(&self) -> Result<Vec<Value>, serde_json::Error> {
+        self.tools.iter().map(|tool| tool.definition()).collect()
     }
 
     pub fn definitions(&self) -> Result<Vec<Value>, serde_json::Error> {
-        self.tools.iter().map(|tool| tool.definition()).collect()
+        match &self.wire_definitions {
+            Some(definitions) => Ok(definitions.clone()),
+            None => self.raw_definitions(),
+        }
+    }
+
+    /// Fold the session's persisted `tools[]` pin onto this build, as upstream
+    /// `agent.tool_snapshot.restore_agent_tool_prefix` does: existing tools keep their pinned
+    /// slot and bytes (when the pin has the same code identity), tools this process did not
+    /// build or configure drop, and new tools append at the tail. A missing, swept or legacy
+    /// pin is re-pinned from what this turn sends.
+    pub fn apply_tool_pin(
+        &mut self,
+        pin: Option<&Value>,
+    ) -> Result<ToolPinOutcome, serde_json::Error> {
+        let fresh = self.raw_definitions()?;
+        let fresh_by_name: HashMap<String, Value> = fresh
+            .iter()
+            .filter_map(|definition| {
+                tool_definition_name(definition).map(|name| (name.to_owned(), definition.clone()))
+            })
+            .collect();
+        let (pinned_items, same_code): (Option<&[Value]>, bool) = match pin {
+            Some(Value::Object(object)) => {
+                let tools = object.get("tools").and_then(Value::as_array);
+                let version = object.get("version").and_then(Value::as_str);
+                (tools.map(Vec::as_slice), version == Some(TOOL_PIN_VERSION))
+            }
+            Some(Value::Array(items)) => (Some(items.as_slice()), false),
+            _ => (None, false),
+        };
+        let Some(pinned_items) = pinned_items.filter(|items| !items.is_empty()) else {
+            let pin = json!({"version": TOOL_PIN_VERSION, "tools": fresh});
+            self.wire_definitions = None;
+            return Ok(ToolPinOutcome {
+                changed: false,
+                persist: Some(pin),
+            });
+        };
+        let mut merged = Vec::new();
+        let mut used = HashSet::new();
+        for item in pinned_items {
+            let Some(name) = tool_definition_name(item) else {
+                continue;
+            };
+            if !used.insert(name.to_owned()) {
+                continue;
+            }
+            if same_code && item.is_object() && fresh_by_name.contains_key(name) {
+                merged.push(item.clone());
+            } else if let Some(current) = fresh_by_name.get(name) {
+                merged.push(current.clone());
+            } else {
+                used.remove(name);
+            }
+        }
+        for definition in &fresh {
+            let Some(name) = tool_definition_name(definition) else {
+                merged.push(definition.clone());
+                continue;
+            };
+            if used.insert(name.to_owned()) {
+                merged.push(definition.clone());
+            }
+        }
+        let changed = merged != fresh;
+        let persist =
+            if !same_code || Value::Array(merged.clone()) != Value::Array(pinned_items.to_vec()) {
+                Some(json!({"version": TOOL_PIN_VERSION, "tools": merged}))
+            } else {
+                None
+            };
+        self.wire_definitions = changed.then_some(merged);
+        Ok(ToolPinOutcome { changed, persist })
     }
 
     /// The workspace directory and the schemas of the read-only file tools this set offers
@@ -608,5 +795,116 @@ pub fn join_prompt(first: Option<String>, second: Option<String>) -> Option<Stri
     match (first, second) {
         (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
         (a, b) => a.or(b),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tools(toolsets: &[Toolset]) -> (tempfile::TempDir, Tools) {
+        let temporary = tempfile::tempdir().unwrap();
+        let tools = Tools::new(false, toolsets, None, temporary.path());
+        (temporary, tools)
+    }
+
+    #[test]
+    fn prompt_identity_trailer_omits_empty_lines() {
+        let identity = PromptIdentity::new(Some(" model-x ".to_owned()), None, "cli");
+        assert_eq!(
+            identity.trailer().as_deref(),
+            Some("Model: model-x\nPlatform: cli")
+        );
+        let identity = PromptIdentity::new(
+            Some("model-x".to_owned()),
+            Some("provider-y".to_owned()),
+            "api_server",
+        );
+        assert_eq!(
+            identity.trailer().as_deref(),
+            Some("Model: model-x\nProvider: provider-y\nPlatform: api_server")
+        );
+    }
+
+    #[test]
+    fn same_code_pin_keeps_existing_bytes_and_drops_unavailable_tools() {
+        let (_temporary, mut tools) = tools(&[Toolset::TODO, Toolset::CLARIFY]);
+        let fresh = tools.definitions().unwrap();
+        assert_eq!(
+            fresh
+                .iter()
+                .filter_map(tool_definition_name)
+                .collect::<Vec<_>>(),
+            ["todo_list", "clarify"]
+        );
+        let mut pinned_todo = fresh[0].clone();
+        pinned_todo["function"]["description"] = json!("PINNED TODO");
+        let pin = json!({
+            "version": TOOL_PIN_VERSION,
+            "tools": [
+                pinned_todo,
+                {"type":"function","function":{"name":"not_available","description":"x","parameters":{}}}
+            ]
+        });
+        let outcome = tools.apply_tool_pin(Some(&pin)).unwrap();
+        let definitions = tools.definitions().unwrap();
+        let names: Vec<_> = definitions
+            .iter()
+            .filter_map(tool_definition_name)
+            .collect();
+        // The pinned tool keeps its slot and bytes; the unavailable one drops; a new tool
+        // this build offers appends at the tail.
+        assert_eq!(names, ["todo_list", "clarify"]);
+        assert_eq!(definitions[0]["function"]["description"], "PINNED TODO");
+        assert_eq!(definitions[1], fresh[1]);
+        assert!(outcome.changed);
+        // The available tool this process built is appended: the updated merged array is
+        // re-pinned.
+        assert!(outcome.persist.is_some());
+    }
+
+    #[test]
+    fn a_changed_pin_version_takes_current_definitions_and_re_pins() {
+        let (_temporary, mut tools) = tools(&[Toolset::TODO]);
+        let fresh = tools.definitions().unwrap();
+        let mut stale = fresh[0].clone();
+        stale["function"]["description"] = json!("OLD CODE SCHEMA");
+        let pin = json!({"version": "older-build", "tools": [stale]});
+        let outcome = tools.apply_tool_pin(Some(&pin)).unwrap();
+        assert_eq!(tools.definitions().unwrap(), fresh);
+        assert!(!outcome.changed);
+        let persisted = outcome.persist.expect("different code re-pins");
+        assert_eq!(persisted["version"], TOOL_PIN_VERSION);
+        assert_eq!(persisted["tools"], json!(fresh));
+    }
+
+    #[test]
+    fn a_legacy_name_list_maps_to_current_definitions() {
+        let (_temporary, mut tools) = tools(&[Toolset::TODO, Toolset::CLARIFY]);
+        let fresh = tools.definitions().unwrap();
+        let outcome = tools.apply_tool_pin(Some(&json!(["clarify"]))).unwrap();
+        let names: Vec<_> = tools
+            .definitions()
+            .unwrap()
+            .iter()
+            .filter_map(tool_definition_name)
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(names, ["clarify", "todo_list"]);
+        assert!(outcome.changed);
+        let persisted = outcome.persist.expect("legacy pin upgrades");
+        assert_eq!(persisted["version"], TOOL_PIN_VERSION);
+        assert_eq!(persisted["tools"][0], fresh[1]);
+    }
+
+    #[test]
+    fn a_missing_pin_pins_the_current_array() {
+        let (_temporary, mut tools) = tools(&[Toolset::TODO]);
+        let fresh = tools.definitions().unwrap();
+        let outcome = tools.apply_tool_pin(None).unwrap();
+        assert!(!outcome.changed);
+        let persisted = outcome.persist.expect("missing pin persists");
+        assert_eq!(persisted["version"], TOOL_PIN_VERSION);
+        assert_eq!(persisted["tools"], json!(fresh));
     }
 }

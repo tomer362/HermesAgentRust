@@ -844,6 +844,16 @@ impl ChatModel {
         *slot = prompt;
     }
 
+    /// Replace the wire tool array after switching to a session with a restored `tools[]` pin.
+    pub fn set_tool_definitions(&mut self, definitions: Vec<Value>) {
+        match self {
+            Self::Fixture(_) => {}
+            Self::Completions(model) => model.tools = definitions,
+            Self::Messages(model) => model.tools = definitions,
+            Self::Responses(model) => model.tools = definitions,
+        }
+    }
+
     /// Set (or clear) the note prefixed to the newest user message in each request. It is
     /// API-local: the stored transcript never carries it.
     pub fn set_api_note(&mut self, note: Option<String>) {

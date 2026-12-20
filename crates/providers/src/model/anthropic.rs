@@ -24,7 +24,7 @@ pub struct Messages {
     endpoint: Url,
     pub(super) model: String,
     key: Option<HeaderValue>,
-    tools: Vec<Value>,
+    pub(super) tools: Vec<Value>,
     stream: bool,
     pub(super) system_prompt: Option<String>,
     thinking: ThinkingReplay,

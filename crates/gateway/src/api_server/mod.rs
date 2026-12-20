@@ -906,7 +906,6 @@ async fn prepare_gateway_turn(
         &profiles::read_config(profile_root)?,
         platform,
     )?;
-    let definitions = tools.definitions()?;
     let max_model_calls = config.max_turns.unwrap_or(usize::MAX);
     let mode = match &custom {
         Some(route) => route.mode,
@@ -969,14 +968,27 @@ async fn prepare_gateway_turn(
     };
     // The session keeps the prompt it started with; request system text is added per turn,
     // after the stored prompt, as upstream's ephemeral prompt is.
+    let provider_name = custom
+        .as_ref()
+        .map(|route| route.provider.clone())
+        .or_else(|| {
+            config
+                .provider
+                .clone()
+                .filter(|name| !name.eq_ignore_ascii_case("auto"))
+        });
+    let identity =
+        hermes_tools::PromptIdentity::new(Some(model_name.clone()), provider_name, platform);
     let mut tools = tools.with_process_registry(processes.scoped(&session.id().to_string()));
-    let stored = crate::session_prompt::resolve(
+    let stored = crate::session_prompt::resolve_with_identity(
         profile_root,
         session.id(),
         &mut tools,
         profiles::read_soul(profile_root)?,
+        &identity,
     )
     .await?;
+    let definitions = tools.definitions()?;
     let system_prompt = layer_system_prompt(stored, turn.system_prompt.as_deref());
     let mut tools = GatewayTools {
         inner: tools,
