@@ -970,13 +970,11 @@ async fn prepare_gateway_turn(
     // The session keeps the prompt it started with; request system text is added per turn,
     // after the stored prompt, as upstream's ephemeral prompt is.
     let mut tools = tools.with_process_registry(processes.scoped(&session.id().to_string()));
-    let stored = crate::session_prompt::resolve(
-        profile_root,
-        session.id(),
-        &mut tools,
-        profiles::read_soul(profile_root)?,
-    )
-    .await?;
+    let soul = profiles::read_soul(profile_root)?;
+    let static_system_prefix = tools.static_system_prefix(soul.as_deref());
+    let stored =
+        crate::session_prompt::resolve(profile_root, session.id(), &mut tools, soul).await?;
+    let session_system_prompt = stored.clone();
     let system_prompt = layer_system_prompt(stored, turn.system_prompt.as_deref());
     let mut tools = GatewayTools {
         inner: tools,
@@ -986,13 +984,27 @@ async fn prepare_gateway_turn(
     };
     let reasoning = config.reasoning_for_model(&model_name);
     let main_model_name = model_name.clone();
+    let provider_name = custom
+        .as_ref()
+        .map(|route| route.provider.clone())
+        .or_else(|| {
+            config
+                .provider
+                .clone()
+                .filter(|name| !name.eq_ignore_ascii_case("auto"))
+        });
     let model = providers::build(providers::Build {
         base_url: &base_url,
         model: model_name,
         mode,
         stream: streaming,
         definitions,
+        session_system_prompt,
         system_prompt,
+        static_system_prefix,
+        provider: provider_name.as_deref(),
+        session_source: Some(platform),
+        custom_providers: Some(&config.custom_providers),
         cache_ttl: config.cache_ttl,
         route_ttl_ceilings: &config.route_ttl_ceilings,
         reasoning,
@@ -1011,6 +1023,7 @@ async fn prepare_gateway_turn(
         base_url: base_url.clone(),
         model: main_model_name.clone(),
         mode,
+        provider: provider_name,
         cache_ttl: config.cache_ttl,
         route_ttl_ceilings: config.route_ttl_ceilings.clone(),
         reasoning: config.reasoning_for_model(&main_model_name),

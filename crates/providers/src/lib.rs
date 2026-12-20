@@ -13,6 +13,8 @@ pub mod model;
 pub mod oauth;
 pub mod pool;
 pub mod profiles;
+pub mod prompt_cache;
+pub mod prompt_cache_lifecycle;
 pub mod registry;
 pub mod transports;
 
