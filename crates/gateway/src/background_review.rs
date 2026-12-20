@@ -910,7 +910,14 @@ async fn run_review(
     } = job;
     let tools = ReviewTools::new(setup, due.memory);
     let definitions = tools.definitions();
-    let (mut model, routed) = build_model(setup, main, &config, definitions, system_prompt)?;
+    let (mut model, routed) = build_model(
+        setup,
+        main,
+        &config,
+        definitions,
+        system_prompt,
+        Some(parent.as_str()),
+    )?;
     let mut session = ReviewSession {
         id: "background_review".parse()?,
         messages: if routed {
@@ -977,9 +984,12 @@ fn build_model(
     config: &ReviewConfig,
     definitions: Vec<Value>,
     system_prompt: Option<String>,
+    session_id: Option<&str>,
 ) -> anyhow::Result<(ChatModel, bool)> {
     if let Some(route) = &config.route {
-        match auxiliary::resolve(
+        match auxiliary::resolve_for(
+            &setup.root,
+            session_id,
             route,
             &main.model,
             &setup.custom_providers,

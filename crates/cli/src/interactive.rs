@@ -1508,6 +1508,7 @@ impl Repl {
 
     async fn try_switch(&mut self, args: &str) -> Result<(), String> {
         let request = SwitchRequest::parse(args)?;
+        let session_id = self.session.id().to_string();
         let raw = crate::profiles::read_config(&self.root).map_err(|e| e.to_string())?;
         let config = hermes_config::model::ModelConfig::parse(&raw)
             .map_err(|e| format!("Could not reload profile model settings: {e}"))?;
@@ -1527,7 +1528,8 @@ impl Repl {
                 .provider
                 .clone()
                 .filter(|name| !name.eq_ignore_ascii_case("auto"));
-            custom = crate::providers::main_route(&config, None, None);
+            custom = crate::providers::main_route(&config, None, None)
+                .map(|route| route.with_session_id(Some(&session_id)));
             target = config
                 .model
                 .clone()
@@ -1548,7 +1550,8 @@ impl Repl {
             }
         } else if let Some(name) = &request.provider {
             let route = match crate::providers::find(&config.custom_providers, name) {
-                Some(entry) => crate::providers::route(entry, None, None, None, None),
+                Some(entry) => crate::providers::route(entry, None, None, None, None)
+                    .with_session_id(Some(&session_id)),
                 None => crate::providers::builtin_route_pooled(name, &self.root)?.inspect(|_| builtin = true).ok_or_else(|| {
                     format!("Unknown provider '{name}'. Run `hermes auth` to see the provider list, or add a custom provider to config.yaml.")
                 })?,
@@ -1618,7 +1621,9 @@ impl Repl {
                 ))
             })
             .map_err(|e| format!("Could not switch to {target}: {e:#}"))?;
-            let built = crate::auxiliary::apply(
+            let built = crate::auxiliary::apply_for(
+                &self.root,
+                Some(&session_id),
                 built,
                 &target,
                 &config.compression,

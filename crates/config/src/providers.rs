@@ -7,8 +7,29 @@
 //! environment.
 
 use saphyr::{Scalar, Yaml};
+use serde_json::{Map, Number, Value};
 
 use crate::yaml::{field, scalar};
+
+/// A custom provider's `ssl_verify` setting: a boolean or its string spelling.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SslVerify {
+    Bool(bool),
+    Text(String),
+}
+
+impl SslVerify {
+    /// `_coerce_insecure`: `false` or its false words disable certificate verification.
+    pub fn is_insecure(&self) -> bool {
+        match self {
+            Self::Bool(value) => !*value,
+            Self::Text(value) => matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "false" | "0" | "no" | "off"
+            ),
+        }
+    }
+}
 
 /// A normalized custom provider entry, in the legacy `custom_providers` shape.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -27,8 +48,16 @@ pub struct CustomProvider {
     pub model: Option<String>,
     /// `extra_headers`; values may carry credentials and must never be logged.
     pub extra_headers: Vec<(String, String)>,
-    /// A `key_cmd` is declared (the port never runs it, but it counts as a declared credential).
-    pub key_cmd: bool,
+    /// Command that prints a short-lived API key (`key_cmd`).
+    pub key_cmd: Option<String>,
+    /// Per-request JSON body fields merged into every request to this endpoint.
+    pub extra_body: Option<Value>,
+    /// Header name that carries the conversation affinity key (`session_affinity_header`).
+    pub session_affinity_header: Option<String>,
+    /// PEM bundle replacing the trust store for this endpoint (`ssl_ca_cert`).
+    pub ssl_ca_cert: Option<String>,
+    /// Certificate verification override (`ssl_verify`).
+    pub ssl_verify: Option<SslVerify>,
 }
 
 /// What `custom_providers:` / `providers:` contributed to a profile.
@@ -40,13 +69,14 @@ pub struct CustomProviders {
     pub legacy_is_mapping: bool,
 }
 
-const CAMEL: [(&str, &str); 6] = [
+const CAMEL: [(&str, &str); 7] = [
     ("apiKey", "api_key"),
     ("baseUrl", "base_url"),
     ("apiMode", "api_mode"),
     ("keyEnv", "key_env"),
     ("apiKeyEnv", "key_env"),
     ("defaultModel", "default_model"),
+    ("sessionAffinityHeader", "session_affinity_header"),
 ];
 
 /// A string-valued field by canonical name, falling back to its camelCase spelling.
@@ -105,6 +135,59 @@ fn headers(entry: &Yaml<'_>) -> Vec<(String, String)> {
         .collect()
 }
 
+fn to_json(node: &Yaml<'_>) -> Option<Value> {
+    match node {
+        Yaml::Value(value) => match value {
+            Scalar::Null => Some(Value::Null),
+            Scalar::Boolean(value) => Some(Value::Bool(*value)),
+            Scalar::Integer(value) => Some(Value::Number(Number::from(*value))),
+            Scalar::FloatingPoint(value) => Number::from_f64(value.into_inner()).map(Value::Number),
+            Scalar::String(value) => Some(Value::String(value.to_string())),
+        },
+        Yaml::Representation(_, _, _) => match scalar(node)? {
+            Scalar::Null => Some(Value::Null),
+            Scalar::Boolean(value) => Some(Value::Bool(value)),
+            Scalar::Integer(value) => Some(Value::Number(Number::from(value))),
+            Scalar::FloatingPoint(value) => Number::from_f64(value.into_inner()).map(Value::Number),
+            Scalar::String(value) => Some(Value::String(value.into_owned())),
+        },
+        Yaml::Sequence(items) => items
+            .iter()
+            .map(to_json)
+            .collect::<Option<Vec<_>>>()
+            .map(Value::Array),
+        Yaml::Mapping(mapping) => {
+            let mut object = Map::new();
+            for (key, value) in mapping.iter() {
+                let key = match scalar(key)? {
+                    Scalar::String(key) => key.into_owned(),
+                    Scalar::Integer(key) => key.to_string(),
+                    _ => return None,
+                };
+                object.insert(key, to_json(value)?);
+            }
+            Some(Value::Object(object))
+        }
+        Yaml::Tagged(_, inner) => to_json(inner),
+        Yaml::Alias(_) | Yaml::BadValue => None,
+    }
+}
+
+fn extra_body(entry: &Yaml<'_>) -> Option<Value> {
+    let value = to_json(field(entry, "extra_body")?)?;
+    value.is_object().then_some(value)
+}
+
+fn ssl_verify(entry: &Yaml<'_>) -> Option<SslVerify> {
+    match field(entry, "ssl_verify").and_then(scalar)? {
+        Scalar::Boolean(value) => Some(SslVerify::Bool(value)),
+        Scalar::String(value) if !value.trim().is_empty() => {
+            Some(SslVerify::Text(value.trim().to_owned()))
+        }
+        _ => None,
+    }
+}
+
 fn normalize(entry: &Yaml<'_>, provider_key: Option<&str>) -> Option<CustomProvider> {
     entry.as_mapping()?;
     let base_url = pick_base_url(entry)?;
@@ -120,7 +203,11 @@ fn normalize(entry: &Yaml<'_>, provider_key: Option<&str>) -> Option<CustomProvi
         api_mode: setting(entry, "api_mode").or_else(|| setting(entry, "transport")),
         model: setting(entry, "model").or_else(|| setting(entry, "default_model")),
         extra_headers: headers(entry),
-        key_cmd: setting(entry, "key_cmd").is_some(),
+        key_cmd: setting(entry, "key_cmd"),
+        extra_body: extra_body(entry),
+        session_affinity_header: setting(entry, "session_affinity_header"),
+        ssl_ca_cert: setting(entry, "ssl_ca_cert"),
+        ssl_verify: ssl_verify(entry),
     })
 }
 
@@ -231,6 +318,17 @@ pub fn normalize_name(value: &str) -> String {
 }
 
 impl CustomProviders {
+    /// The entry whose `base_url` matches `base_url` exactly (trailing slash and case folded),
+    /// as upstream's route-matching helper identifies an endpoint's owning entry.
+    pub fn find_by_base_url(&self, base_url: &str) -> Option<&CustomProvider> {
+        let wanted = url_identity(base_url);
+        (!wanted.is_empty()).then(|| {
+            self.entries
+                .iter()
+                .find(|entry| url_identity(&entry.base_url) == wanted)
+        })?
+    }
+
     /// The entry a named provider routes through, or `None`.
     ///
     /// `builtin` is true when `requested` is a canonical built-in provider name: only a
@@ -289,7 +387,7 @@ mod tests {
             legacy.extra_headers,
             [("X-A".into(), "b".into()), ("X-N".into(), "3".into())]
         );
-        assert!(found.entries[0].key_cmd);
+        assert_eq!(found.entries[0].key_cmd.as_deref(), Some("echo hi"));
         assert_eq!(found.entries[0].model.as_deref(), Some("m2"));
     }
 
@@ -310,6 +408,46 @@ mod tests {
             "custom_providers:\n  - {name: A, base_url: 'http://h/v1/', model: m}\n  - {name: a, base_url: 'http://H/v1', model: M}\n  - {name: a, base_url: 'http://h/v1', model: other}\nproviders:\n  k: {base_url: 'http://k/v1'}\n  K: {base_url: 'http://k2/v1'}\n",
         );
         assert_eq!(found.entries.len(), 3);
+    }
+
+    #[test]
+    fn reads_extra_body_tls_and_session_affinity_header() {
+        let found = parse(
+            "providers:\n  proxy:\n    api: https://proxy.test/v1\n    extra_body:\n      user: proxy-user\n      metadata: {tier: entry}\n    sessionAffinityHeader: x-litellm-session-id\n    ssl_ca_cert: /etc/ssl/private-ca.pem\n    ssl_verify: false\n  strict:\n    api: https://strict.test/v1\n    ssl_verify: 'false'\n",
+        );
+        let proxy = &found.entries[0];
+        assert_eq!(
+            proxy.extra_body,
+            Some(serde_json::json!({"user": "proxy-user", "metadata": {"tier": "entry"}}))
+        );
+        assert_eq!(
+            proxy.session_affinity_header.as_deref(),
+            Some("x-litellm-session-id")
+        );
+        assert_eq!(
+            proxy.ssl_ca_cert.as_deref(),
+            Some("/etc/ssl/private-ca.pem")
+        );
+        assert_eq!(proxy.ssl_verify, Some(super::SslVerify::Bool(false)));
+        assert!(proxy.ssl_verify.as_ref().unwrap().is_insecure());
+        assert_eq!(
+            found.entries[1].ssl_verify,
+            Some(super::SslVerify::Text("false".into()))
+        );
+        assert!(found.entries[1].ssl_verify.as_ref().unwrap().is_insecure());
+        assert!(!super::SslVerify::Bool(true).is_insecure());
+        assert_eq!(
+            found
+                .find_by_base_url("https://PROXY.test/v1/")
+                .unwrap()
+                .name,
+            "proxy"
+        );
+        assert!(
+            found
+                .find_by_base_url("https://proxy.test/v1/extra")
+                .is_none()
+        );
     }
 
     #[test]

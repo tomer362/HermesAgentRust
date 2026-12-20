@@ -9,11 +9,13 @@ pub mod api_mode;
 pub mod auxiliary;
 pub mod custom;
 mod fixture;
+pub mod key_cmd;
 pub mod model;
 pub mod oauth;
 pub mod pool;
 pub mod profiles;
 pub mod registry;
+pub mod tls;
 pub mod transports;
 
 pub use api_mode::ApiMode;
