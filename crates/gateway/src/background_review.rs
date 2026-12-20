@@ -306,11 +306,11 @@ pub struct MainRoute {
     pub base_url: String,
     pub model: String,
     pub mode: ApiMode,
+    pub provider: Option<String>,
     pub cache_ttl: CacheTtl,
     pub route_ttl_ceilings: CacheTtlCeilings,
     pub reasoning: Option<ReasoningConfig>,
     pub custom: Option<Arc<providers::Route>>,
-    pub provider: Option<String>,
 }
 
 /// Everything a review needs from the session that spawns it.
@@ -1001,15 +1001,15 @@ fn build_model(
         mode: main.mode,
         stream: false,
         definitions,
+        session_system_prompt: system_prompt.clone(),
         system_prompt,
+        static_system_prefix: None,
+        provider: main.provider.as_deref(),
+        session_source: Some("subagent"),
+        custom_providers: Some(&setup.custom_providers),
         cache_ttl: main.cache_ttl,
         route_ttl_ceilings: &main.route_ttl_ceilings,
         reasoning: main.reasoning.clone(),
-        provider: main
-            .custom
-            .as_deref()
-            .map(|route| route.provider.as_str())
-            .or(main.provider.as_deref()),
     })?;
     let built = match &main.custom {
         Some(route) => providers::finish(built, route)?,

@@ -2,7 +2,8 @@
 //! `GatewayConfig` (`gateway/config.py`, `gateway/config_loader.py`) the inbound router needs.
 //!
 //! Top-level keys win over the same key under `gateway:`, as upstream's "presence" bridge does.
-//! Platform blocks merge `gateway.platforms.<name>`, then top-level `platforms.<name>`, then the
+//! Platform blocks merge top-level `discord` (Discord gate settings) and `slack` (legacy Slack
+//! settings), `gateway.platforms.<name>`, then top-level `platforms.<name>`, then the
 //! `gateway.<name>` shorthand; `enabled` is read and every other key (and an `extra` mapping)
 //! lands in the platform's extra settings. Legacy `gateway.json` is not read.
 
@@ -15,7 +16,7 @@ use serde_json::{Map, Value};
 use crate::platform::PlatformConfig;
 
 /// Platforms whose `gateway.<name>` shorthand block is honoured.
-const SHORTHAND_PLATFORMS: &[&str] = &["telegram", "slack", "api_server"];
+const SHORTHAND_PLATFORMS: &[&str] = &["telegram", "discord", "slack", "api_server"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DmBehavior {
@@ -199,6 +200,11 @@ fn merge_platforms(
             }
         }
     };
+    // Upstream's top-level `discord:` section holds the platform's gate settings; fold it in
+    // below the explicit platform block.
+    if let Some(block) = config.get("discord") {
+        merge_block("discord", block);
+    }
     // Legacy top-level `slack:` settings block, lowest precedence.
     if let Some(block) = config.get("slack") {
         merge_block("slack", block);

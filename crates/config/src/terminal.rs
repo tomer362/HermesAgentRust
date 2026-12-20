@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io;
 
 use saphyr::Scalar;
@@ -7,8 +8,8 @@ use crate::yaml::{document_for, field, scalar};
 /// The `terminal` section settings the port can read: the execution backend (upstream's
 /// `TERMINAL_ENV`, default `local`), the default command timeout, the configured cwd, the
 /// sandbox home mode, environment lifetime, auto-notify for waits, client env passthrough and
-/// Docker cwd mounting. Backend-dependent values are parsed but only `backend` and `timeout`
-/// drive behavior today.
+/// Docker settings. `terminal.timeout` drives the default command timeout; the Docker values are
+/// consumed by the Docker backend in `hermes-exec`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TerminalConfig {
     pub backend: String,
@@ -18,7 +19,24 @@ pub struct TerminalConfig {
     pub lifetime_seconds: u64,
     pub process_wait_auto_notify: bool,
     pub client_env_passthrough: Vec<String>,
+    pub docker_image: String,
+    pub docker_forward_env: Vec<String>,
+    pub docker_env: BTreeMap<String, String>,
+    pub docker_volumes: Vec<String>,
     pub docker_mount_cwd_to_workspace: bool,
+    pub docker_network: bool,
+    pub docker_extra_args: Vec<String>,
+    pub docker_shm_size: String,
+    pub docker_run_as_host_user: bool,
+    pub docker_snap_compat: bool,
+    pub docker_persist_across_processes: bool,
+    pub docker_shared_container_key: String,
+    pub docker_orphan_reaper: bool,
+    pub docker_image_pinned: bool,
+    pub container_cpu: f64,
+    pub container_memory: u64,
+    pub container_disk: u64,
+    pub container_persistent: bool,
 }
 
 impl Default for TerminalConfig {
@@ -31,7 +49,24 @@ impl Default for TerminalConfig {
             lifetime_seconds: 300,
             process_wait_auto_notify: true,
             client_env_passthrough: Vec::new(),
+            docker_image: "nousresearch/hermes-sandbox:desktop".into(),
+            docker_forward_env: Vec::new(),
+            docker_env: BTreeMap::new(),
+            docker_volumes: Vec::new(),
             docker_mount_cwd_to_workspace: false,
+            docker_network: true,
+            docker_extra_args: Vec::new(),
+            docker_shm_size: "1g".into(),
+            docker_run_as_host_user: false,
+            docker_snap_compat: false,
+            docker_persist_across_processes: true,
+            docker_shared_container_key: String::new(),
+            docker_orphan_reaper: true,
+            docker_image_pinned: false,
+            container_cpu: 1.0,
+            container_memory: 5120,
+            container_disk: 51200,
+            container_persistent: true,
         }
     }
 }
@@ -40,67 +75,374 @@ impl TerminalConfig {
     /// A missing or non-mapping `terminal` section keeps every default; malformed scalars keep
     /// their own default instead of failing the whole section.
     pub fn parse(document: &str) -> io::Result<Self> {
+        Self::parse_inner(document, None::<fn(&str) -> Option<String>>)
+    }
+
+    /// Parse config YAML, then backfill settings the `terminal` section did not declare from
+    /// `TERMINAL_*` environment variables (the bridge upstream's launcher applies before the
+    /// terminal tool reads its environment). Explicit config keys always win.
+    pub fn parse_with_env<F>(document: &str, env: F) -> io::Result<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        Self::parse_inner(document, Some(env))
+    }
+
+    fn parse_inner<F>(document: &str, env: Option<F>) -> io::Result<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         let mut config = Self::default();
         let root = document_for(document)?;
-        let Some(section) = root
+        let section = root
             .as_ref()
             .and_then(|root| field(root, "terminal"))
-            .filter(|section| section.is_mapping())
-        else {
-            return Ok(config);
-        };
-        if let Some(node) = field(section, "backend") {
-            match scalar(node) {
-                Some(Scalar::String(text)) if !text.trim().is_empty() => {
-                    config.backend = text.trim().to_owned();
+            .filter(|section| section.is_mapping());
+        let declared = |name: &str| section.and_then(|s| field(s, name)).is_some();
+
+        if let Some(section) = section {
+            if let Some(node) = field(section, "backend") {
+                match scalar(node) {
+                    Some(Scalar::String(text)) if !text.trim().is_empty() => {
+                        config.backend = text.trim().to_owned();
+                    }
+                    Some(Scalar::Boolean(flag)) => {
+                        config.backend = if flag { "True" } else { "False" }.to_owned();
+                    }
+                    Some(Scalar::Integer(number)) => config.backend = number.to_string(),
+                    _ => {}
                 }
-                Some(Scalar::Boolean(flag)) => {
-                    config.backend = if flag { "True" } else { "False" }.to_owned();
-                }
-                Some(Scalar::Integer(number)) => config.backend = number.to_string(),
-                _ => {}
+            }
+            if let Some(Scalar::Integer(number)) = field(section, "timeout").and_then(scalar)
+                && number > 0
+            {
+                config.timeout = number as u64;
+            }
+            if let Some(Scalar::String(text)) = field(section, "cwd").and_then(scalar)
+                && !text.trim().is_empty()
+            {
+                config.cwd = text.trim().to_owned();
+            }
+            if let Some(Scalar::String(text)) = field(section, "home_mode").and_then(scalar)
+                && !text.trim().is_empty()
+            {
+                config.home_mode = text.trim().to_ascii_lowercase();
+            }
+            if let Some(Scalar::Integer(number)) =
+                field(section, "lifetime_seconds").and_then(scalar)
+                && number > 0
+            {
+                config.lifetime_seconds = number as u64;
+            }
+            if let Some(flag) = field(section, "process_wait_auto_notify").and_then(truthy) {
+                config.process_wait_auto_notify = flag;
+            }
+            if let Some(flag) = field(section, "docker_mount_cwd_to_workspace").and_then(truthy) {
+                config.docker_mount_cwd_to_workspace = flag;
+            }
+            if let Some(node) = field(section, "client_env_passthrough")
+                && let Some(sequence) = node.as_sequence()
+            {
+                config.client_env_passthrough = string_list(sequence);
+            }
+            if let Some(text) = field(section, "docker_image")
+                .and_then(scalar)
+                .and_then(scalar_string)
+                && !text.trim().is_empty()
+            {
+                config.docker_image = text.trim().to_owned();
+            }
+            if let Some(node) = field(section, "docker_forward_env")
+                && let Some(sequence) = node.as_sequence()
+            {
+                config.docker_forward_env = string_list(sequence);
+            }
+            if let Some(node) = field(section, "docker_env")
+                && let Some(mapping) = node.as_mapping()
+            {
+                config.docker_env = env_mapping(mapping);
+            }
+            if let Some(node) = field(section, "docker_volumes")
+                && let Some(sequence) = node.as_sequence()
+            {
+                config.docker_volumes = string_list(sequence);
+            }
+            if let Some(flag) = field(section, "docker_network").and_then(truthy) {
+                config.docker_network = flag;
+            }
+            if let Some(node) = field(section, "docker_extra_args")
+                && let Some(sequence) = node.as_sequence()
+            {
+                config.docker_extra_args = string_list_keep(sequence);
+            }
+            if let Some(text) = field(section, "docker_shm_size")
+                .and_then(scalar)
+                .and_then(scalar_string)
+            {
+                config.docker_shm_size = text.trim().to_owned();
+            }
+            if let Some(flag) = field(section, "docker_run_as_host_user").and_then(truthy) {
+                config.docker_run_as_host_user = flag;
+            }
+            if let Some(flag) = field(section, "docker_snap_compat").and_then(truthy) {
+                config.docker_snap_compat = flag;
+            }
+            if let Some(flag) = field(section, "docker_persist_across_processes").and_then(truthy) {
+                config.docker_persist_across_processes = flag;
+            }
+            if let Some(text) = field(section, "docker_shared_container_key")
+                .and_then(scalar)
+                .and_then(scalar_string)
+            {
+                config.docker_shared_container_key = text.trim().to_owned();
+            }
+            if let Some(flag) = field(section, "docker_orphan_reaper").and_then(truthy) {
+                config.docker_orphan_reaper = flag;
+            }
+            if let Some(flag) = field(section, "docker_image_pinned").and_then(truthy) {
+                config.docker_image_pinned = flag;
+            }
+            if let Some(number) = field(section, "container_cpu")
+                .and_then(scalar)
+                .and_then(number_f64)
+                && number > 0.0
+            {
+                config.container_cpu = number;
+            }
+            if let Some(number) = field(section, "container_memory")
+                .and_then(scalar)
+                .and_then(number_u64)
+                && number > 0
+            {
+                config.container_memory = number;
+            }
+            if let Some(number) = field(section, "container_disk")
+                .and_then(scalar)
+                .and_then(number_u64)
+            {
+                config.container_disk = number;
+            }
+            if let Some(flag) = field(section, "container_persistent").and_then(truthy) {
+                config.container_persistent = flag;
             }
         }
-        if let Some(Scalar::Integer(number)) = field(section, "timeout").and_then(scalar)
-            && number > 0
-        {
-            config.timeout = number as u64;
-        }
-        if let Some(Scalar::String(text)) = field(section, "cwd").and_then(scalar)
-            && !text.trim().is_empty()
-        {
-            config.cwd = text.trim().to_owned();
-        }
-        if let Some(Scalar::String(text)) = field(section, "home_mode").and_then(scalar)
-            && !text.trim().is_empty()
-        {
-            config.home_mode = text.trim().to_ascii_lowercase();
-        }
-        if let Some(Scalar::Integer(number)) = field(section, "lifetime_seconds").and_then(scalar)
-            && number > 0
-        {
-            config.lifetime_seconds = number as u64;
-        }
-        if let Some(flag) = field(section, "process_wait_auto_notify").and_then(truthy) {
-            config.process_wait_auto_notify = flag;
-        }
-        if let Some(flag) = field(section, "docker_mount_cwd_to_workspace").and_then(truthy) {
-            config.docker_mount_cwd_to_workspace = flag;
-        }
-        if let Some(node) = field(section, "client_env_passthrough")
-            && let Some(sequence) = node.as_sequence()
-        {
-            config.client_env_passthrough = sequence
-                .iter()
-                .filter_map(|item| match scalar(item) {
-                    Some(Scalar::String(text)) if !text.trim().is_empty() => {
-                        Some(text.trim().to_owned())
-                    }
-                    _ => None,
-                })
-                .collect();
+
+        if let Some(env) = env {
+            let get = |name: &str| env(name).filter(|value| !value.is_empty());
+            if !declared("backend")
+                && let Some(value) = get("TERMINAL_ENV")
+            {
+                config.backend = value.trim().to_owned();
+            }
+            if !declared("timeout")
+                && let Some(value) =
+                    get("TERMINAL_TIMEOUT").and_then(|v| v.trim().parse::<u64>().ok())
+                && value > 0
+            {
+                config.timeout = value;
+            }
+            if !declared("cwd")
+                && let Some(value) = get("TERMINAL_CWD")
+                && !value.trim().is_empty()
+            {
+                config.cwd = value.trim().to_owned();
+            }
+            if !declared("docker_image")
+                && let Some(value) = get("TERMINAL_DOCKER_IMAGE")
+                && !value.trim().is_empty()
+            {
+                config.docker_image = value.trim().to_owned();
+            }
+            if !declared("docker_image_pinned")
+                && let Some(value) = get("TERMINAL_DOCKER_IMAGE_PINNED")
+            {
+                config.docker_image_pinned = env_bool(&value, config.docker_image_pinned);
+            }
+            if !declared("docker_forward_env")
+                && let Some(value) = get("TERMINAL_DOCKER_FORWARD_ENV")
+                && let Ok(names) = serde_json::from_str::<Vec<String>>(&value)
+            {
+                config.docker_forward_env = names
+                    .into_iter()
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+                    .collect();
+            }
+            if !declared("docker_env")
+                && let Some(value) = get("TERMINAL_DOCKER_ENV")
+                && let Ok(map) =
+                    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&value)
+            {
+                config.docker_env = map
+                    .into_iter()
+                    .filter_map(|(key, value)| json_scalar(&value).map(|value| (key, value)))
+                    .collect();
+            }
+            if !declared("docker_volumes")
+                && let Some(value) = get("TERMINAL_DOCKER_VOLUMES")
+                && let Ok(items) = serde_json::from_str::<Vec<String>>(&value)
+            {
+                config.docker_volumes = items
+                    .into_iter()
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+                    .collect();
+            }
+            if !declared("docker_mount_cwd_to_workspace")
+                && let Some(value) = get("TERMINAL_DOCKER_MOUNT_CWD_TO_WORKSPACE")
+            {
+                config.docker_mount_cwd_to_workspace =
+                    env_bool(&value, config.docker_mount_cwd_to_workspace);
+            }
+            if !declared("docker_network")
+                && let Some(value) = get("TERMINAL_DOCKER_NETWORK")
+            {
+                config.docker_network = env_bool(&value, config.docker_network);
+            }
+            if !declared("docker_extra_args")
+                && let Some(value) = get("TERMINAL_DOCKER_EXTRA_ARGS")
+                && let Ok(items) = serde_json::from_str::<Vec<String>>(&value)
+            {
+                config.docker_extra_args = items;
+            }
+            if !declared("docker_shm_size")
+                && let Some(value) = get("TERMINAL_DOCKER_SHM_SIZE")
+            {
+                config.docker_shm_size = value.trim().to_owned();
+            }
+            if !declared("docker_run_as_host_user")
+                && let Some(value) = get("TERMINAL_DOCKER_RUN_AS_HOST_USER")
+            {
+                config.docker_run_as_host_user = env_bool(&value, config.docker_run_as_host_user);
+            }
+            if !declared("docker_snap_compat")
+                && let Some(value) = get("TERMINAL_DOCKER_SNAP_COMPAT")
+            {
+                config.docker_snap_compat = env_bool(&value, config.docker_snap_compat);
+            }
+            if !declared("docker_persist_across_processes")
+                && let Some(value) = get("TERMINAL_DOCKER_PERSIST_ACROSS_PROCESSES")
+            {
+                config.docker_persist_across_processes =
+                    env_bool(&value, config.docker_persist_across_processes);
+            }
+            if !declared("docker_shared_container_key")
+                && let Some(value) = get("TERMINAL_DOCKER_SHARED_CONTAINER_KEY")
+            {
+                config.docker_shared_container_key = value.trim().to_owned();
+            }
+            if !declared("docker_orphan_reaper")
+                && let Some(value) = get("TERMINAL_DOCKER_ORPHAN_REAPER")
+            {
+                config.docker_orphan_reaper = env_bool(&value, config.docker_orphan_reaper);
+            }
+            if !declared("container_cpu")
+                && let Some(value) =
+                    get("TERMINAL_CONTAINER_CPU").and_then(|v| v.trim().parse::<f64>().ok())
+                && value > 0.0
+            {
+                config.container_cpu = value;
+            }
+            if !declared("container_memory")
+                && let Some(value) =
+                    get("TERMINAL_CONTAINER_MEMORY").and_then(|v| v.trim().parse::<u64>().ok())
+                && value > 0
+            {
+                config.container_memory = value;
+            }
+            if !declared("container_disk")
+                && let Some(value) =
+                    get("TERMINAL_CONTAINER_DISK").and_then(|v| v.trim().parse::<u64>().ok())
+            {
+                config.container_disk = value;
+            }
+            if !declared("container_persistent")
+                && let Some(value) = get("TERMINAL_CONTAINER_PERSISTENT")
+            {
+                config.container_persistent = env_bool(&value, config.container_persistent);
+            }
         }
         Ok(config)
+    }
+}
+
+fn scalar_string(scalar: Scalar<'_>) -> Option<String> {
+    match scalar {
+        Scalar::String(text) => Some(text.into_owned()),
+        Scalar::Integer(number) => Some(number.to_string()),
+        Scalar::FloatingPoint(number) => Some(number.to_string()),
+        Scalar::Boolean(flag) => Some(if flag { "True" } else { "False" }.to_owned()),
+        Scalar::Null => None,
+    }
+}
+
+fn string_list(sequence: &[saphyr::Yaml<'_>]) -> Vec<String> {
+    sequence
+        .iter()
+        .filter_map(|item| match scalar(item) {
+            Some(Scalar::String(text)) if !text.trim().is_empty() => Some(text.trim().to_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn string_list_keep(sequence: &[saphyr::Yaml<'_>]) -> Vec<String> {
+    sequence
+        .iter()
+        .filter_map(|item| match scalar(item) {
+            Some(Scalar::String(text)) => Some(text.into_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn env_mapping(mapping: &saphyr::Mapping<'_>) -> BTreeMap<String, String> {
+    mapping
+        .iter()
+        .filter_map(|(key, value)| {
+            let Some(Scalar::String(key)) = scalar(key) else {
+                return None;
+            };
+            let value = scalar(value).and_then(scalar_string)?;
+            Some((key.into_owned(), value))
+        })
+        .collect()
+}
+
+fn number_f64(scalar: Scalar<'_>) -> Option<f64> {
+    match scalar {
+        Scalar::Integer(number) => Some(number as f64),
+        Scalar::FloatingPoint(number) => Some(number.into_inner()),
+        Scalar::String(text) => text.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn number_u64(scalar: Scalar<'_>) -> Option<u64> {
+    match scalar {
+        Scalar::Integer(number) if number >= 0 => Some(number as u64),
+        Scalar::FloatingPoint(number) if number.into_inner() >= 0.0 => {
+            Some(number.into_inner() as u64)
+        }
+        Scalar::String(text) => text.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn json_scalar(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Number(number) => Some(number.to_string()),
+        serde_json::Value::Bool(flag) => Some(if *flag { "True" } else { "False" }.to_owned()),
+        _ => None,
+    }
+}
+
+fn env_bool(value: &str, default: bool) -> bool {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => default,
     }
 }
 
@@ -171,6 +513,63 @@ mod tests {
     }
 
     #[test]
+    fn reads_docker_settings() {
+        let config = TerminalConfig::parse(
+            "terminal:\n  backend: docker\n  docker_image: custom/image:tag\n  docker_forward_env: [TOKEN, EMPTY]\n  docker_env:\n    FOO: bar\n    COUNT: 3\n    FLAG: true\n  docker_volumes:\n    - /tmp/a:/a\n  docker_network: false\n  docker_extra_args: ['--user', '1009:1009']\n  docker_shm_size: 256m\n  docker_run_as_host_user: yes\n  docker_snap_compat: true\n  docker_persist_across_processes: false\n  docker_shared_container_key: team/box\n  docker_orphan_reaper: false\n  docker_image_pinned: true\n  container_cpu: 2.5\n  container_memory: 2048\n  container_disk: 0\n  container_persistent: false\n",
+        )
+        .unwrap();
+        assert_eq!(config.backend, "docker");
+        assert_eq!(config.docker_image, "custom/image:tag");
+        assert_eq!(config.docker_forward_env, vec!["TOKEN", "EMPTY"]);
+        assert_eq!(
+            config.docker_env.get("FOO").map(String::as_str),
+            Some("bar")
+        );
+        assert_eq!(
+            config.docker_env.get("COUNT").map(String::as_str),
+            Some("3")
+        );
+        assert_eq!(
+            config.docker_env.get("FLAG").map(String::as_str),
+            Some("True")
+        );
+        assert_eq!(config.docker_volumes, vec!["/tmp/a:/a"]);
+        assert!(!config.docker_network);
+        assert_eq!(config.docker_extra_args, vec!["--user", "1009:1009"]);
+        assert_eq!(config.docker_shm_size, "256m");
+        assert!(config.docker_run_as_host_user);
+        assert!(config.docker_snap_compat);
+        assert!(!config.docker_persist_across_processes);
+        assert_eq!(config.docker_shared_container_key, "team/box");
+        assert!(!config.docker_orphan_reaper);
+        assert!(config.docker_image_pinned);
+        assert_eq!(config.container_cpu, 2.5);
+        assert_eq!(config.container_memory, 2048);
+        assert_eq!(config.container_disk, 0);
+        assert!(!config.container_persistent);
+    }
+
+    #[test]
+    fn env_backfills_omitted_keys_but_config_wins() {
+        let document = "terminal:\n  backend: docker\n  docker_image: from-config\n";
+        let env = |name: &str| match name {
+            "TERMINAL_ENV" => Some("ssh".to_owned()),
+            "TERMINAL_DOCKER_IMAGE" => Some("from-env".to_owned()),
+            "TERMINAL_DOCKER_NETWORK" => Some("false".to_owned()),
+            "TERMINAL_DOCKER_ENV" => Some("{\"A\":\"1\",\"B\":2}".to_owned()),
+            "TERMINAL_TIMEOUT" => Some("77".to_owned()),
+            _ => None,
+        };
+        let config = TerminalConfig::parse_with_env(document, env).unwrap();
+        assert_eq!(config.backend, "docker");
+        assert_eq!(config.docker_image, "from-config");
+        assert!(!config.docker_network);
+        assert_eq!(config.docker_env.get("A").map(String::as_str), Some("1"));
+        assert_eq!(config.docker_env.get("B").map(String::as_str), Some("2"));
+        assert_eq!(config.timeout, 77);
+    }
+
+    #[test]
     fn null_or_unknown_flags_keep_their_defaults() {
         let config = TerminalConfig::parse(
             "terminal:\n  process_wait_auto_notify: maybe\n  docker_mount_cwd_to_workspace:\n",
@@ -194,9 +593,28 @@ mod tests {
             schema.process_wait_auto_notify
         );
         assert_eq!(config.client_env_passthrough, schema.client_env_passthrough);
+        assert_eq!(config.docker_image, schema.docker_image);
+        assert_eq!(config.docker_forward_env, schema.docker_forward_env);
+        assert_eq!(config.docker_volumes, schema.docker_volumes);
         assert_eq!(
             config.docker_mount_cwd_to_workspace,
             schema.docker_mount_cwd_to_workspace
         );
+        assert_eq!(config.docker_network, schema.docker_network);
+        assert_eq!(config.docker_extra_args, schema.docker_extra_args);
+        assert_eq!(config.docker_shm_size, schema.docker_shm_size);
+        assert_eq!(
+            config.docker_run_as_host_user,
+            schema.docker_run_as_host_user
+        );
+        assert_eq!(config.docker_snap_compat, schema.docker_snap_compat);
+        assert_eq!(
+            config.docker_shared_container_key,
+            schema.docker_shared_container_key
+        );
+        assert_eq!(config.container_cpu as i64, schema.container_cpu);
+        assert_eq!(config.container_memory as i64, schema.container_memory);
+        assert_eq!(config.container_disk as i64, schema.container_disk);
+        assert_eq!(config.container_persistent, schema.container_persistent);
     }
 }
