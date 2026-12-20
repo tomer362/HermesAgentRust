@@ -738,7 +738,7 @@ fn auxiliary_compression_provider_reads_oauth_auth_state() {
 #[test]
 fn auxiliary_named_custom_provider_runs_key_cmd() {
     let (_, aux, _, _directory) = scripted_with_aux_state(
-        "auxiliary:\n  compression:\n    provider: box\n    model: box-model\ncustom_providers:\n  - name: box\n    base_url: '{AUX}'\n    key_cmd: \"printf aux-minted-token\"\n",
+        "auxiliary:\n  compression:\n    provider: box\n    model: box-model\ncustom_providers:\n  - name: box\n    base_url: '{AUX}'\n    key_cmd: \"echo aux-minted-token\"\n",
         "",
         None,
         vec![(200, completion("done", "stop"))],

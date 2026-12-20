@@ -374,7 +374,7 @@ mod tests {
     #[test]
     fn route_carries_key_cmd_extra_body_tls_and_session_affinity() {
         let config = hermes_config::model::ModelConfig::parse(
-            "providers:\n  box:\n    api: https://box.test/v1\n    api_key: stale-key\n    key_cmd: printf minted-token\n    extra_body: {user: proxy-user}\n    ssl_ca_cert: /tmp/missing-ca.pem\n    ssl_verify: false\n    session_affinity_header: x-litellm-session-id\n",
+            "providers:\n  box:\n    api: https://box.test/v1\n    api_key: stale-key\n    key_cmd: echo minted-token\n    extra_body: {user: proxy-user}\n    ssl_ca_cert: /tmp/missing-ca.pem\n    ssl_verify: false\n    session_affinity_header: x-litellm-session-id\n",
         )
         .unwrap();
         let entry = super::find(&config.custom_providers, "box").unwrap();
@@ -400,7 +400,7 @@ mod tests {
     #[test]
     fn explicit_route_key_beats_key_cmd_and_keeps_explicit_headers() {
         let config = hermes_config::model::ModelConfig::parse(
-            "providers:\n  box:\n    api: https://box.test/v1\n    key_cmd: printf minted-token\n    session_affinity_header: x-session\n    extra_headers: {x-session: pinned, x-team: blue}\n",
+            "providers:\n  box:\n    api: https://box.test/v1\n    key_cmd: echo minted-token\n    session_affinity_header: x-session\n    extra_headers: {x-session: pinned, x-team: blue}\n",
         )
         .unwrap();
         let entry = super::find(&config.custom_providers, "box").unwrap();

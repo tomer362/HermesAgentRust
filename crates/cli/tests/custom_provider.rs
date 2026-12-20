@@ -251,7 +251,7 @@ fn key_cmd_mints_the_bearer_and_beats_a_static_key() {
     std::fs::write(
         state.path().join("config.yaml"),
         format!(
-            "model:\n  provider: box\n  default: m\ncustom_providers:\n  - name: box\n    base_url: http://{address}/v1\n    api_key: stale-static-key\n    key_cmd: \"printf minted-token\"\n"
+            "model:\n  provider: box\n  default: m\ncustom_providers:\n  - name: box\n    base_url: http://{address}/v1\n    api_key: stale-static-key\n    key_cmd: \"echo minted-token\"\n"
         ),
     )
     .unwrap();

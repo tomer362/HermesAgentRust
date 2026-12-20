@@ -286,46 +286,76 @@ pub fn build_command_token_provider(
 mod tests {
     use super::*;
 
+    /// A command that prints `contents` verbatim on the current platform, paired with the
+    /// temporary directory that owns the payload file.
+    fn emitting(contents: &str) -> (tempfile::TempDir, String) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("payload.txt");
+        std::fs::write(&path, contents).unwrap();
+        let quoted = format!("\"{}\"", path.display());
+        let command = if cfg!(windows) {
+            format!("type {quoted}")
+        } else {
+            format!("cat {quoted}")
+        };
+        (directory, command)
+    }
+
     #[test]
     fn mints_bare_json_and_ttl_shapes() {
-        let source = CommandTokenSource::new("printf 'tok-abc'", "dbx");
-        assert_eq!(source.token().unwrap(), "tok-abc");
-        let source = CommandTokenSource::new(
-            "printf '{\"access_token\":\"tok-json\",\"expires_in\":3600}'",
-            "dbx",
+        let (_plain, plain) = emitting("tok-abc\n");
+        assert_eq!(
+            CommandTokenSource::new(plain, "dbx").token().unwrap(),
+            "tok-abc"
         );
-        assert_eq!(source.token().unwrap(), "tok-json");
+        let (_json, json) = emitting("{\"access_token\":\"tok-json\",\"expires_in\":3600}\n");
+        assert_eq!(
+            CommandTokenSource::new(json, "dbx").token().unwrap(),
+            "tok-json"
+        );
         let source = CommandTokenSource::new("echo tok-nl", "dbx");
         assert_eq!(source.token().unwrap(), "tok-nl");
     }
 
     #[test]
     fn rejects_bad_outputs_without_leaking_output_or_command() {
+        let (multiline_dir, multiline) = emitting("banner\ntok-real\n");
+        let (no_token_dir, no_token) = emitting("{\"nope\":1}\n");
+        let (empty_dir, empty) = emitting("");
         let cases = [
-            ("printf 'banner\\ntok-real'", "multiple lines"),
-            ("printf '{\"nope\":1}'", "access_token"),
-            ("true", "no output"),
-            ("exit 3", "exited 3"),
+            (multiline, "multiple lines"),
+            (no_token, "access_token"),
+            (empty, "no output"),
+            ("exit 3".to_owned(), "exited 3"),
         ];
         for (command, expected) in cases {
-            let error = CommandTokenSource::new(command, "dbx").token().unwrap_err();
-            assert!(error.0.contains(expected), "{command}: {error}");
-            assert!(!error.0.contains(command), "{error}");
-        }
-        let error =
-            CommandTokenSource::new("print-token --client-secret=SENTINEL-SECRET; exit 1", "dbx")
+            let error = CommandTokenSource::new(command.clone(), "dbx")
                 .token()
                 .unwrap_err();
+            assert!(error.0.contains(expected), "{command}: {error}");
+            assert!(!error.0.contains(&command), "{error}");
+        }
+        drop((multiline_dir, no_token_dir, empty_dir));
+        let failing = if cfg!(windows) {
+            "echo SENTINEL-SECRET & exit 1"
+        } else {
+            "printf 'SENTINEL-SECRET'; exit 1"
+        };
+        let error = CommandTokenSource::new(failing, "dbx").token().unwrap_err();
         assert!(!error.0.contains("SENTINEL-SECRET"));
+        assert!(!error.0.contains(failing));
         assert!(error.0.contains("dbx"));
     }
 
+    #[cfg(windows)]
+    const VARYING_TOKEN_COMMAND: &str = "echo tok-%RANDOM%";
+
+    #[cfg(not(windows))]
+    const VARYING_TOKEN_COMMAND: &str = "echo tok-$(date +%s%N)";
+
     #[test]
     fn caches_and_re_mints_after_expiry() {
-        let source = CommandTokenSource::new(
-            "printf '{\"access_token\":\"tok-%s\",\"expires_in\":3600}' \"$(date +%s%N)\"",
-            "dbx",
-        );
+        let source = CommandTokenSource::new(VARYING_TOKEN_COMMAND, "dbx");
         let first = source.token().unwrap();
         assert_eq!(source.token().unwrap(), first);
         source.force_expire();
@@ -336,26 +366,20 @@ mod tests {
     fn absolute_expiry_yields_a_ttl() {
         let deadline = (chrono::Utc::now() + chrono::TimeDelta::seconds(1800))
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let (_, ttl) = mint(
-            &format!("printf '%s' '{{\"access_token\":\"t\",\"expiresOn\":\"{deadline}\"}}'"),
-            "p",
-        )
-        .unwrap();
+        let (_dir, absolute) = emitting(&format!(
+            "{{\"access_token\":\"t\",\"expiresOn\":\"{deadline}\"}}"
+        ));
+        let (_, ttl) = mint(&absolute, "p").unwrap();
         assert!(
             ttl.is_some_and(|ttl| (1700.0..=1800.0).contains(&ttl)),
             "{ttl:?}"
         );
-        let (_, ttl) = mint(
-            "printf '%s' '{\"access_token\":\"t\",\"expires_in\":120,\"expiry\":\"bad\"}'",
-            "p",
-        )
-        .unwrap();
+        let (_dir, expires_in) =
+            emitting("{\"access_token\":\"t\",\"expires_in\":120,\"expiry\":\"bad\"}");
+        let (_, ttl) = mint(&expires_in, "p").unwrap();
         assert_eq!(ttl, Some(120.0));
-        let (_, ttl) = mint(
-            "printf '%s' '{\"access_token\":\"t\",\"expiry\":\"whenever\"}'",
-            "p",
-        )
-        .unwrap();
+        let (_dir, junk) = emitting("{\"access_token\":\"t\",\"expiry\":\"whenever\"}");
+        let (_, ttl) = mint(&junk, "p").unwrap();
         assert_eq!(ttl, None);
     }
 }
