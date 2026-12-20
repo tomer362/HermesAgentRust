@@ -158,6 +158,33 @@ fn dangerous_command_is_refused_without_a_prompt_and_approved_by_setting() {
 }
 
 #[test]
+fn sudo_stdin_and_user_deny_rules_block_terminal_calls() {
+    let fixture = Fixture::new("approvals:\n  deny:\n    - \"git push *\"\n");
+    let result = fixture.run(json!({"command": "sudo -S whoami"}));
+    assert_eq!(result["status"], "blocked", "{result}");
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("sudo password guessing via stdin"),
+        "{result}"
+    );
+    let result = fixture.run(json!({"command": "git push origin main"}));
+    assert_eq!(result["status"], "blocked", "{result}");
+    let message = result["error"].as_str().unwrap();
+    assert!(
+        message.contains("user-defined deny rule 'git push *'"),
+        "{message}"
+    );
+    // The executable projection folds paths and quotes on the terminal path too.
+    let result = fixture.run(json!({"command": "/usr/bin/git \"push\" origin"}));
+    assert_eq!(result["status"], "blocked", "{result}");
+    // An ordinary command still runs.
+    let result = fixture.run(json!({"command": "echo ok"}));
+    assert_eq!(result["exit_code"], 0, "{result}");
+}
+
+#[test]
 fn hardline_commands_are_never_run_even_with_approvals_off() {
     let fixture = Fixture::new("approvals: {mode: off}\n");
     let result = fixture.run(json!({"command": "rm -rf /"}));

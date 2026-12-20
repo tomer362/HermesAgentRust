@@ -166,6 +166,197 @@ fn sudo_stdin_guard_and_user_deny_rules_block_before_the_bypass() {
 }
 
 #[test]
+fn deny_projections_follow_eval_env_split_quotes_and_data_boundaries() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile = seed(
+        &state,
+        "approvals:\n  mode: off\n  deny:\n    - \"sudo\"\n    - \"sudo *\"\n",
+    );
+    std::fs::write(profile.join(".env"), "SUDO_PASSWORD=configured\n").unwrap();
+    let denied = [
+        vec!["eval", "'sudo -n id -u'"],
+        vec!["eval", "sudo -n id -u"],
+        vec!["eval", "--", "'sudo -n id -u'"],
+        vec!["bash", "-c", "\"eval 'sudo -n id -u'\""],
+        vec!["env", "-S", "'${SYNTHETIC} sudo -n id -u'"],
+        vec!["env", "-S", "'${SYNTHETIC}sudo -n id -u'"],
+        vec!["env", "-S", "'sudo -n id -u ${SYNTHETIC}'"],
+        vec!["env", "-S", "'${SYNTHETIC}'", "sudo", "-n", "id", "-u"],
+        vec!["env", "-S", "'A=${SYNTHETIC} ${OTHER} sudo -n id -u'"],
+        vec!["/usr/bin/sudo", "-n", "id", "-u"],
+        vec!["sudo", "-n", "id", "-u"],
+        vec!["true", "&&", "/usr/bin/sudo", "-n", "id", "-u"],
+        vec!["(", "/usr/bin/sudo", "-n", "id", "-u", ")"],
+        vec!["bash", "-lc", "'env -i /usr/bin/sudo -n id -u'"],
+    ];
+    for words in denied {
+        let mut args = vec!["approvals", "test", "--"];
+        args.extend(words.iter().copied());
+        let output = cli(&state, &args);
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "{words:?}: {}",
+            stdout(&output)
+        );
+        assert!(stdout(&output).contains("verdict : user-deny"), "{words:?}");
+    }
+    let allowed = [
+        vec!["echo", "\"sudo -n id -u\""],
+        vec!["printf", "'ok && sudo -n id -u'"],
+        vec!["command", "-v", "sudo"],
+        vec!["env", "-S", "'printf %s; sudo -n id'"],
+        vec!["env", "-S", "'echo sudo $V'"],
+        vec!["echo", "eval", "sudo", "-n", "id"],
+        vec!["eval", "'printf %s sudo'"],
+        vec!["env", "-S", "'printf %s \\${IGNORED} sudo'"],
+        vec!["env", "-S", "'true ${SYNTHETIC}; sudo -n id'"],
+        vec!["git", "log", "--grep='sudo -n id'"],
+        vec!["echo", "ok", "#", ";", "sudo", "-n", "id", "-u"],
+    ];
+    for words in allowed {
+        let mut args = vec!["approvals", "test", "--"];
+        args.extend(words.iter().copied());
+        let output = cli(&state, &args);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{words:?}: {}",
+            stdout(&output)
+        );
+        assert!(
+            stdout(&output).contains("verdict : allow"),
+            "{words:?}: {}",
+            stdout(&output)
+        );
+    }
+    // The executable projection dequotes the shell word, while data stays data.
+    let profile = state.join("profiles/coder");
+    std::fs::write(
+        profile.join("config.yaml"),
+        "approvals:\n  deny:\n    - \"git status\"\n    - \"/usr/bin/sudo -n id -u\"\n",
+    )
+    .unwrap();
+    for words in [
+        vec!["git", "\"status\""],
+        vec!["git", "'status'"],
+        vec!["git", "\\status"],
+        vec!["env", "git", "st\"\"atus"],
+    ] {
+        let mut args = vec!["approvals", "test", "--"];
+        args.extend(words.iter().copied());
+        let output = cli(&state, &args);
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "{words:?}: {}",
+            stdout(&output)
+        );
+    }
+    for words in [
+        vec!["git", "\"sta tus\""],
+        vec!["git", "log", "--grep='git status'"],
+        vec!["echo", "git status"],
+    ] {
+        let mut args = vec!["approvals", "test", "--"];
+        args.extend(words.iter().copied());
+        let output = cli(&state, &args);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{words:?}: {}",
+            stdout(&output)
+        );
+    }
+    // The path-specific projection keeps the executable path for a path rule and rejects a
+    // different directory.
+    let output = cli(
+        &state,
+        &["approvals", "test", "--", "/opt/bin/sudo", "-n", "id", "-u"],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+}
+
+#[test]
+fn deny_and_sudo_walks_refuse_unreadable_carrier_chains() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    seed(
+        &state,
+        "approvals:\n  mode: off\n  deny:\n    - \"sudo *\"\n",
+    );
+    let nine_evals = format!("{}sudo -n id -u", "eval ".repeat(9));
+    let output = cli(&state, &["approvals", "test", "--", &nine_evals]);
+    assert_eq!(output.status.code(), Some(3), "{}", stdout(&output));
+    assert!(stdout(&output).contains("command parser limit exceeded"));
+    let chain = format!("{}ls", "env -S '${SYNTHETIC}' ".repeat(60));
+    let output = cli(&state, &["approvals", "test", "--", &chain]);
+    assert_eq!(output.status.code(), Some(3), "{}", stdout(&output));
+    assert!(stdout(&output).contains("command parser limit exceeded"));
+    let env_nine = format!("env {}-S 'sudo -n id -u'", "-S '${SYNTHETIC}' ".repeat(9));
+    let output = cli(&state, &["approvals", "test", "--", &env_nine]);
+    assert_eq!(output.status.code(), Some(3), "{}", stdout(&output));
+    assert!(
+        stdout(&output).contains("command parser limit exceeded"),
+        "{}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn parser_budget_scan_incomplete_verdicts_follow_upstream() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    seed(&state, "{}\n");
+    let grep = r#"v=$(grep -o "[^\"]*" f)"#;
+    let grep_500 = vec![grep; 500].join("\n");
+    let output = cli(&state, &["approvals", "test", "--", &grep_500]);
+    assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
+    let text = stdout(&output);
+    assert!(text.contains("verdict : ask-approval"), "{text}");
+    assert!(text.contains("command too complex to scan fully"), "{text}");
+    assert!(
+        text.contains("hardline scan could not read the whole command"),
+        "{text}"
+    );
+
+    // A parser-limit refusal is a hardline deny.
+    let nested = format!("echo {}x{}", "$(".repeat(40), ")".repeat(40));
+    let output = cli(&state, &["approvals", "test", "--", &nested]);
+    assert_eq!(output.status.code(), Some(3), "{}", stdout(&output));
+    assert!(stdout(&output).contains("command parser limit exceeded"));
+
+    // Even padded, a hardline verb still refuses (linear fallback when the budget trips).
+    let padded = format!("{}\ntrue; reboot", vec![grep; 800].join("\n"));
+    let output = cli(&state, &["approvals", "test", "--", &padded]);
+    assert_eq!(output.status.code(), Some(3), "{}", stdout(&output));
+    assert!(
+        stdout(&output).contains("verdict : hardline-deny"),
+        "{}",
+        stdout(&output)
+    );
+
+    // Under yolo / mode=off an unread command refuses as scan-incomplete-deny.
+    let profile = state.join("profiles/coder");
+    std::fs::write(profile.join("config.yaml"), "approvals:\n  mode: off\n").unwrap();
+    let output = cli(&state, &["approvals", "test", "--", &grep_500]);
+    assert_eq!(output.status.code(), Some(3), "{}", stdout(&output));
+    let text = stdout(&output);
+    assert!(text.contains("verdict : scan-incomplete-deny"), "{text}");
+    assert!(text.contains("too complex to scan fully"), "{text}");
+
+    // An allowlist entry never pre-approves an unread command.
+    std::fs::write(
+        profile.join("config.yaml"),
+        "command_allowlist:\n  - \"*\"\n",
+    )
+    .unwrap();
+    let output = cli(&state, &["approvals", "test", "--", &grep_500]);
+    assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
+}
+
+#[test]
 fn the_pattern_key_is_printed_as_a_python_repr() {
     let temporary = TempDir::new().unwrap();
     let state = temporary.path().join("home");

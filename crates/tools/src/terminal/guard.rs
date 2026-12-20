@@ -4,9 +4,13 @@
 //! `DANGEROUS_PATTERNS`), adapted to the `regex` crate, which has no lookaround. Descriptions are
 //! upstream's pattern keys, so imported `command_allowlist` entries naming a key still match.
 
-use std::sync::LazyLock;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
 
 use regex::Regex;
+
+use super::allowlist::expand_ansi_c_quotes;
+use super::shell;
 
 const SSH: &str = r"(?:~|\$home|\$\{home\})/\.ssh(?:/|$)";
 const HERMES_HOME_DIR: &str = r#"(?:~/\.hermes/|(?:\$home|\$\{home\})/\.hermes/|(?:\$hermes_home|\$\{hermes_home\})/)(?:profiles/[^/\s"'`]+/)?"#;
@@ -606,7 +610,8 @@ fn split_segments(text: &str, quote_aware: bool) -> Vec<String> {
 
 /// Drop leading wrappers (`sudo`, `env A=b`, `nohup`, ...) and the directory of the command word.
 fn peel(segment: &str) -> String {
-    let mut rest = segment.trim_start();
+    let original = segment.trim_start();
+    let mut rest = original;
     loop {
         let word_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let word = &rest[..word_end];
@@ -634,7 +639,37 @@ fn peel(segment: &str) -> String {
         if !(wrapper || assignment) {
             break;
         }
-        rest = rest[word_end..].trim_start();
+        let after = rest[word_end..].trim_start();
+        if wrapper {
+            // Lookup/list modes name a program without running it (`command -v reboot`,
+            // `ionice -p 1 reboot`), and a multi-call binary with an option first runs no applet.
+            let flag_end = after.find(char::is_whitespace).unwrap_or(after.len());
+            let flag = &after[..flag_end];
+            if matches!(base, "busybox" | "toybox") && flag.starts_with('-') {
+                return original.to_owned();
+            }
+            if base == "command"
+                && flag.starts_with('-')
+                && !flag.starts_with("--")
+                && flag[1..].chars().any(|ch| ch == 'v' || ch == 'V')
+            {
+                return original.to_owned();
+            }
+            if matches!(base, "ionice" | "taskset" | "chrt")
+                && flag.starts_with('-')
+                && flag[1..].starts_with('p')
+            {
+                return original.to_owned();
+            }
+            if base == "sudo"
+                && flag.starts_with('-')
+                && !flag.starts_with("--")
+                && flag[1..].contains('l')
+            {
+                return original.to_owned();
+            }
+        }
+        rest = after;
         if wrapper {
             while rest.starts_with('-') {
                 let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
@@ -784,7 +819,8 @@ fn execution_findings(
     }
 }
 
-/// Every text the rules scan: the command, its normalized form, and nested shell payloads.
+/// Every text the rules scan: the command, its normalized form, and nested shell payloads plus the
+/// quote-aware command-position/carrier variants from `terminal::shell`.
 fn variants(command: &str) -> Vec<String> {
     let mut seen: Vec<String> = Vec::new();
     let mut queue = vec![(command.to_owned(), 0usize)];
@@ -802,6 +838,14 @@ fn variants(command: &str) -> Vec<String> {
                     queue.extend(payloads.into_iter().map(|payload| (payload, depth + 1)));
                 }
             }
+        }
+    }
+    for source in shell::detection_sources(command) {
+        if seen.len() >= 96 {
+            break;
+        }
+        if !seen.contains(&source) {
+            seen.push(source);
         }
     }
     seen
@@ -834,17 +878,132 @@ pub fn detection_variants(command: &str) -> Vec<String> {
     variants(command)
 }
 
-/// The unconditional blocklist, which not even `HERMES_YOLO_MODE` bypasses.
+/// The unconditional blocklist, which not even `HERMES_YOLO_MODE` bypasses. A command past the
+/// parser limit or one whose budgeted walk ran out fails closed: a linear fallback over every
+/// possible command start still refuses a hardline verb the budgeted scan never reached, marked
+/// with upstream's fallback suffix.
 pub fn hardline(command: &str) -> Option<String> {
-    scan(&HARDLINE, command).first().map(|d| (*d).to_owned())
+    if shell::command_parser_limit_exceeded(command) {
+        return Some(shell::PARSER_LIMIT_DESCRIPTION.to_owned());
+    }
+    if let Some(hit) = scan(&HARDLINE, command).first() {
+        return Some((*hit).to_owned());
+    }
+    if scan_incomplete(command)
+        && let Some(description) = hardline_fallback(command)
+    {
+        return Some(format!("{description}{FALLBACK_MATCH_SUFFIX}"));
+    }
+    None
 }
 
-/// Pattern keys of every dangerous finding, in detection order.
+fn hardline_fallback(command: &str) -> Option<String> {
+    static KEYWORDS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(?:if|then|else|elif|do|while|until)\b").expect("keywords")
+    });
+    let fallback_variant = |text: &str, unquote: bool| -> String {
+        let chars: Vec<char> = text.chars().collect();
+        let mut out = String::new();
+        let mut index = 0usize;
+        while index < chars.len() {
+            let ch = chars[index];
+            let separator = if unquote {
+                ";&|()`\n\r{}".contains(ch)
+            } else {
+                ";&|(){}`'\"\n\r".contains(ch)
+            } || (ch == '{'
+                && index.checked_sub(1).and_then(|i| chars.get(i)) != Some(&'$'));
+            if ch == '$' && chars.get(index + 1) == Some(&'(') {
+                out.push('\n');
+                index += 2;
+                continue;
+            }
+            if separator {
+                out.push('\n');
+            } else {
+                out.push(ch);
+            }
+            index += 1;
+        }
+        KEYWORDS.replace_all(&out, "\n").into_owned()
+    };
+    let mut texts = vec![
+        command.to_owned(),
+        expand_ansi_c_quotes(command),
+        shell::normalize_command_for_detection(command),
+    ];
+    texts.dedup();
+    for text in texts {
+        let lowered = text.to_lowercase();
+        let unquoted = lowered.replace(['\'', '"'], "");
+        for variant in [
+            lowered.clone(),
+            fallback_variant(&lowered, false),
+            unquoted.clone(),
+            fallback_variant(&unquoted, true),
+        ] {
+            // The fallback over-approximates by reading quoted prose as code, as upstream does.
+            if let Some(hit) = hardline_rules_match(&HARDLINE, &variant) {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
+fn hardline_rules_match(rules: &[Rule], lowered: &str) -> Option<String> {
+    let masked = mask_quoted(lowered);
+    let command_segments = segments(lowered);
+    for rule in rules {
+        let matched = match rule.scope {
+            Scope::Text => rule.pattern.is_match(lowered),
+            Scope::Masked => rule.pattern.is_match(&masked),
+            Scope::Command => command_segments
+                .iter()
+                .any(|segment| rule.pattern.is_match(segment)),
+        };
+        if matched {
+            return Some(rule.description.to_owned());
+        }
+    }
+    None
+}
+
+const FALLBACK_MATCH_SUFFIX: &str =
+    " (a quick re-read of a command too complex to scan fully; quoted text can match)";
+
+static SCAN_CACHE: LazyLock<Mutex<HashMap<String, bool>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Whether the budgeted detection walk could not read the whole command. Cached per command so
+/// repeated guard checks in one approval pass do not rescan it.
+pub fn scan_incomplete(command: &str) -> bool {
+    if let Ok(cache) = SCAN_CACHE.lock()
+        && let Some(result) = cache.get(command)
+    {
+        return *result;
+    }
+    let result = shell::scan_work_incomplete(command);
+    if let Ok(mut cache) = SCAN_CACHE.lock() {
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(command.to_owned(), result);
+    }
+    result
+}
+
+/// Pattern keys of every dangerous finding, in detection order. A command the budgeted walk could
+/// not finish keeps an ordinary finding and also carries the un-pre-approvable scan-incomplete key.
 pub fn dangerous(command: &str) -> Vec<String> {
     let mut hits: Vec<String> = scan(&DANGEROUS, command)
         .into_iter()
         .map(str::to_owned)
         .collect();
+    if shell::command_parser_limit_exceeded(command) {
+        hits.push(shell::PARSER_LIMIT_DESCRIPTION.to_owned());
+        return hits;
+    }
     for variant in variants(command) {
         let lowered = lower_preserving_flags(&variant);
         if let Some(found) = DELETE_FROM.find(&lowered) {
@@ -874,11 +1033,26 @@ pub fn dangerous(command: &str) -> Vec<String> {
             hits.push(finding);
         }
     }
+    if scan_incomplete(command) && !hits.iter().any(|hit| hit == SCAN_INCOMPLETE) {
+        hits.push(SCAN_INCOMPLETE.to_owned());
+    }
     hits
 }
 
 /// The key upstream never pre-approves: a scan that could not finish.
-const SCAN_INCOMPLETE: &str = "command too complex to scan fully; review before running";
+pub const SCAN_INCOMPLETE: &str = "command too complex to scan fully; review before running";
+
+/// The sudo-stdin floor: with no `SUDO_PASSWORD` configured, a command making sudo read its
+/// password from stdin is refused unconditionally. `Err` is upstream's parser-limit fail-closed.
+pub fn sudo_stdin(command: &str, sudo_password_configured: bool) -> Result<Option<String>, String> {
+    shell::sudo_stdin_guard(command, sudo_password_configured)
+}
+
+/// Additional executable projections for `approvals.deny` matching, plus any source the deny walk
+/// could not read through (which must refuse rather than report no rule matched).
+pub fn deny_projections(command: &str) -> (Vec<String>, Vec<String>) {
+    shell::deny_projection_variants(command)
+}
 
 /// Whether `key` (or a legacy spelling of it, upstream's `_approval_key_aliases`) is among the
 /// permanent rules (`_is_permanently_approved`).
@@ -923,9 +1097,13 @@ mod tests {
             "echo \"rm -rf /\"",
             "ls /etc",
             "echo reboot",
+            "cat <<'EOF'\nit's; true; \"reboot\"\nEOF",
+            "tee docs.md <<\"EOF\"\nls; \"shutdown\" -h now\nEOF",
         ] {
             assert!(hardline(command).is_none(), "{command}");
         }
+        // A shell consuming the heredoc runs its body, so it stays a hardline refusal.
+        assert!(hardline("bash <<'EOF'\nreboot\nEOF").is_some());
     }
 
     #[test]
@@ -952,6 +1130,71 @@ mod tests {
         assert!(dangerous("echo hello").is_empty());
         assert!(dangerous("ls -la && git status").is_empty());
         assert!(dangerous("grep -r foo .").is_empty());
+    }
+
+    #[test]
+    fn scan_incomplete_and_fallback_follow_upstream() {
+        let grep = r#"v=$(grep -o "[^\"]*" f)"#;
+        let grep_500 = vec![grep; 500].join("\n");
+        assert!(scan_incomplete(&grep_500));
+        assert_eq!(hardline(&grep_500), None);
+        assert_eq!(dangerous(&grep_500), vec![SCAN_INCOMPLETE.to_owned()]);
+        let padded = format!("{}\ntrue; reboot", vec![grep; 800].join("\n"));
+        assert!(hardline(&padded).is_some());
+        let quoted = format!("{}\necho \"shutdown complete\"", vec![grep; 800].join("\n"));
+        let reason = hardline(&quoted);
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("quoted text can match")),
+            "reason={reason:?} incomplete={}",
+            scan_incomplete(&quoted)
+        );
+        let nested = format!("echo {}x{}", "$(".repeat(40), ")".repeat(40));
+        assert_eq!(
+            hardline(&nested).as_deref(),
+            Some(shell::PARSER_LIMIT_DESCRIPTION)
+        );
+        for command in [
+            "nice reboot",
+            "su -c 'reboot'",
+            "env -S 'nice reboot'",
+            "sh -c 'sudo reboot'",
+            "xargs reboot",
+            "busybox \"reboot\"",
+            "n\\ice reboot",
+            "X=1 nice reboot",
+        ] {
+            assert!(hardline(command).is_some(), "{command}");
+        }
+        for command in [
+            "su -c 'echo reboot'",
+            "command -v reboot",
+            "ionice -p 1 reboot",
+            "busybox --help reboot",
+            "git commit -m \"x; reboot\"",
+        ] {
+            assert!(
+                hardline(command).is_none(),
+                "{command}: {:?}",
+                hardline(command)
+            );
+        }
+        let (variants, capped) = shell::deny_projection_variants("eval 'sudo -n id -u'");
+        assert!(capped.is_empty());
+        assert!(
+            variants
+                .iter()
+                .any(|variant| variant.trim() == "sudo -n id -u"),
+            "{variants:?}"
+        );
+        let (variants, capped) =
+            shell::deny_projection_variants("env -S '${SYNTHETIC} sudo -n id -u'");
+        assert!(capped.is_empty());
+        assert!(
+            variants.iter().any(|variant| variant.contains("sudo")),
+            "{variants:?}"
+        );
     }
 
     #[test]

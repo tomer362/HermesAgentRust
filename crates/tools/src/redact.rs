@@ -6,7 +6,9 @@ use regex::Regex;
 mod provider_tokens;
 mod text;
 
-pub use text::{redact_file_text, redact_sensitive_text};
+pub use text::{
+    is_secret_field_name, redact_file_text, redact_sensitive_text, redact_sensitive_text_options,
+};
 
 pub const PRIVATE_KEY_MARKER: &str = "[REDACTED PRIVATE KEY]";
 

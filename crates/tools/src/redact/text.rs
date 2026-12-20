@@ -690,6 +690,24 @@ fn redact_netrc_line(prefix: &str, body: &str, mask: &Masker) -> String {
     format!("{prefix}{out}{}", &body[position..])
 }
 
+/// Whether an INI `[section]` header precedes the byte offset (AWS `credential_process` exemption).
+fn has_ini_section_before(text: &str, offset: usize) -> bool {
+    let prefix = &text[..offset];
+    let Some(line) = prefix.lines().rev().find(|line| !line.trim().is_empty()) else {
+        return false;
+    };
+    let trimmed = line.trim();
+    if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+        return false;
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    inner
+        .chars()
+        .next()
+        .is_some_and(|ch| !ch.is_whitespace() && ch != '[' && ch != ']')
+        && !inner.chars().any(|ch| ch == '[' || ch == ']' || ch == '\r')
+}
+
 fn redact_credential_store(text: &str, mask: &Masker) -> String {
     let mut text = INI_ASSIGN
         .replace_all(text, |c: &Captures<'_>| {
@@ -700,6 +718,11 @@ fn redact_credential_store(text: &str, mask: &Masker) -> String {
                 return whole.to_owned();
             }
             let bare_key = local_key(key);
+            if bare_key.eq_ignore_ascii_case("credential_process")
+                && has_ini_section_before(text, c.get(0).expect("match").start())
+            {
+                return whole.to_owned();
+            }
             if !should_redact(bare_key, value, true) {
                 return whole.to_owned();
             }
@@ -710,10 +733,18 @@ fn redact_credential_store(text: &str, mask: &Masker) -> String {
     text = NPM_AUTH
         .replace_all(&text, |c: &Captures<'_>| {
             let value = &c[2];
-            if value.starts_with("${") || value.starts_with("«redacted") || value == "***" {
+            let trimmed = value.trim_matches(['"', '\'']);
+            let reference = trimmed.starts_with("${")
+                && (trimmed.ends_with('}'))
+                && !trimmed.chars().any(char::is_whitespace);
+            if value.starts_with("${")
+                || reference
+                || value.starts_with("«redacted")
+                || value == "***"
+            {
                 return c[0].to_owned();
             }
-            format!("{}{}", &c[1], mask(value.trim_matches(['"', '\''])))
+            format!("{}{}", &c[1], mask(trimmed))
         })
         .into_owned();
     text = PGPASS_LINE
@@ -953,17 +984,773 @@ fn redact_kv_connection_strings(text: &str) -> String {
     text.split_inclusive('\n').map(redact_kv_line).collect()
 }
 
+// ---- private-key formats (PEM/partial, PGP, PuTTY, base64 PEM) ----
+
+static PRIVATE_KEY_ARMOR: LazyLock<Regex> =
+    LazyLock::new(|| re(r"-----(BEGIN|END)[A-Z ]*PRIVATE KEY-----"));
+static PGP_PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?s)-----BEGIN PGP PRIVATE KEY BLOCK-----.*?-----END PGP PRIVATE KEY BLOCK-----")
+});
+static B64_PEM: LazyLock<Regex> = LazyLock::new(|| re(r"LS0tLS1CRUdJTi[A-Za-z0-9+/=]{60,}"));
+static PUTTY_PRIVATE_LINES: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"(?m)(Private-Lines:[ \t]*[0-9]+[ \t]*(?P<eol>\r?\n|\\r\\n|\\n))(?:[ \t]*(?:[0-9]+(?:[|:]|\t)[ \t]*)?[A-Za-z0-9+/=]{16,}[ \t]*(?:\r?\n|\\r\\n|\\n)?)+",
+    )
+});
+static PEM_TRAILER: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^[ \t]*(?:[A-Za-z0-9+/]{1,15}={0,2}|==?)[ \t]*$"));
+
+fn is_b64_pem_key(blob: &str) -> bool {
+    // Decode enough of the base64 prefix to recognise `-----BEGIN ... PRIVATE KEY`.
+    let table = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut decoded = Vec::new();
+    let mut buffer = 0u32;
+    let mut bits = 0u32;
+    for byte in blob.bytes() {
+        if byte == b'=' {
+            break;
+        }
+        let Some(value) = table(byte) else {
+            return false;
+        };
+        buffer = (buffer << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            decoded.push(((buffer >> bits) & 0xff) as u8);
+            if decoded.len() >= 64 {
+                break;
+            }
+        }
+    }
+    decoded.starts_with(b"-----BEGIN") && decoded.windows(11).any(|w| w == b"PRIVATE KEY")
+}
+
+fn redact_partial_private_keys(text: &str) -> String {
+    let mut lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
+    let mut drop = std::collections::HashSet::new();
+    let body_line = |line: &str| -> bool {
+        let trimmed = line.trim();
+        if trimmed.len() < 16
+            || !trimmed
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '/' | '='))
+        {
+            return false;
+        }
+        // A pure-hex line is a digest in docs, not key material.
+        !trimmed.chars().all(|ch| ch.is_ascii_hexdigit())
+    };
+    for index in 0..lines.len() {
+        let Some(armor) = PRIVATE_KEY_ARMOR.captures(&lines[index]) else {
+            continue;
+        };
+        let forward = &armor[1] == "BEGIN";
+        let step: i32 = if forward { 1 } else { -1 };
+        let mut cursor = index as i32 + step;
+        if !forward
+            && cursor > 0
+            && PEM_TRAILER.is_match(lines[cursor as usize].trim_end_matches('\r'))
+            && body_line(lines[(cursor - 1) as usize].trim_end_matches('\r'))
+        {
+            drop.insert(cursor as usize);
+            cursor -= 1;
+        }
+        while cursor >= 0
+            && (cursor as usize) < lines.len()
+            && !drop.contains(&(cursor as usize))
+            && body_line(lines[cursor as usize].trim_end_matches('\r'))
+        {
+            drop.insert(cursor as usize);
+            cursor += step;
+        }
+        if forward
+            && cursor > index as i32 + 1
+            && (cursor as usize) < lines.len()
+            && PEM_TRAILER.is_match(lines[cursor as usize].trim_end_matches('\r'))
+            && lines[cursor as usize].trim_end().ends_with('=')
+        {
+            drop.insert(cursor as usize);
+        }
+        if cursor != index as i32 + step {
+            lines[index] = super::PRIVATE_KEY_MARKER.to_owned();
+        }
+    }
+    if drop.is_empty() {
+        return text.to_owned();
+    }
+    lines
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| !drop.contains(index))
+        .map(|(_, line)| line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn redact_private_keys(text: &str) -> String {
+    let mut text = text.to_owned();
+    if text.contains("-----BEGIN") && text.contains("-----END") {
+        text = PRIVATE_KEY
+            .replace_all(&text, super::PRIVATE_KEY_MARKER)
+            .into_owned();
+    }
+    if text.contains("PRIVATE KEY-----") {
+        text = redact_partial_private_keys(&text);
+    }
+    if text.contains("LS0tLS1CRUdJTi") {
+        text = B64_PEM
+            .replace_all(&text, |c: &Captures<'_>| {
+                if is_b64_pem_key(c.get(0).map_or("", |m| m.as_str())) {
+                    super::PRIVATE_KEY_MARKER.to_owned()
+                } else {
+                    c[0].to_owned()
+                }
+            })
+            .into_owned();
+    }
+    if text.contains("END PGP PRIVATE KEY BLOCK") {
+        text = PGP_PRIVATE_KEY
+            .replace_all(&text, super::PRIVATE_KEY_MARKER)
+            .into_owned();
+    }
+    if text.contains("Private-Lines:") {
+        text = PUTTY_PRIVATE_LINES
+            .replace_all(&text, |c: &Captures<'_>| {
+                format!("{}{}{}", &c[1], super::PRIVATE_KEY_MARKER, &c["eol"])
+            })
+            .into_owned();
+    }
+    if text.contains("AGE-SECRET-KEY-1") {
+        text = AGE_KEY
+            .replace_all(&text, super::PRIVATE_KEY_MARKER)
+            .into_owned();
+    }
+    text
+}
+
+// ---- Python mapping repr fields ----
+
+const PYTHON_REPR_SECRET_KEYS: &[&str] = &[
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "auth_token",
+    "token",
+    "api_key",
+    "apikey",
+    "client_secret",
+    "secret",
+    "password",
+    "passwd",
+    "private_key",
+    "credential",
+    "credentials",
+    "authorization",
+    "bearer",
+    "secret_value",
+    "raw_secret",
+    "secret_input",
+    "key_material",
+];
+const PYTHON_REPR_CREDENTIAL_SUFFIXES: &[&str] = &[
+    "apikey",
+    "api_key",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "credential",
+    "credentials",
+];
+const KEY_SECRET_QUALIFIERS: &[&str] = &[
+    "secret",
+    "private",
+    "signing",
+    "encryption",
+    "encrypt",
+    "master",
+    "hmac",
+    "symmetric",
+    "access",
+];
+static PYTHON_REPR_FIELD: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r#"'(?P<key>[A-Za-z_][A-Za-z0-9_]*)'(?P<sep>\s*:\s*)(?:(?P<single_prefix>[bB]?)'(?P<single_value>(?:\\.|[^'\\])+)'|(?P<double_prefix>[bB]?)"(?P<double_value>(?:\\.|[^"\\])+)")"#,
+    )
+});
+static JSON_KEY_NAMES_FULL: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"(?i)^(?:api[ _.\-]?key|apikey|token|secret|passwd|password|credential|credentials|auth|authorization|private_?key|access_?key|client_?secret|bearer|session_?token|refresh_?token|id_?token|key_?material)$",
+    )
+});
+static IDENTIFIER_PATH: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$"));
+
+fn key_name_words(key: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut previous_lower = false;
+    for ch in key.chars() {
+        if !ch.is_ascii_alphanumeric() {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+            previous_lower = false;
+            continue;
+        }
+        if ch.is_ascii_uppercase() && previous_lower && !current.is_empty() {
+            words.push(std::mem::take(&mut current));
+        }
+        previous_lower = ch.is_ascii_lowercase();
+        current.push(ch.to_ascii_lowercase());
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+/// Upstream `_is_python_repr_secret_key` / `is_secret_field_name`.
+pub fn is_secret_field_name(key: &str) -> bool {
+    let folded = key.to_lowercase();
+    if PYTHON_REPR_SECRET_KEYS.contains(&folded.as_str()) {
+        return true;
+    }
+    if key
+        .chars()
+        .filter(|ch| ch.is_alphabetic())
+        .all(|ch| ch.is_uppercase())
+        && !key.chars().any(|ch| ch.is_lowercase())
+        && [
+            "_API_KEY",
+            "_TOKEN",
+            "_SECRET",
+            "_PASSWORD",
+            "_PASSWD",
+            "_CREDENTIAL",
+            "_CREDENTIALS",
+        ]
+        .iter()
+        .any(|suffix| key.ends_with(suffix))
+    {
+        return true;
+    }
+    if PYTHON_REPR_CREDENTIAL_SUFFIXES
+        .iter()
+        .any(|suffix| folded.ends_with(suffix))
+    {
+        return true;
+    }
+    let words = key_name_words(key);
+    words.len() >= 2
+        && words.last().is_some_and(|word| word == "key")
+        && words[..words.len() - 1]
+            .iter()
+            .any(|word| KEY_SECRET_QUALIFIERS.contains(&word.as_str()))
+}
+
+fn redact_python_repr_fields(text: &str) -> String {
+    PYTHON_REPR_FIELD
+        .replace_all(text, |c: &Captures<'_>| {
+            let key = &c["key"];
+            if !is_secret_field_name(key) {
+                return c[0].to_owned();
+            }
+            let (prefix, quote, value) = if let Some(value) = c.name("single_value") {
+                (
+                    c.name("single_prefix").map_or("", |m| m.as_str()),
+                    '\'',
+                    value.as_str(),
+                )
+            } else {
+                (
+                    c.name("double_prefix").map_or("", |m| m.as_str()),
+                    '"',
+                    c.name("double_value").map_or("", |m| m.as_str()),
+                )
+            };
+            if ENV_LOOKUP.is_match(value)
+                || value.contains("***")
+                || value.starts_with("«redacted:")
+            {
+                return c[0].to_owned();
+            }
+            format!("'{key}'{}{prefix}{quote}***{quote}", &c["sep"])
+        })
+        .into_owned()
+}
+
+// ---- spaced key = value config assignments ----
+
+fn looks_opaque_credential(value: &str) -> bool {
+    let len = value.chars().count();
+    if len >= 16 && value.chars().all(|c| c.is_ascii_hexdigit()) {
+        return true;
+    }
+    if len >= 20
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_./+=-".contains(c))
+    {
+        return true;
+    }
+    if len < 12 {
+        return false;
+    }
+    let classes = [
+        value.chars().any(|c| c.is_ascii_lowercase()),
+        value.chars().any(|c| c.is_ascii_uppercase()),
+        value.chars().any(|c| c.is_ascii_digit()),
+    ];
+    classes.iter().filter(|present| **present).count() >= 2
+}
+
+fn key_names_secret(name: &str, dotted: bool) -> bool {
+    let lower = name.to_lowercase();
+    let keyword = [
+        "api key",
+        "apikey",
+        "api_key",
+        "api.key",
+        "api-key",
+        "token",
+        "secret",
+        "passwd",
+        "password",
+        "credential",
+        "auth",
+    ];
+    if !dotted {
+        let seps: Vec<usize> = name
+            .char_indices()
+            .filter(|(_, ch)| *ch == '.' || *ch == ' ')
+            .map(|(index, _)| index)
+            .collect();
+        if !seps.is_empty() {
+            if seps.len() > 1 {
+                return false;
+            }
+            let index = seps[0];
+            let before: String = name[..index]
+                .chars()
+                .rev()
+                .take(3)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            let after: String = name[index + 1..].chars().take(3).collect();
+            if before.to_lowercase() != "api" || after.to_lowercase() != "key" {
+                return false;
+            }
+        }
+        return keyword.iter().any(|word| lower.contains(word));
+    }
+    let first_dot = name.find('.');
+    let last_dot = name[..name.len().saturating_sub(1)].rfind('.');
+    let after_first = first_dot.is_some_and(|dot| {
+        dot > 0
+            && keyword
+                .iter()
+                .any(|word| name[dot + 1..].to_lowercase().contains(word))
+    });
+    let before_last = last_dot.is_some_and(|dot| {
+        dot > 0
+            && keyword
+                .iter()
+                .any(|word| name[..dot].to_lowercase().contains(word))
+    });
+    after_first || before_last
+}
+
+fn is_code_expression(key: &str, value: &str) -> bool {
+    let folded = value.to_lowercase();
+    if value.contains(['(', '[', '{'])
+        || value.ends_with(';')
+        || matches!(
+            folded.as_str(),
+            "none" | "null" | "true" | "false" | "nil" | "undefined"
+        )
+    {
+        return true;
+    }
+    let last_key: String = key
+        .rsplit(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '-' || ch == '$'))
+        .next()
+        .unwrap_or(key)
+        .to_lowercase();
+    if folded == last_key {
+        return true;
+    }
+    if !looks_opaque_credential(value) {
+        return true;
+    }
+    IDENTIFIER_PATH.is_match(value)
+        && (value.contains('.') || !value.chars().any(|ch| ch.is_ascii_digit()))
+}
+
+fn quoted_value_is_secret(key: &str, value: &str) -> bool {
+    let name = key
+        .rsplit(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '-'))
+        .next()
+        .unwrap_or(key)
+        .replace('-', "_");
+    if value.to_lowercase() == name.to_lowercase() {
+        return false;
+    }
+    is_secret_field_name(&name)
+        || (!value.chars().any(char::is_whitespace) && looks_opaque_credential(value))
+}
+
+fn redact_spaced_cfg_assignments(text: &str, mask: &Masker) -> String {
+    if !text.contains(" =")
+        && !text.contains("= ")
+        && !text.contains("=\t")
+        && !text.contains("\t=")
+    {
+        return text.to_owned();
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for raw_line in text.split_inclusive('\n') {
+        let (line, ending) = if let Some(stripped) = raw_line.strip_suffix("\r\n") {
+            (stripped, "\r\n")
+        } else if let Some(stripped) = raw_line.strip_suffix('\n') {
+            (stripped, "\n")
+        } else {
+            (raw_line, "")
+        };
+        lines.push(redact_spaced_line(line, mask) + ending);
+    }
+    lines.concat()
+}
+
+fn redact_spaced_line(line: &str, mask: &Masker) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut equals_positions = Vec::new();
+    for (index, ch) in chars.iter().enumerate() {
+        if *ch != '=' {
+            continue;
+        }
+        let next = chars.get(index + 1).copied();
+        if matches!(next, Some('=' | '>' | '~')) {
+            continue;
+        }
+        let spaced_before = index > 0 && matches!(chars[index - 1], ' ' | '\t');
+        let spaced_after = next.is_some_and(|ch| ch == ' ' || ch == '\t');
+        if spaced_before || spaced_after {
+            equals_positions.push(index);
+        }
+    }
+    if equals_positions.is_empty() {
+        return line.to_owned();
+    }
+    // Process the right-most assignment on the line so earlier spans stay valid.
+    for eq in equals_positions.into_iter().rev() {
+        let prefix: String = chars[..eq].iter().collect();
+        let trimmed = prefix.trim_end_matches([' ', '\t']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (_key_lead, name, dotted) = match find_spaced_key(trimmed) {
+            Some(found) => found,
+            None => continue,
+        };
+        if !key_names_secret(&name, dotted) {
+            continue;
+        }
+        let value_start = {
+            let mut index = eq + 1;
+            while chars.get(index).is_some_and(|ch| *ch == ' ' || *ch == '\t') {
+                index += 1;
+            }
+            index
+        };
+        let rest: String = chars[value_start..].iter().collect();
+        let (value, quoted, value_end_in_rest) = if rest.starts_with('"') || rest.starts_with('\'')
+        {
+            let quote = rest.chars().next().expect("quote");
+            let mut end = None;
+            let inner: Vec<char> = rest.chars().collect();
+            let mut index = 1usize;
+            while index < inner.len() {
+                if inner[index] == '\\' && index + 1 < inner.len() {
+                    index += 2;
+                    continue;
+                }
+                if inner[index] == quote {
+                    end = Some(index);
+                    break;
+                }
+                index += 1;
+            }
+            let Some(end) = end else {
+                continue;
+            };
+            let tail: String = inner[end + 1..].iter().collect();
+            let tail_trim = tail.trim_start_matches([' ', '\t']);
+            let valid_tail = tail_trim.is_empty()
+                || tail_trim.starts_with('#')
+                || tail_trim.starts_with(';')
+                || tail_trim.starts_with(',')
+                || tail_trim.starts_with("//");
+            if !valid_tail {
+                continue;
+            }
+            let value: String = inner[1..end].iter().collect();
+            (value, true, end + 1)
+        } else {
+            let token_len = rest
+                .char_indices()
+                .find(|(_, ch)| ch.is_whitespace() || *ch == '\'' || *ch == '"')
+                .map_or(rest.len(), |(index, _)| index);
+            let token = &rest[..token_len];
+            if token.is_empty() {
+                continue;
+            }
+            let tail = rest[token_len..].trim_start_matches([' ', '\t']);
+            if !(tail.is_empty() || tail.starts_with('#') || tail.starts_with(';')) {
+                continue;
+            }
+            (token.to_owned(), false, token_len)
+        };
+        let valid = if quoted {
+            !value.is_empty() && quoted_value_is_secret(&name, &value)
+        } else {
+            !is_code_expression(&name, &value)
+        } && should_redact(&name, &value, true);
+        if !valid {
+            continue;
+        }
+        let mut output: String = chars[..value_start].iter().collect();
+        output.push_str(&mask(&value));
+        let consumed_chars = value_end_in_rest;
+        let tail_start = value_start + consumed_chars;
+        output.extend(chars[tail_start.min(chars.len())..].iter());
+        return output;
+    }
+    line.to_owned()
+}
+
+/// Return `(leading text including the key token, key name, is_dotted)` when *trimmed* ends with
+/// a spaced-config key.
+fn find_spaced_key(trimmed: &str) -> Option<(String, String, bool)> {
+    // Anchored (line start, optional line-number gutter and `export`).
+    let bytes = trimmed.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() && (bytes[index] == b' ' || bytes[index] == b'\t') {
+        index += 1;
+    }
+    let gutter_start = index;
+    let mut digits_end = index;
+    while digits_end < bytes.len() && bytes[digits_end].is_ascii_digit() {
+        digits_end += 1;
+    }
+    if digits_end > gutter_start
+        && digits_end < bytes.len()
+        && matches!(bytes[digits_end], b'|' | b':' | b'-' | b'\t')
+    {
+        index = digits_end + 1;
+        while index < bytes.len() && (bytes[index] == b' ' || bytes[index] == b'\t') {
+            index += 1;
+        }
+    }
+    if trimmed[index..].starts_with("export") {
+        let after = index + 6;
+        if trimmed[after..].starts_with([' ', '\t']) {
+            index = after;
+            while index < bytes.len() && (bytes[index] == b' ' || bytes[index] == b'\t') {
+                index += 1;
+            }
+        }
+    }
+    let candidate = &trimmed[index..];
+    let candidate_lower = candidate.to_lowercase();
+    let anchored_chars_ok = candidate
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ' '));
+    let spaced_api_key = candidate_lower.contains("api key")
+        && candidate_lower.matches(' ').count() == candidate_lower.matches("api key").count();
+    if !candidate.is_empty() && anchored_chars_ok && (!candidate.contains(' ') || spaced_api_key) {
+        let dotted = candidate.contains('.');
+        return Some((trimmed.to_owned(), candidate.to_owned(), dotted));
+    }
+    // Dotted key after a boundary (`api db.password`): take the trailing dotted token.
+    let token_start = trimmed
+        .char_indices()
+        .rev()
+        .take_while(|(_, ch)| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+        .last()
+        .map_or(trimmed.len(), |(index, _)| index);
+    let token = &trimmed[token_start..];
+    if token.contains('.') && !token.starts_with('.') && !token.ends_with('.') {
+        let lead = &trimmed[..token_start];
+        if lead.is_empty()
+            || lead.chars().last().is_some_and(|ch| {
+                !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-' && ch != '.'
+            })
+        {
+            return Some((trimmed.to_owned(), token.to_owned(), true));
+        }
+    }
+    None
+}
+
+// ---- strict URL credentials and form bodies ----
+
+const SENSITIVE_QUERY_PARAMS: &[&str] = &[
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "token",
+    "api_key",
+    "apikey",
+    "client_secret",
+    "password",
+    "auth",
+    "jwt",
+    "session",
+    "secret",
+    "key",
+    "code",
+    "signature",
+    "x-amz-signature",
+    "x-goog-signature",
+    "sig",
+    "usertoken",
+];
+static STRICT_URL_PARAM: LazyLock<Regex> = LazyLock::new(|| {
+    re(r#"([?#&;])([A-Za-z0-9_.~+%\-]+)=([^#&;\s"'<>]*(?:'[A-Za-z0-9_~+%\-][^#&;\s"'<>]*)*)"#)
+});
+static STRICT_URL_USERINFO: LazyLock<Regex> = LazyLock::new(|| re(r#"//[^/\s?#@"]+@"#));
+static FORM_BODY: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"^[A-Za-z_][A-Za-z0-9_.-]*=[^&\s]*(?:&[A-Za-z_][A-Za-z0-9_.-]*=[^&\s]*)+$")
+});
+
+fn percent_decode_once(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let high = (bytes[index + 1] as char).to_digit(16);
+            let low = (bytes[index + 2] as char).to_digit(16);
+            if let (Some(high), Some(low)) = (high, low) {
+                out.push((high * 16 + low) as u8);
+                index += 3;
+                continue;
+            }
+        }
+        if bytes[index] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[index]);
+        }
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_sensitive_url_param(name: &str) -> bool {
+    let mut decoded = name.to_owned();
+    for _ in 0..3 {
+        let next = percent_decode_once(&decoded);
+        if next == decoded {
+            break;
+        }
+        decoded = next;
+    }
+    let folded = decoded.to_lowercase();
+    if SENSITIVE_QUERY_PARAMS.contains(&folded.as_str()) {
+        return true;
+    }
+    let normalized = decoded.replace('-', "_");
+    if JSON_KEY_NAMES_FULL.is_match(&normalized) {
+        return true;
+    }
+    let base = normalized
+        .trim_end_matches("Value")
+        .trim_end_matches("_value")
+        .trim_end_matches("_VALUE");
+    is_secret_field_name(base)
+}
+
+fn redact_strict_url_credentials(text: &str) -> String {
+    let text = STRICT_URL_PARAM
+        .replace_all(text, |c: &Captures<'_>| {
+            if is_sensitive_url_param(&c[2]) {
+                format!("{}{}=***", &c[1], &c[2])
+            } else {
+                c[0].to_owned()
+            }
+        })
+        .into_owned();
+    STRICT_URL_USERINFO
+        .replace_all(&text, "//***:***@")
+        .into_owned()
+}
+
+fn redact_form_body(text: &str) -> String {
+    let trimmed = text.trim();
+    if text.is_empty() || text.contains('\n') || !text.contains('&') || !FORM_BODY.is_match(trimmed)
+    {
+        return text.to_owned();
+    }
+    trimmed
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((key, _)) if SENSITIVE_QUERY_PARAMS.contains(&key.to_lowercase().as_str()) => {
+                format!("{key}=***")
+            }
+            _ => pair.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
 /// Redact credential-shaped text. `force` mirrors upstream's `force=True` (the safety-boundary
 /// mode): it additionally masks scheme-less `//user:password@host` network paths.
 pub fn redact_sensitive_text(text: &str, force: bool) -> String {
-    redact_impl(text, force, false, false, false)
+    redact_impl(text, force, false, false, false, false, false)
+}
+
+/// Redact with upstream's full option surface: `code_file` preserves source fixtures,
+/// `file_read` uses non-reusable markers, `secret_file` re-enables assignment passes on a
+/// classified secret-bearing source, and `redact_url_credentials` opts into strict URL masking.
+#[allow(clippy::too_many_arguments)]
+pub fn redact_sensitive_text_options(
+    text: &str,
+    force: bool,
+    code_file: bool,
+    file_read: bool,
+    secret_file: bool,
+    strict_url_credentials: bool,
+) -> String {
+    redact_impl(
+        text,
+        force,
+        code_file,
+        file_read,
+        secret_file,
+        strict_url_credentials,
+        false,
+    )
 }
 
 /// Redact file content returned to the agent (`file_read=True`): prefix-matched
 /// credentials become a non-reusable sentinel and source/config assignments are
 /// left alone unless the source is classified as secret-bearing.
 pub fn redact_file_text(text: &str, secret_file: bool) -> String {
-    redact_impl(text, false, false, true, secret_file)
+    redact_impl(text, false, false, true, secret_file, false, false)
 }
 
 fn redact_impl(
@@ -972,6 +1759,8 @@ fn redact_impl(
     code_file: bool,
     file_read: bool,
     secret_file: bool,
+    strict_url_credentials: bool,
+    keep_phone_numbers: bool,
 ) -> String {
     if text.is_empty() {
         return String::new();
@@ -980,18 +1769,16 @@ fn redact_impl(
     let file_mask = file_mask();
     let reusable: Masker = Box::new(reusable_mask);
     let masker: &Masker = if file_read { &file_mask } else { &reusable };
-    let mut text = PRIVATE_KEY
-        .replace_all(text, super::PRIVATE_KEY_MARKER)
-        .into_owned();
-    text = AGE_KEY
-        .replace_all(&text, super::PRIVATE_KEY_MARKER)
-        .into_owned();
+    let mut text = redact_private_keys(text);
     text = super::provider_tokens::mask(&text).into_owned();
     if secret_file {
         text = redact_credential_store(&text, masker);
     }
     if !code_file {
         if text.contains('=') {
+            if !text.contains("://") {
+                text = redact_spaced_cfg_assignments(&text, masker);
+            }
             text = ENV_UPPER
                 .replace_all(&text, |c: &Captures<'_>| assignment(c, true, masker))
                 .into_owned();
@@ -1003,6 +1790,9 @@ fn redact_impl(
         }
         if text.contains(':') && !text.contains("://") {
             text = redact_yaml_assignments(&text, masker);
+        }
+        if text.contains(':') && text.contains('\'') {
+            text = redact_python_repr_fields(&text);
         }
     }
     if text.contains('-') {
@@ -1061,6 +1851,13 @@ fn redact_impl(
     if text.contains("://") {
         text = redact_url_credentials(&text, file_read);
     }
+    if strict_url_credentials {
+        text = redact_strict_url_credentials(&text);
+    }
+    if text.contains('&') && text.contains('=') {
+        text = redact_form_body(&text);
+    }
+    let _ = keep_phone_numbers;
     if force && text.contains("//") {
         text = NETWORK_PATH
             .replace_all(&text, |c: &Captures<'_>| {
@@ -1172,5 +1969,326 @@ mod tests {
             "redis://:<password>@h"
         );
         assert_eq!(redact("redis://u:{pw}x@h", true), "redis://u:***@h");
+    }
+    #[test]
+    fn masks_pgp_putty_partial_and_base64_private_keys() {
+        use super::{redact_file_text, redact_sensitive_text_options as redact_with};
+        let pgp = "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nlQOYBF4kMaterialAAAABBBBCCCCDDDD\n-----END PGP PRIVATE KEY BLOCK-----";
+        let putty = "PuTTY-User-Key-File-3: ssh-rsa\nEncryption: none\nPrivate-Lines: 1\nAAAAB3NzaC1yc2ElQOYBF4kMaterialAAAABBBB\nPrivate-MAC: x\n";
+        let putty_json =
+            r#"{"ppk": "Private-Lines: 1\nAAAAIZq8xR2vT9pL4mN7kAAAA\nPrivate-MAC: x"}"#;
+        let putty_gutter = "     3|Private-Lines: 1\r\n     4|AAAAIZq8xR2vT9pL4mN7kAAAA\r\n     5|Private-MAC: x\r\n";
+        let age = "AGE-SECRET-KEY-1LQOYBF4KMATERIALAAAABBBBCCCCDDDD";
+        let blob = "LS0tLS1CRUdJTiBSU0EgUFJJVkFURSBLRVktLS0tLQpNSUlFcEFJQkFBS0NBUUVBQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=";
+        for material in [pgp, putty, putty_json, putty_gutter, age] {
+            for out in [redact(material, true), redact_file_text(material, false)] {
+                assert!(
+                    out.contains(super::super::PRIVATE_KEY_MARKER),
+                    "{material} -> {out}"
+                );
+            }
+        }
+        for body in [
+            "lQOYBF4kMaterial",
+            "AAAAB3NzaC1yc2ElQOYBF4kMaterial",
+            "LQOYBF4KMATERIAL",
+        ] {
+            assert!(!redact(pgp, true).contains(body));
+            assert!(!redact(putty, true).contains(body));
+            assert!(!redact(age, true).contains(body));
+            assert!(!redact(putty_json, true).contains("IZq8xR2vT9pL4mN7k"));
+            assert!(!redact(putty_gutter, true).contains("IZq8xR2vT9pL4mN7k"));
+        }
+        assert!(!redact(&format!("\"client-key-data\": \"{blob}\""), true).contains(blob));
+        assert!(!redact_file_text(blob, false).contains(blob));
+        // Partial armor (`head` / `tail` of a key file) masks the body run.
+        let partial_head = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA1234567890abcdefABCDEF123456\nabcdefGHIJ123456\n";
+        let out = redact(partial_head, true);
+        assert!(out.contains(super::super::PRIVATE_KEY_MARKER), "{out}");
+        assert!(!out.contains("MIIEowIBAAKCAQEA"), "{out}");
+        assert!(!out.contains("abcdefGHIJ123456"), "{out}");
+        let partial_tail =
+            "MIIEowIBAAKCAQEA1234567890abcdefABCDEF123456\n-----END RSA PRIVATE KEY-----\n";
+        let out = redact(partial_tail, true);
+        assert!(out.contains(super::super::PRIVATE_KEY_MARKER), "{out}");
+        assert!(!out.contains("MIIEowIBAAKCAQEA"), "{out}");
+        // Hex digests next to an armor line stay.
+        let digest = "-----BEGIN PUBLIC KEY-----\n0123456789abcdef0123456789abcdef\n";
+        assert!(redact(digest, true).contains("0123456789abcdef"));
+        let _ = redact_with;
+    }
+
+    #[test]
+    fn masks_python_repr_secret_fields_and_keeps_metadata() {
+        use super::{is_secret_field_name, redact_sensitive_text_options};
+        for key in [
+            "BRAVE_API_KEY",
+            "SERVICE_TOKEN",
+            "DB_PASSWORD",
+            "api_key",
+            "access_token",
+            "client_secret",
+            "id_token",
+            "private_key",
+            "UserPassword",
+            "sessionToken",
+            "clientApiKey",
+            "webhookSecret",
+            "signing_key",
+        ] {
+            let secret = format!("opaque-{}-value-1234567890", key.to_lowercase());
+            let text = format!("kwargs={{'env': {{'{key}': '{secret}'}}}}");
+            let out = redact(&text, true);
+            assert!(!out.contains(&secret), "{key}: {out}");
+            assert!(out.contains("***"), "{key}: {out}");
+            assert!(is_secret_field_name(key), "{key}");
+        }
+        for key in [
+            "TOKEN_COUNT",
+            "AUTH_METHOD",
+            "PASSWORD_POLICY",
+            "SECRET_NAME",
+            "CREDENTIAL_TYPE",
+            "tokenizer",
+            "secretary",
+            "password_policy",
+            "token_count",
+            "keyring",
+        ] {
+            let text = format!("{{'{key}': 'ordinary-value-1234567890'}}");
+            assert_eq!(redact(&text, true), text, "{key}");
+            assert!(!is_secret_field_name(key), "{key}");
+        }
+        assert_eq!(
+            redact(
+                "{'SERVICE_TOKEN': \"opaque-double-quoted-value-1234567890\"}",
+                true
+            ),
+            "{'SERVICE_TOKEN': \"***\"}"
+        );
+        assert_eq!(
+            redact(r#"{'API_KEY': "os.getenv('OPENAI_API_KEY')"}"#, true),
+            r#"{'API_KEY': "os.getenv('OPENAI_API_KEY')"}"#
+        );
+        assert_eq!(
+            redact("headers={'Authorization': 'Digest ***'}", true),
+            "headers={'Authorization': 'Digest ***'}"
+        );
+        let fixture = "CONFIG = {'BRAVE_API_KEY': 'fixture-value-1234567890'}";
+        assert_eq!(
+            redact_sensitive_text_options(fixture, true, true, false, false, false),
+            fixture
+        );
+        let text = "repr({'API_KEY': \"apostrophe-near-head-'1234567890\"})";
+        assert!(redact(text, true).contains("'API_KEY': \"***\""));
+    }
+
+    #[test]
+    fn masks_spaced_config_assignments_and_keeps_source_code() {
+        for (text, secret) in [
+            ("password = \"hunter2\"\n", "hunter2"),
+            ("[database]\npassword = 'x9Kp2LmQ'\n", "x9Kp2LmQ"),
+            (
+                "[server]\ndb.password = \"S3cretVal\"  # prod\n",
+                "S3cretVal",
+            ),
+            ("  5|password = \"abc123def456\"\r\n", "abc123def456"),
+            (
+                "secret = a1b2c3d4e5f6a7b8c9d0e1f2\n",
+                "a1b2c3d4e5f6a7b8c9d0e1f2",
+            ),
+            (
+                "[openai]\nAPI Key = 9f8e7d6c5b4a39281706f5e4d3c2b1a0\n",
+                "9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+            ),
+            (
+                "service.API Key = a1b2c3d4e5f6a7b8c9d0e1f2\n",
+                "a1b2c3d4e5f6a7b8c9d0e1f2",
+            ),
+            ("api db.password = \"hunter2\"\n", "hunter2"),
+            ("db.password = Sup3rS3cret!\n", "Sup3rS3cret!"),
+            ("password = \"An0therS3cret!\"\n", "An0therS3cret!"),
+            ("export password = Th1rdS3cret!\n", "Th1rdS3cret!"),
+            ("password = \"hunter 2 horse\"\n", "hunter"),
+        ] {
+            let out = redact(text, true);
+            assert!(!out.contains(secret), "{text:?} -> {out}");
+        }
+        for line in [
+            "password = getpass.getpass(\"Password: \")",
+            "auth = HTTPBasicAuth(user, password)",
+            "credentials = session.get_credentials()",
+            "self.password = password",
+            "this.secret = secret;",
+            "  auth = None",
+            "  password = \"\"",
+            "  password = input()",
+            "token = wintypes.HANDLE()",
+            "auth_store = _load_auth_store()",
+            "api.token = self._access_token",
+            "password = os.environ",
+            "password = os.environ[\"DB_PASSWORD\"]",
+            "secret = null",
+            "token = tokens[0]",
+            "auth = a or b",
+            "auth_type = \"oauth\"",
+            "auth = \"header\"",
+            "no_token_msg = \"no Codex OAuth token found (run: hermes model)\"",
+            "password => value",
+            "password =~ /re/",
+            "password = \"prefix-\" + suffix",
+            "secret = \"${SECRET}\"",
+        ] {
+            let text = format!("```python\n{line}\n```\n");
+            assert_eq!(redact(&text, true), text, "{line}");
+        }
+        assert_eq!(
+            redact("I have password = foo and other things", true),
+            "I have password = foo and other things"
+        );
+        assert_eq!(
+            redact("password == expected\nassert cfg.password == other\n", true),
+            "password == expected\nassert cfg.password == other\n"
+        );
+    }
+
+    #[test]
+    fn strict_url_and_form_body_passes_follow_the_opt_in() {
+        use super::redact_sensitive_text_options;
+        for (text, secret, expected) in [
+            (
+                "https://x.test/#access_token=FRAG_SECRET&view=public",
+                "FRAG_SECRET",
+                "https://x.test/#access_token=***&view=public",
+            ),
+            (
+                "/resume?token=REL_SECRET&view=public",
+                "REL_SECRET",
+                "/resume?token=***&view=public",
+            ),
+            (
+                "https://x.test/cb?client%5Fsecret=ENC_SECRET&view=public",
+                "ENC_SECRET",
+                "https://x.test/cb?client%5Fsecret=***&view=public",
+            ),
+            (
+                "https://x.test/cb?client%255Fsecret=DOUBLE_SECRET&view=public",
+                "DOUBLE_SECRET",
+                "https://x.test/cb?client%255Fsecret=***&view=public",
+            ),
+            (
+                "/resume?token=SEMICOLON_SECRET;view=public",
+                "SEMICOLON_SECRET",
+                "/resume?token=***;view=public",
+            ),
+            (
+                "//user:NET_SECRET@x.test/path",
+                "NET_SECRET",
+                "//***:***@x.test/path",
+            ),
+            (
+                "https://Zq8vT3kP9wLm2xR7nB4cY6fH1dJ5sA0e:@llm-proxy.example/v1",
+                "Zq8vT3kP9wLm2xR7nB4cY6fH1dJ5sA0e",
+                "https://***:***@llm-proxy.example/v1",
+            ),
+        ] {
+            assert_eq!(
+                redact_sensitive_text_options(text, false, false, false, false, false),
+                text
+            );
+            let out = redact_sensitive_text_options(text, true, false, false, false, true);
+            assert!(!out.contains(secret), "{out}");
+            assert_eq!(out, expected);
+        }
+        let public = "/metrics?token_count=17&session_id=public";
+        assert_eq!(
+            redact_sensitive_text_options(public, true, false, false, false, true),
+            public
+        );
+        assert_eq!(
+            redact("password=mysecret&username=bob&token=opaqueValue", true),
+            "password=***&username=bob&token=***"
+        );
+        let sentence = "I have password=foo and other things";
+        assert_eq!(redact(sentence, true), sentence);
+        let multi = "first=1\nsecond=2";
+        assert_eq!(redact(multi, true), multi);
+    }
+
+    #[test]
+    fn credential_store_modes_mask_every_line_format_and_keep_aws_helper() {
+        use super::redact_sensitive_text_options;
+        let weak = "hunter2weak";
+        let secret_file =
+            |text: &str| redact_sensitive_text_options(text, true, false, true, true, false);
+        let cases = [
+            (
+                "[default]\naws_access_key_id = AKIAIOSFODNN7EXAMPLE\naws_secret_access_key = hunter2weak\n",
+                weak,
+            ),
+            (
+                "machine api.example.com\n  login bob\n  password hunter2weak\n",
+                weak,
+            ),
+            (
+                "machine api.example.com login bob password hunter2weak\n",
+                weak,
+            ),
+            ("db.example.com:5432:app:bob:hunter2weak\n", weak),
+            ("//registry.npmjs.org/:_authToken=hunter2weak\n", weak),
+            (
+                "[pypi]\nusername = __token__\npassword = hunter2weak\n",
+                weak,
+            ),
+            ("[pypi]\npassword: correct horse hunter2weak\n", weak),
+            ("https://bob:hunter2weak@github.com\n", weak),
+            ("machine h login bob password \"a b hunter2weak\"\n", weak),
+            (
+                "machine example.com login bob password open\\ sesame\n",
+                "sesame",
+            ),
+            ("localhost:5432:a=b:bob:hunter2weak\n", weak),
+        ];
+        for (text, secret) in cases {
+            let out = secret_file(text);
+            assert!(!out.contains(secret), "{text:?} -> {out}");
+        }
+        for reference in ["${NPM_TOKEN}", "\"${NPM_TOKEN}\"", "${NPM_TOKEN?}"] {
+            let text = format!("//registry.npmjs.org/:_authToken={reference}\n");
+            assert!(secret_file(&text).contains(reference), "{text}");
+        }
+        let aws = format!(
+            "[profile p]\ncredential_process = aws-vault export prod --format=json\naws_session_token = {weak}\n"
+        );
+        let out = secret_file(&aws);
+        assert!(
+            out.contains("credential_process = aws-vault export prod --format=json"),
+            "{out}"
+        );
+        assert!(!out.contains(weak), "{out}");
+        for text in [
+            format!("credential_process={weak}\n"),
+            format!("[ -f ~/.x ]\ncredential_process={weak}\n"),
+        ] {
+            assert!(!secret_file(&text).contains(weak), "{text}");
+        }
+        let opaque = "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9";
+        assert!(
+            !redact_sensitive_text_options(
+                &format!("ADS_API_TOKEN={opaque}\nMAX_TOKENS=100\n"),
+                false,
+                false,
+                true,
+                true,
+                false
+            )
+            .contains(opaque)
+        );
+        let project = format!("ADS_API_TOKEN: {opaque}\n");
+        assert_eq!(
+            super::redact_file_text(&project, false),
+            project,
+            "a project config is source, not a secret-bearing file"
+        );
     }
 }
