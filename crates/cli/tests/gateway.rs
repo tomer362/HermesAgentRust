@@ -302,7 +302,7 @@ async fn gateway_chat_completions_uses_profile_provider_and_commits_session() {
             let mut messages = request["messages"].as_array().unwrap().clone();
             assert_eq!(
                 messages.remove(0),
-                json!({"role": "system", "content": "When you work out a non-trivial workflow, record it with skill_manage for future reuse."})
+                json!({"role": "system", "content": "When you work out a non-trivial workflow, record it with skill_manage for future reuse.\n\nModel: profile-model\nPlatform: api_server"})
             );
             assert_eq!(Value::Array(messages), expected);
             assert_eq!(request["stream"], streaming);
@@ -324,6 +324,8 @@ async fn gateway_chat_completions_uses_profile_provider_and_commits_session() {
                     "skill_view",
                     "skills_list",
                     "todo_list",
+                    "web_extract",
+                    "web_search",
                     "write_file"
                 ]
             );

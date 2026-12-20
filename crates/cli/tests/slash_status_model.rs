@@ -128,7 +128,7 @@ fn model_switching_needs_a_real_model_and_rejects_unported_flags() {
     let dir = profile("{}\n");
     let output = chat(
         dir.path(),
-        "/model gpt-x\n/model --refresh\n/model gpt-x extra\n/model gpt-x --once --global\n/model reset --global\n",
+        "/model gpt-x\n/model --refresh\n/model gpt-x extra\n/model gpt-x --once --global\n/model reset --global\n/model gpt-x --reasoning turbo\n",
     );
     let text = out(&output);
     assert!(
@@ -136,7 +136,7 @@ fn model_switching_needs_a_real_model_and_rejects_unported_flags() {
         "{text}"
     );
     assert!(
-        text.contains("/model --refresh is not supported by this port yet."),
+        text.contains("Cleared model picker cache. Refreshing..."),
         "{text}"
     );
     assert!(
@@ -148,6 +148,12 @@ fn model_switching_needs_a_real_model_and_rejects_unported_flags() {
         "{text}"
     );
     assert!(text.contains("/model reset takes no flags"), "{text}");
+    assert!(
+        text.contains(
+            "/model --reasoning takes none, minimal, low, medium, high, xhigh, max or ultra."
+        ),
+        "{text}"
+    );
 }
 
 fn read_request(socket: &std::net::TcpStream) -> Value {

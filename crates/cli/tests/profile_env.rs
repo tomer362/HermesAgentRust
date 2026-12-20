@@ -51,10 +51,30 @@ fn chat(
     base: &str,
     process_key: Option<&str>,
 ) -> std::process::Output {
+    chat_with(state, profile, base, process_key, None, &[])
+}
+
+fn chat_with(
+    state: &Path,
+    profile: &str,
+    base: &str,
+    process_key: Option<&str>,
+    cwd: Option<&Path>,
+    env: &[(&str, &str)],
+) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
-    command.env_remove("HERMES_RESPONSES_API_KEY");
+    command
+        .env_remove("HERMES_RESPONSES_API_KEY")
+        .env_remove("HERMES_MANAGED_DIR")
+        .env_remove("OP_SERVICE_ACCOUNT_TOKEN");
+    for (name, value) in env {
+        command.env(name, value);
+    }
     if let Some(key) = process_key {
         command.env("HERMES_RESPONSES_API_KEY", key);
+    }
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
     }
     command
         .arg("--state-dir")
@@ -127,5 +147,132 @@ fn another_profiles_dotenv_never_supplies_a_key() {
         headers
             .iter()
             .all(|h| !h.to_ascii_lowercase().starts_with("authorization:"))
+    );
+}
+
+#[test]
+fn profile_dotenv_interpolates_variables_and_defaults() {
+    let home = tempfile::tempdir().unwrap();
+    make_profile(
+        home.path(),
+        "alpha",
+        "BASE=alpha\nHERMES_RESPONSES_API_KEY=${BASE}-${UNSET_FOR_TEST:-fallback}\n",
+    );
+
+    let (base, server) = serve_once();
+    let output = chat(home.path(), "alpha", &base, None);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let headers = server.join().unwrap();
+    assert!(
+        headers
+            .iter()
+            .any(|h| h == "authorization: Bearer alpha-fallback"),
+        "{headers:?}"
+    );
+}
+
+#[test]
+fn project_dotenv_overrides_without_profile_env_and_only_fills_gaps_with_one() {
+    let state = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(
+        project.path().join(".env"),
+        "HERMES_RESPONSES_API_KEY=project-key\n",
+    )
+    .unwrap();
+    let profile = state.path().join("profiles/alpha");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join("config.yaml"), "{}\n").unwrap();
+
+    let (base, server) = serve_once();
+    let output = chat_with(
+        state.path(),
+        "alpha",
+        &base,
+        Some("shell-key"),
+        Some(project.path()),
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let headers = server.join().unwrap();
+    assert!(
+        headers
+            .iter()
+            .any(|h| h == "authorization: Bearer project-key"),
+        "{headers:?}"
+    );
+
+    std::fs::write(
+        profile.join(".env"),
+        "HERMES_RESPONSES_API_KEY=profile-key\n",
+    )
+    .unwrap();
+    let (base, server) = serve_once();
+    let output = chat_with(
+        state.path(),
+        "alpha",
+        &base,
+        Some("shell-key"),
+        Some(project.path()),
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let headers = server.join().unwrap();
+    assert!(
+        headers
+            .iter()
+            .any(|h| h == "authorization: Bearer profile-key"),
+        "{headers:?}"
+    );
+}
+
+#[test]
+fn managed_dotenv_overrides_the_profile() {
+    let state = tempfile::tempdir().unwrap();
+    let managed = tempfile::tempdir().unwrap();
+    std::fs::write(
+        managed.path().join(".env"),
+        "HERMES_RESPONSES_API_KEY=managed-key\n",
+    )
+    .unwrap();
+    make_profile(
+        state.path(),
+        "alpha",
+        "HERMES_RESPONSES_API_KEY=profile-key\n",
+    );
+
+    let managed_dir = managed.path().to_str().unwrap();
+    let (base, server) = serve_once();
+    let output = chat_with(
+        state.path(),
+        "alpha",
+        &base,
+        Some("shell-key"),
+        None,
+        &[("HERMES_MANAGED_DIR", managed_dir)],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let headers = server.join().unwrap();
+    assert!(
+        headers
+            .iter()
+            .any(|h| h == "authorization: Bearer managed-key"),
+        "{headers:?}"
     );
 }

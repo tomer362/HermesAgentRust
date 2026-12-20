@@ -56,6 +56,41 @@ async fn serve(reply: fn(&str, &Value) -> (u16, Value)) -> (String, Calls) {
     (format!("http://{address}"), calls)
 }
 
+/// Like `serve`, but returns a raw HTML/plain string body (DDGS scrape tests).
+async fn serve_html(reply: fn(&str, &str) -> (u16, String)) -> (String, Calls) {
+    #[derive(Clone)]
+    struct Shared {
+        calls: Calls,
+        reply: fn(&str, &str) -> (u16, String),
+    }
+    async fn handle(
+        State(shared): State<Shared>,
+        method: Method,
+        uri: Uri,
+        headers: HeaderMap,
+        bytes: Bytes,
+    ) -> (StatusCode, String) {
+        let raw = String::from_utf8_lossy(&bytes).into_owned();
+        let (status, answer) = (shared.reply)(uri.path(), &raw);
+        shared.calls.lock().unwrap().push(Call {
+            method: method.to_string(),
+            target: uri.to_string(),
+            headers,
+            body: Value::Null,
+        });
+        (StatusCode::from_u16(status).unwrap(), answer)
+    }
+    let calls = Calls::default();
+    let app = Router::new().fallback(handle).with_state(Shared {
+        calls: Arc::clone(&calls),
+        reply,
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{address}"), calls)
+}
+
 fn header(call: &Call, name: &str) -> Option<String> {
     call.headers
         .get(name)
@@ -76,6 +111,8 @@ fn tool(mut settings: Settings) -> Web {
 fn pinned(backend: &str) -> WebConfig {
     WebConfig {
         backend: backend.to_owned(),
+        keyless_fallback: false,
+        keyless_rescue: false,
         ..WebConfig::default()
     }
 }
@@ -574,6 +611,7 @@ async fn search_only_backends_refuse_extract_with_upstream_text() {
 
 #[test]
 fn backend_selection_follows_upstream_precedence() {
+    super::keyless::reset_cursor(0);
     let keyed = |config: WebConfig| Settings {
         config,
         tavily_key: Some("t".into()),
@@ -585,10 +623,21 @@ fn backend_selection_follows_upstream_precedence() {
         backends::search_backend_name(&keyed(WebConfig::default())),
         "tavily"
     );
-    assert_eq!(
-        backends::search_backend_name(&Settings::default()),
-        "firecrawl"
-    );
+    // With no credentials, the default-on keyless ring is the last autodetect rung.
+    assert_eq!(backends::search_backend_name(&Settings::default()), "exa");
+    let keyless_off = Settings {
+        config: WebConfig {
+            keyless_fallback: false,
+            ..WebConfig::default()
+        },
+        ..Settings::default()
+    };
+    assert_eq!(backends::search_backend_name(&keyless_off), "firecrawl");
+    let ddgs = Settings {
+        ddgs_available: true,
+        ..Settings::default()
+    };
+    assert_eq!(backends::search_backend_name(&ddgs), "ddgs");
     // A stored shared selection is never probed; per-capability pins win for their capability only.
     let config = WebConfig {
         backend: "exa".into(),
@@ -630,11 +679,11 @@ fn backend_selection_follows_upstream_precedence() {
 #[tokio::test]
 async fn unknown_selections_fail_strictly_instead_of_rerouting() {
     let web = tool(Settings {
-        config: pinned("ddgs"),
+        config: pinned("nonexistent"),
         tavily_key: Some("t".into()),
         ..Settings::default()
     });
-    let expected = "web is configured to use 'ddgs' (set via hermes tools), but no registered web search provider has that name. Run 'hermes tools' to change it.";
+    let expected = "web is configured to use 'nonexistent' (set via hermes tools), but no registered web search provider has that name. Run 'hermes tools' to change it.";
     assert_eq!(
         parse(&web.search(&json!({"query": "q"})).await),
         json!({"success": false, "error": expected})
@@ -646,6 +695,522 @@ async fn unknown_selections_fail_strictly_instead_of_rerouting() {
             .unwrap()
             .contains("no registered web extract provider has that name")
     );
+}
+
+#[tokio::test]
+async fn ddgs_search_posts_the_form_and_normalizes_results() {
+    let (url, calls) = serve_html(|path, raw| {
+        if path == "/html" && raw.contains("q=rust") {
+            (
+                200,
+                "<div class=\"result\"><a rel=\"nofollow\" class=\"result__a\" href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fa.test%2Fpage&amp;rut=x\">A &amp; B</a><a class=\"result__snippet\">snippet <b>one</b></a></div><a class=\"result__a\" href=\"https://b.test\">B</a><div class=\"result__snippet\">two</div>".to_owned(),
+            )
+        } else {
+            (404, "missing".to_owned())
+        }
+    })
+    .await;
+    let web = tool(Settings {
+        config: pinned("ddgs"),
+        ddgs_available: true,
+        ddgs_url: Some(format!("{url}/html")),
+        ..Settings::default()
+    });
+    let value = parse(&web.search(&json!({"query": "rust", "limit": 5})).await);
+    assert_eq!(value["success"], true);
+    assert_eq!(
+        value["data"]["web"][0],
+        json!({"title": "A & B", "url": "https://a.test/page", "description": "snippet one", "position": 1})
+    );
+    assert_eq!(value["data"]["web"][1]["url"], "https://b.test");
+    assert_eq!(value["data"]["web"][1]["position"], 2);
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls[0].method, "POST");
+        assert_eq!(calls[0].target, "/html");
+        assert!(header(&calls[0], "user-agent").is_some());
+    }
+
+    let unavailable = tool(Settings {
+        config: pinned("ddgs"),
+        ..Settings::default()
+    });
+    assert_eq!(
+        parse(&unavailable.search(&json!({"query": "q"})).await)["error"],
+        "ddgs package is not installed — run `pip install ddgs`"
+    );
+}
+
+#[tokio::test]
+async fn ddgs_is_search_only() {
+    let web = tool(Settings {
+        config: pinned("ddgs"),
+        ddgs_available: true,
+        ..Settings::default()
+    });
+    let value = parse(&web.extract(&json!({"urls": [PAGE]})).await);
+    assert_eq!(
+        value["error"],
+        "DuckDuckGo (ddgs) is a search-only backend and cannot extract URL content. Set web.extract_backend to firecrawl, tavily, keenable, exa, or parallel."
+    );
+}
+
+#[tokio::test]
+async fn xai_search_posts_the_responses_payload_and_parses_json() {
+    let (url, calls) = serve(|path, _| {
+        if path != "/v1/responses" {
+            return (404, json!({}));
+        }
+        let text = "Here are the results:\n{\"results\":[{\"title\":\"xAI\",\"url\":\"https://x.ai\",\"description\":\"co\"},{\"title\":\"drop\"},{\"title\":\"Docs\",\"url\":\"https://docs.x.ai\",\"description\":\"api\"}]}";
+        (
+            200,
+            json!({"output": [{"type": "message", "content": [{"type": "output_text", "text": text}]}]}),
+        )
+    })
+    .await;
+    let web = tool(Settings {
+        config: WebConfig {
+            backend: "xai".to_owned(),
+            xai_model: "grok-test".to_owned(),
+            xai_allowed_domains: vec!["a.com".to_owned(), "b.com".to_owned()],
+            xai_timeout_secs: 10.0,
+            ..pinned("xai")
+        },
+        xai_api_key: Some("xai-key".into()),
+        xai_base_url: Some(format!("{url}/v1")),
+        ..Settings::default()
+    });
+    let value = parse(
+        &web.search(&json!({"query": "what is xai", "limit": 5}))
+            .await,
+    );
+    assert_eq!(value["success"], true);
+    assert_eq!(
+        value["data"]["web"][0],
+        json!({"title": "xAI", "url": "https://x.ai", "description": "co", "position": 1})
+    );
+    assert_eq!(value["data"]["web"][1]["url"], "https://docs.x.ai");
+    assert_eq!(value["data"]["web"][1]["position"], 2);
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls[0].target, "/v1/responses");
+    assert_eq!(
+        header(&calls[0], "authorization").unwrap(),
+        "Bearer xai-key"
+    );
+    assert_eq!(calls[0].body["model"], "grok-test");
+    assert_eq!(
+        calls[0].body["tools"],
+        json!([{"type": "web_search", "filters": {"allowed_domains": ["a.com", "b.com"]}}])
+    );
+    assert_eq!(calls[0].body["include"], json!(["no_inline_citations"]));
+    assert!(
+        calls[0].body["input"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Query: what is xai")
+    );
+}
+
+#[tokio::test]
+async fn xai_annotations_mutually_exclusive_filters_and_errors() {
+    let (url, _) = serve(|_, _| {
+        (
+            200,
+            json!({"output": [{"type": "message", "content": [{
+                "type": "output_text",
+                "text": "xAI is a company founded in 2023. They make Grok.",
+                "annotations": [
+                    {"type": "url_citation", "url": "https://x.ai/about", "start_index": 4, "end_index": 9},
+                    {"type": "url_citation", "url": "https://x.ai/about", "start_index": 0, "end_index": 3},
+                    {"type": "url_citation", "url": "https://docs.x.ai", "start_index": 47, "end_index": 52}
+                ]
+            }]}]}),
+        )
+    })
+    .await;
+    let settings = |config: WebConfig| Settings {
+        config,
+        xai_api_key: Some("k".into()),
+        xai_base_url: Some(format!("{url}/v1")),
+        ..Settings::default()
+    };
+    let web = tool(settings(pinned("xai")));
+    let value = parse(&web.search(&json!({"query": "xai"})).await);
+    assert_eq!(value["data"]["web"][0]["url"], "https://x.ai/about");
+    assert_eq!(value["data"]["web"][0]["description"], "xAI");
+    assert_eq!(value["data"]["web"][1]["url"], "https://docs.x.ai");
+
+    let mut both = pinned("xai");
+    both.xai_allowed_domains = vec!["a.com".into()];
+    both.xai_excluded_domains = vec!["b.com".into()];
+    let value = parse(&tool(settings(both)).search(&json!({"query": "q"})).await);
+    assert_eq!(value["success"], false);
+    assert!(
+        value["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot both be set")
+    );
+
+    let missing = tool(Settings {
+        config: pinned("xai"),
+        ..Settings::default()
+    });
+    assert_eq!(
+        parse(&missing.search(&json!({"query": "q"})).await)["error"],
+        "No xAI credentials found. Run `hermes auth` to sign in with xAI Grok OAuth, or set XAI_API_KEY."
+    );
+}
+
+#[tokio::test]
+async fn openai_native_is_a_marker_provider() {
+    let web = tool(Settings {
+        config: pinned("openai-native"),
+        codex_available: true,
+        ..Settings::default()
+    });
+    let value = parse(&web.search(&json!({"query": "q"})).await);
+    assert_eq!(value["success"], false);
+    assert!(
+        value["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("openai-native declares OpenAI's server-side web_search tool")
+    );
+    let extract = parse(&web.extract(&json!({"urls": [PAGE]})).await);
+    assert!(
+        extract["error"]
+            .as_str()
+            .unwrap()
+            .contains("OpenAI Native Web Search (Codex Responses) is a search-only backend")
+    );
+}
+
+#[tokio::test]
+async fn provider_tier_routes_exa_free_to_the_keyless_mcp_and_paid_requires_a_key() {
+    let (url, calls) = serve(|path, _| {
+        if path != "/mcp" {
+            return (404, json!({}));
+        }
+        (
+            200,
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "Title: First\nURL: https://a.example\nHighlights:\nhello\nworld\n\n---\nTitle: Second\nURL: https://b.example"}]}}),
+        )
+    })
+    .await;
+    let mut config = pinned("exa");
+    config.keyless_fallback = true;
+    config.provider_tiers.insert("exa".into(), "free".into());
+    let web = tool(Settings {
+        config,
+        exa_key: Some("keyed-should-not-be-sent".into()),
+        exa_url: Some(format!("{url}/keyed")),
+        exa_mcp_url: Some(format!("{url}/mcp")),
+        ..Settings::default()
+    });
+    let value = parse(&web.search(&json!({"query": "q", "limit": 5})).await);
+    assert_eq!(value["success"], true);
+    assert_eq!(
+        value["data"]["web"][0],
+        json!({"url": "https://a.example", "title": "First", "description": "hello world", "position": 1})
+    );
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].target, "/mcp");
+        assert_eq!(calls[0].body["params"]["name"], "web_search_exa");
+        assert_eq!(calls[0].body["params"]["arguments"]["numResults"], 10);
+    }
+
+    let mut paid = pinned("exa");
+    paid.keyless_fallback = true;
+    paid.provider_tiers.insert("exa".into(), "paid".into());
+    let paid_web = tool(Settings {
+        config: paid,
+        exa_url: Some(format!("{url}/keyed")),
+        exa_mcp_url: Some(format!("{url}/mcp")),
+        ..Settings::default()
+    });
+    let value = parse(&paid_web.search(&json!({"query": "q"})).await);
+    assert_eq!(
+        value["error"],
+        "EXA_API_KEY environment variable not set. Get your API key at https://exa.ai"
+    );
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        1,
+        "paid tier never calls the keyless endpoint"
+    );
+}
+
+#[tokio::test]
+async fn tavily_keyless_mode_omits_authorization_and_sends_the_access_mode_header() {
+    let (url, calls) = serve(|_, _| {
+        (
+            200,
+            json!({"results": [{"title": "T", "url": "https://t.test", "content": "C"}]}),
+        )
+    })
+    .await;
+    let mut config = pinned("tavily");
+    config.keyless_fallback = true;
+    let web = tool(Settings {
+        config,
+        tavily_url: Some(url),
+        ..Settings::default()
+    });
+    let value = parse(&web.search(&json!({"query": "q"})).await);
+    assert_eq!(value["success"], true);
+    let calls = calls.lock().unwrap();
+    assert_eq!(header(&calls[0], "authorization"), None);
+    assert_eq!(
+        header(&calls[0], "x-tavily-access-mode").unwrap(),
+        "keyless"
+    );
+}
+
+#[tokio::test]
+async fn keyless_ring_fails_over_on_rate_limits_and_annotates_served_by() {
+    let (url, calls) = serve(|path, _| match path {
+        "/parallel" => (429, json!({"error": "rate limit"})),
+        "/v2/search" => (
+            200,
+            json!({"success": true, "data": {"web": [{"url": "https://fc.test", "title": "FC", "description": "d"}]}}),
+        ),
+        _ => (500, json!({})),
+    })
+    .await;
+    let mut config = pinned("parallel");
+    config.keyless_fallback = true;
+    config.keyless_rescue = true;
+    let web = tool(Settings {
+        config,
+        parallel_mcp_url: Some(format!("{url}/parallel")),
+        firecrawl_cloud_url: Some(url.clone()),
+        ..Settings::default()
+    });
+    let value = parse(&web.search(&json!({"query": "q"})).await);
+    assert_eq!(value["success"], true);
+    assert_eq!(value["data"]["served_by"], "firecrawl");
+    assert_eq!(value["data"]["web"][0]["url"], "https://fc.test");
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls[0].target, "/parallel");
+    assert_eq!(calls[1].target, "/v2/search");
+}
+
+#[tokio::test]
+async fn parallel_keyless_extract_returns_documents_and_vendor_errors() {
+    let (url, calls) = serve(|path, _| {
+        if path != "/parallel" {
+            return (404, json!({}));
+        }
+        let text = json!({
+            "results": [{"url": PAGE, "title": "One", "excerpts": ["e1", "e2"]}],
+            "errors": [{"url": "https://93.184.216.34/bad", "error_type": "http_error",
+                        "http_status_code": 403, "content": "denied"}],
+        })
+        .to_string();
+        (
+            200,
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": text}]}}),
+        )
+    })
+    .await;
+    let mut config = pinned("parallel");
+    config.keyless_fallback = true;
+    config.keyless_rescue = true;
+    let web = tool(Settings {
+        config,
+        parallel_mcp_url: Some(format!("{url}/parallel")),
+        ..Settings::default()
+    });
+    let value = parse(
+        &web.extract(&json!({"urls": [PAGE, "https://93.184.216.34/bad"]}))
+            .await,
+    );
+    assert_eq!(value["results"][0]["content"], "e1\n\ne2");
+    assert_eq!(value["results"][1]["error"], "HTTP 403 from origin");
+    assert_eq!(value["results"][1]["content"], "denied");
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls[0].target, "/parallel");
+    assert_eq!(calls[0].body["params"]["name"], "web_fetch");
+    assert_eq!(
+        calls[0].body["params"]["arguments"]["urls"],
+        json!([PAGE, "https://93.184.216.34/bad"])
+    );
+}
+
+#[tokio::test]
+async fn keyed_backend_failure_gets_a_one_shot_keyless_rescue() {
+    let (url, calls) = serve(|path, _| match path {
+        "/v1/search" => (500, json!({"message": "upstream exploded"})),
+        "/v1/search/public" => (429, json!({"message": "slow down"})),
+        "/v2/search" => (
+            200,
+            json!({"success": true, "data": {"web": [{"url": "https://ring.test", "title": "R", "description": "d"}]}}),
+        ),
+        _ => (500, json!({})),
+    })
+    .await;
+    let mut config = pinned("keenable");
+    config.keyless_fallback = true;
+    config.keyless_rescue = true;
+    config.provider_tiers.insert("exa".into(), "paid".into());
+    config
+        .provider_tiers
+        .insert("parallel".into(), "paid".into());
+    let web = tool(Settings {
+        config,
+        keenable_key: Some("kn-real".into()),
+        keenable_url: Some(url.clone()),
+        firecrawl_cloud_url: Some(url),
+        ..Settings::default()
+    });
+    let value = parse(&web.search(&json!({"query": "q"})).await);
+    assert_eq!(value["success"], true);
+    assert_eq!(value["data"]["rescued_from"], "keenable");
+    assert!(
+        value["data"]["backend_error"]
+            .as_str()
+            .unwrap()
+            .contains("upstream exploded")
+    );
+    assert_eq!(value["data"]["web"][0]["url"], "https://ring.test");
+    let second = parse(&web.search(&json!({"query": "q2"})).await);
+    assert_eq!(second["success"], true);
+    let calls = calls.lock().unwrap();
+    let paths: Vec<&str> = calls.iter().map(|call| call.target.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "/v1/search",
+            "/v1/search/public",
+            "/v2/search",
+            "/v1/search",
+            "/v1/search/public",
+            "/v2/search"
+        ]
+    );
+    assert_eq!(
+        header(&calls[0], "authorization").unwrap(),
+        "Bearer kn-real"
+    );
+}
+
+#[tokio::test]
+async fn managed_nous_routes_perplexity_search_and_firecrawl_extract() {
+    let (url, calls) = serve(|path, _| match path {
+        "/perplexity/search" => (
+            200,
+            json!({"results": [{"title": "T", "url": "https://p.test", "snippet": "S"}]}),
+        ),
+        "/v2/scrape" => (
+            200,
+            json!({"success": true, "data": {"markdown": "page body", "metadata": {"title": "Page", "url": PAGE, "statusCode": 200}}}),
+        ),
+        _ => (404, json!({})),
+    })
+    .await;
+    let web = tool(Settings {
+        config: WebConfig {
+            backend: "nous".into(),
+            keyless_fallback: false,
+            keyless_rescue: false,
+            ..WebConfig::default()
+        },
+        nous_token: Some("nous-test-token".into()),
+        perplexity_gateway_url: Some(format!("{url}/perplexity")),
+        firecrawl_gateway_url: Some(url),
+        ..Settings::default()
+    });
+    let value = parse(&web.search(&json!({"query": "q"})).await);
+    assert_eq!(value["success"], true);
+    assert_eq!(value["data"]["web"][0]["url"], "https://p.test");
+    let extracted = parse(&web.extract(&json!({"urls": [PAGE]})).await);
+    assert_eq!(extracted["results"][0]["content"], "page body");
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls[0].target, "/perplexity/search");
+    assert_eq!(calls[0].body["search_type"], "fast");
+    assert_eq!(
+        header(&calls[0], "authorization").unwrap(),
+        "Bearer nous-test-token"
+    );
+    assert_eq!(header(&calls[0], "x-pplx-integration"), None);
+    assert_eq!(calls[1].target, "/v2/scrape");
+    assert_eq!(
+        header(&calls[1], "authorization").unwrap(),
+        "Bearer nous-test-token"
+    );
+}
+
+#[tokio::test]
+async fn managed_perplexity_failure_falls_back_to_managed_firecrawl_without_caching() {
+    let (url, calls) = serve(|path, _| match path {
+        "/perplexity/search" => (503, json!({"error": "down"})),
+        "/v2/search" => (
+            200,
+            json!({"success": true, "data": {"web": [{"url": "https://fallback.test", "title": "F", "description": "d"}]}}),
+        ),
+        _ => (404, json!({})),
+    })
+    .await;
+    let web = Web::with_settings(Settings {
+        config: WebConfig {
+            backend: "nous".into(),
+            keyless_fallback: false,
+            keyless_rescue: false,
+            cache_enabled: true,
+            ..WebConfig::default()
+        },
+        nous_token: Some("tok".into()),
+        perplexity_gateway_url: Some(format!("{url}/perplexity")),
+        firecrawl_gateway_url: Some(url),
+        ..Settings::default()
+    });
+    for attempt in 1..=2 {
+        let value = parse(
+            &web.search(&json!({"query": "local fixture", "limit": 3}))
+                .await,
+        );
+        assert_eq!(value["success"], true);
+        assert_eq!(value["data"]["fallback_from"], "managed_primary");
+        assert!(
+            value["data"]["backend_error"]
+                .as_str()
+                .unwrap()
+                .contains("Primary managed search failed")
+        );
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            attempt * 2,
+            "fallback responses are never cached"
+        );
+        assert_eq!(calls[attempt * 2 - 2].target, "/perplexity/search");
+        assert_eq!(calls[attempt * 2 - 1].target, "/v2/search");
+    }
+}
+
+#[tokio::test]
+async fn managed_nous_without_identity_names_the_gateway_error() {
+    let mut config = WebConfig {
+        backend: "nous".into(),
+        keyless_fallback: false,
+        keyless_rescue: false,
+        ..WebConfig::default()
+    };
+    config.keyless_rescue = false;
+    let web = tool(Settings {
+        config,
+        firecrawl_gateway_url: Some("http://127.0.0.1:1".into()),
+        perplexity_gateway_url: Some("http://127.0.0.1:1".into()),
+        ..Settings::default()
+    });
+    let value = parse(&web.search(&json!({"query": "q"})).await);
+    assert_eq!(value["success"], false);
+    let error = value["error"].as_str().unwrap();
+    assert!(error.contains("no usable Nous identity"), "{error}");
+    assert!(error.contains("hermes tools"), "{error}");
 }
 
 #[test]

@@ -189,7 +189,7 @@ fn ip_blocked(ip: IpAddr) -> bool {
 fn proxy_configured() -> bool {
     PROXY_VARIABLES
         .iter()
-        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+        .any(|name| hermes_config::credentials::get(name).is_some_and(|value| !value.is_empty()))
 }
 
 /// True when the URL target is not a private or internal address. Resolves the hostname and

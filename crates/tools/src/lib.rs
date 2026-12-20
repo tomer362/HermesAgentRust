@@ -11,6 +11,7 @@ pub mod documents;
 pub mod lint;
 pub mod lsp;
 pub mod lsp_diagnostics;
+pub mod mcp;
 pub mod memory_review;
 pub mod memory_tool;
 pub mod patch;
@@ -31,5 +32,8 @@ pub mod web;
 pub mod workspace;
 pub mod write_file;
 
-pub use dispatcher::{ExternalRequest, Tools, cli_default_toolsets, join_prompt};
+pub use dispatcher::{
+    ExternalRequest, PromptIdentity, TOOL_PIN_VERSION, ToolPinOutcome, Tools, cli_default_toolsets,
+    join_prompt,
+};
 pub use registry::{EffectClass, Toolset};

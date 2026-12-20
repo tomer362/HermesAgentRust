@@ -204,7 +204,7 @@ fn profile_name(profile_root: &Path) -> &str {
 pub(crate) fn selected_platform() -> Option<String> {
     ["HERMES_PLATFORM", "HERMES_SESSION_PLATFORM"]
         .into_iter()
-        .filter_map(|key| std::env::var(key).ok())
+        .filter_map(hermes_config::credentials::get)
         .find(|platform| !platform.is_empty())
 }
 

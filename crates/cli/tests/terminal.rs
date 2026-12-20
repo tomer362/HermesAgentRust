@@ -320,6 +320,23 @@ fn timeout_kills_the_command_and_its_children() {
 }
 
 #[test]
+fn terminal_timeout_defaults_from_profile_dotenv() {
+    let fixture = Fixture::new("{}\n");
+    std::fs::write(fixture.root.join("state/.env"), "TERMINAL_TIMEOUT=1\n").unwrap();
+    let started = Instant::now();
+    let result = fixture.run(json!({"command": "sleep 3"}));
+    assert_eq!(result["exit_code"], 124, "{result}");
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap()
+            .contains("[Command timed out after 1s]"),
+        "{result}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
 fn interrupted_command_is_not_replayed_on_retry() {
     let fixture = Fixture::new("approvals: {single_query_mode: approve}\n");
     let log = fixture.home.join("log");

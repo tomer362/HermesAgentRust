@@ -801,6 +801,33 @@ pub fn plan_window(messages: &[Message], policy: &CompactionPolicy) -> Option<Wi
     (!window.turns.is_empty()).then_some(window)
 }
 
+/// A window covering the whole transcript: the manual `/compress` and `/compress here` fallback
+/// when the configured protect/keep rules would otherwise leave no summarizable middle.
+pub fn whole_window(
+    messages: &[Message],
+    focus: Option<String>,
+    policy: &CompactionPolicy,
+) -> Option<Window> {
+    if messages.is_empty() {
+        return None;
+    }
+    let has_user_turn = messages
+        .iter()
+        .any(|message| matches!(message, Message::User { .. }));
+    Some(Window {
+        start: 0,
+        end: messages.len(),
+        tail_start: messages.len(),
+        summary_indices: Vec::new(),
+        turns: messages.to_vec(),
+        planned_messages: messages.to_vec(),
+        previous_summary: None,
+        has_user_turn,
+        focus: focus.or_else(|| derive_auto_focus(messages)),
+        spare_pending_images: spared_pending_tool_round(messages, policy).is_some(),
+    })
+}
+
 const DUPLICATE_TOOL_RESULT_STUB: &str =
     "[Duplicate tool output — same content as a more recent call]";
 const PRUNED_TOOL_PLACEHOLDER: &str = "[Old tool output cleared to save context space]";

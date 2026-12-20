@@ -8,5 +8,5 @@ pub static PROFILE: ProviderProfile = ProviderProfile {
     base_url: "https://opencode.ai/zen/v1",
     key_env: "OPENCODE_ZEN_API_KEY",
     aux_base_url_env: None,
-    route_base_url_env: None,
+    route_base_url_env: Some("OPENCODE_ZEN_BASE_URL"),
 };

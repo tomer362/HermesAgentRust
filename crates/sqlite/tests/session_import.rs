@@ -270,28 +270,79 @@ fn snapshots_without_optional_metadata_columns_import_null_metadata() {
 }
 
 #[test]
-fn active_sidecar_is_refused_without_changing_source_directory() {
+fn malformed_wal_sidecar_does_not_mutate_source() {
     let temp = TempDir::new().unwrap();
     let source = temp.path().join("python-snapshot.sqlite3");
     create_snapshot(&source, &[(12, "user", Some("message"))]);
     let sidecar = temp.path().join("python-snapshot.sqlite3-wal");
-    std::fs::write(&sidecar, b"active WAL marker").unwrap();
+    std::fs::write(&sidecar, b"not a WAL marker").unwrap();
     let entries = directory_entries(temp.path());
     let bytes = [
         (source.clone(), std::fs::read(&source).unwrap()),
         (sidecar.clone(), std::fs::read(&sidecar).unwrap()),
     ];
     let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
-    let error = read_python_session(&source, &id).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("not a standalone SQLite snapshot")
+    // SQLite ignores an invalid WAL header and reads the main database; the copy is
+    // isolated, so neither source file nor the directory changes.
+    assert_eq!(
+        read_python_session(&source, &id).unwrap(),
+        vec![Message::User {
+            content: "message".to_owned()
+        }]
     );
     assert_eq!(directory_entries(temp.path()), entries);
     for (path, original) in bytes {
         assert_eq!(std::fs::read(path).unwrap(), original);
     }
+}
+
+#[tokio::test]
+async fn wal_sidecar_snapshot_imports_committed_frames_without_mutating_source() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("python-snapshot.sqlite3");
+    let live = Connection::open(&source).unwrap();
+    live.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA wal_autocheckpoint=0;
+         CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT NOT NULL, started_at REAL NOT NULL);
+         CREATE TABLE messages (
+             id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT
+         );
+         INSERT INTO sessions(id, source, started_at) VALUES ('20260103_040506_ab12cd', 'cli', 1.0);
+         INSERT INTO messages(id, session_id, role, content)
+             VALUES (1, '20260103_040506_ab12cd', 'user', 'from wal');",
+    )
+    .unwrap();
+    let wal = temp.path().join("python-snapshot.sqlite3-wal");
+    assert!(
+        wal.exists(),
+        "the committed frame must live in the WAL sidecar"
+    );
+    let entries = directory_entries(temp.path());
+    let source_bytes = std::fs::read(&source).unwrap();
+    let wal_bytes = std::fs::read(&wal).unwrap();
+    let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+    let messages = read_python_session(&source, &id).unwrap();
+    assert_eq!(
+        messages,
+        vec![Message::User {
+            content: "from wal".to_owned()
+        }]
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
+    assert_eq!(std::fs::read(&wal).unwrap(), wal_bytes);
+    assert_eq!(directory_entries(temp.path()), entries);
+
+    let root = temp.path().join("rust-profile");
+    assert_eq!(import_python_session(&source, &root, &id).unwrap(), 1);
+    let session = SqliteSession::open(root, id, true).await.unwrap();
+    assert_eq!(
+        session.load().await.unwrap(),
+        vec![Message::User {
+            content: "from wal".to_owned()
+        }]
+    );
+    drop(live);
 }
 
 #[cfg(unix)]
@@ -1226,4 +1277,276 @@ async fn import_without_a_system_prompt_stores_none_and_empty_counts_as_absent()
             .as_deref(),
         Some("fresh")
     );
+}
+
+#[tokio::test]
+async fn import_preserves_message_sidecars_and_bedrock_issuer_stamp() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("python-snapshot.sqlite3");
+    create_snapshot(
+        &source,
+        &[(1, "user", Some("q")), (2, "assistant", Some("a"))],
+    );
+    let connection = Connection::open(&source).unwrap();
+    connection.execute_batch(MESSAGE_METADATA_COLUMNS).unwrap();
+    let details = r#"[{"type":"thinking","thinking":"t","signature":"s"},{"type":"bedrock.native_assistant","model":"us.anthropic.claude-sonnet-4-6"}]"#;
+    let ordered =
+        r#"[{"type":"thinking","thinking":"t","signature":"s"},{"type":"text","text":"a"}]"#;
+    let message_items = r#"[{"id":"msg_1","type":"message","role":"assistant","phase":"final_answer","status":"completed","content":[{"type":"output_text","text":"a"}]}]"#;
+    connection
+        .execute_batch(
+            "ALTER TABLE messages ADD COLUMN codex_message_items TEXT;
+             ALTER TABLE messages ADD COLUMN anthropic_content_blocks TEXT;
+             ALTER TABLE messages ADD COLUMN codex_reasoning_items TEXT;",
+        )
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE messages SET reasoning_details = ?1, codex_reasoning_items = ?2,
+                 codex_message_items = ?3, anthropic_content_blocks = ?4 WHERE id = 2",
+            params![
+                details,
+                r#"[{"type":"reasoning","encrypted_content":"blob"}]"#,
+                message_items,
+                ordered
+            ],
+        )
+        .unwrap();
+    drop(connection);
+
+    let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+    let root = temp.path().join("rust-profile");
+    import_python_session(&source, &root, &id).unwrap();
+    let connection = Connection::open(root.join("sessions.sqlite3")).unwrap();
+    let stored: (Option<String>, Option<String>) = connection
+        .query_row(
+            "SELECT codex_message_items, anthropic_content_blocks FROM messages \
+             WHERE session_id = ?1 ORDER BY sequence DESC LIMIT 1",
+            [id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        stored,
+        (Some(message_items.to_owned()), Some(ordered.to_owned()))
+    );
+    drop(connection);
+
+    let session = SqliteSession::open(root, id, true).await.unwrap();
+    let messages = session.load().await.unwrap();
+    let Message::Assistant { reasoning, .. } = &messages[1] else {
+        panic!("expected assistant message");
+    };
+    let carrier = reasoning
+        .iter()
+        .find(|item| item["type"] == hermes_sqlite::IMPORTED_REASONING_TYPE)
+        .expect("imported reasoning carrier");
+    assert_eq!(
+        carrier["anthropic_content_blocks"],
+        serde_json::from_str::<serde_json::Value>(ordered).unwrap()
+    );
+    assert_eq!(
+        carrier["codex_message_items"],
+        serde_json::from_str::<serde_json::Value>(message_items).unwrap()
+    );
+    assert_eq!(
+        carrier["reasoning_details"][1],
+        serde_json::json!({
+            "type": "bedrock.native_assistant",
+            "model": "us.anthropic.claude-sonnet-4-6"
+        })
+    );
+}
+
+#[test]
+fn malformed_message_sidecars_are_rejected_without_writing() {
+    for (column, expected) in [
+        (
+            "codex_message_items",
+            "row 1: codex_message_items is not a JSON array",
+        ),
+        (
+            "anthropic_content_blocks",
+            "row 1: anthropic_content_blocks is not a JSON array",
+        ),
+    ] {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("python-snapshot.sqlite3");
+        create_snapshot(&source, &[(1, "user", Some("q"))]);
+        let connection = Connection::open(&source).unwrap();
+        connection
+            .execute_batch(&format!(
+                "ALTER TABLE messages ADD COLUMN {column} TEXT;
+                 UPDATE messages SET {column} = '{{\"not\":\"an array\"}}' WHERE id = 1;"
+            ))
+            .unwrap();
+        drop(connection);
+        let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+        let root = temp.path().join("rust-profile");
+        let error = import_python_session(&source, &root, &id)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected), "{error}");
+        assert!(!root.join("sessions.sqlite3").exists());
+    }
+}
+
+const SESSION_STATE_COLUMNS: &str = "ALTER TABLE sessions ADD COLUMN created_source TEXT;
+     ALTER TABLE sessions ADD COLUMN expiry_finalized INTEGER DEFAULT 0;
+     ALTER TABLE sessions ADD COLUMN runtime_revision INTEGER DEFAULT 0;
+     ALTER TABLE sessions ADD COLUMN runtime_generation INTEGER DEFAULT 0;
+     ALTER TABLE sessions ADD COLUMN git_metadata_generation INTEGER DEFAULT 0;
+     ALTER TABLE sessions ADD COLUMN title_source TEXT;
+     ALTER TABLE sessions ADD COLUMN last_activity_at REAL;
+     ALTER TABLE sessions ADD COLUMN last_activity_description TEXT;
+     ALTER TABLE sessions ADD COLUMN last_activity_provenance TEXT;
+     ALTER TABLE sessions ADD COLUMN handoff_state TEXT;
+     ALTER TABLE sessions ADD COLUMN handoff_platform TEXT;
+     ALTER TABLE sessions ADD COLUMN handoff_error TEXT;
+     ALTER TABLE sessions ADD COLUMN compression_failure_cooldown_until REAL;
+     ALTER TABLE sessions ADD COLUMN compression_failure_error TEXT;
+     ALTER TABLE sessions ADD COLUMN compression_fallback_streak INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE sessions ADD COLUMN compression_ineffective_count INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE sessions ADD COLUMN compression_recovery_deadline REAL;
+     ALTER TABLE sessions ADD COLUMN compression_overload_streak INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE sessions ADD COLUMN profile_name TEXT;
+     ALTER TABLE sessions ADD COLUMN transport_profile TEXT;
+     ALTER TABLE sessions ADD COLUMN rewind_count INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE sessions ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE sessions ADD COLUMN last_read_at REAL;
+     ALTER TABLE sessions ADD COLUMN tool_names TEXT;
+     ALTER TABLE sessions ADD COLUMN transcript_revision INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE sessions ADD COLUMN prompt_cache_clock TEXT;";
+
+#[test]
+fn import_preserves_activity_compression_and_remaining_session_state() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("python-snapshot.sqlite3");
+    create_snapshot(&source, &[(1, "user", Some("q"))]);
+    let connection = Connection::open(&source).unwrap();
+    connection.execute_batch(SESSION_STATE_COLUMNS).unwrap();
+    connection
+        .execute_batch(
+            "UPDATE sessions SET
+                 created_source = 'cli', expiry_finalized = 1,
+                 runtime_revision = 7, runtime_generation = 3, git_metadata_generation = 2,
+                 title_source = 'user', last_activity_at = 1700000100.5,
+                 last_activity_description = 'thinking δ', last_activity_provenance = 'runtime',
+                 handoff_state = 'pending', handoff_platform = 'telegram', handoff_error = 'timeout',
+                 compression_failure_cooldown_until = 1700000200.25,
+                 compression_failure_error = 'overloaded',
+                 compression_fallback_streak = 4, compression_ineffective_count = 2,
+                 compression_recovery_deadline = 1700000300.75,
+                 compression_overload_streak = 5,
+                 profile_name = 'coder', transport_profile = 'custom',
+                 rewind_count = 6, hidden = 1, last_read_at = 1700000400.0,
+                 tool_names = '[\"terminal\",\"file\"]', transcript_revision = 9,
+                 prompt_cache_clock = '{\"epoch\":2}';",
+        )
+        .unwrap();
+    drop(connection);
+
+    let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+    let root = temp.path().join("rust-profile");
+    import_python_session(&source, &root, &id).unwrap();
+    let connection = Connection::open(root.join("sessions.sqlite3")).unwrap();
+    let texts: Vec<Option<String>> = connection
+        .query_row(
+            "SELECT created_source, title_source, last_activity_description, \
+             last_activity_provenance, handoff_state, handoff_platform, handoff_error, \
+             compression_failure_error, profile_name, transport_profile, tool_names, \
+             prompt_cache_clock FROM session_metadata WHERE session_id = ?1",
+            [id.as_str()],
+            |row| (0..12).map(|index| row.get(index)).collect(),
+        )
+        .unwrap();
+    assert_eq!(
+        texts,
+        [
+            Some("cli".to_owned()),
+            Some("user".to_owned()),
+            Some("thinking δ".to_owned()),
+            Some("runtime".to_owned()),
+            Some("pending".to_owned()),
+            Some("telegram".to_owned()),
+            Some("timeout".to_owned()),
+            Some("overloaded".to_owned()),
+            Some("coder".to_owned()),
+            Some("custom".to_owned()),
+            Some("[\"terminal\",\"file\"]".to_owned()),
+            Some("{\"epoch\":2}".to_owned()),
+        ]
+    );
+    let reals: Vec<Option<f64>> = connection
+        .query_row(
+            "SELECT last_activity_at, compression_failure_cooldown_until, \
+             compression_recovery_deadline, last_read_at FROM session_metadata WHERE session_id = ?1",
+            [id.as_str()],
+            |row| (0..4).map(|index| row.get(index)).collect(),
+        )
+        .unwrap();
+    assert_eq!(
+        reals,
+        [
+            Some(1_700_000_100.5),
+            Some(1_700_000_200.25),
+            Some(1_700_000_300.75),
+            Some(1_700_000_400.0),
+        ]
+    );
+    let counts: Vec<i64> = connection
+        .query_row(
+            "SELECT runtime_revision, runtime_generation, git_metadata_generation, \
+             compression_fallback_streak, compression_ineffective_count, \
+             compression_overload_streak, rewind_count, transcript_revision \
+             FROM session_metadata WHERE session_id = ?1",
+            [id.as_str()],
+            |row| (0..8).map(|index| row.get(index)).collect(),
+        )
+        .unwrap();
+    assert_eq!(counts, [7, 3, 2, 4, 2, 5, 6, 9]);
+    let flags: (i64, i64, i64) = connection
+        .query_row(
+            "SELECT expiry_finalized, hidden, pinned FROM session_metadata WHERE session_id = ?1",
+            [id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(flags, (1, 1, 0));
+}
+
+#[test]
+fn malformed_activity_and_compression_columns_are_rejected_without_writing() {
+    for (assignment, expected) in [
+        (
+            "compression_fallback_streak = -1",
+            "compression_fallback_streak is not a non-negative integer",
+        ),
+        (
+            "compression_failure_cooldown_until = 'soon'",
+            "compression_failure_cooldown_until is not a finite number",
+        ),
+        ("hidden = 2", "hidden is not 0 or 1"),
+        ("handoff_state = X'01'", "handoff_state is not text"),
+    ] {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("python-snapshot.sqlite3");
+        create_snapshot(&source, &[(1, "user", Some("q"))]);
+        let connection = Connection::open(&source).unwrap();
+        connection.execute_batch(SESSION_STATE_COLUMNS).unwrap();
+        connection
+            .execute_batch(&format!("UPDATE sessions SET {assignment};"))
+            .unwrap();
+        drop(connection);
+        let id = SessionId::from_str("20260103_040506_ab12cd").unwrap();
+        let root = temp.path().join("rust-profile");
+        let error = import_python_session(&source, &root, &id)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(expected) && error.contains("20260103_040506_ab12cd"),
+            "{error}"
+        );
+        assert!(!root.join("sessions.sqlite3").exists());
+    }
 }

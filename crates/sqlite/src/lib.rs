@@ -8,9 +8,11 @@ mod cron_notepad;
 mod delivery_ledger;
 mod insights;
 mod prompt_refresh;
+mod response_store;
 mod run_idempotency;
 mod session_search;
 mod store_health;
+mod tool_pin;
 
 pub use approval::SqliteApprovalGrants;
 pub use cron_claims::{CronClaim, CronOutcome, SqliteCronClaims};
@@ -25,8 +27,13 @@ pub use cron_notepad::{
     clear_notepad,
 };
 pub use delivery_ledger::{
-    ABANDONED_RETENTION_SECONDS, DeliveryLedgerRecord, DeliveryState, MAX_ATTEMPTS,
-    STALE_AFTER_SECONDS, SqliteDeliveryLedger,
+    ABANDONED_RETENTION_SECONDS, ClaimedObligation, CrashLeftReply, DeliveryLedgerRecord,
+    DeliveryState, FLOOD_ERROR_PREFIX, FLOOD_MARKER, FLOOD_RETRY_CAP_SECONDS,
+    FLOOD_RETRY_DEFAULT_SECONDS, FLOOD_RETRY_SLACK_SECONDS, FailedObligationRow, MAX_ATTEMPTS,
+    MAX_ERROR_CHARS, MAX_ROWS, NewObligation, OBLIGATION_RETENTION_SECONDS, OwnerStamp,
+    RECONNECTED_MARKER, RECOVERED_MARKER, RecordedOwner, RetryCandidate, RetryDue,
+    STALE_AFTER_SECONDS, SqliteDeliveryLedger, flood_not_before, flood_retry_delay,
+    flood_wait_seconds, is_flood_error,
 };
 pub use insights::{
     InsightsActivity, InsightsModel, InsightsOverview, InsightsPlatform, InsightsReport,
@@ -37,6 +44,7 @@ pub use prompt_refresh::{
     applied_prompt_epoch, compression_tip, count_sessions_with_stored_prompt, prompt_refresh_epoch,
     request_prompt_refresh, stamp_prompt_epoch,
 };
+pub use response_store::{IDENTITY_RETENTION_FACTOR, MAX_STORED_RESPONSES, SqliteResponseStore};
 pub use run_idempotency::{
     ACKNOWLEDGED_RETENTION_SECONDS, FindOrClose, Lookup, MAX_STATUS_GRANT_TTL_SECONDS,
     RETENTION_SECONDS, Reservation, RunRecord, SqliteRunStore,
@@ -50,6 +58,7 @@ pub use session_search::{
 pub use store_health::{
     RecoveryInspection, fts_storage_compact, inspect_session_database, session_store_health,
 };
+pub use tool_pin::{stored_tool_pin, write_tool_pin};
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -114,12 +123,41 @@ pub struct SessionMetadata {
     pub model_config_json: Option<String>,
     /// The assembled system prompt Python persisted for the session.
     pub system_prompt: Option<String>,
+    /// Python's `tools[]` freeze pin text, retained as imported profile metadata.
+    pub tool_names: Option<String>,
     /// Native Python session archive state, retained as imported profile metadata.
     pub archived: bool,
     /// Whether native Python's idle sweep archived the session.
     pub auto_archived: bool,
     /// Native Python session pin state, retained as imported profile metadata.
     pub pinned: bool,
+    /// Python activity/compression/handoff and session-state columns (all optional or
+    /// defaulted, matching the upstream schema).
+    pub created_source: Option<String>,
+    pub expiry_finalized: bool,
+    pub runtime_revision: Option<i64>,
+    pub runtime_generation: Option<i64>,
+    pub git_metadata_generation: Option<i64>,
+    pub title_source: Option<String>,
+    pub last_activity_at: Option<f64>,
+    pub last_activity_description: Option<String>,
+    pub last_activity_provenance: Option<String>,
+    pub handoff_state: Option<String>,
+    pub handoff_platform: Option<String>,
+    pub handoff_error: Option<String>,
+    pub compression_failure_cooldown_until: Option<f64>,
+    pub compression_failure_error: Option<String>,
+    pub compression_fallback_streak: Option<i64>,
+    pub compression_ineffective_count: Option<i64>,
+    pub compression_recovery_deadline: Option<f64>,
+    pub compression_overload_streak: Option<i64>,
+    pub profile_name: Option<String>,
+    pub transport_profile: Option<String>,
+    pub rewind_count: Option<i64>,
+    pub hidden: bool,
+    pub last_read_at: Option<f64>,
+    pub transcript_revision: Option<i64>,
+    pub prompt_cache_clock: Option<String>,
 }
 
 /// Metadata-only row returned by the profile-local session inventory.
@@ -1302,13 +1340,17 @@ pub struct MessageMetadata {
     pub reasoning_details: Option<String>,
     /// JSON array text exactly as stored by Python (Responses reasoning items).
     pub codex_reasoning_items: Option<String>,
+    /// JSON array text exactly as stored by Python (Responses assistant message items).
+    pub codex_message_items: Option<String>,
+    /// JSON array text exactly as stored by Python (ordered Anthropic content blocks).
+    pub anthropic_content_blocks: Option<String>,
 }
 
 /// Type tag of the private reasoning carrier an import stores on assistant messages.
 pub const IMPORTED_REASONING_TYPE: &str = "hermes.imported_reasoning";
 
 /// Columns added to the Rust `messages` table after the initial schema: (name, SQL type).
-const EXTRA_MESSAGE_COLUMNS: [(&str, &str); 7] = [
+const EXTRA_MESSAGE_COLUMNS: [(&str, &str); 9] = [
     ("timestamp", "REAL"),
     ("token_count", "INTEGER"),
     ("finish_reason", "TEXT"),
@@ -1316,6 +1358,8 @@ const EXTRA_MESSAGE_COLUMNS: [(&str, &str); 7] = [
     ("reasoning_content", "TEXT"),
     ("reasoning_details", "TEXT"),
     ("codex_reasoning_items", "TEXT"),
+    ("codex_message_items", "TEXT"),
+    ("anthropic_content_blocks", "TEXT"),
 ];
 
 type ImportedSession = (
@@ -1326,7 +1370,7 @@ type ImportedSession = (
 );
 
 /// Columns added to `session_metadata` after the lineage slice: (name, SQL type).
-const EXTRA_METADATA_COLUMNS: [(&str, &str); 37] = [
+const EXTRA_METADATA_COLUMNS: [(&str, &str); 62] = [
     ("source", "TEXT"),
     ("title", "TEXT"),
     ("model", "TEXT"),
@@ -1359,11 +1403,36 @@ const EXTRA_METADATA_COLUMNS: [(&str, &str); 37] = [
     ("tool_call_count", "INTEGER"),
     ("memory_snapshot", "TEXT"),
     ("system_prompt", "TEXT"),
+    ("tool_names", "TEXT"),
     ("model_config", "TEXT"),
     ("archived", "INTEGER NOT NULL DEFAULT 0"),
     ("auto_archived", "INTEGER NOT NULL DEFAULT 0"),
     ("pinned", "INTEGER NOT NULL DEFAULT 0"),
     ("rewind_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("created_source", "TEXT"),
+    ("expiry_finalized", "INTEGER NOT NULL DEFAULT 0"),
+    ("runtime_revision", "INTEGER"),
+    ("runtime_generation", "INTEGER"),
+    ("git_metadata_generation", "INTEGER"),
+    ("title_source", "TEXT"),
+    ("last_activity_at", "REAL"),
+    ("last_activity_description", "TEXT"),
+    ("last_activity_provenance", "TEXT"),
+    ("handoff_state", "TEXT"),
+    ("handoff_platform", "TEXT"),
+    ("handoff_error", "TEXT"),
+    ("compression_failure_cooldown_until", "REAL"),
+    ("compression_failure_error", "TEXT"),
+    ("compression_fallback_streak", "INTEGER"),
+    ("compression_ineffective_count", "INTEGER"),
+    ("compression_recovery_deadline", "REAL"),
+    ("compression_overload_streak", "INTEGER"),
+    ("profile_name", "TEXT"),
+    ("transport_profile", "TEXT"),
+    ("hidden", "INTEGER NOT NULL DEFAULT 0"),
+    ("last_read_at", "REAL"),
+    ("transcript_revision", "INTEGER"),
+    ("prompt_cache_clock", "TEXT"),
 ];
 
 /// Read the pinned Python Hermes SQLite session format without opening it for writes.
@@ -1409,26 +1478,32 @@ fn read_python_sessions_with_metadata(
             return Err(io::Error::other("Python snapshot cannot have hard links").into());
         }
     }
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let sidecar = sqlite_sidecar(&source, suffix);
-        match fs::symlink_metadata(sidecar) {
-            Ok(_) => {
-                return Err(io::Error::other(format!(
-                    "Python source is not a standalone SQLite snapshot: {suffix} sidecar exists"
-                ))
-                .into());
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+    let journal = sqlite_sidecar(&source, "-journal");
+    if fs::symlink_metadata(&journal).is_ok() {
+        return Err(io::Error::other(
+            "Python source is not a standalone SQLite snapshot: -journal sidecar exists",
+        )
+        .into());
     }
-    let uri = immutable_sqlite_uri(&source)?;
-    let mut connection = Connection::open_with_flags(
-        uri,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_URI
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
+    // A WAL-mode store can be read as a coherent snapshot only with its committed WAL frames.
+    // Copy the main file and sidecars into an isolated temporary directory and read that copy,
+    // so SQLite's WAL recovery never writes the user's source files or directory.
+    let snapshot = prepare_python_snapshot(&source)?;
+    let readable = snapshot.path();
+    let mut connection = if snapshot.copied {
+        Connection::open_with_flags(
+            readable,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?
+    } else {
+        let uri = immutable_sqlite_uri(readable)?;
+        Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?
+    };
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
     let columns = {
         let mut statement = transaction.prepare("PRAGMA table_info(messages)")?;
@@ -1554,7 +1629,7 @@ enum SessionColumn {
 }
 
 /// Python `sessions` columns read for import, in selection order.
-const PYTHON_SESSION_COLUMNS: [(&str, SessionColumn); 36] = [
+const PYTHON_SESSION_COLUMNS: [(&str, SessionColumn); 62] = [
     ("source", SessionColumn::Text),
     ("parent_session_id", SessionColumn::Text),
     ("started_at", SessionColumn::Real),
@@ -1587,10 +1662,36 @@ const PYTHON_SESSION_COLUMNS: [(&str, SessionColumn); 36] = [
     ("display_name", SessionColumn::Text),
     ("origin_json", SessionColumn::Text),
     ("system_prompt", SessionColumn::Text),
+    ("tool_names", SessionColumn::Text),
     ("model_config", SessionColumn::JsonObject),
     ("archived", SessionColumn::Flag),
     ("auto_archived", SessionColumn::Flag),
     ("pinned", SessionColumn::Flag),
+    ("created_source", SessionColumn::Text),
+    ("expiry_finalized", SessionColumn::Flag),
+    ("runtime_revision", SessionColumn::Count),
+    ("runtime_generation", SessionColumn::Count),
+    ("git_metadata_generation", SessionColumn::Count),
+    ("title_source", SessionColumn::Text),
+    ("last_activity_at", SessionColumn::Real),
+    ("last_activity_description", SessionColumn::Text),
+    ("last_activity_provenance", SessionColumn::Text),
+    ("handoff_state", SessionColumn::Text),
+    ("handoff_platform", SessionColumn::Text),
+    ("handoff_error", SessionColumn::Text),
+    ("compression_failure_cooldown_until", SessionColumn::Real),
+    ("compression_failure_error", SessionColumn::Text),
+    ("compression_fallback_streak", SessionColumn::Count),
+    ("compression_ineffective_count", SessionColumn::Count),
+    ("compression_recovery_deadline", SessionColumn::Real),
+    ("compression_overload_streak", SessionColumn::Count),
+    ("profile_name", SessionColumn::Text),
+    ("transport_profile", SessionColumn::Text),
+    ("rewind_count", SessionColumn::Count),
+    ("hidden", SessionColumn::Flag),
+    ("last_read_at", SessionColumn::Real),
+    ("transcript_revision", SessionColumn::Count),
+    ("prompt_cache_clock", SessionColumn::Text),
 ];
 
 fn python_session_metadata(
@@ -1686,10 +1787,36 @@ fn python_session_metadata(
         display_name: text.remove("display_name"),
         origin_json: text.remove("origin_json"),
         system_prompt: text.remove("system_prompt"),
+        tool_names: text.remove("tool_names"),
         model_config_json: text.remove("model_config"),
         archived: flags.get("archived").copied().unwrap_or(false),
         auto_archived: flags.get("auto_archived").copied().unwrap_or(false),
         pinned: flags.get("pinned").copied().unwrap_or(false),
+        created_source: text.remove("created_source"),
+        expiry_finalized: flags.get("expiry_finalized").copied().unwrap_or(false),
+        runtime_revision: count.remove("runtime_revision"),
+        runtime_generation: count.remove("runtime_generation"),
+        git_metadata_generation: count.remove("git_metadata_generation"),
+        title_source: text.remove("title_source"),
+        last_activity_at: real.remove("last_activity_at"),
+        last_activity_description: text.remove("last_activity_description"),
+        last_activity_provenance: text.remove("last_activity_provenance"),
+        handoff_state: text.remove("handoff_state"),
+        handoff_platform: text.remove("handoff_platform"),
+        handoff_error: text.remove("handoff_error"),
+        compression_failure_cooldown_until: real.remove("compression_failure_cooldown_until"),
+        compression_failure_error: text.remove("compression_failure_error"),
+        compression_fallback_streak: count.remove("compression_fallback_streak"),
+        compression_ineffective_count: count.remove("compression_ineffective_count"),
+        compression_recovery_deadline: real.remove("compression_recovery_deadline"),
+        compression_overload_streak: count.remove("compression_overload_streak"),
+        profile_name: text.remove("profile_name"),
+        transport_profile: text.remove("transport_profile"),
+        rewind_count: count.remove("rewind_count"),
+        hidden: flags.get("hidden").copied().unwrap_or(false),
+        last_read_at: real.remove("last_read_at"),
+        transcript_revision: count.remove("transcript_revision"),
+        prompt_cache_clock: text.remove("prompt_cache_clock"),
     })
 }
 
@@ -1714,6 +1841,8 @@ fn read_python_session_messages(
                 row.get::<_, rusqlite::types::Value>(11)?,
                 row.get::<_, rusqlite::types::Value>(12)?,
                 row.get::<_, rusqlite::types::Value>(13)?,
+                row.get::<_, rusqlite::types::Value>(14)?,
+                row.get::<_, rusqlite::types::Value>(15)?,
             ],
         ))
     })?;
@@ -1864,7 +1993,7 @@ fn read_python_session_messages(
 }
 
 fn python_message_metadata(
-    raw: [rusqlite::types::Value; 7],
+    raw: [rusqlite::types::Value; 9],
     row_id: i64,
 ) -> io::Result<MessageMetadata> {
     use rusqlite::types::Value;
@@ -1876,6 +2005,8 @@ fn python_message_metadata(
         reasoning_content,
         reasoning_details,
         codex_reasoning_items,
+        codex_message_items,
+        anthropic_content_blocks,
     ] = raw;
     let timestamp = match timestamp {
         Value::Null => None,
@@ -1906,12 +2037,22 @@ fn python_message_metadata(
     }
     let codex_reasoning_items =
         python_optional_text(codex_reasoning_items, "codex_reasoning_items", row_id)?;
-    if let Some(items) = &codex_reasoning_items
-        && !serde_json::from_str::<serde_json::Value>(items).is_ok_and(|v| v.is_array())
-    {
-        return Err(io::Error::other(format!(
-            "malformed Python message at row {row_id}: codex_reasoning_items is not a JSON array"
-        )));
+    let codex_message_items =
+        python_optional_text(codex_message_items, "codex_message_items", row_id)?;
+    let anthropic_content_blocks =
+        python_optional_text(anthropic_content_blocks, "anthropic_content_blocks", row_id)?;
+    for (field, value) in [
+        ("codex_reasoning_items", &codex_reasoning_items),
+        ("codex_message_items", &codex_message_items),
+        ("anthropic_content_blocks", &anthropic_content_blocks),
+    ] {
+        if let Some(items) = value
+            && !serde_json::from_str::<serde_json::Value>(items).is_ok_and(|v| v.is_array())
+        {
+            return Err(io::Error::other(format!(
+                "malformed Python message at row {row_id}: {field} is not a JSON array"
+            )));
+        }
     }
     Ok(MessageMetadata {
         timestamp,
@@ -1921,6 +2062,8 @@ fn python_message_metadata(
         reasoning_content: python_optional_text(reasoning_content, "reasoning_content", row_id)?,
         reasoning_details,
         codex_reasoning_items,
+        codex_message_items,
+        anthropic_content_blocks,
     })
 }
 
@@ -1946,6 +2089,18 @@ fn imported_reasoning(meta: &MessageMetadata) -> Vec<serde_json::Value> {
         .filter(|value| !value.is_null())
     {
         carrier.insert("reasoning_details".into(), details);
+    }
+    for (key, value) in [
+        ("codex_message_items", &meta.codex_message_items),
+        ("anthropic_content_blocks", &meta.anthropic_content_blocks),
+    ] {
+        if let Some(parsed) = value
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+            .filter(|value| !value.is_null())
+        {
+            carrier.insert(key.into(), parsed);
+        }
     }
     if carrier.len() > 1 {
         items.push(serde_json::Value::Object(carrier));
@@ -2033,9 +2188,18 @@ fn import_python_sessions_impl(
              cost_status, cost_source, pricing_version, billing_provider, billing_base_url, \
              billing_mode, api_call_count, cwd, git_branch, git_repo_root, user_id, session_key, \
              chat_id, chat_type, thread_id, display_name, origin_json, message_count, \
-             tool_call_count, system_prompt, model_config, archived, auto_archived, pinned) \
+             tool_call_count, system_prompt, tool_names, model_config, archived, auto_archived, pinned, \
+             created_source, expiry_finalized, runtime_revision, runtime_generation, \
+             git_metadata_generation, title_source, last_activity_at, last_activity_description, \
+             last_activity_provenance, handoff_state, handoff_platform, handoff_error, \
+             compression_failure_cooldown_until, compression_failure_error, \
+             compression_fallback_streak, compression_ineffective_count, \
+             compression_recovery_deadline, compression_overload_streak, profile_name, \
+             transport_profile, rewind_count, hidden, last_read_at, \
+             transcript_revision, prompt_cache_clock) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39)",
+             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, \
+             ?40, ?41, ?42, ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50, ?51, ?52, ?53, ?54, ?55, ?56, ?57, ?58, ?59, ?60, ?61, ?62, ?63, ?64, ?65)",
         )?;
         for (id, metadata, messages, _) in &sessions {
             let tool_calls: usize = messages
@@ -2081,18 +2245,45 @@ fn import_python_sessions_impl(
                 messages.len() as i64,
                 tool_calls as i64,
                 metadata.system_prompt.as_deref(),
+                metadata.tool_names.as_deref(),
                 metadata.model_config_json.as_deref(),
                 metadata.archived,
                 metadata.auto_archived,
                 metadata.pinned,
+                metadata.created_source.as_deref(),
+                metadata.expiry_finalized,
+                metadata.runtime_revision,
+                metadata.runtime_generation,
+                metadata.git_metadata_generation,
+                metadata.title_source.as_deref(),
+                metadata.last_activity_at,
+                metadata.last_activity_description.as_deref(),
+                metadata.last_activity_provenance.as_deref(),
+                metadata.handoff_state.as_deref(),
+                metadata.handoff_platform.as_deref(),
+                metadata.handoff_error.as_deref(),
+                metadata.compression_failure_cooldown_until,
+                metadata.compression_failure_error.as_deref(),
+                metadata.compression_fallback_streak,
+                metadata.compression_ineffective_count,
+                metadata.compression_recovery_deadline,
+                metadata.compression_overload_streak,
+                metadata.profile_name.as_deref(),
+                metadata.transport_profile.as_deref(),
+                metadata.rewind_count.unwrap_or(0),
+                metadata.hidden,
+                metadata.last_read_at,
+                metadata.transcript_revision,
+                metadata.prompt_cache_clock.as_deref(),
             ])?;
         }
     }
     {
         let mut insert = transaction.prepare(
             "INSERT INTO messages(session_id, payload, timestamp, token_count, finish_reason, \
-             reasoning, reasoning_content, reasoning_details, codex_reasoning_items) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             reasoning, reasoning_content, reasoning_details, codex_reasoning_items, \
+             codex_message_items, anthropic_content_blocks) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?;
         for (id, _, messages, message_metadata) in &sessions {
             for (message, meta) in messages.iter().zip(message_metadata) {
@@ -2106,6 +2297,8 @@ fn import_python_sessions_impl(
                     meta.reasoning_content.as_deref(),
                     meta.reasoning_details.as_deref(),
                     meta.codex_reasoning_items.as_deref(),
+                    meta.codex_message_items.as_deref(),
+                    meta.anthropic_content_blocks.as_deref(),
                 ])?;
             }
         }
@@ -2286,6 +2479,110 @@ fn sqlite_sidecar(source: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
+/// A private copy of a WAL-backed Python snapshot. Dropping it removes the copy and any
+/// recovered SQLite sidecars; the original source files are only ever read.
+struct PreparedPythonSnapshot {
+    copied: bool,
+    dir: Option<PathBuf>,
+    path: PathBuf,
+}
+
+impl PreparedPythonSnapshot {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for PreparedPythonSnapshot {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.dir {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn validate_python_sidecar(path: &Path, suffix: &str) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.nlink() != 1 {
+                    return Err(io::Error::other(format!(
+                        "Python snapshot sidecar {suffix} cannot have hard links"
+                    )));
+                }
+            }
+            Ok(true)
+        }
+        Ok(_) => Err(io::Error::other(format!(
+            "Python snapshot sidecar {suffix} must be a regular file"
+        ))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn unique_snapshot_dir() -> io::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let base = std::env::temp_dir();
+    let base = fs::canonicalize(&base).unwrap_or(base);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    for _ in 0..128 {
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = base.join(format!(
+            "hermes-python-snapshot-{}-{nanos}-{serial}",
+            std::process::id()
+        ));
+        match fs::create_dir(&path) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+                }
+                return Ok(path);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other(
+        "could not allocate a temporary Python snapshot directory",
+    ))
+}
+
+fn prepare_python_snapshot(source: &Path) -> io::Result<PreparedPythonSnapshot> {
+    let wal = sqlite_sidecar(source, "-wal");
+    let shm = sqlite_sidecar(source, "-shm");
+    let has_wal = validate_python_sidecar(&wal, "-wal")?;
+    let has_shm = validate_python_sidecar(&shm, "-shm")?;
+    if !has_wal && !has_shm {
+        return Ok(PreparedPythonSnapshot {
+            copied: false,
+            dir: None,
+            path: source.to_path_buf(),
+        });
+    }
+    let dir = unique_snapshot_dir()?;
+    let snapshot = PreparedPythonSnapshot {
+        copied: true,
+        dir: Some(dir.clone()),
+        path: dir.join("snapshot.sqlite3"),
+    };
+    fs::copy(source, &snapshot.path)?;
+    if has_wal {
+        fs::copy(&wal, sqlite_sidecar(&snapshot.path, "-wal"))?;
+    }
+    if has_shm {
+        fs::copy(&shm, sqlite_sidecar(&snapshot.path, "-shm"))?;
+    }
+    Ok(snapshot)
+}
+
 fn immutable_sqlite_uri(source: &Path) -> io::Result<String> {
     let path = if source.is_absolute() {
         source.to_path_buf()
@@ -2449,10 +2746,20 @@ fn metadata_row_state(connection: &Connection, id: &str) -> Result<MetadataRow, 
     }
     let bare = columns
         .iter()
-        .filter(|name| !matches!(name.as_str(), "session_id" | "system_prompt"))
-        .map(|name| {
-            let name = quote_identifier(name);
-            format!("({name} IS NULL OR {name} = 0)")
+        .filter(|name| !matches!(name.as_str(), "session_id" | "system_prompt" | "tool_names"))
+        .filter_map(|name| {
+            let quoted = quote_identifier(name);
+            if name == "model_config" {
+                // A freshly built session may stamp the refresh epoch before its metadata row is
+                // opened; that alone still leaves the row bare enough for a new-session open.
+                Some(format!(
+                    "({quoted} IS NULL OR (json_valid({quoted}) AND NOT EXISTS (SELECT 1 FROM json_each({quoted}) WHERE key != 'prompt_refresh_epoch')))"
+                ))
+            } else if name == "session_id" || name == "system_prompt" || name == "tool_names" {
+                None
+            } else {
+                Some(format!("({quoted} IS NULL OR {quoted} = 0)"))
+            }
         })
         .collect::<Vec<_>>()
         .join(" AND ");
@@ -2620,21 +2927,42 @@ impl SqliteSession {
     }
 }
 
-/// Session metadata used by Markdown/QMD exports.
+/// Session metadata used by `/save` and Markdown/QMD exports.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SessionExportMetadata {
     pub title: Option<String>,
     pub source: Option<String>,
+    pub parent_session_id: Option<String>,
     pub model: Option<String>,
+    pub model_config: Option<String>,
     pub provider: Option<String>,
+    pub billing_base_url: Option<String>,
+    pub billing_mode: Option<String>,
     pub cwd: Option<String>,
     pub git_branch: Option<String>,
+    pub git_repo_root: Option<String>,
     pub started_at: Option<f64>,
     pub ended_at: Option<f64>,
     pub last_active: Option<f64>,
+    pub end_reason: Option<String>,
     pub archived: bool,
+    pub auto_archived: bool,
+    pub pinned: bool,
+    pub rewind_count: u64,
     pub message_count: u64,
     pub tool_call_count: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub api_call_count: u64,
+    pub estimated_cost_usd: Option<f64>,
+    pub actual_cost_usd: Option<f64>,
+    pub cost_status: Option<String>,
+    pub cost_source: Option<String>,
+    pub pricing_version: Option<String>,
+    pub system_prompt: Option<String>,
 }
 
 pub async fn session_export_metadata(
@@ -2650,30 +2978,107 @@ pub async fn session_export_metadata(
         let connection = connect_existing(&db_path)?;
         let row = connection
             .query_row(
-                "SELECT title, source, model, billing_provider, cwd, git_branch, started_at, ended_at, \
-                 (SELECT MAX(timestamp) FROM messages WHERE session_id = ?1), \
-                 COALESCE(archived, 0), COALESCE(message_count, 0), COALESCE(tool_call_count, 0) \
+                "SELECT title, source, parent_session_id, model, model_config, billing_provider, \
+                 billing_base_url, billing_mode, cwd, git_branch, git_repo_root, started_at, ended_at, \
+                 (SELECT MAX(timestamp) FROM messages WHERE session_id = ?1), end_reason, \
+                 COALESCE(archived, 0), COALESCE(auto_archived, 0), COALESCE(pinned, 0), \
+                 COALESCE(rewind_count, 0), COALESCE(message_count, 0), COALESCE(tool_call_count, 0), \
+                 COALESCE(input_tokens, 0), COALESCE(output_tokens, 0), \
+                 COALESCE(cache_read_tokens, 0), COALESCE(cache_write_tokens, 0), \
+                 COALESCE(reasoning_tokens, 0), COALESCE(api_call_count, 0), \
+                 estimated_cost_usd, actual_cost_usd, cost_status, cost_source, pricing_version, \
+                 system_prompt \
                  FROM session_metadata WHERE session_id = ?1",
                 [id.as_str()],
                 |row| {
                     Ok(SessionExportMetadata {
                         title: row.get(0)?,
                         source: row.get(1)?,
-                        model: row.get(2)?,
-                        provider: row.get(3)?,
-                        cwd: row.get(4)?,
-                        git_branch: row.get(5)?,
-                        started_at: row.get(6)?,
-                        ended_at: row.get(7)?,
-                        last_active: row.get(8)?,
-                        archived: row.get::<_, i64>(9)? != 0,
-                        message_count: row.get::<_, i64>(10)?.max(0) as u64,
-                        tool_call_count: row.get::<_, i64>(11)?.max(0) as u64,
+                        parent_session_id: row.get(2)?,
+                        model: row.get(3)?,
+                        model_config: row.get(4)?,
+                        provider: row.get(5)?,
+                        billing_base_url: row.get(6)?,
+                        billing_mode: row.get(7)?,
+                        cwd: row.get(8)?,
+                        git_branch: row.get(9)?,
+                        git_repo_root: row.get(10)?,
+                        started_at: row.get(11)?,
+                        ended_at: row.get(12)?,
+                        last_active: row.get(13)?,
+                        end_reason: row.get(14)?,
+                        archived: row.get::<_, i64>(15)? != 0,
+                        auto_archived: row.get::<_, i64>(16)? != 0,
+                        pinned: row.get::<_, i64>(17)? != 0,
+                        rewind_count: row.get::<_, i64>(18)?.max(0) as u64,
+                        message_count: row.get::<_, i64>(19)?.max(0) as u64,
+                        tool_call_count: row.get::<_, i64>(20)?.max(0) as u64,
+                        input_tokens: row.get::<_, i64>(21)?.max(0) as u64,
+                        output_tokens: row.get::<_, i64>(22)?.max(0) as u64,
+                        cache_read_tokens: row.get::<_, i64>(23)?.max(0) as u64,
+                        cache_write_tokens: row.get::<_, i64>(24)?.max(0) as u64,
+                        reasoning_tokens: row.get::<_, i64>(25)?.max(0) as u64,
+                        api_call_count: row.get::<_, i64>(26)?.max(0) as u64,
+                        estimated_cost_usd: row.get(27)?,
+                        actual_cost_usd: row.get(28)?,
+                        cost_status: row.get(29)?,
+                        cost_source: row.get(30)?,
+                        pricing_version: row.get(31)?,
+                        system_prompt: row.get(32)?,
                     })
                 },
             )
             .optional()?;
         Ok(row)
+    })
+    .await?
+}
+
+/// One active stored message row for `/save` (id, timestamp and raw payload).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionExportMessage {
+    pub sequence: i64,
+    pub timestamp: Option<f64>,
+    pub payload: String,
+}
+
+/// Every active message row of a session in storage order, handshake-free read-only.
+pub async fn session_export_messages(
+    root: PathBuf,
+    id: SessionId,
+) -> Result<Vec<SessionExportMessage>, AdapterError> {
+    tokio::task::spawn_blocking(move || {
+        let (root, _) = prepare_profile_layout(&root)?;
+        let db_path = root.join("sessions.sqlite3");
+        if !db_path.is_file() {
+            return Ok(Vec::new());
+        }
+        let connection = connect_existing(&db_path)?;
+        let has_active: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'active')",
+            [],
+            |row| row.get(0),
+        )?;
+        let has_timestamp: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'timestamp')",
+            [],
+            |row| row.get(0),
+        )?;
+        let timestamp = if has_timestamp { "timestamp" } else { "NULL" };
+        let active = if has_active { " AND active = 1" } else { "" };
+        let sql = format!(
+            "SELECT sequence, {timestamp}, payload FROM messages WHERE session_id = ?1{active} ORDER BY sequence"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map([id.as_str()], |row| {
+            Ok(SessionExportMessage {
+                sequence: row.get(0)?,
+                timestamp: row.get(1)?,
+                payload: row.get(2)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(AdapterError::from)
     })
     .await?
 }
@@ -2701,6 +3106,50 @@ pub async fn stored_system_prompt(
         Ok(stored.filter(|prompt| !prompt.is_empty()))
     })
     .await?
+}
+
+/// Replace a session's stored system prompt unconditionally (a stale-runtime rebuild), creating
+/// its bare metadata row when needed.
+pub async fn replace_stored_system_prompt(
+    root: PathBuf,
+    id: SessionId,
+    prompt: String,
+) -> Result<(), AdapterError> {
+    tokio::task::spawn_blocking(move || {
+        let (root, _) = prepare_profile_layout(&root)?;
+        let mut connection = connect(&root.join("sessions.sqlite3"))?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        initialize_session_schema(&transaction)?;
+        transaction.execute(
+            "INSERT INTO session_metadata(session_id) VALUES (?1) \
+             ON CONFLICT(session_id) DO NOTHING",
+            [id.as_str()],
+        )?;
+        transaction.execute(
+            "UPDATE session_metadata SET system_prompt = ?2 WHERE session_id = ?1",
+            params![id.as_str(), prompt],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    })
+    .await?
+}
+
+/// The persisted `tools[]` freeze pin for a session, or `None` when absent/unusable.
+pub async fn stored_session_tool_pin(
+    root: PathBuf,
+    id: SessionId,
+) -> Result<Option<serde_json::Value>, AdapterError> {
+    tokio::task::spawn_blocking(move || stored_tool_pin(&root, id.as_str())).await?
+}
+
+/// Persist a session's `tools[]` freeze pin.
+pub async fn pin_session_tool_pin(
+    root: PathBuf,
+    id: SessionId,
+    pin: serde_json::Value,
+) -> Result<(), AdapterError> {
+    tokio::task::spawn_blocking(move || write_tool_pin(&root, id.as_str(), &pin)).await?
 }
 
 /// Record an imported session's provenance and workspace: `source` and `cwd` on the metadata

@@ -12,6 +12,15 @@ const LADDER: [&str; 8] = [
 const GPT56: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
 const LEGACY: [&str; 5] = ["none", "low", "medium", "high", "xhigh"];
 const ASTRA: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+const XAI_GROK46: [&str; 4] = ["low", "medium", "high", "xhigh"];
+const XAI_LEGACY: [&str; 3] = ["low", "medium", "high"];
+const GROK_EFFORT_CAPABLE_PREFIXES: [&str; 5] = [
+    "grok-3-mini",
+    "grok-4.20-multi-agent",
+    "grok-4.3",
+    "grok-4.5",
+    "grok-4.6",
+];
 
 fn bare(model: &str) -> String {
     let lower = model.trim().to_lowercase();
@@ -118,11 +127,27 @@ fn clamp(effort: &str, supported: &[&str]) -> String {
     chosen.map_or_else(|| effort.to_owned(), |index| LADDER[index].to_owned())
 }
 
-/// `(effort, enabled)` from `_resolve_reasoning` for the generic route.
-fn resolve(
+fn is_grok_46_family(model: &str) -> bool {
+    let name = model.trim().to_lowercase().replace('_', "-");
+    let name = name.rsplit('/').next().unwrap_or("");
+    name == "grok-4.6" || name.starts_with("grok-4.6-")
+}
+
+/// `grok_supports_reasoning_effort`: unlisted Grok models reason natively but 400 on the knob.
+fn grok_supports_reasoning_effort(model: &str) -> bool {
+    let name = model.trim().to_lowercase();
+    let name = name.rsplit('/').next().unwrap_or("");
+    !name.is_empty()
+        && GROK_EFFORT_CAPABLE_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
+fn resolve_with(
     model: &str,
     base_url: &str,
     config: Option<&ReasoningConfig>,
+    is_xai: bool,
 ) -> (Option<String>, bool) {
     let mut effort = "medium".to_owned();
     let mut enabled = true;
@@ -131,7 +156,15 @@ fn resolve(
         Some(ReasoningConfig::Effort(level)) => effort.clone_from(level),
         None => {}
     }
-    let supported = route_efforts(model, base_url);
+    let supported: &[&str] = if is_xai {
+        if is_grok_46_family(model) {
+            &XAI_GROK46
+        } else {
+            &XAI_LEGACY
+        }
+    } else {
+        route_efforts(model, base_url)
+    };
     if supported.is_empty() {
         return (None, false);
     }
@@ -142,26 +175,70 @@ fn resolve(
     (Some(clamp(&effort, supported)), true)
 }
 
-/// The `reasoning` / `include` request fields (`_reasoning_fields`, generic
-/// branch). Returns `(reasoning, include)`.
+/// Whether the route sends a reasoning effort (used to gate `reasoning.context`).
+pub(super) fn enabled(
+    model: &str,
+    base_url: &str,
+    config: Option<&ReasoningConfig>,
+    is_xai: bool,
+) -> bool {
+    resolve_with(model, base_url, config, is_xai).1
+}
+
+/// The `reasoning` / `include` request fields (`_reasoning_fields`). Returns
+/// `(reasoning, include)`.
+pub(super) fn fields_for(
+    model: &str,
+    base_url: &str,
+    config: Option<&ReasoningConfig>,
+    is_xai: bool,
+    profile_reasoning: bool,
+    profile_payload: Option<&Value>,
+    all_turns: bool,
+) -> (Option<Value>, Vec<&'static str>) {
+    const INCLUDE: &str = "reasoning.encrypted_content";
+    let (effort, enabled) = resolve_with(model, base_url, config, is_xai);
+    if enabled && is_xai {
+        if grok_supports_reasoning_effort(model) {
+            return (
+                Some(json!({"effort": effort.unwrap_or_default()})),
+                vec![INCLUDE],
+            );
+        }
+        return (None, vec![INCLUDE]);
+    }
+    if enabled {
+        if profile_reasoning {
+            let payload = profile_payload.map(|payload| {
+                let mut merged = payload.as_object().cloned().unwrap_or_default();
+                merged.insert("summary".to_owned(), json!("auto"));
+                Value::Object(merged)
+            });
+            return (payload, Vec::new());
+        }
+        let effort = effort.unwrap_or_default();
+        let reasoning = if all_turns {
+            json!({"effort": effort, "summary": "auto", "context": "all_turns"})
+        } else {
+            json!({"effort": effort, "summary": "auto"})
+        };
+        (Some(reasoning), vec![INCLUDE])
+    } else if !profile_reasoning && !is_xai {
+        let reasoning = (effort.as_deref() == Some("none")).then(|| json!({"effort": "none"}));
+        (reasoning, Vec::new())
+    } else {
+        (None, Vec::new())
+    }
+}
+
+/// Generic route wrapper retained for direct callers/tests.
+#[cfg(test)]
 pub(super) fn fields(
     model: &str,
     base_url: &str,
     config: Option<&ReasoningConfig>,
 ) -> (Option<Value>, Vec<&'static str>) {
-    const INCLUDE: &str = "reasoning.encrypted_content";
-    let (effort, enabled) = resolve(model, base_url, config);
-    if enabled {
-        let effort = effort.unwrap_or_default();
-        (
-            Some(json!({"effort": effort, "summary": "auto"})),
-            vec![INCLUDE],
-        )
-    } else if effort.as_deref() == Some("none") {
-        (Some(json!({"effort": "none"})), Vec::new())
-    } else {
-        (None, Vec::new())
-    }
+    fields_for(model, base_url, config, false, false, None, false)
 }
 
 #[cfg(test)]

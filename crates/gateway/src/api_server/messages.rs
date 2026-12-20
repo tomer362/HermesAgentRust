@@ -38,7 +38,7 @@ pub(super) struct ChatTurn {
     pub first_user: String,
 }
 
-enum Content {
+pub(super) enum Content {
     Text(String),
     /// Valid image parts are accepted upstream but cannot be sent by this port yet.
     Image,
@@ -260,7 +260,7 @@ fn content_error(code: &str, message: &str) -> ContentError {
 }
 
 /// `_normalize_multimodal_content`, with image parts validated but not forwarded.
-fn normalize_multimodal(content: &Value) -> Result<Content, ContentError> {
+pub(super) fn normalize_multimodal(content: &Value) -> Result<Content, ContentError> {
     let items = match content {
         Value::Null => return Ok(Content::Text(String::new())),
         Value::String(text) => return Ok(Content::Text(cap_text(text.clone()))),
@@ -362,16 +362,21 @@ fn validate_image_part(part: &Map<String, Value>) -> Result<(), ContentError> {
 
 /// `_coerce_request_bool` with a false default.
 pub(super) fn coerce_request_bool(value: Option<&Value>) -> bool {
+    coerce_request_bool_default(value, false)
+}
+
+/// `_coerce_request_bool(value, default)`: explicit bool-ish scalars only; any
+/// other value (including an unrecognized string) keeps `default`.
+pub(super) fn coerce_request_bool_default(value: Option<&Value>, default: bool) -> bool {
     match value {
         Some(Value::Bool(flag)) => *flag,
-        Some(Value::String(text)) => {
-            matches!(
-                text.trim().to_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        }
+        Some(Value::String(text)) => match text.trim().to_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => default,
+        },
         Some(Value::Number(number)) => number.as_f64().is_some_and(|number| number != 0.0),
-        _ => false,
+        _ => default,
     }
 }
 
