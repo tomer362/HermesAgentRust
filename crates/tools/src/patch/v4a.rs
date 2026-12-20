@@ -16,6 +16,8 @@ use super::{
     GUTTER_STRIPPED_NOTE, NO_MATCH, Replacement, boundary_note, diff_between, is_already_applied,
     is_python_whitespace, miss_suffix, no_match_hint, redact, replace_text,
 };
+use crate::lint::Toolchain;
+use crate::lsp::LspService;
 use crate::read_file::MAX_FILE_BYTES;
 use crate::workspace::{Workspace, WorkspaceRead, WorkspaceWrite};
 use crate::write_file;
@@ -871,6 +873,8 @@ pub(super) fn apply(
     workspace: &Workspace,
     arguments: &Value,
     cancel: &CancellationToken,
+    tools: &Toolchain,
+    lsp: &std::sync::Arc<LspService>,
 ) -> io::Result<Value> {
     let patch = body(arguments)?;
     let headers = header_paths(patch)?;
@@ -897,6 +901,7 @@ pub(super) fn apply(
     let mut errors = Vec::new();
     let mut notes: Vec<String> = Vec::new();
     let mut lint = serde_json::Map::new();
+    let mut lsp_blocks: Vec<String> = Vec::new();
     for op in &planned {
         let verb = match op.kind {
             Kind::Add => "add",
@@ -904,9 +909,10 @@ pub(super) fn apply(
             Kind::Move => "move",
             Kind::Update => "update",
         };
-        let pre = matches!(op.kind, Kind::Update)
-            .then(|| write_file::lint_pre_content(workspace, &op.rel))
-            .flatten();
+        let pre = match op.kind {
+            Kind::Update => write_file::pre_content(workspace, &op.rel, Some(lsp)),
+            _ => None,
+        };
         match apply_op(workspace, op, cancel) {
             Ok(outcome @ (Outcome::Applied(_) | Outcome::Noted(..))) => {
                 let diff = match outcome {
@@ -924,10 +930,19 @@ pub(super) fn apply(
                     let post = std::fs::read(&resolved)
                         .ok()
                         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-                    lint.insert(
-                        op.shown.clone(),
-                        write_file::lint_result(&resolved, pre.as_deref(), post.as_deref()),
-                    );
+                    let lint_result =
+                        write_file::lint_with(tools, &resolved, pre.as_deref(), post.as_deref());
+                    if let Some(block) = write_file::lsp_diagnostics_for_edit(
+                        lsp,
+                        workspace,
+                        &resolved,
+                        &lint_result,
+                        pre.as_deref(),
+                        post.as_deref(),
+                    ) {
+                        lsp_blocks.push(block);
+                    }
+                    lint.insert(op.shown.clone(), lint_result.to_value());
                 }
                 match op.kind {
                     Kind::Add => created.push(op.shown.clone()),
@@ -972,6 +987,9 @@ pub(super) fn apply(
     }
     if !lint.is_empty() {
         result["lint"] = Value::Object(lint);
+    }
+    if !lsp_blocks.is_empty() {
+        result["lsp_diagnostics"] = json!(lsp_blocks.join("\n\n"));
     }
     if !created.is_empty() {
         result["files_created"] = json!(created);
@@ -1076,10 +1094,14 @@ mod tests {
     }
 
     fn run(workspace: &Workspace, patch: &str) -> Value {
+        let tools = Toolchain::system();
+        let lsp = crate::lsp::service_for(None);
         apply(
             workspace,
             &json!({"patch": patch}),
             &CancellationToken::new(),
+            &tools,
+            &lsp,
         )
         .unwrap()
     }

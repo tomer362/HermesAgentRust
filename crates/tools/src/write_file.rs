@@ -12,6 +12,8 @@ use tokio_util::sync::CancellationToken;
 use crate::binary_extensions::{
     has_binary_extension, has_opaque_document_extension, is_pdf_path, is_sqlite_sidecar,
 };
+use crate::lint::{Lint, Toolchain};
+use crate::lsp::{LspService, service_for};
 use crate::profile_config;
 use crate::read_file::{MAX_FILE_BYTES, UNCHANGED_MESSAGE};
 use crate::workspace::{Workspace, WorkspaceRead, WorkspaceWrite};
@@ -235,6 +237,20 @@ pub fn validate_syntax(path: &Path, content: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Upstream's pre-write capture decision: the union of in-process linters and
+/// extensions an active LSP server handles.
+pub fn pre_content(workspace: &Workspace, rel: &Path, lsp: Option<&LspService>) -> Option<String> {
+    let wanted = crate::lint::wants_pre_content(rel)
+        || lsp.is_some_and(|lsp| crate::lint::wants_pre_content_for(rel, lsp));
+    if !wanted {
+        return None;
+    }
+    match workspace.read(rel, MAX_FILE_BYTES) {
+        Ok(WorkspaceRead::File(snapshot)) => String::from_utf8(snapshot.bytes).ok(),
+        _ => None,
+    }
+}
+
 /// The file's current text when upstream would capture it before a write
 /// (`want_pre`: only in-process linted extensions), for the lint delta.
 pub fn lint_pre_content(workspace: &Workspace, rel: &Path) -> Option<String> {
@@ -251,6 +267,36 @@ pub fn lint_pre_content(workspace: &Workspace, rel: &Path) -> Option<String> {
 /// file now at `resolved`, run through the installed linters.
 pub fn lint_result(resolved: &Path, pre: Option<&str>, post: Option<&str>) -> Value {
     crate::lint::check_delta(&crate::lint::Toolchain::system(), resolved, pre, post).to_value()
+}
+
+pub fn lint_with(
+    tools: &Toolchain,
+    resolved: &Path,
+    pre: Option<&str>,
+    post: Option<&str>,
+) -> Lint {
+    crate::lint::check_delta(tools, resolved, pre, post)
+}
+
+pub fn tools_for(workspace: &Workspace, lsp: &Arc<LspService>) -> Toolchain {
+    Toolchain::system()
+        .with_cwd(workspace.root_path().to_path_buf())
+        .with_lsp(Arc::clone(lsp))
+}
+
+pub fn lsp_diagnostics_for_edit(
+    lsp: &LspService,
+    workspace: &Workspace,
+    resolved: &Path,
+    lint: &Lint,
+    pre: Option<&str>,
+    post: Option<&str>,
+) -> Option<String> {
+    if lint.is_error() {
+        return None;
+    }
+    let block = lsp.diagnostics_for_edit(resolved, pre, post, Some(workspace.root_path()));
+    (!block.is_empty()).then_some(block)
 }
 
 /// `HERMES_YOLO_MODE` through the profile `.env` and process environment.
@@ -331,6 +377,15 @@ pub async fn approval(profile: PathBuf, context: ApprovalContext) -> ApprovalDec
 }
 
 pub async fn invoke(workspace: Arc<Workspace>, arguments: &Value) -> Result<String, AdapterError> {
+    let lsp = service_for(None);
+    invoke_with_lsp(workspace, lsp, arguments).await
+}
+
+pub async fn invoke_with_lsp(
+    workspace: Arc<Workspace>,
+    lsp: Arc<LspService>,
+    arguments: &Value,
+) -> Result<String, AdapterError> {
     let (path, content) = match validate(arguments) {
         Ok(values) => values,
         Err(error) => return Ok(json!({"error": error.to_string()}).to_string()),
@@ -339,6 +394,8 @@ pub async fn invoke(workspace: Arc<Workspace>, arguments: &Value) -> Result<Stri
     let raw = arguments["path"].as_str().unwrap_or_default().to_owned();
     let cancel = CancellationToken::new();
     let _cancel_on_drop = cancel.clone().drop_guard();
+    let tools = tools_for(&workspace, &lsp);
+    let started = std::time::Instant::now();
     let result = tokio::task::spawn_blocking(move || {
         if let Err(error) = check_write_target(&workspace, &path, &raw, true) {
             return json!({"error": error.to_string()});
@@ -350,22 +407,35 @@ pub async fn invoke(workspace: Arc<Workspace>, arguments: &Value) -> Result<Stri
         let rewrite_hint = previous
             .as_deref()
             .and_then(|old| whole_file_rewrite_hint(old, &content));
-        let pre = lint_pre_content(&workspace, &path);
+        let pre = pre_content(&workspace, &path, Some(&lsp));
         match workspace.write_file(&path, content.as_bytes(), MAX_FILE_BYTES, &cancel) {
             Ok(WorkspaceWrite::Written {
                 path: resolved,
                 bytes_written,
             }) => {
+                let _ = started;
+                let lint = lint_with(&tools, &resolved, pre.as_deref(), Some(&content));
+                let lsp_diagnostics = lsp_diagnostics_for_edit(
+                    &lsp,
+                    &workspace,
+                    &resolved,
+                    &lint,
+                    pre.as_deref(),
+                    Some(&content),
+                );
                 let mut result = json!({
                     "bytes_written": bytes_written,
                     "dirs_created": true,
                     "verified": true,
                     "resolved_path": resolved,
                     "files_modified": [resolved],
-                    "lint": lint_result(&resolved, pre.as_deref(), Some(&content)),
+                    "lint": lint.to_value(),
                 });
                 if let Some(hint) = rewrite_hint {
                     result["hint"] = json!(hint);
+                }
+                if let Some(block) = lsp_diagnostics {
+                    result["lsp_diagnostics"] = json!(block);
                 }
                 result
             }

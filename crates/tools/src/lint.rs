@@ -1,28 +1,53 @@
 //! Post-write syntax lint, ported from upstream `tools/file_operations_lint.py`.
 //!
-//! Upstream's external linters (`node --check`, `npx tsc --noEmit`, `go vet`,
-//! `rustfmt --check`) run when the tool exists and report `skipped` texts only
-//! when it does not. Python is parsed in-process upstream; here the interpreter
-//! found on `PATH` runs `ast.parse`, and the skip text applies when none exists.
-//! Not ported: the LSP tiers (redundancy skip, diagnostics), the
-//! trusted-workspace skip and the Hermes-managed Node lookup.
+//! External linters (`node --check`, `npx tsc --noEmit`, `go vet`,
+//! `rustfmt --check`) run when the tool exists; Python is parsed through the
+//! found interpreter's `ast.parse`. The LSP-dependent tiers are ported too:
+//! `.ts`/`.go`/`.rs` skip shell linters when the LSP tier claims the file,
+//! `.ts`/`.rs` skip on an untrusted local workspace, and `.js`/`.ts` run under
+//! PM's Hermes-managed Node (never the user's PATH copy).
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::lsp::{self, LspService, managed_node, servers};
+
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Upstream `_SHELL_LINTER_LSP_REDUNDANT`.
+const LINTERS_LSP_REDUNDANT: &[&str] = &[".ts", ".go", ".rs"];
+/// Upstream `_SHELL_LINTER_RUNS_PROJECT_TOOLCHAIN`.
+const LINTERS_RUNS_PROJECT_TOOLCHAIN: &[&str] = &[".ts", ".rs"];
+
 /// Where external linters are looked up. `system` reads `PATH`; tests pass an
-/// explicit directory list, which is also handed to the child as its `PATH`.
-#[derive(Clone, Default)]
+/// explicit directory list, which is also handed to the child as its `PATH`
+/// (and serves as the managed-Node location for tests).
+#[derive(Clone)]
 pub struct Toolchain {
     search: Option<OsString>,
+    managed_search: Option<OsString>,
+    cwd: Option<PathBuf>,
+    lsp: Option<Arc<LspService>>,
+    local: bool,
+}
+
+impl Default for Toolchain {
+    fn default() -> Self {
+        Self {
+            search: None,
+            managed_search: None,
+            cwd: None,
+            lsp: None,
+            local: true,
+        }
+    }
 }
 
 impl Toolchain {
@@ -30,11 +55,38 @@ impl Toolchain {
         Self::default()
     }
 
-    #[cfg(test)]
     pub fn with_path(path: impl Into<OsString>) -> Self {
+        let path: OsString = path.into();
         Self {
-            search: Some(path.into()),
+            search: Some(path.clone()),
+            managed_search: Some(path),
+            ..Self::default()
         }
+    }
+
+    pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(cwd.into());
+        self
+    }
+
+    pub fn with_lsp(mut self, lsp: Arc<LspService>) -> Self {
+        self.lsp = Some(lsp);
+        self
+    }
+
+    pub fn with_local(mut self, local: bool) -> Self {
+        self.local = local;
+        self
+    }
+
+    fn cwd(&self) -> PathBuf {
+        self.cwd
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    }
+
+    fn service(&self) -> Arc<LspService> {
+        self.lsp.clone().unwrap_or_else(|| lsp::service_for(None))
     }
 
     fn find(&self, name: &str) -> Option<PathBuf> {
@@ -48,6 +100,14 @@ impl Toolchain {
             command.env("PATH", search);
         }
         command
+    }
+
+    fn managed_dirs(&self) -> Vec<PathBuf> {
+        if let Some(search) = &self.managed_search {
+            std::env::split_paths(search).collect()
+        } else {
+            managed_node::managed_node_dirs()
+        }
     }
 }
 
@@ -103,6 +163,10 @@ impl Lint {
             }
         }
     }
+
+    pub fn is_error(&self) -> bool {
+        matches!(self, Self::Error { .. })
+    }
 }
 
 fn extension(path: &Path) -> String {
@@ -112,12 +176,18 @@ fn extension(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// Upstream reads the pre-write content only for in-process linted extensions.
+/// Upstream reads the pre-write content only for in-process linted extensions
+/// (plus LSP-handled extensions when a service is available).
 pub fn wants_pre_content(path: &Path) -> bool {
     matches!(
         extension(path).as_str(),
         ".py" | ".json" | ".yaml" | ".yml" | ".toml"
     )
+}
+
+/// Upstream `want_pre = ext in LINTERS_INPROC or self._lsp_handles_extension(ext)`.
+pub fn wants_pre_content_for(path: &Path, lsp: &LspService) -> bool {
+    wants_pre_content(path) || lsp.handles_extension(&extension(path))
 }
 
 /// Upstream `_check_lint_delta`: lint the written file and, when it fails and
@@ -163,6 +233,41 @@ pub fn check_delta(tools: &Toolchain, path: &Path, pre: Option<&str>, post: Opti
     ))
 }
 
+fn lsp_will_handle(tools: &Toolchain, path: &Path) -> bool {
+    if !tools.local {
+        return false;
+    }
+    let service = tools.service();
+    let cwd = tools.cwd();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        service.enabled_for(path, Some(&cwd))
+    }))
+    .unwrap_or(false)
+}
+
+fn local_workspace_untrusted(tools: &Toolchain, _path: &Path) -> bool {
+    if !tools.local {
+        return false;
+    }
+    let service = tools.service();
+    let cwd = tools.cwd();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        service.workspace_untrusted(&cwd)
+    }))
+    .unwrap_or(false)
+}
+
+fn has_ancestor_tsconfig(tools: &Toolchain, path: &Path) -> bool {
+    if !tools.local {
+        return false;
+    }
+    let start = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    start
+        .ancestors()
+        .skip(1)
+        .any(|dir| dir.join("tsconfig.json").is_file())
+}
+
 /// Upstream `_check_lint`. `content` feeds the in-process (Python) linter;
 /// shell linters always read the file on disk, as upstream does.
 pub fn check(tools: &Toolchain, path: &Path, content: Option<&str>) -> Lint {
@@ -174,25 +279,52 @@ pub fn check(tools: &Toolchain, path: &Path, content: Option<&str>) -> Lint {
         ".js" | ".ts" | ".go" | ".rs" => {}
         other => return Lint::Skipped(format!("No linter for {other} files")),
     }
-    if ext == ".ts" && has_ancestor_tsconfig(path) {
+    if ext == ".ts" && has_ancestor_tsconfig(tools, path) {
         return Lint::Skipped(
             "Project tsconfig.json detected — per-file tsc skipped (single-file tsc can't resolve project aliases/globals; use the LSP tier or `tsc -p tsconfig.json` for real diagnostics)."
                 .to_owned(),
         );
     }
-    let (base, args): (&str, &[&str]) = match ext.as_str() {
-        ".js" => ("node", &["--check"]),
-        ".ts" => ("npx", &["tsc", "--noEmit"]),
-        ".go" => ("go", &["vet"]),
-        _ => ("rustfmt", &["--check"]),
+    if LINTERS_LSP_REDUNDANT.contains(&ext.as_str()) && lsp_will_handle(tools, path) {
+        return Lint::Skipped(format!("LSP server handles {ext} — shell linter skipped"));
+    }
+    let base_cmd = match ext.as_str() {
+        ".js" => "node",
+        ".ts" => "npx",
+        ".go" => "go",
+        _ => "rustfmt",
     };
-    let Some(executable) = tools.find(base) else {
-        return Lint::Skipped(format!("{base} not available"));
+    if LINTERS_RUNS_PROJECT_TOOLCHAIN.contains(&ext.as_str())
+        && local_workspace_untrusted(tools, path)
+    {
+        return Lint::Skipped(format!(
+            "{base_cmd} skipped: untrusted workspace (add it to lsp.trusted_workspaces to lint {ext} here)"
+        ));
+    }
+    let (code, output) = if matches!(ext.as_str(), ".js" | ".ts") && tools.local {
+        match run_managed_node_linter(tools, &ext, path) {
+            Some(result) => result,
+            None => {
+                return Lint::Skipped(format!(
+                    "{base_cmd} not available (Hermes-managed Node not installed)"
+                ));
+            }
+        }
+    } else {
+        let (base, args): (&str, &[&str]) = match ext.as_str() {
+            ".js" => ("node", &["--check"]),
+            ".ts" => ("npx", &["tsc", "--noEmit"]),
+            ".go" => ("go", &["vet"]),
+            _ => ("rustfmt", &["--check"]),
+        };
+        let Some(executable) = tools.find(base) else {
+            return Lint::Skipped(format!("{base} not available"));
+        };
+        let mut command = tools.command(&executable);
+        command.args(args).arg(path);
+        run(command, None, base)
     };
-    let mut command = tools.command(&executable);
-    command.args(args).arg(path);
-    let (code, output) = run(command, None, base);
-    if code != 0 && looks_unusable(base, &output) {
+    if code != 0 && looks_unusable(base_cmd, &output) {
         let cleaned = strip_ansi(&output).trim().to_owned();
         let first = cleaned
             .lines()
@@ -200,7 +332,7 @@ pub fn check(tools: &Toolchain, path: &Path, content: Option<&str>) -> Lint {
             .find(|line| !line.is_empty())
             .map_or_else(|| cleaned.chars().take(120).collect(), str::to_owned);
         let first: String = first.chars().take(200).collect();
-        return Lint::Skipped(format!("{base} not usable: {first}"));
+        return Lint::Skipped(format!("{base_cmd} not usable: {first}"));
     }
     let output = output.trim().to_owned();
     if code == 0 {
@@ -208,6 +340,31 @@ pub fn check(tools: &Toolchain, path: &Path, content: Option<&str>) -> Lint {
     } else {
         Lint::failed(output)
     }
+}
+
+/// Upstream `_run_managed_node_linter`: run the `.js`/`.ts` Node linter on the
+/// host under PM's Node; `None` when PM has none.
+fn run_managed_node_linter(tools: &Toolchain, ext: &str, path: &Path) -> Option<(i32, String)> {
+    let (tool, args): (&str, &[&str]) = match ext {
+        ".js" => ("node", &["--check"]),
+        ".ts" => ("npx", &["tsc", "--noEmit"]),
+        _ => return None,
+    };
+    let dirs = tools.managed_dirs();
+    let executable = servers::find_executable_in(tool, &dirs)?;
+    let mut command = Command::new(executable);
+    command.args(args).arg(path);
+    if let Some(cwd) = &tools.cwd {
+        command.current_dir(cwd);
+    }
+    if let Some(search) = &tools.managed_search {
+        command.env("PATH", search);
+    } else {
+        for (key, value) in managed_node::managed_node_env(&dirs) {
+            command.env(key, value);
+        }
+    }
+    Some(run(command, None, tool))
 }
 
 const PYTHON_CHECK: &str = r#"import ast, sys
@@ -248,14 +405,6 @@ fn check_python(tools: &Toolchain, path: &Path, content: Option<&str>) -> Lint {
         1 if !output.trim().is_empty() => Lint::failed(output.trim().to_owned()),
         _ => skipped(),
     }
-}
-
-fn has_ancestor_tsconfig(path: &Path) -> bool {
-    let start = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-    start
-        .ancestors()
-        .skip(1)
-        .any(|dir| dir.join("tsconfig.json").is_file())
 }
 
 fn looks_unusable(base: &str, output: &str) -> bool {
@@ -376,12 +525,35 @@ mod tests {
         (bin, tools)
     }
 
+    #[cfg(unix)]
+    fn git_repo() -> tempfile::TempDir {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join(".git")).unwrap();
+        repo
+    }
+
+    #[cfg(unix)]
+    fn trusted_tools(bin: &Path, repo: &Path) -> Toolchain {
+        let mut tools = Toolchain::with_path(bin).with_cwd(repo);
+        let config = lsp::servers::config_from_source("lsp: {enabled: false}");
+        tools = tools.with_lsp(Arc::new(LspService::new(config)));
+        tools
+    }
+
     #[test]
     fn absent_tools_report_upstream_skip_texts() {
         let (_bin, tools) = empty();
+        let config = lsp::servers::config_from_source("lsp: {enabled: false}");
+        let tools = tools.with_lsp(Arc::new(LspService::new(config)));
         for (name, message) in [
-            ("a.js", "node not available"),
-            ("a.ts", "npx not available"),
+            (
+                "a.js",
+                "node not available (Hermes-managed Node not installed)",
+            ),
+            (
+                "a.ts",
+                "npx not available (Hermes-managed Node not installed)",
+            ),
             ("a.go", "go not available"),
             ("a.rs", "rustfmt not available"),
             ("a.py", "No linter available for .py (missing dependency)"),
@@ -419,17 +591,22 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unusable_tool_output_becomes_a_skip() {
-        let (bin, tools) = empty();
+        let (bin, _tools) = empty();
         stub(
             bin.path(),
             "npx",
             "printf '\\033[31mThis is not the tsc command you are looking for\\033[0m\\nmore\\n'; exit 1",
         );
         let work = tempfile::tempdir().unwrap();
+        // Disable LSP and use a trusted repo cwd so the managed-node path runs.
+        let repo = git_repo();
+        let tools = trusted_tools(bin.path(), repo.path());
+        let target = repo.path().join("a.ts");
         assert_eq!(
-            check(&tools, &work.path().join("a.ts"), None),
+            check(&tools, &target, None),
             Lint::Skipped("npx not usable: This is not the tsc command you are looking for".into())
         );
+        let _ = work;
     }
 
     #[cfg(unix)]
@@ -494,6 +671,78 @@ mod tests {
         assert_eq!(
             check(&tools, Path::new("a.JSON"), None).to_value(),
             json!({"status": "ok", "output": ""})
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lsp_claim_skips_redundant_shell_linters_only() {
+        let (bin, _tools) = empty();
+        stub(bin.path(), "node", "exit 0");
+        let repo = git_repo();
+        let custom = "lsp:\n  servers:\n    fake:\n      command: [\"true\"]\n      extensions: [\".ts\", \".go\", \".rs\", \".js\"]\n";
+        let config = lsp::servers::config_from_source(custom);
+        let tools = Toolchain::with_path(bin.path())
+            .with_cwd(repo.path())
+            .with_lsp(Arc::new(LspService::new(config)));
+        for ext in [".ts", ".go", ".rs"] {
+            let target = repo.path().join(format!("a{ext}"));
+            let result = check(&tools, &target, None);
+            assert_eq!(
+                result,
+                Lint::Skipped(format!("LSP server handles {ext} — shell linter skipped")),
+                "{ext}"
+            );
+        }
+        // `.js` is file-local and always runs under managed Node.
+        assert_eq!(
+            check(&tools, &repo.path().join("a.js"), None),
+            Lint::Ok(String::new())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untrusted_workspace_skips_project_toolchain_linters() {
+        let (bin, _) = empty();
+        stub(bin.path(), "rustfmt", "exit 0");
+        stub(bin.path(), "go", "exit 0");
+        let repo = git_repo();
+        let outside = tempfile::tempdir().unwrap();
+        // Config disabled LSP so the trust tier is reached; cwd outside any
+        // operator or trusted workspace.
+        let config = lsp::servers::config_from_source("lsp: {enabled: false}");
+        let tools = Toolchain::with_path(bin.path())
+            .with_cwd(outside.path())
+            .with_lsp(Arc::new(LspService::new(config)));
+        let target = repo.path().join("a.rs");
+        assert_eq!(
+            check(&tools, &target, None),
+            Lint::Skipped(
+                "rustfmt skipped: untrusted workspace (add it to lsp.trusted_workspaces to lint .rs here)"
+                    .into()
+            )
+        );
+        let ts = repo.path().join("a.ts");
+        assert_eq!(
+            check(&tools, &ts, None),
+            Lint::Skipped(
+                "npx skipped: untrusted workspace (add it to lsp.trusted_workspaces to lint .ts here)"
+                    .into()
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_node_uses_only_the_managed_path() {
+        let bin = tempfile::tempdir().unwrap();
+        let tools = Toolchain::with_path(bin.path());
+        // `.js` runs under managed Node (the explicit test path); no user PATH fallback.
+        stub(bin.path(), "node", r#"echo "managed $@"; exit 0"#);
+        assert_eq!(
+            check(&tools, Path::new("a.js"), None),
+            Lint::Ok("managed --check a.js".into())
         );
     }
 }
