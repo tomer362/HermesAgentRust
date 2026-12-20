@@ -103,6 +103,9 @@ pub fn credential_envs(profile: &ProviderProfile) -> &'static [&'static str] {
         "meta-ai" => &["META_API_KEY", "META_MODEL_API_KEY"],
         "router" => &["ROUTER_API_KEY"],
         "anthropic" => &["ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"],
+        "zai" => &["ZAI_API_KEY", "Z_AI_API_KEY"],
+        "stepfun" => &["STEPFUN_API_KEY"],
+        "nebius-token-factory" => &["NEBIUS_TOKEN_FACTORY_API_KEY"],
         _ => &[],
     }
 }
@@ -115,7 +118,7 @@ pub fn requires_credential(profile: &ProviderProfile) -> bool {
 /// The wire protocol a provider declares (`api_mode=` in its upstream profile).
 pub fn declared_api_mode(profile: &ProviderProfile) -> Option<ApiMode> {
     match profile.name {
-        "meta-ai" | "router" | "xai" => Some(ApiMode::CodexResponses),
+        "meta-ai" | "router" | "xai" | "openai-api" => Some(ApiMode::CodexResponses),
         "anthropic" => Some(ApiMode::AnthropicMessages),
         _ => None,
     }

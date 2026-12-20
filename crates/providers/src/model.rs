@@ -206,6 +206,7 @@ pub struct Completions {
     tools: Vec<Value>,
     system_prompt: Option<String>,
     reasoning_route: reasoning_replay::ChatRoute,
+    reasoning: Option<hermes_config::model::ReasoningConfig>,
     summary_model: Option<String>,
     pub(super) auxiliary: Option<Box<Auxiliary>>,
     pub(super) pool: Option<Box<crate::pool::Binding>>,
@@ -248,11 +249,22 @@ impl Completions {
             tools,
             system_prompt,
             reasoning_route,
+            reasoning: None,
             summary_model: None,
             api_note: None,
             auxiliary: None,
             pool: None,
         })
+    }
+
+    /// Apply the profile's `agent.reasoning_effort` to the Chat Completions body.
+    #[must_use]
+    pub fn with_reasoning(
+        mut self,
+        reasoning: Option<hermes_config::model::ReasoningConfig>,
+    ) -> Self {
+        self.reasoning = reasoning;
+        self
     }
 
     /// Send requests with an explicit API key instead of the ambient one.
@@ -406,6 +418,15 @@ impl Completions {
             messages.push(wire_message);
         }
         let mut body = json!({"model": self.model, "messages": messages, "stream": self.stream});
+        match &self.reasoning {
+            Some(hermes_config::model::ReasoningConfig::Disabled) => {
+                body["reasoning_effort"] = json!("none");
+            }
+            Some(hermes_config::model::ReasoningConfig::Effort(level)) => {
+                body["reasoning_effort"] = json!(level);
+            }
+            None => {}
+        }
         if tools_enabled {
             body["tools"] = json!(self.tools);
         }
@@ -818,6 +839,7 @@ impl ChatModel {
             Self::Fixture(_) => return false,
             Self::Completions(model) => {
                 model.reasoning_route = reasoning_replay::ChatRoute::resolve(&model.endpoint, name);
+                model.reasoning = config.reasoning_for_model(name);
                 &mut model.model
             }
             Self::Messages(model) => {
@@ -831,6 +853,26 @@ impl ChatModel {
         };
         name.clone_into(slot);
         true
+    }
+
+    /// The reasoning setting currently applied to this client.
+    pub fn reasoning(&self) -> Option<&hermes_config::model::ReasoningConfig> {
+        match self {
+            Self::Fixture(_) => None,
+            Self::Completions(model) => model.reasoning.as_ref(),
+            Self::Messages(model) => model.reasoning.as_ref(),
+            Self::Responses(model) => model.reasoning.as_ref(),
+        }
+    }
+
+    /// Apply a `/model --reasoning` selection to the live client.
+    pub fn set_reasoning(&mut self, reasoning: Option<hermes_config::model::ReasoningConfig>) {
+        match self {
+            Self::Fixture(_) => {}
+            Self::Completions(model) => model.reasoning = reasoning,
+            Self::Messages(model) => model.reasoning = reasoning,
+            Self::Responses(model) => model.reasoning = reasoning,
+        }
     }
 
     /// Replace the session-pinned prompt when the interactive REPL switches sessions.
