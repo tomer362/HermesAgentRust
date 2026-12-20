@@ -42,6 +42,7 @@ pub fn authz_names() -> AuthzNames {
     AuthzNames {
         allowed_users_env: Some("TELEGRAM_ALLOWED_USERS".to_owned()),
         allow_all_env: Some("TELEGRAM_ALLOW_ALL_USERS".to_owned()),
+        allow_bots_env: None,
         group_users_env: Some("TELEGRAM_GROUP_ALLOWED_USERS".to_owned()),
         group_chats_env: Some("TELEGRAM_GROUP_ALLOWED_CHATS".to_owned()),
         allowlist_suppresses_pairing: true,
