@@ -890,7 +890,7 @@ enum WebhookAction {
         #[arg(long, default_value = "")]
         deliver_chat_id: String,
         /// HMAC secret (auto-generated if omitted).
-        #[arg(long, default_value = "")]
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
         secret: String,
         /// Signature scheme this route accepts.
         #[arg(long, value_parser = ["generic", "github", "gitlab", "linear"])]

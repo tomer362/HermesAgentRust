@@ -136,12 +136,10 @@ fn string_form_trusted_dirs_is_kept_as_one_entry() {
     let two = temp.path().join("two");
     std::fs::create_dir_all(&one).unwrap();
     std::fs::create_dir_all(&two).unwrap();
+    let quoted = serde_json::to_string(&one.to_string_lossy()).unwrap();
     std::fs::write(
         profile.join("config.yaml"),
-        format!(
-            "model:\n  default: safe-model\nskills:\n  trusted_project_dirs: \"{}\"\n",
-            one.display()
-        ),
+        format!("model:\n  default: safe-model\nskills:\n  trusted_project_dirs: {quoted}\n"),
     )
     .unwrap();
     let output = cli(&state, &["skills", "trust", two.to_str().unwrap()]);
