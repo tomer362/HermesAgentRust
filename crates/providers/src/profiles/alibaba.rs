@@ -8,5 +8,5 @@ pub static PROFILE: ProviderProfile = ProviderProfile {
     base_url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
     key_env: "DASHSCOPE_API_KEY",
     aux_base_url_env: None,
-    route_base_url_env: None,
+    route_base_url_env: Some("DASHSCOPE_BASE_URL"),
 };

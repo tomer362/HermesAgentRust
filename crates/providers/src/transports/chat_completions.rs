@@ -12,13 +12,16 @@ impl Transport for ChatCompletions {
     }
 
     fn build(&self, args: Build<'_>) -> Result<ChatModel> {
-        Ok(ChatModel::Completions(Completions::with_system_prompt(
-            args.base_url,
-            args.model,
-            args.stream,
-            args.definitions,
-            args.system_prompt,
-        )?))
+        Ok(ChatModel::Completions(
+            Completions::with_system_prompt(
+                args.base_url,
+                args.model,
+                args.stream,
+                args.definitions,
+                args.system_prompt,
+            )?
+            .with_reasoning(args.reasoning),
+        ))
     }
 
     fn plain(

@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::clarify::{Clarify, ClarifyPrompt};
+use crate::lsp::LspService;
 use crate::memory_tool::{self, MemoryStore, Target};
 use crate::registry::{self, BuildEnv, Toolset};
 use crate::session_search::SessionSearch;
@@ -19,7 +20,8 @@ use crate::terminal::{self, Terminal, background::Registry, process};
 use crate::web::{self, Web};
 use crate::write_file::ApprovalContext;
 use crate::{
-    patch, profile_config, read_file, search_files, todo, workspace::Workspace, write_file,
+    lsp_diagnostics, patch, profile_config, read_file, search_files, todo, workspace::Workspace,
+    write_file,
 };
 use hermes_config::memory::MemoryConfig;
 
@@ -60,13 +62,19 @@ pub enum Tool {
     Memory(Arc<Mutex<MemoryStore>>),
     ReadFile(Arc<Workspace>),
     SearchFiles(Arc<Workspace>),
+    LspDiagnostics {
+        workspace: Arc<Workspace>,
+        lsp: Arc<LspService>,
+    },
     WriteFile {
         workspace: Arc<Workspace>,
         profile: PathBuf,
+        lsp: Arc<LspService>,
     },
     Patch {
         workspace: Arc<Workspace>,
         profile: PathBuf,
+        lsp: Arc<LspService>,
     },
     Terminal(Terminal),
     Process(Arc<Registry>),
@@ -87,6 +95,7 @@ impl Tool {
             Self::Memory(_) => "memory",
             Self::ReadFile(_) => "read_file",
             Self::SearchFiles(_) => "search_files",
+            Self::LspDiagnostics { .. } => lsp_diagnostics::TOOL,
             Self::WriteFile { .. } => "write_file",
             Self::Patch { .. } => "patch",
             Self::Terminal(_) => "terminal",
@@ -124,6 +133,7 @@ impl Tool {
             Self::Memory(store) => memory_tool::schema(&lock(store).config()),
             Self::ReadFile(_) => read_file::definition(),
             Self::SearchFiles(_) => search_files::definition(),
+            Self::LspDiagnostics { .. } => lsp_diagnostics::definition(),
             Self::WriteFile { .. } => write_file::definition(),
             Self::Patch { .. } => patch::definition(),
         };
@@ -679,6 +689,7 @@ impl ToolDispatcher for Tools {
             }
             Tool::ReadFile(_) => read_file::path(&call.arguments).map(|_| ()),
             Tool::SearchFiles(_) => search_files::path(&call.arguments).map(|_| ()),
+            Tool::LspDiagnostics { .. } => lsp_diagnostics::path(&call.arguments).map(|_| ()),
             Tool::WriteFile { workspace, .. } => {
                 return Ok(
                     match write_file::preflight_with_workspace(workspace, &call.arguments) {
@@ -755,11 +766,17 @@ impl ToolDispatcher for Tools {
             Some(Tool::SearchFiles(workspace)) => {
                 search_files::invoke(Arc::clone(workspace), &call.arguments).await
             }
-            Some(Tool::WriteFile { workspace, .. }) => {
-                write_file::invoke(Arc::clone(workspace), &call.arguments).await
+            Some(Tool::LspDiagnostics { workspace, lsp }) => {
+                lsp_diagnostics::invoke(Arc::clone(workspace), Arc::clone(lsp), &call.arguments)
+                    .await
             }
-            Some(Tool::Patch { workspace, .. }) => {
-                patch::invoke(Arc::clone(workspace), &call.arguments).await
+            Some(Tool::WriteFile { workspace, lsp, .. }) => {
+                write_file::invoke_with_lsp(Arc::clone(workspace), Arc::clone(lsp), &call.arguments)
+                    .await
+            }
+            Some(Tool::Patch { workspace, lsp, .. }) => {
+                patch::invoke_with_lsp(Arc::clone(workspace), Arc::clone(lsp), &call.arguments)
+                    .await
             }
             Some(Tool::Terminal(terminal)) => Ok(terminal.invoke(call).await),
             Some(Tool::Process(registry)) => Ok(process::invoke(registry, &call.arguments).await),
