@@ -257,6 +257,10 @@ pub(crate) fn build_model(
         cache_ttl: config.cache_ttl,
         route_ttl_ceilings: &config.route_ttl_ceilings,
         reasoning,
+        provider: custom
+            .as_ref()
+            .map(|route| route.provider.as_str())
+            .or(config.provider.as_deref()),
     })?;
     let built = match &custom {
         Some(route) => crate::providers::finish(built, route)?,

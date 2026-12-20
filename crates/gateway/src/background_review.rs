@@ -310,6 +310,7 @@ pub struct MainRoute {
     pub route_ttl_ceilings: CacheTtlCeilings,
     pub reasoning: Option<ReasoningConfig>,
     pub custom: Option<Arc<providers::Route>>,
+    pub provider: Option<String>,
 }
 
 /// Everything a review needs from the session that spawns it.
@@ -1004,6 +1005,11 @@ fn build_model(
         cache_ttl: main.cache_ttl,
         route_ttl_ceilings: &main.route_ttl_ceilings,
         reasoning: main.reasoning.clone(),
+        provider: main
+            .custom
+            .as_deref()
+            .map(|route| route.provider.as_str())
+            .or(main.provider.as_deref()),
     })?;
     let built = match &main.custom {
         Some(route) => providers::finish(built, route)?,

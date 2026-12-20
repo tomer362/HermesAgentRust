@@ -65,6 +65,8 @@ pub struct Build<'a> {
     pub cache_ttl: hermes_config::model::CacheTtl,
     pub route_ttl_ceilings: &'a hermes_config::model::CacheTtlCeilings,
     pub reasoning: Option<hermes_config::model::ReasoningConfig>,
+    /// Selected provider identity (drives Responses route quirks such as the Codex backend).
+    pub provider: Option<&'a str>,
 }
 
 /// The transport that speaks `mode`.

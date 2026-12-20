@@ -1602,6 +1602,7 @@ impl Repl {
                 cache_ttl: config.cache_ttl,
                 route_ttl_ceilings: &config.route_ttl_ceilings,
                 reasoning: config.reasoning_for_model(&target),
+                provider: provider_name.as_deref(),
             })
             .and_then(|built| match &custom {
                 Some(route) => crate::providers::finish(built, route),
@@ -1632,6 +1633,7 @@ impl Repl {
                 route_ttl_ceilings: config.route_ttl_ceilings.clone(),
                 reasoning: config.reasoning_for_model(&target),
                 custom: custom.map(std::sync::Arc::new),
+                provider: provider_name.clone(),
             });
             base_url = Some(base);
             api_mode = Some(mode.wire_name());

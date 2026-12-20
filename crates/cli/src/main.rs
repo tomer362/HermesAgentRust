@@ -1127,6 +1127,7 @@ async fn run() -> Result<()> {
                         cache_ttl,
                         route_ttl_ceilings: &route_ttl_ceilings,
                         reasoning: profile_config.reasoning_for_model(&main_model_name),
+                        provider: provider_name.as_deref(),
                     })?;
                     let built = match &custom {
                         Some(route) => providers::finish(built, route)?,
@@ -1146,6 +1147,7 @@ async fn run() -> Result<()> {
                         route_ttl_ceilings: route_ttl_ceilings.clone(),
                         reasoning: profile_config.reasoning_for_model(&main_model_name),
                         custom: custom.map(std::sync::Arc::new),
+                        provider: provider_name.clone(),
                     });
                     auxiliary::apply(built, &main_model_name, compression, &custom_providers)
                 }

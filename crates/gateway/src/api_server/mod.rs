@@ -986,6 +986,10 @@ async fn prepare_gateway_turn(
     };
     let reasoning = config.reasoning_for_model(&model_name);
     let main_model_name = model_name.clone();
+    let provider_name = custom
+        .as_ref()
+        .map(|route| route.provider.clone())
+        .or_else(|| config.provider.clone());
     let model = providers::build(providers::Build {
         base_url: &base_url,
         model: model_name,
@@ -996,6 +1000,7 @@ async fn prepare_gateway_turn(
         cache_ttl: config.cache_ttl,
         route_ttl_ceilings: &config.route_ttl_ceilings,
         reasoning,
+        provider: provider_name.as_deref(),
     })?;
     let model = match &custom {
         Some(route) => providers::finish(model, route)?,
@@ -1015,6 +1020,7 @@ async fn prepare_gateway_turn(
         route_ttl_ceilings: config.route_ttl_ceilings.clone(),
         reasoning: config.reasoning_for_model(&main_model_name),
         custom: custom.map(Arc::new),
+        provider: provider_name,
     };
     let model = auxiliary::apply(
         model,

@@ -20,6 +20,7 @@ pub const DEFAULT_NOUS_INFERENCE_URL: &str = "https://inference-api.nousresearch
 pub const DEFAULT_NOUS_CLIENT_ID: &str = "hermes-cli";
 pub const DEFAULT_NOUS_SCOPE: &str = "inference:invoke";
 pub mod anthropic;
+pub mod codex;
 
 pub const NOUS_DEVICE_CODE_SOURCE: &str = "device_code";
 /// Refresh an access token this long before it expires.
@@ -600,13 +601,19 @@ pub fn refresh_portal(credential: &Credential) -> Option<String> {
         .map(|portal| portal.trim_end_matches('/').to_owned())
 }
 
-/// Whether `credential` can be renewed: a portal grant, or a Hermes-minted Anthropic PKCE login.
+/// Whether `credential` can be renewed: a portal grant, a Hermes-minted Anthropic PKCE
+/// login, or an OpenAI Codex OAuth grant.
 pub fn can_refresh(credential: &Credential) -> bool {
-    refresh_portal(credential).is_some() || anthropic::is_pkce_credential(credential)
+    refresh_portal(credential).is_some()
+        || anthropic::is_pkce_credential(credential)
+        || codex::is_codex_credential(credential)
 }
 
 /// Whether the access token expires within the refresh skew.
 pub fn is_expiring(credential: &Credential, now: f64) -> bool {
+    if codex::is_codex_credential(credential) && credential.expires_at.is_none() {
+        return codex::is_expiring(&credential.access_token, ACCESS_TOKEN_REFRESH_SKEW_SECONDS);
+    }
     credential
         .expires_at
         .as_ref()
@@ -618,6 +625,9 @@ pub fn is_expiring(credential: &Credential, now: f64) -> bool {
 pub async fn refresh_credential(credential: &Credential) -> Result<Credential, AuthError> {
     if anthropic::is_pkce_credential(credential) {
         return anthropic::refresh_credential(credential).await;
+    }
+    if codex::is_codex_credential(credential) {
+        return codex::refresh_credential(credential).await;
     }
     let portal = refresh_portal(credential)
         .ok_or_else(|| AuthError::new("This credential cannot be refreshed."))?;
