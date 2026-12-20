@@ -3021,6 +3021,29 @@ Source: `agent/credential_pool.py`, `agent/credential_pool_selection.py`,
 - Open gaps (each also in TODO.md): the model catalog and picker (`hermes model`, `moa configure`, `fallback add`); `skills opt-out --remove` / `opt-in --sync`; `plugins install|update|update-all|search|browse|doctor|check-updates|adopt|trust-update-url|pack install` and the plugins audit.
 - `fallback check`: `auth_source` is simplified to `explicit` (inline `api_key`), `key_env`, `env` (provider variables) or `none` (no credential required) instead of the runtime resolver's source names; `api_mode` follows `_fallback_api_mode_hint` (explicit `api_mode`/`transport`, else Anthropic wire from provider or host); the auth error appends `missing_credentials_suffix`, which is empty because no upstream profile overrides `missing_credentials_hint`. Every error, `model_returned` and `base_url` string goes through the exact-secret replace and then `hermes_tools::redact::file_line` (`fallback_check.py:_redacted`); the port has no broader support-text redactor yet.
 - `checkpoints prune` sweeps `tmp_pack_*`, `tmp_idx_*`, `tmp_rev_*`, `tmp_mtimes_*`, `.tmp-*` and `tmp_graph_*` older than ten minutes inside the lock, before listing projects, unless `pgrep`/`tasklist` shows a git process (`gitlock.py:clear_stale_tmp_packs`, `_git_proc_running`). Git steps use `HERMES_CHECKPOINT_TIMEOUT` (10-60 s, default 30; gc three times that). Windows gap: orphan detection needs the volume serial number and file index, which stable `std` does not expose, so no project is classified as an orphan there (safe direction), and mount points are not detected.
+## Sessions command surface
+
+Rust: `crates/cli/src/sessions_cmd.rs`, `sessions_export.rs`, `sessions_filters.rs`, `qmd_export.rs`,
+`trace_export.rs`, `sessions_import.rs`, `sessions_retitle.rs`, `sessions_repair_prompts.rs`.
+Upstream: `hermes_cli/sessions_cmd.py`, `session_filters.py`, `session_export_md.py`,
+`subcommands/sessions.py`.
+
+- Not-found text, confirmation wording (`Cancelled.`; no-answer stdin exits 1 and names `--yes`),
+  rename/pin/delete messages and the pinned table follow `_not_found`, `_confirm_or_exit_code`,
+  `_cmd_rename`, `_cmd_pin`, `_cmd_pinned` (sessions_cmd.py:74, 55, 928, 949, 967).
+- `archive`/`prune`/`export` share one filter set (`--older-than`, `--newer-than`, `--before`,
+  `--after`, `--source`, `--title`, ... `--max-tool-calls`, `--dry-run`, `--yes`) with duration
+  parsing and window validation from `session_filters.py`. Bare `prune` defaults to 90 days; any
+  filter suppresses it. `archive` refuses to run without a filter. `--newer-than` bounds last
+  activity, `--before`/`--after` bound start time in every command.
+- Bulk archive/prune/pinned/export read every session the store lists (no 200-row cap).
+- `export` md and qmd share one renderer (frontmatter, `## Export verification`, SHA256 over the
+  body with the digest line set to `pending`), write `<id>-<title-slug>.<fmt>` plus a
+  `manifest.jsonl` entry, and refuse to overwrite without `--force`. The id is made path-safe.
+- `retitle-skills` considers only each session's first non-rewound user row.
+- Gaps: ended-only prune/archive selection (the Rust runtime records no `ended_at`),
+  compression-lineage exports, Hugging Face trace upload, multi-session themed HTML,
+  `repair-routing`, `repair-profiles`, `discard`, `adopt`, `browse`, gateway-owner prune.
 ## Diagnostics commands
 
 Rust: `crates/cli/src/{doctor_cmd,doctor_live,debug_cmd,gateway_status,monitoring_cmd,
