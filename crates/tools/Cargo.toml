@@ -16,9 +16,11 @@ cap-std = "4.0.3"
 cap-tempfile = "4.0.3"
 chrono.workspace = true
 chrono-tz.workspace = true
+flate2 = "1"
 globset = "0.4"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite.workspace = true
 hermes-contracts.workspace = true
 hermes-config.workspace = true
 hermes-exec.workspace = true
@@ -43,5 +45,4 @@ uuid.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
-rusqlite.workspace = true
 axum = "0.8"

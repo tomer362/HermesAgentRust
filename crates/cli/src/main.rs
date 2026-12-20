@@ -1192,7 +1192,10 @@ async fn run() -> Result<()> {
                 .unwrap_or(32);
             let cache_ttl = profile_config.cache_ttl;
             let route_ttl_ceilings = profile_config.route_ttl_ceilings.clone();
-            let compaction = Some(compaction::policy(&profile_config));
+            let mut compaction = Some(compaction::policy(&profile_config));
+            if let Some(policy) = compaction.as_mut() {
+                policy.archive_root = Some(root.clone());
+            }
             let mut provider_name: Option<String> = None;
             let mut review_main: Option<background_review::MainRoute> = None;
             let mut model = match fixture {

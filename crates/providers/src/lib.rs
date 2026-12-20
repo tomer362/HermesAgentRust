@@ -6,15 +6,22 @@
 #![forbid(unsafe_code)]
 
 pub mod api_mode;
+pub mod aux_models;
 pub mod auxiliary;
+pub mod capabilities;
+pub mod catalog;
+mod catalog_data;
+pub mod context_lengths;
 pub mod custom;
 mod fixture;
 pub mod model;
+pub mod model_normalize;
 pub mod oauth;
 pub mod pool;
 pub mod profiles;
 pub mod prompt_cache;
 pub mod prompt_cache_lifecycle;
+pub mod provider_data;
 pub mod registry;
 pub mod transports;
 
