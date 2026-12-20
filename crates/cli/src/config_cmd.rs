@@ -3703,7 +3703,12 @@ fn migrate(root: &Path) -> Result<()> {
         let suspicious = servers
             .iter()
             .filter(|(_, entry)| entry.is_object())
-            .map(|(name, entry)| (name.clone(), crate::mcp_security::entry_issues(entry)))
+            .map(|(name, entry)| {
+                (
+                    name.clone(),
+                    crate::mcp_security::validate_mcp_server_entry(name, entry),
+                )
+            })
             .filter(|(_, issues)| !issues.is_empty())
             .collect::<Vec<_>>();
         for (name, issues) in suspicious {
