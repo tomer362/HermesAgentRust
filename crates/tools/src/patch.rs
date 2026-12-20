@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 use similar::{ChangeTag, TextDiff};
 use tokio_util::sync::CancellationToken;
 
+use crate::lint::Toolchain;
+use crate::lsp::{LspService, service_for};
 use crate::read_file::MAX_FILE_BYTES;
 use crate::redact::{KeyLine, PRIVATE_KEY_MARKER, PrivateKeyBlocks, file_line};
 use crate::workspace::{Workspace, WorkspaceRead, WorkspaceWrite};
@@ -104,9 +106,19 @@ pub fn preflight(arguments: &Value) -> io::Result<()> {
 }
 
 pub async fn invoke(workspace: Arc<Workspace>, arguments: &Value) -> Result<String, AdapterError> {
+    let lsp = service_for(None);
+    invoke_with_lsp(workspace, lsp, arguments).await
+}
+
+pub async fn invoke_with_lsp(
+    workspace: Arc<Workspace>,
+    lsp: Arc<LspService>,
+    arguments: &Value,
+) -> Result<String, AdapterError> {
     let arguments = arguments.clone();
     let cancel = CancellationToken::new();
     let _cancel_on_drop = cancel.clone().drop_guard();
+    let tools = write_file::tools_for(&workspace, &lsp);
     let outcome = tokio::task::spawn_blocking(move || {
         let warning = match shape(&arguments) {
             Some(Shape::Replace) => Replacement::from_arguments(&arguments)
@@ -117,9 +129,9 @@ pub async fn invoke(workspace: Arc<Workspace>, arguments: &Value) -> Result<Stri
         };
         let result = match shape(&arguments) {
             None => Err(io::Error::other(SHAPE_ERROR)),
-            Some(Shape::V4a) => v4a::apply(&workspace, &arguments, &cancel),
+            Some(Shape::V4a) => v4a::apply(&workspace, &arguments, &cancel, &tools, &lsp),
             Some(Shape::Replace) => Replacement::from_arguments(&arguments)
-                .and_then(|replacement| apply(&workspace, replacement, &cancel)),
+                .and_then(|replacement| apply(&workspace, replacement, &cancel, &tools, &lsp)),
         };
         let mut result = match result {
             Ok(result) => result,
@@ -138,6 +150,8 @@ fn apply(
     workspace: &Workspace,
     edit: Replacement<'_>,
     cancel: &CancellationToken,
+    tools: &Toolchain,
+    lsp: &Arc<LspService>,
 ) -> io::Result<Value> {
     let WorkspaceRead::File(snapshot) = workspace.read(&edit.path, MAX_FILE_BYTES)? else {
         return Err(io::Error::other("patch requires a regular file"));
@@ -175,7 +189,7 @@ fn apply(
     } = changed;
     write_file::validate_text(&changed)?;
     write_file::validate_syntax(&edit.path, &changed)?;
-    let pre = crate::lint::wants_pre_content(&edit.path).then(|| content.to_owned());
+    let pre = write_file::pre_content(workspace, &edit.path, Some(lsp));
     let result = workspace.replace_snapshot(
         &edit.path,
         &snapshot,
@@ -188,13 +202,25 @@ fn apply(
             "The file changed during patch. Read the current file and retry the edit.",
         ));
     };
+    let lint = write_file::lint_with(tools, &path, pre.as_deref(), Some(&changed));
+    let lsp_diagnostics = write_file::lsp_diagnostics_for_edit(
+        lsp,
+        workspace,
+        &path,
+        &lint,
+        pre.as_deref(),
+        Some(&changed),
+    );
     let mut result = json!({
         "success": true,
         "diff": diff(content, &changed, &path),
         "files_modified": [path],
         "resolved_path": path,
-        "lint": write_file::lint_result(&path, pre.as_deref(), Some(&changed)),
+        "lint": lint.to_value(),
     });
+    if let Some(block) = lsp_diagnostics {
+        result["lsp_diagnostics"] = json!(block);
+    }
     if let Some(note) = combined_note(
         gutter_stripped,
         boundary_note(
@@ -2497,10 +2523,14 @@ mod tests {
             "path": "f.txt", "old_string": old, "new_string": new, "replace_all": all,
         });
         let edit = Replacement::from_arguments(&arguments).unwrap();
+        let tools = crate::lint::Toolchain::system();
+        let lsp = crate::lsp::service_for(None);
         super::apply(
             &workspace,
             edit,
             &tokio_util::sync::CancellationToken::new(),
+            &tools,
+            &lsp,
         )
     }
 

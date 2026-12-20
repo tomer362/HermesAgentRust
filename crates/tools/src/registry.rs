@@ -12,6 +12,8 @@ use hermes_runtime::ToolEffect;
 
 use crate::clarify::{self, Clarify};
 use crate::dispatcher::Tool;
+use crate::lsp::LspService;
+use crate::lsp_diagnostics;
 use crate::memory_tool::MemoryStore;
 use crate::session_search::{self, SessionSearch};
 use crate::skill_manage::{self, SkillManage};
@@ -88,6 +90,7 @@ pub struct BuildEnv {
     pub memory: Option<Arc<Mutex<MemoryStore>>>,
     skills: Option<Arc<SkillsTool>>,
     web: Option<Arc<Web>>,
+    pub(crate) lsp: Arc<LspService>,
     pub(crate) process_registry: Option<Arc<Registry>>,
 }
 
@@ -103,6 +106,7 @@ impl BuildEnv {
             memory,
             skills: None,
             web: None,
+            lsp: LspService::for_profile(Some(profile)),
             process_registry: None,
         }
     }
@@ -266,6 +270,16 @@ pub static ALL: &[ToolEntry] = &[
         |env| Tool::SearchFiles(env.workspace()),
     ),
     entry(
+        lsp_diagnostics::TOOL,
+        Some(Toolset::FILE),
+        EffectClass::ReadOnly,
+        has_workspace,
+        |env| Tool::LspDiagnostics {
+            workspace: env.workspace(),
+            lsp: Arc::clone(&env.lsp),
+        },
+    ),
+    entry(
         "write_file",
         Some(Toolset::FILE),
         EffectClass::WorkspaceWrite,
@@ -273,6 +287,7 @@ pub static ALL: &[ToolEntry] = &[
         |env| Tool::WriteFile {
             workspace: env.workspace(),
             profile: env.profile.clone(),
+            lsp: Arc::clone(&env.lsp),
         },
     ),
     entry(
@@ -283,6 +298,7 @@ pub static ALL: &[ToolEntry] = &[
         |env| Tool::Patch {
             workspace: env.workspace(),
             profile: env.profile.clone(),
+            lsp: Arc::clone(&env.lsp),
         },
     ),
     entry(

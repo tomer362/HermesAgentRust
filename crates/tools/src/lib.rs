@@ -7,6 +7,8 @@ pub mod clarify;
 pub mod directory;
 pub mod dispatcher;
 pub mod lint;
+pub mod lsp;
+pub mod lsp_diagnostics;
 pub mod memory_review;
 pub mod memory_tool;
 pub mod patch;
