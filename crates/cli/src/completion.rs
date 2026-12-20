@@ -2,9 +2,8 @@
 //!
 //! Ports upstream `hermes_cli/completion.py`: walks the live parser tree so completion scripts
 //! never go stale, then prints a bash, zsh or fish script. Profile-name completion is included
-//! for profile actions that take a positional name. Unlike upstream, which hardcodes
-//! `~/.hermes/profiles`, the Rust port has no single profile root, so the script keeps the
-//! upstream default; the selected state directory is a recorded gap.
+//! for profile actions that take a positional name. The profile directory is derived from the
+//! command's state directory (falling back to `~/.hermes`) instead of upstream's hardcoded path.
 
 use clap::{Command, CommandFactory};
 
@@ -18,13 +17,20 @@ pub enum Shell {
     Fish,
 }
 
-/// Print the completion script for `shell` from the live CLI parser.
-pub fn script(shell: Shell) -> String {
+/// Quote a path as a single shell word for embedding in generated scripts.
+fn shell_quote(path: &str) -> String {
+    format!("'{}'", path.replace('\'', "'\\''"))
+}
+
+/// Print the completion script for `shell` from the live CLI parser, completing profiles under
+/// `profiles_dir`.
+pub fn script(shell: Shell, profiles_dir: &std::path::Path) -> String {
     let tree = walk(&Cli::command());
+    let directory = shell_quote(&profiles_dir.display().to_string());
     match shell {
-        Shell::Bash => generate_bash(&tree),
-        Shell::Zsh => generate_zsh(&tree),
-        Shell::Fish => generate_fish(&tree),
+        Shell::Bash => generate_bash(&tree, &directory),
+        Shell::Zsh => generate_zsh(&tree, &directory),
+        Shell::Fish => generate_fish(&tree, &directory),
     }
 }
 
@@ -98,7 +104,7 @@ fn describe_lines(node: &Node, indent: &str) -> String {
         .join("\n")
 }
 
-fn generate_bash(tree: &Node) -> String {
+fn generate_bash(tree: &Node, profiles_dir: &str) -> String {
     let top_commands = tree
         .subcommands
         .iter()
@@ -136,11 +142,12 @@ fn generate_bash(tree: &Node) -> String {
         }
     }
     TEMPLATE_BASH
+        .replace("{profiles_dir}", profiles_dir)
         .replace("{CASES}", &cases.join("\n"))
         .replace("{TOP_COMMANDS}", &top_commands)
 }
 
-fn generate_zsh(tree: &Node) -> String {
+fn generate_zsh(tree: &Node, profiles_dir: &str) -> String {
     let top_lines = describe_lines(tree, "                ");
     let mut cases = Vec::new();
     for subcommand in &tree.subcommands {
@@ -168,11 +175,12 @@ fn generate_zsh(tree: &Node) -> String {
         }
     }
     TEMPLATE_ZSH
+        .replace("{profiles_dir}", profiles_dir)
         .replace("{TOP_LINES}", &top_lines)
         .replace("{CASES}", &cases.join("\n"))
 }
 
-fn generate_fish(tree: &Node) -> String {
+fn generate_fish(tree: &Node, profiles_dir: &str) -> String {
     let top_commands = tree
         .subcommands
         .iter()
@@ -187,8 +195,8 @@ fn generate_fish(tree: &Node) -> String {
         "# Helper: list available profiles".to_owned(),
         "function __hermes_profiles".to_owned(),
         "    echo default".to_owned(),
-        "    if test -d $HOME/.hermes/profiles".to_owned(),
-        "        for d in $HOME/.hermes/profiles/*/".to_owned(),
+        format!("    if test -d {profiles_dir}"),
+        format!("        for d in {profiles_dir}/*/"),
         "            basename $d".to_owned(),
         "        end".to_owned(),
         "    end".to_owned(),
@@ -238,7 +246,7 @@ const TEMPLATE_BASH: &str = r#"# Hermes Agent bash completion
 #   eval "$(hermes completion bash)"
 
 _hermes_profiles() {
-    local profiles_dir="$HOME/.hermes/profiles"
+    local profiles_dir={profiles_dir}
     local profiles="default"
     if [ -d "$profiles_dir" ]; then
         for f in "$profiles_dir"/*/; do
@@ -282,8 +290,8 @@ const TEMPLATE_ZSH: &str = r#"#compdef hermes
 _hermes_profiles() {
     local -a profiles
     profiles=(default)
-    if [[ -d "$HOME/.hermes/profiles" ]]; then
-        profiles+=($HOME/.hermes/profiles/*(N/:t))
+    if [[ -d {profiles_dir} ]]; then
+        profiles+=({profiles_dir}/*(N/:t))
     fi
     _describe 'profile' profiles
 }
@@ -321,53 +329,51 @@ compdef _hermes hermes
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+
+    const PROFILES: &str = "/tmp/hermes-profiles";
 
     #[test]
     fn bash_contains_the_completion_function_and_register() {
-        let script = script(Shell::Bash);
+        let script = script(Shell::Bash, Path::new(PROFILES));
         assert!(script.contains("_hermes_completion()"));
         assert!(script.contains("complete -F _hermes_completion hermes"));
+        assert!(script.contains(&format!("local profiles_dir='{PROFILES}'")));
     }
 
-    // Windows runners resolve `bash` to the WSL launcher, which has no distribution to run.
     #[cfg(unix)]
     #[test]
     fn bash_syntax_is_valid() {
-        let script = script(Shell::Bash);
-        use std::io::Write as _;
-        let mut child = std::process::Command::new("bash")
+        let script = script(Shell::Bash, Path::new(PROFILES));
+        let temporary = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(temporary.path(), &script).unwrap();
+        let status = std::process::Command::new("bash")
             .arg("-n")
-            .stdin(std::process::Stdio::piped())
-            .spawn()
+            .arg(temporary.path())
+            .status()
             .expect("bash is available");
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(script.as_bytes())
-            .unwrap();
-        assert!(child.wait().unwrap().success());
+        assert!(status.success());
     }
 
     #[test]
     fn profile_actions_complete_profile_names() {
-        let bash = script(Shell::Bash);
+        let bash = script(Shell::Bash, Path::new(PROFILES));
         assert!(bash.contains("_hermes_profiles"));
         assert!(bash.contains("create"));
-        let fish = script(Shell::Fish);
+        let fish = script(Shell::Fish, Path::new(PROFILES));
         assert!(fish.matches("(__hermes_profiles)").count() >= 2);
-        let zsh = script(Shell::Zsh);
+        let zsh = script(Shell::Zsh, Path::new(PROFILES));
         assert!(zsh.contains("#compdef hermes"));
         assert!(zsh.contains("_hermes_profiles"));
     }
 
     #[test]
     fn top_level_commands_and_subcommands_appear() {
-        let bash = script(Shell::Bash);
+        let bash = script(Shell::Bash, Path::new(PROFILES));
         assert!(bash.contains("chat"));
         assert!(bash.contains("compaction"));
         assert!(bash.contains("config"));
-        let fish = script(Shell::Fish);
+        let fish = script(Shell::Fish, Path::new(PROFILES));
         assert!(fish.contains("-a chat"));
         assert!(fish.contains("__fish_seen_subcommand_from compaction"));
     }

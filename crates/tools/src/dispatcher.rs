@@ -512,6 +512,16 @@ impl Tools {
     /// The system prompt rebuilt at a compaction boundary: the persona is read again and the
     /// memory blocks are reloaded from disk, replacing any snapshot pinned from an older build.
     pub fn rebuilt_system_prompt(&self) -> Option<String> {
+        for tool in &self.tools {
+            if let Tool::ReadFile(workspace)
+            | Tool::SearchFiles(workspace)
+            | Tool::WriteFile { workspace, .. }
+            | Tool::Patch { workspace, .. } = tool
+            {
+                workspace.reset_read_generation();
+                break;
+            }
+        }
         let soul = profile_config::read_soul(&self.profile).ok().flatten();
         self.rebuilt_system_prompt_with_soul(soul)
     }
@@ -663,11 +673,13 @@ impl ToolDispatcher for Tools {
             }
             Tool::ReadFile(_) => read_file::path(&call.arguments).map(|_| ()),
             Tool::SearchFiles(_) => search_files::path(&call.arguments).map(|_| ()),
-            Tool::WriteFile { .. } => {
-                return Ok(match write_file::preflight(&call.arguments) {
-                    Ok(_) => ToolPreparation::Ready(ToolEffect::External),
-                    Err(error) => ToolPreparation::Blocked(error.to_string()),
-                });
+            Tool::WriteFile { workspace, .. } => {
+                return Ok(
+                    match write_file::preflight_with_workspace(workspace, &call.arguments) {
+                        Ok(_) => ToolPreparation::Ready(ToolEffect::External),
+                        Err(error) => ToolPreparation::Blocked(error.to_string()),
+                    },
+                );
             }
             Tool::Memory(_) | Tool::SkillManage(_) => {
                 return Ok(ToolPreparation::Ready(ToolEffect::External));
@@ -677,8 +689,8 @@ impl ToolDispatcher for Tools {
             }
             // Read-only over the profile store: no approval, and a replay repeats the read.
             Tool::SessionSearch(_) => Ok(()),
-            Tool::Patch { .. } => {
-                return Ok(match patch::preflight(&call.arguments) {
+            Tool::Patch { workspace, .. } => {
+                return Ok(match patch::preflight(workspace, &call.arguments) {
                     Ok(_) => ToolPreparation::Ready(ToolEffect::External),
                     Err(error) => ToolPreparation::Blocked(error.to_string()),
                 });

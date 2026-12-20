@@ -1453,9 +1453,16 @@ impl Repl {
                 )
             }
         };
-        let replacement = c::assemble(&transcript, &window, &summary);
+        let (replacement, archives) = c::assemble_with_archive(
+            &transcript,
+            &window,
+            &summary,
+            &policy,
+            self.session.id().as_str(),
+        );
         let after_tokens = c::estimate_messages_tokens(&replacement);
         if after_tokens >= before_tokens {
+            c::discard_archives(&archives.paths);
             report(
                 "\u{26a0}\u{fe0f}",
                 format!(

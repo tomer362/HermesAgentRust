@@ -38,7 +38,10 @@ pub use prompt_refresh::{
     applied_prompt_epoch, compression_tip, count_sessions_with_stored_prompt, prompt_refresh_epoch,
     request_prompt_refresh, stamp_prompt_epoch,
 };
-pub use run_idempotency::{Lookup, RETENTION_SECONDS, Reservation, RunRecord, SqliteRunStore};
+pub use run_idempotency::{
+    ACKNOWLEDGED_RETENTION_SECONDS, FindOrClose, Lookup, MAX_STATUS_GRANT_TTL_SECONDS,
+    RETENTION_SECONDS, Reservation, RunRecord, SqliteRunStore,
+};
 pub use session_search::{SessionSearchHit, search_sessions};
 pub use store_health::{
     RecoveryInspection, fts_storage_compact, inspect_session_database, session_store_health,

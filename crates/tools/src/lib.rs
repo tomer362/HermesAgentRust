@@ -3,9 +3,11 @@
 //!
 //! Command execution lives in the `hermes-exec` crate; [`terminal`] holds the tool policy.
 
+pub mod binary_extensions;
 pub mod clarify;
 pub mod directory;
 pub mod dispatcher;
+pub mod documents;
 pub mod lint;
 pub mod memory_review;
 pub mod memory_tool;

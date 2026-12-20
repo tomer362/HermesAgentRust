@@ -510,6 +510,12 @@ upstream tool, command, route and key with its port status.
   - [ ] Verify macOS Arm64 release builds and tests. PR CI uses the hosted
     macOS Intel runner after the Arm64 runner timed out waiting for capacity.
 
+## Misc CLI follow-ups
+
+- Model catalog and picker: the Rust port has no per-provider model lists or live `/v1/models` catalog, so upstream's `hermes model` picker (`subcommands/model.py`, `main.py:select_provider_and_model`, Nous login flags), `moa configure` (`moa_cmd.py:_cmd_configure`, `_pick_slot`) and `fallback add` (`fallback_cmd.py:cmd_fallback_add`) are open; `hermes model` stays a partial non-interactive summary.
+- `skills opt-out --remove` / `opt-in --sync` (`skills_hub.py:do_opt_out`, `do_opt_in`) need the bundled-skill manifest and sync (`tools/skills_sync_bundled_ops.py`), which the port lacks.
+- `plugins`: install, update, update-all, search, browse, doctor, check-updates, adopt, trust-update-url, pack install (`plugins_cmd_install.py`, `plugins_cmd_update.py`, `plugins_cmd_catalog.py`, `plugin_packs.py`) and a line-by-line audit of the ported subcommands; planned as a separate feature.
+
 ## Completion
 
 The port is complete when every in-scope upstream capability has a ledger
