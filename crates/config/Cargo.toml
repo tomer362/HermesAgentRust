@@ -12,7 +12,6 @@ workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 regex = "1"
-rustix = { version = "1", default-features = false, features = ["process", "std"] }
 saphyr = { version = "0.4.1", default-features = false }
 saphyr-parser = "0.4.1"
 serde.workspace = true
@@ -21,6 +20,7 @@ tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix = { version = "1", default-features = false, features = ["process", "std"] }
 
 [dev-dependencies]
 
