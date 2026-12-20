@@ -6,14 +6,20 @@
 //! key never hides `key_env`), and a route with no resolvable credential carries upstream's
 //! `no-key-required` placeholder with a warning. Credentials resolve through
 //! `credentials::secret` (the selected profile's `.env`, then the process environment).
-//! A configured `key_cmd` is never run: the port has no command token source.
+//! `key_cmd` runs a per-request token source, entry `extra_body` merges into every request
+//! body, TLS settings configure the HTTP client, and `session_affinity_header` carries the
+//! normalized conversation key.
+
+use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
 use hermes_config::model::ModelConfig;
 use hermes_config::providers::{CustomProvider, CustomProviders};
 
 use crate::api_mode::ApiMode;
+use crate::key_cmd::{CommandTokenSource, build_command_token_provider};
 use crate::model::ChatModel;
+use crate::tls::TlsConfig;
 use hermes_config::credentials;
 
 /// The credential upstream sends when a named custom provider declares none.
@@ -41,9 +47,57 @@ pub struct Route {
     pub model: Option<String>,
     pub mode: ApiMode,
     pub key: String,
+    /// A `key_cmd` token source, which supplies the bearer per request.
+    pub key_source: Option<Arc<CommandTokenSource>>,
     pub headers: Vec<(String, String)>,
+    pub extra_body: Option<serde_json::Value>,
+    pub tls: TlsConfig,
+    pub session_affinity_header: Option<String>,
+    /// The normalized conversation affinity key when a session id is bound.
+    pub affinity_key: Option<String>,
     /// The `credential_pool` key whose entries may stand in for `key`.
     pub pool_key: String,
+}
+
+impl Route {
+    /// Bind the conversation session id used by `session_affinity_header` (cron session ids
+    /// collapse to the stable job scope, as upstream's `_cache_scope_from_session_id`).
+    #[must_use]
+    pub fn with_session_id(mut self, session_id: Option<&str>) -> Self {
+        if self.session_affinity_header.is_some()
+            && let Some(scope) = session_id.map(affinity_key_from_session)
+            && !scope.is_empty()
+        {
+            self.affinity_key = Some(scope);
+        }
+        self
+    }
+
+    fn effective_headers(&self) -> Vec<(String, String)> {
+        let mut headers = Vec::with_capacity(self.headers.len() + 1);
+        if let (Some(name), Some(key)) = (&self.session_affinity_header, &self.affinity_key) {
+            let present = self
+                .headers
+                .iter()
+                .any(|(existing, _)| existing.eq_ignore_ascii_case(name));
+            if !present {
+                headers.push((name.clone(), key.clone()));
+            }
+        }
+        headers.extend(self.headers.iter().cloned());
+        headers
+    }
+}
+
+/// Normalize a physical session id into a stable logical affinity key.
+pub fn affinity_key_from_session(session_id: &str) -> String {
+    static CRON: OnceLock<regex::Regex> = OnceLock::new();
+    let cron = CRON
+        .get_or_init(|| regex::Regex::new(r"^(cron_.+)_\d{8}_\d{6}$").expect("cron session regex"));
+    let sid = session_id.trim();
+    cron.captures(sid)
+        .and_then(|captures| captures.get(1))
+        .map_or_else(|| sid.to_owned(), |scope| scope.as_str().to_owned())
 }
 
 /// `has_usable_secret`: not blank, at least four characters, and not a shipped placeholder.
@@ -80,28 +134,42 @@ pub fn find<'a>(providers: &'a CustomProviders, name: &str) -> Option<&'a Custom
 }
 
 /// The entry's own credential: inline `api_key`, then `key_env` (which wins over an unusable
-/// inline value), else the placeholder.
-fn entry_key(entry: &CustomProvider) -> String {
+/// inline value), then `key_cmd` (which beats static credentials with a per-request token
+/// source), else the placeholder.
+fn entry_key(entry: &CustomProvider) -> (String, Option<Arc<CommandTokenSource>>) {
     let mut key = entry.api_key.clone().unwrap_or_default();
+    let mut unset_key_env = None;
     if let Some(variable) = &entry.key_env
         && !usable_secret(&key)
     {
         match credentials::secret(variable) {
             Some(value) => key = value,
-            None => eprintln!(
-                "Warning: custom provider '{}': key_env {variable} is set but the variable is empty/unset - unless another credential is configured for it, the request carries the placeholder {PLACEHOLDER_KEY} and the endpoint will reject it",
-                entry.name
-            ),
+            None => unset_key_env = Some(variable.clone()),
         }
+    }
+    if let Some(command) = entry
+        .key_cmd
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        && let Some(source) = build_command_token_provider(command, &entry.name)
+    {
+        return (String::new(), Some(source));
+    }
+    if let Some(variable) = unset_key_env {
+        eprintln!(
+            "Warning: custom provider '{}': key_env {variable} is set but the variable is empty/unset - unless another credential is configured for it, the request carries the placeholder {PLACEHOLDER_KEY} and the endpoint will reject it",
+            entry.name
+        );
     }
     if key.is_empty() {
         eprintln!(
             "Warning: resolve_provider_client: named custom provider '{}' has no resolvable api_key; request will be sent with placeholder {PLACEHOLDER_KEY} and will 401 on auth-required endpoints",
             entry.name
         );
-        return PLACEHOLDER_KEY.to_owned();
+        return (PLACEHOLDER_KEY.to_owned(), None);
     }
-    key
+    (key, None)
 }
 
 /// Resolve `entry` into a route. `explicit_*` values come from the caller (a CLI flag or an
@@ -119,9 +187,10 @@ pub fn route(
         .unwrap_or(&entry.base_url)
         .trim_end_matches('/')
         .to_owned();
-    let key = explicit_key
-        .filter(|key| !key.trim().is_empty())
-        .unwrap_or_else(|| entry_key(entry));
+    let (key, key_source) = match explicit_key.filter(|key| !key.trim().is_empty()) {
+        Some(key) => (key, None),
+        None => entry_key(entry),
+    };
     // An unrecognised `api_mode` is ignored, like upstream's `_parse_api_mode`, so the URL decides.
     let configured =
         |text: Option<&str>| text.and_then(|text| ApiMode::configured(Some(text)).ok());
@@ -135,7 +204,12 @@ pub fn route(
         model: entry.model.clone(),
         mode,
         key,
+        key_source,
         headers: entry.extra_headers.clone(),
+        extra_body: entry.extra_body.clone(),
+        tls: TlsConfig::from_provider(entry.ssl_ca_cert.as_deref(), entry.ssl_verify.as_ref()),
+        session_affinity_header: entry.session_affinity_header.clone(),
+        affinity_key: None,
         pool_key: crate::pool::custom_pool_key(&entry.name, entry.provider_key.as_deref()),
     }
 }
@@ -153,7 +227,7 @@ pub fn main_route(
 }
 
 /// The credential upstream sends to a no-auth LM Studio server (`auth_constants.py`).
-const LMSTUDIO_NOAUTH_PLACEHOLDER: &str = "dummy-lm-api-key";
+pub const LMSTUDIO_NOAUTH_PLACEHOLDER: &str = "dummy-lm-api-key";
 
 /// The endpoint a built-in route uses: the provider's base-URL variable, else its default.
 fn route_base_url(profile: &crate::registry::ProviderProfile) -> String {
@@ -208,7 +282,12 @@ pub fn builtin_route(name: &str) -> Result<Option<Route>, String> {
         model: None,
         mode,
         key,
+        key_source: None,
         headers: Vec::new(),
+        extra_body: None,
+        tls: TlsConfig::default(),
+        session_affinity_header: None,
+        affinity_key: None,
         pool_key: canonical.to_owned(),
     }))
 }
@@ -243,7 +322,12 @@ pub fn builtin_route_pooled(
                 base_url,
                 model: None,
                 key: String::new(),
+                key_source: None,
                 headers: Vec::new(),
+                extra_body: None,
+                tls: TlsConfig::default(),
+                session_affinity_header: None,
+                affinity_key: None,
                 pool_key: profile.name.to_owned(),
             }))
         }
@@ -258,11 +342,20 @@ pub fn build(args: Build<'_>) -> Result<ChatModel> {
     crate::registry::transport(args.mode).build(args)
 }
 
-/// Give `model` the route's credential and `extra_headers`.
+/// Give `model` the route's credential, `extra_headers`, `extra_body` and TLS settings.
 pub fn finish(model: ChatModel, route: &Route) -> Result<ChatModel> {
     let transport = crate::registry::transport(route.mode);
-    let model = transport.with_key(model, route.key.clone())?;
-    transport.with_headers(model, &route.headers)
+    let model = match &route.key_source {
+        Some(source) => transport
+            .with_key(model, String::new())?
+            .with_key_source(source.clone()),
+        None => transport.with_key(model, route.key.clone())?,
+    };
+    let headers = route.effective_headers();
+    let model = transport.with_headers(model, &headers)?;
+    model
+        .with_extra_body(route.extra_body.clone())
+        .with_tls(&route.tls)
 }
 
 #[cfg(test)]
@@ -276,6 +369,62 @@ mod tests {
         assert!(!route.key.is_empty());
         assert!(route.base_url.ends_with("/v1"));
         assert_eq!(route.mode, crate::api_mode::ApiMode::ChatCompletions);
+    }
+
+    #[test]
+    fn route_carries_key_cmd_extra_body_tls_and_session_affinity() {
+        let config = hermes_config::model::ModelConfig::parse(
+            "providers:\n  box:\n    api: https://box.test/v1\n    api_key: stale-key\n    key_cmd: echo minted-token\n    extra_body: {user: proxy-user}\n    ssl_ca_cert: /tmp/missing-ca.pem\n    ssl_verify: false\n    session_affinity_header: x-litellm-session-id\n",
+        )
+        .unwrap();
+        let entry = super::find(&config.custom_providers, "box").unwrap();
+        let route = super::route(entry, None, None, None, None)
+            .with_session_id(Some("cron_job_1_20260102_030405"));
+        assert!(route.key.is_empty());
+        assert_eq!(
+            route.key_source.as_ref().unwrap().token().unwrap(),
+            "minted-token"
+        );
+        assert_eq!(
+            route.extra_body,
+            Some(serde_json::json!({"user": "proxy-user"}))
+        );
+        assert!(route.tls.insecure);
+        assert_eq!(route.tls.ca_bundle.as_deref(), Some("/tmp/missing-ca.pem"));
+        assert_eq!(
+            route.effective_headers(),
+            [("x-litellm-session-id".to_owned(), "cron_job_1".to_owned())]
+        );
+    }
+
+    #[test]
+    fn explicit_route_key_beats_key_cmd_and_keeps_explicit_headers() {
+        let config = hermes_config::model::ModelConfig::parse(
+            "providers:\n  box:\n    api: https://box.test/v1\n    key_cmd: echo minted-token\n    session_affinity_header: x-session\n    extra_headers: {x-session: pinned, x-team: blue}\n",
+        )
+        .unwrap();
+        let entry = super::find(&config.custom_providers, "box").unwrap();
+        let route = super::route(entry, None, Some("explicit-key".into()), None, None)
+            .with_session_id(Some("sess-A"));
+        assert_eq!(route.key, "explicit-key");
+        assert!(route.key_source.is_none());
+        let headers = route.effective_headers();
+        assert_eq!(
+            headers,
+            [
+                ("x-session".to_owned(), "pinned".to_owned()),
+                ("x-team".to_owned(), "blue".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn cron_session_ids_collapse_to_the_job_scope() {
+        assert_eq!(
+            super::affinity_key_from_session("cron_job_123_20260102_030405"),
+            "cron_job_123"
+        );
+        assert_eq!(super::affinity_key_from_session("sess-A"), "sess-A");
     }
 
     #[test]

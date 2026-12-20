@@ -1,4 +1,5 @@
 use std::io;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use hermes_config::model::{CacheTtl, CacheTtlCeilings, ReasoningConfig};
@@ -12,7 +13,9 @@ use serde_json::{Value, json};
 
 use super::reasoning_replay::{self, ThinkingReplay};
 use super::truncation::{Attempt, Recovery, Step};
-use super::{UsageMode, model_endpoint, read_response, report_normalized_usage};
+use super::{UsageMode, apply_extra_body, model_endpoint, read_response, report_normalized_usage};
+use crate::key_cmd::CommandTokenSource;
+use crate::tls::TlsConfig;
 
 mod cache;
 mod streaming;
@@ -30,6 +33,10 @@ pub struct Messages {
     thinking: ThinkingReplay,
     pub(super) reasoning: Option<ReasoningConfig>,
     pub(super) summary_model: Option<String>,
+    headers: Vec<(String, String)>,
+    tls: TlsConfig,
+    pub(super) extra_body: serde_json::Map<String, Value>,
+    pub(super) key_source: Option<Arc<CommandTokenSource>>,
     pub(super) auxiliary: Option<Box<super::Auxiliary>>,
     pub(super) pool: Option<Box<crate::pool::Binding>>,
     pub(super) api_note: Option<String>,
@@ -125,6 +132,10 @@ impl Messages {
             stream,
             system_prompt,
             summary_model: None,
+            headers: Vec::new(),
+            tls: TlsConfig::default(),
+            extra_body: serde_json::Map::new(),
+            key_source: None,
             api_note: None,
             auxiliary: None,
             pool: None,
@@ -152,7 +163,21 @@ impl Messages {
         let mut header = HeaderValue::from_str(key).context("invalid Anthropic API key")?;
         header.set_sensitive(true);
         self.key = Some(header);
+        self.key_source = None;
         Ok(())
+    }
+
+    fn request_key(&self) -> Result<Option<HeaderValue>, AdapterError> {
+        if let Some(source) = &self.key_source {
+            let token = source
+                .token()
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            let mut header = HeaderValue::from_str(&token)
+                .map_err(|_| io::Error::other("invalid Anthropic API key"))?;
+            header.set_sensitive(true);
+            return Ok(Some(header));
+        }
+        Ok(self.key.clone())
     }
 
     /// Attach the credential: `x-api-key` for Console keys; OAuth/setup tokens (`sk-ant-oat*`)
@@ -161,9 +186,9 @@ impl Messages {
         &self,
         request: reqwest::RequestBuilder,
         betas: &[&str],
-    ) -> reqwest::RequestBuilder {
-        let oauth = self
-            .key
+    ) -> Result<reqwest::RequestBuilder, AdapterError> {
+        let key = self.request_key()?;
+        let oauth = key
             .as_ref()
             .and_then(|key| key.to_str().ok())
             .is_some_and(is_oauth_token);
@@ -175,7 +200,7 @@ impl Messages {
         if !betas.is_empty() {
             request = request.header("anthropic-beta", betas.join(","));
         }
-        match &self.key {
+        Ok(match &key {
             Some(key) if oauth => request
                 .header("authorization", bearer(key))
                 .header(
@@ -185,13 +210,24 @@ impl Messages {
                 .header("x-app", "cli"),
             Some(key) => request.header("x-api-key", key),
             None => request,
-        }
+        })
     }
 
     /// Send a custom provider's `extra_headers` on every request.
     pub fn with_extra_headers(mut self, headers: &[(String, String)]) -> Result<Self> {
-        self.client = super::build_client(&self.endpoint, headers)?;
+        self.headers = headers.to_vec();
+        self.rebuild_client()?;
         Ok(self)
+    }
+
+    pub(super) fn apply_tls(&mut self, tls: &TlsConfig) -> Result<()> {
+        self.tls = tls.clone();
+        self.rebuild_client()
+    }
+
+    fn rebuild_client(&mut self) -> Result<()> {
+        self.client = super::build_client(&self.endpoint, &self.headers, &self.tls)?;
+        Ok(())
     }
 
     /// Route summary calls to `auxiliary.compression.model`; a model equal to the main one is
@@ -324,6 +360,7 @@ impl Messages {
         if self.stream {
             body["stream"] = json!(true);
         }
+        apply_extra_body(&mut body, &self.extra_body);
         Ok(body)
     }
 
@@ -338,6 +375,7 @@ impl Messages {
         if let Some(system) = system.filter(|system| !system.is_empty()) {
             body["system"] = json!(system);
         }
+        apply_extra_body(&mut body, &self.extra_body);
         Ok(body)
     }
 
@@ -357,7 +395,7 @@ impl Messages {
             .post(self.endpoint.clone())
             .header("anthropic-version", "2023-06-01")
             .json(&body);
-        let request = self.authorize(request, &[]);
+        let request = self.authorize(request, &[])?;
         let response = request.send().await.map_err(super::transport_failure)?;
         if !response.status().is_success() {
             return Err(super::http_failure(response.status()));
@@ -435,7 +473,7 @@ impl Messages {
         } else {
             &[]
         };
-        request = self.authorize(request, betas);
+        request = self.authorize(request, betas)?;
         let response = request.send().await.map_err(reqwest::Error::without_url)?;
         if !response.status().is_success() {
             return Err(super::http_failure(response.status()));
