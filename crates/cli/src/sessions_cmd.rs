@@ -97,6 +97,15 @@ pub enum SessionsAction {
     },
     /// Count sessions, messages, sources and database size without loading content.
     Stats,
+    /// Make continuing sessions rebuild their system prompt on their next turn.
+    RefreshPrompts {
+        /// Refresh only this session (id or unique prefix).
+        #[arg(long, value_name = "SESSION_ID")]
+        session: Option<String>,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Delete one session and all its messages.
     Delete {
         /// Session ID or unique prefix to delete.
@@ -256,6 +265,13 @@ pub enum SessionsAction {
 
 pub async fn run(profiles: &Profiles, profile: Option<&str>, action: SessionsAction) -> Result<()> {
     match action {
+        SessionsAction::RefreshPrompts { session, json } => {
+            let root = profiles.select(profile)?;
+            if !crate::refresh_prompts::run(&root, session, json).await? {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         SessionsAction::List {
             limit,
             all,

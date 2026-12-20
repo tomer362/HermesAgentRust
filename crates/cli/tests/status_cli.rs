@@ -119,13 +119,92 @@ fn full_report_adds_environment_terminal_keys_and_sessions() {
 }
 
 #[test]
-fn deep_marks_the_unported_probes() {
+fn deep_reports_store_and_network_probes() {
     let temporary = TempDir::new().unwrap();
     let state = temporary.path().join("home");
-    seed(&state);
+    let profile = seed(&state);
+    std::fs::write(profile.join(".env"), "").unwrap();
     let output = cli(&state, &["status", "--deep"]);
     assert!(output.status.success());
     let text = stdout(&output);
     assert!(text.contains("◆ Deep checks"), "{text}");
-    assert!(text.contains("Probes:       not ported"), "{text}");
+    assert!(text.contains("Session store:opens cleanly"), "{text}");
+    assert!(text.contains("Cron store:   parses 2 job(s)"), "{text}");
+    assert!(text.contains("OpenRouter:   no key configured"), "{text}");
+    assert!(text.contains("Port 18789:   "), "{text}");
+}
+
+#[test]
+fn full_status_reports_auth_providers_without_secrets() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile = seed(&state);
+    std::fs::write(
+        profile.join("auth.json"),
+        r#"{
+            "providers": {
+                "anthropic": {"logged_in": true, "account": "a@example.com"},
+                "openrouter": {"type": "api-key"}
+            },
+            "credential_pool": {
+                "openrouter": [
+                    {"label": "one", "access_token": "SECRET-ONE"},
+                    {"label": "two", "access_token": "SECRET-TWO"}
+                ],
+                "deepseek": [{"label": "three", "access_token": "SECRET-THREE"}]
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let output = cli(&state, &["status", "--full"]);
+    assert!(output.status.success());
+    let text = stdout(&output);
+    assert!(text.contains("◆ Auth Providers"), "{text}");
+    assert!(
+        text.contains("anthropic (logged in, a@example.com)"),
+        "{text}"
+    );
+    assert!(text.contains("openrouter (stored, pool=2)"), "{text}");
+    assert!(text.contains("deepseek (stored, pool=1)"), "{text}");
+    assert!(!text.contains("SECRET"), "{text}");
+
+    std::fs::remove_file(profile.join("auth.json")).unwrap();
+    let text = stdout(&cli(&state, &["status", "--full"]));
+    assert!(text.contains("Providers:    none stored"), "{text}");
+}
+
+#[test]
+fn config_enabled_platforms_are_reported() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile = seed(&state);
+    let mut config = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+    config.push_str("platforms:\n  matrix:\n    enabled: true\n  discord:\n    enabled: false\n");
+    std::fs::write(profile.join("config.yaml"), config).unwrap();
+
+    let text = stdout(&cli(&state, &["status"]));
+    assert!(text.contains("Platforms:    telegram, matrix"), "{text}");
+    assert!(!text.contains("discord"), "{text}");
+}
+
+#[test]
+fn status_shows_estop_and_terminal_env_override() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    std::fs::write(profile.join(".env"), "TERMINAL_ENV=docker\n").unwrap();
+    std::fs::write(profile.join("ESTOP"), "maintenance\n").unwrap();
+    let output = cli(&state, &["status", "--full"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Hermes is paused"), "{text}");
+    assert!(
+        text.contains("Backend:") && text.contains("docker"),
+        "{text}"
+    );
 }
