@@ -665,21 +665,37 @@ impl RunRegistry {
         }
     }
 
-    /// Upstream `_handle_stop_run` for a run owned by this process.
-    fn stop(&self, run_id: &str, owner: &str) -> Option<Value> {
+    /// Upstream `_handle_stop_run` for a run owned by this process. A hydrated run's turn belongs
+    /// to another process, so it is not active here and must not be marked stopping.
+    fn stop(&self, run_id: &str, owner: &str) -> Stop {
         let mut inner = self.lock();
-        let run = inner
+        let Some(run) = inner
             .runs
             .get_mut(run_id)
-            .filter(|run| run.owner.as_ref() == owner)?;
+            .filter(|run| run.owner.as_ref() == owner)
+        else {
+            return Stop::NotFound;
+        };
         let current = run.status.get("status").and_then(Value::as_str);
         if current.is_some_and(|status| TERMINAL.contains(&status)) {
-            return Some(Value::Object(run.status.clone()));
+            return Stop::Settled(Value::Object(run.status.clone()));
+        }
+        if run.hydrated {
+            return Stop::NotActive;
         }
         run.set_status("stopping", fields([("last_event", json!("run.stopping"))]));
         run.cancel.cancel();
-        Some(json!({"run_id": run_id, "status": "stopping"}))
+        Stop::Stopping(json!({"run_id": run_id, "status": "stopping"}))
     }
+}
+
+/// The outcome of a stop request.
+enum Stop {
+    NotFound,
+    /// The run exists durably but no live turn is owned by this process.
+    NotActive,
+    Settled(Value),
+    Stopping(Value),
 }
 
 /// Why a steer was not queued.
@@ -698,7 +714,9 @@ impl RunRegistry {
     fn steerable(&self, run_id: &str, owner: &str) -> Steer {
         match self.lock().runs.get(run_id) {
             Some(run) if run.owner.as_ref() == owner => {
-                if run.status.get("status").and_then(Value::as_str) == Some("running") {
+                if run.hydrated {
+                    Steer::Refused
+                } else if run.status.get("status").and_then(Value::as_str) == Some("running") {
                     Steer::Queued
                 } else {
                     Steer::Refused
@@ -718,7 +736,8 @@ impl RunRegistry {
         else {
             return Steer::NotFound;
         };
-        if run.status.get("status").and_then(Value::as_str) != Some("running")
+        if run.hydrated
+            || run.status.get("status").and_then(Value::as_str) != Some("running")
             || !run.steer.push(text)
         {
             return Steer::Refused;
@@ -775,8 +794,13 @@ pub(super) async fn stop(
     }
     state.runs.hydrate(&run_id, &state.idempotency_scope).await;
     match state.runs.stop(&run_id, &state.idempotency_scope) {
-        Some(body) => Json(body).into_response(),
-        None => run_not_found(&run_id),
+        Stop::NotFound => run_not_found(&run_id),
+        Stop::NotActive => openai_error(
+            StatusCode::CONFLICT,
+            &format!("Run is not active in this gateway process: {run_id}"),
+            Some("run_not_active"),
+        ),
+        Stop::Settled(body) | Stop::Stopping(body) => Json(body).into_response(),
     }
 }
 
@@ -1577,9 +1601,28 @@ fn fail(runs: &RunRegistry, run_id: &str, message: &str) {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use std::sync::Arc;
 
-    use super::{is_failure, tool_result_preview};
+    use serde_json::{Map, json};
+
+    use super::{Run, RunRegistry, Steer, Stop, is_failure, tool_result_preview};
+
+    #[test]
+    fn hydrated_runs_refuse_stop_and_steer() {
+        let registry = RunRegistry::with_limit(0);
+        let owner: Arc<str> = Arc::from("scope");
+        let mut run = Run::new(Arc::clone(&owner), Map::new());
+        run.status.insert("status".to_owned(), json!("running"));
+        run.hydrated = true;
+        registry.lock().insert("r", run);
+
+        assert!(matches!(registry.stop("r", &owner), Stop::NotActive));
+        assert!(matches!(registry.steerable("r", &owner), Steer::Refused));
+        assert!(matches!(registry.steer("r", &owner, "hi"), Steer::Refused));
+        let status = registry.owned_status("r", &owner).unwrap();
+        assert_eq!(status["status"], "running");
+        assert_eq!(status.get("last_event"), None);
+    }
 
     #[test]
     fn failure_follows_the_top_level_json_shape() {
