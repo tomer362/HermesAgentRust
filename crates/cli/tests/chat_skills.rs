@@ -89,6 +89,39 @@ fn chat_offers_skills_tools_by_default() {
 }
 
 #[test]
+fn skills_platform_comes_from_the_profile_dotenv() {
+    let dir = TempDir::new().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(state.join("skills/demo")).unwrap();
+    std::fs::write(
+        state.join("skills/demo/SKILL.md"),
+        "---\nname: demo\ndescription: Use when demoing.\n---\n# Demo\n",
+    )
+    .unwrap();
+    std::fs::write(
+        state.join("config.yaml"),
+        "skills:\n  platform_disabled:\n    telegram: [demo]\n",
+    )
+    .unwrap();
+    std::fs::write(state.join(".env"), "HERMES_PLATFORM=telegram\n").unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
+    command
+        .env_remove("HERMES_PLATFORM")
+        .env_remove("HERMES_SESSION_PLATFORM")
+        .arg("--state-dir")
+        .arg(&state)
+        .args(["skills", "list", "--enabled-only", "--json"]);
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let listed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(listed, json!([]));
+}
+
+#[test]
 fn platform_toolsets_can_turn_skills_off() {
     let (dir, _) = run(
         Some("platform_toolsets:\n  cli: [todo]\n"),

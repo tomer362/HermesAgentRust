@@ -264,8 +264,8 @@ pub fn is_pkce_credential(credential: &Credential) -> bool {
 }
 
 fn token_urls() -> Vec<String> {
-    match std::env::var("HERMES_ANTHROPIC_OAUTH_TOKEN_URL") {
-        Ok(url) if !url.trim().is_empty() => vec![url],
+    match hermes_config::credentials::get("HERMES_ANTHROPIC_OAUTH_TOKEN_URL") {
+        Some(url) if !url.trim().is_empty() => vec![url],
         _ => TOKEN_URLS.iter().map(|url| (*url).to_owned()).collect(),
     }
 }
@@ -327,8 +327,8 @@ impl ClaudeCodeCredentials {
 
 /// `claude_code_credentials_path`: `$CLAUDE_CONFIG_DIR` or `~/.claude`.
 pub fn claude_code_credentials_path() -> Option<PathBuf> {
-    let root = match std::env::var("CLAUDE_CONFIG_DIR") {
-        Ok(dir) if !dir.trim().is_empty() => PathBuf::from(dir.trim()),
+    let root = match hermes_config::credentials::get("CLAUDE_CONFIG_DIR") {
+        Some(dir) if !dir.trim().is_empty() => PathBuf::from(dir.trim()),
         _ => PathBuf::from(std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?)
             .join(".claude"),
     };

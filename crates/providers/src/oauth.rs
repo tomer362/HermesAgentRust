@@ -108,7 +108,7 @@ pub fn open_browser(url: &str) -> bool {
 pub fn is_remote_session() -> bool {
     ["SSH_CLIENT", "SSH_TTY", "SSH_CONNECTION"]
         .iter()
-        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+        .any(|name| hermes_config::credentials::get(name).is_some_and(|value| !value.is_empty()))
 }
 
 /// Per-login knobs (`--timeout`, `--no-browser`).

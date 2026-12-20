@@ -773,6 +773,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "downcast-rs",
+ "hermes-config",
  "portable-pty",
  "regex",
  "rustix",

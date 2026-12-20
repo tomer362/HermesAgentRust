@@ -671,12 +671,10 @@ pub(super) fn build_client(
             .as_deref()
             .map(str::trim)
             .filter(|path| !path.is_empty());
-        let env_ca = std::env::var("SSL_CERT_FILE")
-            .ok()
+        let env_ca = hermes_config::credentials::get("SSL_CERT_FILE")
             .filter(|path| !path.trim().is_empty())
             .or_else(|| {
-                std::env::var("HERMES_CA_BUNDLE")
-                    .ok()
+                hermes_config::credentials::get("HERMES_CA_BUNDLE")
                     .filter(|path| !path.trim().is_empty())
             });
         if let Some(path) = explicit_ca {

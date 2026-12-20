@@ -33,6 +33,15 @@ pub mod process;
 
 pub const FOREGROUND_MAX_TIMEOUT: u64 = 600;
 const DEFAULT_TIMEOUT: u64 = 180;
+
+/// Upstream `FOREGROUND_MAX_TIMEOUT`: `TERMINAL_MAX_FOREGROUND_TIMEOUT` overrides 600s when it
+/// parses as a positive integer; a malformed value falls back to the default.
+fn foreground_max_timeout() -> u64 {
+    hermes_config::credentials::get("TERMINAL_MAX_FOREGROUND_TIMEOUT")
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(FOREGROUND_MAX_TIMEOUT)
+}
 const TOOL: &str = "terminal";
 
 const DESCRIPTION: &str = "Run shell commands on the OS/shell/backend named in your environment section. The cwd and env persist between calls: activate a virtualenv or export once. Output is truncated, full text saved to a file; never pipe through head/tail just to shorten output.\n\nForeground (default) returns when done; to wait a fixed time, sleep in the foreground, never a background or polling loop. Health-check background servers separately; use process_manage for jobs. Trust the result's \"cwd\" after a cd.";
@@ -53,7 +62,7 @@ pub fn definition() -> Value {
                 },
                 "timeout": {
                     "type": "integer",
-                    "description": format!("Max seconds (default 180, foreground max {FOREGROUND_MAX_TIMEOUT}). Finishing early returns at once, so set it generously. Above {FOREGROUND_MAX_TIMEOUT}s the command runs as a tracked background process with notify_on_complete=true (the result says so; do not re-run it)."),
+                    "description": format!("Max seconds (default 180, foreground max {}). Finishing early returns at once, so set it generously. Above {}s the command runs as a tracked background process with notify_on_complete=true (the result says so; do not re-run it).", foreground_max_timeout(), foreground_max_timeout()),
                     "minimum": 1
                 },
                 "workdir": {
@@ -272,7 +281,7 @@ fn request_with_timeout(
         if let Some(message) = is_background_shell(&command) {
             return Err(error_json(message, Some("error")));
         }
-        if timeout.is_some_and(|seconds| seconds > FOREGROUND_MAX_TIMEOUT) {
+        if timeout.is_some_and(|seconds| seconds > foreground_max_timeout()) {
             promoted_from = timeout;
         }
     }
@@ -366,7 +375,7 @@ pub struct Terminal {
 }
 
 fn parse_terminal_config(source: &str) -> TerminalConfig {
-    TerminalConfig::parse_with_env(source, |name| std::env::var(name).ok()).unwrap_or_default()
+    TerminalConfig::parse_with_env(source, hermes_config::credentials::get).unwrap_or_default()
 }
 
 fn profile_name_for(profile: &Path) -> String {
@@ -801,7 +810,7 @@ impl Terminal {
             result["promoted_from_foreground"] = json!(
                 PROMOTED_NOTE_POLL_ONLY
                     .replace("{requested}", &requested.to_string())
-                    .replace("{cap}", &FOREGROUND_MAX_TIMEOUT.to_string())
+                    .replace("{cap}", &foreground_max_timeout().to_string())
             );
         }
         result.to_string()
