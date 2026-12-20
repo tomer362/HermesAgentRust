@@ -28,6 +28,7 @@ mod mcp_cmd;
 mod mcp_list;
 mod mcp_security;
 mod memory_cmd;
+mod migrate_xai;
 mod moa_cmd;
 mod model_cmd;
 mod pairing_cmd;
@@ -77,6 +78,19 @@ struct Cli {
 }
 
 #[allow(clippy::large_enum_variant)]
+#[derive(Subcommand)]
+enum MigrateAction {
+    /// Rewrite xAI models retired on May 15, 2026 in config.yaml.
+    Xai {
+        /// Rewrite config.yaml in-place (default: dry-run).
+        #[arg(long)]
+        apply: bool,
+        /// Skip the timestamped backup when applying.
+        #[arg(long)]
+        no_backup: bool,
+    },
+}
+
 #[derive(Subcommand)]
 enum Action {
     /// Run a model turn, or a line-oriented interactive session without `-q`.
@@ -198,7 +212,7 @@ enum Action {
     /// Inspect cron jobs stored in the selected Rust profile.
     Cron {
         #[command(subcommand)]
-        action: CronAction,
+        action: Box<CronAction>,
     },
     /// Manage dynamic webhook subscriptions.
     Webhook {
@@ -219,6 +233,11 @@ enum Action {
     Skills {
         #[command(subcommand)]
         action: SkillsAction,
+    },
+    /// Migrate retired models and deprecated settings.
+    Migrate {
+        #[command(subcommand)]
+        action: Option<MigrateAction>,
     },
     /// View and edit configuration.
     Config {
@@ -1743,7 +1762,7 @@ async fn run() -> Result<()> {
                 );
             }
         }
-        Action::Cron { action } => match action {
+        Action::Cron { action } => match *action {
             CronAction::Run {
                 job,
                 fixture,
@@ -2373,6 +2392,17 @@ async fn run() -> Result<()> {
                     }
                 }
                 Some(FallbackAction::List) | None => fallback_cmd::list(&root)?,
+            }
+        }
+        Action::Migrate { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            match action {
+                Some(MigrateAction::Xai { apply, no_backup }) => {
+                    migrate_xai::run(&root, apply, no_backup)?
+                }
+                None => {
+                    anyhow::bail!("agent import migration is not ported; use `hermes migrate xai`")
+                }
             }
         }
         Action::Config { action } => {
