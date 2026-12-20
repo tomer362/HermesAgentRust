@@ -424,8 +424,9 @@ fn checkpoints_prune_enforces_the_size_cap_by_dropping_oldest_snapshots() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(
         stdout(&output).contains("Errors:          0"),
-        "{}",
-        stdout(&output)
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        stderr(&output)
     );
     let count = Command::new("git")
         .arg(format!("--git-dir={}", store.display()))
