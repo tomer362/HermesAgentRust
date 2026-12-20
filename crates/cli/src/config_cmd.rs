@@ -4645,6 +4645,7 @@ fn live_note(answer: &serde_json::Map<String, Value>) -> String {
     lines.join("\n")
 }
 
+#[cfg(unix)]
 fn resolve_client_gateway_socket(root: &Path) -> Option<PathBuf> {
     let direct = root.join("gateway.sock");
     if direct.exists() {
