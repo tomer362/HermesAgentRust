@@ -1,17 +1,21 @@
 //! Credential and environment resolution for the selected profile.
 //!
 //! Mirrors upstream `hermes_cli.env_loader` / `hermes_cli.config.get_env_value`: the selected
-//! profile's own `.env` overrides stale shell exports, other profiles' files are never read,
-//! and launch-only keys can only come from the real process environment. Values are resolved
-//! into an explicit map; the process environment is never mutated.
+//! profile's own `.env` overrides stale shell exports, `.op.env` fills gaps, the project
+//! directory's `.env` is a dev fallback (fills gaps when the profile has a `.env`, overrides the
+//! process environment when it does not), and the administrator-managed `.env` wins last.
+//! Other profiles' files are never read, values interpolate `${VAR}` / `${VAR:-default}` as
+//! python-dotenv does, and launch-only keys can only come from the real process environment.
+//! Values are resolved into an explicit map; the process environment is never mutated.
 
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 const ENV_FILE: &str = ".env";
+const OP_ENV_FILE: &str = ".op.env";
 const MAX_ENV_BYTES: u64 = 1024 * 1024;
 const CREDENTIAL_SUFFIXES: [&str; 4] = ["_API_KEY", "_TOKEN", "_SECRET", "_KEY"];
 /// Upstream `LAUNCH_ONLY_ENV_KEYS`: only the real launch environment may set these.
@@ -21,71 +25,214 @@ const LAUNCH_ONLY: [&str; 4] = [
     "GATEWAY_STATUS_REPORT_URL",
     "HERMES_INSTALL_STATE_DIR",
 ];
+/// Upstream `_SPAWN_CREDENTIAL_KEYS`: a parent-minted per-process credential wins over `.env`.
+const SPAWN_CREDENTIAL_KEYS: [&str; 1] = ["HERMES_DASHBOARD_SESSION_TOKEN"];
 
-/// The key/value pairs a profile's `.env` defines. Debug output never shows values.
+#[derive(Clone)]
+struct Layer {
+    assignments: Vec<(String, Option<String>)>,
+    /// `override=True` in upstream `_load_dotenv_with_fallback`: file values replace the
+    /// current environment (including earlier lines of the same layer).
+    override_layer: bool,
+}
+
+/// The key/value pairs the profile's dotenv layers define. Debug output never shows values.
 #[derive(Clone, Default)]
 pub struct ProfileEnv {
-    values: HashMap<String, String>,
+    layers: Vec<Layer>,
 }
 
 impl std::fmt::Debug for ProfileEnv {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut names: Vec<_> = self.values.keys().collect();
+        let mut names: Vec<_> = self
+            .layers
+            .iter()
+            .flat_map(|layer| layer.assignments.iter().map(|(name, _)| name.as_str()))
+            .filter(|name| !is_launch_only(name))
+            .collect();
         names.sort();
+        names.dedup();
         f.debug_struct("ProfileEnv").field("keys", &names).finish()
     }
 }
 
+fn is_launch_only(name: &str) -> bool {
+    LAUNCH_ONLY.contains(&name.to_ascii_uppercase().as_str())
+}
+
+fn is_spawn_credential(name: &str) -> bool {
+    SPAWN_CREDENTIAL_KEYS.contains(&name)
+}
+
 impl ProfileEnv {
-    /// Read `<profile>/.env`. Only that exact file is read; an absent, non-regular, symlinked,
-    /// oversized or unreadable file contributes nothing (a warning names the problem, never a value).
+    /// Read the profile's `.env`, `.op.env`, the project directory's `.env` and the
+    /// administrator-managed `.env` (from `$HERMES_MANAGED_DIR`, launch-only).
     pub fn load(profile_root: &Path) -> Self {
-        let path = profile_root.join(ENV_FILE);
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    eprintln!("Warning: profile .env is unreadable; ignoring it");
-                }
-                return Self::default();
-            }
-        };
-        if !metadata.file_type().is_file() || metadata.len() > MAX_ENV_BYTES {
-            eprintln!("Warning: profile .env is not a regular file under 1 MiB; ignoring it");
-            return Self::default();
-        }
-        let mut bytes = Vec::new();
-        let read = fs::File::open(&path)
-            .and_then(|file| file.take(MAX_ENV_BYTES + 1).read_to_end(&mut bytes));
-        if read.is_err() {
-            eprintln!("Warning: profile .env is unreadable; ignoring it");
-            return Self::default();
-        }
-        Self::parse(&decode(&bytes))
+        let project_env = std::env::current_dir().ok().map(|dir| dir.join(ENV_FILE));
+        let managed_env = std::env::var("HERMES_MANAGED_DIR")
+            .ok()
+            .map(|dir| dir.trim().to_owned())
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_dir())
+            .map(|dir| dir.join(ENV_FILE));
+        let process_op_token = std::env::var("OP_SERVICE_ACCOUNT_TOKEN")
+            .ok()
+            .is_some_and(|value| !value.is_empty());
+        Self::load_layers(
+            profile_root,
+            project_env.as_deref(),
+            managed_env.as_deref(),
+            process_op_token,
+        )
     }
 
-    pub fn parse(text: &str) -> Self {
-        let mut values = HashMap::new();
-        for (name, value) in parse_dotenv(text) {
-            if let Some(value) = value
-                && !LAUNCH_ONLY.contains(&name.to_ascii_uppercase().as_str())
-            {
-                values.insert(name, value);
-            }
+    /// Load the layered dotenv files. Only regular, non-symlink files up to 1 MiB are read.
+    fn load_layers(
+        profile_root: &Path,
+        project_env: Option<&Path>,
+        managed_env: Option<&Path>,
+        process_op_token: bool,
+    ) -> Self {
+        let mut layers = Vec::new();
+        let user_path = profile_root.join(ENV_FILE);
+        let has_user_env =
+            fs::symlink_metadata(&user_path).is_ok_and(|metadata| metadata.file_type().is_file());
+        if let Some(assignments) = read_env_file(&user_path, "profile .env") {
+            layers.push(Layer {
+                assignments,
+                override_layer: true,
+            });
         }
-        Self { values }
+        // `.op.env` comes AFTER `.env` so `.env` wins; override=False lets a shell/systemd
+        // `OP_SERVICE_ACCOUNT_TOKEN` win and only fills gaps.
+        let op_path = profile_root.join(OP_ENV_FILE);
+        if !process_op_token && let Some(assignments) = read_env_file(&op_path, "profile .op.env") {
+            layers.push(Layer {
+                assignments,
+                override_layer: false,
+            });
+        }
+        if let Some(project) = project_env
+            && project != user_path
+            && let Some(assignments) = read_env_file(project, "project .env")
+        {
+            layers.push(Layer {
+                assignments,
+                // A project `.env` only fills gaps when the profile has its own `.env`;
+                // otherwise it overrides the process environment like a dev fallback.
+                override_layer: !has_user_env,
+            });
+        }
+        if let Some(managed) = managed_env
+            && managed != user_path
+            && managed != project_env.unwrap_or_else(|| Path::new(""))
+            && let Some(assignments) = read_env_file(managed, "managed .env")
+        {
+            layers.push(Layer {
+                assignments,
+                override_layer: true,
+            });
+        }
+        Self { layers }
+    }
+
+    /// A single dotenv layer with upstream's user-file precedence.
+    pub fn parse(text: &str) -> Self {
+        Self {
+            layers: vec![Layer {
+                assignments: parse_dotenv(text),
+                override_layer: true,
+            }],
+        }
     }
 
     #[cfg(test)]
     pub fn has_key(&self, name: &str) -> bool {
-        self.values.contains_key(name)
+        !is_launch_only(name)
+            && self.layers.iter().any(|layer| {
+                layer
+                    .assignments
+                    .iter()
+                    .any(|(key, value)| key == name && value.is_some())
+            })
+    }
+
+    /// Resolve the layered dotenv files against `process`: files of an `override` layer replace
+    /// earlier values; gap-filling layers only supply names the environment does not define.
+    fn effective(&self, process: &impl Fn(&str) -> Option<String>) -> HashMap<String, String> {
+        let mut current: HashMap<String, String> = HashMap::new();
+        for layer in &self.layers {
+            let mut resolved: HashMap<String, Option<String>> = HashMap::new();
+            let mut order: Vec<String> = Vec::new();
+            for (name, value) in &layer.assignments {
+                if !resolved.contains_key(name) {
+                    order.push(name.clone());
+                }
+                let Some(raw) = value else {
+                    resolved.insert(name.clone(), None);
+                    continue;
+                };
+                let lookup = |var: &str, default: Option<&str>| -> String {
+                    if layer.override_layer {
+                        match resolved.get(var) {
+                            Some(Some(value)) => return value.clone(),
+                            Some(None) => return String::new(),
+                            None => {}
+                        }
+                        if let Some(value) = current.get(var) {
+                            return value.clone();
+                        }
+                        if let Some(value) = process(var) {
+                            return value;
+                        }
+                    } else {
+                        if let Some(value) = current.get(var) {
+                            return value.clone();
+                        }
+                        if let Some(value) = process(var) {
+                            return value;
+                        }
+                        match resolved.get(var) {
+                            Some(Some(value)) => return value.clone(),
+                            Some(None) => return String::new(),
+                            None => {}
+                        }
+                    }
+                    default.unwrap_or("").to_owned()
+                };
+                let expanded = expand_dotenv_value(raw, &lookup);
+                resolved.insert(name.clone(), Some(expanded));
+            }
+            for name in order {
+                let Some(Some(value)) = resolved.get(&name) else {
+                    continue;
+                };
+                if is_launch_only(&name) {
+                    continue;
+                }
+                if is_spawn_credential(&name)
+                    && !current.contains_key(&name)
+                    && process(&name).is_some_and(|value| !value.is_empty())
+                {
+                    continue;
+                }
+                let value = clean(&name, value.clone());
+                if layer.override_layer {
+                    current.insert(name, value);
+                } else if !current.contains_key(&name) && process(&name).is_none() {
+                    current.insert(name, value);
+                }
+            }
+        }
+        current
     }
 
     /// Resolve `name` as upstream does after a load: a non-blank `.env` value beats the process
     /// value; an empty or absent `.env` assignment falls through to the process environment.
     pub fn resolve(&self, name: &str, process: impl Fn(&str) -> Option<String>) -> Option<String> {
-        let value = self
-            .values
+        let current = self.effective(&process);
+        let value = current
             .get(name)
             .filter(|value| !value.trim().is_empty())
             .cloned()
@@ -115,8 +262,84 @@ fn decode(bytes: &[u8]) -> String {
     }
 }
 
+/// Read one bounded regular, non-symlink dotenv file. An absent file contributes nothing; an
+/// invalid or unreadable file contributes nothing and warns without ever printing values.
+fn read_env_file(path: &Path, label: &str) -> Option<Vec<(String, Option<String>)>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("Warning: {label} is unreadable; ignoring it");
+            }
+            return None;
+        }
+    };
+    if !metadata.file_type().is_file() || metadata.len() > MAX_ENV_BYTES {
+        eprintln!("Warning: {label} is not a regular file under 1 MiB; ignoring it");
+        return None;
+    }
+    let mut bytes = Vec::new();
+    let read =
+        fs::File::open(path).and_then(|file| file.take(MAX_ENV_BYTES + 1).read_to_end(&mut bytes));
+    if read.is_err() {
+        eprintln!("Warning: {label} is unreadable; ignoring it");
+        return None;
+    }
+    Some(parse_dotenv(&decode(&bytes)))
+}
+
+/// Expand python-dotenv `variables.parse_variables` syntax: `${NAME}` and `${NAME:-default}`.
+/// The regex is `\$\{(?P<name>[^\}:]*)(?::-(?P<default>[^\}]*))?\}`; an unmatched `$`/template
+/// stays literal. `lookup` receives the default separately so an explicitly present empty value
+/// wins over the default, as python-dotenv's `Mapping.get(name, default)` does.
+fn expand_dotenv_value(raw: &str, lookup: &impl Fn(&str, Option<&str>) -> String) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::new();
+    let mut pos = 0;
+    while pos < chars.len() {
+        if chars[pos] == '$' && chars.get(pos + 1) == Some(&'{') {
+            let mut cursor = pos + 2;
+            let mut name = String::new();
+            let mut matched: Option<(usize, Option<String>)> = None;
+            while cursor < chars.len() {
+                let c = chars[cursor];
+                if c == '}' {
+                    matched = Some((cursor, None));
+                    break;
+                }
+                if c == ':' {
+                    if chars.get(cursor + 1) == Some(&'-') {
+                        let mut d = cursor + 2;
+                        let mut default = String::new();
+                        while d < chars.len() {
+                            if chars[d] == '}' {
+                                matched = Some((d, Some(default)));
+                                break;
+                            }
+                            default.push(chars[d]);
+                            d += 1;
+                        }
+                    }
+                    break;
+                }
+                name.push(c);
+                cursor += 1;
+            }
+            if let Some((end, default)) = matched {
+                out.push_str(&lookup(&name, default.as_deref()));
+                pos = end + 1;
+                continue;
+            }
+        }
+        out.push(chars[pos]);
+        pos += 1;
+    }
+    out
+}
+
 /// Tokenizer matching python-dotenv with interpolation off: `export` prefix, comments, quoted
-/// (possibly multi-line) values, bare keys (no value). Malformed lines are skipped.
+/// (possibly multi-line) values, bare keys (no value). Malformed lines are skipped. Values are
+/// interpolated later by [`ProfileEnv::effective`], per layer and in file order.
 fn parse_dotenv(text: &str) -> Vec<(String, Option<String>)> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
@@ -434,7 +657,7 @@ mod tests {
     fn parser_handles_dotenv_syntax_and_skips_malformed_lines() {
         let text = "\u{feff}# comment\nexport A=1\nB = two # trailing\nC=\"x\\ny\"\nE=\"multi\nline\"\n=nokey\nBARE\nF=a#b\nG=\"unterminated\n";
         let env = ProfileEnv::parse(text);
-        let get = |k: &str| env.values.get(k).cloned();
+        let get = |k: &str| env.resolve(k, proc(&[]));
         assert_eq!(get("A").as_deref(), Some("1"));
         assert_eq!(get("B").as_deref(), Some("two"));
         assert_eq!(get("C").as_deref(), Some("x\ny"));
@@ -443,6 +666,133 @@ mod tests {
         assert!(!env.has_key("BARE"));
         assert!(!env.has_key("G"));
         assert!(!env.has_key(""));
+    }
+
+    #[test]
+    fn dotenv_values_interpolate_like_python_dotenv() {
+        let env = ProfileEnv::parse(
+            "BASE=sk-live\nA=${BASE}-suffix\nB=${UNSET:-fallback}/x\nC=${MISSING:-fallback}/y\nD=${MISSING}\nF=${BASE:-file-default}\nEMPTY=\nG=${EMPTY:-fallback}/z\nPLAIN=lit$eral\nBAD=${BROKEN:value}\nQUOTED=\"${BASE}/x\"\n",
+        );
+        let get = |k: &str| env.resolve(k, proc(&[("UNSET", "")]));
+        assert_eq!(get("A").as_deref(), Some("sk-live-suffix"));
+        // An explicitly present empty process value wins over `:-default`, as in python-dotenv.
+        assert_eq!(get("B").as_deref(), Some("/x"));
+        assert_eq!(get("C").as_deref(), Some("fallback/y"));
+        // Missing process variable without a default expands to empty (blank resolves as absent).
+        assert_eq!(get("D").as_deref(), None);
+        assert_eq!(get("F").as_deref(), Some("sk-live"));
+        // A prior line's explicit empty value is present, so `:-default` does not kick in.
+        assert_eq!(get("G").as_deref(), Some("/z"));
+        assert_eq!(get("PLAIN").as_deref(), Some("lit$eral"));
+        assert_eq!(get("BAD").as_deref(), Some("${BROKEN:value}"));
+        assert_eq!(get("QUOTED").as_deref(), Some("sk-live/x"));
+    }
+
+    #[test]
+    fn later_lines_see_earlier_lines_and_unset_defaults_distinguish_empty() {
+        let env = ProfileEnv::parse(
+            "A=${UNSET:-fallback}\nEMPTY=\nB=${EMPTY:-not-used}/b\nC=${EMPTY}-c\nD=${A}/d\n",
+        );
+        let get = |k: &str| env.resolve(k, proc(&[]));
+        assert_eq!(get("A").as_deref(), Some("fallback"));
+        assert_eq!(get("B").as_deref(), Some("/b"));
+        assert_eq!(get("C").as_deref(), Some("-c"));
+        assert_eq!(get("D").as_deref(), Some("fallback/d"));
+    }
+
+    #[test]
+    fn layered_files_follow_upstream_precedence_and_interpolation() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let managed = root.path().join("managed");
+        let project = root.path().join("project/.env");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&managed).unwrap();
+        fs::create_dir_all(project.parent().unwrap()).unwrap();
+        fs::write(
+            home.join(".env"),
+            "CC_A=user\nCC_B=user\nXPATH=/x:${PATH}\n",
+        )
+        .unwrap();
+        fs::write(home.join(".op.env"), "CC_B=op\nCC_E=op\n").unwrap();
+        fs::write(
+            &project,
+            "CC_B=project\nCC_C=project\nCC_D=project\nYPATH=/p:${XPATH}\n",
+        )
+        .unwrap();
+        fs::write(managed.join(".env"), "CC_C=managed\n").unwrap();
+        let env =
+            ProfileEnv::load_layers(&home, Some(&project), Some(&managed.join(".env")), false);
+        let process = proc(&[("CC_A", "process"), ("CC_D", "process"), ("PATH", "/bin")]);
+        let get = |name: &str| env.resolve(name, &process);
+        assert_eq!(get("CC_A").as_deref(), Some("user"));
+        assert_eq!(get("CC_B").as_deref(), Some("user"));
+        assert_eq!(get("CC_C").as_deref(), Some("managed"));
+        assert_eq!(get("CC_D").as_deref(), Some("process"));
+        assert_eq!(get("CC_E").as_deref(), Some("op"));
+        assert_eq!(get("XPATH").as_deref(), Some("/x:/bin"));
+        assert_eq!(get("YPATH").as_deref(), Some("/p:/x:/bin"));
+
+        // Without a profile `.env`, the project `.env` overrides the process and interpolation
+        // resolves against the process environment.
+        let empty_home = root.path().join("empty");
+        fs::create_dir_all(&empty_home).unwrap();
+        let env = ProfileEnv::load_layers(&empty_home, Some(&project), None, false);
+        assert_eq!(env.resolve("CC_D", &process).as_deref(), Some("project"));
+        fs::write(
+            &project,
+            "REF=${FROM_PROCESS:-fallback}\nMISSING=${UNSET:-default}\n",
+        )
+        .unwrap();
+        let env = ProfileEnv::load_layers(&empty_home, Some(&project), None, false);
+        assert_eq!(
+            env.resolve("REF", proc(&[("FROM_PROCESS", "shell")]))
+                .as_deref(),
+            Some("shell")
+        );
+        assert_eq!(
+            env.resolve("MISSING", proc(&[])).as_deref(),
+            Some("default")
+        );
+    }
+
+    #[test]
+    fn op_env_is_skipped_when_a_process_token_exists() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join(".env"), "BASE=from-env\n").unwrap();
+        fs::write(
+            home.join(".op.env"),
+            "OP_SERVICE_ACCOUNT_TOKEN=t\nBASE=from-op\n",
+        )
+        .unwrap();
+        let loaded = ProfileEnv::load_layers(&home, None, None, false);
+        assert_eq!(
+            loaded.resolve("BASE", proc(&[])).as_deref(),
+            Some("from-env")
+        );
+        assert_eq!(
+            loaded
+                .resolve("OP_SERVICE_ACCOUNT_TOKEN", proc(&[]))
+                .as_deref(),
+            Some("t")
+        );
+        let skipped = ProfileEnv::load_layers(&home, None, None, true);
+        assert_eq!(
+            skipped
+                .resolve("OP_SERVICE_ACCOUNT_TOKEN", proc(&[]))
+                .as_deref(),
+            None
+        );
+        let custom_home = root.path().join("custom");
+        fs::create_dir_all(&custom_home).unwrap();
+        fs::write(custom_home.join(".op.env"), "ONLY_OP=from-op\n").unwrap();
+        let env = ProfileEnv::load_layers(&custom_home, None, None, false);
+        assert_eq!(
+            env.resolve("ONLY_OP", proc(&[])).as_deref(),
+            Some("from-op")
+        );
     }
 
     #[test]
@@ -459,23 +809,24 @@ mod tests {
         fs::write(a.path().join(".env"), "SHARED_KEY=alpha\n").unwrap();
         fs::write(b.path().join(".env"), "SHARED_KEY=bravo\n").unwrap();
         assert_eq!(
-            ProfileEnv::load(a.path()).resolve("SHARED_KEY", proc(&[])),
+            ProfileEnv::load_layers(a.path(), None, None, false).resolve("SHARED_KEY", proc(&[])),
             Some("alpha".into())
         );
         assert_eq!(
-            ProfileEnv::load(b.path()).resolve("SHARED_KEY", proc(&[])),
+            ProfileEnv::load_layers(b.path(), None, None, false).resolve("SHARED_KEY", proc(&[])),
             Some("bravo".into())
         );
         let c = tempfile::tempdir().unwrap();
         assert_eq!(
-            ProfileEnv::load(c.path()).resolve("SHARED_KEY", proc(&[])),
+            ProfileEnv::load_layers(c.path(), None, None, false).resolve("SHARED_KEY", proc(&[])),
             None
         );
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(a.path().join(".env"), c.path().join(".env")).unwrap();
             assert_eq!(
-                ProfileEnv::load(c.path()).resolve("SHARED_KEY", proc(&[])),
+                ProfileEnv::load_layers(c.path(), None, None, false)
+                    .resolve("SHARED_KEY", proc(&[])),
                 None
             );
         }

@@ -150,7 +150,7 @@ pub fn resolve_workspace_for_file(file_path: &Path, cwd: Option<&Path>) -> Optio
 }
 
 fn truthy_env(name: &str) -> bool {
-    env::var(name).is_ok_and(|value| {
+    hermes_config::credentials::get(name).is_some_and(|value| {
         matches!(
             value.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "yes" | "on"
