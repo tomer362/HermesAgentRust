@@ -17,6 +17,7 @@ fn cli(state: &Path, arguments: &[&str]) -> Output {
 }
 
 /// Run the CLI with no ambient git identity, as on CI runners without a global git config.
+#[cfg(unix)]
 fn cli_without_git_identity(state: &Path, arguments: &[&str]) -> Output {
     let empty_config = state.join("empty.gitconfig");
     std::fs::create_dir_all(state).unwrap();
