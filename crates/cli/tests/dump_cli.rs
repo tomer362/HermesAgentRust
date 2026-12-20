@@ -192,3 +192,230 @@ fn dump_discovers_installed_plugin_manifests() {
     let text = stdout(&cli(&state, &["dump"]));
     assert!(text.contains("plugins:            demo-plugin"), "{text}");
 }
+
+#[test]
+fn dump_detects_credential_pool_entries_for_provider_aliases() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    std::fs::write(
+        profile.join("auth.json"),
+        r#"{
+            "credential_pool": {
+                "zai": [{"access_token": "pool-zai-secret"}],
+                "kimi-coding": [{"access_token": "pool-kimi-secret"}],
+                "openai-api": [{"access_token": "pool-openai-secret"}],
+                "anthropic": [{"agent_key": "pool-anthropic-secret"}],
+                "nous": [{"access_token": "   "}]
+            }
+        }"#,
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--profile")
+        .arg("coder")
+        .arg("dump")
+        .env_remove("ZAI_API_KEY")
+        .env_remove("KIMI_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("ANTHROPIC_TOKEN")
+        .env_remove("DEEPSEEK_API_KEY")
+        .env_remove("NOUS_API_KEY")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = stdout(&output);
+    for expected in [
+        "zai                  set (auth pool)",
+        "kimi                 set (auth pool)",
+        "openai               set (auth pool)",
+        "anthropic            set (auth pool)",
+        "anthropic_token      set (auth pool)",
+        "nous                 not set",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?}: {text}");
+    }
+    assert!(!text.contains("pool-zai-secret"), "{text}");
+}
+
+#[test]
+fn empty_or_quoted_empty_dotenv_keys_do_not_hide_shell_only_warnings() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    std::fs::write(
+        profile.join(".env"),
+        "\u{feff}# comment=1\nexport OPENROUTER_API_KEY=sk-or-v1-abcdefghijklmnop\nEMPTY_KEY=\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--profile")
+        .arg("coder")
+        .arg("dump")
+        .env("TAVILY_API_KEY", "tvly-shell-secret")
+        .env("FAL_KEY", "")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = stdout(&output);
+    assert!(
+        text.contains("tavily               set (shell only — not in .env; managed/desktop backend may not see it)"),
+        "{text}"
+    );
+    assert!(text.contains("fal                  not set"), "{text}");
+    assert!(
+        !text.contains("openrouter           set (shell only"),
+        "{text}"
+    );
+}
+
+#[test]
+fn dump_reports_dynamic_git_provenance_from_a_temp_repo() {
+    let temp = TempDir::new().unwrap();
+    let repo = temp.path().join("repo");
+    let state = temp.path().join("state");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(repo.join("file.txt"), "x").unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &[
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "user.name=t",
+            "add",
+            ".",
+        ][..],
+        &[
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-m",
+            "scratch",
+            "--no-gpg-sign",
+        ][..],
+    ] {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    let expected = {
+        let output = Command::new("git")
+            .args(["rev-parse", "--short=8", "HEAD"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let expected_date = {
+        let output = Command::new("git")
+            .args(["log", "-1", "--format=%cd", "--date=short", "HEAD"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("dump")
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = stdout(&output);
+    let version = text
+        .lines()
+        .find(|line| line.starts_with("version:"))
+        .unwrap_or_default();
+    assert!(
+        version.contains(&format!("[{expected}] ({expected_date})")),
+        "{version}"
+    );
+}
+
+#[test]
+fn dump_reports_plugin_versions_sources_and_nested_discovery() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    std::fs::create_dir_all(profile.join("plugins/web/exa")).unwrap();
+    std::fs::write(
+        profile.join("plugins/web/exa/plugin.yaml"),
+        "name: exa\nversion: 2.0.0\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(profile.join("plugins/portable")).unwrap();
+    std::fs::write(
+        profile.join("plugins/portable/plugin.json"),
+        r#"{"name":"portable","version":"0.1"}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(profile.join("plugins/cloned/.git")).unwrap();
+    std::fs::write(
+        profile.join("plugins/cloned/plugin.yaml"),
+        "name: cloned\nversion: 3.0.0\n",
+    )
+    .unwrap();
+    let text = stdout(&cli(&state, &["dump"]));
+    for expected in [
+        "exa v2.0.0 (user)",
+        "portable v0.1 (user)",
+        "cloned v3.0.0 (git)",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?}: {text}");
+    }
+}
+
+#[test]
+fn dump_reports_live_pid_gateway_and_stopped_manual_gateway() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    let pid = std::process::id();
+    std::fs::write(
+        profile.join("gateway.pid"),
+        format!(r#"{{"pid":{pid},"kind":"hermes-gateway"}}"#),
+    )
+    .unwrap();
+    let text = stdout(&cli(&state, &["dump"]));
+    assert!(
+        text.contains(&format!(
+            "gateway:            running (manual process, pid {pid})"
+        )),
+        "{text}"
+    );
+    std::fs::remove_file(profile.join("gateway.pid")).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed = listener.local_addr().unwrap().port();
+    drop(listener);
+    let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--profile")
+        .arg("coder")
+        .arg("dump")
+        .env("API_SERVER_HOST", "127.0.0.1")
+        .env("API_SERVER_PORT", closed.to_string())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = stdout(&output);
+    assert!(
+        text.contains(&format!(
+            "gateway:            not running at 127.0.0.1:{closed} (stopped (manual process))"
+        )),
+        "{text}"
+    );
+}
