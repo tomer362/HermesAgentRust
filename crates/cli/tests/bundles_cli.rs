@@ -52,8 +52,9 @@ fn creates_lists_shows_and_deletes_bundles() {
 
     let empty = stdout(&cli(&state, &["bundles"], &[]));
     assert!(empty.contains("No bundles installed yet."), "{empty}");
+    let expected_dir = profile.canonicalize().unwrap().join("skill-bundles");
     assert!(
-        empty.contains(&profile.join("skill-bundles").display().to_string()),
+        empty.contains(&expected_dir.display().to_string()),
         "{empty}"
     );
 

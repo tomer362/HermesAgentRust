@@ -3021,6 +3021,24 @@ Source: `agent/credential_pool.py`, `agent/credential_pool_selection.py`,
 - Open gaps (each also in TODO.md): the model catalog and picker (`hermes model`, `moa configure`, `fallback add`); `skills opt-out --remove` / `opt-in --sync`; `plugins install|update|update-all|search|browse|doctor|check-updates|adopt|trust-update-url|pack install` and the plugins audit.
 - `fallback check`: `auth_source` is simplified to `explicit` (inline `api_key`), `key_env`, `env` (provider variables) or `none` (no credential required) instead of the runtime resolver's source names; `api_mode` follows `_fallback_api_mode_hint` (explicit `api_mode`/`transport`, else Anthropic wire from provider or host); the auth error appends `missing_credentials_suffix`, which is empty because no upstream profile overrides `missing_credentials_hint`. Every error, `model_returned` and `base_url` string goes through the exact-secret replace and then `hermes_tools::redact::file_line` (`fallback_check.py:_redacted`); the port has no broader support-text redactor yet.
 - `checkpoints prune` sweeps `tmp_pack_*`, `tmp_idx_*`, `tmp_rev_*`, `tmp_mtimes_*`, `.tmp-*` and `tmp_graph_*` older than ten minutes inside the lock, before listing projects, unless `pgrep`/`tasklist` shows a git process (`gitlock.py:clear_stale_tmp_packs`, `_git_proc_running`). Git steps use `HERMES_CHECKPOINT_TIMEOUT` (10-60 s, default 30; gc three times that). Windows gap: orphan detection needs the volume serial number and file index, which stable `std` does not expose, so no project is classified as an orphan there (safe direction), and mount points are not detected.
+## `hermes usage` and `hermes insights`
+
+- `hermes usage [--provider P] [--json]` is the upstream account view
+  (`hermes_cli/subcommands/usage.py:52`), not a local token report: provider is the flag,
+  then `model.provider`, then `HERMES_INFERENCE_PROVIDER`, else `auto`; fetchers exist for
+  `openai-codex`, `anthropic` and `openrouter` only (`agent/account_usage.py:632`), with no
+  alias resolution. Success prints the block (or `--json` document) and exits 0; no snapshot
+  prints one stderr line (`the fetch failed: HTTPStatusError: HTTP 401 Unauthorized`,
+  `the provider has no usage endpoint`, `no credential is configured for it`, or the
+  cooling-down text) with empty stdout and exit 1. Open: 401 refresh retries, Claude Code
+  Keychain/file login, plugin `fetch_account_usage` hooks, Nous credits, `/usage reset`.
+- `hermes insights [--days N] [--source S]` ports `InsightsEngine.generate` and
+  `format_terminal` (`agent/insights.py:98`, `:404`): every read filters on the session's
+  `started_at` (`persistence/sqlite/conversation/usage_analytics.py:41`), the per-model table
+  reconciles against the session aggregate (`agent/insights.py:289`), reasoning tokens stay
+  out of the totals, and a NULL `source` is `cli`. Open: the gateway formatter, pricing beyond
+  the bundled snapshot, and `tool_name` result reconciliation (the port's tool rows carry no
+  `tool_name`).
 ## Sessions command surface
 
 Rust: `crates/cli/src/sessions_cmd.rs`, `sessions_export.rs`, `sessions_filters.rs`, `qmd_export.rs`,
