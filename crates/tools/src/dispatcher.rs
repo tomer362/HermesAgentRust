@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::clarify::{Clarify, ClarifyPrompt};
+use crate::cronjob_manage::CronjobManage;
 use crate::lsp::LspService;
 use crate::memory_tool::{self, MemoryStore, Target};
 use crate::registry::{self, BuildEnv, Toolset};
@@ -47,6 +48,7 @@ pub fn platform_default_toolsets(source: &str, platform: &str) -> io::Result<Vec
         ("clarify", Toolset::CLARIFY),
         ("memory", Toolset::MEMORY),
         ("skills", Toolset::SKILLS),
+        ("cronjob", Toolset::CRONJOB),
     ]
     .into_iter()
     .filter(|(name, _)| enabled(name))
@@ -58,6 +60,7 @@ pub enum Tool {
     FixtureEcho,
     TodoList,
     Clarify(Arc<Clarify>),
+    CronjobManage(Arc<CronjobManage>),
     SessionSearch(Arc<SessionSearch>),
     Memory(Arc<Mutex<MemoryStore>>),
     ReadFile(Arc<Workspace>),
@@ -92,6 +95,7 @@ impl Tool {
             Self::FixtureEcho => "fixture_echo",
             Self::TodoList => "todo_list",
             Self::Clarify(_) => crate::clarify::TOOL,
+            Self::CronjobManage(_) => crate::cronjob_manage::TOOL,
             Self::SessionSearch(_) => crate::session_search::TOOL,
             Self::Memory(_) => "memory",
             Self::ReadFile(_) => "read_file",
@@ -131,6 +135,7 @@ impl Tool {
             }),
             Self::TodoList => serde_json::from_str(include_str!("todo_schema.json"))?,
             Self::Clarify(_) => crate::clarify::definition(),
+            Self::CronjobManage(manage) => manage.definition(),
             Self::SessionSearch(_) => crate::session_search::definition(),
             Self::Memory(store) => memory_tool::schema(&lock(store).config()),
             Self::ReadFile(_) => read_file::definition(),
@@ -723,7 +728,7 @@ impl ToolDispatcher for Tools {
                     },
                 );
             }
-            Tool::Memory(_) | Tool::SkillManage(_) => {
+            Tool::Memory(_) | Tool::SkillManage(_) | Tool::CronjobManage(_) => {
                 return Ok(ToolPreparation::Ready(ToolEffect::External));
             }
             Tool::Clarify(_) => {
@@ -770,7 +775,9 @@ impl ToolDispatcher for Tools {
             }
             // Upstream's memory and skill write gates are off by default; an enabled skills
             // gate stages the write inside the tool instead of prompting.
-            Some(Tool::Memory(_) | Tool::SkillManage(_)) => ApprovalDecision::Approved,
+            Some(Tool::Memory(_) | Tool::SkillManage(_) | Tool::CronjobManage(_)) => {
+                ApprovalDecision::Approved
+            }
             Some(Tool::Clarify(_) | Tool::SessionSearch(_)) => ApprovalDecision::Unavailable,
             Some(Tool::Mcp(tool)) => {
                 if tool.requires_approval() {
@@ -797,6 +804,7 @@ impl ToolDispatcher for Tools {
             Some(Tool::Clarify(clarify)) => Ok(clarify.invoke(&call.arguments).await),
             Some(Tool::SessionSearch(search)) => Ok(search.invoke(&call.arguments)),
             Some(Tool::Memory(store)) => Ok(lock(store).call(&call.arguments)),
+            Some(Tool::CronjobManage(manage)) => Ok(manage.invoke(&call.arguments).await),
             Some(Tool::ReadFile(workspace)) => {
                 read_file::invoke(Arc::clone(workspace), &call.arguments).await
             }

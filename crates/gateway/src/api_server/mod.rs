@@ -888,6 +888,9 @@ fn gateway_tools(profile_root: &Path, source: &str, platform: &str) -> Result<To
     if enabled("skills") {
         toolsets.push(Toolset::SKILLS);
     }
+    if enabled("cronjob") {
+        toolsets.push(Toolset::CRONJOB);
+    }
     // An explicit `web` entry always offers the tools; the default set follows upstream's
     // `check_fn`, which lights up on any available backend including the keyless tier.
     let explicit_web = selected

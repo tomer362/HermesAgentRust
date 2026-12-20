@@ -5,6 +5,7 @@
 
 pub mod binary_extensions;
 pub mod clarify;
+pub mod cronjob_manage;
 pub mod directory;
 pub mod dispatcher;
 pub mod documents;
