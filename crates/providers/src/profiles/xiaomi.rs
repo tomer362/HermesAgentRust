@@ -8,5 +8,5 @@ pub static PROFILE: ProviderProfile = ProviderProfile {
     base_url: "https://api.xiaomimimo.com/v1",
     key_env: "XIAOMI_API_KEY",
     aux_base_url_env: None,
-    route_base_url_env: None,
+    route_base_url_env: Some("XIAOMI_BASE_URL"),
 };

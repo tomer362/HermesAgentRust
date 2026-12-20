@@ -209,7 +209,7 @@ async fn header_less_requests_derive_the_pinned_session_id_and_resume_it() {
     assert_eq!(
         requests[1]["messages"],
         json!([
-            {"role":"system","content":"Persona\n\nWhen you work out a non-trivial workflow, record it with skill_manage for future reuse."},
+            {"role":"system","content":"Persona\n\nWhen you work out a non-trivial workflow, record it with skill_manage for future reuse.\n\nModel: profile-model\nPlatform: api_server"},
             {"role":"user","content":"Hello"},
             {"role":"assistant","content":"client reply"},
             {"role":"user","content":"Again"},
@@ -218,7 +218,7 @@ async fn header_less_requests_derive_the_pinned_session_id_and_resume_it() {
     assert_eq!(
         requests[4]["messages"],
         json!([
-            {"role":"system","content":"Persona\n\nWhen you work out a non-trivial workflow, record it with skill_manage for future reuse."},
+            {"role":"system","content":"Persona\n\nWhen you work out a non-trivial workflow, record it with skill_manage for future reuse.\n\nModel: profile-model\nPlatform: api_server"},
             {"role":"user","content":"Hello"},
             {"role":"assistant","content":"Answer"},
             {"role":"user","content":"Again"},

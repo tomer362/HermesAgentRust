@@ -513,8 +513,8 @@ async fn job(ctx: &Ctx, id: &str) -> Result<Vec<String>> {
     };
 
     // Build the model before claiming so a configuration error leaves nothing to recover.
-    let tools = Tools::new(false, &[], None, &ctx.root).in_cron();
-    let mut model = build_model(&ctx.root, &ctx.config, &tools, ctx.fixture.as_deref())?;
+    let mut tools = Tools::new(false, &[], None, &ctx.root).in_cron();
+    let mut model = build_model(&ctx.root, &ctx.config, &mut tools, ctx.fixture.as_deref())?;
     let Some(claim) = ctx
         .claims
         .try_claim_at(id, &occurrence, ctx.now.timestamp())
@@ -797,8 +797,8 @@ pub async fn run_manual(
         );
     }
 
-    let tools = Tools::new(false, &[], None, &root).in_cron();
-    let mut model = build_model(&root, &ctx.config, &tools, ctx.fixture.as_deref())?;
+    let mut tools = Tools::new(false, &[], None, &root).in_cron();
+    let mut model = build_model(&root, &ctx.config, &mut tools, ctx.fixture.as_deref())?;
     let occurrence = now.to_rfc3339_opts(chrono::SecondsFormat::Micros, false);
     let Some(claim) = ctx
         .claims

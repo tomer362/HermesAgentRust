@@ -167,7 +167,7 @@ fn disabled_stores_are_not_offered_or_injected() {
     );
     let request = server.join().unwrap().remove(0);
     let system = system_text("chat_completions", &request);
-    assert_eq!(system, "PERSONA_TEXT");
+    assert_eq!(system, "PERSONA_TEXT\n\nModel: test\nPlatform: cli");
     assert!(
         request
             .get("tools")
