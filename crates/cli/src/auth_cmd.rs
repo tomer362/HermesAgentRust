@@ -11,7 +11,7 @@ use std::path::Path;
 use anyhow::{Result, bail};
 use clap::{Subcommand, ValueEnum};
 use hermes_config::model::ModelConfig;
-use hermes_providers::oauth::{self, anthropic};
+use hermes_providers::oauth::{self, anthropic, codex};
 use hermes_providers::pool::{
     self, AUTH_TYPE_OAUTH, Credential, Pool, STATUS_DEAD, STATUS_EXHAUSTED, Strategy,
 };
@@ -45,6 +45,9 @@ pub enum AuthAction {
         /// Do not auto-open a browser for OAuth login.
         #[arg(long)]
         no_browser: bool,
+        /// Prefer the browser PKCE login for OpenAI Codex (falls back to device code).
+        #[arg(long)]
+        browser: bool,
         /// OAuth/network timeout in seconds.
         #[arg(long)]
         timeout: Option<f64>,
@@ -108,6 +111,25 @@ pub enum AuthAction {
     },
 }
 
+/// `auth.codex_login_flow`: `browser` only when configured, else the device-code default.
+fn codex_login_flow(root: &Path) -> String {
+    let flow = hermes_config::profile_config::read_config(root)
+        .ok()
+        .and_then(|text| hermes_config::document::parse_document(&text).ok())
+        .and_then(|config| {
+            hermes_config::document::get_path(&config, "auth.codex_login_flow")
+                .ok()
+                .flatten()
+                .and_then(|value| value.as_str().map(|text| text.trim().to_lowercase()))
+        })
+        .unwrap_or_else(|| "device_code".to_owned());
+    if flow == "browser" {
+        flow
+    } else {
+        "device_code".to_owned()
+    }
+}
+
 /// `_OAUTH_DEFAULT_PROVIDERS`: providers whose `auth add` defaults to OAuth.
 const OAUTH_DEFAULT_PROVIDERS: [&str; 6] = [
     "anthropic",
@@ -142,6 +164,18 @@ fn pool_key(root: &Path, provider: &str, listed: bool) -> Result<String> {
     let normalized = hermes_config::providers::normalize_name(raw);
     if let Some(profile) = hermes_providers::registry::route_profile(&normalized) {
         return Ok(profile.name.to_owned());
+    }
+    let lowered = raw.to_ascii_lowercase();
+    let oauth = if lowered == "codex" || lowered == "openai_codex" {
+        Some("openai-codex")
+    } else {
+        hermes_providers::registry::OAUTH_REGISTRY
+            .iter()
+            .find(|(id, _)| *id == lowered)
+            .map(|(id, _)| *id)
+    };
+    if let Some(id) = oauth {
+        return Ok(id.to_owned());
     }
     if listed {
         let stored = Pool::stored_keys(root)?;
@@ -720,6 +754,7 @@ pub async fn run(root: &Path, state_root: &Path, action: AuthAction) -> Result<(
             api_key,
             priority,
             no_browser,
+            browser,
             timeout,
             portal_url,
             inference_url,
@@ -808,6 +843,50 @@ pub async fn run(root: &Path, state_root: &Path, action: AuthAction) -> Result<(
                     writeln!(
                         out,
                         "Added anthropic OAuth credential #{}: \"{}\"",
+                        pool.entries().len(),
+                        saved.label
+                    )?;
+                }
+                AuthType::Oauth if key == "openai-codex" => {
+                    let configured = codex_login_flow(root);
+                    let want_browser = browser || configured == "browser";
+                    let mut login = None;
+                    if want_browser {
+                        match codex::browser_login(
+                            &mut out,
+                            !no_browser && io::stdout().is_terminal(),
+                            timeout,
+                        )
+                        .await
+                        {
+                            Ok(value) => login = Some(value),
+                            Err(error) if error.code.as_deref() == Some(codex::PORT_BUSY_CODE) => {
+                                writeln!(out, "{error}")?;
+                                writeln!(out)?;
+                            }
+                            Err(error) => return Err(anyhow::anyhow!("Login failed: {error}")),
+                        }
+                    }
+                    let login = match login {
+                        Some(login) => login,
+                        None => codex::device_code_login(&mut out)
+                            .await
+                            .map_err(|error| anyhow::anyhow!("Login failed: {error}"))?,
+                    };
+                    let label = label
+                        .map(|label| label.trim().to_owned())
+                        .filter(|label| !label.is_empty())
+                        .unwrap_or_else(|| {
+                            pool::label_from_token(
+                                &login.access_token,
+                                &format!("openai-codex-oauth-{}", pool.entries().len() + 1),
+                            )
+                        });
+                    let saved = pool.add(codex::pool_credential(&login, label))?;
+                    added_id = saved.id.clone();
+                    writeln!(
+                        out,
+                        "Added {key} OAuth credential #{}: \"{}\"",
                         pool.entries().len(),
                         saved.label
                     )?;

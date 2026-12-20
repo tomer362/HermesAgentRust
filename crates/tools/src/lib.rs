@@ -32,5 +32,8 @@ pub mod web;
 pub mod workspace;
 pub mod write_file;
 
-pub use dispatcher::{ExternalRequest, Tools, cli_default_toolsets, join_prompt};
+pub use dispatcher::{
+    ExternalRequest, PromptIdentity, TOOL_PIN_VERSION, ToolPinOutcome, Tools, cli_default_toolsets,
+    join_prompt,
+};
 pub use registry::{EffectClass, Toolset};

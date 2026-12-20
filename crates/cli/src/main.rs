@@ -10,6 +10,7 @@ mod clipboard_cmd;
 mod compaction;
 mod completion;
 mod config_cmd;
+mod context_cmd;
 mod cron_doctor;
 mod cron_edit;
 mod cron_incidents_cmd;
@@ -22,6 +23,7 @@ mod debug_cmd;
 mod doctor_cmd;
 mod doctor_live;
 mod dump_cmd;
+mod egress;
 mod fallback_cmd;
 mod file_lock;
 mod gateway_status;
@@ -29,6 +31,7 @@ mod hooks_cmd;
 mod insights_cmd;
 mod interactive;
 mod logs_cmd;
+mod manual_compress;
 mod mcp_cmd;
 mod mcp_list;
 mod mcp_security;
@@ -82,7 +85,9 @@ use hermes_runtime::{Session, TurnInput, TurnLimits, run_turn};
 use hermes_sqlite::{
     SqliteApprovalGrants, SqliteSession, import_python_session, import_python_sessions,
 };
-use hermes_tools::{Tools, Toolset, skill_manage, skills_list, workspace::Workspace};
+use hermes_tools::{
+    PromptIdentity, Tools, Toolset, skill_manage, skills_list, workspace::Workspace,
+};
 use profiles::Profiles;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -1495,12 +1500,45 @@ async fn run() -> Result<()> {
             );
             let is_resume = resume.is_some();
             let id = resume.unwrap_or_else(SessionId::new_interactive);
+            let profile_config = ModelConfig::parse(&profiles::read_config(&root)?)
+                .context("read selected profile model settings")?;
+            let prompt_identity = if fixture.is_some() {
+                PromptIdentity::new(None, None, "cli")
+            } else {
+                let explicit_config = ModelConfig::default();
+                let config = if model.is_some() && base_url.is_some() {
+                    &explicit_config
+                } else {
+                    &profile_config
+                };
+                let custom =
+                    providers::main_route(config, base_url.as_deref(), api_mode.map(ApiMode::from));
+                let identity_model = model
+                    .clone()
+                    .or_else(|| config.model.clone())
+                    .or_else(|| custom.as_ref().and_then(|route| route.model.clone()));
+                let identity_provider = custom
+                    .as_ref()
+                    .map(|route| route.provider.clone())
+                    .or_else(|| {
+                        config
+                            .provider
+                            .clone()
+                            .filter(|name| !name.eq_ignore_ascii_case("auto"))
+                    });
+                PromptIdentity::new(identity_model, identity_provider, "cli")
+            };
             let soul = profiles::read_soul(&root)?;
             let static_system_prefix = tools.static_system_prefix(soul.as_deref());
             // A session keeps the system prompt it started with; a new one assembles it fresh.
-            let system_prompt = session_prompt::resolve(&root, &id, &mut tools, soul).await?;
-            let profile_config = ModelConfig::parse(&profiles::read_config(&root)?)
-                .context("read selected profile model settings")?;
+            let system_prompt = session_prompt::resolve_with_identity(
+                &root,
+                &id,
+                &mut tools,
+                soul,
+                &prompt_identity,
+            )
+            .await?;
             let max_model_calls = max_turns
                 .map(|value| {
                     if value <= 0 {

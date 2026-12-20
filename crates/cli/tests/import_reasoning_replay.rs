@@ -192,6 +192,7 @@ fn chat_completions_replays_imported_reasoning_on_local_carriers() {
     assert_eq!(
         request["messages"],
         json!([
+            {"role":"system","content":"Model: local-model\nPlatform: cli"},
             {"role":"user","content":"Hi"},
             {"role":"assistant","content":null,"tool_calls":call(),
              "reasoning_content":"rc one","reasoning":"rc one"},
@@ -209,11 +210,11 @@ fn chat_completions_replays_imported_reasoning_on_local_carriers() {
 fn chat_completions_pads_must_echo_routes() {
     let request = resumed_request("chat_completions", "deepseek-chat", "/v1", chat_reply());
     let messages = request["messages"].as_array().unwrap();
-    assert_eq!(messages[1]["reasoning_content"], "rc one");
-    assert_eq!(messages[3]["reasoning_content"], "plain only");
+    assert_eq!(messages[2]["reasoning_content"], "rc one");
+    assert_eq!(messages[4]["reasoning_content"], "plain only");
     // A turn that stored no reasoning is padded with a space, never "".
-    assert_eq!(messages[5]["reasoning_content"], " ");
-    assert!(messages[5].get("reasoning").is_none());
+    assert_eq!(messages[6]["reasoning_content"], " ");
+    assert!(messages[6].get("reasoning").is_none());
 }
 
 #[test]
