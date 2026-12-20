@@ -615,6 +615,11 @@ fn rmtree_force(path: &Path) -> std::io::Result<()> {
         fn clear_readonly(path: &Path) {
             if let Ok(metadata) = fs::symlink_metadata(path) {
                 let mut permissions = metadata.permissions();
+                // Windows-only: clears the read-only attribute git leaves on objects/temp packs.
+                #[allow(
+                    clippy::permissions_set_readonly_false,
+                    reason = "Windows-only; clearing the read-only attribute is intended"
+                )]
                 permissions.set_readonly(false);
                 let _ = fs::set_permissions(path, permissions);
                 if metadata.is_dir()
@@ -701,6 +706,10 @@ fn clear_stale_tmp_packs(store: &Path) {
             if let Ok(metadata) = fs::metadata(&path) {
                 // git renames its transfer temps into place read-only; Windows refuses to unlink them.
                 let mut permissions = metadata.permissions();
+                #[allow(
+                    clippy::permissions_set_readonly_false,
+                    reason = "Windows-only; clearing the read-only attribute is intended"
+                )]
                 permissions.set_readonly(false);
                 let _ = fs::set_permissions(&path, permissions);
             }
