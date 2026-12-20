@@ -27,7 +27,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::authz::{AuthzNames, is_authorized, unauthorized_dm_behavior};
+use crate::authz::{AuthzNames, is_authorized_with_config, unauthorized_dm_behavior};
 use crate::chunking::chunk_markdown_message_with;
 use crate::pairing::{self, PairingStore};
 use crate::platform::{ChatType, MessageEvent, Platform, PlatformId, SessionSource};
@@ -277,11 +277,12 @@ impl GatewayRouter {
         };
         let platform = route.platform.clone();
         let env = self.env.clone();
-        if !is_authorized(
+        if !is_authorized_with_config(
             &event.source,
             &route.authz,
             self.pairing.as_ref(),
             &|name| env(name),
+            self.settings.platform(event.source.platform.as_str()),
         ) {
             self.unauthorized(&platform, &route.authz, &event.source)
                 .await;
@@ -410,10 +411,14 @@ impl GatewayRouter {
             text: event.text.clone(),
             cancel: cancel.clone(),
         };
+        let typing_metadata = thread.map(|thread| json!({"thread_id": thread}));
         let turn = self.runner.run(request);
         tokio::pin!(turn);
         let result = loop {
-            if let Err(error) = platform.send_typing(&source.chat_id).await {
+            if let Err(error) = platform
+                .send_typing_in(&source.chat_id, typing_metadata.as_ref())
+                .await
+            {
                 eprintln!("[gateway] typing indicator failed: {error:#}");
             }
             tokio::select! {
