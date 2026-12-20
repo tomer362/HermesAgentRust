@@ -175,6 +175,7 @@ fn checkpoints_clear_legacy_and_clear_require_confirmation() {
 }
 
 /// A bare shared store (`store/HEAD`) with one empty commit referenced by each project ref.
+#[cfg(unix)]
 fn init_store(store: &Path, hashes: &[&str]) {
     std::fs::create_dir_all(store.join("projects")).unwrap();
     let git = |args: &[&str], input: Option<&str>| -> String {
@@ -341,6 +342,7 @@ fn checkpoints_prune_keeps_orphans_without_a_recorded_parent_identity() {
 }
 
 /// A commit on `refs/hermes/<hash>` whose tree holds one incompressible blob of `size` bytes.
+#[cfg(unix)]
 fn commit_blob(store: &Path, hash: &str, size: usize, seed: u8, parent: Option<&str>) -> String {
     use std::io::Write;
     let git = |args: &[&str], input: Option<&[u8]>| -> String {
