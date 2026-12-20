@@ -812,6 +812,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
+ "tower",
  "uuid",
 ]
 
