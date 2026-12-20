@@ -62,6 +62,16 @@ pub struct Build<'a> {
     pub stream: bool,
     pub definitions: Vec<serde_json::Value>,
     pub system_prompt: Option<String>,
+    /// Stable system prefix (`build_system_prompt_parts()["stable"]`) for an early breakpoint.
+    pub static_system_prefix: Option<String>,
+    /// The prompt built once per session, before any API-time ephemeral tail.
+    pub session_system_prompt: Option<String>,
+    /// Configured/inferred provider name for route TTL overrides and ceilings.
+    pub provider: Option<&'a str>,
+    /// Session source label (`cli`, `cron`, `api_server`, `oneshot`, ...) for `auto` tier choice.
+    pub session_source: Option<&'a str>,
+    /// Custom-provider entries for per-model `prompt_caching` capabilities.
+    pub custom_providers: Option<&'a hermes_config::providers::CustomProviders>,
     pub cache_ttl: hermes_config::model::CacheTtl,
     pub route_ttl_ceilings: &'a hermes_config::model::CacheTtlCeilings,
     pub reasoning: Option<hermes_config::model::ReasoningConfig>,
@@ -142,6 +152,58 @@ pub fn normalize_lmstudio_base_url(base_url: &str) -> String {
 /// Whether `name` (already normalized) is a built-in provider name.
 pub fn is_builtin_name(name: &str) -> bool {
     profile(name).is_some()
+}
+
+/// The hostname of a base URL (no scheme, port or path), lowercased.
+pub fn base_url_hostname(base_url: &str) -> Option<String> {
+    let trimmed = base_url.trim();
+    let (_, rest) = trimmed.split_once("://").unwrap_or(("", trimmed));
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if authority.is_empty() {
+        return None;
+    }
+    let host = if let Some(stripped) = authority.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+fn host_matches(host: &str, domain: &str) -> bool {
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|rest| rest.ends_with('.'))
+}
+
+/// `profile_for_host`: the built-in provider whose endpoint host serves `base_url`.
+pub fn profile_for_host(base_url: &str) -> Option<&'static ProviderProfile> {
+    let host = base_url_hostname(base_url)?;
+    crate::profiles::ALL.iter().copied().find(|profile| {
+        base_url_hostname(profile.base_url).is_some_and(|domain| host_matches(&host, &domain))
+    })
+}
+
+/// `_infer_provider_from_url`: the canonical provider serving `base_url`, if known.
+pub fn infer_provider_from_url(base_url: &str) -> Option<&'static ProviderProfile> {
+    profile_for_host(base_url)
+}
+
+/// Upstream profile's `prompt_cache_max_ttl` (Nous Portal keeps the 1h tier).
+pub fn prompt_cache_max_ttl(profile: &ProviderProfile) -> Option<&'static str> {
+    match profile.name {
+        "nous" => Some("1h"),
+        _ => None,
+    }
+}
+
+/// Upstream profile's `prompt_cache_markers_from_catalog` (Nous Portal prices cache writes).
+pub fn prompt_cache_markers_from_catalog(profile: &ProviderProfile) -> bool {
+    profile.name == "nous"
 }
 
 /// `PROVIDER_REGISTRY` rows that are OAuth flows rather than direct-key profiles:
