@@ -1088,7 +1088,19 @@ fn lock_replacements(staging: &Dir, cancel: &CancellationToken) -> io::Result<fs
         use cap_std::fs::OpenOptionsExt;
         options.mode(0o600).nonblock(true);
     }
-    let file = staging.open_with("replace-lock", &options)?;
+    let file = {
+        let mut attempts = 0;
+        loop {
+            match staging.open_with("replace-lock", &options) {
+                Ok(file) => break file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound && attempts < 100 => {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    };
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.nlink() != 1 {
         return Err(scope_error("expected an unlinked workspace write lock"));
@@ -1277,8 +1289,21 @@ mod tests {
             .filter(|result| matches!(result, Ok(WorkspaceWrite::Stale(_))))
             .count();
         assert_eq!(successes, 1);
+        assert!(
+            !replaced.iter().any(Result::is_err),
+            "{}",
+            replaced
+                .iter()
+                .map(|r| match r {
+                    Ok(WorkspaceWrite::Written { .. }) => "written".to_owned(),
+                    Ok(WorkspaceWrite::NeedsRead(_)) => "needs_read".to_owned(),
+                    Ok(WorkspaceWrite::Stale(_)) => "stale".to_owned(),
+                    Err(e) => format!("error: {e}"),
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        );
         assert_eq!(stale, 1);
-        assert!(!replaced.iter().any(Result::is_err));
         assert!(matches!(
             fs::read(project.join(target)).unwrap().as_slice(),
             b"change one" | b"change two"
