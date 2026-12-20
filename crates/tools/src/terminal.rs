@@ -17,7 +17,9 @@ use hermes_runtime::approval::{ApprovalPrompt, ApprovalRequest, ApprovalScope, S
 use serde_json::{Map, Value, json};
 
 use hermes_config::terminal::TerminalConfig;
-use hermes_exec::{CommandSpec, ExecBackend, RawOutcome, strip_ansi};
+use hermes_exec::{
+    CommandSpec, DockerBackend, DockerConfig, ExecBackend, ExecError, RawOutcome, strip_ansi,
+};
 
 use crate::profile_config;
 use crate::write_file::{self, ApprovalContext};
@@ -358,6 +360,25 @@ pub struct Terminal {
     default_timeout: u64,
     /// The interactive `/yolo` toggle: approves without asking, below the hardline floor.
     session_yolo: Arc<AtomicBool>,
+    /// The current backend and the config key it was built from (config edits invalidate it).
+    backend: Mutex<Option<(String, Arc<dyn ExecBackend>)>>,
+}
+
+fn parse_terminal_config(source: &str) -> TerminalConfig {
+    TerminalConfig::parse_with_env(source, |name| std::env::var(name).ok()).unwrap_or_default()
+}
+
+fn profile_name_for(profile: &Path) -> String {
+    let parent_name = profile
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str());
+    if parent_name == Some("profiles")
+        && let Some(name) = profile.file_name().and_then(|name| name.to_str())
+    {
+        return name.to_owned();
+    }
+    "default".to_owned()
 }
 
 fn preview(command: &str) -> String {
@@ -395,7 +416,7 @@ impl Terminal {
     pub fn new(cwd: PathBuf, profile: PathBuf) -> Self {
         let default_timeout = profile_config::read_config(&profile)
             .ok()
-            .and_then(|source| TerminalConfig::parse(&source).ok())
+            .map(|source| parse_terminal_config(&source))
             .unwrap_or_default()
             .timeout;
         Self {
@@ -405,6 +426,7 @@ impl Terminal {
             registry: Arc::default(),
             default_timeout,
             session_yolo: Arc::default(),
+            backend: Mutex::default(),
         }
     }
 
@@ -539,16 +561,70 @@ impl Terminal {
     /// never a silent fall back to local.
     async fn backend(&self) -> Result<Arc<dyn ExecBackend>, String> {
         let profile = self.profile.clone();
-        let name = tokio::task::spawn_blocking(move || {
-            profile_config::read_config(&profile)
-                .ok()
-                .and_then(|source| TerminalConfig::parse(&source).ok())
-                .unwrap_or_default()
-                .backend
+        let cwd = self.cwd.clone();
+        let loaded = tokio::task::spawn_blocking(move || {
+            let source = profile_config::read_config(&profile).unwrap_or_default();
+            let config = parse_terminal_config(&source);
+            (profile, source, config)
         })
         .await
-        .unwrap_or_else(|_| TerminalConfig::default().backend);
-        hermes_exec::resolve(&name).map_err(|error| error.to_string())
+        .unwrap_or_else(|_| (PathBuf::new(), String::new(), TerminalConfig::default()));
+        let (profile, source, config) = loaded;
+        let name = config.backend.trim();
+        let name = if name.is_empty() { "local" } else { name };
+        let key = format!(
+            "{name}\0{}\0{}\0{}",
+            profile.display(),
+            cwd.display(),
+            source
+        );
+        if let Some((cached_key, backend)) = self.backend.lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .map(|(key, backend)| (key.clone(), Arc::clone(backend)))
+        }) && cached_key == key
+        {
+            return Ok(backend);
+        }
+        let backend: Arc<dyn ExecBackend> = if name == "docker" {
+            let mut docker = DockerConfig {
+                image: config.docker_image.clone(),
+                cwd: config.cwd.clone(),
+                volumes: config.docker_volumes.clone(),
+                forward_env: config.docker_forward_env.clone(),
+                env: config.docker_env.clone(),
+                network: config.docker_network,
+                host_cwd: Some(cwd.clone()),
+                auto_mount_cwd: config.docker_mount_cwd_to_workspace,
+                run_as_host_user: config.docker_run_as_host_user,
+                extra_args: config.docker_extra_args.clone(),
+                persist_across_processes: config.docker_persist_across_processes,
+                shm_size: config.docker_shm_size.clone(),
+                shared_container_key: config.docker_shared_container_key.clone(),
+                snap_compat: config.docker_snap_compat,
+                image_pinned: config.docker_image_pinned,
+                orphan_reaper: config.docker_orphan_reaper,
+                profile_name: profile_name_for(&profile),
+                cpu: config.container_cpu,
+                memory_mb: config.container_memory,
+                disk_mb: config.container_disk,
+                persistent_filesystem: config.container_persistent,
+                ..DockerConfig::default()
+            };
+            if config.docker_mount_cwd_to_workspace
+                && !matches!(config.cwd.trim(), "/root" | "/workspace")
+                && config.cwd.trim().bytes().all(|b| b != b'/')
+            {
+                docker.cwd = "/workspace".to_owned();
+            }
+            Arc::new(DockerBackend::new(docker))
+        } else {
+            hermes_exec::resolve(name).map_err(|error| error.to_string())?
+        };
+        if let Ok(mut guard) = self.backend.lock() {
+            *guard = Some((key, Arc::clone(&backend)));
+        }
+        Ok(backend)
     }
 
     async fn mode(&self, context: ApprovalContext) -> UnattendedMode {
@@ -619,10 +695,25 @@ impl Terminal {
         };
         match backend.run(&spec).await {
             Ok(outcome) => finalize(&request.command, outcome, note),
-            Err(error) => error_json(
-                &crate::redact::file_line(&format!("Command execution failed: {error}")),
-                None,
-            ),
+            Err(error) => {
+                if let Some(ExecError::Unavailable { reason, hint }) = error
+                    .get_ref()
+                    .and_then(|inner| inner.downcast_ref::<ExecError>())
+                {
+                    return json!({
+                        "output": "",
+                        "exit_code": -1,
+                        "status": "degraded",
+                        "retry_hint": hint,
+                        "error": crate::redact::file_line(&format!("Terminal backend degraded: {reason}")),
+                    })
+                    .to_string();
+                }
+                error_json(
+                    &crate::redact::file_line(&format!("Command execution failed: {error}")),
+                    None,
+                )
+            }
         }
     }
 }
@@ -953,5 +1044,104 @@ mod tests {
         )
         .unwrap();
         assert_eq!(explicit.timeout, 5);
+    }
+    #[tokio::test]
+    async fn docker_backend_is_resolved_from_terminal_config() {
+        if std::env::var_os("HERMES_DOCKER_CHILD").is_none() {
+            let temporary = tempfile::tempdir().unwrap();
+            let fake = temporary.path().join("fake-docker");
+            let log = temporary.path().join("calls.log");
+            let script = r#"#!/bin/sh
+LOG=@LOG@
+{
+  printf 'CALL\0'
+  for a in "$@"; do printf '%s\0' "$a"; done
+} >> "$LOG"
+case "$1" in
+version) printf 'Docker version'; exit 0 ;;
+run)
+  if [ "${2:-}" = "--rm" ]; then exit 0; fi
+  printf 'container-123\n'; exit 0 ;;
+image) printf 'null'; exit 0 ;;
+ps) exit 0 ;;
+inspect) printf '\n'; exit 0 ;;
+exec)
+  last=""
+  for a in "$@"; do last="$a"; done
+  body=$(printf '%s\n' "$last" | sed '1d')
+  exec bash -c "$body" ;;
+*) exit 0 ;;
+esac
+"#;
+            let script = script.replace(
+                "@LOG@",
+                &format!("'{}'", log.to_string_lossy().replace('\'', "'\\''")),
+            );
+            std::fs::write(&fake, script).unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let profile = temporary.path().join("profiles").join("research");
+            std::fs::create_dir_all(&profile).unwrap();
+            std::fs::write(
+                profile.join("config.yaml"),
+                "terminal:\n  backend: docker\n  docker_image: test/image:from-config\n  docker_persist_across_processes: false\n  container_persistent: false\n  container_disk: 0\n  docker_network: false\n  docker_mount_cwd_to_workspace: true\n  docker_env:\n    FROM_CONFIG: from-config\n  docker_forward_env: [FROM_FORWARD]\n",
+            )
+            .unwrap();
+            let workspace = temporary.path().join("workspace");
+            std::fs::create_dir_all(workspace.join("sub")).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "terminal::tests::docker_backend_is_resolved_from_terminal_config",
+                    "--nocapture",
+                ])
+                .env("HERMES_DOCKER_CHILD", "1")
+                .env("HERMES_DOCKER_BINARY", &fake)
+                .env("CHILD_PROFILE", &profile)
+                .env("CHILD_WORKSPACE", &workspace)
+                .env("CHILD_LOG", &log)
+                .env("FROM_FORWARD", "from-host")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let log_bytes = std::fs::read(&log).unwrap_or_default();
+            let log_text = String::from_utf8_lossy(&log_bytes).replace('\0', " ");
+            assert!(log_text.contains("run -d"), "{log_text}");
+            assert!(log_text.contains("test/image:from-config"), "{log_text}");
+            assert!(log_text.contains(":/workspace"), "{log_text}");
+            assert!(log_text.contains("--network=none"), "{log_text}");
+            assert!(log_text.contains("hermes-agent=1"), "{log_text}");
+            assert!(log_text.contains("FROM_FORWARD"), "{log_text}");
+            return;
+        }
+        let profile = PathBuf::from(std::env::var("CHILD_PROFILE").unwrap());
+        let workspace = PathBuf::from(std::env::var("CHILD_WORKSPACE").unwrap());
+        let mut terminal = Terminal::new(workspace.clone(), profile);
+        terminal.use_session_yolo(Arc::new(AtomicBool::new(true)));
+        let call = hermes_contracts::ToolCall {
+            id: "call-1".into(),
+            name: "terminal".into(),
+            arguments: json!({
+                "command": "printf '%s:%s\\n' \"$FROM_CONFIG\" \"$FROM_FORWARD\"",
+                "timeout": 5
+            }),
+        };
+        let session = hermes_contracts::SessionId::try_from("sess-1".to_owned()).unwrap();
+        terminal
+            .approve(&session, &call, ApprovalContext::SingleQuery, None)
+            .await;
+        let result: Value = serde_json::from_str(&terminal.invoke(&call).await).unwrap();
+        assert_eq!(result["exit_code"], 0, "{result}");
+        assert_eq!(result["output"], "from-config:from-host", "{result}");
+        assert!(result.get("error").is_none_or(Value::is_null), "{result}");
+        // The mounted workspace maps a host subdirectory into /workspace.
+        assert!(terminal.cwd == workspace);
     }
 }
