@@ -66,8 +66,8 @@ struct CompletedTurn {
 }
 
 const MAX_REQUEST_BYTES: usize = 10_000_000;
-const DEFAULT_HOST: &str = "127.0.0.1";
-const DEFAULT_PORT: u16 = 8642;
+pub const DEFAULT_HOST: &str = "127.0.0.1";
+pub const DEFAULT_PORT: u16 = 8642;
 const VERSION: &str = match option_env!("HERMES_VERSION") {
     Some(version) => version,
     None => "unknown",

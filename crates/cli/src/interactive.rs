@@ -2137,6 +2137,7 @@ pub async fn run(setup: Setup) -> Result<()> {
         repl.model.set_api_note(repl.pending_note.take());
         repl.agent_started = true;
         let result = crate::run_one_turn(
+            &repl.root,
             &mut repl.session,
             &mut repl.model,
             &repl.tools,
