@@ -111,8 +111,14 @@ fn run_with_timeout(
 /// Run `command`, returning `(token, ttl_seconds_or_None)`.
 pub fn mint(command: &str, label: &str) -> Result<(String, Option<f64>), CommandTokenError> {
     let mut shell = if cfg!(windows) {
+        #[cfg(windows)]
+        use std::os::windows::process::CommandExt;
         let mut shell = Command::new("cmd");
-        shell.args(["/C", command]);
+        shell.arg("/C");
+        #[cfg(windows)]
+        shell.raw_arg(command);
+        #[cfg(not(windows))]
+        shell.arg(command);
         shell
     } else {
         let mut shell = Command::new("/bin/sh");
@@ -347,17 +353,21 @@ mod tests {
         assert!(error.0.contains("dbx"));
     }
 
-    #[cfg(windows)]
-    const VARYING_TOKEN_COMMAND: &str = "echo tok-%RANDOM%";
-
-    #[cfg(not(windows))]
-    const VARYING_TOKEN_COMMAND: &str = "echo tok-$(date +%s%N)";
-
     #[test]
     fn caches_and_re_mints_after_expiry() {
-        let source = CommandTokenSource::new(VARYING_TOKEN_COMMAND, "dbx");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("payload.txt");
+        std::fs::write(&path, "tok-one\n").unwrap();
+        let quoted = format!("\"{}\"", path.display());
+        let command = if cfg!(windows) {
+            format!("type {quoted}")
+        } else {
+            format!("cat {quoted}")
+        };
+        let source = CommandTokenSource::new(command, "dbx");
         let first = source.token().unwrap();
         assert_eq!(source.token().unwrap(), first);
+        std::fs::write(&path, "tok-two\n").unwrap();
         source.force_expire();
         assert_ne!(source.token().unwrap(), first);
     }
