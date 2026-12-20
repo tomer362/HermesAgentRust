@@ -12,8 +12,10 @@ pub struct FileLock(File);
 impl FileLock {
     pub fn acquire(path: &Path) -> Result<Self> {
         let file = OpenOptions::new()
+            .read(true)
+            .write(true)
             .create(true)
-            .append(true)
+            .truncate(false)
             .open(path)
             .with_context(|| format!("open lock file {}", path.display()))?;
         file.lock()

@@ -18,6 +18,12 @@ fn stdout(output: &Output) -> String {
     String::from_utf8(output.stdout.clone()).unwrap()
 }
 
+/// Forward-slash form of a fixture path, valid in YAML/JSON and as a command argument on both
+/// Unix and Windows.
+fn path_text(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
 fn seed(state: &Path, config: &str, allowlist: &str) -> PathBuf {
     let profile = state.join("profiles").join("coder");
     std::fs::create_dir_all(&profile).unwrap();
@@ -96,25 +102,19 @@ fn revoke_removes_approvals_and_empty_config_is_reported() {
 fn doctor_checks_scripts_and_allowlist() {
     let temporary = TempDir::new().unwrap();
     let state = temporary.path().join("home");
-    let script = temporary.path().join("guard.sh");
-    std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let script = hook_script_named(&temporary, "guard", HookBehavior::Quiet);
     let missing = temporary.path().join("missing.sh");
     let profile = seed(
         &state,
         &format!(
             "hooks:\n  pre_tool_call:\n    - command: {}\n    - command: {}\n    - command: echo hello\n",
-            script.display(),
-            missing.display()
+            path_text(&script),
+            path_text(&missing)
         ),
         &format!(
             r#"{{"approvals":[{{"event":"pre_tool_call","command":"{}"}},{{"event":"pre_tool_call","command":"{}"}},{{"event":"pre_tool_call","command":"echo hello"}}]}}"#,
-            script.display(),
-            missing.display()
+            path_text(&script),
+            path_text(&missing)
         ),
     );
     let output = cli(&state, &["hooks", "doctor"]);
@@ -123,7 +123,7 @@ fn doctor_checks_scripts_and_allowlist() {
     assert!(
         text.contains(&format!(
             "[pre_tool_call] {}\n      ✓ script exists and is executable\n      ✓ allowlisted",
-            script.display()
+            path_text(&script)
         )),
         "{text}"
     );
@@ -153,22 +153,16 @@ fn doctor_checks_scripts_and_allowlist() {
 fn doctor_reports_script_mtime_drift() {
     let temporary = TempDir::new().unwrap();
     let state = temporary.path().join("home");
-    let script = temporary.path().join("guard.sh");
-    std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let script = hook_script_named(&temporary, "guard", HookBehavior::Quiet);
     let profile = seed(
         &state,
         &format!(
             "hooks:\n  pre_tool_call:\n    - command: {}\n",
-            script.display()
+            path_text(&script)
         ),
         &format!(
             r#"{{"approvals":[{{"event":"pre_tool_call","command":"{}","approved_at":"2026-12-07T10:00:00Z","script_mtime_at_approval":"2000-01-01T00:00:00Z"}}]}}"#,
-            script.display()
+            path_text(&script)
         ),
     );
 
@@ -182,7 +176,7 @@ fn doctor_reports_script_mtime_drift() {
         profile.join("shell-hooks-allowlist.json"),
         format!(
             r#"{{"approvals":[{{"event":"pre_tool_call","command":"{}","approved_at":"2026-12-07T10:00:00Z","script_mtime_at_approval":"2999-01-01T00:00:00Z"}}]}}"#,
-            script.display()
+            path_text(&script)
         ),
     )
     .unwrap();
@@ -194,7 +188,7 @@ fn doctor_reports_script_mtime_drift() {
         profile.join("shell-hooks-allowlist.json"),
         format!(
             r#"{{"approvals":[{{"event":"pre_tool_call","command":"{}"}}]}}"#,
-            script.display()
+            path_text(&script)
         ),
     )
     .unwrap();
@@ -202,27 +196,78 @@ fn doctor_reports_script_mtime_drift() {
     assert!(no_stamp.status.success());
 }
 
-fn hook_script(temporary: &TempDir, body: &str) -> PathBuf {
-    let script = temporary.path().join("hook.sh");
-    std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
-    #[cfg(unix)]
+#[derive(Clone, Copy)]
+enum HookBehavior {
+    Passthrough,
+    NotJson,
+    Quiet,
+    BlockDirective,
+    ExitTwoWithStderr,
+    Sleep(u64),
+}
+
+fn hook_script_named(temporary: &TempDir, name: &str, behavior: HookBehavior) -> PathBuf {
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = temporary.path().join(format!("{name}.py"));
+        let body = match behavior {
+            HookBehavior::Passthrough => {
+                "import sys\nsys.stdout.buffer.write(sys.stdin.buffer.read())\n".to_owned()
+            }
+            HookBehavior::NotJson => {
+                "import sys\nsys.stdin.buffer.read()\nsys.stdout.write('not-json')\n".to_owned()
+            }
+            HookBehavior::Quiet => "import sys\nsys.stdin.buffer.read()\n".to_owned(),
+            HookBehavior::BlockDirective => {
+                "import sys\nsys.stdin.buffer.read()\nsys.stdout.write('{\"decision\":\"block\",\"reason\":\"nope\"}')\n"
+                    .to_owned()
+            }
+            HookBehavior::ExitTwoWithStderr => {
+                "import sys\nsys.stdin.buffer.read()\nsys.stderr.write('denied\\n')\nsys.exit(2)\n"
+                    .to_owned()
+            }
+            HookBehavior::Sleep(seconds) => format!("import time\ntime.sleep({seconds})\n"),
+        };
+        std::fs::write(&script, body).unwrap();
+        script
     }
-    script
+    #[cfg(not(windows))]
+    {
+        let script = temporary.path().join(format!("{name}.sh"));
+        let body = match behavior {
+            HookBehavior::Passthrough => "cat".to_owned(),
+            HookBehavior::NotJson => "echo not-json".to_owned(),
+            HookBehavior::Quiet => "exit 0".to_owned(),
+            HookBehavior::BlockDirective => {
+                r#"cat >/dev/null; echo '{"decision":"block","reason":"nope"}'"#.to_owned()
+            }
+            HookBehavior::ExitTwoWithStderr => "echo denied >&2; exit 2".to_owned(),
+            HookBehavior::Sleep(seconds) => format!("sleep {seconds}"),
+        };
+        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        script
+    }
+}
+
+fn hook_script(temporary: &TempDir, behavior: HookBehavior) -> PathBuf {
+    hook_script_named(temporary, "hook", behavior)
 }
 
 #[test]
 fn test_fires_the_hook_with_the_synthetic_payload() {
     let temporary = TempDir::new().unwrap();
     let state = temporary.path().join("home");
-    let script = hook_script(&temporary, "cat");
+    let script = hook_script(&temporary, HookBehavior::Passthrough);
     seed(
         &state,
         &format!(
             "hooks:\n  pre_tool_call:\n    - command: {}\n      timeout: 10\n",
-            script.display()
+            path_text(&script)
         ),
         r#"{"approvals":[]}"#,
     );
@@ -254,15 +299,12 @@ fn test_fires_the_hook_with_the_synthetic_payload() {
 fn test_shows_the_parsed_wire_shape_directive() {
     let temporary = TempDir::new().unwrap();
     let state = temporary.path().join("home");
-    let script = hook_script(
-        &temporary,
-        r#"cat >/dev/null; echo '{"decision":"block","reason":"nope"}'"#,
-    );
+    let script = hook_script(&temporary, HookBehavior::BlockDirective);
     seed(
         &state,
         &format!(
             "hooks:\n  pre_tool_call:\n    - command: {}\n",
-            script.display()
+            path_text(&script)
         ),
         r#"{"approvals":[]}"#,
     );
@@ -273,12 +315,12 @@ fn test_shows_the_parsed_wire_shape_directive() {
     );
 
     // exit code 2 blocks pre_tool_call even without JSON, with the stderr as the message
-    let script = hook_script(&temporary, "echo denied >&2; exit 2");
+    let script = hook_script(&temporary, HookBehavior::ExitTwoWithStderr);
     seed(
         &state,
         &format!(
             "hooks:\n  pre_tool_call:\n    - command: {}\n",
-            script.display()
+            path_text(&script)
         ),
         r#"{"approvals":[]}"#,
     );
@@ -304,13 +346,13 @@ fn bare_hooks_prints_usage() {
 fn test_applies_tool_matchers_and_payload_files() {
     let temporary = TempDir::new().unwrap();
     let state = temporary.path().join("home");
-    let script = hook_script(&temporary, "cat");
+    let script = hook_script(&temporary, HookBehavior::Passthrough);
     seed(
         &state,
         &format!(
             "hooks:\n  pre_tool_call:\n    - command: {}\n      matcher: terminal\n  pre_llm_call:\n    - command: {}\n",
-            script.display(),
-            script.display()
+            path_text(&script),
+            path_text(&script)
         ),
         r#"{"approvals":[]}"#,
     );
@@ -377,9 +419,13 @@ fn test_reports_unknown_events_and_missing_hooks() {
 fn test_enforces_the_hook_timeout() {
     let temporary = TempDir::new().unwrap();
     let state = temporary.path().join("home");
+    let script = hook_script(&temporary, HookBehavior::Sleep(5));
     seed(
         &state,
-        "hooks:\n  on_session_start:\n    - command: sleep 5\n      timeout: 1\n",
+        &format!(
+            "hooks:\n  on_session_start:\n    - command: {}\n      timeout: 1\n",
+            path_text(&script)
+        ),
         r#"{"approvals":[]}"#,
     );
 
@@ -393,34 +439,22 @@ fn test_enforces_the_hook_timeout() {
 fn doctor_smoke_tests_allowlisted_runnable_hooks() {
     let temporary = TempDir::new().unwrap();
     let state = temporary.path().join("home");
-    let cat_script = hook_script(&temporary, "cat");
-    let bad_script = temporary.path().join("bad.sh");
-    std::fs::write(&bad_script, "#!/bin/sh\necho not-json\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bad_script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let quiet_script = temporary.path().join("quiet.sh");
-    std::fs::write(&quiet_script, "#!/bin/sh\nexit 0\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&quiet_script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let cat_script = hook_script_named(&temporary, "cat", HookBehavior::Passthrough);
+    let bad_script = hook_script_named(&temporary, "bad", HookBehavior::NotJson);
+    let quiet_script = hook_script_named(&temporary, "quiet", HookBehavior::Quiet);
     seed(
         &state,
         &format!(
             "hooks:\n  pre_tool_call:\n    - command: {}\n  on_session_start:\n    - command: {}\n  post_llm_call:\n    - command: {}\n",
-            cat_script.display(),
-            bad_script.display(),
-            quiet_script.display()
+            path_text(&cat_script),
+            path_text(&bad_script),
+            path_text(&quiet_script)
         ),
         &format!(
             r#"{{"approvals":[{{"event":"pre_tool_call","command":"{}"}},{{"event":"on_session_start","command":"{}"}},{{"event":"post_llm_call","command":"{}"}}]}}"#,
-            cat_script.display(),
-            bad_script.display(),
-            quiet_script.display()
+            path_text(&cat_script),
+            path_text(&bad_script),
+            path_text(&quiet_script)
         ),
     );
 
@@ -441,12 +475,12 @@ fn doctor_smoke_tests_allowlisted_runnable_hooks() {
 fn doctor_skips_smoke_tests_for_unapproved_hooks() {
     let temporary = TempDir::new().unwrap();
     let state = temporary.path().join("home");
-    let script = hook_script(&temporary, "cat");
+    let script = hook_script(&temporary, HookBehavior::Passthrough);
     seed(
         &state,
         &format!(
             "hooks:\n  pre_tool_call:\n    - command: {}\n",
-            script.display()
+            path_text(&script)
         ),
         r#"{"approvals":[]}"#,
     );
@@ -465,16 +499,16 @@ fn doctor_skips_smoke_tests_for_unapproved_hooks() {
 fn list_reports_mtime_drift_for_approved_scripts() {
     let temporary = TempDir::new().unwrap();
     let state = temporary.path().join("home");
-    let script = hook_script(&temporary, "cat");
+    let script = hook_script(&temporary, HookBehavior::Passthrough);
     seed(
         &state,
         &format!(
             "hooks:\n  pre_tool_call:\n    - command: {}\n",
-            script.display()
+            path_text(&script)
         ),
         &format!(
             r#"{{"approvals":[{{"event":"pre_tool_call","command":"{}","approved_at":"2026-12-07T10:00:00Z","script_mtime_at_approval":"2000-01-01T00:00:00Z"}}]}}"#,
-            script.display()
+            path_text(&script)
         ),
     );
 
