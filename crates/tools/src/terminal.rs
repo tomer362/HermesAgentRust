@@ -1076,6 +1076,7 @@ mod tests {
         .unwrap();
         assert_eq!(explicit.timeout, 5);
     }
+    #[cfg(unix)]
     #[tokio::test]
     async fn docker_backend_is_resolved_from_terminal_config() {
         if std::env::var_os("HERMES_DOCKER_CHILD").is_none() {
