@@ -7,6 +7,7 @@
 
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -22,8 +23,8 @@ use hermes_runtime::{
     AdapterError, ApprovalDecision, Model, Session, SummaryRoute, ToolDispatcher, ToolPreparation,
 };
 use hermes_sqlite::{
-    SessionNotFound, SessionTargetLookup, SqliteApprovalGrants, SqliteSession,
-    lookup_session_target,
+    SessionFilters, SessionListingEntry, SessionNotFound, SessionTargetLookup,
+    SqliteApprovalGrants, SqliteSession, list_sessions, lookup_session_target,
 };
 use tokio::sync::{Mutex, mpsc};
 
@@ -388,14 +389,44 @@ struct Repl {
     stream: bool,
     /// `/model --once`: what to put back after the next turn.
     restore: Option<Restore>,
+    /// `/model --once --reasoning`: the effort to put back with `restore`.
+    reasoning_restore: Option<Option<hermes_config::model::ReasoningConfig>>,
     /// `_pending_model_switch_note`, prepended to the next user message.
     pending_note: Option<String>,
     /// The post-turn background review; its main route follows `/model`.
     reviewer: Option<crate::background_review::Reviewer>,
     /// `/model --once`: the reviewer's main route to put back with `restore`.
     review_restore: Option<crate::background_review::MainRoute>,
+    /// Bare `/resume` arms a one-shot numbered picker over these rows.
+    pending_resume: Option<Vec<SessionListingEntry>>,
+    /// Bare `/model` (or `/model --refresh`) arms a one-shot line picker.
+    pending_picker: Option<ModelPicker>,
     /// Completion time of the last model reply, for the adaptive `auto` 1h upgrade.
     last_reply_at: Option<std::time::SystemTime>,
+}
+
+struct PickerProvider {
+    slug: String,
+    label: String,
+    current: bool,
+    models: Vec<String>,
+}
+
+impl Clone for PickerProvider {
+    fn clone(&self) -> Self {
+        Self {
+            slug: self.slug.clone(),
+            label: self.label.clone(),
+            current: self.current,
+            models: self.models.clone(),
+        }
+    }
+}
+
+struct ModelPicker {
+    providers: Vec<PickerProvider>,
+    /// Model stage: `(slug, label, models)`.
+    models: Option<(String, String, Vec<String>)>,
 }
 
 enum Restore {
@@ -437,6 +468,36 @@ fn preview(text: &str, limit: usize) -> (String, &'static str) {
         (text.chars().take(limit).collect(), "...")
     } else {
         (text.to_owned(), "")
+    }
+}
+
+fn relative_time(timestamp: f64) -> String {
+    if timestamp <= 0.0 || !timestamp.is_finite() || timestamp > 4_200_000_000.0 {
+        return "?".to_owned();
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64());
+    let delta = now - timestamp;
+    if delta < 60.0 {
+        "just now".to_owned()
+    } else if delta < 3600.0 {
+        format!("{}m ago", (delta / 60.0) as i64)
+    } else if delta < 86_400.0 {
+        format!("{}h ago", (delta / 3600.0) as i64)
+    } else if delta < 172_800.0 {
+        "yesterday".to_owned()
+    } else if delta < 604_800.0 {
+        format!("{}d ago", (delta / 86_400.0) as i64)
+    } else {
+        chrono::DateTime::from_timestamp(timestamp as i64, 0)
+            .map(|stamp| {
+                stamp
+                    .with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d")
+                    .to_string()
+            })
+            .unwrap_or_else(|| "?".to_owned())
     }
 }
 
@@ -625,18 +686,56 @@ impl Repl {
                 Ok(Flow::Continue)
             }
             "save" => {
-                match crate::save_transcript::save(&self.session, &self.root, args).await {
-                    Ok(crate::save_transcript::SaveResult::Saved(path)) => say(
-                        self.json,
-                        &format!("  Conversation saved to {}", path.display()),
-                    ),
+                let model = self.model.name().map(str::to_owned);
+                match crate::save_transcript::save(
+                    &self.session,
+                    &self.root,
+                    args,
+                    model.as_deref(),
+                    self.provider.as_deref(),
+                )
+                .await
+                {
+                    Ok(crate::save_transcript::SaveResult::Saved(path)) => {
+                        let label = match args
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("json")
+                            .to_ascii_lowercase()
+                            .as_str()
+                        {
+                            "md" | "markdown" => "Markdown",
+                            "html" => "HTML",
+                            _ => "JSON",
+                        };
+                        say(
+                            self.json,
+                            &format!(
+                                "  (^_^)v Conversation saved to: {} ({label})",
+                                path.display()
+                            ),
+                        );
+                        say(
+                            self.json,
+                            &format!(
+                                "       Resume the live session with: hermes --resume {}",
+                                self.session.id()
+                            ),
+                        );
+                    }
+                    Ok(crate::save_transcript::SaveResult::InvalidFormat(error)) => {
+                        say(self.json, &format!("  (._.) {error}"));
+                        for line in crate::save_transcript::usage().lines() {
+                            say(self.json, line);
+                        }
+                    }
                     Ok(crate::save_transcript::SaveResult::Usage) => {
                         for line in crate::save_transcript::usage().lines() {
                             say(self.json, line);
                         }
                     }
                     Ok(crate::save_transcript::SaveResult::Empty) => {
-                        say(self.json, "  Nothing to save yet.");
+                        say(self.json, "  (;_;) No conversation to save.");
                     }
                     Err(error) => say(
                         self.json,
@@ -687,7 +786,7 @@ impl Repl {
                 Ok(Flow::Continue)
             }
             "resume" => {
-                self.resume_session(args).await?;
+                self.resume_command(args).await?;
                 Ok(Flow::Continue)
             }
             "clear" => {
@@ -736,7 +835,7 @@ impl Repl {
                 Ok(Flow::Continue)
             }
             "context" | "ctx" => {
-                self.context().await?;
+                self.context(args).await?;
                 Ok(Flow::Continue)
             }
             "compress" => {
@@ -744,12 +843,7 @@ impl Repl {
                 Ok(Flow::Continue)
             }
             "model" => {
-                if args.is_empty() {
-                    let name = self.model.name().unwrap_or("(scripted fixture)");
-                    say(self.json, &format!("  Current model: {name}"));
-                } else {
-                    self.switch_model(args).await;
-                }
+                self.model_command(args).await;
                 Ok(Flow::Continue)
             }
             "status" => {
@@ -810,6 +904,146 @@ impl Repl {
                 .set_cache_ttl(hermes_config::model::CacheTtl::FiveMinutes);
         }
         Ok(())
+    }
+
+    /// `_list_recent_sessions`: recent human CLI sessions, current excluded, ten at most.
+    fn recent_sessions(&self) -> Vec<SessionListingEntry> {
+        let root = self.root.clone();
+        let current = self.session.id().to_string();
+        let rows = std::thread::spawn(move || {
+            let filters = SessionFilters {
+                limit: 11,
+                show_all: false,
+                source: Some("cli".to_owned()),
+                include_archived: false,
+                ..SessionFilters::default()
+            };
+            list_sessions(&root, &filters).unwrap_or_default()
+        })
+        .join()
+        .unwrap_or_default();
+        rows.into_iter()
+            .filter(|entry| entry.session_id != current && entry.message_count > 0)
+            .take(10)
+            .collect()
+    }
+
+    /// `_show_recent_sessions`: inline numbered recent-session table.
+    fn show_recent_sessions(&self, sessions: &[SessionListingEntry]) -> bool {
+        if sessions.is_empty() {
+            return false;
+        }
+        say(self.json, "");
+        say(self.json, "  Recent sessions:");
+        say(self.json, "");
+        say(
+            self.json,
+            &format!(
+                "  {:<3} {:<32} {:<40} {:<13} {}",
+                "#", "Title", "Preview", "Last Active", "ID"
+            ),
+        );
+        say(
+            self.json,
+            &format!(
+                "  {} {} {} {} {}",
+                "─".repeat(3),
+                "─".repeat(32),
+                "─".repeat(40),
+                "─".repeat(13),
+                "─".repeat(24)
+            ),
+        );
+        for (index, entry) in sessions.iter().enumerate() {
+            let title = entry.title.clone().unwrap_or_else(|| "—".to_owned());
+            let preview: String = entry
+                .preview
+                .clone()
+                .unwrap_or_default()
+                .chars()
+                .take(38)
+                .collect();
+            let last_active = relative_time(entry.last_active);
+            say(
+                self.json,
+                &format!(
+                    "  {:<3} {:<32} {:<40} {:<13} {}",
+                    index + 1,
+                    title,
+                    preview,
+                    last_active,
+                    entry.session_id
+                ),
+            );
+        }
+        say(self.json, "");
+        say(
+            self.json,
+            "  Use /resume <number>, /resume <session id>, or /resume <session title> to continue.",
+        );
+        say(self.json, "  Example: /resume 2");
+        say(self.json, "");
+        true
+    }
+
+    /// `_handle_resume_command`: numbered/text resume and the bare-`/resume` picker.
+    async fn resume_command(&mut self, args: &str) -> Result<()> {
+        let target = args.trim();
+        self.pending_resume = None;
+        if target.is_empty() {
+            say(self.json, "  Usage: /resume <number|session_id_or_title>");
+            let sessions = self.recent_sessions();
+            if self.show_recent_sessions(&sessions) {
+                self.pending_resume = Some(sessions);
+            } else {
+                say(
+                    self.json,
+                    "  Tip:   Use /history or `hermes sessions list` to find sessions.",
+                );
+            }
+            return Ok(());
+        }
+        if target.chars().all(|ch| ch.is_ascii_digit()) {
+            let index = target.parse::<usize>().unwrap_or(usize::MAX);
+            let sessions = self.recent_sessions();
+            if index == 0 || index > sessions.len() {
+                say(
+                    self.json,
+                    &format!("  Resume index {target} is out of range."),
+                );
+                say(
+                    self.json,
+                    "  Use /resume with no arguments to see available sessions.",
+                );
+                return Ok(());
+            }
+            let id = sessions[index - 1].session_id.clone();
+            self.resume_session(&id).await?;
+            return Ok(());
+        }
+        self.resume_session(target).await
+    }
+
+    /// `_consume_pending_resume_selection`: one-shot bare-number selection after `/resume`.
+    async fn consume_pending_resume(&mut self, text: &str) -> Result<()> {
+        let Some(sessions) = self.pending_resume.take() else {
+            return Ok(());
+        };
+        let trimmed = text.trim();
+        let index = trimmed.parse::<usize>().unwrap_or(usize::MAX);
+        if index == 0 || index > sessions.len() {
+            say(
+                self.json,
+                &format!("  Resume index {} is out of range.", trimmed),
+            );
+            say(
+                self.json,
+                "  Use /resume with no arguments to see available sessions.",
+            );
+            return Ok(());
+        }
+        let id = sessions[index - 1].session_id.clone();
+        self.resume_session(&id).await
     }
 
     /// Switch to an existing session by exact ID, title, or unique ID prefix. The new lease and its prompt are prepared
@@ -1177,87 +1411,39 @@ impl Repl {
         Ok(())
     }
 
-    /// Read-only context estimate using the frozen prompt, active tool schemas and transcript.
-    async fn context(&self) -> Result<()> {
+    /// Read-only context breakdown using the frozen prompt, active tool schemas and transcript.
+    async fn context(&self, args: &str) -> Result<()> {
         let messages = self.view().await?;
-        let prompt = self.model.system_prompt().unwrap_or("");
+        let prompt = self.system_prompt_text();
         let definitions = self.tools.inner.definitions()?;
-        let mut buckets = [0u64; 4]; // system prompt, built-in tools, MCP tools, conversation
-        buckets[0] = hermes_runtime::compaction::estimate_tokens_rough(prompt);
-        for definition in &definitions {
-            let name = definition
-                .get("function")
-                .and_then(|f| f.get("name"))
-                .and_then(serde_json::Value::as_str)
-                .or_else(|| definition.get("name").and_then(serde_json::Value::as_str))
-                .unwrap_or("");
-            let token_count = hermes_runtime::compaction::estimate_tokens_rough(
-                &serde_json::to_string(definition).unwrap_or_default(),
-            );
-            if name.starts_with("mcp_") {
-                buckets[2] += token_count;
-            } else {
-                buckets[1] += token_count;
-            }
-        }
-        buckets[3] = hermes_runtime::compaction::estimate_messages_tokens(&messages);
-        let categories = [
-            ("■", "System prompt", buckets[0]),
-            ("▣", "Tool definitions", buckets[1]),
-            ("▥", "MCP tools", buckets[2]),
-            ("▨", "Conversation", buckets[3]),
-        ];
-        let total: u64 = buckets.iter().sum();
+        let memory = self.tools.inner.memory_blocks();
         let limit = self.compaction.as_ref().map_or(0, |p| p.context_length);
-        let mut grid = Vec::with_capacity(100);
-        if limit > 0 {
-            for (glyph, _, tokens) in categories {
-                let cells = ((tokens as f64 / limit as f64 * 100.0).round() as usize)
-                    .max(usize::from(tokens > 0));
-                grid.extend(std::iter::repeat_n(glyph, cells.min(100 - grid.len())));
-            }
-        }
-        grid.resize(100, "·");
-        say(self.json, "  Context window estimate");
-        for row in grid.chunks(20) {
-            say(self.json, &format!("  {}", row.join(" ")));
-        }
-        say(self.json, "  Estimated usage by category");
-        let denominator = if limit > 0 { limit } else { total };
-        for (glyph, label, tokens) in categories {
-            if tokens > 0 || label == "Conversation" {
-                let percent = if denominator == 0 {
-                    0.0
-                } else {
-                    tokens as f64 * 100.0 / denominator as f64
-                };
-                say(
-                    self.json,
-                    &format!("  {glyph} {label:<20} {tokens:>9} ({percent:>5.1}%)"),
-                );
-            }
-        }
-        if limit > 0 {
-            let used = total.min(limit);
-            say(
-                self.json,
-                &format!(
-                    "  Estimated context: {} / {} (~{}%)",
-                    crate::slash::thousands(i64::try_from(used).unwrap_or(i64::MAX)),
-                    crate::slash::thousands(i64::try_from(limit).unwrap_or(i64::MAX)),
-                    u128::from(used) * 100 / u128::from(limit)
-                ),
-            );
-        } else {
-            say(
-                self.json,
-                &format!(
-                    "  Estimated total: {} tokens (context limit unavailable)",
-                    crate::slash::thousands(i64::try_from(total).unwrap_or(i64::MAX))
-                ),
-            );
+        let expanded = matches!(
+            args.trim().to_lowercase().as_str(),
+            "all" | "full" | "details"
+        );
+        for line in crate::context_cmd::render(
+            self.model.name(),
+            &prompt,
+            memory.as_deref(),
+            &definitions,
+            &messages,
+            limit,
+            expanded,
+            &self.root,
+        ) {
+            say(self.json, &line);
         }
         Ok(())
+    }
+
+    /// The frozen model prompt, or the tool-built prompt for a fixture model without one.
+    fn system_prompt_text(&self) -> String {
+        if let Some(prompt) = self.model.system_prompt() {
+            return prompt.to_owned();
+        }
+        let soul = crate::profiles::read_soul(&self.root).ok().flatten();
+        self.tools.inner.system_prompt(soul).unwrap_or_default()
     }
 
     async fn usage(&self, args: &str) -> Result<()> {
@@ -1369,16 +1555,11 @@ impl Repl {
         outcome
     }
 
-    /// `/compress` without arguments: summarize the whole history now. Unlike the automatic
-    /// pass this ignores the threshold and the summary-failure cooldown.
+    /// `/compress [here [N] | <focus>] [--preview]` (`_manual_compress`): summarize the
+    /// whole history (or only the head before the last N exchanges) without the automatic
+    /// threshold or failure cooldown.
     async fn compress(&mut self, args: &str) -> Result<()> {
         use hermes_runtime::compaction as c;
-        if !args.is_empty() {
-            eprintln!(
-                "/compress arguments (here, focus topic, --preview) are not supported by this port yet."
-            );
-            return Ok(());
-        }
         let rows = self
             .session
             .load()
@@ -1406,15 +1587,59 @@ impl Repl {
             say(self.json, "(._.) No active agent -- send a message first.");
             return Ok(());
         }
+        let request = crate::manual_compress::parse_compress_args(args);
+        if request.aggressive {
+            say(
+                self.json,
+                &format!("(._.) {}", crate::manual_compress::AGGRESSIVE_UNSUPPORTED),
+            );
+            if !request.preview {
+                return Ok(());
+            }
+        }
         let Some(policy) = self.compaction.clone() else {
             return Ok(());
         };
         let before = transcript.len();
-        let before_tokens = c::estimate_messages_tokens(&transcript);
-        say(
-            self.json,
-            &format!("\u{1f5dc}\u{fe0f}  Compressing {before} messages..."),
-        );
+        let before_tokens = self.request_tokens(&transcript)?;
+        if request.preview {
+            let report = crate::manual_compress::preview_report(
+                &transcript,
+                request.partial,
+                request.keep_last_or_default(),
+                request.focus_topic.as_deref(),
+                before_tokens,
+            );
+            for line in report.lines {
+                say(self.json, &format!("\u{1f5dc}\u{fe0f}  {line}"));
+            }
+            return Ok(());
+        }
+        let keep_last = request.keep_last_or_default();
+        let (head, tail) = if request.partial {
+            crate::manual_compress::split_history_for_partial(&transcript, keep_last)
+        } else {
+            (transcript.clone(), Vec::new())
+        };
+        let partial = !tail.is_empty();
+        if partial {
+            say(
+                self.json,
+                &format!(
+                    "\u{1f5dc}\u{fe0f}  Summarizing up to here: {before} messages, keeping last {keep_last} exchange(s) verbatim..."
+                ),
+            );
+        } else if let Some(focus) = &request.focus_topic {
+            say(
+                self.json,
+                &format!("\u{1f5dc}\u{fe0f}  Compressing {before} messages, focus: \"{focus}\"..."),
+            );
+        } else {
+            say(
+                self.json,
+                &format!("\u{1f5dc}\u{fe0f}  Compressing {before} messages..."),
+            );
+        }
         let tokens = |value: u64| crate::slash::thousands(i64::try_from(value).unwrap_or(i64::MAX));
         let unchanged = format!(
             "Approx request size: ~{} tokens (unchanged)",
@@ -1428,7 +1653,11 @@ impl Repl {
                 say(json, &format!("     {note}"));
             }
         };
-        let Some(window) = c::plan_window(&transcript, &policy) else {
+        let mut window = c::plan_window(&head, &policy);
+        if window.is_none() && (request.partial || request.focus_topic.is_some()) {
+            window = c::whole_window(&head, request.focus_topic.clone(), &policy);
+        }
+        let Some(mut window) = window else {
             report(
                 "\u{1f5dc}\u{fe0f}",
                 format!("No changes from compression: {before} messages"),
@@ -1437,7 +1666,10 @@ impl Repl {
             );
             return Ok(());
         };
-        let request = match c::build_summary_request(&window, &policy) {
+        if let Some(focus) = &request.focus_topic {
+            window.focus = Some(focus.clone());
+        }
+        let summary_request = match c::build_summary_request(&window, &policy) {
             Ok(request) => request,
             Err(error) => {
                 say(
@@ -1449,12 +1681,16 @@ impl Repl {
         };
         // Same routing as automatic compaction: the configured summary route first, then one
         // main-model retry when a distinct summary model failed for any reason but no-provider.
-        let mut outcome = self.summarize_on(SummaryRoute::Configured, &request).await;
+        let mut outcome = self
+            .summarize_on(SummaryRoute::Configured, &summary_request)
+            .await;
         if let Err(error) = &outcome
             && self.model.has_distinct_summary_model()
             && !c::SummaryFailure::from_error(&**error).is_no_provider()
         {
-            outcome = self.summarize_on(SummaryRoute::Main, &request).await;
+            outcome = self
+                .summarize_on(SummaryRoute::Main, &summary_request)
+                .await;
         }
         let failure = match outcome {
             Ok((summary, _)) if !summary.trim().is_empty() => {
@@ -1496,14 +1732,28 @@ impl Repl {
                 )
             }
         };
-        let (replacement, archives) = c::assemble_with_archive(
-            &transcript,
-            &window,
-            &summary,
-            &policy,
-            self.session.id().as_str(),
-        );
-        let after_tokens = c::estimate_messages_tokens(&replacement);
+        let (replacement, archives) = if partial {
+            let (compressed_head, archives) = c::assemble_with_archive(
+                &head,
+                &window,
+                &summary,
+                &policy,
+                self.session.id().as_str(),
+            );
+            (
+                crate::manual_compress::rejoin_compressed_head_and_tail(compressed_head, tail),
+                archives,
+            )
+        } else {
+            c::assemble_with_archive(
+                &transcript,
+                &window,
+                &summary,
+                &policy,
+                self.session.id().as_str(),
+            )
+        };
+        let after_tokens = self.request_tokens(&replacement)?;
         if after_tokens >= before_tokens {
             c::discard_archives(&archives.paths);
             report(
@@ -1565,17 +1815,334 @@ impl Repl {
         Ok(())
     }
 
-    /// `/model ...` (`_handle_model_switch`): a typed switch with `--provider`, `--global`,
-    /// `--session`, `--once` and `reset`. The picker, `--reasoning`, `--refresh` and `--runtime`
-    /// are not ported.
-    async fn switch_model(&mut self, args: &str) {
-        if let Err(message) = self.try_switch(args).await {
+    /// `/model ...` (`_handle_model_switch`): typed switches, `--reasoning`, `--refresh`,
+    /// `--runtime` and the line picker.
+    async fn model_command(&mut self, args: &str) {
+        let normalized = normalize_dash_flags(args);
+        let trimmed = normalized.trim();
+        if let Some(runtime_args) = runtime_flag_args(trimmed) {
+            self.codex_runtime(&runtime_args);
+            return;
+        }
+        if trimmed.is_empty() {
+            self.show_model_picker().await;
+            return;
+        }
+        let request = match SwitchRequest::parse(trimmed) {
+            Ok(request) => request,
+            Err(message) => {
+                say(self.json, &format!("  \u{2717} {message}"));
+                return;
+            }
+        };
+        if request.refresh {
+            say(self.json, "  Cleared model picker cache. Refreshing...");
+        }
+        if request.target.is_none() && request.provider.is_none() {
+            self.show_model_picker().await;
+            return;
+        }
+        let _ = request.refresh;
+        if let Err(message) = self.try_switch_request(request).await {
             say(self.json, &format!("  \u{2717} {message}"));
         }
     }
 
-    async fn try_switch(&mut self, args: &str) -> Result<(), String> {
-        let request = SwitchRequest::parse(args)?;
+    async fn collect_picker_providers(&self) -> Vec<PickerProvider> {
+        let raw = crate::profiles::read_config(&self.root).unwrap_or_default();
+        let config = hermes_config::model::ModelConfig::parse(&raw).unwrap_or_default();
+        let mut providers = Vec::new();
+        for entry in &config.custom_providers.entries {
+            let slug = entry
+                .provider_key
+                .clone()
+                .unwrap_or_else(|| entry.name.clone());
+            let route = hermes_providers::custom::route(entry, None, None, None, None);
+            let current = self.provider.as_deref().is_some_and(|provider| {
+                provider.eq_ignore_ascii_case(&route.provider)
+                    || provider.eq_ignore_ascii_case(&slug)
+                    || provider.eq_ignore_ascii_case(&entry.name)
+            });
+            let mut models = declared_models(&raw, entry);
+            if let Some(model) = entry.model.clone().filter(|model| !model.trim().is_empty())
+                && !models.iter().any(|existing| existing == &model)
+            {
+                models.push(model);
+            }
+            if current
+                && let Some(name) = self.model.name()
+                && !models.iter().any(|model| model == name)
+            {
+                models.insert(0, name.to_owned());
+            }
+            if models.is_empty() {
+                models = detect_models(&route.base_url, &route.key).await;
+            }
+            providers.push(PickerProvider {
+                slug,
+                label: entry.name.clone(),
+                current,
+                models,
+            });
+        }
+        for profile in hermes_providers::profiles::ALL {
+            if profile.route_as.is_some() {
+                continue;
+            }
+            let current = self
+                .provider
+                .as_deref()
+                .is_some_and(|provider| provider.eq_ignore_ascii_case(profile.name));
+            let Ok(Some(route)) =
+                hermes_providers::custom::builtin_route_pooled(profile.name, &self.root)
+            else {
+                continue;
+            };
+            let mut models = Vec::new();
+            if current && let Some(name) = self.model.name() {
+                models.push(name.to_owned());
+            }
+            if models.is_empty() {
+                models = detect_models(&route.base_url, &route.key).await;
+            }
+            if models.is_empty()
+                && !current
+                && !hermes_providers::registry::requires_credential(profile)
+            {
+                continue;
+            }
+            providers.push(PickerProvider {
+                slug: route.provider.clone(),
+                label: profile.display_name.unwrap_or(profile.name).to_owned(),
+                current,
+                models,
+            });
+        }
+        providers
+    }
+
+    async fn show_model_picker(&mut self) {
+        let providers = self.collect_picker_providers().await;
+        let current_model = self.model.name().unwrap_or("(scripted fixture)");
+        say(self.json, &format!("  Current model: {current_model}"));
+        if providers.is_empty() {
+            say(self.json, "  No authenticated providers found.");
+            say(self.json, "");
+            for line in model_usage_lines() {
+                say(self.json, &line);
+            }
+            self.pending_picker = None;
+            return;
+        }
+        say(self.json, "  Model picker");
+        say(self.json, "  Providers:");
+        for (index, provider) in providers.iter().enumerate() {
+            let current = if provider.current { " [current]" } else { "" };
+            let models = if provider.models.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", provider.models.join(", "))
+            };
+            say(
+                self.json,
+                &format!(
+                    "    {}. {} ({}){current}{models}",
+                    index + 1,
+                    provider.label,
+                    provider.slug
+                ),
+            );
+        }
+        say(self.json, "  Select a provider by number.");
+        self.pending_picker = Some(ModelPicker {
+            providers,
+            models: None,
+        });
+    }
+
+    async fn consume_picker_selection(&mut self, text: &str) {
+        let Some(picker) = self.pending_picker.as_ref() else {
+            return;
+        };
+        let Ok(index) = text.trim().parse::<usize>() else {
+            return;
+        };
+        if let Some((slug, _label, models)) = picker.models.clone() {
+            if index == 0 || index > models.len() {
+                say(self.json, "  Invalid selection.");
+                return;
+            }
+            self.pending_picker = None;
+            let request = SwitchRequest {
+                target: Some(models[index - 1].clone()),
+                provider: Some(slug),
+                ..SwitchRequest::default()
+            };
+            if let Err(message) = self.try_switch_request(request).await {
+                say(self.json, &format!("  \u{2717} {message}"));
+            }
+            return;
+        }
+        if index == 0 || index > picker.providers.len() {
+            say(self.json, "  Invalid selection.");
+            return;
+        }
+        let provider = picker.providers[index - 1].clone();
+        let _ = provider.label;
+        if provider.models.len() > 1 {
+            say(
+                self.json,
+                &format!("  Models for {} ({}):", provider.label, provider.slug),
+            );
+            for (position, model) in provider.models.iter().enumerate() {
+                say(self.json, &format!("    {}. {model}", position + 1));
+            }
+            say(self.json, "  Choose a model by number.");
+            if let Some(picker) = self.pending_picker.as_mut() {
+                picker.models = Some((provider.slug, provider.label, provider.models));
+            }
+            return;
+        }
+        self.pending_picker = None;
+        let request = SwitchRequest {
+            target: provider.models.into_iter().next(),
+            provider: Some(provider.slug),
+            ..SwitchRequest::default()
+        };
+        if let Err(message) = self.try_switch_request(request).await {
+            say(self.json, &format!("  \u{2717} {message}"));
+        }
+    }
+
+    /// `/model --runtime`: toggle `model.openai_runtime` (`codex_runtime_switch.py`).
+    fn codex_runtime(&self, arg: &str) {
+        let raw = arg.trim().to_lowercase();
+        let new_value = if raw.is_empty() {
+            None
+        } else {
+            let mapped = match raw.as_str() {
+                "on" | "codex" | "enable" => "codex_app_server",
+                "off" | "default" | "disable" | "hermes" => "auto",
+                other => other,
+            };
+            if matches!(mapped, "auto" | "codex_app_server") {
+                Some(mapped.to_owned())
+            } else {
+                say(
+                    self.json,
+                    &format!(
+                        "❌ Unknown runtime '{raw}'. Use one of: auto, codex_app_server, on, off"
+                    ),
+                );
+                return;
+            }
+        };
+        let raw_config = crate::profiles::read_config(&self.root).unwrap_or_default();
+        let config =
+            hermes_config::document::merged_config(&raw_config).unwrap_or(serde_json::Value::Null);
+        let current = config
+            .get("model")
+            .and_then(|model| model.get("openai_runtime"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .map(str::to_lowercase)
+            .filter(|value| matches!(value.as_str(), "auto" | "codex_app_server"))
+            .unwrap_or_else(|| "auto".to_owned());
+        let codex_bin = config
+            .get("model")
+            .and_then(|model| model.get("codex_bin"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("codex")
+            .to_owned();
+        let check_binary = || codex_binary(&codex_bin);
+        if new_value.is_none() {
+            let status = match check_binary() {
+                (true, Some(version)) if !version.is_empty() => format!("OK {version}"),
+                (true, _) => "OK".to_owned(),
+                (false, Some(message)) if !message.is_empty() => {
+                    format!("not available — {message}")
+                }
+                (false, _) => "not available — install with `npm i -g @openai/codex`".to_owned(),
+            };
+            say(self.json, &format!("  ✓ openai_runtime: {current}"));
+            say(self.json, &format!("    codex CLI: {status}"));
+            return;
+        }
+        let new_value = new_value.expect("checked");
+        let reapplying = new_value == current && new_value == "codex_app_server";
+        if new_value == current && !reapplying {
+            say(
+                self.json,
+                &format!("  ✓ openai_runtime already set to {current}"),
+            );
+            return;
+        }
+        if new_value == "codex_app_server" {
+            let (ok, detail) = check_binary();
+            if !ok {
+                let reason = detail
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or_else(|| "codex CLI not available".to_owned());
+                say(
+                    self.json,
+                    &format!("  ✗ Cannot enable codex_app_server runtime: {reason}"),
+                );
+                say(self.json, "    Install with: npm i -g @openai/codex");
+                return;
+            }
+        }
+        if !reapplying
+            && let Err(error) =
+                crate::profiles::set_config_value(&self.root, "model", "openai_runtime", &new_value)
+        {
+            say(
+                self.json,
+                &format!("  ✗ updated config in memory but persist failed: {error:#}"),
+            );
+            return;
+        }
+        let mut lines = Vec::new();
+        if reapplying {
+            lines.push(
+                "openai_runtime already set to codex_app_server — re-applying migration".to_owned(),
+            );
+        } else {
+            lines.push(format!("openai_runtime: {current} → {new_value}"));
+        }
+        if new_value == "codex_app_server" {
+            if let (true, Some(version)) = check_binary()
+                && !version.is_empty()
+            {
+                lines.push(format!("codex CLI: {version}"));
+            }
+            lines.push(
+                "OpenAI/Codex turns now run through `codex app-server` (terminal/file ops/patching inside Codex; Hermes tools available via MCP callback)."
+                    .to_owned(),
+            );
+            lines.push(
+                "Effective on next session — current cached agent keeps the prior runtime to preserve prompt cache."
+                    .to_owned(),
+            );
+        } else {
+            lines.push("OpenAI/Codex turns will use the default Hermes runtime.".to_owned());
+            lines.push("Effective on next session.".to_owned());
+        }
+        for (index, line) in lines.iter().enumerate() {
+            if index == 0 && line.starts_with("openai_runtime") {
+                say(self.json, &format!("  ✓ {line}"));
+            } else {
+                say(self.json, &format!("    {line}"));
+            }
+        }
+        say(
+            self.json,
+            "    Tip: `/reset` starts a new session immediately.",
+        );
+    }
+
+    async fn try_switch_request(&mut self, request: SwitchRequest) -> Result<(), String> {
         let session_id = self.session.id().to_string();
         let raw = crate::profiles::read_config(&self.root).map_err(|e| e.to_string())?;
         let config = hermes_config::model::ModelConfig::parse(&raw)
@@ -1584,6 +2151,11 @@ impl Repl {
         let Some(old_name) = old_name else {
             return Err("The scripted fixture model cannot be switched.".to_owned());
         };
+        let old_reasoning = self.model.reasoning().cloned();
+        let requested_reasoning = request
+            .reasoning_effort
+            .as_deref()
+            .and_then(parse_reasoning_level);
 
         // Resolve the target route: (model, provider name, custom route).
         let reset = request.target.as_deref().is_some_and(is_reset_token);
@@ -1609,6 +2181,7 @@ impl Repl {
                 .or(configured_provider);
             if target == old_name && provider_name == self.provider {
                 self.restore = None;
+                self.reasoning_restore = None;
                 self.review_restore = None;
                 say(
                     self.json,
@@ -1624,13 +2197,31 @@ impl Repl {
                     format!("Unknown provider '{name}'. Run `hermes auth` to see the provider list, or add a custom provider to config.yaml.")
                 })?,
             };
-            target = request
+            let display_name = route.provider.clone();
+            target = match request
                 .target
                 .clone()
-                .or_else(|| route.model.clone())
-                .ok_or_else(|| {
-                    format!("Provider '{name}' has no default model; pass /model <name> --provider {name}.")
-                })?;
+                .filter(|target| !target.trim().is_empty())
+            {
+                Some(target) => target,
+                None => {
+                    if let Some(model) =
+                        route.model.clone().filter(|model| !model.trim().is_empty())
+                    {
+                        model
+                    } else {
+                        let detected = detect_models(&route.base_url, &route.key).await;
+                        if detected.len() == 1 {
+                            detected[0].clone()
+                        } else {
+                            return Err(format!(
+                                "No model detected on {display_name} ({}). Specify the model explicitly: /model <model-name> --provider {name}.",
+                                route.base_url
+                            ));
+                        }
+                    }
+                }
+            };
             provider_name = Some(route.provider.clone());
             custom = Some(route);
         } else {
@@ -1684,7 +2275,9 @@ impl Repl {
                 custom_providers: Some(&config.custom_providers),
                 cache_ttl: config.cache_ttl,
                 route_ttl_ceilings: &config.route_ttl_ceilings,
-                reasoning: config.reasoning_for_model(&target),
+                reasoning: requested_reasoning
+                    .clone()
+                    .or_else(|| config.reasoning_for_model(&target)),
             })
             .and_then(|built| match &custom {
                 Some(route) => crate::providers::finish(built, route),
@@ -1716,7 +2309,9 @@ impl Repl {
                 provider: provider_name.clone(),
                 cache_ttl: config.cache_ttl,
                 route_ttl_ceilings: config.route_ttl_ceilings.clone(),
-                reasoning: config.reasoning_for_model(&target),
+                reasoning: requested_reasoning
+                    .clone()
+                    .or_else(|| config.reasoning_for_model(&target)),
                 custom: custom.map(std::sync::Arc::new),
             });
             base_url = Some(base);
@@ -1736,7 +2331,12 @@ impl Repl {
             }
             match new_main {
                 Some(main) => reviewer.set_main(main),
-                None => reviewer.set_main_model(&target, config.reasoning_for_model(&target)),
+                None => reviewer.set_main_model(
+                    &target,
+                    requested_reasoning
+                        .clone()
+                        .or_else(|| config.reasoning_for_model(&target)),
+                ),
             }
         }
         if request.once {
@@ -1746,9 +2346,11 @@ impl Repl {
                     Some(old) => Restore::Model(Box::new(old), self.provider.clone()),
                     None => Restore::Name(old_name.clone()),
                 });
+                self.reasoning_restore = Some(old_reasoning);
             }
         } else {
             self.restore = None;
+            self.reasoning_restore = None;
             self.review_restore = None;
         }
         self.provider = provider_name.clone();
@@ -1767,6 +2369,30 @@ impl Repl {
         say(self.json, &format!("  \u{2713} Model switched: {target}"));
         if let Some(name) = &provider_name {
             say(self.json, &format!("    Provider: {name}"));
+        }
+        if let (Some(effort), Some(parsed)) = (
+            request.reasoning_effort.as_deref(),
+            requested_reasoning.clone(),
+        ) {
+            self.model.set_reasoning(Some(parsed));
+            let effort = effort.trim();
+            let saved = !request.once
+                && persist
+                && crate::profiles::set_config_value(
+                    &self.root,
+                    "agent",
+                    "reasoning_effort",
+                    &effort.to_lowercase(),
+                )
+                .is_ok();
+            if saved {
+                say(
+                    self.json,
+                    &format!("    Reasoning effort: {effort} (saved to config)"),
+                );
+            } else {
+                say(self.json, &format!("    Reasoning effort: {effort}"));
+            }
         }
         let mut persisted = false;
         if persist {
@@ -1858,20 +2484,27 @@ impl Repl {
                 self.model.set_name(&name, &config);
             }
         }
+        if let Some(reasoning) = self.reasoning_restore.take() {
+            self.model.set_reasoning(reasoning);
+        }
     }
 
     /// Rough tokens in the frozen prompt, tool schemas and transcript.
     async fn context_estimate(&self) -> Result<u64> {
         let messages = self.view().await?;
-        let mut total = hermes_runtime::compaction::estimate_tokens_rough(
-            self.model.system_prompt().unwrap_or(""),
-        );
+        self.request_tokens(&messages)
+    }
+
+    /// `estimate_request_tokens_rough`: transcript + system prompt + tool schemas.
+    fn request_tokens(&self, messages: &[Message]) -> Result<u64> {
+        let mut total =
+            hermes_runtime::compaction::estimate_tokens_rough(&self.system_prompt_text());
         for definition in self.tools.inner.definitions()? {
             total += hermes_runtime::compaction::estimate_tokens_rough(
                 &serde_json::to_string(&definition).unwrap_or_default(),
             );
         }
-        Ok(total + hermes_runtime::compaction::estimate_messages_tokens(&messages))
+        Ok(total + hermes_runtime::compaction::estimate_messages_tokens(messages))
     }
 
     /// `_show_session_status`: the gateway-style session report.
@@ -1926,7 +2559,12 @@ impl Repl {
         ));
         let config =
             hermes_config::model::ModelConfig::parse(&crate::profiles::read_config(&self.root)?)?;
-        match model.and_then(|name| config.reasoning_for_model(name)) {
+        let reasoning = self
+            .model
+            .reasoning()
+            .cloned()
+            .or_else(|| model.and_then(|name| config.reasoning_for_model(name)));
+        match reasoning {
             Some(hermes_config::model::ReasoningConfig::Disabled) => {
                 lines.push("Reasoning: off".to_owned());
             }
@@ -1950,6 +2588,7 @@ impl Repl {
         lines.push(format!("Last Activity: {stamp}"));
         lines.push(format!("Tokens: {}", crate::slash::thousands(tokens)));
         lines.push("Agent Running: No".to_owned());
+        lines.extend(crate::egress::status_lines(&self.root));
         for line in lines {
             say(self.json, &line);
         }
@@ -2049,17 +2688,254 @@ fn is_reset_token(target: &str) -> bool {
     target.trim().eq_ignore_ascii_case("reset")
 }
 
-const SWITCH_USAGE: &str =
-    "Usage: /model <name> [--provider <slug>] [--global | --session | --once]  |  /model reset";
+const SWITCH_USAGE: &str = "Usage: /model <name> [--provider <slug>] [--global | --session | --once] [--reasoning <level>] [--refresh]  |  /model reset  |  /model --runtime [auto|codex_app_server]";
+
+/// `normalize_model_args`: Telegram/iOS auto-convert `--` to a Unicode dash before a flag.
+fn normalize_dash_flags(args: &str) -> String {
+    args.split_whitespace()
+        .map(|token| {
+            for dash in ['\u{2012}', '\u{2013}', '\u{2014}', '\u{2015}'] {
+                if let Some(rest) = token.strip_prefix(dash)
+                    && matches!(
+                        rest,
+                        "provider"
+                            | "reasoning"
+                            | "global"
+                            | "session"
+                            | "refresh"
+                            | "once"
+                            | "runtime"
+                    )
+                {
+                    return format!("--{rest}");
+                }
+            }
+            token.to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn runtime_flag_args(args: &str) -> Option<String> {
+    let trimmed = args.trim();
+    let mut split = trimmed.splitn(2, char::is_whitespace);
+    let first = split.next()?;
+    if !first.eq_ignore_ascii_case("--runtime") {
+        return None;
+    }
+    Some(split.next().unwrap_or("").trim().to_owned())
+}
+
+fn parse_reasoning_level(value: &str) -> Option<hermes_config::model::ReasoningConfig> {
+    let level = value.trim().to_ascii_lowercase();
+    if matches!(level.as_str(), "none" | "false" | "disabled") {
+        return Some(hermes_config::model::ReasoningConfig::Disabled);
+    }
+    matches!(
+        level.as_str(),
+        "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+    )
+    .then_some(hermes_config::model::ReasoningConfig::Effort(level))
+}
+
+fn model_usage_lines() -> Vec<String> {
+    const ROWS: [(&str, &str); 8] = [
+        ("/model <name>", "switch model (this session)"),
+        (
+            "/model <name> --global",
+            "switch model and persist as default",
+        ),
+        ("/model <name> --once", "switch for the next turn only"),
+        ("/model <name> --session", "switch for this session only"),
+        ("/model <name> --provider <slug>", "switch provider + model"),
+        (
+            "/model <name> --reasoning <level>",
+            "switch and set reasoning effort",
+        ),
+        ("/model --provider <slug>", "switch provider"),
+        ("/model --refresh", "re-fetch live model lists"),
+    ];
+    ROWS.iter()
+        .map(|(form, description)| format!("  {form:<36} {description}"))
+        .collect()
+}
+
+/// `_auto_detect_local_model`: query a provider's `/models` endpoint; a single model is adopted.
+async fn detect_models(base_url: &str, key: &str) -> Vec<String> {
+    let base = base_url.trim().trim_end_matches('/');
+    let url = if base.ends_with("/v1") {
+        format!("{base}/models")
+    } else {
+        format!("{base}/v1/models")
+    };
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+    {
+        Ok(client) => client,
+        Err(_) => return Vec::new(),
+    };
+    let mut request = client.get(url);
+    if !key.trim().is_empty() && key != "no-key-required" {
+        request = request.bearer_auth(key);
+    }
+    let Ok(response) = request.send().await else {
+        return Vec::new();
+    };
+    if !response.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(value) = response.json::<serde_json::Value>().await else {
+        return Vec::new();
+    };
+    value
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| row.get("id").and_then(serde_json::Value::as_str))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `check_codex_binary`: probe the configured codex CLI for its version.
+fn codex_binary(binary: &str) -> (bool, Option<String>) {
+    match Command::new(binary).arg("--version").output() {
+        Ok(output) if output.status.success() => {
+            let text = if !output.stdout.is_empty() {
+                String::from_utf8_lossy(&output.stdout).into_owned()
+            } else {
+                String::from_utf8_lossy(&output.stderr).into_owned()
+            };
+            (true, Some(text.trim().to_owned()))
+        }
+        Ok(output) => {
+            let text = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            (false, (!text.is_empty()).then_some(text))
+        }
+        Err(_) => (false, None),
+    }
+}
+
+/// Declared model IDs from a custom provider's `models` config (`_declared_model_ids`).
+fn declared_models(raw: &str, entry: &hermes_config::providers::CustomProvider) -> Vec<String> {
+    let Ok(document) = hermes_config::document::parse_document(raw) else {
+        return Vec::new();
+    };
+    let Some(providers) = document
+        .get("providers")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (key, value) in providers {
+        let name = value
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(key);
+        let matches = entry
+            .provider_key
+            .as_deref()
+            .is_some_and(|wanted| key.eq_ignore_ascii_case(wanted))
+            || name.eq_ignore_ascii_case(&entry.name);
+        if !matches {
+            continue;
+        }
+        let candidates: Vec<serde_json::Value> = match value.get("models") {
+            Some(serde_json::Value::String(text)) => vec![serde_json::Value::String(text.clone())],
+            Some(serde_json::Value::Array(items)) => items.clone(),
+            Some(serde_json::Value::Object(map)) => map
+                .keys()
+                .filter(|key| {
+                    !matches!(
+                        key.as_str(),
+                        "__explicit_model_allowlist__" | "__discovered_model_catalog__"
+                    )
+                })
+                .map(|key| serde_json::Value::String(key.clone()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        for candidate in candidates {
+            let text = candidate.as_str().map(str::to_owned).or_else(|| {
+                candidate
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| candidate.get("name").and_then(serde_json::Value::as_str))
+                    .map(str::to_owned)
+            });
+            if let Some(text) = text.map(|text| text.trim().to_owned())
+                && !text.is_empty()
+                && seen.insert(text.to_ascii_lowercase())
+            {
+                ids.push(text);
+            }
+        }
+    }
+    // Legacy `custom_providers` list entries can also declare `models`.
+    if let Some(entries) = document
+        .get("custom_providers")
+        .and_then(serde_json::Value::as_array)
+    {
+        for value in entries {
+            let name = value
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if entry.provider_key.is_some() || !name.eq_ignore_ascii_case(&entry.name) {
+                continue;
+            }
+            let candidates: Vec<serde_json::Value> = match value.get("models") {
+                Some(serde_json::Value::String(text)) => {
+                    vec![serde_json::Value::String(text.clone())]
+                }
+                Some(serde_json::Value::Array(items)) => items.clone(),
+                Some(serde_json::Value::Object(map)) => map
+                    .keys()
+                    .filter(|key| {
+                        !matches!(
+                            key.as_str(),
+                            "__explicit_model_allowlist__" | "__discovered_model_catalog__"
+                        )
+                    })
+                    .map(|key| serde_json::Value::String(key.clone()))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            for candidate in candidates {
+                let text = candidate.as_str().map(str::to_owned).or_else(|| {
+                    candidate
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| candidate.get("name").and_then(serde_json::Value::as_str))
+                        .map(str::to_owned)
+                });
+                if let Some(text) = text.map(|text| text.trim().to_owned())
+                    && !text.is_empty()
+                    && seen.insert(text.to_ascii_lowercase())
+                {
+                    ids.push(text);
+                }
+            }
+        }
+    }
+    ids
+}
 
 /// `parse_model_switch_args`: the `/model` flags this port handles.
 #[derive(Default)]
 struct SwitchRequest {
     target: Option<String>,
     provider: Option<String>,
+    reasoning_effort: Option<String>,
     global: bool,
     session: bool,
     once: bool,
+    refresh: bool,
 }
 
 impl SwitchRequest {
@@ -2071,8 +2947,13 @@ impl SwitchRequest {
                 "--global" => request.global = true,
                 "--session" => request.session = true,
                 "--once" => request.once = true,
+                "--refresh" => request.refresh = true,
                 "--provider" => match tokens.next() {
                     Some(name) => request.provider = Some(name.to_owned()),
+                    None => return Err(SWITCH_USAGE.to_owned()),
+                },
+                "--reasoning" => match tokens.next() {
+                    Some(level) => request.reasoning_effort = Some(level.to_owned()),
                     None => return Err(SWITCH_USAGE.to_owned()),
                 },
                 flag if flag.starts_with("--") => {
@@ -2082,8 +2963,20 @@ impl SwitchRequest {
                 _ => return Err(SWITCH_USAGE.to_owned()),
             }
         }
-        let flags = request.global || request.session || request.once || request.provider.is_some();
-        if request.target.as_deref().is_some_and(is_reset_token) && flags {
+        if let Some(level) = &request.reasoning_effort
+            && parse_reasoning_level(level).is_none()
+        {
+            return Err(
+                "/model --reasoning takes none, minimal, low, medium, high, xhigh, max or ultra."
+                    .to_owned(),
+            );
+        }
+        let reset_flags = request.global
+            || request.session
+            || request.once
+            || request.provider.is_some()
+            || request.reasoning_effort.is_some();
+        if request.target.as_deref().is_some_and(is_reset_token) && reset_flags {
             return Err("/model reset takes no flags \u{2014} it clears this session's model override so the configured default applies again.".to_owned());
         }
         if request.once && request.global {
@@ -2092,7 +2985,11 @@ impl SwitchRequest {
         if request.once && request.target.is_none() && request.provider.is_none() {
             return Err("/model --once requires a model or provider.".to_owned());
         }
-        if request.target.is_none() && request.provider.is_none() {
+        if request.target.is_none()
+            && request.provider.is_none()
+            && !request.refresh
+            && request.reasoning_effort.is_none()
+        {
             return Err(SWITCH_USAGE.to_owned());
         }
         Ok(request)
@@ -2164,9 +3061,12 @@ pub async fn run(setup: Setup) -> Result<()> {
         provider,
         stream,
         restore: None,
+        reasoning_restore: None,
         pending_note: None,
         reviewer,
         review_restore: None,
+        pending_resume: None,
+        pending_picker: None,
         last_reply_at: None,
     };
     let tty = io::stdin().is_terminal();
@@ -2182,6 +3082,23 @@ pub async fn run(setup: Setup) -> Result<()> {
         let text = line.trim();
         if text.is_empty() {
             continue;
+        }
+        let bare_number = text.chars().all(|ch| ch.is_ascii_digit());
+        if repl.pending_resume.is_some() {
+            if bare_number {
+                if let Err(error) = repl.consume_pending_resume(text).await {
+                    eprintln!("Error: {error:#}");
+                }
+                continue;
+            }
+            repl.pending_resume = None;
+        }
+        if repl.pending_picker.is_some() {
+            if bare_number {
+                repl.consume_picker_selection(text).await;
+                continue;
+            }
+            repl.pending_picker = None;
         }
         let mut resend: Option<String> = None;
         // A path such as `/tmp/x` is a message, not a command.
