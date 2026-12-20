@@ -583,10 +583,20 @@ fn messages_with_carriers(
         let (role, content) = match message {
             Message::User { content } => ("user", json!(nonblank(content, "(empty message)"))),
             Message::Assistant { content, reasoning } => {
-                let mut blocks = thinking.blocks(reasoning, false);
-                blocks.push(text_block(nonblank(content, "(empty message)")));
-                carrier_block = blocks.len() - 1;
-                ("assistant", Value::Array(blocks))
+                if let Some(blocks) = thinking.ordered_blocks(reasoning, &[]) {
+                    carrier_block = blocks
+                        .iter()
+                        .rposition(|block| {
+                            block["type"] != "thinking" && block["type"] != "redacted_thinking"
+                        })
+                        .unwrap_or(blocks.len() - 1);
+                    ("assistant", Value::Array(blocks))
+                } else {
+                    let mut blocks = thinking.blocks(reasoning, false);
+                    blocks.push(text_block(nonblank(content, "(empty message)")));
+                    carrier_block = blocks.len() - 1;
+                    ("assistant", Value::Array(blocks))
+                }
             }
             Message::AssistantToolCalls {
                 calls, reasoning, ..

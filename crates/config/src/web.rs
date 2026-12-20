@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -8,7 +9,7 @@ use crate::yaml::{document_for, field, scalar};
 /// The backend selections of the `web` section: `backend` serves both tools unless
 /// `search_backend` or `extract_backend` pins one capability. Values are trimmed and
 /// lower-cased; an empty string means unset, as upstream's `_configured_backend` reads them.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct WebConfig {
     pub backend: String,
     pub search_backend: String,
@@ -19,6 +20,19 @@ pub struct WebConfig {
     pub cache_ttl_secs: u64,
     /// `web.cache_exempt_hosts`: hosts that always fetch live (exact, `*.` or parent domain).
     pub cache_exempt_hosts: Vec<String>,
+    /// `web.keyless_fallback` (default on): the anonymous keyless web tier.
+    pub keyless_fallback: bool,
+    /// `web.keyless_rescue` (default on): one-shot keyless-ring rescue for a failed backend.
+    pub keyless_rescue: bool,
+    /// `web.provider_tier.<name>`: `free`, `paid` or anything else (treated as auto).
+    pub provider_tiers: BTreeMap<String, String>,
+    /// Legacy managed selection flag (`web.use_gateway: true` means `nous`).
+    pub use_gateway: bool,
+    /// `web.xai`: model, domain filters (max 5, mutually exclusive) and timeout.
+    pub xai_model: String,
+    pub xai_allowed_domains: Vec<String>,
+    pub xai_excluded_domains: Vec<String>,
+    pub xai_timeout_secs: f64,
 }
 
 impl Default for WebConfig {
@@ -30,6 +44,14 @@ impl Default for WebConfig {
             cache_enabled: true,
             cache_ttl_secs: 20 * 60,
             cache_exempt_hosts: Vec::new(),
+            keyless_fallback: true,
+            keyless_rescue: true,
+            provider_tiers: BTreeMap::new(),
+            use_gateway: false,
+            xai_model: String::new(),
+            xai_allowed_domains: Vec::new(),
+            xai_excluded_domains: Vec::new(),
+            xai_timeout_secs: 90.0,
         }
     }
 }
@@ -53,13 +75,82 @@ impl WebConfig {
                 .unwrap_or_default()
         };
         // Python truthiness: `bool(value)` of whatever YAML produced, unset meaning on.
-        let cache_enabled = match field(section, "cache_enabled").and_then(scalar) {
-            None | Some(Scalar::Null) => true,
+        let flag_or = |name: &str, default: bool| match field(section, name).and_then(scalar) {
+            None | Some(Scalar::Null) => default,
             Some(Scalar::Boolean(flag)) => flag,
             Some(Scalar::Integer(number)) => number != 0,
             Some(Scalar::FloatingPoint(number)) => f64::from(number) != 0.0,
             Some(Scalar::String(text)) => !text.is_empty(),
         };
+        let cache_enabled = flag_or("cache_enabled", true);
+        let keyless_fallback = flag_or("keyless_fallback", true);
+        let keyless_rescue = flag_or("keyless_rescue", true);
+        let use_gateway = field(section, "use_gateway").is_some_and(truthy);
+        let mut provider_tiers = BTreeMap::new();
+        if let Some(mapping) = field(section, "provider_tier").and_then(|node| node.as_mapping()) {
+            for (key, value) in mapping {
+                let (Some(Scalar::String(name)), Some(value)) = (scalar(key), scalar(value)) else {
+                    continue;
+                };
+                let name = name.trim().to_lowercase();
+                if name.is_empty() {
+                    continue;
+                }
+                let value = match value {
+                    Scalar::String(text) => text.trim().to_lowercase(),
+                    Scalar::Boolean(flag) => flag.to_string(),
+                    Scalar::Integer(number) => number.to_string(),
+                    Scalar::FloatingPoint(number) => f64::from(number).to_string(),
+                    _ => continue,
+                };
+                provider_tiers.insert(name, value);
+            }
+        }
+        let (xai_model, xai_allowed_domains, xai_excluded_domains, xai_timeout_secs) =
+            match field(section, "xai") {
+                Some(node) if node.is_mapping() => {
+                    let model = field(node, "model")
+                        .and_then(scalar)
+                        .and_then(|value| match value {
+                            Scalar::String(text) => Some(text.trim().to_owned()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    let domains = |name: &str| {
+                        field(node, name)
+                            .and_then(|value| value.as_sequence())
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(|item| match scalar(item) {
+                                        Some(Scalar::String(text)) => {
+                                            let text = text.trim();
+                                            (!text.is_empty()).then(|| text.to_owned())
+                                        }
+                                        _ => None,
+                                    })
+                                    .take(5)
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default()
+                    };
+                    let timeout = match field(node, "timeout").and_then(scalar) {
+                        Some(Scalar::Integer(number)) => number as f64,
+                        Some(Scalar::FloatingPoint(number)) => f64::from(number),
+                        Some(Scalar::String(text)) => text.trim().parse::<f64>().unwrap_or(90.0),
+                        Some(Scalar::Boolean(flag)) => f64::from(u8::from(flag)),
+                        _ => 90.0,
+                    };
+                    let timeout = if timeout.is_nan() { 90.0 } else { timeout };
+                    (
+                        model,
+                        domains("allowed_domains"),
+                        domains("excluded_domains"),
+                        timeout,
+                    )
+                }
+                _ => (String::new(), Vec::new(), Vec::new(), 90.0),
+            };
         let minutes = match field(section, "cache_ttl_minutes").and_then(scalar) {
             Some(Scalar::Integer(number)) => number as f64,
             Some(Scalar::FloatingPoint(number)) => f64::from(number),
@@ -88,7 +179,38 @@ impl WebConfig {
             cache_enabled,
             cache_ttl_secs: (minutes.clamp(1.0, 1440.0) * 60.0) as u64,
             cache_exempt_hosts,
+            keyless_fallback,
+            keyless_rescue,
+            provider_tiers,
+            use_gateway,
+            xai_model,
+            xai_allowed_domains,
+            xai_excluded_domains,
+            xai_timeout_secs,
         })
+    }
+
+    /// `web.provider_tier.<name>`: `free`, `paid`, else `auto` (anything else or unset).
+    pub fn provider_tier(&self, name: &str) -> &str {
+        match self
+            .provider_tiers
+            .get(&name.trim().to_lowercase())
+            .map(String::as_str)
+        {
+            Some("free") => "free",
+            Some("paid") => "paid",
+            _ => "auto",
+        }
+    }
+
+    /// `plugins/web/keyless_mcp.py::use_keyless`: `free` forces keyless, `paid` forces the
+    /// keyed path, `auto` is keyless only without a key while the keyless tier is enabled.
+    pub fn use_keyless(&self, name: &str, has_key: bool) -> bool {
+        match self.provider_tier(name) {
+            "free" => true,
+            "paid" => false,
+            _ => !has_key && self.keyless_fallback,
+        }
     }
 }
 
@@ -424,6 +546,37 @@ mod tests {
         assert_eq!(low.cache_ttl_secs, 60);
         let junk = WebConfig::parse("web:\n  cache_ttl_minutes: soon\n").unwrap();
         assert_eq!(junk.cache_ttl_secs, 20 * 60);
+    }
+
+    #[test]
+    fn reads_keyless_tiers_gateway_and_xai_settings() {
+        let config = WebConfig::parse(
+            "web:\n  keyless_fallback: false\n  keyless_rescue: false\n  use_gateway: true\n  provider_tier:\n    Exa: FREE\n    parallel: paid\n    keenable: bogus\n  xai:\n    model: grok-test\n    allowed_domains: [' a.com ', '', 7, b.com, c.com, d.com, e.com, f.com]\n    timeout: 12.5\n",
+        )
+        .unwrap();
+        assert!(!config.keyless_fallback);
+        assert!(!config.keyless_rescue);
+        assert!(config.use_gateway);
+        assert_eq!(config.provider_tier("exa"), "free");
+        assert_eq!(config.provider_tier("PARALLEL"), "paid");
+        assert_eq!(config.provider_tier("keenable"), "auto");
+        assert_eq!(config.provider_tier("unset"), "auto");
+        assert!(config.use_keyless("exa", true));
+        assert!(!config.use_keyless("parallel", false));
+        assert!(!config.use_keyless("keenable", false));
+        assert_eq!(config.xai_model, "grok-test");
+        assert_eq!(
+            config.xai_allowed_domains,
+            ["a.com", "b.com", "c.com", "d.com", "e.com"]
+        );
+        assert_eq!(config.xai_timeout_secs, 12.5);
+        let defaults = WebConfig::parse("web: {}\n").unwrap();
+        assert!(defaults.keyless_fallback && defaults.keyless_rescue);
+        assert!(!defaults.use_gateway);
+        assert_eq!(defaults.xai_timeout_secs, 90.0);
+        // auto + no key follows keyless_fallback; with a key it prefers the keyed path.
+        assert!(defaults.use_keyless("exa", false));
+        assert!(!defaults.use_keyless("exa", true));
     }
 
     #[test]

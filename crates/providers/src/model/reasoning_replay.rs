@@ -465,6 +465,15 @@ impl ThinkingReplay {
 /// (`anthropic_content_blocks`), kept only for signed thinking interleaved with `tool_use`.
 const ORDERED_KEY: &str = "anthropic_content_blocks";
 
+/// The stored Responses assistant message items (`codex_message_items`) of an imported turn.
+pub(super) fn message_items(reasoning: &[Value]) -> Option<&[Value]> {
+    carrier(reasoning)?
+        .get("codex_message_items")?
+        .as_array()
+        .filter(|items| !items.is_empty())
+        .map(Vec::as_slice)
+}
+
 /// `_sanitize_replay_block`: whitelist a stored block for request input; unknown types and
 /// blank text drop.
 pub(super) fn sanitize_replay_block(block: &Value) -> Option<Value> {

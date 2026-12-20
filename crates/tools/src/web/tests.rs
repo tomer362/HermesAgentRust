@@ -113,6 +113,8 @@ async fn mock() -> (String, Seen) {
 fn uncached() -> WebConfig {
     WebConfig {
         cache_enabled: false,
+        keyless_fallback: false,
+        keyless_rescue: false,
         ..WebConfig::default()
     }
 }

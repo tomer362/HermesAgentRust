@@ -192,10 +192,14 @@ impl<T: Send + Sync + 'static> IdempotencyCache<T> {
 
 /// Mirror `_make_request_fingerprint`: SHA-256 over the fingerprinted body fields.
 pub(super) fn request_fingerprint(body: &Value) -> String {
+    request_fingerprint_with_keys(body, &FINGERPRINT_KEYS)
+}
+
+/// `_make_request_fingerprint(body, keys=...)` for routes with their own key list.
+pub(super) fn request_fingerprint_with_keys(body: &Value, keys: &[&str]) -> String {
     let subset = Value::Array(
-        FINGERPRINT_KEYS
-            .iter()
-            .map(|key| body.get(key).cloned().unwrap_or(Value::Null))
+        keys.iter()
+            .map(|key| body.get(*key).cloned().unwrap_or(Value::Null))
             .collect(),
     );
     hex(&Sha256::digest(subset.to_string()))
