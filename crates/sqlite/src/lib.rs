@@ -41,7 +41,12 @@ pub use run_idempotency::{
     ACKNOWLEDGED_RETENTION_SECONDS, FindOrClose, Lookup, MAX_STATUS_GRANT_TTL_SECONDS,
     RETENTION_SECONDS, Reservation, RunRecord, SqliteRunStore,
 };
-pub use session_search::{SessionSearchHit, search_sessions};
+pub use session_search::{
+    AnchoredView, AnchoredWindow, BOUNDARY_END_REASONS, DEMOTED_SOURCES, HIDDEN_SOURCES,
+    MessageSearchHit, MessageSearchOptions, MessageState, MessageVisibility, SessionMessage,
+    SessionMeta, SessionReader, SessionSearchHit, any_term_query, or_relaxed_query,
+    sanitize_fts_query, search_sessions,
+};
 pub use store_health::{
     RecoveryInspection, fts_storage_compact, inspect_session_database, session_store_health,
 };

@@ -819,8 +819,8 @@ impl Workspace {
             Err(error) => return Err(error),
         }
         let staging = parent.open_dir_nofollow(STAGING)?;
-        let _lock = if existing.is_some() {
-            Some(lock_replacements(&staging)?)
+        let lock = if existing.is_some() {
+            Some(lock_replacements(&staging, cancel)?)
         } else {
             None
         };
@@ -875,6 +875,7 @@ impl Workspace {
             temp.hard_link("contents", &parent, name)?;
         }
         drop(temp);
+        drop(lock);
         if let Ok(modified) = parent
             .symlink_metadata(name)
             .and_then(|metadata| metadata.modified())
@@ -1075,7 +1076,7 @@ fn check_cancelled(cancel: &CancellationToken) -> io::Result<()> {
     }
 }
 
-fn lock_replacements(staging: &Dir) -> io::Result<fs::File> {
+fn lock_replacements(staging: &Dir, cancel: &CancellationToken) -> io::Result<fs::File> {
     let mut options = OpenOptions::new();
     options
         .read(true)
@@ -1087,14 +1088,45 @@ fn lock_replacements(staging: &Dir) -> io::Result<fs::File> {
         use cap_std::fs::OpenOptionsExt;
         options.mode(0o600).nonblock(true);
     }
-    let file = staging.open_with("replace-lock", &options)?;
+    let file = {
+        let mut attempts = 0;
+        loop {
+            match staging.open_with("replace-lock", &options) {
+                Ok(file) => break file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound && attempts < 100 => {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    };
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.nlink() != 1 {
         return Err(scope_error("expected an unlinked workspace write lock"));
     }
     let file = file.into_std();
-    file.try_lock()?;
-    Ok(file)
+    // A concurrent writer holds the lock while it stages and renames; wait for it so
+    // the loser re-checks its baseline and reports Stale instead of a transient
+    // WouldBlock. A forked child (for example a concurrent linter) can briefly retain
+    // an inherited descriptor too, so retry before giving up.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                check_cancelled(cancel)?;
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "timed out waiting for the workspace replacement lock",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
 }
 
 fn read_regular_bytes(file: impl Read, metadata: &Metadata, limit: u64) -> io::Result<Vec<u8>> {
@@ -1252,11 +1284,48 @@ mod tests {
             .iter()
             .filter(|result| matches!(result, Ok(WorkspaceWrite::Written { .. })))
             .count();
+        let stale = replaced
+            .iter()
+            .filter(|result| matches!(result, Ok(WorkspaceWrite::Stale(_))))
+            .count();
         assert_eq!(successes, 1);
+        assert!(
+            !replaced.iter().any(Result::is_err),
+            "{}",
+            replaced
+                .iter()
+                .map(|r| match r {
+                    Ok(WorkspaceWrite::Written { .. }) => "written".to_owned(),
+                    Ok(WorkspaceWrite::NeedsRead(_)) => "needs_read".to_owned(),
+                    Ok(WorkspaceWrite::Stale(_)) => "stale".to_owned(),
+                    Err(e) => format!("error: {e}"),
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert_eq!(stale, 1);
         assert!(matches!(
             fs::read(project.join(target)).unwrap().as_slice(),
             b"change one" | b"change two"
         ));
+    }
+
+    #[test]
+    fn replacement_lock_waits_for_a_concurrent_holder() {
+        let temporary = tempfile::tempdir().unwrap();
+        let project = temporary.path().join("project");
+        fs::create_dir_all(project.join(STAGING)).unwrap();
+        let root = Dir::open_ambient_dir(&project, ambient_authority()).unwrap();
+        let staging = root.open_dir_nofollow(STAGING).unwrap();
+        let cancel = CancellationToken::new();
+        let held = lock_replacements(&staging, &cancel).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            drop(held);
+        });
+        let second = lock_replacements(&staging, &cancel).unwrap();
+        release.join().unwrap();
+        drop(second);
     }
 
     fn stale_fixture() -> (tempfile::TempDir, Workspace, PathBuf) {
