@@ -55,7 +55,27 @@ fn write_profile(config: &Value) -> TempDir {
 fn base_ambient() -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     for key in [
-        "PATH", "HOME", "USER", "TMPDIR", "LANG", "LC_ALL", "SHELL", "TERM",
+        "PATH",
+        "HOME",
+        "USER",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "SHELL",
+        "TERM",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+        "OS",
+        "SYSTEMDRIVE",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
     ] {
         if let Ok(value) = std::env::var(key) {
             env.insert(key.to_owned(), value);
