@@ -41,7 +41,7 @@ fn daemon(root: &Path, fixture: Option<&str>, now: &str, extra: &[&str]) -> Outp
         "--interval-seconds",
         "60",
     ];
-    if !extra.iter().any(|arg| *arg == "--max-iterations") {
+    if !extra.contains(&"--max-iterations") {
         args.push("--max-iterations");
         args.push("1");
     }

@@ -655,6 +655,7 @@ impl Disposition {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn deliver_content(
     ctx: &Ctx,
     job_id: &str,
@@ -1691,6 +1692,7 @@ fn spawn_claim_watcher(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_job(
     ctx: &Ctx,
     id: &str,
@@ -1717,10 +1719,9 @@ async fn execute_job(
             cancel,
         )
         .await;
-        if cancel.is_cancelled() || shutdown.is_cancelled() {
-            if !ok && output.contains("cancelled") {
-                return Verdict::Cancelled;
-            }
+        if (cancel.is_cancelled() || shutdown.is_cancelled()) && !ok && output.contains("cancelled")
+        {
+            return Verdict::Cancelled;
         }
         if !ok {
             let name = id;
@@ -1756,10 +1757,10 @@ async fn execute_job(
             cancel,
         )
         .await;
-        if cancel.is_cancelled() || shutdown.is_cancelled() {
-            if output.contains("cancelled") || cancel.is_cancelled() {
-                return Verdict::Cancelled;
-            }
+        if (cancel.is_cancelled() || shutdown.is_cancelled())
+            && (output.contains("cancelled") || cancel.is_cancelled())
+        {
+            return Verdict::Cancelled;
         }
         if ok && !cron_script::parse_wake_gate(&output) {
             return Verdict::Success {
@@ -1851,6 +1852,7 @@ async fn execute_job(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_run(
     ctx: &Ctx,
     id: &str,

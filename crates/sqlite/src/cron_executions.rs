@@ -126,6 +126,7 @@ impl CronExecutions {
     }
 
     /// Persist a claimed attempt before executor/provider dispatch.
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         &self,
         job_id: &str,
@@ -193,6 +194,7 @@ impl CronExecutions {
     }
 
     /// Record the attempt's terminal state once. Terminal rows are immutable.
+    #[allow(clippy::too_many_arguments)]
     pub fn finish(
         &self,
         id: &str,
@@ -236,6 +238,7 @@ impl CronExecutions {
     }
 
     /// Book a skipped occurrence (`missed xN`). Never started, so no owner fence applies.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_missed(
         &self,
         job_id: &str,
@@ -297,7 +300,7 @@ impl CronExecutions {
         limit: u32,
     ) -> Result<Vec<CronExecution>, AdapterError> {
         let connection = open_conn(&self.root)?;
-        let limit = i64::from(limit.max(1).min(500));
+        let limit = i64::from(limit.clamp(1, 500));
         let mut out = Vec::new();
         if let Some(job_id) = job_id {
             let mut statement = connection.prepare(&format!(
