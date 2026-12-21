@@ -19,7 +19,8 @@
 //!
 //! Bounded gaps (also recorded in the parity ledger): remote backends / file-RPC transport,
 //! stale-imported-module warnings, interrupted-cell signalling, runner-side >1 MB stdout spill,
-//! the gateway-lifecycle AST guard, Python on Windows details, and full env-passthrough
+//! the gateway-lifecycle AST guard, Windows parent-process watchdog / process-tree teardown,
+//! and full env-passthrough
 //! scope resolution are not ported here.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -430,6 +431,35 @@ const HERMES_CHILD_ALLOWED: &[&str] = &[
     "HERMES_DELEGATED_CHILD_CONTEXT",
 ];
 
+/// Windows-only names the CRT and Winsock need before a child can even call
+/// `socket.socket()` (`WinError 10106` when `SystemRoot`/`mswsock.dll` lookup is lost) or
+/// start `cmd.exe` / resolve its own profile paths. The secret-substring block still runs
+/// first so credential-shaped names can never ride the allowlist.
+const WINDOWS_ESSENTIAL_ENV_VARS: &[&str] = &[
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "OS",
+    "PROCESSOR_ARCHITECTURE",
+    "NUMBER_OF_PROCESSORS",
+    "PUBLIC",
+    "ALLUSERSPROFILE",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "USERPROFILE",
+    "USERDOMAIN",
+    "USERNAME",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "COMPUTERNAME",
+];
+
 /// Upstream `is_secret_env_name`: credential-shaped names blocked regardless of allowlists.
 pub fn is_secret_env_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
@@ -439,9 +469,17 @@ pub fn is_secret_env_name(name: &str) -> bool {
 }
 
 /// Upstream `_scrub_child_env` subset: passthrough is not ported, so every non-safe name is
-/// dropped; safe prefixes and the exact operational `HERMES_*` names pass after the secret
-/// substring block. `TZ` passes for the child timezone.
+/// dropped; safe prefixes, the exact operational `HERMES_*` names and (on Windows) the OS
+/// essential names pass after the secret substring block. `TZ` passes for the child timezone.
 pub fn scrub_child_env<I>(source: I) -> BTreeMap<String, String>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    scrub_child_env_for(source, cfg!(windows))
+}
+
+/// Platform-parameterised scrub used by tests to pin Windows behaviour on every host.
+pub(crate) fn scrub_child_env_for<I>(source: I, is_windows: bool) -> BTreeMap<String, String>
 where
     I: IntoIterator<Item = (String, String)>,
 {
@@ -450,13 +488,20 @@ where
         if is_secret_env_name(&name) {
             continue;
         }
-        let safe = SAFE_ENV_PREFIXES
+        // Windows environment names are case-insensitive and commonly mixed-case in the
+        // block (`SystemRoot`, `Path`, `ComSpec`); compare upper-cased and store the canonical
+        // uppercase spelling so our own later inserts cannot create duplicate names differing
+        // only by case. POSIX names stay case-sensitive as upstream does.
+        let upper = name.to_ascii_uppercase();
+        let safe_prefix = SAFE_ENV_PREFIXES
             .iter()
-            .any(|prefix| name.starts_with(prefix))
-            || HERMES_CHILD_ALLOWED.contains(&name.as_str())
-            || name == "TZ";
-        if safe {
-            scrubbed.insert(name, value);
+            .any(|prefix| name.starts_with(prefix) || (is_windows && upper.starts_with(prefix)));
+        let hermes_allowed = HERMES_CHILD_ALLOWED.contains(&name.as_str())
+            || (is_windows && HERMES_CHILD_ALLOWED.contains(&upper.as_str()));
+        let windows_essential = is_windows && WINDOWS_ESSENTIAL_ENV_VARS.contains(&upper.as_str());
+        let tz = name == "TZ" || (is_windows && upper == "TZ");
+        if safe_prefix || hermes_allowed || windows_essential || tz {
+            scrubbed.insert(if is_windows { upper } else { name }, value);
         }
     }
     scrubbed
@@ -1620,6 +1665,64 @@ mod tests {
         );
         assert_eq!(scrubbed.get("PATH").map(String::as_str), Some("/usr/bin"));
         assert_eq!(scrubbed.get("TZ").map(String::as_str), Some("UTC"));
+    }
+
+    #[test]
+    fn windows_essential_env_survives_scrubbing_without_leaking_credentials() {
+        let source = [
+            ("SystemRoot", r"C:\Windows"),
+            ("Path", r"C:\Windows\System32;C:\Python"),
+            ("ComSpec", r"C:\Windows\System32\cmd.exe"),
+            ("USERPROFILE", r"C:\Users\runner"),
+            ("APPDATA", r"C:\Users\runner\AppData\Roaming"),
+            ("LOCALAPPDATA", r"C:\Users\runner\AppData\Local"),
+            ("PROGRAMFILES(X86)", r"C:\Program Files (x86)"),
+            ("TEMP", r"C:\Users\runner\AppData\Local\Temp"),
+            ("OPENAI_API_KEY", "secret"),
+            ("SYSTEMROOT_KEY", "secret"),
+            ("USERPROFILE_TOKEN", "secret"),
+            ("HERMES_BASE_URL", "dropped"),
+            ("hermes_profile", "kept"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value.to_owned()));
+        let scrubbed = scrub_child_env_for(source, true);
+        assert_eq!(
+            scrubbed.get("SYSTEMROOT").map(String::as_str),
+            Some(r"C:\Windows")
+        );
+        assert_eq!(
+            scrubbed.get("PATH").map(String::as_str),
+            Some(r"C:\Windows\System32;C:\Python")
+        );
+        assert_eq!(
+            scrubbed.get("COMSPEC").map(String::as_str),
+            Some(r"C:\Windows\System32\cmd.exe")
+        );
+        assert!(scrubbed.contains_key("USERPROFILE"));
+        assert!(scrubbed.contains_key("APPDATA"));
+        assert!(scrubbed.contains_key("LOCALAPPDATA"));
+        assert!(scrubbed.contains_key("PROGRAMFILES(X86)"));
+        assert!(scrubbed.contains_key("TEMP"));
+        assert_eq!(
+            scrubbed.get("HERMES_PROFILE").map(String::as_str),
+            Some("kept")
+        );
+        for blocked in [
+            "OPENAI_API_KEY",
+            "SYSTEMROOT_KEY",
+            "USERPROFILE_TOKEN",
+            "HERMES_BASE_URL",
+        ] {
+            assert!(!scrubbed.contains_key(blocked), "{blocked}");
+        }
+        // POSIX must not inherit Windows-only essentials it never had before.
+        let unix_source = [("SystemRoot", r"C:\Windows"), ("Path", "/usr/bin")]
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value.to_owned()));
+        let unix = scrub_child_env_for(unix_source, false);
+        assert!(!unix.contains_key("SystemRoot"));
+        assert!(!unix.contains_key("Path"));
     }
 
     #[test]
