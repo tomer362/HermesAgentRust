@@ -844,6 +844,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "hermes-rpc"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "futures-util",
+ "hermes-config",
+ "hermes-contracts",
+ "hermes-providers",
+ "hermes-runtime",
+ "hermes-sqlite",
+ "hermes-tools",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "hermes-runtime"
 version = "0.1.0"
 dependencies = [
