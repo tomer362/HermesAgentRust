@@ -899,6 +899,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "tokio-util",
  "uuid",
 ]
 
@@ -1032,6 +1033,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "flate2",
+ "futures-util",
  "globset",
  "hermes-config",
  "hermes-contracts",

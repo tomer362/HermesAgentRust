@@ -9,6 +9,7 @@
 
 pub mod backend;
 pub mod capture;
+pub mod code;
 pub mod docker;
 pub mod local;
 #[cfg(unix)]
@@ -20,6 +21,11 @@ pub use backend::{
     Signal, Spawned, check_requirements, resolve, resolve_docker,
 };
 pub use capture::strip_ansi;
+pub use code::{
+    CellOutcome, CellStatus, CodeExecutionBackend, CodeRequest, KernelMetadata, LocalPythonBackend,
+    MAX_STDERR_BYTES, MAX_STDOUT_BYTES, SANDBOX_ALLOWED_TOOLS, ToolBridge, ToolError,
+    generate_hermes_tools_module, is_secret_env_name, scrub_child_env,
+};
 pub use docker::{
     DEFAULT_IMAGE, DEFAULT_SHM_SIZE, DockerBackend, DockerConfig, docker_runtime_name,
     docker_runtime_start_hint, find_docker, reap_orphan_containers, reuse_environment_fingerprint,

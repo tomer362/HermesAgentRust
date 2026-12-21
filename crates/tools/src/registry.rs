@@ -14,6 +14,7 @@ use crate::clarify::{self, Clarify};
 use crate::cronjob_manage;
 use crate::delegate_task;
 use crate::dispatcher::Tool;
+use crate::execute_code::{self, ExecuteCode};
 use crate::lsp::LspService;
 use crate::lsp_diagnostics;
 use crate::memory_tool::MemoryStore;
@@ -33,6 +34,7 @@ impl Toolset {
     pub const CLARIFY: Self = Self("clarify");
     pub const FILE: Self = Self("file");
     pub const TERMINAL: Self = Self("terminal");
+    pub const CODE_EXECUTION: Self = Self("code_execution");
     pub const MEMORY: Self = Self("memory");
     pub const WEB: Self = Self("web");
     pub const SESSION_SEARCH: Self = Self("session_search");
@@ -56,6 +58,7 @@ pub const TOOLSETS: &[Toolset] = &[
     Toolset::CLARIFY,
     Toolset::FILE,
     Toolset::TERMINAL,
+    Toolset::CODE_EXECUTION,
     Toolset::MEMORY,
     Toolset::WEB,
     Toolset::SESSION_SEARCH,
@@ -343,6 +346,18 @@ pub static ALL: &[ToolEntry] = &[
         },
     ),
     entry(
+        execute_code::TOOL,
+        Some(Toolset::CODE_EXECUTION),
+        EffectClass::External,
+        has_workspace,
+        |env| {
+            Tool::ExecuteCode(ExecuteCode::new(
+                env.profile.clone(),
+                env.workspace().root_path().to_owned(),
+            ))
+        },
+    ),
+    entry(
         delegate_task::TOOL,
         Some(Toolset::DELEGATION),
         EffectClass::External,
@@ -361,6 +376,12 @@ pub fn resolve(fixture_echo: bool, toolsets: &[Toolset], env: &mut BuildEnv) -> 
         };
         if selected && (entry.check)(env) {
             tools.push((entry.build)(env));
+        }
+    }
+    let enabled: Vec<String> = tools.iter().map(|tool| tool.name().to_owned()).collect();
+    for tool in &mut tools {
+        if let Tool::ExecuteCode(execute) = tool {
+            execute.set_enabled_tools(enabled.iter().cloned());
         }
     }
     tools
