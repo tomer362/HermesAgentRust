@@ -1492,7 +1492,11 @@ async fn run() -> Result<()> {
             } else {
                 toolsets
             };
-            let mut tools = Tools::new(
+            let fixture_model = fixture
+                .as_ref()
+                .map(|path| FixtureModel::open(path))
+                .transpose()?;
+            let tools = Tools::new(
                 fixture.is_some() || fixture_tools,
                 &toolsets,
                 workspace,
@@ -1502,6 +1506,88 @@ async fn run() -> Result<()> {
             let id = resume.unwrap_or_else(SessionId::new_interactive);
             let profile_config = ModelConfig::parse(&profiles::read_config(&root)?)
                 .context("read selected profile model settings")?;
+            let mut compaction = Some(compaction::policy(&profile_config));
+            if let Some(policy) = compaction.as_mut() {
+                policy.archive_root = Some(root.clone());
+            }
+            let (host_model, host_provider, host_base_url, host_mode, host_api_key) = if fixture
+                .is_some()
+            {
+                let base_url = profile_config.base_url.clone().unwrap_or_default();
+                let mode = ApiMode::resolve(None, profile_config.api_mode.as_deref(), &base_url)
+                    .unwrap_or(ApiMode::ChatCompletions);
+                (
+                    profile_config
+                        .model
+                        .clone()
+                        .unwrap_or_else(|| "fixture".to_owned()),
+                    profile_config
+                        .provider
+                        .clone()
+                        .filter(|name| !name.eq_ignore_ascii_case("auto")),
+                    base_url,
+                    mode,
+                    None,
+                )
+            } else {
+                let explicit_config = ModelConfig::default();
+                let config = if model.is_some() && base_url.is_some() {
+                    &explicit_config
+                } else {
+                    &profile_config
+                };
+                let api_mode_arg = api_mode.map(ApiMode::from);
+                let custom = providers::main_route(config, base_url.as_deref(), api_mode_arg);
+                let base_url = base_url
+                    .clone()
+                    .or_else(|| custom.as_ref().map(|route| route.base_url.clone()))
+                    .or_else(|| config.base_url.clone())
+                    .unwrap_or_default();
+                let model_name = model
+                    .clone()
+                    .or_else(|| config.model.clone())
+                    .or_else(|| custom.as_ref().and_then(|route| route.model.clone()))
+                    .unwrap_or_default();
+                let mode = match &custom {
+                    Some(route) => route.mode,
+                    None => ApiMode::resolve(api_mode_arg, config.api_mode.as_deref(), &base_url)
+                        .unwrap_or(ApiMode::ChatCompletions),
+                };
+                let provider = custom
+                    .as_ref()
+                    .map(|route| route.provider.clone())
+                    .or_else(|| {
+                        config
+                            .provider
+                            .clone()
+                            .filter(|name| !name.eq_ignore_ascii_case("auto"))
+                    });
+                let api_key = custom
+                    .as_ref()
+                    .map(|route| route.key.clone())
+                    .filter(|key| !key.is_empty());
+                (model_name, provider, base_url, mode, api_key)
+            };
+            let host = std::sync::Arc::new(hermes_tools::delegation::DelegationHost::new(
+                hermes_tools::delegation::DelegationHostOptions {
+                    profile: root.clone(),
+                    workspace_root: tools.workspace_root().map(PathBuf::from),
+                    workspace_state: profiles.state_root().to_path_buf(),
+                    toolsets: tools.selected_toolsets(),
+                    depth: 0,
+                    parent_session_id: Some(id.to_string()),
+                    parent_model: host_model,
+                    parent_provider: host_provider,
+                    parent_base_url: host_base_url,
+                    parent_mode: host_mode,
+                    parent_api_key: host_api_key,
+                    fixture: fixture_model
+                        .as_ref()
+                        .and_then(FixtureModel::delegation_schedule),
+                    compaction: compaction.clone(),
+                },
+            ));
+            let mut tools = tools.with_delegation_host(host);
             let prompt_identity = if fixture.is_some() {
                 PromptIdentity::new(None, None, "cli")
             } else {
@@ -1551,14 +1637,10 @@ async fn run() -> Result<()> {
                 .unwrap_or(32);
             let cache_ttl = profile_config.cache_ttl;
             let route_ttl_ceilings = profile_config.route_ttl_ceilings.clone();
-            let mut compaction = Some(compaction::policy(&profile_config));
-            if let Some(policy) = compaction.as_mut() {
-                policy.archive_root = Some(root.clone());
-            }
             let mut provider_name: Option<String> = None;
             let mut review_main: Option<background_review::MainRoute> = None;
-            let mut model = match fixture {
-                Some(path) => ChatModel::Fixture(FixtureModel::open(&path)?),
+            let mut model = match fixture_model {
+                Some(model) => ChatModel::Fixture(model),
                 None => {
                     let explicit_config = ModelConfig::default();
                     let config = if model.is_some() && base_url.is_some() {
@@ -1610,7 +1692,9 @@ async fn run() -> Result<()> {
                         cache_ttl,
                         route_ttl_ceilings: &route_ttl_ceilings,
                         reasoning: profile_config.reasoning_for_model(&main_model_name),
-                    })?;
+                    })?
+                    .with_default_headers(&config.default_headers)?
+                    .with_session_scope(Some(id.as_str()));
                     let built = match &custom {
                         Some(route) => providers::finish(built, route)?,
                         None => built,
@@ -1630,6 +1714,8 @@ async fn run() -> Result<()> {
                         route_ttl_ceilings: route_ttl_ceilings.clone(),
                         reasoning: profile_config.reasoning_for_model(&main_model_name),
                         custom: custom.map(std::sync::Arc::new),
+                        default_headers: config.default_headers.clone(),
+                        session_scope: Some(id.as_str().to_owned()),
                     });
                     auxiliary::apply_for(
                         &root,

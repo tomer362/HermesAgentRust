@@ -3,17 +3,26 @@
 
 use crate::registry::ProviderProfile;
 
+mod actual;
 mod ai_gateway;
 mod alibaba;
 mod alibaba_cn;
+mod alibaba_coding_plan;
+mod alibaba_coding_plan_cn;
+mod alibaba_token_plan;
+mod alibaba_token_plan_cn;
 mod anthropic;
 mod arcee;
+mod commandcode;
+mod commandcode_anthropic;
 mod deepinfra;
 mod deepseek;
 mod fireworks;
 mod gmi;
 mod huggingface;
 mod kilocode;
+mod kimi_coding;
+mod kimi_coding_cn;
 mod lmstudio;
 mod meta_ai;
 mod minimax;
@@ -31,6 +40,7 @@ mod openrouter;
 mod qwen_oauth;
 mod router;
 mod stepfun;
+mod tencent_tokenhub;
 mod upstage;
 mod xai;
 mod xiaomi;
@@ -48,6 +58,10 @@ pub static ALL: &[&ProviderProfile] = &[
     &ollama_cloud::PROFILE,
     &alibaba::PROFILE,
     &alibaba_cn::PROFILE,
+    &alibaba_coding_plan::PROFILE,
+    &alibaba_coding_plan_cn::PROFILE,
+    &alibaba_token_plan::PROFILE,
+    &alibaba_token_plan_cn::PROFILE,
     &zai::PROFILE,
     &minimax::PROFILE,
     &minimax_cn::PROFILE,
@@ -69,4 +83,10 @@ pub static ALL: &[&ProviderProfile] = &[
     &lmstudio::PROFILE,
     &meta_ai::PROFILE,
     &router::PROFILE,
+    &actual::PROFILE,
+    &commandcode::PROFILE,
+    &commandcode_anthropic::PROFILE,
+    &kimi_coding::PROFILE,
+    &kimi_coding_cn::PROFILE,
+    &tencent_tokenhub::PROFILE,
 ];

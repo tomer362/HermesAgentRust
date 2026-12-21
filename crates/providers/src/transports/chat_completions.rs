@@ -12,16 +12,26 @@ impl Transport for ChatCompletions {
     }
 
     fn build(&self, args: Build<'_>) -> Result<ChatModel> {
-        Ok(ChatModel::Completions(
-            Completions::with_system_prompt(
-                args.base_url,
-                args.model,
-                args.stream,
-                args.definitions,
-                args.system_prompt,
-            )?
-            .with_reasoning(args.reasoning),
-        ))
+        let normalized = crate::request_policy::resolve_profile_name(args.provider, args.base_url)
+            .as_deref()
+            == Some("lmstudio");
+        let normalized_url =
+            normalized.then(|| crate::registry::normalize_lmstudio_base_url(args.base_url));
+        let base_url = normalized_url.as_deref().unwrap_or(args.base_url);
+        let mut inner = Completions::with_system_prompt(
+            base_url,
+            args.model,
+            args.stream,
+            args.definitions,
+            args.system_prompt,
+        )?
+        .with_reasoning(args.reasoning)
+        .with_provider(args.provider.map(str::to_owned));
+        let headers = crate::request_policy::default_headers(args.provider, base_url);
+        if !headers.is_empty() {
+            inner = inner.with_extra_headers(&headers)?;
+        }
+        Ok(ChatModel::Completions(inner))
     }
 
     fn plain(

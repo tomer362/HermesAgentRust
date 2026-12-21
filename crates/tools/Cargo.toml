@@ -24,6 +24,7 @@ rusqlite.workspace = true
 hermes-contracts.workspace = true
 hermes-config.workspace = true
 hermes-exec.workspace = true
+hermes-providers.workspace = true
 hermes-runtime.workspace = true
 hermes-sqlite.workspace = true
 serde.workspace = true
