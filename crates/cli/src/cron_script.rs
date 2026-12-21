@@ -178,7 +178,12 @@ fn script_command(path: &Path, interpreter: Option<&str>) -> std::result::Result
         .to_ascii_lowercase();
     let mut command = if matches!(ext.as_str(), "sh" | "bash") {
         let mut command = Command::new("bash");
-        command.arg(path);
+        let script_arg = if cfg!(windows) {
+            path.to_string_lossy().replace('\\', "/")
+        } else {
+            path.to_string_lossy().into_owned()
+        };
+        command.arg(script_arg);
         command
     } else if let Some(interpreter) = interpreter.filter(|value| !value.trim().is_empty()) {
         let python = validate_python_interpreter(interpreter)?;
