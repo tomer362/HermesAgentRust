@@ -87,6 +87,37 @@ pub fn cron_run_history(
             records.push(row?);
         }
     }
+    // Scheduler execution-ledger rows not represented by claims/outcomes (missed bookings and
+    // unknown/failed terminal attempts) are joined in so `cron runs` shows skipped slots.
+    let executions_db = root.join("cron").join("executions.db");
+    if executions_db.is_file() {
+        let exec_connection = crate::connect_existing(&executions_db)?;
+        let has_executions = exec_connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='executions')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if has_executions {
+            let mut statement = exec_connection.prepare(
+                "SELECT job_id, COALESCE(scheduled_instant, claimed_at), status, error, \
+                        CAST(strftime('%s', claimed_at) AS INTEGER) \
+                 FROM executions WHERE status IN ('missed','unknown') \
+                 ORDER BY claimed_at DESC",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok(CronRunRecord {
+                    job_id: row.get(0)?,
+                    occurrence: row.get(1)?,
+                    status: row.get(2)?,
+                    claimed_at: row.get(4)?,
+                    reason: row.get(3)?,
+                })
+            })?;
+            for row in rows {
+                records.push(row?);
+            }
+        }
+    }
     if let Some(filter) = job_filter
         .map(str::trim)
         .filter(|filter| !filter.is_empty())

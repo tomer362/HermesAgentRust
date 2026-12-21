@@ -1,9 +1,11 @@
-//! Bounded stdio MCP client: newline-delimited JSON-RPC 2.0 framing, request/response matching,
-//! connect/initialize, paginated `tools/list`, `tools/call`, timeouts and safe child env.
+//! Bounded MCP client: stdio (newline-delimited JSON-RPC 2.0) plus Streamable HTTP and legacy
+//! HTTP+SSE remote transports, request/response matching, connect/initialize, paginated
+//! `tools/list`, `tools/call`, timeouts, OAuth bearer refresh, reconnect/retry controls and a
+//! safe child env.
 //!
 //! Ports the core transport/discovery contract of upstream `tools/mcp/{client,transport,
-//! config,handlers}.py` without the Python `mcp` SDK; HTTP/SSE, OAuth, sampling/elicitation and
-//! long-lived background reconnects stay out of this bounded core.
+//! config,handlers}.py` without the Python `mcp` SDK; sampling/elicitation, interactive OAuth
+//! login and long-lived background multi-server supervision stay out of this bounded core.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -17,8 +19,9 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio::task::JoinHandle;
 
-use super::config::ServerConfig;
+use super::config::{LifecycleConfig, ServerConfig};
 use super::content::{CallToolResult, sanitize_error, tool_error_json};
+use super::transport::{HttpTransport, RemoteTransport, is_streamable_http_rejection};
 
 pub const PROTOCOL_VERSION: &str = "2025-03-26";
 pub const MAX_LIST_PAGES: usize = 50;
@@ -104,6 +107,25 @@ impl std::fmt::Display for McpError {
 impl std::error::Error for McpError {}
 
 impl McpError {
+    /// Permanent errors (config/URL/non-MCP/auth rejection) are not retried by the reconnect
+    /// budget; transport/timeout/closed errors are transient.
+    pub fn is_permanent(&self) -> bool {
+        match self {
+            Self::Config(_) => true,
+            Self::Rpc { code, .. } => *code != -32603,
+            Self::Protocol(_) => true,
+            Self::Transport(_) | Self::Timeout { .. } | Self::Closed(_) => false,
+        }
+    }
+
+    pub fn is_auth_error(&self) -> bool {
+        let message = self.to_string().to_ascii_lowercase();
+        message.contains("credentials rejected")
+            || message.contains("authentication failed")
+            || message.contains("http 401")
+            || message.contains("http 403")
+    }
+
     pub fn is_timeout(&self) -> bool {
         matches!(self, Self::Timeout { .. })
     }
@@ -350,7 +372,7 @@ async fn read_frame<R: AsyncBufRead + Unpin>(
     }
 }
 
-fn rpc_error_from(error: &Value) -> McpError {
+pub(super) fn rpc_error_from(error: &Value) -> McpError {
     let code = error.get("code").and_then(Value::as_i64).unwrap_or(-32603);
     let message = error
         .get("message")
@@ -386,15 +408,17 @@ fn fail_pending(pending: &PendingMap, closed: &Mutex<Option<McpError>>, error: M
 
 pub struct McpClient {
     server_name: String,
+    config: ServerConfig,
     connect_timeout: Duration,
     tool_timeout: Duration,
-    stdin: Arc<AsyncMutex<ChildStdin>>,
+    stdin: Option<Arc<AsyncMutex<ChildStdin>>>,
     child: Option<Child>,
     reader_task: Option<JoinHandle<()>>,
     stderr_task: Option<JoinHandle<()>>,
     pending: Arc<PendingMap>,
     closed: Arc<Mutex<Option<McpError>>>,
     stderr_tail: Arc<Mutex<Vec<u8>>>,
+    remote: Option<RemoteTransport>,
     next_id: AtomicU64,
     initialize_result: Option<InitializeResult>,
 }
@@ -404,8 +428,47 @@ impl std::fmt::Debug for McpClient {
         formatter
             .debug_struct("McpClient")
             .field("server_name", &self.server_name)
+            .field(
+                "transport",
+                &if self.remote.is_some() {
+                    "http/sse"
+                } else {
+                    "stdio"
+                },
+            )
             .field("initialized", &self.initialize_result.is_some())
             .finish()
+    }
+}
+
+/// Exponential reconnect policy ported from upstream `tools/mcp/client.py` /
+/// `tools/mcp/common.py` (initial retries 3, reconnect retries 5, backoff 1s doubling to 60s).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReconnectPolicy {
+    pub max_initial_retries: u32,
+    pub max_reconnect_retries: u32,
+    pub base_backoff: Duration,
+    pub max_backoff: Duration,
+    pub parked_retry_interval: Duration,
+}
+
+impl ReconnectPolicy {
+    pub fn from_lifecycle(lifecycle: &LifecycleConfig) -> Self {
+        Self {
+            max_initial_retries: lifecycle.max_initial_connect_retries,
+            max_reconnect_retries: lifecycle.max_reconnect_retries,
+            base_backoff: lifecycle.reconnect_backoff_base,
+            max_backoff: lifecycle.reconnect_backoff_max,
+            parked_retry_interval: lifecycle.parked_retry_interval,
+        }
+    }
+
+    /// Delay before retry number `attempt` (zero-based), capped at `max_backoff`.
+    pub fn delay(&self, attempt: u32) -> Duration {
+        let base = self.base_backoff.as_secs_f64();
+        let factor = 2.0_f64.powi(attempt.min(30) as i32);
+        let seconds = (base * factor).min(self.max_backoff.as_secs_f64()).max(0.0);
+        Duration::from_secs_f64(seconds)
     }
 }
 
@@ -420,29 +483,156 @@ impl McpClient {
                 "MCP server '{server_name}' is disabled"
             )));
         }
-        if config.url.is_some() {
-            return Err(McpError::Config(format!(
-                "MCP server '{server_name}': HTTP/SSE transports are not supported by the stdio MCP client core"
-            )));
-        }
-        let command = config
-            .command
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                McpError::Config(format!(
-                    "MCP server '{server_name}': missing 'command' for a stdio server"
-                ))
+        if let Some(_url) = config.url.as_deref() {
+            let transport = config.http_transport().map_err(|message| {
+                McpError::Config(format!("MCP server '{server_name}': {message}"))
             })?;
-        let mut client = Self::spawn(&server_name, command, config)?;
-        match client.initialize().await {
-            Ok(_) => Ok(client),
-            Err(error) => {
-                client.shutdown().await;
-                Err(error)
+            if transport == HttpTransport::Sse {
+                let remote =
+                    RemoteTransport::connect_sse(&server_name, config, config.connect_timeout)
+                        .await?;
+                let mut client = Self::from_remote(&server_name, config, remote);
+                return match client.initialize().await {
+                    Ok(_) => Ok(client),
+                    Err(error) => {
+                        client.shutdown().await;
+                        Err(error)
+                    }
+                };
+            }
+            let primary: Result<McpClient, McpError> =
+                match RemoteTransport::connect_streamable_http(&server_name, config).await {
+                    Ok(remote) => {
+                        let mut client = Self::from_remote(&server_name, config, remote);
+                        match client.initialize().await {
+                            Ok(_) => return Ok(client),
+                            Err(error) => {
+                                client.shutdown().await;
+                                Err(error)
+                            }
+                        }
+                    }
+                    Err(error) => Err(error),
+                };
+            // Initial Streamable HTTP rejection of an SSE-only endpoint: retry over SSE (upstream
+            // `_run_http` fallback). Never with strict_redirect_headers (SSE cannot enforce it),
+            // never for timeouts/auth/non-MCP content errors.
+            let Err(http_error) = primary else {
+                unreachable!("success returned above")
+            };
+            if config.strict_redirect_headers || !is_streamable_http_rejection(&http_error) {
+                return Err(http_error);
+            }
+            match RemoteTransport::connect_sse(&server_name, config, config.connect_timeout).await {
+                Ok(remote) => {
+                    let mut client = Self::from_remote(&server_name, config, remote);
+                    match client.initialize().await {
+                        Ok(_) => Ok(client),
+                        Err(sse_error) => {
+                            client.shutdown().await;
+                            Err(McpError::Transport(format!(
+                                "MCP server '{server_name}': both Streamable HTTP and SSE transports failed (Streamable HTTP: {http_error}; SSE: {sse_error}). Check the URL points at an MCP endpoint, or pin `transport: sse` if the server is SSE-only."
+                            )))
+                        }
+                    }
+                }
+                Err(sse_error) => Err(McpError::Transport(format!(
+                    "MCP server '{server_name}': both Streamable HTTP and SSE transports failed (Streamable HTTP: {http_error}; SSE: {sse_error}). Check the URL points at an MCP endpoint, or pin `transport: sse` if the server is SSE-only."
+                ))),
+            }
+        } else {
+            let command = config
+                .command
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    McpError::Config(format!(
+                        "MCP server '{server_name}': missing 'command' for a stdio server"
+                    ))
+                })?;
+            let mut client = Self::spawn(&server_name, command, config)?;
+            match client.initialize().await {
+                Ok(_) => Ok(client),
+                Err(error) => {
+                    client.shutdown().await;
+                    Err(error)
+                }
             }
         }
+    }
+
+    /// Connect with bounded initial retries/backoff for transient failures (permanent config,
+    /// URL and auth errors fail immediately).
+    pub async fn connect_with_retry(
+        server_name: impl Into<String>,
+        config: &ServerConfig,
+    ) -> Result<Self, McpError> {
+        let server_name = server_name.into();
+        let policy = ReconnectPolicy::from_lifecycle(&config.lifecycle);
+        let mut attempt = 0u32;
+        loop {
+            match Self::connect(server_name.clone(), config).await {
+                Ok(client) => return Ok(client),
+                Err(error) if !error.is_permanent() && attempt < policy.max_initial_retries => {
+                    let delay = policy.delay(attempt);
+                    attempt += 1;
+                    tokio::time::sleep(delay).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn from_remote(server_name: &str, config: &ServerConfig, remote: RemoteTransport) -> Self {
+        Self {
+            server_name: server_name.to_owned(),
+            config: config.clone(),
+            connect_timeout: config.connect_timeout,
+            tool_timeout: config.tool_timeout,
+            stdin: None,
+            child: None,
+            reader_task: None,
+            stderr_task: None,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            closed: Arc::new(Mutex::new(None)),
+            stderr_tail: Arc::new(Mutex::new(Vec::new())),
+            remote: Some(remote),
+            next_id: AtomicU64::new(1),
+            initialize_result: None,
+        }
+    }
+
+    /// Rebuild the transport (respawn stdio or reconnect HTTP/SSE) and re-run `initialize`.
+    pub async fn reconnect(&mut self) -> Result<InitializeResult, McpError> {
+        self.shutdown().await;
+        let fresh = Self::connect(self.server_name.clone(), &self.config).await?;
+        let initialized = fresh.initialize_result.clone().unwrap_or(InitializeResult {
+            protocol_version: PROTOCOL_VERSION.to_owned(),
+            capabilities: None,
+            server_info: None,
+        });
+        let mut old = std::mem::replace(self, fresh);
+        old.shutdown().await;
+        Ok(initialized)
+    }
+
+    pub fn is_closed(&self) -> bool {
+        if let Some(remote) = &self.remote {
+            return remote.is_closed();
+        }
+        self.closed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    pub fn config(&self) -> &ServerConfig {
+        &self.config
+    }
+
+    pub fn reconnect_policy(&self) -> ReconnectPolicy {
+        ReconnectPolicy::from_lifecycle(&self.config.lifecycle)
     }
 
     fn spawn(server_name: &str, command: &str, config: &ServerConfig) -> Result<Self, McpError> {
@@ -595,15 +785,17 @@ impl McpClient {
 
         Ok(Self {
             server_name: server_name.to_owned(),
+            config: config.clone(),
             connect_timeout: config.connect_timeout,
             tool_timeout: config.tool_timeout,
-            stdin,
+            stdin: Some(stdin),
             child: Some(child),
             reader_task: Some(reader_task),
             stderr_task,
             pending,
             closed,
             stderr_tail,
+            remote: None,
             next_id: AtomicU64::new(1),
             initialize_result: None,
         })
@@ -691,6 +883,9 @@ impl McpClient {
 
     pub async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), McpError> {
         let timeout = self.connect_timeout;
+        if let Some(remote) = &self.remote {
+            return remote.notify(method, params, timeout).await;
+        }
         let mut message = Map::new();
         message.insert("jsonrpc".to_owned(), Value::String("2.0".to_owned()));
         message.insert("method".to_owned(), Value::String(method.to_owned()));
@@ -701,7 +896,12 @@ impl McpClient {
             .map_err(|error| McpError::Protocol(format!("encode MCP notification: {error}")))?;
         line.push(b'\n');
         let future = async {
-            let mut stdin = self.stdin.lock().await;
+            let Some(stdin_handle) = &self.stdin else {
+                return Err(McpError::Closed(
+                    "MCP stdio transport is not available".to_owned(),
+                ));
+            };
+            let mut stdin = stdin_handle.lock().await;
             stdin.write_all(&line).await.map_err(|error| {
                 self.transport_error(format!("write MCP notification failed: {error}"))
             })?;
@@ -725,6 +925,10 @@ impl McpClient {
         params: Option<Value>,
         timeout: Duration,
     ) -> Result<Value, McpError> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        if let Some(remote) = &self.remote {
+            return remote.request(id, method, params, timeout).await;
+        }
         if let Some(error) = self
             .closed
             .lock()
@@ -733,7 +937,6 @@ impl McpClient {
         {
             return Err(error);
         }
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let mut message = Map::new();
         message.insert("jsonrpc".to_owned(), Value::String("2.0".to_owned()));
         message.insert("id".to_owned(), json!(id));
@@ -765,7 +968,12 @@ impl McpClient {
 
         let future = async {
             {
-                let mut stdin = self.stdin.lock().await;
+                let Some(stdin_handle) = &self.stdin else {
+                    return Err(McpError::Closed(
+                        "MCP stdio transport is not available".to_owned(),
+                    ));
+                };
+                let mut stdin = stdin_handle.lock().await;
                 stdin.write_all(&line).await.map_err(|error| {
                     self.transport_error(format!("write MCP request '{method}' failed: {error}"))
                 })?;
@@ -891,6 +1099,9 @@ impl McpClient {
     }
 
     pub async fn shutdown(&mut self) {
+        if let Some(remote) = self.remote.take() {
+            remote.shutdown().await;
+        }
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
