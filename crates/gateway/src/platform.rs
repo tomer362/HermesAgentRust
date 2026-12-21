@@ -290,6 +290,28 @@ pub trait Platform: Send + Sync {
         unsupported("react")
     }
 
+    /// Remove the bot's own reaction (upstream `remove_reaction`).
+    async fn remove_reaction(&self, _chat_id: &str, _message_id: &str, _emoji: &str) -> SendResult {
+        unsupported("remove_reaction")
+    }
+
+    /// Delete a bot message (upstream `delete_message`).
+    async fn delete_message(&self, _chat_id: &str, _message_id: &str) -> bool {
+        false
+    }
+
+    /// Stream a draft frame (full accumulated content for `draft_id`). Platforms without a
+    /// native stream return an unsupported failure and the consumer falls back to send + edit.
+    async fn send_draft(
+        &self,
+        _chat_id: &str,
+        _draft_id: i64,
+        _content: &str,
+        _metadata: Option<&Value>,
+    ) -> SendResult {
+        unsupported("send_draft")
+    }
+
     async fn send_typing(&self, _chat_id: &str) -> anyhow::Result<()> {
         Ok(())
     }
@@ -312,6 +334,12 @@ pub trait Platform: Send + Sync {
     async fn chat_info(&self, chat_id: &str) -> Value {
         serde_json::json!({"name": chat_id, "type": "dm"})
     }
+
+    /// Processing lifecycle hook fired when a turn starts (e.g. 👀 reaction).
+    async fn on_processing_start(&self, _event: &MessageEvent) {}
+
+    /// Processing lifecycle hook fired when a turn completes (success or failure).
+    async fn on_processing_complete(&self, _event: &MessageEvent, _success: bool) {}
 }
 
 /// Split `text` into chunks of at most `limit` characters, preferring newline then space

@@ -2,15 +2,24 @@
 //!
 //! Ports the path-safety slice of upstream `gateway/platforms/base.py`
 //! (`validate_media_delivery_path`) and `gateway/media_policy.py`: strict mode, the operator
-//! allowlist, the system/home/profile credential denylist and the recency window. Remote sandbox
-//! fetches, Docker path translation and connector download roots remain gaps.
+//! allowlist, the system/home/profile credential denylist and the recency window. It also owns
+//! the trusted media cache writer (`cache_media_bytes` → `<profile>/cache/<kind>`) and the
+//! SSRF/redirect-checked downloader used by the Discord and Slack adapters (Slack CDN allowlist,
+//! HTML sign-in rejection, size cap, bounded retry). Remaining gaps: remote sandbox fetches,
+//! Docker path translation, connector download roots, DNS-pinning against rebinding, and media
+//! transcoding/validation by magic bytes.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use hermes_config::document as doc;
+use hermes_config::web::Cidr;
+use hermes_tools::web::safety;
+use reqwest::Url;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 /// System prefixes where delivery is never allowed.
 const DENIED_PREFIXES: [&str; 9] = [
@@ -358,6 +367,374 @@ fn recently_produced(path: &Path, now: f64, window: f64) -> bool {
         .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
         .map(|elapsed| now - elapsed.as_secs_f64() <= window)
         .unwrap_or(false)
+}
+
+/// Media cache subdirectory (upstream `IMAGE_CACHE_DIR`, `AUDIO_CACHE_DIR`, ...).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Image,
+    Audio,
+    Video,
+    Document,
+}
+
+impl MediaKind {
+    pub fn subdir(self) -> &'static str {
+        match self {
+            Self::Image => "images",
+            Self::Audio => "audio",
+            Self::Video => "videos",
+            Self::Document => "documents",
+        }
+    }
+
+    pub fn from_mime(mime: &str) -> Self {
+        let mime = mime.to_ascii_lowercase();
+        if mime.starts_with("image/") {
+            Self::Image
+        } else if mime.starts_with("audio/") {
+            Self::Audio
+        } else if mime.starts_with("video/") {
+            Self::Video
+        } else {
+            Self::Document
+        }
+    }
+}
+
+impl MediaPolicy {
+    /// Load the policy from `<profile>/config.yaml`.
+    pub fn from_profile(profile: &Path) -> Self {
+        let source = hermes_config::profile_config::read_config(profile).unwrap_or_default();
+        Self::from_config(&source, profile)
+    }
+}
+
+/// Sanitize a file extension to a short dot-prefixed alphanumeric suffix.
+pub fn sanitize_extension(ext: &str) -> String {
+    let cleaned: String = ext
+        .trim()
+        .trim_start_matches('.')
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .take(10)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if cleaned.is_empty() {
+        ".bin".to_owned()
+    } else {
+        format!(".{cleaned}")
+    }
+}
+
+/// Pick a cache extension based on a MIME type.
+pub fn extension_for_mime(mime: &str, default: &str) -> String {
+    let mime = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let known = match mime.as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/png" => "png",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "audio/ogg" | "audio/opus" => "ogg",
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "audio/webm" => "webm",
+        "audio/mp4" | "audio/m4a" | "audio/aac" => "m4a",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "video/quicktime" => "mov",
+        "application/pdf" => "pdf",
+        "text/plain" => "txt",
+        "application/json" => "json",
+        _ => {
+            let subtype = mime.split('/').nth(1).unwrap_or("");
+            if subtype.is_empty() {
+                default.trim_start_matches('.')
+            } else {
+                subtype
+            }
+        }
+    };
+    sanitize_extension(known)
+}
+
+/// Write downloaded bytes into the profile's trusted media cache, keyed by content hash.
+///
+/// The returned path is under `<profile>/cache/<images|audio|videos|documents>`, one of the
+/// [`MediaPolicy::cache_roots`] roots, so outbound validation trusts it unconditionally.
+pub fn cache_media_bytes(
+    profile: &Path,
+    kind: MediaKind,
+    ext: &str,
+    bytes: &[u8],
+) -> io::Result<PathBuf> {
+    let extension = sanitize_extension(ext);
+    let directory = profile.join("cache").join(kind.subdir());
+    fs::create_dir_all(&directory)?;
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    let path = directory.join(format!("{}{extension}", &hex[..32]));
+    if path.is_file() {
+        return Ok(path);
+    }
+    let temporary = directory.join(format!(".{}.{}.tmp", &hex[..32], std::process::id()));
+    fs::write(&temporary, bytes)?;
+    match fs::rename(&temporary, &path) {
+        Ok(()) => Ok(path),
+        Err(_) if path.is_file() => {
+            let _ = fs::remove_file(&temporary);
+            Ok(path)
+        }
+        Err(error) => {
+            let _ = fs::remove_file(&temporary);
+            Err(error)
+        }
+    }
+}
+
+/// Result of fetching remote media: bytes plus the response content-type.
+#[derive(Debug, Clone)]
+pub struct FetchedMedia {
+    pub bytes: Vec<u8>,
+    pub content_type: Option<String>,
+}
+
+/// Options controlling an authenticated inbound media fetch.
+#[derive(Debug, Clone)]
+pub struct FetchPolicy {
+    /// The SSRF gate's `allow_private_urls` setting (default false).
+    pub allow_private: bool,
+    pub fake_ip_ranges: Vec<Cidr>,
+    /// Hard byte cap; 0 means unlimited.
+    pub max_bytes: u64,
+    /// Slack file downloads attach a bearer token and must stay on Slack's CDN hosts.
+    pub require_slack_cdn: bool,
+    /// Maximum redirect hops (upstream Slack allows 3).
+    pub max_redirects: usize,
+}
+
+impl Default for FetchPolicy {
+    fn default() -> Self {
+        Self {
+            allow_private: false,
+            fake_ip_ranges: Vec::new(),
+            max_bytes: 32 * 1024 * 1024,
+            require_slack_cdn: false,
+            max_redirects: 3,
+        }
+    }
+}
+
+/// Whether `url` is an https Slack CDN URL (upstream `_is_slack_cdn_url`).
+pub fn is_slack_cdn_url(url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    let host = host.trim_end_matches('.');
+    host == "slack.com"
+        || host == "slack-files.com"
+        || host.ends_with(".slack.com")
+        || host.ends_with(".slack-files.com")
+}
+
+/// Validate an inbound download URL before any network I/O.
+pub async fn validate_fetch_url(url: &str, policy: &FetchPolicy) -> Result<(), String> {
+    if policy.require_slack_cdn && !is_slack_cdn_url(url) {
+        return Err(format!(
+            "Blocked non-Slack-CDN file URL (token-exfiltration protection): {}",
+            safe_url_for_log(url)
+        ));
+    }
+    if !safety::is_safe_url(url, policy.allow_private, &policy.fake_ip_ranges).await {
+        return Err(format!(
+            "Blocked unsafe file URL (SSRF protection): {}",
+            safe_url_for_log(url)
+        ));
+    }
+    Ok(())
+}
+
+fn safe_url_for_log(url: &str) -> String {
+    let url = url.split('?').next().unwrap_or(url);
+    url.chars().take(120).collect()
+}
+
+/// Fetch remote media with SSRF checks on the initial URL and every redirect hop, retrying
+/// 429/5xx/transport failures up to three times with 1.5s/3s backoff (upstream Slack contract).
+pub async fn fetch_media(
+    client: &reqwest::Client,
+    url: &str,
+    bearer: Option<&str>,
+    policy: &FetchPolicy,
+) -> Result<FetchedMedia, String> {
+    let headers: Vec<(String, String)> = bearer
+        .map(|token| vec![("Authorization".to_owned(), format!("Bearer {token}"))])
+        .unwrap_or_default();
+    let header_refs: Vec<(&str, &str)> = headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    fetch_media_with_headers(client, url, &header_refs, policy).await
+}
+
+/// Fetch remote media sending explicit request headers on validated hops.
+pub async fn fetch_media_with_headers(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &[(&str, &str)],
+    policy: &FetchPolicy,
+) -> Result<FetchedMedia, String> {
+    validate_fetch_url(url, policy).await?;
+    let mut last_error = String::new();
+    for attempt in 0..3u64 {
+        match fetch_once(client, url, headers, policy).await {
+            Ok(media) => return Ok(media),
+            Err(FetchFailure::Fatal(message)) => return Err(message),
+            Err(FetchFailure::Retryable(message)) => {
+                last_error = message;
+                if attempt < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(1500 * (attempt + 1)))
+                        .await;
+                }
+            }
+        }
+    }
+    Err(last_error)
+}
+
+enum FetchFailure {
+    Fatal(String),
+    Retryable(String),
+}
+
+async fn fetch_once(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &[(&str, &str)],
+    policy: &FetchPolicy,
+) -> Result<FetchedMedia, FetchFailure> {
+    let mut current = url.to_owned();
+    let mut headers: Vec<(String, String)> = headers
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect();
+    let mut redirects = 0usize;
+    loop {
+        let mut request = client
+            .get(&current)
+            .timeout(std::time::Duration::from_secs(30));
+        for (name, value) in &headers {
+            request = request.header(name.as_str(), value.as_str());
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|error| FetchFailure::Retryable(format!("media download failed: {error}")))?;
+        let status = response.status();
+        if status.is_redirection() {
+            let Some(location) = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+            else {
+                return Err(FetchFailure::Fatal(
+                    "redirect had no Location header".to_owned(),
+                ));
+            };
+            let base = Url::parse(&current).map_err(|e| FetchFailure::Fatal(e.to_string()))?;
+            let target = base
+                .join(location)
+                .map_err(|e| FetchFailure::Fatal(format!("invalid redirect target: {e}")))?
+                .to_string();
+            if redirects >= policy.max_redirects {
+                return Err(FetchFailure::Fatal(format!(
+                    "Too many Slack file redirects (maximum {})",
+                    policy.max_redirects
+                )));
+            }
+            validate_fetch_url(&target, policy)
+                .await
+                .map_err(|message| {
+                    FetchFailure::Fatal(message.replace("file URL", "file redirect"))
+                })?;
+            let origin_changed = Url::parse(&current)
+                .ok()
+                .zip(Url::parse(&target).ok())
+                .is_some_and(|(from, to)| {
+                    from.scheme() != to.scheme()
+                        || from.host_str() != to.host_str()
+                        || from.port_or_known_default() != to.port_or_known_default()
+                });
+            // Slack CDN redirects (Enterprise Grid files→files-origin) keep the bearer; generic
+            // downloads must not leak credentials to a different origin.
+            if origin_changed && !policy.require_slack_cdn {
+                headers.clear();
+            }
+            current = target;
+            redirects += 1;
+            continue;
+        }
+        if status.as_u16() == 429 || status.is_server_error() {
+            return Err(FetchFailure::Retryable(format!(
+                "media download failed with HTTP {}",
+                status.as_u16()
+            )));
+        }
+        if !status.is_success() {
+            return Err(FetchFailure::Fatal(format!(
+                "media download failed with HTTP {}",
+                status.as_u16()
+            )));
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        if let Some(mime) = content_type.as_deref()
+            && mime.to_ascii_lowercase().contains("text/html")
+        {
+            return Err(FetchFailure::Fatal(format!(
+                "Slack returned HTML instead of media (content-type: {mime}); check bot scopes and file permissions"
+            )));
+        }
+        let declared = response.content_length().unwrap_or(0);
+        if policy.max_bytes > 0 && declared > policy.max_bytes {
+            return Err(FetchFailure::Fatal(format!(
+                "Attachment too large: {declared} bytes exceeds cap {}",
+                policy.max_bytes
+            )));
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| FetchFailure::Retryable(format!("media download failed: {error}")))?;
+        if policy.max_bytes > 0 && bytes.len() as u64 > policy.max_bytes {
+            return Err(FetchFailure::Fatal(format!(
+                "Attachment too large: {} bytes exceeds cap {}",
+                bytes.len(),
+                policy.max_bytes
+            )));
+        }
+        return Ok(FetchedMedia {
+            bytes: bytes.to_vec(),
+            content_type,
+        });
+    }
 }
 
 #[cfg(test)]
