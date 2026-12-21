@@ -103,9 +103,16 @@ fn not_offered_from_config(platform: &str, name: &str) -> bool {
 }
 
 /// What `hermes_tools::cli_default_toolsets` can return.
-const CLI_OFFERED: [&str; 5] = ["todo", "clarify", "memory", "skills", "cronjob"];
+const CLI_OFFERED: [&str; 6] = [
+    "todo",
+    "clarify",
+    "memory",
+    "skills",
+    "cronjob",
+    "delegation",
+];
 /// What the gateway's `gateway_tools` can return.
-const API_SERVER_OFFERED: [&str; 5] = ["todo", "memory", "skills", "web", "cronjob"];
+const API_SERVER_OFFERED: [&str; 6] = ["todo", "memory", "skills", "web", "cronjob", "delegation"];
 
 /// The toolsets a platform gets when `platform_toolsets.<platform>` is absent, as the port's
 /// runtimes resolve them (upstream's `hermes-<platform>` default, cut to what is ported).
@@ -137,6 +144,7 @@ fn label(toolset: Toolset) -> &'static str {
         "skills" => "Skills list, view and manage",
         "session_search" => "Past conversation search",
         "cronjob" => "Cron job management",
+        "delegation" => "Task delegation (subagents)",
         _ => "",
     }
 }
@@ -272,7 +280,17 @@ mod tests {
     #[test]
     fn default_cli_toolsets_match_the_registry_defaults() {
         let enabled = enabled_toolsets("", "cli").unwrap();
-        assert_eq!(enabled, ["todo", "clarify", "memory", "skills", "cronjob"]);
+        assert_eq!(
+            enabled,
+            [
+                "todo",
+                "clarify",
+                "memory",
+                "skills",
+                "cronjob",
+                "delegation"
+            ]
+        );
     }
 
     #[test]
@@ -287,7 +305,7 @@ mod tests {
         );
         assert_eq!(
             enabled_toolsets("", "api_server").unwrap(),
-            ["todo", "memory", "skills", "web", "cronjob"]
+            ["todo", "memory", "skills", "web", "cronjob", "delegation"]
         );
     }
 
@@ -296,12 +314,20 @@ mod tests {
         let raw = "platform_toolsets:\n  cli: [hermes-cli, file]\n";
         assert_eq!(
             enabled_toolsets(raw, "cli").unwrap(),
-            ["todo", "clarify", "memory", "skills", "cronjob", "file"]
+            [
+                "todo",
+                "clarify",
+                "memory",
+                "skills",
+                "cronjob",
+                "delegation",
+                "file"
+            ]
         );
         let raw = "platform_toolsets:\n  api_server: [hermes-api-server]\n";
         assert_eq!(
             enabled_toolsets(raw, "api_server").unwrap(),
-            ["todo", "memory", "skills", "web", "cronjob"]
+            ["todo", "memory", "skills", "web", "cronjob", "delegation"]
         );
     }
 

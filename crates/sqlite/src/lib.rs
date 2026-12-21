@@ -1232,7 +1232,7 @@ pub fn list_sessions(
          COALESCE({last_msg}, {ended}, {started}, 0), COALESCE({pinned}, 0), {workspace}, {archived}, {preview} \
          FROM (SELECT session_id FROM ({message_ids}) UNION SELECT session_id FROM ({metadata_ids})) ids \
          {metadata_join} {messages_join} \
-         WHERE (?2 OR COALESCE({source}, '') NOT IN ('cron','webhook','push','kanban','tool','oneshot')) \
+         WHERE (?2 OR COALESCE({source}, '') NOT IN ('cron','webhook','push','kanban','tool','oneshot','subagent')) \
          AND (?3 IS NULL OR COALESCE({source}, 'cli') = ?3) \
          AND (?4 IS NULL OR instr(lower(COALESCE({title}, '')), lower(?4)) > 0) \
          AND ({include_archived} OR COALESCE({archived}, 0) = 0 OR COALESCE({pinned}, 0) != 0){filter_sql} \
@@ -3154,6 +3154,56 @@ pub async fn pin_session_tool_pin(
 
 /// Record an imported session's provenance and workspace: `source` and `cwd` on the metadata
 /// row created when its messages were appended. A missing row is left alone.
+/// Stamp a delegated child session with its durable lineage markers: source `subagent`,
+/// `parent_session_id`, and the `_delegate_from` / `_subagent_id` keys upstream stores in
+/// `model_config` (which compression continuations copy forward).
+pub async fn set_delegation_lineage(
+    root: PathBuf,
+    id: SessionId,
+    parent_session_id: &str,
+    subagent_id: &str,
+    model: Option<&str>,
+    provider: Option<&str>,
+) -> Result<(), AdapterError> {
+    let parent = parent_session_id.to_owned();
+    let subagent = subagent_id.to_owned();
+    let model = model.map(str::to_owned);
+    let provider = provider.map(str::to_owned);
+    tokio::task::spawn_blocking(move || {
+        let (root, _) = prepare_profile_layout(&root)?;
+        let mut connection = connect(&root.join("sessions.sqlite3"))?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        initialize_session_schema(&transaction)?;
+        transaction.execute(
+            "INSERT INTO session_metadata(session_id, started_at) VALUES (?1, strftime('%s','now')) \
+             ON CONFLICT(session_id) DO NOTHING",
+            [id.as_str()],
+        )?;
+        let stored: Option<String> = transaction.query_row(
+            "SELECT model_config FROM session_metadata WHERE session_id = ?1",
+            [id.as_str()],
+            |row| row.get(0),
+        )?;
+        let mut config = match stored.and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()) {
+            Some(serde_json::Value::Object(map)) => map,
+            _ => serde_json::Map::new(),
+        };
+        config.insert("_delegate_from".to_owned(), serde_json::Value::String(parent.clone()));
+        config.insert("_subagent_id".to_owned(), serde_json::Value::String(subagent));
+        let config_text = serde_json::Value::Object(config).to_string();
+        transaction.execute(
+            "UPDATE session_metadata SET source = 'subagent', parent_session_id = ?2, \
+             model = COALESCE(?3, model), billing_provider = COALESCE(?4, billing_provider), \
+             created_source = COALESCE(created_source, 'subagent'), model_config = ?5, \
+             started_at = COALESCE(started_at, strftime('%s','now')) WHERE session_id = ?1",
+            params![id.as_str(), parent, model, provider, config_text],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    })
+    .await?
+}
+
 pub async fn set_session_identity(
     root: PathBuf,
     id: SessionId,
