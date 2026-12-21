@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in — Hermes Agent</title>
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/dashboard.css">
+<script src="/assets/login.js" defer></script>
+</head>
+<body class="login-page">
+<main class="login-shell">
+  <div class="brand large"><span class="brand-mark"></span> Hermes</div>
+  <section class="card login-card">
+    <h1>Sign in</h1>
+    <p class="muted">Enter the dashboard session token provisioned for this gateway.</p>
+    <form id="login-form" autocomplete="off">
+      <label for="login-token">Session token</label>
+      <input id="login-token" name="token" type="password" required autofocus>
+      <p id="login-error" class="error hidden" role="alert"></p>
+      <button type="submit">Continue</button>
+    </form>
+    <p class="muted small">The token is kept in an HttpOnly, SameSite=Lax session cookie.</p>
+  </section>
+</main>
+</body>
+</html>
