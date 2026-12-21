@@ -77,6 +77,8 @@ pub struct ModelConfig {
     pub timezone: Option<String>,
     /// `cron.catch_up_missed`; `None` keeps upstream's default of `true`.
     pub cron_catch_up_missed: Option<bool>,
+    /// `cron.retry_unreachable`; `None` keeps upstream's default of `true`.
+    pub cron_retry_unreachable: Option<bool>,
     /// Selected-profile turn budget, where `usize::MAX` represents unlimited.
     pub max_turns: Option<usize>,
     /// `None` keeps the transport default (enabled, medium).
@@ -244,6 +246,13 @@ impl ModelConfig {
             timezone: field(&root, "timezone").and_then(text),
             cron_catch_up_missed: field(&root, "cron")
                 .and_then(|section| field(section, "catch_up_missed"))
+                .and_then(scalar)
+                .and_then(|value| match value {
+                    Scalar::Boolean(value) => Some(value),
+                    _ => None,
+                }),
+            cron_retry_unreachable: field(&root, "cron")
+                .and_then(|section| field(section, "retry_unreachable"))
                 .and_then(scalar)
                 .and_then(|value| match value {
                     Scalar::Boolean(value) => Some(value),

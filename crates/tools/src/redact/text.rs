@@ -1753,6 +1753,57 @@ pub fn redact_file_text(text: &str, secret_file: bool) -> String {
     redact_impl(text, false, false, true, secret_file, false, false)
 }
 
+static ENV_DUMP_LINE: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^((?:export[ \t]+)?)([A-Z][A-Z0-9_]*)=(\S.*)$"));
+
+/// Redact execute_code stdout/stderr: `code_file=True` plus the ENV-assignment pass on
+/// lines shaped like an env dump so opaque prefix-less credentials are masked while printed
+/// source assignments keep their code-file behaviour (upstream `redact_code_output`).
+pub fn redact_code_output(output: &str) -> String {
+    let redacted = redact_impl(output, false, true, false, false, false, false);
+    if redacted.is_empty() || !redacted.contains('=') {
+        return redacted;
+    }
+    let reuse: Masker = Box::new(reusable_mask);
+    let masker: &Masker = &reuse;
+    let mut result = String::with_capacity(redacted.len());
+    for segment in redacted.split_inclusive('\n') {
+        let (line, newline) = segment
+            .strip_suffix('\n')
+            .map_or((segment, ""), |line| (line, "\n"));
+        let rendered = if let Some(captures) = ENV_DUMP_LINE.captures(line) {
+            let prefix = &captures[1];
+            let key = &captures[2];
+            let value = &captures[3];
+            let quote = if value.chars().count() > 1
+                && (value.starts_with('\'') || value.starts_with('"'))
+                && value.ends_with(value.chars().next().unwrap_or('\0'))
+            {
+                value.chars().next().map(String::from).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let inner = if quote.is_empty() {
+                value
+            } else {
+                &value[1..value.len() - quote.len()]
+            };
+            if should_redact(key, inner, true) {
+                format!("{prefix}{key}={quote}{}{quote}", mask_token(inner))
+            } else {
+                ENV_UPPER
+                    .replace_all(line, |c: &Captures<'_>| assignment(c, true, masker))
+                    .into_owned()
+            }
+        } else {
+            line.to_owned()
+        };
+        result.push_str(&rendered);
+        result.push_str(newline);
+    }
+    result
+}
+
 fn redact_impl(
     text: &str,
     force: bool,

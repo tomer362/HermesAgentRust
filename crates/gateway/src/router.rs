@@ -411,6 +411,7 @@ impl GatewayRouter {
             text: event.text.clone(),
             cancel: cancel.clone(),
         };
+        platform.on_processing_start(event).await;
         let typing_metadata = thread.map(|thread| json!({"thread_id": thread}));
         let turn = self.runner.run(request);
         tokio::pin!(turn);
@@ -426,6 +427,7 @@ impl GatewayRouter {
                 () = tokio::time::sleep(TYPING_REFRESH) => {}
             }
         };
+        let mut success = true;
         match result {
             Ok(reply) if reply.trim().is_empty() => {}
             Ok(reply) => {
@@ -438,13 +440,17 @@ impl GatewayRouter {
                 )
                 .await;
             }
-            Err(_) if cancel.is_cancelled() => {}
+            Err(_) if cancel.is_cancelled() => {
+                success = false;
+            }
             Err(error) => {
+                success = false;
                 eprintln!("[gateway] turn failed for {key}: {error:#}");
                 self.send(platform, &source.chat_id, TURN_ERROR_REPLY, None, thread)
                     .await;
             }
         }
+        platform.on_processing_complete(event, success).await;
     }
 
     async fn reset(&self, key: &str, platform: &Arc<dyn Platform>, event: &MessageEvent) {

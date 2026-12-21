@@ -45,6 +45,7 @@ use tokio_util::sync::CancellationToken;
 use tower::Layer;
 
 mod approval;
+mod dashboard;
 mod idempotency;
 mod messages;
 pub mod platform;
@@ -140,6 +141,8 @@ struct GatewayState {
     processes: Arc<hermes_tools::terminal::background::Registry>,
     /// Per-session post-turn background reviewers.
     reviews: Arc<GatewayReviews>,
+    /// Dashboard authentication state, session cookies, WS tickets and bound-host guard.
+    dashboard: Arc<dashboard::DashboardState>,
 }
 
 impl GatewayState {
@@ -181,6 +184,10 @@ impl GatewayState {
             response_locks: Arc::default(),
             processes: Arc::default(),
             reviews: Arc::default(),
+            dashboard: Arc::new(
+                dashboard::DashboardState::from_environment()
+                    .context("initialize dashboard authentication")?,
+            ),
         })
     }
 }
@@ -220,6 +227,7 @@ where
     let host = hermes_config::credentials::get("API_SERVER_HOST")
         .filter(|host| !host.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_HOST.to_owned());
+    state.dashboard.configure_binding(&host);
     let port = hermes_config::credentials::get("API_SERVER_PORT")
         .and_then(|port| port.parse::<u16>().ok())
         .unwrap_or(DEFAULT_PORT);
@@ -281,7 +289,7 @@ where
 }
 
 fn router(state: GatewayState) -> Router {
-    Router::new()
+    let gateway = Router::new()
         .route("/health", get(health))
         .route("/v1/health", get(health))
         .route("/v1/models", get(models))
@@ -320,7 +328,10 @@ fn router(state: GatewayState) -> Router {
             "/v1/responses/{response_id}",
             get(responses::get).delete(responses::delete),
         )
-        .with_state(state)
+        .with_state(state.clone());
+    let dashboard = dashboard::router(state.clone())
+        .layer(middleware::from_fn_with_state(state, dashboard::gate));
+    gateway.merge(dashboard)
 }
 
 /// Resolve the shared-listener `/p/<profile>/` prefix like upstream's profile-prefix
@@ -908,7 +919,10 @@ fn gateway_tools(profile_root: &Path, source: &str, platform: &str) -> Result<To
     let terminal = selected
         .as_ref()
         .is_some_and(|names| names.iter().any(|name| name == "terminal"));
-    let workspace = if enabled("file") || terminal {
+    let code_execution = selected
+        .as_ref()
+        .is_some_and(|names| names.iter().any(|name| name == "code_execution"));
+    let workspace = if enabled("file") || terminal || code_execution {
         env::current_dir()
             .ok()
             .and_then(|dir| Workspace::open(&dir, profile_root).ok())
@@ -921,6 +935,9 @@ fn gateway_tools(profile_root: &Path, source: &str, platform: &str) -> Result<To
         }
         if terminal {
             toolsets.push(Toolset::TERMINAL);
+        }
+        if code_execution {
+            toolsets.push(Toolset::CODE_EXECUTION);
         }
     }
     Ok(Tools::new(false, &toolsets, workspace, profile_root).on_unattended_platform())

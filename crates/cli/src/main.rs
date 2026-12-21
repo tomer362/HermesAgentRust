@@ -18,6 +18,8 @@ mod cron_incidents_cmd;
 mod cron_list;
 mod cron_notepad_cmd;
 mod cron_run;
+mod cron_scheduler;
+mod cron_script;
 mod cron_status;
 mod cron_tick;
 mod debug_cmd;
@@ -713,6 +715,40 @@ enum CronAction {
         /// Seconds after which an unfinished claim is considered stale.
         #[arg(long, default_value_t = cron_tick::DEFAULT_CLAIM_TTL_SECONDS)]
         claim_ttl_seconds: i64,
+    },
+    /// Run a bounded explicit-opt-in scheduler loop over the profile's cron store: durable
+    /// claims/executions, grace/missed/catch-up, script/skill/toolset jobs, retry/quota policy and
+    /// delivery through the gateway router/ledger. Never started implicitly; requires explicit
+    /// opt-in flags and a finite iteration bound.
+    Daemon {
+        /// Explicit opt-in: scheduling stays disabled until cutover.
+        #[arg(long, required = true)]
+        enable_scheduler_daemon: bool,
+        /// Confirm the Python scheduler is stopped for this profile.
+        #[arg(long, required = true)]
+        confirm_python_scheduler_stopped: bool,
+        /// Use a scripted model fixture instead of the configured provider.
+        #[arg(long)]
+        fixture: Option<PathBuf>,
+        /// Override the initial clock with an RFC 3339 instant; each pass advances by
+        /// --interval-seconds deterministically instead of sleeping.
+        #[arg(long)]
+        now: Option<String>,
+        /// Seconds between scheduler passes (or fake-clock step with --now).
+        #[arg(long, default_value_t = 60)]
+        interval_seconds: u64,
+        /// Maximum scheduler passes before exiting (finite bound).
+        #[arg(long, default_value_t = 1)]
+        max_iterations: usize,
+        /// Seconds after which an unfinished claim is considered stale.
+        #[arg(long, default_value_t = cron_tick::DEFAULT_CLAIM_TTL_SECONDS)]
+        claim_ttl_seconds: i64,
+        /// Per-script execution timeout in seconds.
+        #[arg(long, default_value_t = cron_scheduler::DEFAULT_SCRIPT_TIMEOUT_SECONDS)]
+        script_timeout_seconds: u64,
+        /// Maximum due jobs dispatched in one pass.
+        #[arg(long, default_value_t = cron_scheduler::DEFAULT_MAX_JOBS_PER_TICK)]
+        max_jobs_per_tick: usize,
     },
     /// Read or write a job's durable key/value notepad.
     Notepad {
@@ -1633,9 +1669,11 @@ async fn run() -> Result<()> {
         } => {
             let root = profiles.select(cli.profile.as_deref())?;
             anyhow::ensure!(
-                (toolsets.contains(&Toolset::FILE) || toolsets.contains(&Toolset::TERMINAL))
+                (toolsets.contains(&Toolset::FILE)
+                    || toolsets.contains(&Toolset::TERMINAL)
+                    || toolsets.contains(&Toolset::CODE_EXECUTION))
                     == workspace.is_some(),
-                "--workspace must be specified together with --toolset file or terminal"
+                "--workspace must be specified together with --toolset file, terminal or code_execution"
             );
             let workspace = workspace
                 .map(|path| Workspace::open(&path, profiles.state_root()))
@@ -2354,6 +2392,38 @@ async fn run() -> Result<()> {
                 for line in cron_tick::tick(root, now, fixture, claim_ttl_seconds).await? {
                     println!("{line}");
                 }
+            }
+            CronAction::Daemon {
+                enable_scheduler_daemon: _,
+                confirm_python_scheduler_stopped: _,
+                fixture,
+                now,
+                interval_seconds,
+                max_iterations,
+                claim_ttl_seconds,
+                script_timeout_seconds,
+                max_jobs_per_tick,
+            } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                let fake_now = match now {
+                    Some(value) => Some(
+                        chrono::DateTime::parse_from_rfc3339(&value)
+                            .context("--now must be RFC 3339 with an offset")?
+                            .with_timezone(&chrono::Utc),
+                    ),
+                    None => None,
+                };
+                let config = cron_scheduler::SchedulerConfig::new(root)
+                    .with_fixture(fixture)
+                    .with_claim_ttl_seconds(claim_ttl_seconds)
+                    .with_script_timeout(Duration::from_secs(script_timeout_seconds.max(1)))
+                    .with_max_jobs_per_tick(max_jobs_per_tick);
+                let options = cron_scheduler::DaemonOptions {
+                    interval: Duration::from_secs(interval_seconds),
+                    max_iterations,
+                    fake_now,
+                };
+                cron_scheduler::run_daemon(config, options).await?;
             }
             CronAction::Outcome { job, occurrence } => {
                 let root = profiles.select(cli.profile.as_deref())?;

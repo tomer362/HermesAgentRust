@@ -12,12 +12,21 @@
 //! typing status. Broken sockets reconnect with exponential backoff; reconnects are reset on a
 //! successful connection.
 //!
-//! Not ported: Block Kit rendering/approval/clarify/model-picker actions, slash-command and
-//! interactive envelopes, native streaming/draft edits, media and file downloads/uploads, thread
-//! history hydration/rehydration, reactions-as-messages, assistant lifecycle/title APIs, multiple
-//! workspaces per adapter, proxy controls, and the cross-process app-token lock.
+//! Implemented extensions: Block Kit rendering (`rich_blocks`/`markdown_blocks`, feedback
+//! buttons, sanitizer and block-rejection fallback), approval/clarify/slash-confirm cards,
+//! block-action/slash-request envelopes with gateway allowlist authorization, native streaming
+//! drafts (`chat.startStream`/`appendStream`/`stopStream` with seal/reopen/fallback),
+//! reactions add/remove plus processing lifecycle reactions, inbound file downloads with Slack
+//! CDN allowlist/SSRF/redirect/size checks and cache-policy writes, external multipart uploads,
+//! forwarded-message projection and reaction-trigger events.
+//!
+//! Remaining gaps: model-picker/vault-code actions, thread history hydration/rehydration and
+//! thread-root media, assistant lifecycle/title APIs, multiple workspaces per adapter, proxy
+//! controls, stream reconnect word-boundary nuance (`stream_finalize_rejected`), media magic-byte
+//! validation/transcoding and voice clips, and the cross-process app-token lock.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -32,11 +41,51 @@ use tokio_util::sync::CancellationToken;
 
 use crate::authz::AuthzNames;
 use crate::chunking::chunk_markdown_message_with;
+use crate::media::{self, FetchPolicy, MediaKind, MediaPolicy};
 use crate::platform::{
-    ChatType, InboundSender, LengthUnit, MessageEvent, MessageType, Platform, PlatformCapabilities,
-    PlatformConfig, PlatformId, SendErrorKind, SendResult, SessionSource,
+    ChatType, InboundSender, LengthUnit, MediaAttachment, MessageEvent, MessageType, Platform,
+    PlatformCapabilities, PlatformConfig, PlatformId, SendErrorKind, SendResult, SessionSource,
 };
 use crate::registry::{PlatformEntry, PlatformSource};
+
+mod block_kit;
+mod interactions;
+
+pub use block_kit::{
+    MAX_BLOCKS, MAX_HEADER_TEXT, MAX_MARKDOWN_BLOCK, MAX_SECTION_TEXT, MAX_TABLE_CHARS,
+    MAX_TABLE_COLS, MAX_TABLE_ROWS, button, feedback_block, markdown_block_payload, render_blocks,
+    sanitize_blocks,
+};
+pub use interactions::{
+    REACTION_MARKER_MAX, SLACK_FORWARDS_MAX_CHARS, append_forwards, files_with_forwarded,
+    forward_body, forward_section, is_forward, is_linked_message, is_shared_message,
+    shared_message_sections, slack_file_marker, slack_reactions_marker, slash_command_text,
+    slash_thread_id,
+};
+
+const STREAM_CURSOR_GLYPHS: [&str; 4] = ["\u{2589}", "▍", "▌", "…"];
+const STREAM_MAX_AGE: Duration = Duration::from_secs(15 * 60);
+const NATIVE_STREAM_UNSUPPORTED_MARKERS: [&str; 8] = [
+    "not_allowed",
+    "missing_scope",
+    "feature_not_enabled",
+    "invalid_method",
+    "unknown_method",
+    "method_deprecated",
+    "not_authed",
+    "streaming_not_allowed",
+];
+const DEFAULT_INBOUND_MEDIA_BYTES: u64 = 128 * 1024 * 1024;
+const SLACK_MAX_UPLOAD_BYTES: u64 = 20 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+struct ActiveStream {
+    ts: String,
+    draft_id: i64,
+    sent: String,
+    started: Instant,
+    base: usize,
+}
 
 /// Upstream `SlackAdapter.MAX_MESSAGE_LENGTH`: Slack's API allows 40000, leaving margin.
 pub const MAX_MESSAGE_LENGTH: usize = 39_000;
@@ -46,6 +95,9 @@ const DEDUP_TTL: Duration = Duration::from_secs(3600);
 const DEDUP_MAX: usize = 5000;
 const PROCESSED_TS_MAX: usize = 5000;
 const CACHE_MAX: usize = 5000;
+
+type SlashContextKey = (String, String, String);
+type SlashContextMap = HashMap<SlashContextKey, (String, Instant)>;
 
 /// Known gateway slash-command names (upstream `COMMAND_REGISTRY` names and aliases), used to
 /// rewrite a leading `!cmd` typed in a Slack thread where slash commands are rejected.
@@ -489,6 +541,18 @@ pub struct SlackPlatform {
     stop: Mutex<Option<CancellationToken>>,
     backoff_initial: Duration,
     backoff_max: Duration,
+    connected: Mutex<bool>,
+    profile: Option<PathBuf>,
+    media_policy: Option<MediaPolicy>,
+    allow_private_urls: bool,
+    native_stream_unsupported: Mutex<bool>,
+    active_streams: Mutex<HashMap<(String, String, String), ActiveStream>>,
+    approval_resolved: Mutex<HashMap<String, bool>>,
+    clarify_messages: Mutex<HashMap<String, (String, String, String)>>,
+    clarify_resolved: Mutex<HashMap<String, bool>>,
+    interaction_decisions: Mutex<Vec<Value>>,
+    slash_contexts: Mutex<SlashContextMap>,
+    reacting_messages: Mutex<HashSet<String>>,
 }
 
 impl SlackPlatform {
@@ -539,7 +603,48 @@ impl SlackPlatform {
             stop: Mutex::default(),
             backoff_initial: Duration::from_secs(1),
             backoff_max: MAX_BACKOFF,
+            connected: Mutex::new(true),
+            profile: None,
+            media_policy: None,
+            allow_private_urls: false,
+            native_stream_unsupported: Mutex::new(false),
+            active_streams: Mutex::default(),
+            approval_resolved: Mutex::default(),
+            clarify_messages: Mutex::default(),
+            clarify_resolved: Mutex::default(),
+            interaction_decisions: Mutex::default(),
+            slash_contexts: Mutex::default(),
+            reacting_messages: Mutex::default(),
         })
+    }
+
+    /// Attach the profile root used for inbound media caching.
+    #[must_use]
+    pub fn with_profile(mut self, profile: impl Into<PathBuf>) -> Self {
+        self.profile = Some(profile.into());
+        self
+    }
+
+    /// Attach the outbound media-delivery policy (local uploads are validated against it).
+    #[must_use]
+    pub fn with_media_policy(mut self, policy: MediaPolicy) -> Self {
+        self.media_policy = Some(policy);
+        self
+    }
+
+    /// Allow private/loopback download URLs (tests only; production SSRF default is strict).
+    #[must_use]
+    pub fn with_allow_private_urls(mut self, allow: bool) -> Self {
+        self.allow_private_urls = allow;
+        self
+    }
+
+    /// Decisions recorded from authorized interactive button clicks.
+    pub fn interaction_decisions(&self) -> Vec<Value> {
+        self.interaction_decisions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     #[must_use]
@@ -1436,6 +1541,11 @@ impl SlackPlatform {
         let Some(raw_type) = raw_event.get("type").and_then(Value::as_str) else {
             return true;
         };
+        if matches!(raw_type, "reaction_added" | "reaction_removed") {
+            return self
+                .handle_reaction_event(raw_event, raw_type == "reaction_removed", inbound)
+                .await;
+        }
         if !matches!(raw_type, "message" | "app_mention") {
             return true;
         }
@@ -1588,9 +1698,14 @@ impl SlackPlatform {
         }
         let bot_uid = self.bot_user_id();
         let routing_text = mention_detection_text(&event);
-        let is_mentioned = bot_uid
-            .as_ref()
-            .is_some_and(|uid| routing_text.contains(&format!("<@{uid}>")))
+        let force_process = event
+            .get("_hermes_force_process")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let is_mentioned = force_process
+            || bot_uid
+                .as_ref()
+                .is_some_and(|uid| routing_text.contains(&format!("<@{uid}>")))
             || self.matches_mention_pattern(&routing_text);
         let event_thread_ts = event
             .get("thread_ts")
@@ -1657,6 +1772,11 @@ impl SlackPlatform {
         let _ = original_text;
         let mut final_text = if is_command_text { command_probe } else { text };
         final_text = self.humanize_user_mentions(&final_text, &team_id).await;
+        if event.get("attachments").is_some() {
+            let own_ids: HashSet<String> = self.bot_user_id().into_iter().collect();
+            final_text = append_forwards(&final_text, event.get("attachments"), &own_ids);
+        }
+        let media_items = self.collect_inbound_media(&event, &mut final_text).await;
         let (user_name, resolved_bot) = self.resolve_user(&user_id, &team_id).await;
         if resolved_bot {
             sender_is_bot = true;
@@ -1672,10 +1792,24 @@ impl SlackPlatform {
         source.scope_id = (!team_id.is_empty()).then(|| team_id.clone());
         source.message_id = (!ts.is_empty()).then(|| ts.clone());
         source.is_bot = sender_is_bot;
+        if (is_one_to_one_dm || is_mentioned) && self.slack_reactions_enabled() && !ts.is_empty() {
+            let marker = self.marker(&team_id, &ts);
+            let mut tracked = self
+                .reacting_messages
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if tracked.len() >= CACHE_MAX {
+                tracked.clear();
+            }
+            tracked.insert(marker);
+        }
         let mut msg = MessageEvent::text(source, final_text);
         if is_command_text {
             msg.message_type = MessageType::Command;
+        } else if let Some(first) = media_items.first() {
+            msg.message_type = first.kind;
         }
+        msg.media = media_items;
         msg.message_id = (!ts.is_empty()).then(|| ts.clone());
         msg.reply_to_message_id = session_thread_ts
             .clone()
@@ -1693,6 +1827,215 @@ impl SlackPlatform {
             self.register_delivered_thread(thread_ts, &team_id);
         }
         inbound.send(msg).await.is_ok()
+    }
+
+    fn reaction_triggers(&self) -> Option<HashSet<String>> {
+        let raw = match self.extra.get("reaction_triggers") {
+            Some(value) => Some(value.clone()),
+            None => self.env("SLACK_REACTION_TRIGGERS").map(Value::String),
+        }?;
+        match raw {
+            Value::Bool(false) | Value::Null => None,
+            Value::Bool(true) => Some(HashSet::new()),
+            Value::Array(items) => Some(
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|item| item.trim().trim_matches(':').to_owned())
+                    .filter(|item| !item.is_empty())
+                    .collect(),
+            ),
+            Value::String(text) => {
+                let lower = text.trim().to_ascii_lowercase();
+                if lower.is_empty() || matches!(lower.as_str(), "false" | "0" | "no" | "off") {
+                    return None;
+                }
+                if matches!(lower.as_str(), "true" | "1" | "yes" | "on" | "all" | "*") {
+                    return Some(HashSet::new());
+                }
+                Some(
+                    text.split(|ch: char| ch == ',' || ch.is_whitespace())
+                        .map(|item| item.trim().trim_matches(':').to_owned())
+                        .filter(|item| !item.is_empty())
+                        .collect(),
+                )
+            }
+            _ => None,
+        }
+    }
+
+    async fn handle_reaction_event(
+        &self,
+        event: &Value,
+        removed: bool,
+        inbound: &InboundSender,
+    ) -> bool {
+        let Some(triggers) = self.reaction_triggers() else {
+            return true;
+        };
+        let item = event.get("item").cloned().unwrap_or(Value::Null);
+        if item.get("type").and_then(Value::as_str) != Some("message") {
+            return true;
+        }
+        let Some(channel_id) = item.get("channel").and_then(Value::as_str) else {
+            return true;
+        };
+        let Some(message_ts) = item.get("ts").and_then(Value::as_str) else {
+            return true;
+        };
+        let Some(user_id) = event.get("user").and_then(Value::as_str) else {
+            return true;
+        };
+        let Some(reaction) = event.get("reaction").and_then(Value::as_str) else {
+            return true;
+        };
+        if self.bot_user_id().as_deref() == Some(user_id) {
+            return true;
+        }
+        if !triggers.is_empty() && !triggers.contains(reaction.trim_matches(':')) {
+            return true;
+        }
+        let explicit_allowlist = !triggers.is_empty();
+        if !explicit_allowlist {
+            let mut item_user = item
+                .get("item_user")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if item_user.is_none() || item_user.as_deref() == Some("") {
+                let team_id = self.bot_team_id().unwrap_or_default();
+                if let Some((parent_user, _)) =
+                    self.fetch_thread_parent(channel_id, message_ts).await
+                {
+                    let _ = team_id;
+                    item_user = Some(parent_user);
+                }
+            }
+            let bot = self.bot_user_id();
+            if let Some(item_user) = item_user
+                && !item_user.is_empty()
+                && Some(item_user.as_str()) != bot.as_deref()
+            {
+                return true;
+            }
+        }
+        let action = if removed { "removed" } else { "added" };
+        let target_raw = self
+            .extra
+            .get("reaction_trigger_target")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| self.env("SLACK_REACTION_TRIGGER_TARGET"))
+            .unwrap_or_default();
+        let target_raw = target_raw.trim();
+        let target_channel = if target_raw.is_empty() {
+            None
+        } else {
+            let mut parts = target_raw.splitn(2, ':');
+            Some((
+                parts.next().unwrap_or("").to_owned(),
+                parts.next().unwrap_or("").to_owned(),
+            ))
+        };
+        let (channel, thread_ts) = match target_channel {
+            Some((target, thread)) if !target.is_empty() => (
+                target.clone(),
+                if thread.is_empty() {
+                    None
+                } else {
+                    Some(thread)
+                },
+            ),
+            _ => (channel_id.to_owned(), Some(message_ts.to_owned())),
+        };
+        let ts = event
+            .get("event_ts")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("reaction-{message_ts}-{reaction}-{user_id}"));
+        let mut synthetic = json!({
+            "type": "message",
+            "user": user_id,
+            "text": format!("reaction:{action}:{}", reaction.trim_matches(':')),
+            "channel": channel,
+            "channel_type": if channel.starts_with('D') { "im" } else { "channel" },
+            "ts": ts,
+            "subtype": "",
+            "_hermes_force_process": true,
+        });
+        if let Some(thread) = thread_ts {
+            synthetic["thread_ts"] = json!(thread);
+        }
+        let payload = json!({"event": synthetic});
+        Box::pin(self.handle_event_payload(&payload, inbound)).await
+    }
+
+    fn slack_reactions_enabled(&self) -> bool {
+        match self.extra.get("reactions") {
+            Some(value) => match value {
+                Value::Bool(flag) => *flag,
+                Value::String(text) => !matches!(
+                    text.trim().to_ascii_lowercase().as_str(),
+                    "false" | "0" | "no" | "off"
+                ),
+                value => truthy(Some(value)),
+            },
+            None => self
+                .env("SLACK_REACTIONS")
+                .or_else(|| hermes_config::credentials::get("SLACK_REACTIONS"))
+                .map(|text| {
+                    !matches!(
+                        text.trim().to_ascii_lowercase().as_str(),
+                        "false" | "0" | "no" | "off"
+                    )
+                })
+                .unwrap_or(true),
+        }
+    }
+
+    async fn reacting_target(&self, event: &MessageEvent) -> Option<(String, String)> {
+        if !self.slack_reactions_enabled() {
+            return None;
+        }
+        let ts = event.message_id.clone()?;
+        let team_id = event
+            .source
+            .scope_id
+            .clone()
+            .unwrap_or_else(|| self.bot_team_id().unwrap_or_default());
+        let marker = self.marker(&team_id, &ts);
+        let tracked = self
+            .reacting_messages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tracked
+            .contains(&marker)
+            .then_some((event.source.chat_id.clone(), ts))
+    }
+
+    async fn react_named(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        emoji: &str,
+        remove: bool,
+    ) -> bool {
+        let method = if remove {
+            "reactions.remove"
+        } else {
+            "reactions.add"
+        };
+        self.call_api(
+            method,
+            &self.bot_token,
+            &json!({
+                "channel": chat_id,
+                "timestamp": message_id,
+                "name": emoji.trim_matches(':'),
+            }),
+            Duration::from_secs(15),
+        )
+        .await
+        .is_ok()
     }
 
     async fn humanize_user_mentions(&self, text: &str, team_id: &str) -> String {
@@ -1726,6 +2069,1008 @@ impl SlackPlatform {
         out
     }
 
+    fn extra_flag(&self, key: &str, default: bool) -> bool {
+        match self.extra.get(key) {
+            None => default,
+            Some(Value::Bool(flag)) => *flag,
+            Some(Value::String(text)) => matches!(
+                text.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            ),
+            Some(value) => truthy(Some(value)),
+        }
+    }
+
+    /// Upstream `_maybe_blocks`: Block Kit payload for a completed message, opt-in only.
+    fn maybe_blocks(&self, content: &str) -> Option<Vec<Value>> {
+        let append_feedback = |mut blocks: Vec<Value>| -> Vec<Value> {
+            if self.extra_flag("feedback_buttons", false) && blocks.len() < MAX_BLOCKS {
+                blocks.push(feedback_block());
+            }
+            blocks
+        };
+        if self.extra_flag("markdown_blocks", false)
+            && let Some(blocks) = markdown_block_payload(content)
+        {
+            return sanitize_blocks(Some(append_feedback(blocks)));
+        }
+        if !self.extra_flag("rich_blocks", false) {
+            return None;
+        }
+        let blocks = render_blocks(content, Some(&format_message))?;
+        sanitize_blocks(Some(append_feedback(blocks)))
+    }
+
+    fn is_block_rejection(error: &ApiError) -> bool {
+        if matches!(
+            error.code.as_deref(),
+            Some("invalid_blocks" | "msg_too_long" | "too_many_blocks")
+        ) {
+            return true;
+        }
+        matches!(
+            error.kind(),
+            SendErrorKind::BadFormat | SendErrorKind::TooLong
+        ) && error.code.as_deref().is_some_and(|code| {
+            matches!(code, "invalid_blocks" | "msg_too_long" | "too_many_blocks")
+        })
+    }
+
+    async fn post_message_body(&self, body: &Value) -> Result<Value, ApiError> {
+        match self
+            .call_api(
+                "chat.postMessage",
+                &self.bot_token,
+                body,
+                Duration::from_secs(30),
+            )
+            .await
+        {
+            Ok(payload) => Ok(payload),
+            Err(error) if body.get("blocks").is_some() && Self::is_block_rejection(&error) => {
+                let mut retry = body.clone();
+                if let Some(object) = retry.as_object_mut() {
+                    object.remove("blocks");
+                }
+                self.call_api(
+                    "chat.postMessage",
+                    &self.bot_token,
+                    &retry,
+                    Duration::from_secs(30),
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn strip_stream_cursor(text: &str) -> String {
+        let stripped = text.trim_end();
+        if let Some(glyph) = STREAM_CURSOR_GLYPHS
+            .iter()
+            .find(|glyph| stripped.ends_with(**glyph))
+        {
+            return stripped[..stripped.len() - glyph.len()]
+                .trim_end()
+                .to_owned();
+        }
+        text.to_owned()
+    }
+
+    fn metadata_team_id(&self, metadata: Option<&Value>) -> String {
+        metadata
+            .and_then(|value| {
+                value
+                    .get("team_id")
+                    .or_else(|| value.get("scope_id"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::to_owned)
+            .filter(|value| !value.is_empty())
+            .or_else(|| self.bot_team_id())
+            .unwrap_or_default()
+    }
+
+    fn stream_key(
+        &self,
+        chat_id: &str,
+        metadata: Option<&Value>,
+    ) -> Option<(String, String, String)> {
+        let thread_ts = Self::resolve_thread_ts(None, metadata)?;
+        if thread_ts.is_empty() {
+            return None;
+        }
+        Some((
+            self.metadata_team_id(metadata),
+            chat_id.to_owned(),
+            thread_ts,
+        ))
+    }
+
+    fn mrkdwn_insensitive(text: &str) -> String {
+        let stripped: String = text
+            .chars()
+            .filter(|ch| !matches!(ch, '*' | '_' | '~'))
+            .collect();
+        stripped.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn stream_relation(sent: &str, text: &str) -> (&'static str, String) {
+        let core = sent.trim();
+        if core.is_empty() {
+            return ("unrelated", String::new());
+        }
+        if let Some(delta) = text.strip_prefix(sent) {
+            return (
+                if delta.is_empty() { "equal" } else { "extends" },
+                delta.to_owned(),
+            );
+        }
+        let lead = text.len() - text.trim_start().len();
+        if let Some(rest) = text[lead..].strip_prefix(core) {
+            return (
+                if rest.trim().is_empty() {
+                    "equal"
+                } else {
+                    "extends"
+                },
+                rest.to_owned(),
+            );
+        }
+        ("unrelated", String::new())
+    }
+
+    fn stream_unsupported(&self, error: &ApiError) -> bool {
+        let text = format!(
+            "{} {}",
+            error.code.as_deref().unwrap_or(""),
+            error.description
+        )
+        .to_ascii_lowercase();
+        NATIVE_STREAM_UNSUPPORTED_MARKERS
+            .iter()
+            .any(|marker| text.contains(marker))
+    }
+
+    async fn seal_stream(
+        &self,
+        key: &(String, String, String),
+        stream: &ActiveStream,
+        delta: Option<&str>,
+    ) -> bool {
+        let channel = key.1.as_str();
+        let mut body = json!({"channel": channel, "ts": stream.ts});
+        if let Some(delta) = delta.filter(|delta| !delta.trim().is_empty()) {
+            body["markdown_text"] = json!(delta);
+        }
+        self.call_api(
+            "chat.stopStream",
+            &self.bot_token,
+            &body,
+            Duration::from_secs(30),
+        )
+        .await
+        .is_ok()
+    }
+
+    async fn seal_all_streams(&self) {
+        let streams: Vec<_> = {
+            let mut active = self
+                .active_streams
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            active.drain().collect()
+        };
+        for (key, stream) in streams {
+            let _ = self.seal_stream(&key, &stream, None).await;
+        }
+    }
+
+    async fn seal_stale_streams(&self) {
+        let stale: Vec<_> = {
+            let mut active = self
+                .active_streams
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cutoff = Instant::now().checked_sub(STREAM_MAX_AGE);
+            let keys: Vec<_> = active
+                .iter()
+                .filter(|(_, stream)| cutoff.is_some_and(|cutoff| stream.started < cutoff))
+                .map(|(key, _)| key.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| active.remove(&key).map(|stream| (key, stream)))
+                .collect()
+        };
+        for (key, stream) in stale {
+            let _ = self.seal_stream(&key, &stream, None).await;
+        }
+    }
+
+    async fn start_stream(
+        &self,
+        key: &(String, String, String),
+        draft_id: i64,
+        text: &str,
+        metadata: Option<&Value>,
+        base: usize,
+    ) -> Result<SendResult, ApiError> {
+        self.seal_stale_streams().await;
+        let (team_id, chat_id, thread_ts) = key;
+        let mut body = json!({"channel": chat_id, "thread_ts": thread_ts});
+        if let Some(user_id) = metadata
+            .and_then(|value| value.get("user_id").or_else(|| value.get("sender_id")))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            body["recipient_user_id"] = json!(user_id);
+        }
+        if !team_id.is_empty() {
+            body["recipient_team_id"] = json!(team_id);
+        }
+        let tail: String = text.chars().skip(base).collect();
+        if !tail.trim().is_empty() {
+            body["markdown_text"] = json!(tail);
+        }
+        let response = self
+            .call_api(
+                "chat.startStream",
+                &self.bot_token,
+                &body,
+                Duration::from_secs(30),
+            )
+            .await?;
+        let Some(ts) = id_text(response.get("ts")) else {
+            return Err(ApiError {
+                status: None,
+                code: Some("no_stream_ts".to_owned()),
+                description: "chat.startStream returned no ts".to_owned(),
+                retry_after: None,
+            });
+        };
+        self.register_bot_message_ts(team_id, &ts);
+        self.active_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                key.clone(),
+                ActiveStream {
+                    ts: ts.clone(),
+                    draft_id,
+                    sent: text.to_owned(),
+                    started: Instant::now(),
+                    base,
+                },
+            );
+        Ok(SendResult::ok(Some(ts)))
+    }
+
+    async fn send_draft_frame(
+        &self,
+        chat_id: &str,
+        draft_id: i64,
+        content: &str,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        if *self
+            .native_stream_unsupported
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            return SendResult::failed("native streaming unsupported", SendErrorKind::Unknown);
+        }
+        if !*self
+            .connected
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            return SendResult::failed("Not connected", SendErrorKind::Unknown);
+        }
+        let text = Self::strip_stream_cursor(content);
+        let Some(key) = self.stream_key(chat_id, metadata) else {
+            return SendResult::failed("no thread_ts for native stream", SendErrorKind::BadFormat);
+        };
+        let existing = self
+            .active_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned();
+        let stream = if let Some(stream) = existing {
+            if stream.draft_id != draft_id {
+                {
+                    self.active_streams
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&key);
+                }
+                let _ = self.seal_stream(&key, &stream, None).await;
+                None
+            } else {
+                Some(stream)
+            }
+        } else {
+            None
+        };
+        let Some(stream) = stream else {
+            return match self.start_stream(&key, draft_id, &text, metadata, 0).await {
+                Ok(result) => result,
+                Err(error) => {
+                    if self.stream_unsupported(&error) {
+                        *self
+                            .native_stream_unsupported
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+                    }
+                    Self::failure(&error)
+                }
+            };
+        };
+        if text == stream.sent {
+            return SendResult::ok(Some(stream.ts));
+        }
+        if !text.starts_with(&stream.sent) {
+            {
+                self.active_streams
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&key);
+            }
+            let _ = self.seal_stream(&key, &stream, None).await;
+            return SendResult::failed("stream prefix mismatch", SendErrorKind::BadFormat);
+        }
+        let delta = text[stream.sent.len()..].to_owned();
+        let body = json!({"channel": chat_id, "ts": stream.ts, "markdown_text": delta});
+        match self
+            .call_api(
+                "chat.appendStream",
+                &self.bot_token,
+                &body,
+                Duration::from_secs(30),
+            )
+            .await
+        {
+            Ok(_) => {
+                if let Some(active) = self
+                    .active_streams
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get_mut(&key)
+                {
+                    active.sent = text;
+                }
+                SendResult::ok(Some(stream.ts))
+            }
+            Err(error) if error.code.as_deref() == Some("message_not_in_streaming_state") => {
+                {
+                    self.active_streams
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&key);
+                }
+                let base = stream.sent.chars().count();
+                match self
+                    .start_stream(&key, draft_id, &text, metadata, base)
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(error) => {
+                        if self.stream_unsupported(&error) {
+                            *self
+                                .native_stream_unsupported
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+                        }
+                        Self::failure(&error)
+                    }
+                }
+            }
+            Err(error) => {
+                {
+                    self.active_streams
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&key);
+                }
+                if self.stream_unsupported(&error) {
+                    *self
+                        .native_stream_unsupported
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+                }
+                Self::failure(&error)
+            }
+        }
+    }
+
+    async fn edit_message_inner(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        content: &str,
+        finalize: bool,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        if let Some(blocked) = self.outbound_blocked(chat_id) {
+            return blocked;
+        }
+        let formatted = format_message(content);
+        let chunks = chunk_markdown_message_with(&formatted, MAX_MESSAGE_LENGTH, |text| {
+            text.chars().count()
+        });
+        let text = chunks.first().cloned().unwrap_or(formatted);
+        let mut body = json!({"channel": chat_id, "ts": message_id, "text": text});
+        if finalize && let Some(blocks) = self.maybe_blocks(content) {
+            body["blocks"] = Value::Array(blocks);
+        }
+        let result = match self
+            .call_api(
+                "chat.update",
+                &self.bot_token,
+                &body,
+                Duration::from_secs(30),
+            )
+            .await
+        {
+            Ok(payload) => {
+                SendResult::ok(id_text(payload.get("ts")).or_else(|| Some(message_id.to_owned())))
+            }
+            Err(error) if body.get("blocks").is_some() && Self::is_block_rejection(&error) => {
+                let mut retry = body.clone();
+                if let Some(object) = retry.as_object_mut() {
+                    object.insert("blocks".to_owned(), json!([]));
+                }
+                match self
+                    .call_api(
+                        "chat.update",
+                        &self.bot_token,
+                        &retry,
+                        Duration::from_secs(30),
+                    )
+                    .await
+                {
+                    Ok(payload) => SendResult::ok(
+                        id_text(payload.get("ts")).or_else(|| Some(message_id.to_owned())),
+                    ),
+                    Err(error) => {
+                        eprintln!(
+                            "[slack] Failed to edit message {message_id} in channel {chat_id}: {}",
+                            redact(&error.to_string(), &self.secrets())
+                        );
+                        Self::failure(&error)
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "[slack] Failed to edit message {message_id} in channel {chat_id}: {}",
+                    redact(&error.to_string(), &self.secrets())
+                );
+                Self::failure(&error)
+            }
+        };
+        if finalize {
+            let thread = Self::resolve_thread_ts(None, metadata);
+            if let Some(thread) = thread.as_deref() {
+                self.clear_thread_status(chat_id, thread).await;
+            }
+        }
+        result
+    }
+
+    async fn commit_stream(
+        &self,
+        key: &(String, String, String),
+        stream: &ActiveStream,
+        text: &str,
+        metadata: Option<&Value>,
+        delta: &str,
+        replace: bool,
+    ) -> Option<SendResult> {
+        {
+            self.active_streams
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(key);
+        }
+        let mut sealed = self.seal_stream(key, stream, Some(delta)).await;
+        if !sealed && delta.trim().is_empty() {
+            sealed = self.seal_stream(key, stream, None).await;
+        }
+        let wants_blocks = self.maybe_blocks(text).is_some();
+        let committed = if sealed && !replace && !wants_blocks {
+            true
+        } else {
+            let shown = if replace {
+                text.to_owned()
+            } else {
+                text.chars().skip(stream.base).collect()
+            };
+            let edited = self
+                .edit_message_inner(&key.1, &stream.ts, &shown, true, metadata)
+                .await;
+            edited.success || (sealed && !replace)
+        };
+        if !committed {
+            return None;
+        }
+        let thread = Self::resolve_thread_ts(None, metadata);
+        if let Some(thread) = thread.as_deref() {
+            self.clear_thread_status(&key.1, thread).await;
+        }
+        Some(SendResult::ok(Some(stream.ts.clone())))
+    }
+
+    async fn try_finalize_stream(
+        &self,
+        chat_id: &str,
+        content: &str,
+        metadata: Option<&Value>,
+    ) -> Option<SendResult> {
+        let md = metadata.unwrap_or(&Value::Null);
+        if md.get("_interim_send").and_then(Value::as_bool) == Some(true)
+            || md.get("expect_edits").and_then(Value::as_bool) == Some(true)
+        {
+            return None;
+        }
+        let key = self.stream_key(chat_id, metadata)?;
+        let stream = self
+            .active_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned()?;
+        let text = Self::strip_stream_cursor(content);
+        let (kind, delta) = Self::stream_relation(&stream.sent, &text);
+        if kind == "unrelated" {
+            let notify = md.get("notify").is_some_and(|value| truthy(Some(value)));
+            if !(notify
+                && !text.trim().is_empty()
+                && !stream.sent.trim().is_empty()
+                && Self::mrkdwn_insensitive(&text) == Self::mrkdwn_insensitive(&stream.sent))
+            {
+                return None;
+            }
+            return self
+                .commit_stream(&key, &stream, &text, metadata, "", true)
+                .await;
+        }
+        if kind == "extends" && delta.chars().count() > MAX_MESSAGE_LENGTH {
+            {
+                self.active_streams
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&key);
+            }
+            let _ = self.seal_stream(&key, &stream, None).await;
+            return None;
+        }
+        self.commit_stream(&key, &stream, &text, metadata, &delta, false)
+            .await
+    }
+
+    fn download_policy(&self) -> FetchPolicy {
+        self.fetch_policy(true)
+    }
+
+    fn fetch_policy(&self, require_slack_cdn: bool) -> FetchPolicy {
+        let max_bytes = self
+            .extra
+            .get("max_inbound_media_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_INBOUND_MEDIA_BYTES);
+        FetchPolicy {
+            allow_private: self.allow_private_urls,
+            fake_ip_ranges: Vec::new(),
+            max_bytes,
+            require_slack_cdn: require_slack_cdn && !self.allow_private_urls,
+            max_redirects: 3,
+        }
+    }
+
+    async fn resolve_slack_file_stub(&self, file: &Value) -> Option<Value> {
+        let file_id = file.get("id").and_then(Value::as_str)?;
+        let payload = self
+            .call_api(
+                "files.info",
+                &self.bot_token,
+                &json!({"file": file_id}),
+                Duration::from_secs(15),
+            )
+            .await
+            .ok()?;
+        payload
+            .get("file")
+            .filter(|value| value.is_object())
+            .cloned()
+    }
+
+    async fn cache_inbound_file(
+        &self,
+        file: &Value,
+        profile: &Path,
+    ) -> Result<(PathBuf, String, MediaKind), String> {
+        let mimetype = file
+            .get("mimetype")
+            .and_then(Value::as_str)
+            .unwrap_or("application/octet-stream")
+            .to_owned();
+        let url = file
+            .get("url_private_download")
+            .or_else(|| file.get("url_private"))
+            .and_then(Value::as_str)
+            .filter(|url| !url.is_empty())
+            .ok_or_else(|| "file had no download URL".to_owned())?;
+        if let Some(size) = file.get("size").and_then(Value::as_u64) {
+            let cap = self.download_policy().max_bytes;
+            if cap > 0 && size > cap {
+                return Err(format!("attachment too large ({size} bytes)"));
+            }
+        }
+        let fetched = media::fetch_media(
+            &self.client,
+            url,
+            Some(self.bot_token.as_str()),
+            &self.download_policy(),
+        )
+        .await?;
+        let mimetype = fetched.content_type.unwrap_or(mimetype);
+        let kind = MediaKind::from_mime(&mimetype);
+        let default_ext = match kind {
+            MediaKind::Image => ".png",
+            MediaKind::Audio => ".ogg",
+            MediaKind::Video => ".mp4",
+            MediaKind::Document => ".bin",
+        };
+        let ext = if let Some(name) = file.get("name").and_then(Value::as_str) {
+            Path::new(name)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| format!(".{ext}"))
+                .unwrap_or_else(|| media::extension_for_mime(&mimetype, default_ext))
+        } else {
+            media::extension_for_mime(&mimetype, default_ext)
+        };
+        let path = media::cache_media_bytes(profile, kind, &ext, &fetched.bytes)
+            .map_err(|error| format!("cache write failed: {error}"))?;
+        Ok((path, mimetype, kind))
+    }
+
+    async fn collect_inbound_media(
+        &self,
+        event: &Value,
+        text: &mut String,
+    ) -> Vec<MediaAttachment> {
+        let files = files_with_forwarded(event.get("files"), event.get("attachments"));
+        let mut media_items = Vec::new();
+        let mut notices = Vec::new();
+        for mut file in files {
+            if file.get("file_access").and_then(Value::as_str) == Some("check_file_info") {
+                match self.resolve_slack_file_stub(&file).await {
+                    Some(full) => file = full,
+                    None => continue,
+                }
+            }
+            let mimetype = file
+                .get("mimetype")
+                .and_then(Value::as_str)
+                .unwrap_or("application/octet-stream")
+                .to_owned();
+            let kind = MediaKind::from_mime(&mimetype);
+            let message_type = match kind {
+                MediaKind::Image => MessageType::Photo,
+                MediaKind::Audio => MessageType::Audio,
+                MediaKind::Video => MessageType::Video,
+                MediaKind::Document => MessageType::Document,
+            };
+            let file_name = file.get("name").and_then(Value::as_str).map(str::to_owned);
+            let location = if let Some(profile) = self.profile.as_deref() {
+                match self.cache_inbound_file(&file, profile).await {
+                    Ok((path, _mime, _kind)) => path.to_string_lossy().into_owned(),
+                    Err(error) => {
+                        notices.push(format!(
+                            "{}: {error}",
+                            file_name.as_deref().unwrap_or("attachment")
+                        ));
+                        file.get("url_private_download")
+                            .or_else(|| file.get("url_private"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned()
+                    }
+                }
+            } else {
+                file.get("url_private_download")
+                    .or_else(|| file.get("url_private"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned()
+            };
+            if location.is_empty() {
+                continue;
+            }
+            media_items.push(MediaAttachment {
+                kind: message_type,
+                location,
+                mime_type: Some(mimetype),
+                file_name,
+            });
+        }
+        if !notices.is_empty() {
+            let block = format!(
+                "[Slack attachment notice]\n{}",
+                notices
+                    .iter()
+                    .map(|notice| format!("- {notice}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            *text = if text.is_empty() {
+                block
+            } else {
+                format!("{block}\n\n{text}")
+            };
+        }
+        media_items
+    }
+
+    fn validate_outbound_media(&self, location: &str) -> Option<SendResult> {
+        let policy = self.media_policy.as_ref()?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs_f64())
+            .unwrap_or(0.0);
+        if policy.validate(location, now).is_none() {
+            return Some(SendResult::failed(
+                format!("media delivery blocked by policy: {location}"),
+                SendErrorKind::Forbidden,
+            ));
+        }
+        None
+    }
+
+    /// Upload a local file through Slack's external upload flow (`files_upload_v2` wire protocol),
+    /// with a legacy multipart `files.upload` fallback for stand-ins that expose only that method.
+    pub async fn upload_file(
+        &self,
+        chat_id: &str,
+        file_path: &str,
+        caption: Option<&str>,
+        file_name: Option<&str>,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        if let Some(blocked) = self.outbound_blocked(chat_id) {
+            return blocked;
+        }
+        if let Some(blocked) = self.validate_outbound_media(file_path) {
+            return blocked;
+        }
+        let Ok(bytes) = std::fs::read(file_path) else {
+            return SendResult::failed(
+                format!("File not found: {file_path}"),
+                SendErrorKind::NotFound,
+            );
+        };
+        if bytes.len() as u64 > SLACK_MAX_UPLOAD_BYTES {
+            return SendResult::failed(
+                format!(
+                    "File too large for Slack upload: {} bytes (limit {})",
+                    bytes.len(),
+                    SLACK_MAX_UPLOAD_BYTES
+                ),
+                SendErrorKind::BadFormat,
+            );
+        }
+        let default_name = Path::new(file_path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("file.bin");
+        let filename = file_name
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(default_name);
+        let chat = self.dm_target(chat_id).await;
+        let thread_ts = Self::resolve_thread_ts(None, metadata);
+        let upload = self
+            .call_api(
+                "files.getUploadURLExternal",
+                &self.bot_token,
+                &json!({"filename": filename, "length": bytes.len()}),
+                Duration::from_secs(30),
+            )
+            .await;
+        let result = match upload {
+            Ok(payload) => {
+                let upload_url = payload
+                    .get("upload_url")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let file_id = payload
+                    .get("file_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                match (upload_url, file_id) {
+                    (Some(upload_url), Some(file_id)) => {
+                        self.complete_external_upload(
+                            &upload_url,
+                            &file_id,
+                            filename,
+                            &bytes,
+                            &chat,
+                            caption,
+                            thread_ts.as_deref(),
+                        )
+                        .await
+                    }
+                    _ => {
+                        self.upload_legacy_multipart(
+                            &chat,
+                            filename,
+                            &bytes,
+                            caption,
+                            thread_ts.as_deref(),
+                        )
+                        .await
+                    }
+                }
+            }
+            Err(error)
+                if error.code.as_deref() == Some("unknown_method") || error.status == Some(404) =>
+            {
+                self.upload_legacy_multipart(&chat, filename, &bytes, caption, thread_ts.as_deref())
+                    .await
+            }
+            Err(error) => {
+                eprintln!(
+                    "[slack] Upload failed: {}",
+                    redact(&error.to_string(), &self.secrets())
+                );
+                Self::failure(&error)
+            }
+        };
+        if result.success
+            && let Some(thread_ts) = thread_ts.as_deref()
+        {
+            self.register_bot_message_ts(&self.metadata_team_id(metadata), thread_ts);
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn complete_external_upload(
+        &self,
+        upload_url: &str,
+        file_id: &str,
+        filename: &str,
+        bytes: &[u8],
+        chat_id: &str,
+        caption: Option<&str>,
+        thread_ts: Option<&str>,
+    ) -> SendResult {
+        let body = reqwest::multipart::Form::new().part(
+            "file",
+            reqwest::multipart::Part::bytes(bytes.to_vec()).file_name(filename.to_owned()),
+        );
+        match self
+            .client
+            .post(upload_url)
+            .multipart(body)
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await
+        {
+            Ok(response) if response.status().is_success() => {}
+            Ok(response) => {
+                return SendResult::failed(
+                    format!("Slack upload endpoint returned HTTP {}", response.status()),
+                    SendErrorKind::Transient,
+                );
+            }
+            Err(error) => {
+                return SendResult::failed(
+                    format!("Slack upload failed: {error}"),
+                    SendErrorKind::Transient,
+                );
+            }
+        }
+        let mut body = json!({
+            "files": [{"id": file_id, "title": filename}],
+            "channel_id": chat_id,
+        });
+        if let Some(caption) = caption.filter(|caption| !caption.trim().is_empty()) {
+            body["initial_comment"] = json!(caption);
+        }
+        if let Some(thread_ts) = thread_ts.filter(|value| !value.is_empty()) {
+            body["thread_ts"] = json!(thread_ts);
+        }
+        match self
+            .call_api(
+                "files.completeUploadExternal",
+                &self.bot_token,
+                &body,
+                Duration::from_secs(30),
+            )
+            .await
+        {
+            Ok(payload) => {
+                let message_id = payload
+                    .pointer("/files/0/id")
+                    .or_else(|| payload.get("file").and_then(|f| f.get("id")))
+                    .or_else(|| payload.get("ts"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                SendResult::ok(message_id)
+            }
+            Err(error) => {
+                eprintln!(
+                    "[slack] Upload complete failed: {}",
+                    redact(&error.to_string(), &self.secrets())
+                );
+                Self::failure(&error)
+            }
+        }
+    }
+
+    async fn upload_legacy_multipart(
+        &self,
+        chat_id: &str,
+        filename: &str,
+        bytes: &[u8],
+        caption: Option<&str>,
+        thread_ts: Option<&str>,
+    ) -> SendResult {
+        let mut form = reqwest::multipart::Form::new()
+            .text("channels", chat_id.to_owned())
+            .text("filename", filename.to_owned())
+            .part(
+                "file",
+                reqwest::multipart::Part::bytes(bytes.to_vec()).file_name(filename.to_owned()),
+            );
+        if let Some(caption) = caption.filter(|caption| !caption.trim().is_empty()) {
+            form = form.text("initial_comment", caption.to_owned());
+        }
+        if let Some(thread_ts) = thread_ts.filter(|value| !value.is_empty()) {
+            form = form.text("thread_ts", thread_ts.to_owned());
+        }
+        let url = format!("{}/files.upload", self.api_base);
+        let response = self
+            .client
+            .post(&url)
+            .header("Authorization", format!("Bearer {}", self.bot_token))
+            .multipart(form)
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                return SendResult::failed(
+                    redact(&format!("Slack upload failed: {error}"), &self.secrets()),
+                    SendErrorKind::Transient,
+                );
+            }
+        };
+        let payload: Value = response.json().await.unwrap_or(Value::Null);
+        if payload.get("ok").and_then(Value::as_bool) == Some(true) {
+            let message_id = payload
+                .pointer("/file/id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            SendResult::ok(message_id)
+        } else {
+            let code = payload
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown_method");
+            SendResult::failed(
+                format!("Slack API error {code}"),
+                match code {
+                    "invalid_auth" | "not_authed" | "missing_scope" => SendErrorKind::Forbidden,
+                    _ => SendErrorKind::Unknown,
+                },
+            )
+        }
+    }
+
     fn format_and_chunks(&self, content: &str) -> Vec<String> {
         let formatted = format_message(content);
         chunk_markdown_message_with(&formatted, MAX_MESSAGE_LENGTH, |text| text.chars().count())
@@ -1740,6 +3085,11 @@ impl SlackPlatform {
         let chunks = self.format_and_chunks(content);
         let unfurl = unfurl_kwargs(&self.extra);
         let broadcast = truthy(self.extra.get("reply_broadcast"));
+        let blocks = if chunks.len() == 1 {
+            self.maybe_blocks(content)
+        } else {
+            None
+        };
         let mut ids = Vec::new();
         let mut last_payload = Value::Null;
         for (index, chunk) in chunks.iter().enumerate() {
@@ -1754,15 +3104,13 @@ impl SlackPlatform {
                         object.insert("reply_broadcast".to_owned(), json!(true));
                     }
                 }
+                if index == 0
+                    && let Some(blocks) = blocks.as_ref()
+                {
+                    object.insert("blocks".to_owned(), Value::Array(blocks.clone()));
+                }
             }
-            let payload = self
-                .call_api(
-                    "chat.postMessage",
-                    &self.bot_token,
-                    &body,
-                    Duration::from_secs(30),
-                )
-                .await?;
+            let payload = self.post_message_body(&body).await?;
             if let Some(ts) = id_text(payload.get("ts")) {
                 ids.push(ts);
             }
@@ -1812,6 +3160,764 @@ impl SlackPlatform {
         failed
     }
 
+    /// Edit with explicit finalize flag and thread metadata (Block Kit only on finalize).
+    pub async fn edit_message_with(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        content: &str,
+        finalize: bool,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        self.edit_message_inner(chat_id, message_id, content, finalize, metadata)
+            .await
+    }
+
+    /// Upstream `_is_interactive_user_authorized`: gateway allowlists applied to a Slack click.
+    pub fn interactive_user_authorized(&self, user_id: &str, channel_id: &str) -> bool {
+        if user_id.is_empty() {
+            return false;
+        }
+        let is_dm = channel_id.starts_with('D');
+        let mut source = SessionSource::new(PlatformId::new("slack"), channel_id);
+        source.chat_type = if is_dm { ChatType::Dm } else { ChatType::Group };
+        source.user_id = Some(user_id.to_owned());
+        let names = authz_names();
+        let env = |name: &str| self.env(name);
+        crate::authz::is_authorized(&source, &names, None, &env)
+    }
+
+    fn approval_button_blocks(
+        command: &str,
+        description: Option<&str>,
+        session_key: &str,
+        allow_permanent: bool,
+        allow_session: bool,
+        allow_once: bool,
+        smart_denied: bool,
+    ) -> (String, Vec<Value>) {
+        let header = "⚠️ *Approval required*\n";
+        let mut command_text = command.trim().to_owned();
+        if smart_denied {
+            command_text.push_str("\n\n*This approval covers one operation only.*");
+        }
+        let mut body = format!("{header}\n```\n{command_text}\n```");
+        if let Some(description) = description.filter(|text| !text.trim().is_empty()) {
+            let truncated: String = description.chars().take(500).collect();
+            body.push_str(&format!("\n\n{truncated}"));
+        }
+        // Budget the section text to Slack's 3000-char cap while keeping the command visible.
+        if body.chars().count() > MAX_SECTION_TEXT {
+            body = body.chars().take(MAX_SECTION_TEXT - 1).collect();
+            body.push('…');
+        }
+        let mut actions = Vec::new();
+        if allow_once {
+            actions.push(button(
+                "Allow Once",
+                "hermes_approve_once",
+                session_key,
+                "primary",
+                false,
+            ));
+        }
+        if allow_session && !smart_denied {
+            actions.push(button(
+                "Allow Session",
+                "hermes_approve_session",
+                session_key,
+                "",
+                false,
+            ));
+        }
+        if allow_permanent && allow_session && !smart_denied {
+            actions.push(button(
+                "Always Allow",
+                "hermes_approve_always",
+                session_key,
+                "primary",
+                false,
+            ));
+        }
+        actions.push(button("Deny", "hermes_deny", session_key, "danger", false));
+        let blocks = vec![
+            json!({"type": "section", "text": {"type": "mrkdwn", "text": body}}),
+            json!({"type": "actions", "elements": actions}),
+        ];
+        let fallback = format!(
+            "Approval required: {}",
+            command.chars().take(100).collect::<String>()
+        );
+        (fallback, blocks)
+    }
+
+    async fn post_interactive_blocks(
+        &self,
+        chat_id: &str,
+        text: &str,
+        blocks: Vec<Value>,
+        metadata: Option<&Value>,
+    ) -> Result<Value, ApiError> {
+        let chat = self.dm_target(chat_id).await;
+        let mut body = json!({
+            "channel": chat,
+            "text": text,
+            "blocks": sanitize_blocks(Some(blocks)).unwrap_or_default(),
+        });
+        if let Some(thread_ts) = Self::resolve_thread_ts(None, metadata) {
+            body["thread_ts"] = json!(thread_ts);
+        }
+        self.call_api(
+            "chat.postMessage",
+            &self.bot_token,
+            &body,
+            Duration::from_secs(30),
+        )
+        .await
+    }
+
+    /// Send a Block Kit approval prompt with Allow Once/Session/Always/Deny buttons.
+    pub async fn send_exec_approval(
+        &self,
+        chat_id: &str,
+        command: &str,
+        session_key: &str,
+        description: Option<&str>,
+    ) -> SendResult {
+        self.send_exec_approval_with(
+            chat_id,
+            command,
+            session_key,
+            description,
+            true,
+            true,
+            true,
+            false,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_exec_approval_with(
+        &self,
+        chat_id: &str,
+        command: &str,
+        session_key: &str,
+        description: Option<&str>,
+        allow_permanent: bool,
+        allow_session: bool,
+        allow_once: bool,
+        smart_denied: bool,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        if let Some(blocked) = self.outbound_blocked(chat_id) {
+            return blocked;
+        }
+        let (text, blocks) = Self::approval_button_blocks(
+            command,
+            description,
+            session_key,
+            allow_permanent,
+            allow_session,
+            allow_once,
+            smart_denied,
+        );
+        match self
+            .post_interactive_blocks(chat_id, &text, blocks, metadata)
+            .await
+        {
+            Ok(payload) => {
+                let ts = id_text(payload.get("ts"));
+                if let Some(ts) = ts.as_deref() {
+                    self.approval_resolved
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(ts.to_owned(), false);
+                }
+                SendResult::ok(ts)
+            }
+            Err(error) => {
+                eprintln!(
+                    "[slack] send_exec_approval failed: {}",
+                    redact(&error.to_string(), &self.secrets())
+                );
+                Self::failure(&error)
+            }
+        }
+    }
+
+    /// Send a Block Kit slash-command confirmation card.
+    pub async fn send_slash_confirm(
+        &self,
+        chat_id: &str,
+        title: &str,
+        message: &str,
+        session_key: &str,
+        confirm_id: &str,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        if let Some(blocked) = self.outbound_blocked(chat_id) {
+            return blocked;
+        }
+        let title = if title.trim().is_empty() {
+            "Confirm action"
+        } else {
+            title
+        };
+        let title: String = title.chars().take(150).collect();
+        let prefix = format!("*{title}*\n\n");
+        let budget = MAX_SECTION_TEXT.saturating_sub(prefix.chars().count() + 3);
+        let folded: String = message.chars().take(budget).collect();
+        let body = if message.chars().count() > budget {
+            format!("{folded}...")
+        } else {
+            folded
+        };
+        let value = format!("{session_key}|{confirm_id}");
+        let blocks = vec![
+            json!({"type": "section", "text": {"type": "mrkdwn", "text": format!("{prefix}{body}")}}),
+            json!({"type": "actions", "elements": [
+                button("Approve Once", "hermes_confirm_once", &value, "primary", false),
+                button("Always Approve", "hermes_confirm_always", &value, "", false),
+                button("Cancel", "hermes_confirm_cancel", &value, "danger", false),
+            ]}),
+        ];
+        let fallback = format!("{title}: {}", body.chars().take(100).collect::<String>());
+        match self
+            .post_interactive_blocks(chat_id, &fallback, blocks, metadata)
+            .await
+        {
+            Ok(payload) => SendResult::ok(id_text(payload.get("ts"))),
+            Err(error) => Self::failure(&error),
+        }
+    }
+
+    /// Send a Block Kit clarify prompt with one button per choice plus "Other".
+    pub async fn send_clarify(
+        &self,
+        chat_id: &str,
+        question: &str,
+        choices: &[String],
+        clarify_id: &str,
+        session_key: &str,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        if let Some(blocked) = self.outbound_blocked(chat_id) {
+            return blocked;
+        }
+        let escaped_question = escape_slack_text(question);
+        let positional = choices.iter().any(|choice| choice.chars().count() > 40);
+        let mut lines = vec![escaped_question];
+        for (index, choice) in choices.iter().enumerate() {
+            lines.push(format!("{}. {}", index + 1, escape_slack_text(choice)));
+        }
+        let mut body = lines.join("\n");
+        if body.chars().count() > MAX_SECTION_TEXT {
+            // Keep every numbered option line visible, trimming lines from the end.
+            let mut kept = vec![lines[0].clone()];
+            for line in lines.iter().skip(1) {
+                let candidate = format!("{}\n{}", kept.join("\n"), line);
+                if candidate.chars().count() > MAX_SECTION_TEXT - 1 {
+                    let line_trimmed: String = line.chars().take(80).collect();
+                    kept.push(format!("{line_trimmed}…"));
+                } else {
+                    kept.push(line.clone());
+                }
+            }
+            body = kept.join("\n");
+            if body.chars().count() > MAX_SECTION_TEXT {
+                body = body.chars().take(MAX_SECTION_TEXT - 1).collect();
+                body.push('…');
+            }
+        }
+        let mut elements = Vec::new();
+        for (index, choice) in choices.iter().enumerate() {
+            let label = if positional {
+                format!("{}", index + 1)
+            } else {
+                choice.chars().take(75).collect::<String>()
+            };
+            elements.push(button(
+                &label,
+                &format!("hermes_clarify_choice_{index}"),
+                &format!("{clarify_id}|{index}"),
+                "",
+                false,
+            ));
+        }
+        elements.push(button(
+            "✏️ Other…",
+            "hermes_clarify_other",
+            &format!("{clarify_id}|other"),
+            "",
+            false,
+        ));
+        let blocks = vec![
+            json!({"type": "section", "text": {"type": "mrkdwn", "text": body}}),
+            json!({"type": "actions", "elements": elements}),
+        ];
+        let fallback = question.chars().take(100).collect::<String>();
+        match self
+            .post_interactive_blocks(chat_id, &fallback, blocks, metadata)
+            .await
+        {
+            Ok(payload) => {
+                let ts = id_text(payload.get("ts"));
+                if let Some(ts) = ts.as_deref() {
+                    let resolved_chat = self.dm_target(chat_id).await;
+                    self.clarify_resolved
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(ts.to_owned(), false);
+                    self.clarify_messages
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(
+                            clarify_id.to_owned(),
+                            (resolved_chat, ts.to_owned(), question.to_owned()),
+                        );
+                    let _ = session_key;
+                }
+                SendResult::ok(ts)
+            }
+            Err(error) => Self::failure(&error),
+        }
+    }
+
+    fn section_text(message: &Value) -> String {
+        message
+            .get("blocks")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|block| block.get("type").and_then(Value::as_str) == Some("section"))
+            .and_then(|block| block.get("text"))
+            .and_then(|text| text.get("text"))
+            .and_then(Value::as_str)
+            .map(|text| text.chars().take(MAX_SECTION_TEXT).collect())
+            .unwrap_or_default()
+    }
+
+    async fn finalize_interactive_message(
+        &self,
+        channel_id: &str,
+        message_ts: &str,
+        original_text: &str,
+        decision_text: &str,
+        placeholder: &str,
+    ) {
+        let section = if original_text.trim().is_empty() {
+            placeholder.to_owned()
+        } else {
+            original_text.to_owned()
+        };
+        let blocks = vec![
+            json!({"type": "section", "text": {"type": "mrkdwn", "text": section}}),
+            json!({"type": "context", "elements": [{"type": "mrkdwn", "text": decision_text}]}),
+        ];
+        let body = json!({
+            "channel": channel_id,
+            "ts": message_ts,
+            "text": decision_text,
+            "blocks": sanitize_blocks(Some(blocks)).unwrap_or_default(),
+        });
+        if let Err(error) = self
+            .call_api(
+                "chat.update",
+                &self.bot_token,
+                &body,
+                Duration::from_secs(15),
+            )
+            .await
+        {
+            eprintln!(
+                "[slack] Failed to update interactive message: {}",
+                redact(&error.to_string(), &self.secrets())
+            );
+        }
+    }
+
+    fn record_decision(&self, decision: Value) {
+        self.interaction_decisions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(decision);
+    }
+
+    /// Handle a Socket Mode `block_actions` payload: authorize the clicker, apply the pending
+    /// decision, rewrite the card without buttons, and record the outcome.
+    pub async fn handle_block_actions(&self, payload: &Value) -> Option<Value> {
+        let body = payload;
+        let action = body
+            .get("actions")
+            .and_then(Value::as_array)
+            .and_then(|actions| actions.first())?
+            .clone();
+        let action_id = action
+            .get("action_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let value = action.get("value").and_then(Value::as_str).unwrap_or("");
+        let channel_id = body
+            .get("channel")
+            .and_then(|channel| channel.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let user_id = body
+            .get("user")
+            .and_then(|user| user.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let user_name = body
+            .get("user")
+            .and_then(|user| user.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let message = body.get("message").cloned().unwrap_or(Value::Null);
+        let msg_ts = message
+            .get("ts")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if !self.interactive_user_authorized(user_id, channel_id) {
+            eprintln!("[slack] Unauthorized interactive click by {user_id}");
+            return None;
+        }
+        if action_id == "hermes_feedback" {
+            let decision = json!({
+                "action_id": action_id,
+                "value": value,
+                "user_id": user_id,
+                "user_name": user_name,
+                "channel_id": channel_id,
+                "message_ts": msg_ts,
+                "authorized": true,
+                "kind": "feedback",
+            });
+            self.record_decision(decision.clone());
+            return Some(decision);
+        }
+        let original_text = Self::section_text(&message);
+        if let Some(choice) = match action_id {
+            "hermes_approve_once" => Some("once"),
+            "hermes_approve_session" => Some("session"),
+            "hermes_approve_always" => Some("always"),
+            "hermes_deny" => Some("deny"),
+            _ => None,
+        } {
+            let key = msg_ts.clone();
+            let already = {
+                let mut resolved = self
+                    .approval_resolved
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(flag) = resolved.get_mut(&key) {
+                    if *flag {
+                        true
+                    } else {
+                        *flag = true;
+                        false
+                    }
+                } else {
+                    resolved.insert(key.clone(), true);
+                    false
+                }
+            };
+            if already {
+                return None;
+            }
+            let label = match choice {
+                "once" => "Approved once",
+                "session" => "Approved for session",
+                "always" => "Approved permanently",
+                _ => "Denied",
+            };
+            let decision_text = format!("{label} by {user_name}");
+            self.finalize_interactive_message(
+                channel_id,
+                &msg_ts,
+                &original_text,
+                &decision_text,
+                "Command approval request",
+            )
+            .await;
+            let decision = json!({
+                "kind": "approval",
+                "action_id": action_id,
+                "choice": choice,
+                "session_key": value,
+                "user_id": user_id,
+                "user_name": user_name,
+                "channel_id": channel_id,
+                "message_ts": msg_ts,
+                "decision_text": decision_text,
+                "authorized": true,
+            });
+            self.record_decision(decision.clone());
+            return Some(decision);
+        }
+        if let Some(choice) = match action_id {
+            "hermes_confirm_once" => Some("once"),
+            "hermes_confirm_always" => Some("always"),
+            "hermes_confirm_cancel" => Some("cancel"),
+            _ => None,
+        } {
+            let (session_key, confirm_id) = value.split_once('|').unwrap_or((value, ""));
+            let label = match choice {
+                "once" => "Approved once",
+                "always" => "Always approved",
+                _ => "Cancelled",
+            };
+            let decision_text = format!("{label} by {user_name}");
+            self.finalize_interactive_message(
+                channel_id,
+                &msg_ts,
+                &original_text,
+                &decision_text,
+                "Confirmation prompt",
+            )
+            .await;
+            let decision = json!({
+                "kind": "slash_confirm",
+                "action_id": action_id,
+                "choice": choice,
+                "session_key": session_key,
+                "confirm_id": confirm_id,
+                "user_id": user_id,
+                "user_name": user_name,
+                "channel_id": channel_id,
+                "message_ts": msg_ts,
+                "decision_text": decision_text,
+                "authorized": true,
+            });
+            self.record_decision(decision.clone());
+            return Some(decision);
+        }
+        if action_id == "hermes_clarify_other" || action_id.starts_with("hermes_clarify_choice_") {
+            let (clarify_id, index) = value.split_once('|').unwrap_or((value, ""));
+            let choice = if action_id == "hermes_clarify_other" {
+                "other".to_owned()
+            } else {
+                index.to_owned()
+            };
+            let already = {
+                let mut resolved = self
+                    .clarify_resolved
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(flag) = resolved.get_mut(&msg_ts) {
+                    if *flag {
+                        true
+                    } else {
+                        *flag = true;
+                        false
+                    }
+                } else {
+                    resolved.insert(msg_ts.clone(), true);
+                    false
+                }
+            };
+            if already {
+                return None;
+            }
+            let question = self
+                .clarify_messages
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(clarify_id)
+                .map(|(_, _, question)| question.clone())
+                .unwrap_or_else(|| original_text.clone());
+            let decision_text = format!("Selected option {choice} by {user_name}");
+            self.finalize_interactive_message(
+                channel_id,
+                &msg_ts,
+                &question,
+                &decision_text,
+                "Clarification",
+            )
+            .await;
+            let decision = json!({
+                "kind": "clarify",
+                "action_id": action_id,
+                "choice": choice,
+                "clarify_id": clarify_id,
+                "user_id": user_id,
+                "user_name": user_name,
+                "channel_id": channel_id,
+                "message_ts": msg_ts,
+                "decision_text": decision_text,
+                "authorized": true,
+            });
+            self.record_decision(decision.clone());
+            return Some(decision);
+        }
+        None
+    }
+
+    fn stash_slash_context(&self, team_id: &str, channel_id: &str, user_id: &str, url: &str) {
+        if url.is_empty() || channel_id.is_empty() || user_id.is_empty() {
+            return;
+        }
+        let mut contexts = self
+            .slash_contexts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if contexts.len() >= CACHE_MAX {
+            contexts.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(30 * 60));
+            if contexts.len() >= CACHE_MAX
+                && let Some(oldest) = contexts
+                    .iter()
+                    .min_by_key(|(_, (_, at))| *at)
+                    .map(|(key, _)| key.clone())
+            {
+                contexts.remove(&oldest);
+            }
+        }
+        contexts.insert(
+            (
+                team_id.to_owned(),
+                channel_id.to_owned(),
+                user_id.to_owned(),
+            ),
+            (url.to_owned(), Instant::now()),
+        );
+    }
+
+    /// Post a slash reply through a stashed `response_url` (ephemeral ack replacement), falling
+    /// back to chat.postEphemeral when the response URL fails.
+    pub async fn send_slash_reply(
+        &self,
+        team_id: &str,
+        channel_id: &str,
+        user_id: &str,
+        content: &str,
+        replace_original: bool,
+    ) -> SendResult {
+        let url = self
+            .slash_contexts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(
+                team_id.to_owned(),
+                channel_id.to_owned(),
+                user_id.to_owned(),
+            ))
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(30 * 60))
+            .map(|(url, _)| url.clone());
+        if let Some(url) = url {
+            let chunks =
+                chunk_markdown_message_with(&format_message(content), MAX_MESSAGE_LENGTH, |text| {
+                    text.chars().count()
+                });
+            let mut last_id = None;
+            for (index, chunk) in chunks.iter().enumerate() {
+                let payload = if index == 0 && replace_original {
+                    json!({"text": chunk, "replace_original": true})
+                } else {
+                    json!({"text": chunk, "response_type": "ephemeral"})
+                };
+                match self
+                    .client
+                    .post(&url)
+                    .json(&payload)
+                    .timeout(Duration::from_secs(10))
+                    .send()
+                    .await
+                {
+                    Ok(response) if response.status().is_success() => {}
+                    _ => {
+                        // Fall back to chat.postEphemeral below.
+                        last_id = None;
+                        break;
+                    }
+                }
+                last_id = Some("response_url".to_owned());
+            }
+            if last_id.is_some() {
+                return SendResult::ok(last_id);
+            }
+        }
+        match self
+            .call_api(
+                "chat.postEphemeral",
+                &self.bot_token,
+                &json!({"channel": channel_id, "user": user_id, "text": format_message(content)}),
+                Duration::from_secs(15),
+            )
+            .await
+        {
+            Ok(payload) => SendResult::ok(id_text(payload.get("message_ts"))),
+            Err(error) => Self::failure(&error),
+        }
+    }
+
+    fn slash_channel_gated(&self, channel_id: &str) -> bool {
+        if self.is_ignored_channel(channel_id) {
+            return true;
+        }
+        let allowed = channel_set(
+            &self.extra,
+            &self.env,
+            "allowed_channels",
+            "SLACK_ALLOWED_CHANNELS",
+            false,
+        );
+        !allowed.is_empty() && !channel_id.starts_with('D') && !allowed.contains(channel_id)
+    }
+
+    /// Handle a Socket Mode `slash_commands` payload by normalizing it to a COMMAND event.
+    pub async fn handle_slash_payload(&self, payload: &Value, inbound: &InboundSender) -> bool {
+        let channel_id = payload
+            .get("channel_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let user_id = payload.get("user_id").and_then(Value::as_str).unwrap_or("");
+        let team_id = payload
+            .get("team_id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.bot_team_id().unwrap_or_default());
+        if channel_id.is_empty() {
+            return true;
+        }
+        if self.slash_channel_gated(channel_id) {
+            return true;
+        }
+        let is_dm = channel_id.starts_with('D');
+        if is_dm && self.flag("disable_dms", "SLACK_DISABLE_DMS", true) {
+            return true;
+        }
+        let text = slash_command_text(payload);
+        let thread_id = slash_thread_id(payload);
+        if let Some(response_url) = payload.get("response_url").and_then(Value::as_str)
+            && text.starts_with('/')
+        {
+            self.stash_slash_context(&team_id, channel_id, user_id, response_url);
+        }
+        let (user_name, _) = self.resolve_user(user_id, &team_id).await;
+        let channel_name = self.resolve_channel_name(channel_id, &team_id).await;
+        let mut source = SessionSource::new(PlatformId::new("slack"), channel_id.to_owned());
+        source.chat_type = if is_dm { ChatType::Dm } else { ChatType::Group };
+        source.chat_name = (!channel_name.is_empty()).then_some(channel_name);
+        source.user_id = (!user_id.is_empty()).then(|| user_id.to_owned());
+        source.user_name = (!user_name.is_empty()).then_some(user_name);
+        source.thread_id = thread_id;
+        source.scope_id = (!team_id.is_empty()).then_some(team_id);
+        source.message_id = payload
+            .get("trigger_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let mut event = MessageEvent::text(source, text);
+        event.message_type = if event.text.starts_with('/') {
+            MessageType::Command
+        } else {
+            MessageType::Text
+        };
+        inbound.send(event).await.is_ok()
+    }
+
     fn outbound_blocked(&self, chat_id: &str) -> Option<SendResult> {
         if self.is_ignored_channel(chat_id) {
             eprintln!("[slack] Suppressed outbound send to configured ignored channel {chat_id}");
@@ -1822,6 +3928,12 @@ impl SlackPlatform {
         }
         None
     }
+}
+
+fn escape_slack_text(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 /// Slack mention detection text: flat text plus non-quoted Block Kit mentions.
@@ -2294,6 +4406,23 @@ pub fn format_message(content: &str) -> String {
 }
 
 impl SlackPlatform {
+    async fn handle_envelope(&self, value: &Value, inbound: &InboundSender) -> bool {
+        let Some(payload) = value.get("payload") else {
+            return true;
+        };
+        match value.get("type").and_then(Value::as_str) {
+            Some("events_api") => self.handle_event_payload(payload, inbound).await,
+            Some("interactive") | Some("block_actions") => {
+                self.handle_block_actions(payload).await;
+                true
+            }
+            Some("slash_commands") | Some("slash_command") => {
+                self.handle_slash_payload(payload, inbound).await
+            }
+            _ => true,
+        }
+    }
+
     async fn run_socket<S>(
         &self,
         mut socket: tokio_tungstenite::WebSocketStream<S>,
@@ -2335,10 +4464,7 @@ impl SlackPlatform {
                     if value.get("type").and_then(Value::as_str) == Some("disconnect") {
                         return true;
                     }
-                    if value.get("type").and_then(Value::as_str) == Some("events_api")
-                        && let Some(payload) = value.get("payload")
-                        && !self.handle_event_payload(payload, inbound).await
-                    {
+                    if !self.handle_envelope(&value, inbound).await {
                         return false;
                     }
                 }
@@ -2359,10 +4485,7 @@ impl SlackPlatform {
                     if value.get("type").and_then(Value::as_str) == Some("disconnect") {
                         return true;
                     }
-                    if value.get("type").and_then(Value::as_str) == Some("events_api")
-                        && let Some(payload) = value.get("payload")
-                        && !self.handle_event_payload(payload, inbound).await
-                    {
+                    if !self.handle_envelope(&value, inbound).await {
                         return false;
                     }
                 }
@@ -2479,13 +4602,23 @@ impl Platform for SlackPlatform {
     }
 
     fn capabilities(&self) -> PlatformCapabilities {
+        let connected = *self
+            .connected
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let unsupported = *self
+            .native_stream_unsupported
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         PlatformCapabilities {
             supports_edit: true,
             supports_reactions: true,
             supports_typing: true,
             supports_threads: true,
-            supports_media: false,
-            supports_draft_streaming: false,
+            supports_media: true,
+            supports_draft_streaming: connected
+                && !unsupported
+                && unfurl_kwargs(&self.extra).is_empty(),
             max_message_length: Some(MAX_MESSAGE_LENGTH),
             length_unit: LengthUnit::Chars,
         }
@@ -2504,6 +4637,10 @@ impl Platform for SlackPlatform {
             .bot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(info);
+        *self
+            .connected
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
         Ok(true)
     }
 
@@ -2516,6 +4653,11 @@ impl Platform for SlackPlatform {
         {
             stop.cancel();
         }
+        *self
+            .connected
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+        self.seal_all_streams().await;
         self.bot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2554,6 +4696,9 @@ impl Platform for SlackPlatform {
                 self.clear_thread_status(&chat_id, thread_ts).await;
             }
             return SendResult::ok(None);
+        }
+        if let Some(committed) = self.try_finalize_stream(&chat_id, content, metadata).await {
+            return committed;
         }
         let result = self
             .post_chunks(&chat_id, content, thread_ts.as_deref())
@@ -2596,35 +4741,8 @@ impl Platform for SlackPlatform {
     }
 
     async fn edit_message(&self, chat_id: &str, message_id: &str, content: &str) -> SendResult {
-        if let Some(blocked) = self.outbound_blocked(chat_id) {
-            return blocked;
-        }
-        let formatted = format_message(content);
-        let chunks = chunk_markdown_message_with(&formatted, MAX_MESSAGE_LENGTH, |text| {
-            text.chars().count()
-        });
-        let text = chunks.first().cloned().unwrap_or(formatted);
-        let body = json!({"channel": chat_id, "ts": message_id, "text": text});
-        match self
-            .call_api(
-                "chat.update",
-                &self.bot_token,
-                &body,
-                Duration::from_secs(30),
-            )
+        self.edit_message_inner(chat_id, message_id, content, true, None)
             .await
-        {
-            Ok(payload) => {
-                SendResult::ok(id_text(payload.get("ts")).or_else(|| Some(message_id.to_owned())))
-            }
-            Err(error) => {
-                eprintln!(
-                    "[slack] Failed to edit message {message_id} in channel {chat_id}: {}",
-                    redact(&error.to_string(), &self.secrets())
-                );
-                Self::failure(&error)
-            }
-        }
     }
 
     async fn react(&self, chat_id: &str, message_id: &str, emoji: &str) -> SendResult {
@@ -2645,6 +4763,111 @@ impl Platform for SlackPlatform {
             Ok(_) => SendResult::ok(Some(message_id.to_owned())),
             Err(error) => Self::failure(&error),
         }
+    }
+
+    async fn remove_reaction(&self, chat_id: &str, message_id: &str, emoji: &str) -> SendResult {
+        let body = json!({
+            "channel": chat_id,
+            "timestamp": message_id,
+            "name": emoji.trim_matches(':'),
+        });
+        match self
+            .call_api(
+                "reactions.remove",
+                &self.bot_token,
+                &body,
+                Duration::from_secs(15),
+            )
+            .await
+        {
+            Ok(_) => SendResult::ok(Some(message_id.to_owned())),
+            Err(error) => Self::failure(&error),
+        }
+    }
+
+    async fn delete_message(&self, chat_id: &str, message_id: &str) -> bool {
+        self.call_api(
+            "chat.delete",
+            &self.bot_token,
+            &json!({"channel": chat_id, "ts": message_id}),
+            Duration::from_secs(15),
+        )
+        .await
+        .is_ok()
+    }
+
+    async fn send_draft(
+        &self,
+        chat_id: &str,
+        draft_id: i64,
+        content: &str,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        self.send_draft_frame(chat_id, draft_id, content, metadata)
+            .await
+    }
+
+    async fn send_media(
+        &self,
+        chat_id: &str,
+        media_attachment: &MediaAttachment,
+        caption: Option<&str>,
+    ) -> SendResult {
+        let location = media_attachment.location.trim();
+        if location.is_empty() {
+            return SendResult::failed("media location is empty", SendErrorKind::BadFormat);
+        }
+        if location.starts_with("http://") || location.starts_with("https://") {
+            let policy = self.fetch_policy(false);
+            match media::fetch_media(&self.client, location, None, &policy).await {
+                Ok(fetched) => {
+                    let mime = fetched
+                        .content_type
+                        .as_deref()
+                        .or(media_attachment.mime_type.as_deref())
+                        .unwrap_or("application/octet-stream");
+                    let kind = MediaKind::from_mime(mime);
+                    let file_name = media_attachment.file_name.clone().unwrap_or_else(|| {
+                        format!("attachment{}", media::extension_for_mime(mime, ".bin"))
+                    });
+                    let directory = self.profile.clone().unwrap_or_else(std::env::temp_dir);
+                    let ext = Path::new(&file_name)
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .map(|ext| format!(".{ext}"))
+                        .unwrap_or_else(|| media::extension_for_mime(mime, ".bin"));
+                    let path =
+                        match media::cache_media_bytes(&directory, kind, &ext, &fetched.bytes) {
+                            Ok(path) => path,
+                            Err(error) => {
+                                return SendResult::failed(
+                                    format!("cache write failed: {error}"),
+                                    SendErrorKind::Unknown,
+                                );
+                            }
+                        };
+                    return self
+                        .upload_file(
+                            chat_id,
+                            &path.to_string_lossy(),
+                            caption,
+                            Some(&file_name),
+                            None,
+                        )
+                        .await;
+                }
+                Err(error) => return SendResult::failed(error, SendErrorKind::BadFormat),
+            }
+        }
+        let path = location.strip_prefix("file://").unwrap_or(location);
+        self.upload_file(
+            chat_id,
+            path,
+            caption,
+            media_attachment.file_name.as_deref(),
+            None,
+        )
+        .await
     }
 
     async fn send_typing(&self, chat_id: &str) -> anyhow::Result<()> {
@@ -2738,6 +4961,37 @@ impl Platform for SlackPlatform {
             Err(_) => json!({"name": chat_id, "type": "unknown"}),
         }
     }
+
+    async fn on_processing_start(&self, event: &MessageEvent) {
+        let Some((chat_id, ts)) = self.reacting_target(event).await else {
+            return;
+        };
+        let _ = self.react_named(&chat_id, &ts, "eyes", false).await;
+    }
+
+    async fn on_processing_complete(&self, event: &MessageEvent, success: bool) {
+        let Some((chat_id, ts)) = self.reacting_target(event).await else {
+            return;
+        };
+        let team_id = event
+            .source
+            .scope_id
+            .clone()
+            .unwrap_or_else(|| self.bot_team_id().unwrap_or_default());
+        self.reacting_messages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.marker(&team_id, &ts));
+        let _ = self.react_named(&chat_id, &ts, "eyes", true).await;
+        let _ = self
+            .react_named(
+                &chat_id,
+                &ts,
+                if success { "white_check_mark" } else { "x" },
+                false,
+            )
+            .await;
+    }
 }
 
 /// Registry entry: enabled with `SLACK_BOT_TOKEN` (or `platforms.slack.token`) and an app token
@@ -2774,7 +5028,14 @@ pub fn entry() -> PlatformEntry {
                 });
             match SlackPlatform::new(&bot_token, &app_token, base_url.as_deref()) {
                 Ok(platform) => {
-                    Some(Box::new(platform.with_extra(config.extra.clone())) as Box<dyn Platform>)
+                    let mut platform = platform.with_extra(config.extra.clone());
+                    if let Some(root) = config.extra.get("profile_root").and_then(Value::as_str) {
+                        let root = std::path::PathBuf::from(root);
+                        platform = platform
+                            .with_media_policy(MediaPolicy::from_profile(&root))
+                            .with_profile(root);
+                    }
+                    Some(Box::new(platform) as Box<dyn Platform>)
                 }
                 Err(error) => {
                     eprintln!("[slack] {error:#}");

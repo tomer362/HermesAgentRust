@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use crate::clarify::{Clarify, ClarifyPrompt};
 use crate::cronjob_manage::CronjobManage;
 use crate::delegate_task::DelegateTask;
+use crate::execute_code::ExecuteCode;
 use crate::lsp::LspService;
 use crate::memory_tool::{self, MemoryStore, Target};
 use crate::registry::{self, BuildEnv, Toolset};
@@ -28,6 +29,7 @@ use crate::{
     write_file,
 };
 use hermes_config::memory::MemoryConfig;
+use hermes_exec::ToolBridge;
 
 /// Toolsets the interactive `chat` CLI offers when no `--toolset` flag is given. Upstream
 /// resolves `platform_toolsets.cli` and falls back to `hermes-cli`; the workspace-bound `file`
@@ -85,6 +87,7 @@ pub enum Tool {
     },
     Terminal(Terminal),
     Process(Arc<Registry>),
+    ExecuteCode(ExecuteCode),
     WebSearch(Arc<Web>),
     WebExtract(Arc<Web>),
     SkillsList(Arc<SkillsTool>),
@@ -110,6 +113,7 @@ impl Tool {
             Self::Patch { .. } => "patch",
             Self::Terminal(_) => "terminal",
             Self::Process(_) => process::TOOL,
+            Self::ExecuteCode(_) => crate::execute_code::TOOL,
             Self::WebSearch(_) => web::SEARCH_TOOL,
             Self::WebExtract(_) => web::EXTRACT_TOOL,
             Self::SkillsList(_) => skills_tool::LIST_TOOL,
@@ -124,6 +128,7 @@ impl Tool {
         let function = match self {
             Self::Terminal(_) => terminal::definition(),
             Self::Process(_) => process::definition(),
+            Self::ExecuteCode(execute) => execute.definition(),
             Self::WebSearch(_) => web::search_definition(),
             Self::WebExtract(_) => web::extract_definition(),
             Self::SkillsList(_) => skills_tool::list_definition(),
@@ -417,6 +422,7 @@ impl Tools {
                 Some(profile.clone())
             }
             Some(Tool::Terminal(terminal)) => Some(terminal.profile.clone()),
+            Some(Tool::ExecuteCode(execute)) => Some(execute.profile.clone()),
             _ => None,
         }
     }
@@ -425,6 +431,14 @@ impl Tools {
     /// appears: only the path, or the digest of a multi-file patch.
     pub fn external_request(&self, call: &ToolCall) -> Option<ExternalRequest> {
         let tool = self.selected(&call.name)?;
+        if let Tool::ExecuteCode(_) = tool {
+            let (description, rule) = ExecuteCode::approval_request(&call.arguments)?;
+            return Some(ExternalRequest {
+                tool: crate::execute_code::TOOL.to_owned(),
+                description,
+                rule,
+            });
+        }
         let path = call
             .arguments
             .get("path")
@@ -525,6 +539,11 @@ impl Tools {
         }) {
             workspace.reset_session_state()?;
         }
+        for tool in &self.tools {
+            if let Tool::ExecuteCode(execute) = tool {
+                execute.shutdown();
+            }
+        }
         self.frozen_memory = None;
         self.context = ApprovalContext::SingleQuery;
         Ok(())
@@ -543,6 +562,7 @@ impl Tools {
             match tool {
                 Tool::Terminal(terminal) => terminal.use_registry(Arc::clone(&registry)),
                 Tool::Process(current) => *current = Arc::clone(&registry),
+                Tool::ExecuteCode(execute) => execute.scope_owner(session.as_str()),
                 _ => {}
             }
         }
@@ -801,6 +821,15 @@ impl ToolDispatcher for Tools {
                     Err(_) => ToolPreparation::Ready(ToolEffect::ReplaySafe),
                 });
             }
+            Tool::ExecuteCode(_) => {
+                // Invalid/empty calls return an ordinary error without approval or effects;
+                // every accepted script is arbitrary code and gets an external checkpoint.
+                return Ok(if ExecuteCode::requests_effect(&call.arguments) {
+                    ToolPreparation::Ready(ToolEffect::External)
+                } else {
+                    ToolPreparation::Ready(ToolEffect::ReplaySafe)
+                });
+            }
             // Poll, log, wait and kill act on in-memory state that does not outlive the
             // session, so a replay after recovery only reports the process as not found.
             Tool::Process(_) => Ok(()),
@@ -828,6 +857,13 @@ impl ToolDispatcher for Tools {
             Some(Tool::WriteFile { profile, .. } | Tool::Patch { profile, .. }) => {
                 write_file::approval(profile.clone(), self.context).await
             }
+            Some(Tool::ExecuteCode(execute)) => {
+                if ExecuteCode::requests_effect(&call.arguments) {
+                    write_file::approval(execute.profile.clone(), self.context).await
+                } else {
+                    ApprovalDecision::Approved
+                }
+            }
             // Upstream's memory and skill write gates are off by default; an enabled skills
             // gate stages the write inside the tool instead of prompting.
             Some(
@@ -851,6 +887,37 @@ impl ToolDispatcher for Tools {
     }
 
     async fn invoke(&self, call: &ToolCall, history: &[Message]) -> Result<String, AdapterError> {
+        self.invoke_internal(call, history, false).await
+    }
+}
+
+struct ToolsBridge<'a> {
+    tools: &'a Tools,
+    history: &'a [Message],
+}
+
+#[async_trait]
+impl ToolBridge for ToolsBridge<'_> {
+    async fn dispatch(&self, tool: &str, args: Value) -> String {
+        let call = ToolCall {
+            id: format!("rpc-{}", uuid::Uuid::new_v4().simple()),
+            name: tool.to_owned(),
+            arguments: args,
+        };
+        match self.tools.invoke_internal(&call, self.history, true).await {
+            Ok(result) => result,
+            Err(error) => json!({"error": error.to_string()}).to_string(),
+        }
+    }
+}
+
+impl Tools {
+    async fn invoke_internal(
+        &self,
+        call: &ToolCall,
+        history: &[Message],
+        programmatic: bool,
+    ) -> Result<String, AdapterError> {
         if !matches!(call.name.as_str(), "read_file" | "search_files")
             && let Some(Tool::ReadFile(workspace)) = self.selected("read_file")
         {
@@ -881,8 +948,19 @@ impl ToolDispatcher for Tools {
                 patch::invoke_with_lsp(Arc::clone(workspace), Arc::clone(lsp), &call.arguments)
                     .await
             }
-            Some(Tool::Terminal(terminal)) => Ok(terminal.invoke(call).await),
+            Some(Tool::Terminal(terminal)) => Ok(if programmatic {
+                terminal.invoke_programmatic(call).await
+            } else {
+                terminal.invoke(call).await
+            }),
             Some(Tool::Process(registry)) => Ok(process::invoke(registry, &call.arguments).await),
+            Some(Tool::ExecuteCode(execute)) => {
+                let bridge = ToolsBridge {
+                    tools: self,
+                    history,
+                };
+                Ok(execute.invoke(&call.arguments, Some(&bridge)).await)
+            }
             Some(Tool::WebSearch(web)) => Ok(web.search(&call.arguments).await),
             Some(Tool::WebExtract(web)) => Ok(web.extract(&call.arguments).await),
             Some(Tool::SkillsList(skills)) => Ok(skills.list(&call.arguments)),
