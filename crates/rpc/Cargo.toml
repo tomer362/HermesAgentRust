@@ -1,0 +1,30 @@
+[package]
+name = "hermes-rpc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+futures-util = "0.3"
+hermes-config.workspace = true
+hermes-contracts.workspace = true
+hermes-providers.workspace = true
+hermes-runtime.workspace = true
+hermes-sqlite.workspace = true
+hermes-tools.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-std"] }
+tokio-tungstenite = "0.30"
+tokio-util.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
