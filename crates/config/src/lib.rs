@@ -2,6 +2,7 @@
 
 pub mod approval;
 pub mod auxiliary_task;
+pub mod code_execution;
 pub mod credentials;
 pub mod document;
 pub mod estop;

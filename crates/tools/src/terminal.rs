@@ -765,6 +765,53 @@ impl Terminal {
                 );
             }
         };
+        self.execute_request(request, note).await
+    }
+
+    /// A `terminal()` helper call issued from inside an execute_code script. The whole script
+    /// was approved once on entry; dangerous/hardline commands still fail closed because the
+    /// per-call approval callback cannot be propagated from this invoke boundary.
+    pub async fn invoke_programmatic(&self, call: &hermes_contracts::ToolCall) -> String {
+        let request = match request_with_timeout(&call.arguments, &self.cwd, self.default_timeout) {
+            Ok(request) => request,
+            Err(result) => return result,
+        };
+        if let Some(description) = guard::hardline(&request.command) {
+            return error_json(
+                &format!(
+                    "BLOCKED (hardline): {description}. This command is on the unconditional blocklist and cannot be executed via the agent — not even with --yolo, /yolo, approvals.mode=off, or cron approve mode. If you genuinely need to run it, run it yourself in a terminal outside the agent."
+                ),
+                Some("blocked"),
+            );
+        }
+        let sudo_password = hermes_config::credentials::ProfileEnv::load(&self.profile)
+            .resolve("SUDO_PASSWORD", |name| std::env::var(name).ok())
+            .is_some_and(|value| !value.is_empty());
+        if let Some(description) = match guard::sudo_stdin(&request.command, sudo_password) {
+            Ok(Some(description)) | Err(description) => Some(description),
+            Ok(None) => None,
+        } {
+            return error_json(
+                &format!(
+                    "BLOCKED: {description}. Do not pipe passwords to 'sudo -S' — this is a brute-force attack vector. Set SUDO_PASSWORD in your .env file if the agent needs passwordless sudo, or run the sudo command manually in your own terminal."
+                ),
+                Some("blocked"),
+            );
+        }
+        let findings = guard::dangerous(&request.command);
+        if !findings.is_empty() {
+            return error_json(
+                &format!(
+                    "Command denied: nested terminal() command flagged as dangerous ({}). Run it as a top-level terminal call with its own approval instead.",
+                    findings.join("; ")
+                ),
+                Some("blocked"),
+            );
+        }
+        self.execute_request(request, None).await
+    }
+
+    async fn execute_request(&self, request: Request, note: Option<String>) -> String {
         let cwd = request.workdir.clone().unwrap_or_else(|| self.cwd.clone());
         let backend = match self.backend().await {
             Ok(backend) => backend,
