@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Extension, Path, Request, State};
+use axum::extract::{Extension, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -89,6 +89,7 @@ struct TicketRecord {
 
 pub(super) struct DashboardState {
     token: Arc<str>,
+    explicit_token: bool,
     sessions: Mutex<HashMap<String, SessionRecord>>,
     tickets: Mutex<HashMap<String, TicketRecord>>,
     bound_host: Mutex<Option<String>>,
@@ -97,9 +98,13 @@ pub(super) struct DashboardState {
 
 impl DashboardState {
     pub(super) fn from_environment() -> Result<Self> {
+        let explicit_token = std::env::var("HERMES_DASHBOARD_SESSION_TOKEN")
+            .ok()
+            .is_some_and(|value| !value.is_empty());
         let token = resolve_dashboard_token()?;
         Ok(Self {
             token: Arc::from(token),
+            explicit_token,
             sessions: Mutex::default(),
             tickets: Mutex::default(),
             bound_host: Mutex::default(),
@@ -581,12 +586,10 @@ fn percent_encode(value: &str) -> String {
     out
 }
 
-fn unauthorized_response(request: &Request, reason: &'static str) -> Response {
-    let path = request.uri().path();
-    let next = request
-        .uri()
-        .path_and_query()
-        .map(|value| value.as_str())
+fn unauthorized_response_for(path: &str, query: Option<&str>, reason: &'static str) -> Response {
+    let path_and_query = query.map(|query| format!("{path}?{query}"));
+    let next = path_and_query
+        .as_deref()
         .filter(|path| safe_next_target(path))
         .map(|path| format!("/login?next={}", percent_encode(path)))
         .unwrap_or_else(|| "/login".to_owned());
@@ -605,6 +608,44 @@ fn unauthorized_response(request: &Request, reason: &'static str) -> Response {
     (StatusCode::FOUND, [(header::LOCATION, next)]).into_response()
 }
 
+fn unauthorized_response(request: &Request, reason: &'static str) -> Response {
+    unauthorized_response_for(request.uri().path(), request.uri().query(), reason)
+}
+
+/// Apply the dashboard host/auth/CSRF gate without a `Next` service. Returns a ready
+/// error response when the request must be rejected.
+fn gate_check(
+    state: &GatewayState,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+) -> Result<(), Response> {
+    if !host_allowed(&state.dashboard, headers) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"detail": "Invalid Host header. Dashboard requests must use the bound hostname or the configured public hostname."})),
+        )
+            .into_response());
+    }
+    if is_public_path(path) {
+        return Ok(());
+    }
+    match authenticate(&state.dashboard, headers) {
+        AuthOutcome::Authenticated(principal) => {
+            if principal.via_cookie && is_unsafe(method) && !cookie_write_allowed(headers) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"detail": "Cookie-authenticated writes must come from this dashboard's own page.", "error": "cross_origin_write"})),
+                )
+                    .into_response());
+            }
+            Ok(())
+        }
+        AuthOutcome::Unauthenticated(reason) => Err(unauthorized_response_for(path, query, reason)),
+    }
+}
+
 fn json_error(status: StatusCode, detail: impl Into<String>) -> Response {
     (status, Json(json!({"detail": detail.into()}))).into_response()
 }
@@ -615,6 +656,121 @@ fn openai_gateway_error(status: StatusCode, message: &str, code: &str) -> Respon
         Json(json!({"error": {"message": message, "type": "invalid_request_error", "code": code}, "detail": message})),
     )
         .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Compatibility dispatch for overlapping gateway/dashboard session routes
+// ---------------------------------------------------------------------------
+
+fn bearer_matches_api_key(state: &GatewayState, headers: &HeaderMap) -> bool {
+    let Some(value) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let Some((scheme, token)) = value.trim().split_once(' ') else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("bearer")
+        && bool::from(token.trim().as_bytes().ct_eq(state.api_key.as_bytes()))
+}
+
+fn use_gateway_session_handler(state: &GatewayState, headers: &HeaderMap) -> bool {
+    if bearer_matches_api_key(state, headers) {
+        return true;
+    }
+    let has_dashboard_credential =
+        headers.contains_key(header::COOKIE) || headers.contains_key("x-hermes-session-token");
+    !state.dashboard.explicit_token && !has_dashboard_credential
+}
+
+fn finish_dashboard_response(response: Response, path: &str) -> Response {
+    security_headers(response, path)
+}
+
+pub(super) async fn compat_sessions_list(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if use_gateway_session_handler(&state, &headers) {
+        return super::sessions::list(State(state), Query(query), headers).await;
+    }
+    if let Err(response) = gate_check(&state, &Method::GET, uri.path(), uri.query(), &headers) {
+        return finish_dashboard_response(response, uri.path());
+    }
+    let response = sessions_index(State(state), uri.clone()).await;
+    finish_dashboard_response(response, uri.path())
+}
+
+pub(super) async fn compat_session_get(
+    State(state): State<GatewayState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if use_gateway_session_handler(&state, &headers) {
+        return super::sessions::get(State(state), Path(session_id), headers).await;
+    }
+    if let Err(response) = gate_check(&state, &Method::GET, uri.path(), uri.query(), &headers) {
+        return finish_dashboard_response(response, uri.path());
+    }
+    let response = session_detail(State(state), Path(session_id)).await;
+    finish_dashboard_response(response, uri.path())
+}
+
+pub(super) async fn compat_session_messages(
+    State(state): State<GatewayState>,
+    Path(session_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if use_gateway_session_handler(&state, &headers) {
+        return super::sessions::messages(State(state), Path(session_id), Query(query), headers)
+            .await;
+    }
+    if let Err(response) = gate_check(&state, &Method::GET, uri.path(), uri.query(), &headers) {
+        return finish_dashboard_response(response, uri.path());
+    }
+    let response = session_messages(State(state), Path(session_id), uri.clone()).await;
+    finish_dashboard_response(response, uri.path())
+}
+
+pub(super) async fn compat_session_chat(
+    State(state): State<GatewayState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    if use_gateway_session_handler(&state, &headers) {
+        return super::sessions::chat(State(state), Path(session_id), headers, body).await;
+    }
+    if let Err(response) = gate_check(&state, &Method::POST, uri.path(), uri.query(), &headers) {
+        return finish_dashboard_response(response, uri.path());
+    }
+    let response = session_chat(State(state), Path(session_id), body).await;
+    finish_dashboard_response(response, uri.path())
+}
+
+pub(super) async fn compat_session_chat_stream(
+    State(state): State<GatewayState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    if use_gateway_session_handler(&state, &headers) {
+        return super::sessions::chat_stream(State(state), Path(session_id), headers, body).await;
+    }
+    if let Err(response) = gate_check(&state, &Method::POST, uri.path(), uri.query(), &headers) {
+        return finish_dashboard_response(response, uri.path());
+    }
+    let response = session_chat_stream(State(state), Path(session_id), body).await;
+    finish_dashboard_response(response, uri.path())
 }
 
 // ---------------------------------------------------------------------------
@@ -651,18 +807,7 @@ pub(super) fn router(state: GatewayState) -> Router {
         .route("/auth/login", post(auth_login))
         .route("/auth/password-login", post(auth_password_login))
         .route("/auth/logout", post(auth_logout))
-        .route("/api/sessions", get(sessions_index))
         .route("/api/sessions/stats", get(sessions_stats))
-        .route("/api/sessions/{session_id}", get(session_detail))
-        .route("/api/sessions/{session_id}/messages", get(session_messages))
-        .route(
-            "/api/sessions/{session_id}/chat",
-            post(session_chat).layer(DefaultBodyLimit::max(100_000)),
-        )
-        .route(
-            "/api/sessions/{session_id}/chat/stream",
-            post(session_chat_stream).layer(DefaultBodyLimit::max(100_000)),
-        )
         .with_state(state)
 }
 

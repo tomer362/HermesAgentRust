@@ -335,20 +335,20 @@ fn router(state: GatewayState) -> Router {
         .route("/v1/capabilities", get(capabilities))
         .route(
             "/api/sessions",
-            get(sessions::list)
+            get(dashboard::compat_sessions_list)
                 .post(sessions::create)
                 .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
         )
         .route(
             "/api/sessions/{session_id}",
-            get(sessions::get)
+            get(dashboard::compat_session_get)
                 .patch(sessions::patch)
                 .delete(sessions::delete)
                 .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
         )
         .route(
             "/api/sessions/{session_id}/messages",
-            get(sessions::messages),
+            get(dashboard::compat_session_messages),
         )
         .route(
             "/api/sessions/{session_id}/fork",
@@ -356,11 +356,12 @@ fn router(state: GatewayState) -> Router {
         )
         .route(
             "/api/sessions/{session_id}/chat",
-            post(sessions::chat).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+            post(dashboard::compat_session_chat).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
         )
         .route(
             "/api/sessions/{session_id}/chat/stream",
-            post(sessions::chat_stream).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+            post(dashboard::compat_session_chat_stream)
+                .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
         )
         .route(
             "/api/sessions/{session_id}/model",
