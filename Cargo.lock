@@ -914,6 +914,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "flate2",
+ "futures-util",
  "globset",
  "hermes-config",
  "hermes-contracts",

@@ -57,21 +57,111 @@ fn config(profile: &Path) -> serde_json::Value {
     parse_document(&std::fs::read_to_string(profile.join("config.yaml")).unwrap()).unwrap()
 }
 
+fn fake_stdio_command() -> (String, String) {
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../tools/tests/fake_mcp_server.py")
+        .to_string_lossy()
+        .into_owned();
+    ("python3".to_owned(), script)
+}
+
+fn mock_mcp_server() -> String {
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct StateData {
+        session: Arc<Mutex<Option<String>>>,
+    }
+    async fn handler(
+        State(state): State<StateData>,
+        headers: HeaderMap,
+        Json(message): Json<Value>,
+    ) -> Response {
+        if message.get("id").is_none() {
+            return StatusCode::ACCEPTED.into_response();
+        }
+        let id = message["id"].clone();
+        if let Some(session) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok())
+            && state.session.lock().unwrap().as_deref() != Some(session)
+        {
+            return (StatusCode::NOT_FOUND, "invalid session").into_response();
+        }
+        match message.get("method").and_then(Value::as_str).unwrap_or("") {
+            "initialize" => {
+                *state.session.lock().unwrap() = Some("cli-session".to_owned());
+                let mut response = Json(json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}, "serverInfo": {"name": "cli-fake"}}
+                }))
+                .into_response();
+                response
+                    .headers_mut()
+                    .insert("mcp-session-id", "cli-session".parse().unwrap());
+                response
+            }
+            "tools/list" => Json(json!({
+                "jsonrpc": "2.0", "id": id,
+                "result": {"tools": [
+                    {"name": "alpha", "description": "Alpha tool"},
+                    {"name": "beta", "description": "Beta tool"},
+                    {"name": "gamma", "description": "Gamma tool"}
+                ]}
+            }))
+            .into_response(),
+            _ => Json(json!({"jsonrpc": "2.0", "id": id, "result": {}})).into_response(),
+        }
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            sender
+                .send(format!("http://{}", listener.local_addr().unwrap()))
+                .unwrap();
+            let app = Router::new()
+                .route("/mcp", post(handler))
+                .with_state(StateData::default());
+            axum::serve(listener, app).await.unwrap();
+        });
+    });
+    receiver.recv().unwrap()
+}
+
+fn closed_mcp_url() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    format!("http://127.0.0.1:{port}/mcp")
+}
+
 #[test]
 fn add_url_and_stdio_entries_then_list_them() {
     let temporary = TempDir::new().unwrap();
     let state = temporary.path().join("home");
     let profile = seed(&state, "model:\n  default: safe-model\n");
+    let base = mock_mcp_server();
+    let url = format!("{base}/mcp");
 
-    // no auth needed: answer "n" to the authentication question
-    let url = cli_in(
-        &state,
-        &["mcp", "add", "ink", "--url", "https://mcp.ml.ink/mcp"],
-        "n\n",
+    // no auth needed: answer "n" to the authentication question; EOF accepts all tools.
+    let added_url = cli_in(&state, &["mcp", "add", "ink", "--url", &url], "n\n");
+    assert!(added_url.status.success(), "{}", stderr(&added_url));
+    assert!(
+        stdout(&added_url).contains("Saved 'ink' to"),
+        "{}",
+        stdout(&added_url)
     );
-    assert!(url.status.success(), "{}", stderr(&url));
-    assert!(stdout(&url).contains("Saved 'ink' to"), "{}", stdout(&url));
 
+    let (command, script) = fake_stdio_command();
     let stdio = cli(
         &state,
         &[
@@ -79,26 +169,28 @@ fn add_url_and_stdio_entries_then_list_them() {
             "add",
             "github",
             "--command",
-            "npx",
+            &command,
             "--args",
-            "@modelcontextprotocol/server-github",
+            &script,
             "--",
             "extra",
         ],
     );
     assert!(stdio.status.success(), "{}", stderr(&stdio));
+    assert!(
+        stdout(&stdio).contains("Saved 'github' to"),
+        "{}",
+        stdout(&stdio)
+    );
 
     let stored = config(&profile);
     let ink = get_path(&stored, "mcp_servers.ink").unwrap().unwrap();
-    assert_eq!(ink["url"], "https://mcp.ml.ink/mcp");
+    assert_eq!(ink["url"], serde_json::json!(url));
     assert_eq!(ink["enabled"], true);
     assert!(ink.get("headers").is_none());
     let github = get_path(&stored, "mcp_servers.github").unwrap().unwrap();
-    assert_eq!(github["command"], "npx");
-    assert_eq!(
-        github["args"],
-        serde_json::json!(["@modelcontextprotocol/server-github", "--", "extra"])
-    );
+    assert_eq!(github["command"], serde_json::json!(command));
+    assert_eq!(github["args"], serde_json::json!([script, "--", "extra"]));
     assert_eq!(stored["model"]["default"], "safe-model");
 
     let listed = cli(&state, &["mcp", "ls"]);
@@ -175,10 +267,16 @@ fn missing_target_and_conflicting_adds_are_reported() {
     );
     assert!(stdout(&malformed).contains("Invalid --env value 'NOEQUALS' (expected KEY=VALUE)"));
 
+    let (command, script) = fake_stdio_command();
+    let added = cli(
+        &state,
+        &["mcp", "add", "x", "--command", &command, "--args", &script],
+    );
+    assert!(added.status.success(), "{}", stderr(&added));
     assert!(
-        cli(&state, &["mcp", "add", "x", "--command", "npx"])
-            .status
-            .success()
+        stdout(&added).contains("Saved 'x' to"),
+        "{}",
+        stdout(&added)
     );
     let overwrite = cli_in(&state, &["mcp", "add", "x", "--command", "uvx"], "n\n");
     assert!(stdout(&overwrite).contains("Server 'x' already exists. Overwrite?"));
@@ -195,6 +293,7 @@ fn stdio_env_assignments_are_written() {
     let temporary = TempDir::new().unwrap();
     let state = temporary.path().join("home");
     let profile = seed(&state, "model:\n  default: safe-model\n");
+    let (command, script) = fake_stdio_command();
     let added = cli(
         &state,
         &[
@@ -202,12 +301,14 @@ fn stdio_env_assignments_are_written() {
             "add",
             "demo",
             "--command",
-            "npx",
+            &command,
             "--env",
             "FOO=bar",
             "TOKEN=secret value",
             "--connect-timeout",
             "1.5",
+            "--args",
+            &script,
         ],
     );
     assert!(added.status.success(), "{}", stderr(&added));
@@ -253,17 +354,11 @@ fn header_auth_writes_the_token_to_env_and_a_reference_to_config() {
     let temporary = TempDir::new().unwrap();
     let state = temporary.path().join("home");
     let profile = seed(&state, "model:\n  default: safe-model\n");
+    let base = mock_mcp_server();
+    let url = format!("{base}/mcp");
     let added = cli_in(
         &state,
-        &[
-            "mcp",
-            "add",
-            "my-srv",
-            "--url",
-            "https://example.invalid/mcp",
-            "--auth",
-            "header",
-        ],
+        &["mcp", "add", "my-srv", "--url", &url, "--auth", "header"],
         "y\nBearer secret-token\n",
     );
     assert!(added.status.success(), "{}", stderr(&added));
@@ -279,5 +374,181 @@ fn header_auth_writes_the_token_to_env_and_a_reference_to_config() {
         !std::fs::read_to_string(profile.join("config.yaml"))
             .unwrap()
             .contains("secret-token")
+    );
+}
+
+#[test]
+fn add_live_probe_selects_tools_and_cancel_does_not_save() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile = seed(&state, "model:\n  default: safe-model\n");
+    let base = mock_mcp_server();
+    let url = format!("{base}/mcp");
+
+    // no auth, choose "select", enable tools 1 and 3
+    let selected = cli_in(
+        &state,
+        &["mcp", "add", "picked", "--url", &url],
+        "n\ns\n1,3\n",
+    );
+    assert!(selected.status.success(), "{}", stderr(&selected));
+    let text = stdout(&selected);
+    assert!(text.contains("Connected! Found 3 tool(s)"), "{text}");
+    assert!(text.contains("alpha") && text.contains("gamma"), "{text}");
+    assert!(text.contains("2/3 tools enabled"), "{text}");
+    let stored = config(&profile);
+    let entry = get_path(&stored, "mcp_servers.picked").unwrap().unwrap();
+    assert_eq!(entry["enabled"], true);
+    assert_eq!(
+        entry["tools"]["include"],
+        serde_json::json!(["alpha", "gamma"])
+    );
+
+    // answering n to enable-all cancels without saving
+    let cancelled = cli_in(&state, &["mcp", "add", "declined", "--url", &url], "n\nn\n");
+    assert!(cancelled.status.success(), "{}", stderr(&cancelled));
+    assert!(stdout(&cancelled).contains("Cancelled \u{2014} server not saved."));
+    assert!(
+        get_path(&config(&profile), "mcp_servers.declined")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn add_probe_failure_saves_disabled_only_after_confirmation() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile = seed(&state, "model:\n  default: safe-model\n");
+    let url = closed_mcp_url();
+
+    // default answer is no: nothing saved
+    let declined = cli_in(
+        &state,
+        &[
+            "mcp",
+            "add",
+            "offline",
+            "--url",
+            &url,
+            "--connect-timeout",
+            "0.3",
+        ],
+        "n\n",
+    );
+    assert!(declined.status.success(), "{}", stderr(&declined));
+    let text = stdout(&declined);
+    assert!(text.contains("Failed to connect"), "{text}");
+    assert!(
+        get_path(&config(&profile), "mcp_servers.offline")
+            .unwrap()
+            .is_none()
+    );
+
+    let saved = cli_in(
+        &state,
+        &[
+            "mcp",
+            "add",
+            "offline",
+            "--url",
+            &url,
+            "--connect-timeout",
+            "0.3",
+        ],
+        "n\ny\n",
+    );
+    assert!(saved.status.success(), "{}", stderr(&saved));
+    let text = stdout(&saved);
+    assert!(
+        text.contains("Saved 'offline' to config (disabled)"),
+        "{text}"
+    );
+    assert!(text.contains("hermes mcp test offline"), "{text}");
+    let stored = config(&profile);
+    let entry = get_path(&stored, "mcp_servers.offline").unwrap().unwrap();
+    assert_eq!(entry["enabled"], false);
+}
+
+#[test]
+fn add_rejects_invalid_remote_entries_before_probing() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile = seed(&state, "model:\n  default: safe-model\n");
+    let bad_url = cli(
+        &state,
+        &["mcp", "add", "bad", "--url", "ftp://example.invalid/mcp"],
+    );
+    assert!(bad_url.status.success());
+    let text = stdout(&bad_url);
+    assert!(
+        text.contains("Server 'bad' was NOT saved due to suspicious configuration."),
+        "{text}"
+    );
+    assert!(
+        get_path(&config(&profile), "mcp_servers.bad")
+            .unwrap()
+            .is_none()
+    );
+    let bad_transport = cli(
+        &state,
+        &[
+            "mcp",
+            "add",
+            "bad",
+            "--url",
+            "https://example.invalid/mcp",
+            "--transport",
+            "websocket",
+        ],
+    );
+    assert!(!bad_transport.status.success());
+}
+
+#[test]
+fn test_and_configure_use_live_probe_and_exit_codes() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let base = mock_mcp_server();
+    let secret = "SECRETVALUE123";
+    let profile = seed(
+        &state,
+        &format!(
+            "model:\n  default: safe-model\nmcp_servers:\n  demo:\n    url: {base}/mcp?token={secret}\n  bad:\n    url: {}\n    connect_timeout: 0.3\n",
+            closed_mcp_url()
+        ),
+    );
+
+    let ok = cli(&state, &["mcp", "test", "demo"]);
+    assert_eq!(ok.status.code(), Some(0), "{}", stdout(&ok));
+    let text = stdout(&ok);
+    assert!(text.contains("Tools discovered: 3"), "{text}");
+    assert!(text.contains("alpha"), "{text}");
+    assert!(!text.contains(secret), "{text}");
+
+    let failed = cli(&state, &["mcp", "test", "bad"]);
+    assert_eq!(failed.status.code(), Some(1), "{}", stdout(&failed));
+    assert!(
+        stdout(&failed).contains("Connection failed"),
+        "{}",
+        stdout(&failed)
+    );
+
+    let missing = cli(&state, &["mcp", "test", "missing"]);
+    assert_eq!(missing.status.code(), Some(3));
+    assert!(stdout(&missing).contains("not found in config"));
+
+    let configured = cli_in(&state, &["mcp", "configure", "demo"], "1,3\n");
+    assert!(configured.status.success(), "{}", stderr(&configured));
+    assert!(
+        stdout(&configured).contains("Updated config: 2/3 tools enabled"),
+        "{}",
+        stdout(&configured)
+    );
+    let stored = config(&profile);
+    let entry = get_path(&stored, "mcp_servers.demo").unwrap().unwrap();
+    assert_eq!(
+        entry["tools"]["include"],
+        serde_json::json!(["alpha", "gamma"])
     );
 }
