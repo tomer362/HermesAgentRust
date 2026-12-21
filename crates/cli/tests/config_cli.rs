@@ -151,7 +151,15 @@ fn credentials_are_masked_unless_raw() {
         &["set", "model.api_key", "sk-or-v1-abcdefghijklmnop"],
     );
     assert!(set.status.success(), "{}", stderr(&set));
-    assert!(stdout(&set).contains("sk-o...mnop"));
+    // Secrets are stored in `.env`; config.yaml keeps the reference.
+    assert!(
+        stdout(&set).contains("${HERMES_MODEL_API_KEY}"),
+        "{}",
+        stdout(&set)
+    );
+    assert!(stdout(&set).contains("secret saved to .env as HERMES_MODEL_API_KEY"));
+    let env_text = std::fs::read_to_string(profile.join(".env")).unwrap();
+    assert!(env_text.contains("HERMES_MODEL_API_KEY=sk-or-v1-abcdefghijklmnop"));
 
     let masked = cli(&state, &["get", "model.api_key"]);
     assert_eq!(stdout(&masked).trim(), "sk-o...mnop");
@@ -159,7 +167,8 @@ fn credentials_are_masked_unless_raw() {
     assert_eq!(stdout(&raw).trim(), "sk-or-v1-abcdefghijklmnop");
 
     let text = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
-    assert!(text.contains("sk-or-v1-abcdefghijklmnop"));
+    assert!(text.contains("${HERMES_MODEL_API_KEY}"));
+    assert!(!text.contains("sk-or-v1-abcdefghijklmnop"));
 }
 
 #[test]
@@ -367,8 +376,8 @@ fn show_reports_api_keys_timezone_messaging_and_aux_overrides() {
     assert!(text.contains("Timezone"), "{text}");
     assert!(text.contains("(server-local)"), "{text}");
     assert!(text.contains("Messaging Platforms"), "{text}");
-    assert!(text.contains("Telegram:    not configured"), "{text}");
-    assert!(text.contains("Discord:     not configured"), "{text}");
+    assert!(text.contains("Telegram:     not configured"), "{text}");
+    assert!(text.contains("Discord:      not configured"), "{text}");
     assert!(!text.contains("Auxiliary Models"), "{text}");
 
     std::fs::write(
@@ -2015,4 +2024,521 @@ fn migrate_step_17_treats_falsy_summary_values_as_absent() {
     assert!(!text.contains("summary_model"), "{text}");
     assert!(!text.contains("base_url: 0"), "{text}");
     assert!(!text.contains("auxiliary"), "{text}");
+}
+
+fn cli_with_env(state: &Path, arguments: &[&str], envs: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
+    command
+        .arg("--state-dir")
+        .arg(state)
+        .arg("--profile")
+        .arg("coder")
+        .arg("config")
+        .args(arguments);
+    for (name, value) in envs {
+        command.env(name, value);
+    }
+    command.output().unwrap()
+}
+
+#[test]
+fn managed_scope_pins_config_and_env_and_refuses_writes() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    let managed = temp.path().join("managed");
+    std::fs::create_dir_all(&managed).unwrap();
+    std::fs::write(
+        managed.join("config.yaml"),
+        "model:\n  default: managed/model\n  provider: openrouter\nterminal:\n  backend: local\ndisplay:\n  skin: charizard\n",
+    )
+    .unwrap();
+    std::fs::write(
+        managed.join(".env"),
+        "TELEGRAM_BOT_TOKEN=managed-token-value\n",
+    )
+    .unwrap();
+    let managed_str = managed.to_str().unwrap();
+    let envs = [("HERMES_MANAGED_DIR", managed_str)];
+
+    // Managed values beat user values; nested dict model.default flattens.
+    std::fs::write(
+        profile.join("config.yaml"),
+        "model:\n  default: user/model\ndisplay:\n  skin: user_skin\n  show_reasoning: true\nterminal:\n  backend: docker\n",
+    )
+    .unwrap();
+    let model = cli_with_env(&state, &["get", "model.default"], &envs);
+    assert!(model.status.success(), "{}", stderr(&model));
+    assert_eq!(stdout(&model).trim(), "managed/model");
+    let provider = cli_with_env(&state, &["get", "model.provider"], &envs);
+    assert_eq!(stdout(&provider).trim(), "openrouter");
+    let skin = cli_with_env(&state, &["get", "display.skin"], &envs);
+    assert_eq!(stdout(&skin).trim(), "charizard");
+    let reasoning = cli_with_env(&state, &["get", "display.show_reasoning"], &envs);
+    assert_eq!(stdout(&reasoning).trim(), "true");
+
+    // Managed .env beats the profile .env and cannot be written.
+    std::fs::write(
+        profile.join(".env"),
+        "OPENROUTER_API_KEY=old-key\nTELEGRAM_BOT_TOKEN=user-token\n",
+    )
+    .unwrap();
+    let token = cli_with_env(&state, &["get", "TELEGRAM_BOT_TOKEN", "--raw"], &envs);
+    assert_eq!(stdout(&token).trim(), "managed-token-value");
+    let refused_env = cli_with_env(
+        &state,
+        &["set", "TELEGRAM_BOT_TOKEN", "user-override"],
+        &envs,
+    );
+    assert!(!refused_env.status.success());
+    assert!(stderr(&refused_env).to_lowercase().contains("managed"));
+    let env_text = std::fs::read_to_string(profile.join(".env")).unwrap();
+    assert!(!env_text.contains("user-override"));
+
+    // Managed config leaf is hard-rejected.
+    let before = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+    let refused = cli_with_env(&state, &["set", "model.default", "user/override"], &envs);
+    assert!(!refused.status.success());
+    assert!(stderr(&refused).to_lowercase().contains("managed"));
+    assert_eq!(
+        std::fs::read_to_string(profile.join("config.yaml")).unwrap(),
+        before
+    );
+    let unset = cli_with_env(&state, &["unset", "display.skin"], &envs);
+    assert!(!unset.status.success());
+    assert!(stderr(&unset).to_lowercase().contains("managed"));
+
+    // Show surfaces the administrator banner and the pinned keys.
+    let show = stdout(&cli_with_env(&state, &["show"], &envs));
+    assert!(show.contains("managed by your administrator"), "{show}");
+    assert!(show.contains("Managed config keys:"), "{show}");
+    assert!(show.contains("model.default"), "{show}");
+    assert!(
+        show.contains("Managed env keys: TELEGRAM_BOT_TOKEN"),
+        "{show}"
+    );
+    assert!(show.contains("display.skin"), "{show}");
+}
+
+#[test]
+fn managed_bare_model_and_list_pins_apply() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    let managed = temp.path().join("managed");
+    std::fs::create_dir_all(&managed).unwrap();
+    std::fs::write(
+        managed.join("config.yaml"),
+        "model: managed/bare\ntoolsets:\n  enabled: [x]\n",
+    )
+    .unwrap();
+    let managed_str = managed.to_str().unwrap();
+    let envs = [("HERMES_MANAGED_DIR", managed_str)];
+    std::fs::write(
+        profile.join("config.yaml"),
+        "model: my-model\ntoolsets:\n  enabled: [a, b, c]\n",
+    )
+    .unwrap();
+    let model = cli_with_env(&state, &["get", "model.default"], &envs);
+    assert_eq!(stdout(&model).trim(), "managed/bare");
+    let toolsets = cli_with_env(&state, &["get", "toolsets.enabled", "--json"], &envs);
+    assert_eq!(stdout(&toolsets).trim(), r#"["x"]"#);
+}
+
+#[test]
+fn config_set_stores_secret_references_in_env_for_credential_paths() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    let secret = "sk-77471-synthetic-secret-value";
+
+    for (key, env_name) in [
+        ("auxiliary.vision.api_key", "AUXILIARY_VISION_API_KEY"),
+        ("delegation.api_key", "HERMES_DELEGATION_API_KEY"),
+    ] {
+        let set = cli(&state, &["set", key, secret]);
+        assert!(set.status.success(), "{}", stderr(&set));
+        assert!(stdout(&set).contains(&format!("${{{env_name}}}")));
+        let config = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+        assert!(!config.contains(secret), "{config}");
+        assert!(config.contains(&format!("${{{env_name}}}")), "{config}");
+        let env_text = std::fs::read_to_string(profile.join(".env")).unwrap();
+        assert!(env_text.contains(&format!("{env_name}={secret}")));
+    }
+    let aux = cli(&state, &["get", "auxiliary.vision.api_key", "--raw"]);
+    assert_eq!(stdout(&aux).trim(), secret);
+
+    // An explicit reference is kept verbatim and writes nothing to .env.
+    let explicit = cli(&state, &["set", "model.api_key", "${MY_OWN_KEY}"]);
+    assert!(explicit.status.success(), "{}", stderr(&explicit));
+    let env_text = std::fs::read_to_string(profile.join(".env")).unwrap();
+    assert!(!env_text.contains("MY_OWN_KEY"));
+    let config = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+    assert!(config.contains("api_key: ${MY_OWN_KEY}"), "{config}");
+
+    // Inline values written by hand still resolve.
+    std::fs::write(
+        profile.join("config.yaml"),
+        "model:\n  provider: custom\n  api_key: inline-secret-value\n",
+    )
+    .unwrap();
+    let inline = cli(&state, &["get", "model.api_key", "--raw"]);
+    assert_eq!(stdout(&inline).trim(), "inline-secret-value");
+}
+
+#[test]
+fn config_set_custom_provider_rows_and_scalar_model_keep_their_references() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    std::fs::write(
+        profile.join("config.yaml"),
+        "model: claude-sonnet\ncustom_providers:\n  - name: provider-a\n    base_url: https://a.example.com/v1\n    api_key: old-a\n  - name: provider-b\n    base_url: https://b.example.com/v1\n    api_key: old-b\n",
+    )
+    .unwrap();
+    let set = cli(&state, &["set", "custom_providers.0.api_key", "new-a"]);
+    assert!(set.status.success(), "{}", stderr(&set));
+    let config_text = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+    let config = hermes_config::document::parse_document(&config_text).unwrap();
+    let env_name = config["custom_providers"][0]["api_key"]
+        .as_str()
+        .unwrap()
+        .trim_start_matches("${")
+        .trim_end_matches('}')
+        .to_owned();
+    assert!(
+        env_name.starts_with("HERMES_CUSTOM_A_EXAMPLE_COM_"),
+        "{env_name}"
+    );
+    assert_eq!(config["custom_providers"][1]["api_key"], "old-b");
+    let env_text = std::fs::read_to_string(profile.join(".env")).unwrap();
+    assert!(env_text.contains(&format!("{env_name}=new-a")));
+    assert!(!config_text.contains("new-a"));
+
+    // Writing model.api_key preserves an existing scalar model id.
+    let api = cli(&state, &["set", "model.api_key", "sk-test"]);
+    assert!(api.status.success(), "{}", stderr(&api));
+    let config = hermes_config::document::parse_document(
+        &std::fs::read_to_string(profile.join("config.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(config["model"]["default"], "claude-sonnet");
+    assert_eq!(config["model"]["api_key"], "${HERMES_MODEL_API_KEY}");
+}
+
+#[test]
+fn config_set_known_list_slots_refuse_bare_strings() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    seed(&state);
+    for key in ["plugins.enabled", "model_catalog.excluded_providers"] {
+        let refused = cli(&state, &["set", key, "a,b"]);
+        assert!(!refused.status.success(), "{key}");
+        assert!(
+            stderr(&refused).contains("must be a list"),
+            "{}",
+            stderr(&refused)
+        );
+    }
+}
+
+#[test]
+fn terminal_config_set_syncs_and_unset_clears_env_bridge() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+
+    let backend = cli(&state, &["set", "terminal.backend", "docker"]);
+    assert!(backend.status.success(), "{}", stderr(&backend));
+    let timeout = cli(&state, &["set", "terminal.timeout", "77"]);
+    assert!(timeout.status.success(), "{}", stderr(&timeout));
+    let shell = cli(&state, &["set", "terminal.persistent_shell", "off"]);
+    assert!(shell.status.success(), "{}", stderr(&shell));
+    let key = cli(
+        &state,
+        &["set", "terminal.docker_shared_container_key", "off"],
+    );
+    assert!(key.status.success(), "{}", stderr(&key));
+    let cwd = cli(&state, &["set", "terminal.cwd", "/work"]);
+    assert!(cwd.status.success(), "{}", stderr(&cwd));
+    let env_text = std::fs::read_to_string(profile.join(".env")).unwrap();
+    assert!(env_text.contains("TERMINAL_ENV=docker"), "{env_text}");
+    assert!(env_text.contains("TERMINAL_TIMEOUT=77"), "{env_text}");
+    assert!(
+        env_text.contains("TERMINAL_PERSISTENT_SHELL=False"),
+        "{env_text}"
+    );
+    assert!(
+        env_text.contains("TERMINAL_DOCKER_SHARED_CONTAINER_KEY=off"),
+        "{env_text}"
+    );
+    assert!(!env_text.contains("TERMINAL_CWD="), "{env_text}");
+    let config = hermes_config::document::parse_document(
+        &std::fs::read_to_string(profile.join("config.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(config["terminal"]["persistent_shell"], false);
+    assert_eq!(config["terminal"]["docker_shared_container_key"], "off");
+
+    let unset = cli(&state, &["unset", "terminal.backend"]);
+    assert!(unset.status.success(), "{}", stderr(&unset));
+    let env_text = std::fs::read_to_string(profile.join(".env")).unwrap();
+    assert!(!env_text.contains("TERMINAL_ENV="), "{env_text}");
+    let config = hermes_config::document::parse_document(
+        &std::fs::read_to_string(profile.join("config.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert!(config["terminal"].get("backend").is_none());
+}
+
+#[test]
+fn config_check_reports_disabled_platform_plugins_with_credentials() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+
+    std::fs::write(
+        profile.join("config.yaml"),
+        "model:\n  default: some-model\nplugins:\n  disabled:\n    - platforms/telegram\n",
+    )
+    .unwrap();
+    std::fs::write(profile.join(".env"), "TELEGRAM_BOT_TOKEN=synthetic-token\n").unwrap();
+    let output = cli(&state, &["check"]);
+    let text = stdout(&output);
+    assert!(
+        text.contains("platform plugin 'platforms/telegram' is disabled while its required credentials are configured"),
+        "{text}"
+    );
+    assert!(
+        text.contains("hermes plugins enable platforms/telegram"),
+        "{text}"
+    );
+    assert!(!text.contains("synthetic-token"), "{text}");
+
+    // A non-list plugins.disabled is ignored by the runtime, so not reported.
+    std::fs::write(
+        profile.join("config.yaml"),
+        "model:\n  default: some-model\nplugins:\n  disabled: platforms/telegram\n",
+    )
+    .unwrap();
+    let ignored = stdout(&cli(&state, &["check"]));
+    assert!(
+        !ignored.contains("platform plugin 'platforms/telegram' is disabled"),
+        "{ignored}"
+    );
+
+    // A user-installed plugin manifest is discovered and matched by manifest name.
+    let plugin = profile.join("plugins/platforms/fakechat");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.yaml"),
+        "name: fakechat-platform\nrequires_env:\n  - name: FAKECHAT_TOKEN\n",
+    )
+    .unwrap();
+    std::fs::write(
+        profile.join("config.yaml"),
+        "model:\n  default: some-model\nplugins:\n  disabled: [fakechat-platform]\n",
+    )
+    .unwrap();
+    std::fs::write(profile.join(".env"), "FAKECHAT_TOKEN=synthetic-token\n").unwrap();
+    let custom = stdout(&cli(&state, &["check"]));
+    assert!(
+        custom.contains("platform plugin 'platforms/fakechat' is disabled while its required credentials are configured"),
+        "{custom}"
+    );
+    assert!(
+        custom.contains("hermes plugins enable platforms/fakechat"),
+        "{custom}"
+    );
+
+    // No token -> no diagnostic.
+    std::fs::write(profile.join(".env"), "OPENROUTER_API_KEY=old-key\n").unwrap();
+    let quiet = stdout(&cli(&state, &["check"]));
+    assert!(!quiet.contains("fakechat-platform' is disabled"), "{quiet}");
+}
+
+#[cfg(unix)]
+#[test]
+fn config_set_notifies_a_live_gateway_only_for_platform_keys() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    let socket = profile.join("gateway.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let Ok((stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        let _ = reader.read_line(&mut line);
+        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["verb"], "reconcile-platforms");
+        assert_eq!(request["protocol"], 1);
+        let mut stream = stream;
+        let response = serde_json::json!({
+            "ok": true,
+            "id": 1,
+            "result": {
+                "applied": true,
+                "changed": true,
+                "started": ["qqbot", "feishu"],
+                "restarted": [],
+                "stopped": ["slack"],
+                "platforms": {"qqbot": "retrying", "feishu": "unavailable"},
+                "reasons": {"feishu": "the running gateway cannot import this platform's Python dependencies"}
+            }
+        });
+        let _ = stream.write_all(response.to_string().as_bytes());
+        let _ = stream.write_all(b"\n");
+        let _ = tx.send(());
+    });
+    let set = cli(&state, &["set", "TELEGRAM_BOT_TOKEN", "123456:ABC-token"]);
+    assert!(set.status.success(), "{}", stderr(&set));
+    rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    server.join().unwrap();
+    let text = stdout(&set);
+    assert!(
+        text.contains("Running gateway applied it now: started qqbot; stopped slack"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Running gateway could not start feishu: the running gateway cannot import"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("applied it now: started qqbot, feishu"),
+        "{text}"
+    );
+
+    // Pending answer wording.
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    let listener = UnixListener::bind(profile.join("gateway.sock")).unwrap();
+    let server = std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        let _ = reader.read_line(&mut line);
+        let response = serde_json::json!({
+            "ok": true,
+            "id": 1,
+            "result": {"applied": true, "pending": true, "starting": ["telegram"], "restarting": [], "stopping": []}
+        });
+        let _ = stream.write_all(response.to_string().as_bytes());
+        let _ = stream.write_all(b"\n");
+    });
+    let set = cli(&state, &["set", "TELEGRAM_BOT_TOKEN", "123456:ABC-token"]);
+    assert!(set.status.success(), "{}", stderr(&set));
+    server.join().unwrap();
+    assert!(
+        stdout(&set).contains("Running gateway is starting telegram (still connecting)"),
+        "{}",
+        stdout(&set)
+    );
+}
+
+#[test]
+fn config_show_matches_upstream_section_order_and_labels() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    seed(&state);
+    let text = stdout(&cli(&state, &["show"]));
+    assert!(text.contains("Hermes Configuration"), "{text}");
+    let paths = text.find("\u{25c6} Paths").unwrap();
+    let keys = text.find("\u{25c6} API Keys").unwrap();
+    let model = text.find("\u{25c6} Model").unwrap();
+    let display = text.find("\u{25c6} Display").unwrap();
+    let terminal = text.find("\u{25c6} Terminal").unwrap();
+    let timezone = text.find("\u{25c6} Timezone").unwrap();
+    assert!(
+        paths < keys
+            && keys < model
+            && model < display
+            && display < terminal
+            && terminal < timezone
+    );
+    assert!(text.contains("  Secrets:"), "{text}");
+    assert!(text.contains("  Install:"), "{text}");
+    assert!(!text.contains("Provider:     auto"), "{text}");
+}
+
+#[test]
+fn migrations_guard_malformed_nested_values_and_decline_composites() {
+    let temp = TempDir::new().unwrap();
+
+    let malformed_state = temp.path().join("malformed");
+    let malformed_profile = seed(&malformed_state);
+    std::fs::write(
+        malformed_profile.join("config.yaml"),
+        "_config_version: 15\ndisplay:\n  tool_progress_overrides:\n    telegram: all\n  platforms:\n    telegram: 5\n",
+    )
+    .unwrap();
+    let output = cli(&malformed_state, &["migrate"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let config = hermes_config::document::parse_document(
+        &std::fs::read_to_string(malformed_profile.join("config.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        config["display"]["platforms"]["telegram"]["tool_progress"],
+        "all"
+    );
+
+    let aux_state = temp.path().join("aux");
+    let aux_profile = seed(&aux_state);
+    std::fs::write(
+        aux_profile.join("config.yaml"),
+        "_config_version: 16\ncompression:\n  summary_model: fast-model\nauxiliary: 5\n",
+    )
+    .unwrap();
+    let output = cli(&aux_state, &["migrate"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let config = hermes_config::document::parse_document(
+        &std::fs::read_to_string(aux_profile.join("config.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(config["auxiliary"]["compression"]["model"], "fast-model");
+
+    let composite_state = temp.path().join("composite");
+    let composite_profile = seed(&composite_state);
+    std::fs::write(
+        composite_profile.join("config.yaml"),
+        "_config_version: 44\nplatform_toolsets:\n  cli: [hermes-cli]\n",
+    )
+    .unwrap();
+    let output = cli(&composite_state, &["migrate"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let config = hermes_config::document::parse_document(
+        &std::fs::read_to_string(composite_profile.join("config.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        config["platform_toolsets"]["cli"],
+        serde_json::json!(["hermes-cli"])
+    );
+
+    let nested_state = temp.path().join("nested");
+    let nested_profile = seed(&nested_state);
+    std::fs::write(
+        nested_profile.join("config.yaml"),
+        "_config_version: 20\nplugins:\n  disabled:\n    - [x]\nagent:\n  clarify_timeout: 3600\n",
+    )
+    .unwrap();
+    let output = cli(&nested_state, &["migrate"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    assert!(stdout(&output).contains("config migration to v21 failed"));
+    let config = hermes_config::document::parse_document(
+        &std::fs::read_to_string(nested_profile.join("config.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(config["_config_version"], 20);
+    assert_eq!(config["agent"]["clarify_timeout"], 3600);
 }

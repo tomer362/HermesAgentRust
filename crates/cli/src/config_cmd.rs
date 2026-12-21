@@ -3,9 +3,9 @@
 //! Mirrors the pinned upstream `hermes_cli/subcommands/config.py` +
 //! `hermes_cli.config.config_command`: `show`, `edit`, `get`, `set`, `unset`, `path`,
 //! `env-path`, `check` and `migrate`. The nested writer preserves comments and key order;
-//! shapes it cannot edit safely fail closed. Migrations from version 12 onward are ported;
-//! managed scope, env routing beyond credential-shaped keys, secret references and the
-//! live-gateway notification remain recorded gaps (see `PORT_SPEC/parity.md`).
+//! shapes it cannot edit safely fail closed. Migrations from version 12 onward, managed-scope
+//! pins, env routing, credential references, check diagnostics, live-gateway notifications and
+//! terminal env bridges are ported; interactive required-key prompts remain a recorded gap.
 
 use std::fs;
 use std::io::{self, Write};
@@ -16,6 +16,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::Subcommand;
 use hermes_config::credentials::ProfileEnv;
 use hermes_config::document as doc;
+use hermes_config::{managed, secret_refs, terminal};
 use serde_json::Value;
 
 use crate::profiles::read_config;
@@ -23,7 +24,7 @@ use crate::profiles::read_config;
 const CONFIG: &str = "config.yaml";
 const ENV: &str = ".env";
 
-const SHOW_API_KEYS: [(&str, &str); 11] = [
+const SHOW_API_KEYS: [(&str, &str); 10] = [
     ("OPENROUTER_API_KEY", "OpenRouter"),
     ("VOICE_TOOLS_OPENAI_KEY", "OpenAI (STT/TTS)"),
     ("EXA_API_KEY", "Exa"),
@@ -34,7 +35,6 @@ const SHOW_API_KEYS: [(&str, &str); 11] = [
     ("BROWSERBASE_API_KEY", "Browserbase"),
     ("BROWSER_USE_API_KEY", "Browser Use"),
     ("FAL_KEY", "FAL"),
-    ("ANTHROPIC_API_KEY", "Anthropic"),
 ];
 const LAUNCH_ONLY: [&str; 4] = [
     "HERMES_MANAGED_DIR",
@@ -198,6 +198,69 @@ fn env_path(root: &Path) -> PathBuf {
     root.join(ENV)
 }
 
+/// Upstream `is_env_setting_key`: a bare (undotted) key stored in `.env` — any `UPPER_SNAKE`
+/// name, plus catalog-registered names typed in any case (`discord_home_channel`).
+fn is_env_setting_key(key: &str) -> bool {
+    if key.contains('.') {
+        return false;
+    }
+    if doc::is_env_key(key) {
+        return true;
+    }
+    let upper = key.to_ascii_uppercase();
+    doc::optional_env()
+        .as_object()
+        .is_some_and(|catalog| catalog.contains_key(&upper))
+}
+
+fn refuse_managed_config_key(key: &str, action: &str) -> Result<()> {
+    if managed::is_key_managed(key) {
+        bail!(
+            "Cannot {action} '{key}': it is managed by your administrator ({}) and cannot be changed. Contact your administrator to modify it.",
+            managed::managed_source("config.yaml")
+        );
+    }
+    Ok(())
+}
+
+fn refuse_managed_env_key(key: &str, action: &str) -> Result<()> {
+    if managed::is_env_managed(key) || managed::is_env_managed(&key.to_ascii_uppercase()) {
+        bail!(
+            "Cannot {action} {key}: it is managed by your administrator ({}) and cannot be changed.",
+            managed::managed_source(".env")
+        );
+    }
+    Ok(())
+}
+
+/// Drop stale top-level `config.yaml` copies of an env setting so `.env` is the only copy.
+fn drop_config_yaml_copies(root: &Path, key: &str) -> Result<bool> {
+    let raw = read_config(root)?;
+    let user = doc::parse_document(&raw)?;
+    let names: Vec<String> = [key.to_owned(), key.to_ascii_uppercase()]
+        .into_iter()
+        .filter(|name| user.get(name).is_some())
+        .collect();
+    if names.is_empty() {
+        return Ok(false);
+    }
+    let mut updated = raw;
+    for name in names {
+        if let Some(next) = doc::unset_text(&updated, &name)? {
+            updated = next;
+        }
+    }
+    write_config(root, &updated)?;
+    Ok(true)
+}
+
+fn is_terminal_sync_key(key: &str) -> Option<&'static str> {
+    if key == "terminal.cwd" {
+        return None;
+    }
+    terminal::terminal_config_env_var_for_key(key)
+}
+
 fn usage_get() -> anyhow::Error {
     anyhow::anyhow!("Usage: hermes config get <key> [--json] [--raw]")
 }
@@ -213,12 +276,26 @@ fn usage_unset() -> anyhow::Error {
 fn get(root: &Path, key: Option<String>, as_json: bool, raw: bool) -> Result<()> {
     let key = key.ok_or_else(usage_get)?;
     let env = ProfileEnv::load(root);
-    let merged = doc::merged_config(&read_config(root)?)?;
+    let raw_config = read_config(root)?;
+    let merged = doc::merged_config(&raw_config)?;
     let redact = !raw && redaction_enabled(&merged);
-    let value = if doc::is_env_key(&key) {
-        match env.resolve(&key, |name| std::env::var(name).ok()) {
+    let value = if is_env_setting_key(&key) {
+        let env_name = key.to_ascii_uppercase();
+        match env.resolve(&env_name, |name| std::env::var(name).ok()) {
             Some(value) => Value::String(value),
-            None => bail!("Config key not set: {key}"),
+            None => {
+                // Upstream `read_env_setting`: a not-yet-converged top-level config.yaml copy.
+                let user = doc::parse_document(&raw_config)?;
+                match user.get(&key) {
+                    Some(value) => {
+                        eprintln!(
+                            "  (note: {key} is a stale top-level config.yaml copy; `hermes config set {key} <value>` moves it to .env, `hermes config unset {key}` removes it)"
+                        );
+                        value.clone()
+                    }
+                    None => bail!("Config key not set: {key}"),
+                }
+            }
         }
     } else {
         doc::get_path(&merged, &key)?
@@ -252,11 +329,15 @@ fn mask_for_display(key: &str, value: Value) -> Value {
 }
 
 fn is_env_placeholder(text: &str) -> bool {
-    text.starts_with("${")
-        && text.ends_with('}')
-        && text[2..text.len() - 1]
+    let trimmed = text.trim();
+    if !trimmed.starts_with("${") || !trimmed.ends_with('}') {
+        return false;
+    }
+    let inner = &trimmed[2..trimmed.len() - 1];
+    !inner.is_empty()
+        && inner
             .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == ':')
 }
 
 fn redaction_enabled(merged: &Value) -> bool {
@@ -270,28 +351,87 @@ fn set(root: &Path, key: Option<String>, value: Option<String>, force: bool) -> 
     let key = key.ok_or_else(usage_set)?;
     let value = value.ok_or_else(usage_set)?;
     doc::split_key_path(&key)?;
-    if doc::is_env_key(&key) {
-        set_env_value(root, &key, &value)?;
-        println!(
-            "\u{2713} Set {} in {}",
-            key.to_ascii_uppercase(),
-            env_path(root).display()
-        );
+    refuse_managed_config_key(&key, "set")?;
+    if is_env_setting_key(&key) {
+        let env_name = key.to_ascii_uppercase();
+        refuse_managed_env_key(&env_name, "set")?;
+        set_env_value(root, &env_name, &value)?;
+        drop_config_yaml_copies(root, &key)?;
+        println!("\u{2713} Set {env_name} in {}", env_path(root).display());
+        print_live_gateway_note(root, &env_name);
         return Ok(());
     }
 
-    let raw = read_config(root)?;
-    let user = doc::parse_document(&raw)?;
-    let (key, value) = normalize_bare_model(&key, &value, &user, force)?;
+    let mut raw = read_config(root)?;
+    let mut user = doc::parse_document(&raw)?;
+    let (mut key, value) = normalize_bare_model(&key, &value, &user, force)?;
+    // `api_base` is the OpenAI-SDK/LiteLLM spelling; normalize at set-time too.
+    if matches!(key.as_str(), "model.api_base" | "api_base") {
+        key = "model.base_url".to_owned();
+        println!("  (note: 'api_base' is an alias \u{2014} saved as model.base_url)");
+    }
+    // A scalar `model: <id>` must become a mapping before writing a sub-key, or the id is lost.
+    if key.starts_with("model.")
+        && let Some(Value::String(model)) = user.get("model").cloned()
+        && !model.is_empty()
+    {
+        let mut promoted = serde_json::Map::new();
+        promoted.insert("default".to_owned(), Value::String(model));
+        raw = doc::set_text(&raw, "model", &Value::Object(promoted), false)
+            .context("preserve scalar model id")?;
+        user = doc::parse_document(&raw)?;
+    }
     let defaults = doc::defaults();
     let expected =
         doc::get_path(defaults, &key)?.or_else(|| doc::get_path(&user, &key).ok().flatten());
     let value = doc::coerce_set_value(&key, &value, expected)?;
     let value = guard_container_type(&key, value, expected, &user, force)?;
+    let parts = doc::split_key_path(&key)?;
+    let value = if let Some(env_name) = secret_refs::config_path_api_key_env(&parts, &user) {
+        let before = value.clone();
+        let stored = secret_refs::secret_ref_for(&env_name, &value);
+        if stored != before {
+            refuse_managed_env_key(&env_name, "set")?;
+            let base_url = secret_refs::config_path_base_url(&parts, &user);
+            if !base_url.is_empty() {
+                let current =
+                    ProfileEnv::load(root).resolve(&env_name, |name| std::env::var(name).ok());
+                let new_value = value.as_str().unwrap_or_default().trim().to_owned();
+                if let Some(current) = current.filter(|current| current != &new_value)
+                    && !current.trim().is_empty()
+                    && secret_refs::other_endpoint_reads(&user, &env_name, &base_url, None)
+                {
+                    bail!(
+                        "refusing to overwrite {env_name}: another endpoint in config.yaml reads it and it holds a different key"
+                    );
+                }
+            }
+            set_env_value(root, &env_name, value.as_str().unwrap_or_default().trim())?;
+            println!(
+                "  (secret saved to .env as {env_name}; config.yaml stores the reference ${{{env_name}}})"
+            );
+        }
+        stored
+    } else {
+        value
+    };
     let updated = doc::set_text(&raw, &key, &value, force)?;
     write_config(root, &updated)?;
+    if let Some(env_var) = is_terminal_sync_key(&key) {
+        set_env_value(root, env_var, &terminal::terminal_value_for_env(&value))?;
+    }
+    if key == "display.skin"
+        && let Some(skin) = value.as_str()
+        && !skin.is_empty()
+    {
+        let skin_file = root.join("skins").join(format!("{skin}.yaml"));
+        if skin_file.exists() {
+            let _ = filetime_touch(&skin_file);
+        }
+    }
     let shown = if doc::is_secret_key(&key) {
         match &value {
+            Value::String(text) if secret_refs::is_env_reference(&value) => text.clone(),
             Value::String(text) => doc::mask_secret(text),
             Value::Number(number) => doc::mask_secret(&number.to_string()),
             other => doc::render_value(other, false),
@@ -308,6 +448,14 @@ fn set(root: &Path, key: Option<String>, value: Option<String>, force: bool) -> 
             "\u{26a0} '{key}' is not a recognized config key \u{2014} it was saved anyway, but Hermes may not read it."
         );
     }
+    print_live_gateway_note(root, &key);
+    Ok(())
+}
+
+fn filetime_touch(path: &Path) -> Result<()> {
+    let now = std::time::SystemTime::now();
+    let file = fs::OpenOptions::new().write(true).open(path)?;
+    file.set_modified(now)?;
     Ok(())
 }
 
@@ -357,13 +505,21 @@ fn guard_container_type(
     if matches!(key, "agent.disabled_toolsets" | "skills.disabled") && value.is_string() {
         return Ok(Value::Array(vec![value]));
     }
+    let known_container = match key {
+        "custom_providers"
+        | "plugins.enabled"
+        | "plugins.disabled"
+        | "model_catalog.excluded_providers" => Some("list"),
+        "providers" | "model.aliases" | "model_aliases" => Some("mapping"),
+        _ => None,
+    };
     let expected_kind = match expected {
         Some(Value::Array(_)) => Some("list"),
         Some(Value::Object(_)) => Some("mapping"),
         _ => match doc::get_path(user, key)? {
             Some(Value::Array(_)) => Some("list"),
             Some(Value::Object(_)) => Some("mapping"),
-            _ => None,
+            _ => known_container,
         },
     };
     let Some(kind) = expected_kind else {
@@ -399,16 +555,31 @@ fn type_name(value: &Value) -> &'static str {
 fn unset(root: &Path, key: Option<String>) -> Result<()> {
     let key = key.ok_or_else(usage_unset)?;
     doc::split_key_path(&key)?;
-    if doc::is_env_key(&key) {
-        if !unset_env_value(root, &key)? {
+    refuse_managed_config_key(&key, "unset")?;
+    if is_env_setting_key(&key) {
+        let env_name = key.to_ascii_uppercase();
+        refuse_managed_env_key(&env_name, "unset")?;
+        let removed_env = unset_env_value(root, &env_name)?;
+        let removed_copy = drop_config_yaml_copies(root, &key)?;
+        if !removed_env && !removed_copy {
             bail!("Config key not set: {key}");
         }
         println!("\u{2713} Unset {key} from {}", env_path(root).display());
         return Ok(());
     }
     let raw = read_config(root)?;
-    let updated =
-        doc::unset_text(&raw, &key)?.ok_or_else(|| anyhow::anyhow!("Config key not set: {key}"))?;
+    let removed_config = doc::unset_text(&raw, &key)?;
+    let mut removed_env = false;
+    if let Some(env_var) = is_terminal_sync_key(&key) {
+        removed_env = unset_env_value(root, env_var)?;
+    }
+    let Some(updated) = removed_config else {
+        if removed_env {
+            println!("\u{2713} Unset {key} from {}", config_path(root).display());
+            return Ok(());
+        }
+        bail!("Config key not set: {key}");
+    };
     write_config(root, &updated)?;
     println!("\u{2713} Unset {key} from {}", config_path(root).display());
     Ok(())
@@ -590,7 +761,8 @@ pub(crate) fn env_file_value(root: &Path, key: &str) -> Option<String> {
 }
 
 fn show(root: &Path) -> Result<()> {
-    let merged = doc::merged_config(&read_config(root)?)?;
+    let raw = read_config(root)?;
+    let merged = doc::merged_config(&raw)?;
     let value = |key: &str| doc::get_path(&merged, key).ok().flatten();
     let text = |key: &str| {
         value(key)
@@ -600,8 +772,46 @@ fn show(root: &Path) -> Result<()> {
     let number = |key: &str| value(key).and_then(Value::as_i64);
     let boolean = |key: &str| value(key).and_then(Value::as_bool);
     let on_off = |flag: Option<bool>| if flag.unwrap_or(false) { "on" } else { "off" };
+    let env = ProfileEnv::load(root);
 
-    let env = hermes_config::credentials::ProfileEnv::load(root);
+    println!();
+    println!("┌{}┐", "─".repeat(57));
+    println!("│              ☤ Hermes Configuration                    │");
+    println!("└{}┘", "─".repeat(57));
+
+    let managed_keys = managed::managed_config_keys();
+    let managed_env = managed::load_managed_env();
+    if !managed_keys.is_empty() || !managed_env.is_empty() {
+        println!();
+        println!(
+            "  \u{2697} Some settings are managed by your administrator ({}) and cannot be changed",
+            managed::managed_dir()
+                .map(|dir| dir.display().to_string())
+                .unwrap_or_else(|| "the managed scope".to_owned())
+        );
+        if !managed_keys.is_empty() {
+            println!(
+                "    Managed config keys: {}",
+                managed_keys.iter().cloned().collect::<Vec<_>>().join(", ")
+            );
+        }
+        if !managed_env.is_empty() {
+            println!(
+                "    Managed env keys: {}",
+                managed_env.keys().cloned().collect::<Vec<_>>().join(", ")
+            );
+        }
+    }
+
+    println!();
+    println!("\u{25c6} Paths");
+    println!("  Config:       {}", config_path(root).display());
+    println!("  Secrets:      {}", env_path(root).display());
+    let install = std::env::current_dir()
+        .ok()
+        .unwrap_or_else(|| root.to_path_buf());
+    println!("  Install:      {}", install.display());
+
     println!();
     println!("\u{25c6} API Keys");
     for (variable, label) in SHOW_API_KEYS {
@@ -613,6 +823,20 @@ fn show(root: &Path) -> Result<()> {
             .unwrap_or_else(|| "(not set)".to_owned());
         println!("  {label:<14} {display}");
     }
+    let anthropic = [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    ]
+    .iter()
+    .find_map(|name| {
+        env.resolve(name, |name| std::env::var(name).ok())
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    })
+    .map(|value| doc::mask_secret(&value))
+    .unwrap_or_else(|| "(not set)".to_owned());
+    println!("  {:<14} {anthropic}", "Anthropic");
 
     println!();
     println!("\u{25c6} Model");
@@ -622,10 +846,16 @@ fn show(root: &Path) -> Result<()> {
             .or_else(|| text("model"))
             .unwrap_or_else(|| "not set".to_owned())
     );
-    let max_turns = number("agent.max_turns").unwrap_or(0);
+    let max_turns = value("agent.max_turns")
+        .map(|value| match value {
+            Value::Null => "None".to_owned(),
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        })
+        .unwrap_or_else(|| "None".to_owned());
     println!("  Max turns:    {max_turns}");
     if let Some(ghost) = env_file_value(root, "HERMES_MAX_ITERATIONS")
-        && ghost.trim() != max_turns.to_string()
+        && ghost.trim() != max_turns.trim()
     {
         println!(
             "                \u{26a0} .env has stale HERMES_MAX_ITERATIONS={ghost} (run 'hermes doctor --fix' to remove)"
@@ -670,7 +900,6 @@ fn show(root: &Path) -> Result<()> {
         number("terminal.timeout").unwrap_or(180)
     );
     let backend = text("terminal.backend").unwrap_or_else(|| "local".to_owned());
-    let env = hermes_config::credentials::ProfileEnv::load(root);
     let configured = |names: &[&str]| {
         names.iter().all(|name| {
             env.resolve(name, |name| std::env::var(name).ok())
@@ -786,10 +1015,12 @@ fn show(root: &Path) -> Result<()> {
                 .filter(|value| !value.is_empty())
                 .unwrap_or_else(|| "(auto)".to_owned())
         );
-        println!(
-            "  Provider:     {}",
-            text("auxiliary.compression.provider").unwrap_or_else(|| "auto".to_owned())
-        );
+        if let Some(provider) = text("auxiliary.compression.provider")
+            && !provider.is_empty()
+            && provider != "auto"
+        {
+            println!("  Provider:     {provider}");
+        }
     }
 
     let vision_provider = text("auxiliary.vision.provider").unwrap_or_else(|| "auto".to_owned());
@@ -801,7 +1032,7 @@ fn show(root: &Path) -> Result<()> {
         if !vision_model.is_empty() {
             parts.push(format!("model={vision_model}"));
         }
-        println!("  Vision        {}", parts.join(", "));
+        println!("  {:<12}  {}", "Vision", parts.join(", "));
     }
 
     println!();
@@ -814,7 +1045,7 @@ fn show(root: &Path) -> Result<()> {
             .resolve(variable, |name| std::env::var(name).ok())
             .is_some_and(|value| !value.trim().is_empty());
         println!(
-            "  {:<12} {}",
+            "  {:<13} {}",
             format!("{label}:"),
             if configured {
                 "configured"
@@ -829,20 +1060,21 @@ fn show(root: &Path) -> Result<()> {
         println!();
         println!("\u{25c6} Skill Settings");
         for (key, value, skill) in skill_vars {
-            println!("  {key:<20} {value}  [{skill}]");
+            let display = if value.is_empty() {
+                "(not set)"
+            } else {
+                value.as_str()
+            };
+            println!("  {key:<20} {display}  [{skill}]");
         }
     }
-
-    println!();
-    println!("\u{25c6} Paths");
-    println!("  Config:       {}", config_path(root).display());
-    println!("  .env:         {}", env_path(root).display());
 
     println!();
     println!("{}", "\u{2500}".repeat(60));
     println!("  hermes config edit     # Edit config file");
     println!("  hermes config set <key> <value>");
     println!("  hermes setup           # Run setup wizard");
+    println!();
     Ok(())
 }
 
@@ -895,9 +1127,11 @@ fn check(root: &Path) -> Result<()> {
         println!("    Run 'hermes config migrate' to add them");
     }
 
-    // `config_check_diagnostics` (config_check_diagnostics.py:10-35): saved toolsets and voice values.
+    // `config_check_diagnostics` (config_check_diagnostics.py:10-35): saved toolsets, voice values
+    // and disabled platform plugins whose required credentials are configured.
     let mut diagnostics = platform_toolset_warnings(&user);
     diagnostics.extend(voice_diagnostics(&user));
+    diagnostics.extend(disabled_platform_plugin_diagnostics(root, &user, &env));
     if !diagnostics.is_empty() {
         println!();
         println!("  Saved configuration:");
@@ -1867,10 +2101,213 @@ fn offer_new_optional_env_vars(root: &Path, current: i64, latest: i64) -> Result
 /// The saved-toolset validity rules of upstream `saved_toolset_resolver` + `validate_platform_toolsets`
 /// (toolset_validation.py:120-175). `toolset_allowed_for_platform` restrictions are the two
 /// discord toolsets (`toolset_scope.py`).
+/// Bundled platform plugin manifests (`plugins/platforms/<dir>/plugin.yaml`) and their required
+/// environment variables. `name` is the manifest's declared name; `dir` is the plugin key.
+const BUNDLED_PLATFORM_PLUGINS: [(&str, &str, &[&str]); 21] = [
+    ("a2a", "a2a-platform", &[]),
+    (
+        "bluebubbles",
+        "bluebubbles-platform",
+        &["BLUEBUBBLES_SERVER_URL", "BLUEBUBBLES_PASSWORD"],
+    ),
+    (
+        "buzz",
+        "buzz-platform",
+        &["BUZZ_RELAY_URL", "BUZZ_PRIVATE_KEY"],
+    ),
+    ("discord", "discord-platform", &["DISCORD_BOT_TOKEN"]),
+    (
+        "email",
+        "email-platform",
+        &["EMAIL_ADDRESS", "EMAIL_PASSWORD", "EMAIL_SMTP_HOST"],
+    ),
+    (
+        "google_chat",
+        "google_chat-platform",
+        &["GOOGLE_CHAT_SERVICE_ACCOUNT_JSON"],
+    ),
+    (
+        "irc",
+        "irc-platform",
+        &["IRC_SERVER", "IRC_CHANNEL", "IRC_NICKNAME"],
+    ),
+    (
+        "line",
+        "line-platform",
+        &["LINE_CHANNEL_ACCESS_TOKEN", "LINE_CHANNEL_SECRET"],
+    ),
+    (
+        "matrix",
+        "matrix-platform",
+        &["MATRIX_HOMESERVER", "MATRIX_ACCESS_TOKEN"],
+    ),
+    (
+        "mattermost",
+        "mattermost-platform",
+        &["MATTERMOST_URL", "MATTERMOST_TOKEN"],
+    ),
+    ("ntfy", "ntfy-platform", &["NTFY_TOPIC"]),
+    (
+        "photon",
+        "photon-platform",
+        &["PHOTON_PROJECT_ID", "PHOTON_PROJECT_SECRET"],
+    ),
+    ("raft", "raft-platform", &["RAFT_PROFILE"]),
+    (
+        "signal",
+        "signal-platform",
+        &["SIGNAL_HTTP_URL", "SIGNAL_ACCOUNT"],
+    ),
+    ("simplex", "simplex-platform", &["SIMPLEX_WS_URL"]),
+    (
+        "slack",
+        "slack-platform",
+        &["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"],
+    ),
+    (
+        "sms",
+        "sms-platform",
+        &[
+            "TWILIO_ACCOUNT_SID",
+            "TWILIO_AUTH_TOKEN",
+            "TWILIO_PHONE_NUMBER",
+        ],
+    ),
+    (
+        "teams",
+        "teams-platform",
+        &["TEAMS_CLIENT_ID", "TEAMS_CLIENT_SECRET", "TEAMS_TENANT_ID"],
+    ),
+    ("telegram", "telegram-platform", &["TELEGRAM_BOT_TOKEN"]),
+    ("whatsapp", "whatsapp-platform", &["WHATSAPP_ENABLED"]),
+    (
+        "whatsapp_cloud",
+        "whatsapp_cloud-platform",
+        &[
+            "WHATSAPP_CLOUD_PHONE_NUMBER_ID",
+            "WHATSAPP_CLOUD_ACCESS_TOKEN",
+        ],
+    ),
+];
+
+fn manifest_required_env(manifest: &Value) -> Vec<String> {
+    manifest
+        .get("requires_env")
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    Value::String(name) => Some(name.trim().to_owned()),
+                    Value::Object(object) => object
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(|name| name.trim().to_owned()),
+                    _ => None,
+                })
+                .filter(|name| !name.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn disabled_platform_plugin_diagnostics(
+    root: &Path,
+    config: &Value,
+    env: &ProfileEnv,
+) -> Vec<String> {
+    let disabled: std::collections::BTreeSet<String> =
+        match doc::get_path(config, "plugins.disabled") {
+            Ok(Some(Value::Array(entries))) => entries
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            _ => return Vec::new(),
+        };
+    if disabled.is_empty() {
+        return Vec::new();
+    }
+    let mut manifests: Vec<(String, String, Vec<String>)> = BUNDLED_PLATFORM_PLUGINS
+        .iter()
+        .map(|(dir, name, required)| {
+            (
+                (*dir).to_owned(),
+                (*name).to_owned(),
+                required.iter().map(|env| (*env).to_owned()).collect(),
+            )
+        })
+        .collect();
+    let mut scan = |base: &Path, flat: bool| {
+        let Ok(entries) = fs::read_dir(base) else {
+            return;
+        };
+        let mut dirs: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        dirs.sort();
+        for dir in dirs {
+            if !dir.is_dir() {
+                continue;
+            }
+            let Some(dir_name) = dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let manifest_path = ["plugin.yaml", "plugin.yml"]
+                .iter()
+                .map(|name| dir.join(name))
+                .find(|path| path.is_file());
+            let Some(manifest_path) = manifest_path else {
+                continue;
+            };
+            let Ok(text) = fs::read_to_string(&manifest_path) else {
+                continue;
+            };
+            let Ok(manifest) = doc::parse_document(&text) else {
+                continue;
+            };
+            if flat && manifest.get("kind").and_then(Value::as_str) != Some("platform") {
+                continue;
+            }
+            let name = manifest
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(&dir_name)
+                .to_owned();
+            let required = manifest_required_env(&manifest);
+            if !required.is_empty() {
+                manifests.push((dir_name, name, required));
+            }
+        }
+    };
+    scan(&root.join("plugins").join("platforms"), false);
+    scan(&root.join("plugins"), true);
+    let mut diagnostics = Vec::new();
+    for (dir, name, required) in manifests {
+        let key = format!("platforms/{dir}");
+        if !disabled.contains(&key) && !disabled.contains(&name) {
+            continue;
+        }
+        if required.iter().all(|variable| {
+            env.resolve(variable, |name| std::env::var(name).ok())
+                .is_some_and(|value| !value.trim().is_empty())
+        }) {
+            diagnostics.push(format!(
+                "platform plugin '{key}' is disabled while its required credentials are configured. Run `hermes plugins enable {key}` if you want it active."
+            ));
+        }
+    }
+    diagnostics
+}
+
 fn platform_toolset_warnings(config: &Value) -> Vec<String> {
     const NO_TOOLS: &str =
         "the agent will have no tools on this platform. Run `hermes tools` to reconfigure.";
-    const PLATFORMS: [&str; 14] = [
+    const PLATFORMS: &[&str] = &[
         "cli",
         "telegram",
         "discord",
@@ -1885,6 +2322,26 @@ fn platform_toolset_warnings(config: &Value) -> Vec<String> {
         "webhook",
         "api_server",
         "cron",
+        "teams",
+        "google_chat",
+        "dingtalk",
+        "wecom",
+        "wecom_callback",
+        "weixin",
+        "yuanbao",
+        "homeassistant",
+        "feishu",
+        "qqbot",
+        "relay",
+        "line",
+        "irc",
+        "ntfy",
+        "simplex",
+        "photon",
+        "a2a",
+        "buzz",
+        "raft",
+        "sms",
     ];
     let mut warnings = Vec::new();
     let Some(platforms) = doc::get_path(config, "platform_toolsets")
@@ -2331,15 +2788,20 @@ fn migrate(root: &Path) -> Result<()> {
                     if existing.is_some() {
                         continue;
                     }
-                    updated = doc::set_text(
-                        &updated,
-                        &format!("display.platforms.{platform}.tool_progress"),
-                        mode,
-                        false,
-                    )
-                    .with_context(|| {
-                        format!("migrate display.platforms.{platform}.tool_progress")
-                    })?;
+                    let path = format!("display.platforms.{platform}");
+                    let parsed = doc::parse_document(&updated)?;
+                    let slot = doc::get_path(&parsed, &path)?.cloned();
+                    if slot.is_some()
+                        && !slot.is_some_and(|value| value.is_object())
+                        && let Some(next) = doc::unset_text(&updated, &path)?
+                    {
+                        updated = next;
+                    }
+                    updated =
+                        doc::set_text(&updated, &format!("{path}.tool_progress"), mode, false)
+                            .with_context(|| {
+                                format!("migrate display.platforms.{platform}.tool_progress")
+                            })?;
                     migrated.push(format!("{platform}={mode}"));
                 }
                 if let Some(next) = doc::unset_text(&updated, "display.tool_progress_overrides")
@@ -2406,6 +2868,16 @@ fn migrate(root: &Path) -> Result<()> {
                     if explicit {
                         continue;
                     }
+                    for slot_path in ["auxiliary", "auxiliary.compression"] {
+                        let parsed = doc::parse_document(&updated)?;
+                        let slot = doc::get_path(&parsed, slot_path)?.cloned();
+                        if slot.is_some()
+                            && !slot.is_some_and(|value| value.is_object())
+                            && let Some(next) = doc::unset_text(&updated, slot_path)?
+                        {
+                            updated = next;
+                        }
+                    }
                     updated = doc::set_text(
                         &updated,
                         &format!("auxiliary.compression.{key}"),
@@ -2457,17 +2929,21 @@ fn migrate(root: &Path) -> Result<()> {
                 .cloned()
                 .unwrap_or_default();
             if !plugins.contains_key("enabled") {
-                let disabled = plugins
-                    .get("disabled")
-                    .and_then(Value::as_array)
-                    .map(|entries| {
-                        entries
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect::<std::collections::HashSet<_>>()
-                    })
-                    .unwrap_or_default();
+                let disabled = match plugins.get("disabled") {
+                    Some(Value::Array(entries)) => {
+                        let mut set = std::collections::HashSet::new();
+                        for entry in entries {
+                            let Some(name) = entry.as_str() else {
+                                bail!(
+                                    "plugins.disabled entries must be strings (unhashable list value)"
+                                );
+                            };
+                            set.insert(name.to_owned());
+                        }
+                        set
+                    }
+                    _ => std::collections::HashSet::new(),
+                };
                 let mut installed = Vec::new();
                 if let Ok(entries) = fs::read_dir(root.join("plugins")) {
                     for entry in entries.flatten() {
@@ -3113,6 +3589,10 @@ fn migrate(root: &Path) -> Result<()> {
                                 .iter()
                                 .filter_map(Value::as_str)
                                 .any(|name| name == "connections")
+                            || !list
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .any(|name| !name.starts_with("hermes-") && name != "no_mcp")
                         {
                             continue;
                         }
@@ -3860,6 +4340,7 @@ pub(crate) fn write_config(root: &Path, content: &str) -> Result<()> {
 
 pub(crate) fn set_env_value(root: &Path, key: &str, value: &str) -> Result<()> {
     let key = key.to_ascii_uppercase();
+    refuse_managed_env_key(&key, "set")?;
     validate_env_key(&key)?;
     let mut lines: Vec<String> = fs::read_to_string(env_path(root))
         .unwrap_or_default()
@@ -3892,6 +4373,7 @@ pub(crate) fn set_env_value(root: &Path, key: &str, value: &str) -> Result<()> {
 
 pub(crate) fn unset_env_value(root: &Path, key: &str) -> Result<bool> {
     let key = key.to_ascii_uppercase();
+    refuse_managed_env_key(&key, "unset")?;
     validate_env_key(&key)?;
     let path = env_path(root);
     let text = match fs::read_to_string(&path) {
@@ -3967,6 +4449,273 @@ fn write_env(root: &Path, content: &str) -> Result<()> {
         .map_err(|error| error.error)
         .context("replace profile .env")?;
     Ok(())
+}
+
+const PLATFORM_IDS: [&str; 36] = [
+    "telegram",
+    "discord",
+    "slack",
+    "whatsapp",
+    "whatsapp_cloud",
+    "signal",
+    "email",
+    "mattermost",
+    "matrix",
+    "webhook",
+    "api_server",
+    "sms",
+    "irc",
+    "teams",
+    "google_chat",
+    "bluebubbles",
+    "line",
+    "ntfy",
+    "simplex",
+    "photon",
+    "a2a",
+    "buzz",
+    "raft",
+    "qqbot",
+    "relay",
+    "feishu",
+    "dingtalk",
+    "wecom",
+    "wecom_callback",
+    "weixin",
+    "yuanbao",
+    "homeassistant",
+    "whatsapp_cloud",
+    "webhook",
+    "api_server",
+    "mattermost",
+];
+
+fn env_setting_can_change_a_platform(key: &str) -> bool {
+    if key.contains('.') {
+        return key
+            .split_once('.')
+            .is_some_and(|(head, _)| matches!(head, "platforms" | "gateway"));
+    }
+    if !is_env_setting_key(key) {
+        return false;
+    }
+    let name = key.to_ascii_uppercase();
+    if matches!(
+        name.as_str(),
+        "GATEWAY_ALLOW_ALL_USERS" | "GATEWAY_ALLOWED_USERS"
+    ) {
+        return true;
+    }
+    PLATFORM_IDS.iter().any(|platform| {
+        let prefix = format!("{}_", platform.to_ascii_uppercase().replace('-', "_"));
+        if name.starts_with(&prefix) {
+            return true;
+        }
+        match *platform {
+            "qqbot" => name.starts_with("QQ_"),
+            "sms" => name.starts_with("TWILIO_"),
+            "relay" => name.starts_with("GATEWAY_RELAY_"),
+            _ => false,
+        }
+    })
+}
+
+fn print_live_gateway_note(root: &Path, key: &str) {
+    if let Some(note) = config_set_live_note(root, key) {
+        println!("{note}");
+    }
+}
+
+fn config_set_live_note(root: &Path, key: &str) -> Option<String> {
+    if !env_setting_can_change_a_platform(key) {
+        return None;
+    }
+    let answer = query_gateway_control(
+        root,
+        "reconcile-platforms",
+        Some(serde_json::json!({"home": root.display().to_string()})),
+    )?;
+    let object = answer.as_object()?;
+    if object.get("reason").and_then(Value::as_str) == Some("config_unreadable") {
+        let error = object
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("config could not be read");
+        return Some(format!(
+            "  \u{26a0} Running gateway did not apply it: {error}"
+        ));
+    }
+    if object.get("pending").and_then(Value::as_bool) == Some(true) {
+        return Some(pending_note(object));
+    }
+    if object.get("changed").and_then(Value::as_bool) == Some(true) {
+        return Some(live_note(object));
+    }
+    None
+}
+
+fn json_string_list(object: &serde_json::Map<String, Value>, key: &str) -> Vec<String> {
+    object
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn pending_note(answer: &serde_json::Map<String, Value>) -> String {
+    if answer.get("installing").and_then(Value::as_bool) == Some(true) {
+        return "  Running gateway is installing the plugin this platform needs; it starts the platform when the install finishes (`hermes logs` shows the outcome)".to_owned();
+    }
+    let mut parts = Vec::new();
+    for (verb, field) in [
+        ("starting", "starting"),
+        ("restarting", "restarting"),
+        ("stopping", "stopping"),
+    ] {
+        let names = json_string_list(answer, field);
+        if !names.is_empty() {
+            parts.push(format!("{verb} {}", names.join(", ")));
+        }
+    }
+    if parts.is_empty() {
+        return "  Running gateway is still applying it; `hermes logs` shows the outcome"
+            .to_owned();
+    }
+    let still = if parts.len() == 1 && parts[0].starts_with("starting") {
+        "still connecting"
+    } else {
+        "still in progress"
+    };
+    format!("  Running gateway is {} ({still})", parts.join("; "))
+}
+
+fn live_note(answer: &serde_json::Map<String, Value>) -> String {
+    let states = answer.get("platforms").and_then(Value::as_object);
+    let reasons = answer.get("reasons").and_then(Value::as_object);
+    let down = |name: &String| {
+        states
+            .and_then(|states| states.get(name))
+            .and_then(Value::as_str)
+            == Some("unavailable")
+    };
+    let mut down_names: Vec<String> = Vec::new();
+    for field in ["started", "restarted"] {
+        for name in json_string_list(answer, field) {
+            if down(&name) && !down_names.contains(&name) {
+                down_names.push(name);
+            }
+        }
+    }
+    let mut parts = Vec::new();
+    for (verb, field) in [
+        ("started", "started"),
+        ("restarted", "restarted"),
+        ("stopped", "stopped"),
+    ] {
+        let applied: Vec<String> = json_string_list(answer, field)
+            .into_iter()
+            .filter(|name| !down_names.contains(name))
+            .collect();
+        if !applied.is_empty() {
+            parts.push(format!("{verb} {}", applied.join(", ")));
+        }
+    }
+    let mut lines = Vec::new();
+    if !parts.is_empty() {
+        lines.push(format!(
+            "  Running gateway applied it now: {}",
+            parts.join("; ")
+        ));
+    }
+    for name in down_names {
+        let reason = reasons
+            .and_then(|reasons| reasons.get(&name))
+            .and_then(Value::as_str)
+            .unwrap_or("see `hermes logs`");
+        lines.push(format!(
+            "  \u{26a0} Running gateway could not start {name}: {reason}"
+        ));
+    }
+    lines.join("\n")
+}
+
+#[cfg(unix)]
+fn resolve_client_gateway_socket(root: &Path) -> Option<PathBuf> {
+    let direct = root.join("gateway.sock");
+    if direct.exists() {
+        return Some(direct);
+    }
+    let pointer = root.join("gateway.sock.path");
+    let target = fs::read_to_string(pointer).ok()?;
+    let target = target.trim();
+    if !target.is_empty() && Path::new(target).exists() {
+        return Some(PathBuf::from(target));
+    }
+    None
+}
+
+#[cfg(unix)]
+fn query_gateway_control(root: &Path, verb: &str, params: Option<Value>) -> Option<Value> {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let socket = resolve_client_gateway_socket(root)?;
+    let mut stream = UnixStream::connect(socket).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .ok()?;
+    let mut payload = serde_json::Map::new();
+    payload.insert("verb".to_owned(), Value::String(verb.to_owned()));
+    payload.insert("id".to_owned(), Value::from(1));
+    payload.insert("protocol".to_owned(), Value::from(1));
+    if let Some(params) = params {
+        payload.insert("params".to_owned(), params);
+    }
+    let mut request = serde_json::to_vec(&Value::Object(payload)).ok()?;
+    request.push(b'\n');
+    stream.write_all(&request).ok()?;
+    let mut response = Vec::new();
+    let mut chunk = [0u8; 8192];
+    while response.len() <= 512 * 1024 {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                response.extend_from_slice(&chunk[..read]);
+                if response.contains(&b'\n') {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let line = response
+        .split(|byte| *byte == b'\n')
+        .next()
+        .unwrap_or(&response);
+    if line.is_empty() {
+        return None;
+    }
+    let parsed: Value = serde_json::from_slice(line).ok()?;
+    if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    parsed
+        .get("result")
+        .filter(|result| result.is_object())
+        .cloned()
+}
+
+#[cfg(not(unix))]
+fn query_gateway_control(_root: &Path, _verb: &str, _params: Option<Value>) -> Option<Value> {
+    None
 }
 
 #[cfg(test)]

@@ -460,6 +460,216 @@ fn truthy(node: &saphyr::Yaml<'_>) -> Option<bool> {
     }
 }
 
+/// `terminal.<key>` -> env var read by terminal tools (upstream `TERMINAL_CONFIG_ENV_MAP`).
+const TERMINAL_CONFIG_ENV_KEYS: [(&str, &str); 35] = [
+    ("backend", "TERMINAL_ENV"),
+    ("modal_mode", "TERMINAL_MODAL_MODE"),
+    ("degraded_mode", "TERMINAL_DEGRADED_MODE"),
+    ("cwd", "TERMINAL_CWD"),
+    ("temp_dir", "TERMINAL_TEMP_DIR"),
+    ("timeout", "TERMINAL_TIMEOUT"),
+    ("lifetime_seconds", "TERMINAL_LIFETIME_SECONDS"),
+    ("docker_image", "TERMINAL_DOCKER_IMAGE"),
+    ("docker_forward_env", "TERMINAL_DOCKER_FORWARD_ENV"),
+    ("modal_image", "TERMINAL_MODAL_IMAGE"),
+    ("daytona_image", "TERMINAL_DAYTONA_IMAGE"),
+    ("vercel_runtime", "TERMINAL_VERCEL_RUNTIME"),
+    ("vercel_image", "TERMINAL_VERCEL_IMAGE"),
+    ("ssh_host", "TERMINAL_SSH_HOST"),
+    ("ssh_user", "TERMINAL_SSH_USER"),
+    ("ssh_port", "TERMINAL_SSH_PORT"),
+    ("ssh_key", "TERMINAL_SSH_KEY"),
+    ("container_cpu", "TERMINAL_CONTAINER_CPU"),
+    ("container_memory", "TERMINAL_CONTAINER_MEMORY"),
+    ("container_disk", "TERMINAL_CONTAINER_DISK"),
+    ("container_persistent", "TERMINAL_CONTAINER_PERSISTENT"),
+    ("docker_volumes", "TERMINAL_DOCKER_VOLUMES"),
+    ("docker_env", "TERMINAL_DOCKER_ENV"),
+    (
+        "docker_mount_cwd_to_workspace",
+        "TERMINAL_DOCKER_MOUNT_CWD_TO_WORKSPACE",
+    ),
+    ("docker_network", "TERMINAL_DOCKER_NETWORK"),
+    ("docker_extra_args", "TERMINAL_DOCKER_EXTRA_ARGS"),
+    ("docker_shm_size", "TERMINAL_DOCKER_SHM_SIZE"),
+    (
+        "docker_run_as_host_user",
+        "TERMINAL_DOCKER_RUN_AS_HOST_USER",
+    ),
+    ("docker_snap_compat", "TERMINAL_DOCKER_SNAP_COMPAT"),
+    (
+        "docker_persist_across_processes",
+        "TERMINAL_DOCKER_PERSIST_ACROSS_PROCESSES",
+    ),
+    (
+        "docker_shared_container_key",
+        "TERMINAL_DOCKER_SHARED_CONTAINER_KEY",
+    ),
+    ("docker_orphan_reaper", "TERMINAL_DOCKER_ORPHAN_REAPER"),
+    ("sandbox_dir", "TERMINAL_SANDBOX_DIR"),
+    ("persistent_shell", "TERMINAL_PERSISTENT_SHELL"),
+    ("home_mode", "TERMINAL_HOME_MODE"),
+];
+
+pub fn terminal_config_env_map() -> impl Iterator<Item = (&'static str, &'static str)> {
+    TERMINAL_CONFIG_ENV_KEYS.iter().copied()
+}
+
+/// Env var mirrored by a `terminal.*` config key.
+pub fn terminal_config_env_var_for_key(key: &str) -> Option<&'static str> {
+    let rest = key.strip_prefix("terminal.")?;
+    TERMINAL_CONFIG_ENV_KEYS
+        .iter()
+        .find_map(|(name, var)| (*name == rest).then_some(*var))
+}
+
+fn terminal_env_value(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Bool(flag) => if *flag { "True" } else { "False" }.to_owned(),
+        serde_json::Value::Null => "None".to_owned(),
+        serde_json::Value::Number(number) => number.to_string(),
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => python_json(value),
+    }
+}
+
+fn python_json(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Null => "null".to_owned(),
+        serde_json::Value::Bool(flag) => if *flag { "true" } else { "false" }.to_owned(),
+        serde_json::Value::Number(number) => number.to_string(),
+        serde_json::Value::String(text) => serde_json::to_string(text).unwrap_or_default(),
+        serde_json::Value::Array(items) => format!(
+            "[{}]",
+            items.iter().map(python_json).collect::<Vec<_>>().join(", ")
+        ),
+        serde_json::Value::Object(map) => format!(
+            "{{{}}}",
+            map.iter()
+                .map(|(key, value)| format!(
+                    "{}: {}",
+                    serde_json::to_string(key).unwrap_or_default(),
+                    python_json(value)
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+fn terminal_config_value_is_bridgeable(key: &str, value: &serde_json::Value) -> bool {
+    !(key == "cwd"
+        && matches!(
+            value.as_str().unwrap_or_default().trim(),
+            "." | "auto" | "cwd"
+        ))
+}
+
+/// Env vars explicitly owned by a raw `terminal` config section.
+pub fn terminal_config_owned_env_vars(
+    terminal_config: Option<&serde_json::Value>,
+) -> std::collections::BTreeSet<String> {
+    let Some(terminal) = terminal_config.and_then(serde_json::Value::as_object) else {
+        return std::collections::BTreeSet::new();
+    };
+    TERMINAL_CONFIG_ENV_KEYS
+        .iter()
+        .filter(|(key, _)| {
+            terminal
+                .get(*key)
+                .is_some_and(|value| terminal_config_value_is_bridgeable(key, value))
+        })
+        .map(|(_, env_var)| (*env_var).to_owned())
+        .collect()
+}
+
+fn expand_tilde_path(value: &str) -> String {
+    if let Some(rest) = value.strip_prefix('~')
+        && (rest.is_empty() || rest.starts_with(['/', '\\']))
+        && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    {
+        return std::path::Path::new(&home)
+            .join(rest.trim_start_matches(['/', '\\']))
+            .display()
+            .to_string();
+    }
+    value.to_owned()
+}
+
+fn is_ssh_remote_tilde_cwd(backend: &str, cwd: &str) -> bool {
+    backend.trim().eq_ignore_ascii_case("ssh") && (cwd == "~" || cwd.starts_with("~/"))
+}
+
+/// Bridge `terminal.*` config into the env vars terminal tools read (upstream
+/// `apply_terminal_config_to_env`). Explicit keys in the user's raw `terminal` section override
+/// matching env values; merged defaults only backfill missing env vars.
+pub fn apply_terminal_config_to_env(
+    env: &mut std::collections::BTreeMap<String, String>,
+    config: &serde_json::Value,
+    raw_terminal: Option<&serde_json::Value>,
+    override_pin: Option<bool>,
+    config_is_explicit: bool,
+) {
+    let raw_terminal_obj = raw_terminal.and_then(serde_json::Value::as_object);
+    let file_has_terminal = raw_terminal_obj.is_some();
+    let should_override = override_pin.unwrap_or(file_has_terminal);
+    let Some(terminal) = config
+        .get("terminal")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return;
+    };
+    let explicit_keys: Vec<&str> = if config_is_explicit {
+        terminal.keys().map(String::as_str).collect()
+    } else {
+        raw_terminal_obj
+            .map(|raw| raw.keys().map(String::as_str).collect())
+            .unwrap_or_default()
+    };
+    let config_backend = terminal
+        .get("backend")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let env_backend = env.get("TERMINAL_ENV").cloned();
+    let backend =
+        if config_is_explicit || raw_terminal_obj.is_some_and(|raw| raw.contains_key("backend")) {
+            config_backend.or(env_backend).unwrap_or_default()
+        } else {
+            env_backend.or(config_backend).unwrap_or_default()
+        };
+    if should_override && explicit_keys.contains(&"docker_image") {
+        env.insert("TERMINAL_DOCKER_IMAGE_PINNED".to_owned(), "1".to_owned());
+    } else if !env.contains_key("TERMINAL_DOCKER_IMAGE_PINNED") {
+        let pinned = env.contains_key("TERMINAL_DOCKER_IMAGE");
+        env.insert(
+            "TERMINAL_DOCKER_IMAGE_PINNED".to_owned(),
+            if pinned { "1" } else { "0" }.to_owned(),
+        );
+    }
+    for (cfg_key, env_var) in terminal_config_env_map() {
+        let Some(value) = terminal.get(cfg_key) else {
+            continue;
+        };
+        if !terminal_config_value_is_bridgeable(cfg_key, value) {
+            continue;
+        }
+        let mut value = value.clone();
+        if cfg_key == "cwd"
+            && let Some(text) = value.as_str()
+            && !is_ssh_remote_tilde_cwd(&backend, text.trim())
+        {
+            value = serde_json::Value::String(expand_tilde_path(text));
+        }
+        if (should_override && explicit_keys.contains(&cfg_key)) || !env.contains_key(env_var) {
+            env.insert(env_var.to_owned(), terminal_env_value(&value));
+        }
+    }
+}
+
+pub fn terminal_value_for_env(value: &serde_json::Value) -> String {
+    terminal_env_value(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,5 +826,92 @@ mod tests {
         assert_eq!(config.container_memory as i64, schema.container_memory);
         assert_eq!(config.container_disk as i64, schema.container_disk);
         assert_eq!(config.container_persistent, schema.container_persistent);
+    }
+    #[test]
+    fn bridges_config_values_and_reports_docker_image_pin_provenance() {
+        use serde_json::json;
+        let defaults = json!({
+            "terminal": {
+                "backend": "docker",
+                "docker_image": "nousresearch/hermes-sandbox:desktop",
+                "timeout": 180,
+                "cwd": ".",
+                "docker_network": true
+            }
+        });
+        let mut env = std::collections::BTreeMap::new();
+        apply_terminal_config_to_env(&mut env, &defaults, None, None, false);
+        assert_eq!(
+            env.get("TERMINAL_DOCKER_IMAGE").map(String::as_str),
+            Some("nousresearch/hermes-sandbox:desktop")
+        );
+        assert_eq!(
+            env.get("TERMINAL_DOCKER_IMAGE_PINNED").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            env.get("TERMINAL_DOCKER_NETWORK").map(String::as_str),
+            Some("True")
+        );
+        assert!(!env.contains_key("TERMINAL_CWD"));
+
+        // A raw file key is a pin even when it equals the shipped default.
+        let raw =
+            json!({"backend": "docker", "docker_image": "nousresearch/hermes-sandbox:desktop"});
+        let mut env = std::collections::BTreeMap::new();
+        apply_terminal_config_to_env(&mut env, &defaults, Some(&raw), Some(true), false);
+        assert_eq!(
+            env.get("TERMINAL_DOCKER_IMAGE_PINNED").map(String::as_str),
+            Some("1")
+        );
+
+        // A pre-set env image is pinned; an inherited launcher verdict is kept.
+        let mut env = std::collections::BTreeMap::new();
+        env.insert(
+            "TERMINAL_DOCKER_IMAGE".to_owned(),
+            "ghcr.io/me/mine:1".to_owned(),
+        );
+        apply_terminal_config_to_env(&mut env, &defaults, None, None, false);
+        assert_eq!(
+            env.get("TERMINAL_DOCKER_IMAGE_PINNED").map(String::as_str),
+            Some("1")
+        );
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("TERMINAL_DOCKER_IMAGE_PINNED".to_owned(), "0".to_owned());
+        apply_terminal_config_to_env(&mut env, &defaults, None, None, false);
+        assert_eq!(
+            env.get("TERMINAL_DOCKER_IMAGE_PINNED").map(String::as_str),
+            Some("0")
+        );
+    }
+
+    #[test]
+    fn terminal_env_map_covers_the_canonical_keys() {
+        let keys: std::collections::BTreeSet<&str> =
+            terminal_config_env_map().map(|(key, _)| key).collect();
+        for key in [
+            "backend",
+            "timeout",
+            "cwd",
+            "docker_image",
+            "docker_mount_cwd_to_workspace",
+            "docker_run_as_host_user",
+            "container_persistent",
+            "home_mode",
+            "persistent_shell",
+        ] {
+            assert!(keys.contains(key), "missing {key}");
+        }
+        assert_eq!(
+            terminal_config_env_var_for_key("terminal.backend"),
+            Some("TERMINAL_ENV")
+        );
+        assert_eq!(terminal_config_env_var_for_key("display.skin"), None);
+        let owned = terminal_config_owned_env_vars(Some(&serde_json::json!({
+            "backend": "local", "cwd": ".", "docker_image": "img"
+        })));
+        assert!(owned.contains("TERMINAL_ENV"));
+        assert!(owned.contains("TERMINAL_DOCKER_IMAGE"));
+        assert!(!owned.contains("TERMINAL_CWD"));
     }
 }
