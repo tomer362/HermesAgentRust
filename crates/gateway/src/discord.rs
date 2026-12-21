@@ -12,13 +12,20 @@
 //! `GET /channels/{id}` chat info. The bot token comes from `platforms.discord.token` or
 //! `DISCORD_BOT_TOKEN`.
 //!
-//! Not ported: media download/caching and attachment uploads, edits and streaming drafts,
-//! reactions, slash commands and interaction components/buttons, auto-threading and thread
-//! participation tracking, history backfill and missed-message recovery, forum channel posting,
-//! voice, role-based authorization and username resolution, `DISCORD_ALLOW_BOTS` and the bot
-//! loop guard, proxies, the Gateway liveness watchdog, and the Discord recovery ledger.
+//! Extended with: inbound authenticated attachment download/cache and multipart uploads with
+//! media-delivery policy checks, edits/overflow splitting and streaming drafts, reactions plus
+//! the 👀→✅/❌ processing lifecycle, approval/slash-confirm/clarify cards, slash-command and
+//! component interaction envelopes with user/role/channel authorization helpers, and thread
+//! participation mention gating.
+//!
+//! Remaining gaps: auto-threading and thread naming/participation persistence, history backfill
+//! and missed-message recovery, forum channel posting, voice/Opus, username allowlist resolution,
+//! `DISCORD_ALLOW_BOTS` and the bot loop guard, live interaction authorization callback (snapshot
+//! + env reload only), gateway command registry sync, proxies, the Gateway liveness watchdog,
+//! reaction cleanup on errors, and the Discord recovery ledger.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
@@ -32,11 +39,26 @@ use tokio_util::sync::CancellationToken;
 
 use crate::authz::{AuthzNames, allow_set};
 use crate::chunking::chunk_markdown_message;
+use crate::media::{self, FetchPolicy, MediaKind, MediaPolicy};
 use crate::platform::{
     ChatType, InboundSender, LengthUnit, MediaAttachment, MessageEvent, MessageType, Platform,
     PlatformCapabilities, PlatformConfig, PlatformId, SendErrorKind, SendResult, SessionSource,
 };
 use crate::registry::{PlatformEntry, PlatformSource};
+
+mod interactions;
+
+pub use interactions::{
+    approval_card, channel_keys_from_interaction, clarify_card, component_chat_context,
+    component_check_auth, interaction_channel_id, interaction_role_ids, interaction_user_id,
+    interaction_user_name, slash_authorization, slash_confirm_card,
+};
+
+const DISCORD_DEFAULT_UPLOAD_LIMIT_BYTES: u64 = 20 * 1024 * 1024;
+const DEFAULT_MAX_ATTACHMENT_BYTES: u64 = 32 * 1024 * 1024;
+const REACTION_PENDING: &str = "👀";
+const REACTION_SUCCESS: &str = "✅";
+const REACTION_FAILURE: &str = "❌";
 
 /// Upstream `DiscordAdapter.MAX_MESSAGE_LENGTH`.
 pub const MAX_MESSAGE_LENGTH: usize = 2000;
@@ -129,6 +151,9 @@ pub struct DiscordConfig {
     pub allowed_channels: Vec<String>,
     pub reply_to_mode: ReplyToMode,
     pub allowed_mentions: AllowedMentions,
+    pub reactions: bool,
+    pub thread_require_mention: bool,
+    pub max_attachment_bytes: u64,
 }
 
 impl Default for DiscordConfig {
@@ -140,6 +165,9 @@ impl Default for DiscordConfig {
             allowed_channels: Vec::new(),
             reply_to_mode: ReplyToMode::First,
             allowed_mentions: AllowedMentions::default(),
+            reactions: true,
+            thread_require_mention: false,
+            max_attachment_bytes: DEFAULT_MAX_ATTACHMENT_BYTES,
         }
     }
 }
@@ -249,6 +277,32 @@ impl DiscordConfig {
                 defaults.allowed_mentions.replied_user,
             ),
         };
+        let reactions = bool_value(
+            configured_value(env, "DISCORD_REACTIONS", extra, "reactions").as_ref(),
+            defaults.reactions,
+        );
+        let thread_require_mention = bool_value(
+            configured_value(
+                env,
+                "DISCORD_THREAD_REQUIRE_MENTION",
+                extra,
+                "thread_require_mention",
+            )
+            .as_ref(),
+            defaults.thread_require_mention,
+        );
+        let max_attachment_bytes = configured_value(
+            env,
+            "DISCORD_MAX_ATTACHMENT_BYTES",
+            extra,
+            "max_attachment_bytes",
+        )
+        .and_then(|value| match value {
+            Value::Number(number) => number.as_u64(),
+            Value::String(text) => text.trim().parse::<u64>().ok(),
+            _ => None,
+        })
+        .unwrap_or(defaults.max_attachment_bytes);
         Self {
             require_mention,
             free_response_channels,
@@ -256,6 +310,9 @@ impl DiscordConfig {
             allowed_channels,
             reply_to_mode,
             allowed_mentions,
+            reactions,
+            thread_require_mention,
+            max_attachment_bytes,
         }
     }
 }
@@ -306,6 +363,28 @@ pub struct DiscordPlatform {
     dedup: Mutex<Dedup>,
     backoff_initial: Duration,
     backoff_max: Duration,
+    profile: Option<PathBuf>,
+    media_policy: Option<MediaPolicy>,
+    allow_private_urls: bool,
+    allowed_users: HashSet<String>,
+    allowed_roles: HashSet<String>,
+    bot_threads: Mutex<HashSet<String>>,
+    saturated_previews: Mutex<HashMap<(String, String), String>>,
+    drafts: Mutex<HashMap<(String, i64), DraftState>>,
+    interaction_decisions: Mutex<Vec<Value>>,
+    approval_resolved: Mutex<HashMap<String, bool>>,
+    clarify_resolved: Mutex<HashMap<String, bool>>,
+    pending_confirm: Mutex<HashMap<String, (String, String)>>,
+    pending_clarify: Mutex<HashMap<String, String>>,
+    approval_sessions: Mutex<HashMap<String, String>>,
+}
+
+#[derive(Clone, Debug)]
+struct DraftState {
+    message_id: String,
+    target: String,
+    thread: Option<String>,
+    sent: String,
 }
 
 /// A Discord REST failure: HTTP status, Discord error code, message, and retry delay.
@@ -796,7 +875,63 @@ impl DiscordPlatform {
             dedup: Mutex::new(Dedup::default()),
             backoff_initial: Duration::from_secs(1),
             backoff_max: Duration::from_secs(30),
+            profile: None,
+            media_policy: None,
+            allow_private_urls: false,
+            allowed_users: HashSet::new(),
+            allowed_roles: HashSet::new(),
+            bot_threads: Mutex::default(),
+            saturated_previews: Mutex::default(),
+            drafts: Mutex::default(),
+            interaction_decisions: Mutex::default(),
+            approval_resolved: Mutex::default(),
+            clarify_resolved: Mutex::default(),
+            pending_confirm: Mutex::default(),
+            pending_clarify: Mutex::default(),
+            approval_sessions: Mutex::default(),
         })
+    }
+
+    /// Attach the profile root used for inbound media caching.
+    #[must_use]
+    pub fn with_profile(mut self, profile: impl Into<PathBuf>) -> Self {
+        self.profile = Some(profile.into());
+        self
+    }
+
+    /// Attach the outbound media-delivery policy (local uploads are validated against it).
+    #[must_use]
+    pub fn with_media_policy(mut self, policy: MediaPolicy) -> Self {
+        self.media_policy = Some(policy);
+        self
+    }
+
+    /// Allow private/loopback download URLs (tests only; production SSRF default is strict).
+    #[must_use]
+    pub fn with_allow_private_urls(mut self, allow: bool) -> Self {
+        self.allow_private_urls = allow;
+        self
+    }
+
+    /// Connect-time allowlist snapshot used by component/slash authorization helpers.
+    #[must_use]
+    pub fn with_allowed_users(mut self, users: impl IntoIterator<Item = String>) -> Self {
+        self.allowed_users = users.into_iter().collect();
+        self
+    }
+
+    #[must_use]
+    pub fn with_allowed_roles(mut self, roles: impl IntoIterator<Item = String>) -> Self {
+        self.allowed_roles = roles.into_iter().collect();
+        self
+    }
+
+    /// Decisions recorded from authorized interaction envelopes.
+    pub fn interaction_decisions(&self) -> Vec<Value> {
+        self.interaction_decisions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     #[must_use]
@@ -1097,7 +1232,16 @@ impl DiscordPlatform {
             let is_free = free.iter().any(|key| key == "*")
                 || parsed.channel_keys.iter().any(|key| free.contains(key));
             if self.config.require_mention && !is_free && !parsed.mention_prefix {
-                return None;
+                let participated_thread = parsed.event.source.chat_type == ChatType::Thread
+                    && !self.config.thread_require_mention
+                    && self
+                        .bot_threads
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .contains(&parsed.event.source.chat_id);
+                if !participated_thread {
+                    return None;
+                }
             }
         }
         let mut event = parsed.event;
@@ -1108,6 +1252,1210 @@ impl DiscordPlatform {
             event.text = PLACEHOLDER_NO_TEXT.to_owned();
         }
         Some(event)
+    }
+
+    fn env_value(&self, name: &str) -> Option<String> {
+        hermes_config::credentials::get(name)
+    }
+
+    fn record_bot_thread(&self, channel_id: &str) {
+        if channel_id.is_empty() {
+            return;
+        }
+        let mut threads = self
+            .bot_threads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if threads.len() >= MAX_DEDUP_IDS {
+            threads.clear();
+        }
+        threads.insert(channel_id.to_owned());
+    }
+
+    async fn request_multipart(
+        &self,
+        path: &str,
+        form: reqwest::multipart::Form,
+        timeout: Duration,
+    ) -> Result<Value, ApiError> {
+        let url = format!("{}/{}", self.api_base, path.trim_start_matches('/'));
+        let response = self
+            .client
+            .post(&url)
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .multipart(form)
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|error| ApiError {
+                status: None,
+                code: None,
+                message: redact(&error.to_string(), self.token()),
+                retry_after: None,
+            })?;
+        let status = response.status();
+        let text = response.text().await.map_err(|error| ApiError {
+            status: Some(status.as_u16()),
+            code: None,
+            message: redact(&error.to_string(), self.token()),
+            retry_after: None,
+        })?;
+        let payload: Value = if text.trim().is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&text).unwrap_or_else(|_| Value::String(text.clone()))
+        };
+        if status.is_success() {
+            return Ok(payload);
+        }
+        let message = payload
+            .get("message")
+            .and_then(Value::as_str)
+            .or_else(|| payload.as_str())
+            .unwrap_or("unknown error")
+            .to_owned();
+        Err(ApiError {
+            status: Some(status.as_u16()),
+            code: payload.get("code").and_then(Value::as_u64),
+            message: redact(&message, self.token()),
+            retry_after: payload.get("retry_after").and_then(Value::as_f64),
+        })
+    }
+
+    fn encode_emoji(emoji: &str) -> String {
+        let emoji = emoji.trim().trim_matches(':');
+        let mut encoded = String::new();
+        for byte in emoji.as_bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~') {
+                encoded.push(*byte as char);
+            } else {
+                encoded.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        encoded
+    }
+
+    async fn react_inner(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        emoji: &str,
+        remove: bool,
+    ) -> SendResult {
+        if !self.config.reactions {
+            return SendResult::failed("reactions are disabled", SendErrorKind::Unknown);
+        }
+        let encoded = Self::encode_emoji(emoji);
+        let path = format!("channels/{chat_id}/messages/{message_id}/reactions/{encoded}/@me");
+        let method = if remove {
+            reqwest::Method::DELETE
+        } else {
+            reqwest::Method::PUT
+        };
+        match self
+            .request(method, &path, None, Duration::from_secs(15))
+            .await
+        {
+            Ok(_) => SendResult::ok(Some(message_id.to_owned())),
+            Err(error) => {
+                let mut failed = SendResult::failed(error.to_string(), error.kind());
+                failed.retry_after_secs = error.retry_after;
+                failed
+            }
+        }
+    }
+
+    /// Add the in-progress reaction (👀) when reactions are enabled.
+    pub async fn processing_started(&self, chat_id: &str, message_id: &str) -> bool {
+        self.react_inner(chat_id, message_id, REACTION_PENDING, false)
+            .await
+            .success
+    }
+
+    /// Swap 👀 for ✅/❌ when the turn completes.
+    pub async fn processing_completed(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        success: bool,
+    ) -> bool {
+        let _ = self
+            .react_inner(chat_id, message_id, REACTION_PENDING, true)
+            .await;
+        self.react_inner(
+            chat_id,
+            message_id,
+            if success {
+                REACTION_SUCCESS
+            } else {
+                REACTION_FAILURE
+            },
+            false,
+        )
+        .await
+        .success
+    }
+
+    async fn edit_message_inner(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        content: &str,
+        finalize: bool,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        let target = metadata
+            .and_then(|metadata| metadata.get("thread_id"))
+            .and_then(|value| id_text(Some(value)))
+            .unwrap_or_else(|| chat_id.to_owned());
+        let formatted = format_message(content);
+        let chunks = chunk_markdown_message(&formatted, MAX_MESSAGE_LENGTH);
+        let key = (target.clone(), message_id.to_owned());
+        let mut truncated = false;
+        let first = if formatted.chars().count() > MAX_MESSAGE_LENGTH {
+            if finalize {
+                chunks.first().cloned().unwrap_or_default()
+            } else {
+                truncated = true;
+                chunks.first().cloned().unwrap_or_default()
+            }
+        } else {
+            formatted.clone()
+        };
+        if !finalize {
+            let mut previews = self
+                .saturated_previews
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if truncated && previews.get(&key).is_some_and(|last| last == &first) {
+                return SendResult::ok(Some(message_id.to_owned()));
+            }
+            if !truncated {
+                previews.remove(&key);
+            }
+        } else {
+            self.saturated_previews
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&key);
+        }
+        let path = format!("channels/{target}/messages/{message_id}");
+        let body = json!({
+            "content": first,
+            "allowed_mentions": self.config.allowed_mentions.payload(),
+        });
+        match self
+            .request(
+                reqwest::Method::PATCH,
+                &path,
+                Some(&body),
+                Duration::from_secs(30),
+            )
+            .await
+        {
+            Ok(payload) => {
+                if truncated && !finalize {
+                    self.saturated_previews
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(key, first);
+                }
+                if finalize && chunks.len() > 1 {
+                    let mut continuation = Vec::new();
+                    let mut previous =
+                        id_text(payload.get("id")).unwrap_or_else(|| message_id.to_owned());
+                    for chunk in chunks.iter().skip(1) {
+                        match self.send_chunk(&target, chunk, Some(&previous)).await {
+                            Ok(Some(id)) => {
+                                continuation.push(id.clone());
+                                previous = id;
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                eprintln!(
+                                    "[discord] Overflow continuation send failed: {}",
+                                    redact(&error.to_string(), self.token())
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    let mut result = SendResult::ok(Some(previous));
+                    result.continuation_message_ids = continuation;
+                    return result;
+                }
+                SendResult::ok(id_text(payload.get("id")).or_else(|| Some(message_id.to_owned())))
+            }
+            Err(error) => {
+                eprintln!(
+                    "[discord] Failed to edit message {message_id} in channel {target}: {}",
+                    redact(&error.to_string(), self.token())
+                );
+                let mut failed = SendResult::failed(error.to_string(), error.kind());
+                failed.retry_after_secs = error.retry_after;
+                failed
+            }
+        }
+    }
+
+    async fn send_draft_frame(
+        &self,
+        chat_id: &str,
+        draft_id: i64,
+        content: &str,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        let key = (chat_id.to_owned(), draft_id);
+        let existing = self
+            .drafts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned();
+        if let Some(draft) = existing {
+            let result = self
+                .edit_message_inner(&draft.target, &draft.message_id, content, false, None)
+                .await;
+            if result.success
+                && let Some(entry) = self
+                    .drafts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get_mut(&key)
+            {
+                entry.sent = content.to_owned();
+            }
+            return result;
+        }
+        let target = metadata
+            .and_then(|metadata| metadata.get("thread_id"))
+            .and_then(|value| id_text(Some(value)))
+            .unwrap_or_else(|| chat_id.to_owned());
+        let formatted = format_message(content);
+        let preview = if formatted.chars().count() > MAX_MESSAGE_LENGTH {
+            chunk_markdown_message(&formatted, MAX_MESSAGE_LENGTH)
+                .into_iter()
+                .next()
+                .unwrap_or_default()
+        } else {
+            formatted
+        };
+        let mut body = json!({
+            "content": preview,
+            "allowed_mentions": self.config.allowed_mentions.payload(),
+        });
+        if let Some(reply_to) = metadata
+            .and_then(|metadata| {
+                metadata
+                    .get("reply_to_message_id")
+                    .or_else(|| metadata.get("message_id"))
+            })
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            body["message_reference"] =
+                json!({"message_id": reply_to, "fail_if_not_exists": false});
+        }
+        match self.send_body(&target, &body).await {
+            Ok(message) => {
+                let Some(id) = id_text(message.get("id")) else {
+                    return SendResult::failed(
+                        "Discord returned no message id",
+                        SendErrorKind::Unknown,
+                    );
+                };
+                self.record_bot_thread(&target);
+                self.drafts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(
+                        key,
+                        DraftState {
+                            message_id: id.clone(),
+                            target,
+                            thread: metadata
+                                .and_then(|value| value.get("thread_id"))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            sent: content.to_owned(),
+                        },
+                    );
+                SendResult::ok(Some(id))
+            }
+            Err(error) => {
+                let mut failed = SendResult::failed(error.to_string(), error.kind());
+                failed.retry_after_secs = error.retry_after;
+                failed
+            }
+        }
+    }
+
+    async fn try_finalize_draft(
+        &self,
+        chat_id: &str,
+        target: &str,
+        content: &str,
+        metadata: Option<&Value>,
+    ) -> Option<SendResult> {
+        if metadata
+            .and_then(|value| {
+                value
+                    .get("_interim_send")
+                    .or_else(|| value.get("expect_edits"))
+            })
+            .is_some_and(|value| bool_value(Some(value), false))
+        {
+            return None;
+        }
+        let entry = {
+            let mut drafts = self
+                .drafts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let key = drafts
+                .iter()
+                .find(|((key_chat, _), draft)| {
+                    key_chat == chat_id
+                        && (draft.target == target || draft.target == chat_id)
+                        && draft.thread.as_deref()
+                            == metadata
+                                .and_then(|value| value.get("thread_id"))
+                                .and_then(Value::as_str)
+                })
+                .map(|(key, _)| key.clone());
+            key.and_then(|key| drafts.remove(&key))
+        }?;
+        let result = self
+            .edit_message_inner(target, &entry.message_id, content, true, metadata)
+            .await;
+        if result.success {
+            Some(result)
+        } else {
+            // Draft finalization failed: clear it and let send deliver fresh.
+            None
+        }
+    }
+
+    fn attachment_kind_to_media(kind: MessageType, mime: Option<&str>) -> MediaKind {
+        match kind {
+            MessageType::Photo => MediaKind::Image,
+            MessageType::Video | MessageType::Sticker => MediaKind::Video,
+            MessageType::Audio | MessageType::Voice => MediaKind::Audio,
+            _ => mime.map_or(MediaKind::Document, MediaKind::from_mime),
+        }
+    }
+
+    fn download_policy(&self) -> FetchPolicy {
+        FetchPolicy {
+            allow_private: self.allow_private_urls,
+            fake_ip_ranges: Vec::new(),
+            max_bytes: self.config.max_attachment_bytes,
+            require_slack_cdn: false,
+            max_redirects: 3,
+        }
+    }
+
+    /// Download and cache an event's remote attachments into `<profile>/cache/...`, rewriting
+    /// locations to cached paths and prepending an attachment notice on failures.
+    pub async fn cache_event_media(&self, event: &mut MessageEvent) {
+        let Some(profile) = self.profile.clone() else {
+            return;
+        };
+        let mut notices = Vec::new();
+        for attachment in &mut event.media {
+            if !(attachment.location.starts_with("http://")
+                || attachment.location.starts_with("https://"))
+            {
+                continue;
+            }
+            let headers = [("Authorization".to_owned(), self.auth_header())];
+            let header_refs: Vec<(&str, &str)> = headers
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect();
+            match media::fetch_media_with_headers(
+                &self.client,
+                &attachment.location,
+                &header_refs,
+                &self.download_policy(),
+            )
+            .await
+            {
+                Ok(fetched) => {
+                    let mime = fetched
+                        .content_type
+                        .as_deref()
+                        .or(attachment.mime_type.as_deref());
+                    let kind = Self::attachment_kind_to_media(attachment.kind, mime);
+                    let default_ext = match kind {
+                        MediaKind::Image => ".png",
+                        MediaKind::Audio => ".ogg",
+                        MediaKind::Video => ".mp4",
+                        MediaKind::Document => ".bin",
+                    };
+                    let ext = attachment
+                        .file_name
+                        .as_deref()
+                        .and_then(|name| Path::new(name).extension().and_then(|ext| ext.to_str()))
+                        .map(|ext| format!(".{ext}"))
+                        .unwrap_or_else(|| {
+                            media::extension_for_mime(mime.unwrap_or(""), default_ext)
+                        });
+                    match media::cache_media_bytes(&profile, kind, &ext, &fetched.bytes) {
+                        Ok(path) => {
+                            attachment.location = path.to_string_lossy().into_owned();
+                        }
+                        Err(error) => {
+                            notices.push(format!(
+                                "{}: cache write failed: {error}",
+                                attachment.file_name.as_deref().unwrap_or("attachment")
+                            ));
+                        }
+                    }
+                }
+                Err(error) => {
+                    notices.push(format!(
+                        "{}: {error}",
+                        attachment.file_name.as_deref().unwrap_or("attachment")
+                    ));
+                }
+            }
+        }
+        if !notices.is_empty() {
+            let block = format!(
+                "[Discord attachment notice]\n{}",
+                notices
+                    .iter()
+                    .map(|notice| format!("- {notice}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            event.text = if event.text.trim().is_empty() {
+                block
+            } else {
+                format!("{block}\n\n{}", event.text)
+            };
+        }
+    }
+
+    fn validate_outbound_media(&self, location: &str) -> Option<SendResult> {
+        let policy = self.media_policy.as_ref()?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs_f64())
+            .unwrap_or(0.0);
+        if policy.validate(location, now).is_none() {
+            return Some(SendResult::failed(
+                format!("media delivery blocked by policy: {location}"),
+                SendErrorKind::Forbidden,
+            ));
+        }
+        None
+    }
+
+    /// Upload a media attachment natively (multipart `payload_json` + `files[0]`).
+    pub async fn send_media_with(
+        &self,
+        chat_id: &str,
+        media_attachment: &MediaAttachment,
+        caption: Option<&str>,
+        reply_to: Option<&str>,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        let location = media_attachment.location.trim();
+        if location.is_empty() {
+            return SendResult::failed("media location is empty", SendErrorKind::BadFormat);
+        }
+        let (bytes, default_name, mime) = if location.starts_with("http://")
+            || location.starts_with("https://")
+        {
+            match media::fetch_media(&self.client, location, None, &self.download_policy()).await {
+                Ok(fetched) => {
+                    let mime = fetched
+                        .content_type
+                        .clone()
+                        .or_else(|| media_attachment.mime_type.clone());
+                    let name = media_attachment
+                        .file_name
+                        .clone()
+                        .unwrap_or_else(|| "attachment".to_owned());
+                    (fetched.bytes, name, mime)
+                }
+                Err(error) => return SendResult::failed(error, SendErrorKind::BadFormat),
+            }
+        } else {
+            let path_text = location.strip_prefix("file://").unwrap_or(location);
+            let path = Path::new(path_text);
+            if !path.is_file() {
+                return SendResult::failed(
+                    format!("File not found: {path_text}"),
+                    SendErrorKind::NotFound,
+                );
+            }
+            if let Some(blocked) = self.validate_outbound_media(path_text) {
+                return blocked;
+            }
+            let Ok(bytes) = std::fs::read(path) else {
+                return SendResult::failed(
+                    format!("Cannot read file {path_text}"),
+                    SendErrorKind::Unknown,
+                );
+            };
+            let name = media_attachment
+                .file_name
+                .clone()
+                .or_else(|| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| "attachment".to_owned());
+            (bytes, name, media_attachment.mime_type.clone())
+        };
+        if bytes.len() as u64 > DISCORD_DEFAULT_UPLOAD_LIMIT_BYTES {
+            return SendResult::failed(
+                format!(
+                    "File too large for Discord upload: {default_name} is {:.1} MB (limit {:.0} MB)",
+                    bytes.len() as f64 / (1024.0 * 1024.0),
+                    DISCORD_DEFAULT_UPLOAD_LIMIT_BYTES as f64 / (1024.0 * 1024.0)
+                ),
+                SendErrorKind::BadFormat,
+            );
+        }
+        let target = metadata
+            .and_then(|metadata| metadata.get("thread_id"))
+            .and_then(|value| id_text(Some(value)))
+            .unwrap_or_else(|| chat_id.to_owned());
+        let mut payload = json!({
+            "content": caption.unwrap_or(""),
+            "allowed_mentions": self.config.allowed_mentions.payload(),
+        });
+        if let Some(reply_to) = reply_to.filter(|value| !value.trim().is_empty()) {
+            payload["message_reference"] = json!({
+                "message_id": reply_to.trim(),
+                "fail_if_not_exists": false,
+            });
+        }
+        let mut part =
+            reqwest::multipart::Part::bytes(bytes.clone()).file_name(default_name.clone());
+        if let Some(mime) = mime.as_deref() {
+            if let Ok(with_mime) = reqwest::multipart::Part::bytes(bytes)
+                .file_name(default_name.clone())
+                .mime_str(mime)
+            {
+                part = with_mime;
+            }
+        }
+        let form = reqwest::multipart::Form::new()
+            .text("payload_json", payload.to_string())
+            .part("files[0]", part);
+        let path = format!("channels/{target}/messages");
+        match self
+            .request_multipart(&path, form, Duration::from_secs(60))
+            .await
+        {
+            Ok(message) => {
+                let message_id = id_text(message.get("id"));
+                let attachments = message
+                    .get("attachments")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                if attachments == 0 {
+                    let mut failed = SendResult::failed(
+                        format!(
+                            "Discord accepted the message but attached no files ({default_name})"
+                        ),
+                        SendErrorKind::Unknown,
+                    );
+                    failed.message_id = message_id;
+                    return failed;
+                }
+                self.record_bot_thread(&target);
+                SendResult::ok(message_id)
+            }
+            Err(error) => {
+                eprintln!(
+                    "[discord] Upload failed: {}",
+                    redact(&error.to_string(), self.token())
+                );
+                let mut failed = SendResult::failed(error.to_string(), error.kind());
+                failed.retry_after_secs = error.retry_after;
+                failed
+            }
+        }
+    }
+
+    async fn interaction_callback(
+        &self,
+        id: &str,
+        token: &str,
+        body: &Value,
+    ) -> Result<Value, ApiError> {
+        let path = format!("interactions/{id}/{token}/callback");
+        self.request(
+            reqwest::Method::POST,
+            &path,
+            Some(body),
+            Duration::from_secs(15),
+        )
+        .await
+    }
+
+    fn slash_text_from_interaction(interaction: &Value) -> Option<String> {
+        let data = interaction.get("data")?;
+        let name = data.get("name").and_then(Value::as_str)?;
+        let mut parts = vec![format!("/{name}")];
+        fn append_options(options: Option<&Value>, parts: &mut Vec<String>) {
+            let Some(items) = options.and_then(Value::as_array) else {
+                return;
+            };
+            for option in items {
+                let kind = option.get("type").and_then(Value::as_i64).unwrap_or(3);
+                if matches!(kind, 1 | 2) {
+                    if let Some(name) = option.get("name").and_then(Value::as_str) {
+                        parts.push(name.to_owned());
+                    }
+                    append_options(option.get("options"), parts);
+                    continue;
+                }
+                let value = option.get("value");
+                let rendered = match value {
+                    Some(Value::String(text)) => text.clone(),
+                    Some(Value::Bool(flag)) => flag.to_string(),
+                    Some(Value::Number(number)) => number.to_string(),
+                    Some(other) => other.to_string(),
+                    None => option
+                        .get("options")
+                        .and_then(Value::as_array)
+                        .and_then(|values| values.first())
+                        .map(|entry| {
+                            entry
+                                .get("value")
+                                .map(|value| match value {
+                                    Value::String(text) => text.clone(),
+                                    other => other.to_string(),
+                                })
+                                .unwrap_or_default()
+                        })
+                        .unwrap_or_default(),
+                };
+                if kind == 6 && !rendered.is_empty() {
+                    parts.push(format!("<@{rendered}>"));
+                } else if kind == 4 && !rendered.is_empty() {
+                    parts.push(rendered);
+                } else if !rendered.is_empty() {
+                    parts.push(rendered);
+                }
+                if let Some(options) = option.get("options") {
+                    append_options(Some(options), parts);
+                }
+            }
+        }
+        append_options(data.get("options"), &mut parts);
+        Some(parts.join(" "))
+    }
+
+    fn event_from_interaction(&self, interaction: &Value, text: String) -> Option<MessageEvent> {
+        let (chat_type_label, chat_id, thread_id) = component_chat_context(interaction);
+        let chat_id = chat_id?;
+        let user_id = interaction_user_id(interaction);
+        let user_name = interaction_user_name(interaction);
+        let mut source = SessionSource::new(PlatformId::new("discord"), chat_id.clone());
+        source.chat_type = match chat_type_label {
+            "dm" => ChatType::Dm,
+            "thread" => ChatType::Thread,
+            _ => ChatType::Group,
+        };
+        source.thread_id = thread_id;
+        source.parent_chat_id = interaction
+            .get("parent_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                interaction
+                    .get("channel")
+                    .and_then(|channel| channel.get("parent_id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
+        source.chat_name = interaction
+            .get("channel")
+            .and_then(|channel| channel.get("name"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| Some(user_name.clone()));
+        source.user_id = user_id;
+        source.user_name = Some(user_name);
+        source.scope_id = interaction
+            .get("guild_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        source.message_id = interaction
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let mut event = MessageEvent::text(source, text);
+        event.message_type = if event.text.starts_with('/') {
+            MessageType::Command
+        } else {
+            MessageType::Text
+        };
+        event.message_id = event.source.message_id.clone();
+        Some(event)
+    }
+
+    fn record_interaction_decision(&self, decision: Value) {
+        self.interaction_decisions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(decision);
+    }
+
+    /// Dispatch one Discord `INTERACTION_CREATE` payload (application command or component).
+    pub async fn handle_interaction(&self, payload: &Value, inbound: &InboundSender) -> bool {
+        let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
+        let token = payload.get("token").and_then(Value::as_str).unwrap_or("");
+        let kind = payload.get("type").and_then(Value::as_i64).unwrap_or(0);
+        if kind == 2 {
+            let env = |name: &str| self.env_value(name);
+            let allowed_channels: HashSet<String> =
+                self.config.allowed_channels.iter().cloned().collect();
+            let ignored_channels: HashSet<String> =
+                self.config.ignored_channels.iter().cloned().collect();
+            if let Err(reason) = slash_authorization(
+                payload,
+                &self.allowed_users,
+                &self.allowed_roles,
+                &allowed_channels,
+                &ignored_channels,
+                false,
+                &env,
+                None,
+            ) {
+                let _ = self
+                    .interaction_callback(
+                        id,
+                        token,
+                        &json!({
+                            "type": 4,
+                            "data": {
+                                "content": format!("You are not authorized to use this command: {reason}"),
+                                "flags": 64,
+                            }
+                        }),
+                    )
+                    .await;
+                return true;
+            }
+            let _ = self
+                .interaction_callback(id, token, &json!({"type": 5, "data": {"flags": 64}}))
+                .await;
+            let Some(text) = Self::slash_text_from_interaction(payload) else {
+                return true;
+            };
+            if let Some(event) = self.event_from_interaction(payload, text)
+                && inbound.send(event).await.is_err()
+            {
+                return false;
+            }
+            return true;
+        }
+        if kind != 3 {
+            return true;
+        }
+        let env = |name: &str| self.env_value(name);
+        if !component_check_auth(
+            payload,
+            &self.allowed_users,
+            &self.allowed_roles,
+            false,
+            &env,
+            None,
+        ) {
+            let _ = self
+                .interaction_callback(
+                    id,
+                    token,
+                    &json!({
+                        "type": 4,
+                        "data": {
+                            "content": "You are not authorized to use this interaction.",
+                            "flags": 64,
+                        }
+                    }),
+                )
+                .await;
+            return true;
+        }
+        let data = payload.get("data").cloned().unwrap_or(Value::Null);
+        let custom_id = data.get("custom_id").and_then(Value::as_str).unwrap_or("");
+        let message_id = payload
+            .get("message")
+            .and_then(|message| message.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let channel_id = interaction_channel_id(payload).unwrap_or_default();
+        let user_id = interaction_user_id(payload).unwrap_or_default();
+        let user_name = interaction_user_name(payload);
+        let approval_choice = match custom_id {
+            "hermes_approve_once" => Some("once"),
+            "hermes_approve_session" => Some("session"),
+            "hermes_approve_always" => Some("always"),
+            "hermes_deny" => Some("deny"),
+            _ => None,
+        };
+        if let Some(choice) = approval_choice {
+            let already = {
+                let mut resolved = self
+                    .approval_resolved
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(flag) = resolved.get_mut(message_id) {
+                    if *flag {
+                        true
+                    } else {
+                        *flag = true;
+                        false
+                    }
+                } else {
+                    resolved.insert(message_id.to_owned(), true);
+                    false
+                }
+            };
+            if already {
+                let _ = self
+                    .interaction_callback(
+                        id,
+                        token,
+                        &json!({
+                            "type": 4,
+                            "data": {
+                                "content": "This approval has already been resolved.",
+                                "flags": 64,
+                            }
+                        }),
+                    )
+                    .await;
+                return true;
+            }
+            let session_key = self
+                .approval_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(message_id)
+                .cloned()
+                .unwrap_or_default();
+            let label = match choice {
+                "once" => "Approved once",
+                "session" => "Approved for session",
+                "always" => "Approved permanently",
+                _ => "Denied",
+            };
+            let decision_text = format!("{label} by {user_name}");
+            let _ = self
+                .interaction_callback(
+                    id,
+                    token,
+                    &json!({
+                        "type": 7,
+                        "data": {"content": decision_text, "components": []}
+                    }),
+                )
+                .await;
+            let decision = json!({
+                "kind": "approval",
+                "custom_id": custom_id,
+                "choice": choice,
+                "session_key": session_key,
+                "user_id": user_id,
+                "user_name": user_name,
+                "channel_id": channel_id,
+                "message_id": message_id,
+                "decision_text": decision_text,
+                "authorized": true,
+            });
+            self.record_interaction_decision(decision.clone());
+            return true;
+        }
+        let confirm_choice = match custom_id {
+            "hermes_confirm_once" => Some("once"),
+            "hermes_confirm_always" => Some("always"),
+            "hermes_confirm_cancel" => Some("cancel"),
+            _ => None,
+        };
+        if let Some(choice) = confirm_choice {
+            let pending = self
+                .pending_confirm
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(message_id)
+                .cloned()
+                .unwrap_or_default();
+            let label = match choice {
+                "once" => "Approved once",
+                "always" => "Always approved",
+                _ => "Cancelled",
+            };
+            let decision_text = format!("{label} by {user_name}");
+            let _ = self
+                .interaction_callback(
+                    id,
+                    token,
+                    &json!({
+                        "type": 7,
+                        "data": {"content": decision_text, "components": []}
+                    }),
+                )
+                .await;
+            let decision = json!({
+                "kind": "slash_confirm",
+                "custom_id": custom_id,
+                "choice": choice,
+                "session_key": pending.0,
+                "confirm_id": pending.1,
+                "user_id": user_id,
+                "user_name": user_name,
+                "channel_id": channel_id,
+                "message_id": message_id,
+                "decision_text": decision_text,
+                "authorized": true,
+            });
+            self.record_interaction_decision(decision.clone());
+            return true;
+        }
+        if custom_id == "hermes_clarify_other" || custom_id.starts_with("hermes_clarify_choice_") {
+            let already = {
+                let mut resolved = self
+                    .clarify_resolved
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(flag) = resolved.get_mut(message_id) {
+                    if *flag {
+                        true
+                    } else {
+                        *flag = true;
+                        false
+                    }
+                } else {
+                    resolved.insert(message_id.to_owned(), true);
+                    false
+                }
+            };
+            if already {
+                return true;
+            }
+            let clarify_pending = self
+                .pending_clarify
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(message_id)
+                .cloned()
+                .unwrap_or_default();
+            let (clarify_id, session_key) = clarify_pending
+                .split_once('|')
+                .unwrap_or((clarify_pending.as_str(), ""));
+            let choice = if custom_id == "hermes_clarify_other" {
+                "other".to_owned()
+            } else {
+                custom_id
+                    .trim_start_matches("hermes_clarify_choice_")
+                    .to_owned()
+            };
+            let decision_text = format!("Selected option {choice} by {user_name}");
+            let _ = self
+                .interaction_callback(
+                    id,
+                    token,
+                    &json!({
+                        "type": 7,
+                        "data": {"content": decision_text, "components": []}
+                    }),
+                )
+                .await;
+            let decision = json!({
+                "kind": "clarify",
+                "custom_id": custom_id,
+                "choice": choice,
+                "clarify_id": clarify_id,
+                "session_key": session_key,
+                "user_id": user_id,
+                "user_name": user_name,
+                "channel_id": channel_id,
+                "message_id": message_id,
+                "decision_text": decision_text,
+                "authorized": true,
+            });
+            self.record_interaction_decision(decision.clone());
+            return true;
+        }
+        let _ = self
+            .interaction_callback(
+                id,
+                token,
+                &json!({
+                    "type": 4,
+                    "data": {"content": "Unsupported interaction.", "flags": 64}
+                }),
+            )
+            .await;
+        true
+    }
+
+    /// Send a Discord exec-approval card with buttons.
+    pub async fn send_exec_approval(
+        &self,
+        chat_id: &str,
+        command: &str,
+        session_key: &str,
+        description: Option<&str>,
+    ) -> SendResult {
+        self.send_exec_approval_with(
+            chat_id,
+            command,
+            session_key,
+            description,
+            true,
+            true,
+            true,
+            false,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_exec_approval_with(
+        &self,
+        chat_id: &str,
+        command: &str,
+        session_key: &str,
+        description: Option<&str>,
+        allow_permanent: bool,
+        allow_session: bool,
+        allow_once: bool,
+        smart_denied: bool,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        let (content, components) = approval_card(
+            command,
+            description,
+            allow_once,
+            allow_session,
+            allow_permanent,
+            smart_denied,
+        );
+        let target = metadata
+            .and_then(|metadata| metadata.get("thread_id"))
+            .and_then(|value| id_text(Some(value)))
+            .unwrap_or_else(|| chat_id.to_owned());
+        let body = json!({
+            "content": content,
+            "components": components,
+            "allowed_mentions": {"parse": [], "replied_user": false},
+        });
+        match self.send_body(&target, &body).await {
+            Ok(message) => {
+                let id = id_text(message.get("id"));
+                if let Some(id) = id.as_deref() {
+                    self.approval_resolved
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(id.to_owned(), false);
+                    self.approval_sessions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(id.to_owned(), session_key.to_owned());
+                }
+                SendResult::ok(id)
+            }
+            Err(error) => {
+                eprintln!(
+                    "[discord] send_exec_approval failed: {}",
+                    redact(&error.to_string(), self.token())
+                );
+                let mut failed = SendResult::failed(error.to_string(), error.kind());
+                failed.retry_after_secs = error.retry_after;
+                failed
+            }
+        }
+    }
+
+    /// Send a Discord slash-command confirmation card.
+    pub async fn send_slash_confirm(
+        &self,
+        chat_id: &str,
+        title: &str,
+        message: &str,
+        session_key: &str,
+        confirm_id: &str,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        let (content, components) = slash_confirm_card(title, message);
+        let target = metadata
+            .and_then(|metadata| metadata.get("thread_id"))
+            .and_then(|value| id_text(Some(value)))
+            .unwrap_or_else(|| chat_id.to_owned());
+        let body = json!({"content": content, "components": components});
+        match self.send_body(&target, &body).await {
+            Ok(payload) => {
+                let id = id_text(payload.get("id"));
+                if let Some(id) = id.as_deref() {
+                    self.pending_confirm
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(
+                            id.to_owned(),
+                            (session_key.to_owned(), confirm_id.to_owned()),
+                        );
+                }
+                SendResult::ok(id)
+            }
+            Err(error) => {
+                let mut failed = SendResult::failed(error.to_string(), error.kind());
+                failed.retry_after_secs = error.retry_after;
+                failed
+            }
+        }
+    }
+
+    /// Send a Discord clarify card with one button per choice plus "Other".
+    pub async fn send_clarify(
+        &self,
+        chat_id: &str,
+        question: &str,
+        choices: &[String],
+        clarify_id: &str,
+        session_key: &str,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        let (content, components, _positional) = clarify_card(question, choices);
+        let target = metadata
+            .and_then(|metadata| metadata.get("thread_id"))
+            .and_then(|value| id_text(Some(value)))
+            .unwrap_or_else(|| chat_id.to_owned());
+        let body = json!({"content": content, "components": components});
+        match self.send_body(&target, &body).await {
+            Ok(payload) => {
+                let id = id_text(payload.get("id"));
+                if let Some(id) = id.as_deref() {
+                    self.clarify_resolved
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(id.to_owned(), false);
+                    self.pending_clarify
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(id.to_owned(), format!("{clarify_id}|{session_key}"));
+                }
+                SendResult::ok(id)
+            }
+            Err(error) => {
+                let mut failed = SendResult::failed(error.to_string(), error.kind());
+                failed.retry_after_secs = error.retry_after;
+                failed
+            }
+        }
     }
 
     async fn send_body(&self, channel_id: &str, body: &Value) -> Result<Value, ApiError> {
@@ -1317,9 +2665,15 @@ impl DiscordPlatform {
                                             session.ready_this_connection = true;
                                         }
                                         "MESSAGE_CREATE" => {
-                                            if let Some(event) = self.event_from_payload(data)
-                                                && inbound.send(event).await.is_err()
-                                            {
+                                            if let Some(mut event) = self.event_from_payload(data) {
+                                                self.cache_event_media(&mut event).await;
+                                                if inbound.send(event).await.is_err() {
+                                                    return ConnectionOutcome::Shutdown;
+                                                }
+                                            }
+                                        }
+                                        "INTERACTION_CREATE" => {
+                                            if !self.handle_interaction(data, inbound).await {
                                                 return ConnectionOutcome::Shutdown;
                                             }
                                         }
@@ -1493,6 +2847,13 @@ impl Platform for DiscordPlatform {
                 SendErrorKind::BadFormat,
             );
         }
+        if let Some(committed) = self
+            .try_finalize_draft(chat_id, &target, content, metadata)
+            .await
+        {
+            return committed;
+        }
+        self.record_bot_thread(&target);
         let formatted = format_message(content);
         let chunks = if formatted.chars().count() > MAX_MESSAGE_LENGTH {
             chunk_markdown_message(&formatted, MAX_MESSAGE_LENGTH)
@@ -1516,6 +2877,52 @@ impl Platform for DiscordPlatform {
         let mut result = SendResult::ok(ids.first().cloned());
         result.continuation_message_ids = ids.iter().skip(1).cloned().collect();
         result
+    }
+
+    async fn edit_message(&self, chat_id: &str, message_id: &str, content: &str) -> SendResult {
+        self.edit_message_inner(chat_id, message_id, content, true, None)
+            .await
+    }
+
+    async fn react(&self, chat_id: &str, message_id: &str, emoji: &str) -> SendResult {
+        self.react_inner(chat_id, message_id, emoji, false).await
+    }
+
+    async fn remove_reaction(&self, chat_id: &str, message_id: &str, emoji: &str) -> SendResult {
+        self.react_inner(chat_id, message_id, emoji, true).await
+    }
+
+    async fn delete_message(&self, chat_id: &str, message_id: &str) -> bool {
+        let path = format!("channels/{chat_id}/messages/{message_id}");
+        self.request(
+            reqwest::Method::DELETE,
+            &path,
+            None,
+            Duration::from_secs(15),
+        )
+        .await
+        .is_ok()
+    }
+
+    async fn send_draft(
+        &self,
+        chat_id: &str,
+        draft_id: i64,
+        content: &str,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        self.send_draft_frame(chat_id, draft_id, content, metadata)
+            .await
+    }
+
+    async fn send_media(
+        &self,
+        chat_id: &str,
+        media_attachment: &MediaAttachment,
+        caption: Option<&str>,
+    ) -> SendResult {
+        self.send_media_with(chat_id, media_attachment, caption, None, None)
+            .await
     }
 
     async fn send_typing(&self, chat_id: &str) -> Result<()> {
@@ -1581,6 +2988,24 @@ impl Platform for DiscordPlatform {
                 "error": error.to_string(),
             }),
         }
+    }
+
+    async fn on_processing_start(&self, event: &MessageEvent) {
+        let Some(message_id) = event.message_id.as_deref() else {
+            return;
+        };
+        let _ = self
+            .processing_started(&event.source.chat_id, message_id)
+            .await;
+    }
+
+    async fn on_processing_complete(&self, event: &MessageEvent, success: bool) {
+        let Some(message_id) = event.message_id.as_deref() else {
+            return;
+        };
+        let _ = self
+            .processing_completed(&event.source.chat_id, message_id, success)
+            .await;
     }
 }
 
@@ -1764,6 +3189,29 @@ pub fn entry() -> PlatformEntry {
                     if let Some(url) = gateway_url {
                         platform = platform.with_gateway_url(&url);
                     }
+                    if let Some(root) = config.extra.get("profile_root").and_then(Value::as_str) {
+                        let root = std::path::PathBuf::from(root);
+                        platform = platform
+                            .with_media_policy(MediaPolicy::from_profile(&root))
+                            .with_profile(root);
+                    }
+                    let allowed_users = config
+                        .extra
+                        .get("allowed_users")
+                        .and_then(Value::as_str)
+                        .map(allow_set)
+                        .or_else(|| env("DISCORD_ALLOWED_USERS").map(|raw| allow_set(&raw)))
+                        .unwrap_or_default();
+                    let allowed_roles = config
+                        .extra
+                        .get("allowed_roles")
+                        .and_then(Value::as_str)
+                        .map(allow_set)
+                        .or_else(|| env("DISCORD_ALLOWED_ROLES").map(|raw| allow_set(&raw)))
+                        .unwrap_or_default();
+                    platform = platform
+                        .with_allowed_users(allowed_users)
+                        .with_allowed_roles(allowed_roles);
                     Some(Box::new(platform) as Box<dyn Platform>)
                 }
                 Err(error) => {

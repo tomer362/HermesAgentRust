@@ -26,6 +26,7 @@ struct RecordedCall {
     path: String,
     body: Value,
     authorized: bool,
+    raw: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -70,7 +71,15 @@ async fn api(
         .get("authorization")
         .and_then(|value| value.to_str().ok())
         == Some("Bot TEST:TOKEN");
+    let content_type = headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let multipart = content_type.starts_with("multipart/form-data");
     let parsed: Value = if body.is_empty() {
+        Value::Null
+    } else if multipart {
         Value::Null
     } else {
         serde_json::from_slice(&body).unwrap_or(Value::Null)
@@ -81,6 +90,7 @@ async fn api(
         path: path.clone(),
         body: parsed.clone(),
         authorized,
+        raw: body.to_vec(),
     });
     if !authorized {
         return (
@@ -120,17 +130,50 @@ async fn api(
     if method_text == "POST" && path.ends_with("/typing") {
         return StatusCode::NO_CONTENT.into_response();
     }
+    if method_text == "GET" && path.starts_with("files/") {
+        return (
+            StatusCode::OK,
+            [("content-type", "image/png")],
+            b"\x89PNG\r\n\x1a\npngbytes".to_vec(),
+        )
+            .into_response();
+    }
     if method_text == "POST" && path.ends_with("/messages") {
         let channel = path
             .strip_prefix("channels/")
             .and_then(|rest| rest.strip_suffix("/messages"))
             .unwrap_or("0");
+        if multipart {
+            return axum::Json(json!({
+                "id": "901",
+                "channel_id": channel,
+                "attachments": [{"id": "att1", "filename": "upload.png"}],
+            }))
+            .into_response();
+        }
         return axum::Json(json!({
             "id": "900",
             "channel_id": channel,
             "content": parsed.get("content").cloned().unwrap_or(Value::Null),
         }))
         .into_response();
+    }
+    if method_text == "PATCH" && path.starts_with("channels/") && path.contains("/messages/") {
+        let message_id = path.rsplit('/').next().unwrap_or("900");
+        return axum::Json(json!({
+            "id": message_id,
+            "content": parsed.get("content").cloned().unwrap_or(Value::Null),
+        }))
+        .into_response();
+    }
+    if (method_text == "PUT" || method_text == "DELETE") && path.contains("/reactions/") {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if method_text == "DELETE" && path.starts_with("channels/") && path.contains("/messages/") {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if method_text == "POST" && path.starts_with("interactions/") && path.ends_with("/callback") {
+        return axum::Json(json!({})).into_response();
     }
     if method_text == "GET" && path.starts_with("channels/") {
         let channel = path.strip_prefix("channels/").unwrap_or("0");
@@ -915,5 +958,497 @@ fn registry_settings_and_authz_wire_discord() {
             &env,
         ),
         crate::settings::DmBehavior::Ignore
+    );
+}
+
+// ----- Extended feature coverage: authz, drafts/edits, reactions, media, interactions -----
+
+#[test]
+fn component_and_slash_authorization_helpers_match_upstream_rules() {
+    let user = json!({"user": {"id": "11111"}, "guild_id": "1", "channel_id": "555"});
+    let allow_all = |name: &str| (name == "DISCORD_ALLOW_ALL_USERS").then(|| "true".to_owned());
+    assert!(component_check_auth(
+        &user,
+        &HashSet::new(),
+        &HashSet::new(),
+        false,
+        &allow_all,
+        None,
+    ));
+    let user_snapshot: HashSet<String> = ["11111".to_owned()].into_iter().collect();
+    assert!(component_check_auth(
+        &user,
+        &user_snapshot,
+        &HashSet::new(),
+        false,
+        &|_| None,
+        None,
+    ));
+    assert!(!component_check_auth(
+        &user,
+        &user_snapshot,
+        &HashSet::new(),
+        false,
+        &|_| None,
+        Some(&|_| Some(false)),
+    ));
+    // Role allowlist: member roles match, missing role data fails closed.
+    let member = json!({
+        "member": {"user": {"id": "99999"}, "roles": ["42"]},
+        "guild_id": "1", "channel_id": "555",
+    });
+    let roles: HashSet<String> = ["42".to_owned()].into_iter().collect();
+    assert!(component_check_auth(
+        &member,
+        &HashSet::new(),
+        &roles,
+        false,
+        &|_| None,
+        None,
+    ));
+    let no_roles = json!({
+        "user": {"id": "99999"}, "guild_id": "1", "channel_id": "555",
+    });
+    assert!(!component_check_auth(
+        &no_roles,
+        &HashSet::new(),
+        &roles,
+        false,
+        &|_| None,
+        None,
+    ));
+    // Pairing-approved user passes without allowlists.
+    assert!(component_check_auth(
+        &user,
+        &HashSet::new(),
+        &HashSet::new(),
+        true,
+        &|_| None,
+        None,
+    ));
+
+    // Slash: channel allow/ignore beat user allowlists; missing user fails closed.
+    let allowed_channels: HashSet<String> = ["555".to_owned()].into_iter().collect();
+    let ignored: HashSet<String> = HashSet::new();
+    assert!(
+        slash_authorization(
+            &user,
+            &user_snapshot,
+            &HashSet::new(),
+            &allowed_channels,
+            &ignored,
+            false,
+            &|_| None,
+            None,
+        )
+        .is_ok()
+    );
+    let other_channel = json!({
+        "user": {"id": "11111"}, "guild_id": "1", "channel_id": "777",
+    });
+    assert_eq!(
+        slash_authorization(
+            &other_channel,
+            &user_snapshot,
+            &HashSet::new(),
+            &allowed_channels,
+            &ignored,
+            false,
+            &|_| None,
+            None,
+        )
+        .unwrap_err(),
+        "channel not in DISCORD_ALLOWED_CHANNELS"
+    );
+    let ignored_channels: HashSet<String> = ["555".to_owned()].into_iter().collect();
+    assert_eq!(
+        slash_authorization(
+            &user,
+            &user_snapshot,
+            &HashSet::new(),
+            &HashSet::new(),
+            &ignored_channels,
+            false,
+            &|_| None,
+            None,
+        )
+        .unwrap_err(),
+        "channel in DISCORD_IGNORED_CHANNELS"
+    );
+    let missing_user = json!({"guild_id": "1", "channel_id": "555"});
+    assert!(
+        slash_authorization(
+            &missing_user,
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            false,
+            &allow_all,
+            None,
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn streaming_drafts_edit_in_place_seal_final_and_split_overflow_edits() {
+    let (fake, base) = api_server().await;
+    let platform = platform_with_bot(&base);
+    let posts_before = fake.calls("POST", "/messages").len();
+    let first = platform.send_draft("500", 1, "Hello", None).await;
+    assert!(first.success);
+    assert_eq!(first.message_id.as_deref(), Some("900"));
+    let posts_after_first = fake.calls("POST", "/messages").len();
+    assert_eq!(posts_after_first, posts_before + 1);
+
+    let second = platform.send_draft("500", 1, "Hello world", None).await;
+    assert!(second.success);
+    let patches = fake.calls("PATCH", "/messages/900");
+    assert_eq!(patches.last().unwrap().body["content"], "Hello world");
+    // Final send commits into the draft message instead of posting a duplicate.
+    let final_result = platform.send("500", "Hello world, done", None, None).await;
+    assert!(final_result.success);
+    assert_eq!(final_result.message_id.as_deref(), Some("900"));
+    assert_eq!(fake.calls("POST", "/messages").len(), posts_after_first);
+    assert_eq!(
+        fake.calls("PATCH", "/messages/900").last().unwrap().body["content"],
+        "Hello world, done"
+    );
+
+    // Overflow final edit edits chunk 1 and posts continuations.
+    let long = "word ".repeat(700);
+    let before_patches = fake.calls("PATCH", "/messages/900").len();
+    let before_posts = fake.calls("POST", "/messages").len();
+    let split = platform.edit_message("500", "900", long.trim()).await;
+    assert!(split.success, "{:?}", split.error);
+    assert!(!split.continuation_message_ids.is_empty());
+    assert_eq!(
+        fake.calls("PATCH", "/messages/900").len(),
+        before_patches + 1
+    );
+    assert!(fake.calls("POST", "/messages").len() > before_posts);
+    let patched = fake.calls("PATCH", "/messages/900").last().unwrap().body["content"]
+        .as_str()
+        .unwrap()
+        .chars()
+        .count();
+    assert!(patched <= MAX_MESSAGE_LENGTH);
+
+    // Streaming previews truncate at the cap and deduplicate saturated repeats.
+    let huge = "z".repeat(MAX_MESSAGE_LENGTH + 500);
+    let draft = platform.send_draft("501", 2, &huge, None).await;
+    assert!(draft.success);
+    let draft_id = draft.message_id.unwrap();
+    let before = fake.calls("PATCH", &format!("/messages/{draft_id}")).len();
+    let huge2 = "z".repeat(MAX_MESSAGE_LENGTH + 800);
+    assert!(platform.send_draft("501", 2, &huge2, None).await.success);
+    let after = fake.calls("PATCH", &format!("/messages/{draft_id}")).len();
+    assert!(after >= before);
+    // Second identical saturated preview is a no-op.
+    let before = after;
+    assert!(platform.send_draft("501", 2, &huge2, None).await.success);
+    assert_eq!(
+        fake.calls("PATCH", &format!("/messages/{draft_id}")).len(),
+        before
+    );
+}
+
+#[tokio::test]
+async fn reactions_processing_lifecycle_and_disabled_flag() {
+    let (fake, base) = api_server().await;
+    let platform = platform_with_bot(&base);
+    assert!(platform.react("500", "42", "🔥").await.success);
+    let call = fake
+        .calls("PUT", "/reactions/%F0%9F%94%A5/@me")
+        .pop()
+        .unwrap();
+    assert_eq!(
+        call.path,
+        "channels/500/messages/42/reactions/%F0%9F%94%A5/@me"
+    );
+    assert!(platform.remove_reaction("500", "42", "🔥").await.success);
+    assert_eq!(fake.calls("DELETE", "/reactions/%F0%9F%94%A5/@me").len(), 1);
+
+    assert!(platform.processing_started("500", "42").await);
+    assert!(platform.processing_completed("500", "42", true).await);
+    assert!(platform.processing_completed("500", "42", false).await);
+    assert_eq!(fake.calls("PUT", "/reactions/%F0%9F%91%80/@me").len(), 1);
+    assert_eq!(fake.calls("DELETE", "/reactions/%F0%9F%91%80/@me").len(), 2);
+    assert_eq!(fake.calls("PUT", "/reactions/%E2%9C%85/@me").len(), 1);
+    assert_eq!(fake.calls("PUT", "/reactions/%E2%9D%8C/@me").len(), 1);
+
+    let disabled = platform_with_bot(&base).with_config(DiscordConfig::from_extra(
+        &BTreeMap::from([("reactions".to_owned(), json!(false))]),
+        &|_| None,
+    ));
+    let before = fake.calls("PUT", "/reactions/").len();
+    let result = disabled.react("500", "42", "🔥").await;
+    assert!(!result.success);
+    assert_eq!(fake.calls("PUT", "/reactions/").len(), before);
+}
+
+#[tokio::test]
+async fn media_upload_enforces_policy_and_inbound_cache_blocks_ssrf() {
+    let (fake, base) = api_server().await;
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path();
+    let secret = profile.join(".env");
+    std::fs::write(&secret, "KEY=value").unwrap();
+    let platform = platform_with_bot(&base)
+        .with_profile(profile)
+        .with_media_policy(MediaPolicy::from_config("", profile));
+    let before = fake.calls("POST", "/messages").len();
+    let blocked = platform
+        .send_media(
+            "500",
+            &MediaAttachment {
+                kind: MessageType::Document,
+                location: secret.to_string_lossy().into_owned(),
+                mime_type: Some("text/plain".into()),
+                file_name: Some(".env".into()),
+            },
+            Some("secret"),
+        )
+        .await;
+    assert!(!blocked.success);
+    assert_eq!(blocked.error_kind, Some(SendErrorKind::Forbidden));
+    assert_eq!(fake.calls("POST", "/messages").len(), before);
+
+    let cache = profile.join("cache/images");
+    std::fs::create_dir_all(&cache).unwrap();
+    let image = cache.join("ok.png");
+    std::fs::write(&image, b"png-upload-bytes").unwrap();
+    let uploaded = platform
+        .send_media(
+            "500",
+            &MediaAttachment {
+                kind: MessageType::Photo,
+                location: image.to_string_lossy().into_owned(),
+                mime_type: Some("image/png".into()),
+                file_name: Some("ok.png".into()),
+            },
+            Some("caption"),
+        )
+        .await;
+    assert!(uploaded.success, "{:?}", uploaded.error);
+    assert_eq!(uploaded.message_id.as_deref(), Some("901"));
+    let multipart = fake.calls("POST", "/messages").pop().unwrap();
+    assert!(multipart.authorized);
+    assert!(
+        multipart
+            .raw
+            .windows(16)
+            .any(|window| window == b"png-upload-bytes")
+    );
+
+    // Inbound download caches into the trusted media cache with the bearer token.
+    let mut event = MessageEvent::text(
+        SessionSource::new(PlatformId::new("discord"), "500"),
+        "look",
+    );
+    event.media.push(MediaAttachment {
+        kind: MessageType::Photo,
+        location: format!("{base}/files/pic.png"),
+        mime_type: Some("image/png".into()),
+        file_name: Some("pic.png".into()),
+    });
+    let loopback = platform_with_bot(&base)
+        .with_profile(profile)
+        .with_allow_private_urls(true);
+    loopback.cache_event_media(&mut event).await;
+    let cached = std::path::Path::new(&event.media[0].location);
+    assert!(cached.is_file(), "{}", cached.display());
+    assert!(cached.starts_with(profile.join("cache").join("images")));
+    assert_eq!(std::fs::read(cached).unwrap(), b"\x89PNG\r\n\x1a\npngbytes");
+
+    // Default strict policy blocks metadata/loopback URLs before network.
+    let mut denied = MessageEvent::text(
+        SessionSource::new(PlatformId::new("discord"), "500"),
+        "look",
+    );
+    denied.media.push(MediaAttachment {
+        kind: MessageType::Photo,
+        location: "http://169.254.169.254/latest/meta-data/".into(),
+        mime_type: None,
+        file_name: None,
+    });
+    platform.cache_event_media(&mut denied).await;
+    assert!(denied.text.contains("[Discord attachment notice]"));
+    assert_eq!(
+        denied.media[0].location,
+        "http://169.254.169.254/latest/meta-data/"
+    );
+}
+
+#[tokio::test]
+async fn interaction_envelopes_authorize_slash_and_components_record_decisions() {
+    let (fake, base) = api_server().await;
+    let platform = Arc::new(platform_with_bot(&base).with_allowed_users(["42".to_owned()]));
+    let (sender, mut receiver) = mpsc::channel(8);
+
+    let command = json!({
+        "id": "i1", "type": 2, "token": "tok1",
+        "data": {"name": "status", "options": [{"type": 3, "name": "verbose", "value": "yes"}]},
+        "channel_id": "500", "guild_id": "700",
+        "channel": {"id": "500", "name": "general", "type": 0},
+        "member": {"user": {"id": "42", "username": "owner"}, "roles": []},
+    });
+    assert!(platform.handle_interaction(&command, &sender).await);
+    let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.text, "/status yes");
+    assert_eq!(event.message_type, MessageType::Command);
+    assert_eq!(event.source.chat_id, "500");
+    assert_eq!(event.source.user_id.as_deref(), Some("42"));
+    let callback = fake.calls("POST", "/callback").pop().unwrap();
+    assert_eq!(callback.body["type"], json!(5));
+
+    // Unauthorized slash: ephemeral denial callback, no event.
+    let mut denied_command = command.clone();
+    denied_command["id"] = json!("i2");
+    denied_command["member"]["user"]["id"] = json!("99");
+    assert!(platform.handle_interaction(&denied_command, &sender).await);
+    let callback = fake.calls("POST", "/callback").pop().unwrap();
+    assert_eq!(callback.body["type"], json!(4));
+    assert_eq!(callback.body["data"]["flags"], json!(64));
+    assert!(receiver.try_recv().is_err());
+
+    // Approval card + authorized button click.
+    let approval = platform
+        .send_exec_approval("500", "rm -rf /tmp/x", "sess-1", Some("dangerous"))
+        .await;
+    assert!(approval.success);
+    let approval_msg = approval.message_id.unwrap();
+    let posted = fake.calls("POST", "/messages").pop().unwrap();
+    assert!(
+        posted.body["content"]
+            .as_str()
+            .unwrap()
+            .contains("rm -rf /tmp/x")
+    );
+    let buttons = posted.body["components"][0]["components"]
+        .as_array()
+        .unwrap();
+    assert_eq!(buttons.len(), 4);
+    assert_eq!(buttons[0]["custom_id"], "hermes_approve_once");
+
+    let click = json!({
+        "id": "i3", "type": 3, "token": "tok3",
+        "data": {"custom_id": "hermes_approve_once"},
+        "channel_id": "500", "guild_id": "700",
+        "member": {"user": {"id": "42", "username": "owner"}, "roles": []},
+        "message": {"id": approval_msg, "content": "Approval required"},
+    });
+    assert!(platform.handle_interaction(&click, &sender).await);
+    let callback = fake.calls("POST", "/callback").pop().unwrap();
+    assert_eq!(callback.body["type"], json!(7));
+    assert!(
+        callback.body["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Approved once")
+    );
+    assert_eq!(callback.body["data"]["components"], json!([]));
+    let decisions = platform.interaction_decisions();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0]["choice"], "once");
+    assert_eq!(decisions[0]["session_key"], "sess-1");
+
+    // Double click and unauthorized click are refused without new decisions.
+    assert!(platform.handle_interaction(&click, &sender).await);
+    let callback = fake.calls("POST", "/callback").pop().unwrap();
+    assert_eq!(callback.body["type"], json!(4));
+    let mut stranger = click.clone();
+    stranger["id"] = json!("i4");
+    stranger["data"]["custom_id"] = json!("hermes_deny");
+    stranger["member"]["user"]["id"] = json!("99");
+    assert!(platform.handle_interaction(&stranger, &sender).await);
+    let callback = fake.calls("POST", "/callback").pop().unwrap();
+    assert_eq!(callback.body["type"], json!(4));
+    assert!(
+        callback.body["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("not authorized")
+    );
+    assert_eq!(platform.interaction_decisions().len(), 1);
+
+    // Clarify card and choice click.
+    let clarify = platform
+        .send_clarify(
+            "500",
+            "Which environment?",
+            &["staging".to_owned(), "production".to_owned()],
+            "cid1",
+            "sess-2",
+            None,
+        )
+        .await;
+    assert!(clarify.success);
+    let clarify_msg = clarify.message_id.unwrap();
+    let posted = fake.calls("POST", "/messages").pop().unwrap();
+    let choice = posted.body["components"][0]["components"][0]["custom_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(choice, "hermes_clarify_choice_0");
+    let clarify_click = json!({
+        "id": "i5", "type": 3, "token": "tok5",
+        "data": {"custom_id": choice},
+        "channel_id": "500", "guild_id": "700",
+        "member": {"user": {"id": "42"}, "roles": []},
+        "message": {"id": clarify_msg},
+    });
+    assert!(platform.handle_interaction(&clarify_click, &sender).await);
+    let callback = fake.calls("POST", "/callback").pop().unwrap();
+    assert_eq!(callback.body["type"], json!(7));
+    let decisions = platform.interaction_decisions();
+    assert_eq!(decisions.len(), 2);
+    assert_eq!(decisions[1]["kind"], "clarify");
+    assert_eq!(decisions[1]["clarify_id"], "cid1");
+
+    // Thread participation bypasses require_mention until thread_require_mention is enabled.
+    let thread_message = |id: &str| {
+        json!({
+            "id": id, "channel_id": "601", "guild_id": "700", "parent_id": "600",
+            "channel_type": 11, "content": "follow up", "type": 0,
+            "author": {"id": "200", "username": "ann"},
+        })
+    };
+    assert!(platform.event_from_payload(&thread_message("t1")).is_none());
+    assert!(
+        platform
+            .send(
+                "601",
+                "thread reply",
+                None,
+                Some(&json!({"thread_id": "601"}))
+            )
+            .await
+            .success
+    );
+    assert!(platform.event_from_payload(&thread_message("t2")).is_some());
+    let strict_threads = platform_with_bot(&base).with_config(DiscordConfig::from_extra(
+        &BTreeMap::from([("thread_require_mention".to_owned(), json!(true))]),
+        &|_| None,
+    ));
+    assert!(
+        strict_threads
+            .send(
+                "601",
+                "thread reply",
+                None,
+                Some(&json!({"thread_id": "601"}))
+            )
+            .await
+            .success
+    );
+    assert!(
+        strict_threads
+            .event_from_payload(&thread_message("t3"))
+            .is_none()
     );
 }
