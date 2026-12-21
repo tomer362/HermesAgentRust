@@ -224,6 +224,16 @@ async fn kill_script_group(child: &mut tokio::process::Child) {
             .status()
             .await;
     }
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        // `Child::kill` only terminates the direct bash.exe process on Windows; grandchildren
+        // (for example `sleep`) survive while inheriting stdout/stderr pipes, which can keep
+        // the parent runtime alive. Terminate the whole tree first.
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .status()
+            .await;
+    }
     let _ = child.kill().await;
 }
 
