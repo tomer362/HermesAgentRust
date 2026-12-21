@@ -310,7 +310,7 @@ pub(crate) fn build_model(
 /// dispatched (claim released) or the claim was lost; the inner result is the turn outcome,
 /// already recorded on the claim.
 /// Prepend the job's durable notepad to its prompt, or leave the prompt byte-identical when empty.
-fn notepad_prompt(root: &Path, job_id: &str, prompt: String) -> String {
+pub(crate) fn notepad_prompt(root: &Path, job_id: &str, prompt: String) -> String {
     let Ok(notepad) = hermes_sqlite::CronNotepad::open(root) else {
         return prompt;
     };
@@ -341,6 +341,20 @@ pub(crate) async fn execute_claimed(
 ) -> Result<Result<String>> {
     // The job's durable notepad is injected ahead of its prompt (cron/scheduler_prompt.py:356).
     let prompt = notepad_prompt(&root, &claim.job_id, prompt);
+    execute_claimed_prepared(root, claims, claim, model, tools, config, prompt).await
+}
+
+/// Run one prompt turn under an already-held claim with a fully assembled prompt (the scheduler
+/// injects notepad, skills and script context itself). The notepad is not prepended again.
+pub(crate) async fn execute_claimed_prepared(
+    root: PathBuf,
+    claims: &SqliteCronClaims,
+    claim: &hermes_sqlite::CronClaim,
+    model: &mut ChatModel,
+    tools: &Tools,
+    config: &ModelConfig,
+    prompt: String,
+) -> Result<Result<String>> {
     // Token-based session ID lets an operator find the transcript after interruption.
     let session_id: SessionId = format!("cron-{}", claim.token).parse()?;
     eprintln!(
