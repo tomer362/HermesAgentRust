@@ -336,7 +336,8 @@ fn local_install_id(profile_root: &Path) -> Result<String, String> {
     }
     let value = uuid::Uuid::new_v4().simple().to_string();
     let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true).mode(0o600);
+    options.write(true).create_new(true);
+    private_file_options(&mut options);
     match options.open(&path) {
         Ok(mut file) => {
             let _ = file.write_all(format!("{value}\n").as_bytes());
