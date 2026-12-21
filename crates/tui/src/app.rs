@@ -117,18 +117,17 @@ pub struct StreamingTurn {
     pub tools: Vec<ToolTrace>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum ConnectionState {
+    #[default]
     Connecting,
     Connected,
-    Reconnecting { attempt: usize },
-    Disconnected { reason: String },
-}
-
-impl Default for ConnectionState {
-    fn default() -> Self {
-        Self::Connecting
-    }
+    Reconnecting {
+        attempt: usize,
+    },
+    Disconnected {
+        reason: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -541,14 +540,14 @@ impl App {
 
     fn finalize_lost_turn(&mut self, reason: &str) {
         self.running = false;
-        if let Some(streaming) = self.streaming.take() {
-            if !streaming.text.is_empty() || !streaming.tools.is_empty() {
-                self.transcript.push(TranscriptEntry {
-                    role: Role::Assistant,
-                    text: streaming.text,
-                    tools: streaming.tools,
-                });
-            }
+        if let Some(streaming) = self.streaming.take()
+            && (!streaming.text.is_empty() || !streaming.tools.is_empty())
+        {
+            self.transcript.push(TranscriptEntry {
+                role: Role::Assistant,
+                text: streaming.text,
+                tools: streaming.tools,
+            });
         }
         self.append_error(format!(
             "Connection lost before the turn completed: {reason}"
@@ -1487,17 +1486,17 @@ impl App {
     }
 
     fn handle_ctrl_c(&mut self) -> Vec<Effect> {
-        if self.running {
-            if let Some(session_id) = self.session_id.clone() {
-                self.set_notice("Interrupting turn…");
-                return vec![Effect::Request {
-                    tag: RequestTag::Interrupt {
-                        session_id: session_id.clone(),
-                    },
-                    method: "session.interrupt".to_owned(),
-                    params: json!({ "session_id": session_id }),
-                }];
-            }
+        if self.running
+            && let Some(session_id) = self.session_id.clone()
+        {
+            self.set_notice("Interrupting turn…");
+            return vec![Effect::Request {
+                tag: RequestTag::Interrupt {
+                    session_id: session_id.clone(),
+                },
+                method: "session.interrupt".to_owned(),
+                params: json!({ "session_id": session_id }),
+            }];
         }
         if !self.input.is_empty() {
             self.set_input("");
@@ -2071,10 +2070,8 @@ fn transcript_from_messages(
                     line.push_str(&args);
                 }
                 if let Some(content) = message.content.as_deref() {
-                    let preview = truncate_chars(
-                        &content.lines().next().unwrap_or_default().trim().to_owned(),
-                        120,
-                    );
+                    let preview =
+                        truncate_chars(content.lines().next().unwrap_or_default().trim(), 120);
                     if !preview.is_empty() {
                         line.push_str(" → ");
                         line.push_str(&preview);

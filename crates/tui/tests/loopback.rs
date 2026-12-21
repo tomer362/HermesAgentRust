@@ -95,14 +95,12 @@ async fn next_incoming(incoming: &mut UnboundedReceiver<ClientIncoming>) -> Clie
 }
 
 async fn wait_ready(incoming: &mut UnboundedReceiver<ClientIncoming>) -> Value {
-    loop {
-        match next_incoming(incoming).await {
-            ClientIncoming::Event(params) => {
-                assert_eq!(params["type"], "gateway.ready", "unexpected event {params}");
-                return params;
-            }
-            other => panic!("expected gateway.ready, got {other:?}"),
+    match next_incoming(incoming).await {
+        ClientIncoming::Event(params) => {
+            assert_eq!(params["type"], "gateway.ready", "unexpected event {params}");
+            params
         }
+        other => panic!("expected gateway.ready, got {other:?}"),
     }
 }
 

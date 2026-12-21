@@ -79,7 +79,7 @@ pub fn render_app(frame: &mut Frame, app: &App) {
     let palette_height = palette.len().min(MAX_PALETTE_ROWS) as u16;
     let input_lines = app.input.split('\n').count().clamp(1, MAX_INPUT_LINES) as u16;
     let fixed = palette_height.saturating_add(input_lines);
-    let (main_height, palette_height, input_height) = if body_height >= fixed + 1 {
+    let (main_height, palette_height, input_height) = if body_height > fixed {
         (body_height - fixed, palette_height, input_lines)
     } else {
         let input_height = body_height.min(input_lines);
