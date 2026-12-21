@@ -6,9 +6,12 @@
 pub mod binary_extensions;
 pub mod clarify;
 pub mod cronjob_manage;
+pub mod delegate_task;
+pub mod delegation;
 pub mod directory;
 pub mod dispatcher;
 pub mod documents;
+pub mod execute_code;
 pub mod lint;
 pub mod lsp;
 pub mod lsp_diagnostics;

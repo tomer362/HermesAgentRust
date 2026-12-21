@@ -7,7 +7,8 @@ mod provider_tokens;
 mod text;
 
 pub use text::{
-    is_secret_field_name, redact_file_text, redact_sensitive_text, redact_sensitive_text_options,
+    is_secret_field_name, redact_code_output, redact_file_text, redact_sensitive_text,
+    redact_sensitive_text_options,
 };
 
 pub const PRIVATE_KEY_MARKER: &str = "[REDACTED PRIVATE KEY]";
@@ -234,6 +235,27 @@ fn mask_token(token: &str) -> String {
     head.push_str("...");
     head.extend((count..count + tail_slots).map(|index| tail[index % tail_slots]));
     head
+}
+
+/// Redact model-facing child summary/error strings in a `delegate_task` result object.
+/// Mirrors upstream `redact_child_result` for the fields this port returns.
+pub fn redact_sensitive_value(value: &mut serde_json::Value) {
+    let Some(results) = value
+        .get_mut("results")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    for entry in results {
+        let Some(object) = entry.as_object_mut() else {
+            continue;
+        };
+        for key in ["summary", "error", "schema_note"] {
+            if let Some(serde_json::Value::String(text)) = object.get_mut(key) {
+                *text = redact_sensitive_text(text, false);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,932 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use hermes_contracts::{TokenUsage, TurnEvent};
+use hermes_rpc::backend::{RouteInfo, TurnFailure, TurnOutcome, TurnRunRequest, TurnRunner};
+use hermes_rpc::transport::serve_websocket;
+use hermes_rpc::{RpcError, RpcServer, serve_stdio};
+use hermes_tui::app::{App, Effect, RequestTag};
+use hermes_tui::client::ClientIncoming;
+use hermes_tui::protocol::{GatewayEvent, parse_event_params};
+use hermes_tui::transport::{FrameIo, StdioFrameIo, TransportError};
+use hermes_tui::ui::render_app_to_string;
+use hermes_tui::{RpcClient, spawn_client};
+use serde_json::{Value, json};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream, ReadHalf,
+    WriteHalf,
+};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio_util::sync::CancellationToken;
+
+fn write_fixture(dir: &tempfile::TempDir, steps: &str) -> PathBuf {
+    let path = dir.path().join("fixture.json");
+    std::fs::write(&path, steps).expect("write fixture");
+    path
+}
+
+struct KillableIo<R, W> {
+    inner: StdioFrameIo<R, W>,
+    alive: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl<R, W> FrameIo for KillableIo<R, W>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    async fn send_frame(&mut self, frame: Value) -> Result<(), TransportError> {
+        if !self.alive.load(Ordering::Relaxed) {
+            return Err(TransportError::Io("simulated disconnect".to_owned()));
+        }
+        self.inner.send_frame(frame).await
+    }
+
+    async fn recv_frame(&mut self) -> Result<Option<Value>, TransportError> {
+        if !self.alive.load(Ordering::Relaxed) {
+            return Err(TransportError::Io("simulated disconnect".to_owned()));
+        }
+        self.inner.recv_frame().await
+    }
+
+    async fn close(&mut self) -> Result<(), TransportError> {
+        self.inner.close().await
+    }
+}
+
+fn stdio_client(server: RpcServer) -> (RpcClient, UnboundedReceiver<ClientIncoming>) {
+    let (client_io, server_io) = tokio::io::duplex(512 * 1024);
+    let (server_read, server_write) = tokio::io::split(server_io);
+    tokio::spawn(async move {
+        let _ = serve_stdio(server, server_read, server_write).await;
+    });
+    let (client_read, client_write) = tokio::io::split(client_io);
+    let connection = spawn_client(Box::new(StdioFrameIo::new(client_read, client_write)));
+    (connection.client, connection.incoming)
+}
+
+fn killable_stdio_client(
+    server: RpcServer,
+    alive: Arc<AtomicBool>,
+) -> (RpcClient, UnboundedReceiver<ClientIncoming>) {
+    let (client_io, server_io) = tokio::io::duplex(512 * 1024);
+    let (server_read, server_write) = tokio::io::split(server_io);
+    tokio::spawn(async move {
+        let _ = serve_stdio(server, server_read, server_write).await;
+    });
+    let (client_read, client_write) = tokio::io::split(client_io);
+    let inner: StdioFrameIo<ReadHalf<DuplexStream>, WriteHalf<DuplexStream>> =
+        StdioFrameIo::new(client_read, client_write);
+    let connection = spawn_client(Box::new(KillableIo { inner, alive }));
+    (connection.client, connection.incoming)
+}
+
+async fn next_incoming(incoming: &mut UnboundedReceiver<ClientIncoming>) -> ClientIncoming {
+    tokio::time::timeout(Duration::from_secs(10), incoming.recv())
+        .await
+        .expect("timed out waiting for client incoming")
+        .expect("client incoming closed")
+}
+
+async fn wait_ready(incoming: &mut UnboundedReceiver<ClientIncoming>) -> Value {
+    match next_incoming(incoming).await {
+        ClientIncoming::Event(params) => {
+            assert_eq!(params["type"], "gateway.ready", "unexpected event {params}");
+            params
+        }
+        other => panic!("expected gateway.ready, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn stdio_loopback_handshake_capabilities_sessions_and_streaming() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = write_fixture(
+        &dir,
+        r#"[
+            {
+                "expected_messages": [{"role": "user", "content": "hello"}],
+                "reply": {"type": "text", "chunks": ["Hello ", "world"]}
+            }
+        ]"#,
+    );
+    let server = RpcServer::with_fixture(dir.path().to_path_buf(), fixture);
+    let (client, mut incoming) = stdio_client(server);
+
+    let ready = wait_ready(&mut incoming).await;
+    let ready_epoch = ready["payload"]["replay_epoch"]
+        .as_str()
+        .expect("replay epoch")
+        .to_owned();
+    assert!(ready["payload"].get("heartbeat").is_none());
+
+    let caps = client
+        .request(
+            "client.capabilities",
+            json!({
+                "server_requests": true,
+                "client": {"name": "hermes-tui", "kind": "tui", "version": "test"}
+            }),
+        )
+        .await
+        .expect("capabilities");
+    assert_eq!(caps["server_requests"], json!([]));
+    assert_eq!(
+        client.request("ping", json!({})).await.unwrap(),
+        json!({"pong": true})
+    );
+    let unknown = client.request("bogus", json!({})).await.unwrap_err();
+    assert_eq!(unknown.code, -32601);
+    assert_eq!(
+        unknown.message,
+        "unknown method: bogus — not available on this Hermes backend"
+    );
+
+    let created = client
+        .request("session.create", json!({"title": "Stdio Test"}))
+        .await
+        .expect("session.create");
+    let sid = created["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+    assert_eq!(created["info"]["title"], "Stdio Test");
+
+    let submitted = client
+        .request("prompt.submit", json!({"session_id": sid, "text": "hello"}))
+        .await
+        .expect("prompt.submit");
+    assert_eq!(submitted, json!({"status": "streaming"}));
+
+    let mut kinds = Vec::new();
+    let mut deltas = String::new();
+    let mut completion = None;
+    let mut last_seq = 0u64;
+    while completion.is_none() {
+        match next_incoming(&mut incoming).await {
+            ClientIncoming::Event(params) => match parse_event_params(&params) {
+                Some(GatewayEvent::Ready { .. }) => {}
+                _ => {
+                    let seq = params["seq"].as_u64().expect("event seq");
+                    assert!(seq > last_seq, "seq {seq} did not advance past {last_seq}");
+                    last_seq = seq;
+                    let kind = params["type"].as_str().unwrap().to_owned();
+                    if kind == "message.delta" {
+                        deltas.push_str(params["payload"]["text"].as_str().unwrap());
+                    }
+                    if kind == "message.complete" {
+                        completion = Some(params["payload"].clone());
+                    }
+                    kinds.push(kind);
+                }
+            },
+            other => panic!("unexpected incoming during turn: {other:?}"),
+        }
+    }
+    assert_eq!(kinds.first().map(String::as_str), Some("message.start"));
+    assert_eq!(deltas, "Hello world");
+    let completion = completion.unwrap();
+    assert_eq!(completion["status"], "complete");
+    assert_eq!(completion["text"], "Hello world");
+    assert_eq!(completion["response_previewed"], true);
+    assert!(completion["usage"]["total"].is_number());
+
+    let listed = client.request("session.list", json!({})).await.unwrap();
+    let rows = listed["sessions"].as_array().unwrap();
+    let row = rows
+        .iter()
+        .find(|row| row["id"] == sid)
+        .expect("listed session");
+    assert_eq!(row["title"], "Stdio Test");
+    assert_eq!(row["message_count"], 2);
+    assert_eq!(row["preview"], "hello");
+
+    let replay = client
+        .request(
+            "session.events.since",
+            json!({"session_id": sid, "last_seen": 0}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay["epoch"], ready_epoch);
+    assert_eq!(replay["truncated"], false);
+    assert_eq!(replay["open_requests"], json!([]));
+    assert!(replay["events"].as_array().unwrap().len() >= 4);
+    assert_eq!(replay["latest_seq"].as_u64(), Some(last_seq));
+
+    let status = client
+        .request("session.status", json!({"session_id": sid}))
+        .await
+        .unwrap();
+    assert!(
+        status["output"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("Session: {sid}"))
+    );
+
+    let resumed = client
+        .request("session.resume", json!({"session_id": sid}))
+        .await
+        .unwrap();
+    assert_eq!(resumed["messages"][0]["role"], "user");
+    assert_eq!(resumed["messages"][0]["text"], "hello");
+    assert_eq!(resumed["messages"][1]["role"], "assistant");
+    assert_eq!(resumed["messages"][1]["text"], "Hello world");
+
+    let closed = client
+        .request("session.close", json!({"session_id": sid}))
+        .await
+        .unwrap();
+    assert_eq!(closed["closed"], true);
+    let stored = client
+        .request("session.resume", json!({"session_id": sid}))
+        .await
+        .unwrap();
+    assert_eq!(stored["messages"].as_array().unwrap().len(), 2);
+    let closed = client
+        .request("session.close", json!({"session_id": sid}))
+        .await
+        .unwrap();
+    assert_eq!(closed["closed"], true);
+    let deleted = client
+        .request("session.delete", json!({"session_id": sid}))
+        .await
+        .unwrap();
+    assert_eq!(deleted["deleted"], sid);
+    let missing = client
+        .request("session.resume", json!({"session_id": sid}))
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code, 4007);
+    assert_eq!(missing.message, "session not found");
+    client.close();
+}
+
+#[tokio::test]
+async fn websocket_loopback_handshake_streams_and_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = write_fixture(
+        &dir,
+        r#"[
+            {"reply": {"type": "text", "chunks": ["ws ", "reply"]}}
+        ]"#,
+    );
+    let server = RpcServer::with_fixture(dir.path().to_path_buf(), fixture);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = serve_websocket(listener, server).await;
+    });
+
+    let io = hermes_tui::connect_websocket(&format!("ws://{address}"))
+        .await
+        .expect("websocket connect");
+    let connection = spawn_client(io);
+    let client = connection.client;
+    let mut incoming = connection.incoming;
+    let ready = wait_ready(&mut incoming).await;
+    assert_eq!(ready["payload"]["heartbeat"], true);
+
+    let created = client
+        .request("session.create", json!({"title": "WS"}))
+        .await
+        .unwrap();
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        client
+            .request("prompt.submit", json!({"session_id": sid, "text": "hi"}))
+            .await
+            .unwrap(),
+        json!({"status": "streaming"})
+    );
+    let mut complete = None;
+    let mut text = String::new();
+    while complete.is_none() {
+        if let ClientIncoming::Event(params) = next_incoming(&mut incoming).await {
+            let kind = params["type"].as_str().unwrap();
+            if kind == "message.delta" {
+                text.push_str(params["payload"]["text"].as_str().unwrap());
+            }
+            if kind == "message.complete" {
+                complete = Some(params["payload"].clone());
+            }
+        }
+    }
+    assert_eq!(text, "ws reply");
+    assert_eq!(complete.unwrap()["text"], "ws reply");
+    client.close();
+    server_task.abort();
+}
+
+fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+    KeyEvent::new(code, modifiers)
+}
+
+fn type_text(app: &mut App, text: &str) {
+    for ch in text.chars() {
+        if ch == '\n' {
+            app.handle_key(key(KeyCode::Enter, KeyModifiers::SHIFT));
+        } else {
+            app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+    }
+}
+
+struct Harness {
+    app: App,
+    client: RpcClient,
+    incoming: UnboundedReceiver<ClientIncoming>,
+    action_tx: UnboundedSender<(RequestTag, Result<Value, RpcError>)>,
+    action_rx: UnboundedReceiver<(RequestTag, Result<Value, RpcError>)>,
+    reconnects: Vec<u64>,
+    quit: bool,
+}
+
+impl Harness {
+    fn new(client: RpcClient, incoming: UnboundedReceiver<ClientIncoming>) -> Self {
+        let (action_tx, action_rx) = mpsc::unbounded_channel();
+        Self {
+            app: App::new(),
+            client,
+            incoming,
+            action_tx,
+            action_rx,
+            reconnects: Vec::new(),
+            quit: false,
+        }
+    }
+
+    fn dispatch(&mut self, effects: Vec<Effect>) {
+        for effect in effects {
+            match effect {
+                Effect::Request {
+                    tag,
+                    method,
+                    params,
+                } => {
+                    let client = self.client.clone();
+                    let tx = self.action_tx.clone();
+                    tokio::spawn(async move {
+                        let result = client.request(&method, params).await;
+                        let _ = tx.send((tag, result));
+                    });
+                }
+                Effect::Respond { id, result } => {
+                    self.client.respond(id, result);
+                }
+                Effect::RespondError { id, code, message } => {
+                    self.client.respond_error(id, code, message);
+                }
+                Effect::Reconnect { delay_ms } => self.reconnects.push(delay_ms),
+                Effect::Quit => self.quit = true,
+            }
+        }
+    }
+
+    fn start(&mut self, now_ms: u64) {
+        let effects = self.app.on_connected(now_ms);
+        self.dispatch(effects);
+    }
+
+    fn attach(
+        &mut self,
+        client: RpcClient,
+        incoming: UnboundedReceiver<ClientIncoming>,
+        now_ms: u64,
+    ) {
+        self.client = client;
+        self.incoming = incoming;
+        let effects = self.app.on_connected(now_ms);
+        self.dispatch(effects);
+    }
+
+    fn handle_incoming(&mut self, incoming: ClientIncoming) {
+        let effects = match incoming {
+            ClientIncoming::Event(params) => self.app.on_event_params(&params),
+            ClientIncoming::ServerRequest { id, method, params } => {
+                self.app.on_server_request(id, &method, &params)
+            }
+            ClientIncoming::ProtocolError(message) => self.app.on_protocol_error(&message),
+            ClientIncoming::Disconnected(reason) => self.app.on_disconnected(&reason, 50_000),
+        };
+        self.dispatch(effects);
+    }
+
+    async fn pump_until<F>(&mut self, timeout: Duration, condition: F)
+    where
+        F: Fn(&App) -> bool,
+    {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if condition(&self.app) {
+                return;
+            }
+            tokio::select! {
+                incoming = self.incoming.recv() => {
+                    let Some(incoming) = incoming else {
+                        panic!("client incoming closed before condition; state: {:?}", self.app.notice);
+                    };
+                    self.handle_incoming(incoming);
+                }
+                action = self.action_rx.recv() => {
+                    let Some((tag, result)) = action else {
+                        panic!("action channel closed before condition");
+                    };
+                    let effects = self.app.on_response(tag, result);
+                    self.dispatch(effects);
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    panic!(
+                        "timed out waiting for condition; notice={:?} transcript={:?} running={}",
+                        self.app.notice, self.app.transcript, self.app.running
+                    );
+                }
+            }
+        }
+    }
+
+    async fn settle(&mut self, duration: Duration) {
+        let deadline = tokio::time::Instant::now() + duration;
+        loop {
+            tokio::select! {
+                incoming = self.incoming.recv() => {
+                    let Some(incoming) = incoming else { break; };
+                    self.handle_incoming(incoming);
+                }
+                action = self.action_rx.recv() => {
+                    let Some((tag, result)) = action else { break; };
+                    let effects = self.app.on_response(tag, result);
+                    self.dispatch(effects);
+                }
+                _ = tokio::time::sleep_until(deadline) => break,
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn app_driver_against_fixture_server_streams_new_lists_and_resumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = write_fixture(
+        &dir,
+        r#"[
+            {"reply": {"type": "text", "chunks": ["Hello ", "world"]}}
+        ]"#,
+    );
+    let server = RpcServer::with_fixture(dir.path().to_path_buf(), fixture);
+    let (client, incoming) = stdio_client(server);
+    let mut harness = Harness::new(client, incoming);
+    harness.start(1_000);
+    harness
+        .pump_until(Duration::from_secs(10), |app| app.session_id.is_some())
+        .await;
+    let first_sid = harness.app.session_id.clone().unwrap();
+
+    type_text(&mut harness.app, "hello");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            !app.running
+                && app
+                    .transcript
+                    .iter()
+                    .any(|entry| entry.text == "Hello world")
+        })
+        .await;
+    let rendered = render_app_to_string(&harness.app, 90, 26);
+    assert!(rendered.contains("you › hello"), "{rendered}");
+    assert!(rendered.contains("hermes › Hello world"), "{rendered}");
+    assert!(rendered.contains("(scripted fixture)"), "{rendered}");
+    assert!(rendered.contains("connected"), "{rendered}");
+
+    // /new closes the idle session and creates another; the transcript resets.
+    type_text(&mut harness.app, "/new Second Chat");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.session_id.as_deref() != Some(first_sid.as_str())
+                && app.session_title() == Some("Second Chat")
+        })
+        .await;
+    let second_sid = harness.app.session_id.clone().unwrap();
+    assert_ne!(second_sid, first_sid);
+    assert!(
+        harness
+            .app
+            .transcript
+            .iter()
+            .any(|entry| entry.text.contains("Started session"))
+    );
+
+    type_text(&mut harness.app, "again");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            !app.running
+                && app.transcript.iter().any(|entry| {
+                    entry.role == hermes_tui::Role::Assistant && entry.text == "Hello world"
+                })
+        })
+        .await;
+
+    // /status prints the gateway's bounded status output.
+    type_text(&mut harness.app, "/status");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.transcript
+                .iter()
+                .any(|entry| entry.text.contains(&format!("Session: {second_sid}")))
+        })
+        .await;
+
+    // /resume lists stored sessions; pick the first one and resume its transcript.
+    type_text(&mut harness.app, "/resume");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| app.overlay.is_some())
+        .await;
+    let picker = harness.app.overlay.as_ref().unwrap();
+    assert!(
+        !picker.rows.is_empty(),
+        "expected stored sessions: {:?}",
+        picker.rows
+    );
+    let rendered = render_app_to_string(&harness.app, 90, 26);
+    assert!(rendered.contains("Sessions"), "{rendered}");
+    let target_index = picker
+        .rows
+        .iter()
+        .position(|row| row.id == first_sid)
+        .expect("first session in picker");
+    for _ in 0..target_index {
+        harness
+            .app
+            .handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    }
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.session_id.as_deref() == Some(first_sid.as_str())
+                && app.overlay.is_none()
+                && !app.running
+                && app
+                    .transcript
+                    .iter()
+                    .any(|entry| entry.text == "Hello world")
+        })
+        .await;
+    // Give the post-resume watermark sync a moment to complete.
+    harness.settle(Duration::from_millis(150)).await;
+    let rendered = render_app_to_string(&harness.app, 90, 26);
+    assert!(rendered.contains("hermes › Hello world"), "{rendered}");
+    assert!(rendered.contains("you › hello"), "{rendered}");
+    assert!(
+        !rendered.contains("you › again"),
+        "resume must restore the stored transcript only:
+{rendered}"
+    );
+    harness.client.close();
+}
+
+struct SlowRunner;
+
+#[async_trait]
+impl TurnRunner for SlowRunner {
+    fn route_info(&self) -> RouteInfo {
+        RouteInfo {
+            model: "fake-model".to_owned(),
+            provider: "fake".to_owned(),
+        }
+    }
+
+    async fn run(
+        &self,
+        _request: TurnRunRequest,
+        events: mpsc::Sender<TurnEvent>,
+        cancel: CancellationToken,
+    ) -> Result<TurnOutcome, TurnFailure> {
+        let _ = events
+            .send(TurnEvent::Text {
+                delta: "start ".to_owned(),
+            })
+            .await;
+        let _ = events
+            .send(TurnEvent::ToolStarted {
+                id: "tool-1".to_owned(),
+                name: "read_file".to_owned(),
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = events
+            .send(TurnEvent::ToolFinished {
+                id: "tool-1".to_owned(),
+            })
+            .await;
+        let _ = events
+            .send(TurnEvent::Text {
+                delta: "mid ".to_owned(),
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if cancel.is_cancelled() {
+            return Err(TurnFailure {
+                cancelled: true,
+                message: "turn cancelled".to_owned(),
+                transcript: None,
+            });
+        }
+        let _ = events
+            .send(TurnEvent::Text {
+                delta: "end".to_owned(),
+            })
+            .await;
+        let _ = events
+            .send(TurnEvent::Usage {
+                counts: TokenUsage {
+                    input_tokens: 4,
+                    output_tokens: 3,
+                    ..TokenUsage::default()
+                },
+            })
+            .await;
+        Ok(TurnOutcome {
+            response: "start mid end".to_owned(),
+            usage: TokenUsage {
+                input_tokens: 4,
+                output_tokens: 3,
+                ..TokenUsage::default()
+            },
+            model: "fake-model".to_owned(),
+            provider: "fake".to_owned(),
+            transcript: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn reconnect_resumes_live_turn_replays_missed_events_without_duplicates() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = RpcServer::new(dir.path().to_path_buf(), Arc::new(SlowRunner));
+    let alive = Arc::new(AtomicBool::new(true));
+    let (client, incoming) = killable_stdio_client(server.clone(), Arc::clone(&alive));
+    let mut harness = Harness::new(client, incoming);
+    harness.start(1_000);
+    harness
+        .pump_until(Duration::from_secs(10), |app| app.session_id.is_some())
+        .await;
+    let sid = harness.app.session_id.clone().unwrap();
+
+    type_text(&mut harness.app, "slow");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.streaming
+                .as_ref()
+                .is_some_and(|streaming| streaming.text.contains("start"))
+                && app.streaming.as_ref().is_some_and(|streaming| {
+                    streaming.tools.iter().any(|tool| tool.name == "read_file")
+                })
+        })
+        .await;
+    let seq_before_drop = harness.app.last_seq;
+    assert!(seq_before_drop >= 2);
+
+    // Simulate a network drop. The server turn keeps running and records the
+    // tool.complete + delta emitted while the client is offline in the replay ring.
+    alive.store(false, Ordering::Relaxed);
+    harness
+        .pump_until(Duration::from_secs(5), |app| {
+            matches!(
+                app.connection,
+                hermes_tui::ConnectionState::Reconnecting { .. }
+            )
+        })
+        .await;
+    assert_eq!(harness.reconnects.first().copied(), Some(100));
+    assert!(harness.app.running);
+    assert!(
+        harness
+            .app
+            .streaming
+            .as_ref()
+            .is_some_and(|streaming| streaming.text.contains("start"))
+    );
+
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    let alive2 = Arc::new(AtomicBool::new(true));
+    let (client2, incoming2) = killable_stdio_client(server.clone(), alive2);
+    harness.attach(client2, incoming2, 2_100);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.session_id.as_deref() == Some(sid.as_str())
+                && !app.running
+                && app
+                    .transcript
+                    .iter()
+                    .any(|entry| entry.role == hermes_tui::Role::Assistant)
+        })
+        .await;
+
+    // Let queue/notice updates settle, then check the recovered transcript.
+    harness.settle(Duration::from_millis(100)).await;
+    assert_eq!(harness.app.session_id.as_deref(), Some(sid.as_str()));
+    assert!(!harness.app.running);
+    assert!(harness.app.streaming.is_none());
+    let users = harness
+        .app
+        .transcript
+        .iter()
+        .filter(|entry| entry.role == hermes_tui::Role::User)
+        .count();
+    assert_eq!(
+        users, 1,
+        "reconnect must not duplicate the optimistic user prompt"
+    );
+    let assistant = harness
+        .app
+        .transcript
+        .iter()
+        .rev()
+        .find(|entry| entry.role == hermes_tui::Role::Assistant)
+        .expect("recovered assistant message");
+    assert_eq!(assistant.text, "start mid end");
+    assert_eq!(assistant.tools.len(), 1);
+    assert_eq!(
+        assistant.tools[0].status,
+        hermes_tui::protocol::ToolStatus::Complete
+    );
+    assert!(harness.app.last_seq >= seq_before_drop + 2);
+    assert!(
+        harness
+            .app
+            .usage
+            .as_ref()
+            .is_some_and(|usage| usage.total == 7)
+    );
+    let rendered = render_app_to_string(&harness.app, 90, 26);
+    assert!(rendered.contains("start mid end"), "{rendered}");
+    assert!(rendered.contains("read_file"), "{rendered}");
+    assert_eq!(
+        rendered.matches("you › slow").count(),
+        1,
+        "single user line expected:\n{rendered}"
+    );
+    harness.client.close();
+}
+
+async fn write_json_line<W: AsyncWrite + Unpin>(writer: &mut W, frame: &Value) {
+    writer
+        .write_all(format!("{}\n", serde_json::to_string(frame).unwrap()).as_bytes())
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+}
+
+async fn read_json_line<R: AsyncRead + Unpin>(reader: &mut BufReader<R>) -> Value {
+    let mut line = String::new();
+    let read = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+        .await
+        .expect("timed out reading frame")
+        .expect("read frame");
+    assert!(read > 0, "server-side stream closed");
+    serde_json::from_str(line.trim()).expect("valid json frame")
+}
+
+#[tokio::test]
+async fn client_loopback_handles_server_requests_protocol_noise_and_disconnect() {
+    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let (client_read, client_write) = tokio::io::split(client_io);
+    let (server_read, mut server_write) = tokio::io::split(server_io);
+    let mut server_reader = BufReader::new(server_read);
+    let connection = spawn_client(Box::new(StdioFrameIo::new(client_read, client_write)));
+    let client = connection.client;
+    let mut incoming = connection.incoming;
+
+    // Protocol noise is reported and skipped without dropping the connection.
+    server_write.write_all(b"not-json\n").await.unwrap();
+    server_write.flush().await.unwrap();
+    match next_incoming(&mut incoming).await {
+        ClientIncoming::ProtocolError(message) => assert!(!message.is_empty()),
+        other => panic!("expected protocol error, got {other:?}"),
+    }
+
+    // A server→client approval request surfaces verbatim and accepts a response
+    // frame carrying the same id (the peer-to-peer JSON-RPC contract).
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": "srq-abc123",
+        "method": "approval",
+        "params": {
+            "session_id": "s1",
+            "command": "echo hi",
+            "description": "Run command"
+        }
+    });
+    write_json_line(&mut server_write, &request).await;
+    let (id, method, params) = match next_incoming(&mut incoming).await {
+        ClientIncoming::ServerRequest { id, method, params } => (id, method, params),
+        other => panic!("expected server request, got {other:?}"),
+    };
+    assert_eq!(id, json!("srq-abc123"));
+    assert_eq!(method, "approval");
+    assert_eq!(params["command"], "echo hi");
+    assert!(client.respond(id.clone(), json!({"choice": "once"})));
+    let response = read_json_line(&mut server_reader).await;
+    assert_eq!(response["jsonrpc"], "2.0");
+    assert_eq!(response["id"], json!("srq-abc123"));
+    assert_eq!(response["result"], json!({"choice": "once"}));
+    assert!(response.get("method").is_none());
+
+    // Client requests are correlated by id; the loop keeps reading events
+    // while a request is pending.
+    let client_for_request = client.clone();
+    let pending = tokio::spawn(async move { client_for_request.request("ping", json!({})).await });
+    let frame = read_json_line(&mut server_reader).await;
+    assert_eq!(frame["method"], "ping");
+    let request_id = frame["id"].clone();
+    // Interleave a server event before the response.
+    write_json_line(
+        &mut server_write,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "event",
+            "params": {"type": "message.delta", "session_id": "s1", "seq": 1, "payload": {"text": "x"}}
+        }),
+    )
+    .await;
+    write_json_line(
+        &mut server_write,
+        &json!({"jsonrpc": "2.0", "id": request_id, "result": {"pong": true}}),
+    )
+    .await;
+    let result = pending.await.unwrap().unwrap();
+    assert_eq!(result, json!({"pong": true}));
+    match next_incoming(&mut incoming).await {
+        ClientIncoming::Event(params) => {
+            assert_eq!(params["type"], "message.delta");
+            assert_eq!(params["payload"]["text"], "x");
+        }
+        other => panic!("expected event, got {other:?}"),
+    }
+
+    // Error responses keep upstream codes/messages.
+    let client_for_error = client.clone();
+    let pending = tokio::spawn(async move { client_for_error.request("bogus", json!({})).await });
+    let frame = read_json_line(&mut server_reader).await;
+    let request_id = frame["id"].clone();
+    write_json_line(
+        &mut server_write,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "error": {"code": -32601, "message": "unknown method: bogus"}
+        }),
+    )
+    .await;
+    let error = pending.await.unwrap().unwrap_err();
+    assert_eq!(error.code, -32601);
+    assert_eq!(error.message, "unknown method: bogus");
+
+    // EOF resolves pending requests with the local disconnect code and emits
+    // one Disconnected incoming for the runtime to schedule recovery.
+    let client_for_drop = client.clone();
+    let pending = tokio::spawn(async move { client_for_drop.request("slow", json!({})).await });
+    let frame = read_json_line(&mut server_reader).await;
+    assert_eq!(frame["method"], "slow");
+    server_write.shutdown().await.unwrap();
+    let error = pending.await.unwrap().unwrap_err();
+    assert_eq!(error.code, hermes_tui::client::CLIENT_DISCONNECTED);
+    match next_incoming(&mut incoming).await {
+        ClientIncoming::Disconnected(_) => {}
+        other => panic!("expected disconnect, got {other:?}"),
+    }
+}

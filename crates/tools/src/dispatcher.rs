@@ -5,12 +5,16 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use hermes_contracts::{Message, SessionId, ToolCall};
+use hermes_runtime::subagent::SubagentHost;
 use hermes_runtime::{AdapterError, ApprovalDecision, ToolDispatcher, ToolEffect, ToolPreparation};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
 
 use crate::clarify::{Clarify, ClarifyPrompt};
 use crate::cronjob_manage::CronjobManage;
+use crate::delegate_task::DelegateTask;
+use crate::execute_code::ExecuteCode;
 use crate::lsp::LspService;
 use crate::memory_tool::{self, MemoryStore, Target};
 use crate::registry::{self, BuildEnv, Toolset};
@@ -25,6 +29,7 @@ use crate::{
     write_file,
 };
 use hermes_config::memory::MemoryConfig;
+use hermes_exec::ToolBridge;
 
 /// Toolsets the interactive `chat` CLI offers when no `--toolset` flag is given. Upstream
 /// resolves `platform_toolsets.cli` and falls back to `hermes-cli`; the workspace-bound `file`
@@ -49,6 +54,7 @@ pub fn platform_default_toolsets(source: &str, platform: &str) -> io::Result<Vec
         ("memory", Toolset::MEMORY),
         ("skills", Toolset::SKILLS),
         ("cronjob", Toolset::CRONJOB),
+        ("delegation", Toolset::DELEGATION),
     ]
     .into_iter()
     .filter(|(name, _)| enabled(name))
@@ -81,11 +87,13 @@ pub enum Tool {
     },
     Terminal(Terminal),
     Process(Arc<Registry>),
+    ExecuteCode(ExecuteCode),
     WebSearch(Arc<Web>),
     WebExtract(Arc<Web>),
     SkillsList(Arc<SkillsTool>),
     SkillView(Arc<SkillsTool>),
     SkillManage(Arc<SkillManage>),
+    DelegateTask(Arc<DelegateTask>),
     Mcp(Arc<crate::mcp::McpTool>),
 }
 
@@ -105,11 +113,13 @@ impl Tool {
             Self::Patch { .. } => "patch",
             Self::Terminal(_) => "terminal",
             Self::Process(_) => process::TOOL,
+            Self::ExecuteCode(_) => crate::execute_code::TOOL,
             Self::WebSearch(_) => web::SEARCH_TOOL,
             Self::WebExtract(_) => web::EXTRACT_TOOL,
             Self::SkillsList(_) => skills_tool::LIST_TOOL,
             Self::SkillView(_) => skills_tool::VIEW_TOOL,
             Self::SkillManage(_) => skill_manage::TOOL,
+            Self::DelegateTask(_) => crate::delegate_task::TOOL,
             Self::Mcp(tool) => tool.name(),
         }
     }
@@ -118,11 +128,13 @@ impl Tool {
         let function = match self {
             Self::Terminal(_) => terminal::definition(),
             Self::Process(_) => process::definition(),
+            Self::ExecuteCode(execute) => execute.definition(),
             Self::WebSearch(_) => web::search_definition(),
             Self::WebExtract(_) => web::extract_definition(),
             Self::SkillsList(_) => skills_tool::list_definition(),
             Self::SkillView(_) => skills_tool::view_definition(),
             Self::SkillManage(manage) => manage.definition(),
+            Self::DelegateTask(task) => task.definition(),
             Self::FixtureEcho => json!({
                 "name": self.name(),
                 "description": "Return the supplied text unchanged.",
@@ -249,6 +261,12 @@ pub struct Tools {
     identity: PromptIdentity,
     /// Restored `tools[]` wire array (pinned order and bytes); `None` uses the fresh build.
     wire_definitions: Option<Vec<Value>>,
+    /// Toolsets this tool set was built from (children inherit their scoped subset).
+    toolsets: Vec<Toolset>,
+    workspace_root: Option<PathBuf>,
+    delegation_host: Option<Arc<dyn SubagentHost>>,
+    /// Live turn cancellation token, attached by `run_turn`.
+    cancel: Arc<Mutex<CancellationToken>>,
 }
 
 /// What a trusted prompt shows for one external call, and its grant identity.
@@ -266,6 +284,9 @@ impl Tools {
         profile: &Path,
     ) -> Self {
         let memory = load_memory(profile);
+        let workspace_root = workspace
+            .as_ref()
+            .map(|workspace| workspace.root_path().to_path_buf());
         let mut env = BuildEnv::new(profile, workspace.map(Arc::new), memory.clone());
         let tools = registry::resolve(fixture_echo, toolsets, &mut env);
         let process_registry_root = env.process_registry.take();
@@ -278,7 +299,33 @@ impl Tools {
             profile: profile.to_owned(),
             identity: PromptIdentity::default(),
             wire_definitions: None,
+            toolsets: toolsets.to_vec(),
+            workspace_root,
+            delegation_host: None,
+            cancel: Arc::new(Mutex::new(CancellationToken::new())),
         }
+    }
+
+    /// The toolsets this tool set was assembled from.
+    pub fn selected_toolsets(&self) -> Vec<Toolset> {
+        self.toolsets.clone()
+    }
+
+    /// The workspace root the file/terminal tools are scoped to, when built with one.
+    pub fn workspace_root(&self) -> Option<&Path> {
+        self.workspace_root.as_deref()
+    }
+
+    /// Install the shared delegation host into the `delegate_task` tool (and remember it
+    /// so session-scoped views update the host's parent session id).
+    pub fn with_delegation_host(mut self, host: Arc<dyn SubagentHost>) -> Self {
+        for tool in &self.tools {
+            if let Tool::DelegateTask(task) = tool {
+                task.set_host(Arc::clone(&host));
+            }
+        }
+        self.delegation_host = Some(host);
+        self
     }
 
     /// Set the runtime identity lines appended to the persisted system prompt and used by
@@ -375,6 +422,7 @@ impl Tools {
                 Some(profile.clone())
             }
             Some(Tool::Terminal(terminal)) => Some(terminal.profile.clone()),
+            Some(Tool::ExecuteCode(execute)) => Some(execute.profile.clone()),
             _ => None,
         }
     }
@@ -383,6 +431,14 @@ impl Tools {
     /// appears: only the path, or the digest of a multi-file patch.
     pub fn external_request(&self, call: &ToolCall) -> Option<ExternalRequest> {
         let tool = self.selected(&call.name)?;
+        if let Tool::ExecuteCode(_) = tool {
+            let (description, rule) = ExecuteCode::approval_request(&call.arguments)?;
+            return Some(ExternalRequest {
+                tool: crate::execute_code::TOOL.to_owned(),
+                description,
+                rule,
+            });
+        }
         let path = call
             .arguments
             .get("path")
@@ -483,6 +539,11 @@ impl Tools {
         }) {
             workspace.reset_session_state()?;
         }
+        for tool in &self.tools {
+            if let Tool::ExecuteCode(execute) = tool {
+                execute.shutdown();
+            }
+        }
         self.frozen_memory = None;
         self.context = ApprovalContext::SingleQuery;
         Ok(())
@@ -490,6 +551,9 @@ impl Tools {
 
     /// Scope the terminal and process tools to the selected chat session.
     pub fn scope_process_registry(&mut self, session: &SessionId) {
+        if let Some(host) = &self.delegation_host {
+            host.set_parent_session_id(session.as_str());
+        }
         let Some(root) = &self.process_registry_root else {
             return;
         };
@@ -498,6 +562,7 @@ impl Tools {
             match tool {
                 Tool::Terminal(terminal) => terminal.use_registry(Arc::clone(&registry)),
                 Tool::Process(current) => *current = Arc::clone(&registry),
+                Tool::ExecuteCode(execute) => execute.scope_owner(session.as_str()),
                 _ => {}
             }
         }
@@ -705,6 +770,13 @@ impl ToolDispatcher for Tools {
         self.rebuilt_system_prompt()
     }
 
+    fn set_cancel(&self, cancel: CancellationToken) {
+        *self
+            .cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = cancel;
+    }
+
     fn prepare(&self, call: &ToolCall) -> Result<ToolPreparation, AdapterError> {
         let Some(tool) = self.selected(&call.name) else {
             return Ok(ToolPreparation::Blocked(format!(
@@ -749,9 +821,21 @@ impl ToolDispatcher for Tools {
                     Err(_) => ToolPreparation::Ready(ToolEffect::ReplaySafe),
                 });
             }
+            Tool::ExecuteCode(_) => {
+                // Invalid/empty calls return an ordinary error without approval or effects;
+                // every accepted script is arbitrary code and gets an external checkpoint.
+                return Ok(if ExecuteCode::requests_effect(&call.arguments) {
+                    ToolPreparation::Ready(ToolEffect::External)
+                } else {
+                    ToolPreparation::Ready(ToolEffect::ReplaySafe)
+                });
+            }
             // Poll, log, wait and kill act on in-memory state that does not outlive the
             // session, so a replay after recovery only reports the process as not found.
             Tool::Process(_) => Ok(()),
+            // Sandboxed delegation mutates child sessions/tools; checkpoint it as external
+            // so a crash mid-batch is reported as an unknown effect instead of replayed.
+            Tool::DelegateTask(_) => return Ok(ToolPreparation::Ready(ToolEffect::External)),
             // Read-only external requests: no approval, and a replay only repeats a read.
             Tool::WebSearch(_) | Tool::WebExtract(_) => Ok(()),
             // Local reads of profile files: a replay only repeats the read.
@@ -773,11 +857,21 @@ impl ToolDispatcher for Tools {
             Some(Tool::WriteFile { profile, .. } | Tool::Patch { profile, .. }) => {
                 write_file::approval(profile.clone(), self.context).await
             }
+            Some(Tool::ExecuteCode(execute)) => {
+                if ExecuteCode::requests_effect(&call.arguments) {
+                    write_file::approval(execute.profile.clone(), self.context).await
+                } else {
+                    ApprovalDecision::Approved
+                }
+            }
             // Upstream's memory and skill write gates are off by default; an enabled skills
             // gate stages the write inside the tool instead of prompting.
-            Some(Tool::Memory(_) | Tool::SkillManage(_) | Tool::CronjobManage(_)) => {
-                ApprovalDecision::Approved
-            }
+            Some(
+                Tool::Memory(_)
+                | Tool::SkillManage(_)
+                | Tool::CronjobManage(_)
+                | Tool::DelegateTask(_),
+            ) => ApprovalDecision::Approved,
             Some(Tool::Clarify(_) | Tool::SessionSearch(_)) => ApprovalDecision::Unavailable,
             Some(Tool::Mcp(tool)) => {
                 if tool.requires_approval() {
@@ -793,6 +887,37 @@ impl ToolDispatcher for Tools {
     }
 
     async fn invoke(&self, call: &ToolCall, history: &[Message]) -> Result<String, AdapterError> {
+        self.invoke_internal(call, history, false).await
+    }
+}
+
+struct ToolsBridge<'a> {
+    tools: &'a Tools,
+    history: &'a [Message],
+}
+
+#[async_trait]
+impl ToolBridge for ToolsBridge<'_> {
+    async fn dispatch(&self, tool: &str, args: Value) -> String {
+        let call = ToolCall {
+            id: format!("rpc-{}", uuid::Uuid::new_v4().simple()),
+            name: tool.to_owned(),
+            arguments: args,
+        };
+        match self.tools.invoke_internal(&call, self.history, true).await {
+            Ok(result) => result,
+            Err(error) => json!({"error": error.to_string()}).to_string(),
+        }
+    }
+}
+
+impl Tools {
+    async fn invoke_internal(
+        &self,
+        call: &ToolCall,
+        history: &[Message],
+        programmatic: bool,
+    ) -> Result<String, AdapterError> {
         if !matches!(call.name.as_str(), "read_file" | "search_files")
             && let Some(Tool::ReadFile(workspace)) = self.selected("read_file")
         {
@@ -823,8 +948,19 @@ impl ToolDispatcher for Tools {
                 patch::invoke_with_lsp(Arc::clone(workspace), Arc::clone(lsp), &call.arguments)
                     .await
             }
-            Some(Tool::Terminal(terminal)) => Ok(terminal.invoke(call).await),
+            Some(Tool::Terminal(terminal)) => Ok(if programmatic {
+                terminal.invoke_programmatic(call).await
+            } else {
+                terminal.invoke(call).await
+            }),
             Some(Tool::Process(registry)) => Ok(process::invoke(registry, &call.arguments).await),
+            Some(Tool::ExecuteCode(execute)) => {
+                let bridge = ToolsBridge {
+                    tools: self,
+                    history,
+                };
+                Ok(execute.invoke(&call.arguments, Some(&bridge)).await)
+            }
             Some(Tool::WebSearch(web)) => Ok(web.search(&call.arguments).await),
             Some(Tool::WebExtract(web)) => Ok(web.extract(&call.arguments).await),
             Some(Tool::SkillsList(skills)) => Ok(skills.list(&call.arguments)),
@@ -836,6 +972,14 @@ impl ToolDispatcher for Tools {
                     ApprovalContext::UnattendedPlatform | ApprovalContext::Cron
                 ),
             )),
+            Some(Tool::DelegateTask(task)) => {
+                let cancel = self
+                    .cancel
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                Ok(task.invoke(&call.arguments, cancel).await)
+            }
             Some(Tool::Mcp(tool)) => Ok(tool.call_for_model(&call.arguments).await),
             None => Err(io::Error::other("cannot dispatch an unavailable tool").into()),
         }

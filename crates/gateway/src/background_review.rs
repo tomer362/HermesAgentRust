@@ -311,6 +311,8 @@ pub struct MainRoute {
     pub route_ttl_ceilings: CacheTtlCeilings,
     pub reasoning: Option<ReasoningConfig>,
     pub custom: Option<Arc<providers::Route>>,
+    pub default_headers: Vec<(String, String)>,
+    pub session_scope: Option<String>,
 }
 
 /// Everything a review needs from the session that spawns it.
@@ -1020,7 +1022,9 @@ fn build_model(
         cache_ttl: main.cache_ttl,
         route_ttl_ceilings: &main.route_ttl_ceilings,
         reasoning: main.reasoning.clone(),
-    })?;
+    })?
+    .with_default_headers(&main.default_headers)?
+    .with_session_scope(main.session_scope.as_deref());
     let built = match &main.custom {
         Some(route) => providers::finish(built, route)?,
         None => built,
