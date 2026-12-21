@@ -388,18 +388,17 @@ pub(super) async fn run(
     let mut extra_prompt = None;
     if !body.is_empty()
         && let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&body)
+        && let Some(raw) = map.get("prompt").filter(|value| !value.is_null())
     {
-        if let Some(raw) = map.get("prompt").filter(|value| !value.is_null()) {
-            let prompt = match raw {
-                Value::String(text) => text.clone(),
-                other => other.to_string(),
-            };
-            if let Some(response) = validate_prompt(&prompt) {
-                return response;
-            }
-            if !prompt.is_empty() {
-                extra_prompt = Some(prompt);
-            }
+        let prompt = match raw {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        if let Some(response) = validate_prompt(&prompt) {
+            return response;
+        }
+        if !prompt.is_empty() {
+            extra_prompt = Some(prompt);
         }
     }
     let root = state.profile_root.clone();
@@ -758,10 +757,10 @@ async fn verify_fire_token(
     if !audience_ok {
         return None;
     }
-    if let Some(issuer) = issuer {
-        if payload.get("iss").and_then(Value::as_str) != Some(issuer) {
-            return None;
-        }
+    if let Some(issuer) = issuer
+        && payload.get("iss").and_then(Value::as_str) != Some(issuer)
+    {
+        return None;
     }
     if payload.get("purpose").and_then(Value::as_str) != Some(FIRE_PURPOSE) {
         return None;

@@ -566,6 +566,7 @@ fn local_room_catalog(
     Ok((policy, Value::Object(catalog)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn issue_room_grant(
     secret: &[u8],
     grant_id: &str,
@@ -936,12 +937,9 @@ fn identity_from_body(body: &Map<String, Value>) -> Result<RoomIdentity, String>
             .ok()
             .filter(|value| *value >= 1)
             .ok_or_else(|| "authority_epoch must be a positive integer".to_owned())?,
-        Some(Value::Bool(flag)) => {
-            if *flag {
-                1
-            } else {
-                return Err("authority_epoch must be a positive integer".to_owned());
-            }
+        Some(Value::Bool(true)) => 1,
+        Some(Value::Bool(false)) => {
+            return Err("authority_epoch must be a positive integer".to_owned());
         }
         _ => return Err("authority_epoch must be a positive integer".to_owned()),
     };
@@ -1051,7 +1049,7 @@ pub(super) async fn issue_invitation(
             ttl,
             Some(at + status_ttl),
         )?;
-        let claims = decode_room_grant(&secret, &token, "status", at).map_err(|error| error)?;
+        let claims = decode_room_grant(&secret, &token, "status", at)?;
         let scope = claims.scope()?;
         reserve_peer_room(&state.profile_root, &scope, claims.hard_expiry(), at)?;
         Ok(json!({
@@ -1211,8 +1209,8 @@ pub(super) async fn revoke(
             return Err(GrantError::Invalid("room grant is missing".to_owned()));
         }
         let secret = grant_secret(&state.profile_root).map_err(GrantError::Store)?;
-        let claims = decode_room_grant(&secret, &token, "status", now())
-            .map_err(|error| GrantError::Invalid(error))?;
+        let claims =
+            decode_room_grant(&secret, &token, "status", now()).map_err(GrantError::Invalid)?;
         let _ = local_target(&state, &claims)?;
         let scope = claims.scope().map_err(GrantError::Invalid)?;
         revoke_room_grant_scope(&state.profile_root, &scope, claims.hard_expiry(), now())

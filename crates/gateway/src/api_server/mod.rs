@@ -1144,6 +1144,7 @@ pub(super) struct TurnRoute {
     pub api_key: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn prepare_gateway_turn(
     profile_root: &Path,
     processes: &hermes_tools::terminal::background::Registry,

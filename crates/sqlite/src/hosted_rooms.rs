@@ -152,12 +152,11 @@ pub fn reserve_peer_room(
         )
         .optional()
         .map_err(store_error)?;
-    if let Some((gateway, epoch, _member)) = &conflict {
-        if *epoch > claims.authority_epoch
-            || (*epoch == claims.authority_epoch && gateway != &claims.authority_gateway_id)
-        {
-            return Err("peer room reservation authority changed".to_owned());
-        }
+    if let Some((gateway, epoch, _member)) = &conflict
+        && (*epoch > claims.authority_epoch
+            || (*epoch == claims.authority_epoch && gateway != &claims.authority_gateway_id))
+    {
+        return Err("peer room reservation authority changed".to_owned());
     }
     let own_conflict: Option<(String, i64)> = transaction
         .query_row(

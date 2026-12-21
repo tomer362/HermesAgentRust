@@ -209,10 +209,9 @@ pub struct SessionPage {
     pub has_more: bool,
 }
 
-fn metadata_by_id(
-    connection: &Connection,
-    id: &str,
-) -> Result<Option<(Option<String>, Option<String>, Option<String>)>> {
+type SessionMetaTriple = (Option<String>, Option<String>, Option<String>);
+
+fn metadata_by_id(connection: &Connection, id: &str) -> Result<Option<SessionMetaTriple>> {
     Ok(connection
         .query_row(
             "SELECT parent_session_id, end_reason, model_config FROM session_metadata WHERE session_id = ?1",
@@ -246,10 +245,7 @@ fn compression_chain(connection: &Connection, id: &str) -> Result<Vec<String>> {
     let mut chain = vec![id.to_owned()];
     let mut current = id.to_owned();
     let mut seen = std::collections::HashSet::from([current.clone()]);
-    loop {
-        let Some((parent, end_reason, model_config)) = metadata_by_id(connection, &current)? else {
-            break;
-        };
+    while let Some((parent, end_reason, model_config)) = metadata_by_id(connection, &current)? {
         let Some(parent) = parent.filter(|parent| !parent.is_empty()) else {
             break;
         };
@@ -1203,7 +1199,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(page.sessions.len(), 1);
-        assert!(page.sessions[0].is_internal_child() == false);
+        assert!(!page.sessions[0].is_internal_child());
 
         let patched = patch_session_api(
             root,
