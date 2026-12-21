@@ -954,28 +954,26 @@ async fn api_status(State(state): State<GatewayState>) -> Json<Value> {
         "multiplex_standalone_reason": null,
         "profile": profile,
     });
-    if !auth_required {
-        if let Some(object) = body.as_object_mut() {
-            object.insert("hermes_home".to_owned(), json!(root.display().to_string()));
-            object.insert(
-                "config_path".to_owned(),
-                json!(root.join("config.yaml").display().to_string()),
-            );
-            object.insert(
-                "env_path".to_owned(),
-                json!(root.join(".env").display().to_string()),
-            );
-            object.insert(
-                "gateway_pid".to_owned(),
-                json!(
-                    hermes_config::gateway_pid::read(&root)
-                        .map(|record| record.pid)
-                        .unwrap_or_else(std::process::id)
-                ),
-            );
-            object.insert("gateway_health_url".to_owned(), json!(""));
-            object.insert("gateways".to_owned(), json!([]));
-        }
+    if !auth_required && let Some(object) = body.as_object_mut() {
+        object.insert("hermes_home".to_owned(), json!(root.display().to_string()));
+        object.insert(
+            "config_path".to_owned(),
+            json!(root.join("config.yaml").display().to_string()),
+        );
+        object.insert(
+            "env_path".to_owned(),
+            json!(root.join(".env").display().to_string()),
+        );
+        object.insert(
+            "gateway_pid".to_owned(),
+            json!(
+                hermes_config::gateway_pid::read(&root)
+                    .map(|record| record.pid)
+                    .unwrap_or_else(std::process::id)
+            ),
+        );
+        object.insert("gateway_health_url".to_owned(), json!(""));
+        object.insert("gateways".to_owned(), json!([]));
     }
     Json(body)
 }
@@ -1183,7 +1181,7 @@ fn query_bool(query: Option<&str>, key: &str, default: bool) -> bool {
     default
 }
 
-fn query_value<'a>(query: Option<&'a str>, key: &str) -> Option<String> {
+fn query_value(query: Option<&str>, key: &str) -> Option<String> {
     let query = query?;
     for pair in query.split('&') {
         let Some((name, value)) = pair.split_once('=') else {
@@ -1934,15 +1932,13 @@ async fn sessions_index(State(state): State<GatewayState>, uri: Uri) -> Response
             &profile,
             now,
         );
-        if full {
-            if let Some(meta) = &meta {
-                if let Some(system_prompt) = &meta.system_prompt {
-                    row["system_prompt"] = json!(system_prompt);
-                }
-                if let Some(model_config) = &meta.model_config {
-                    row["model_config"] =
-                        serde_json::from_str(model_config).unwrap_or_else(|_| json!(model_config));
-                }
+        if full && let Some(meta) = &meta {
+            if let Some(system_prompt) = &meta.system_prompt {
+                row["system_prompt"] = json!(system_prompt);
+            }
+            if let Some(model_config) = &meta.model_config {
+                row["model_config"] =
+                    serde_json::from_str(model_config).unwrap_or_else(|_| json!(model_config));
             }
         }
         rows.push(row);
