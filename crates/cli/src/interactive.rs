@@ -299,6 +299,10 @@ impl ToolDispatcher for InteractiveTools {
         self.inner.rebuild_system_prompt()
     }
 
+    fn set_cancel(&self, cancel: tokio_util::sync::CancellationToken) {
+        self.inner.set_cancel(cancel);
+    }
+
     async fn invoke(&self, call: &ToolCall, history: &[Message]) -> Result<String, AdapterError> {
         self.inner.invoke(call, history).await
     }

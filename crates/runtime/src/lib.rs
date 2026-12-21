@@ -5,6 +5,7 @@ pub mod compaction;
 pub mod cron_expression;
 pub mod cron_planning;
 pub mod pricing;
+pub mod subagent;
 
 use std::collections::HashSet;
 use std::error::Error;
@@ -90,8 +91,8 @@ pub enum SummaryRoute {
 /// provider answered, including a response that then failed validation (empty, refusal or
 /// truncated): upstream records the call as soon as the response arrives.
 async fn summarize_on_route(
-    session: &mut impl Session,
-    model: &mut impl Model,
+    session: &mut (impl Session + ?Sized),
+    model: &mut (impl Model + ?Sized),
     route: SummaryRoute,
     request: &[serde_json::Value],
     cancel: &CancellationToken,
@@ -200,7 +201,7 @@ pub enum ToolPreparation {
 }
 
 #[async_trait]
-pub trait ToolDispatcher: Sync {
+pub trait ToolDispatcher: Sync + Send {
     /// Check execution scope and validate the call without running the tool.
     fn prepare(&self, call: &ToolCall) -> Result<ToolPreparation, AdapterError>;
     /// Resolve approval through a trusted channel for this exact call in this session.
@@ -217,6 +218,10 @@ pub trait ToolDispatcher: Sync {
     fn rebuild_system_prompt(&self) -> Option<String> {
         None
     }
+
+    /// Attach the live turn cancellation token so long-running tools (notably
+    /// `delegate_task`) can propagate a parent cancel to their work.
+    fn set_cancel(&self, _cancel: CancellationToken) {}
 }
 
 /// A store provides one active writer lease per session.
@@ -308,7 +313,7 @@ fn unix_now() -> f64 {
 }
 
 async fn persist_guard(
-    session: &mut impl Session,
+    session: &mut (impl Session + ?Sized),
     guard: &compaction::CompactionGuard,
     saved: &mut compaction::CompactionGuard,
 ) -> Result<(), TurnError> {
@@ -441,9 +446,9 @@ pub async fn settle_interrupted_tools(
 }
 
 pub async fn run_turn(
-    session: &mut impl Session,
-    model: &mut impl Model,
-    tools: &impl ToolDispatcher,
+    session: &mut (impl Session + ?Sized),
+    model: &mut (impl Model + ?Sized),
+    tools: &(impl ToolDispatcher + ?Sized),
     input: TurnInput,
     events: mpsc::Sender<TurnEvent>,
     cancel: CancellationToken,
@@ -456,9 +461,9 @@ pub async fn run_turn(
 /// model call that follows a tool result.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_turn_steered(
-    session: &mut impl Session,
-    model: &mut impl Model,
-    tools: &impl ToolDispatcher,
+    session: &mut (impl Session + ?Sized),
+    model: &mut (impl Model + ?Sized),
+    tools: &(impl ToolDispatcher + ?Sized),
     input: TurnInput,
     events: mpsc::Sender<TurnEvent>,
     cancel: CancellationToken,
@@ -467,6 +472,7 @@ pub async fn run_turn_steered(
 ) -> Result<CommittedTurn, TurnError> {
     let deadline = tokio::time::sleep(limits.timeout);
     tokio::pin!(deadline);
+    tools.set_cancel(cancel.clone());
     let mut transcript = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(TurnError::Cancelled),
@@ -879,7 +885,7 @@ impl Drop for SteerHold<'_> {
 
 /// Store queued steer text as its own marker-wrapped user row after the newest tool result.
 async fn deliver_steer(
-    session: &mut impl Session,
+    session: &mut (impl Session + ?Sized),
     steer: Option<&SteerQueue>,
     transcript: &mut Vec<Message>,
 ) -> Result<(), TurnError> {
@@ -948,7 +954,7 @@ fn pending_tools(tail: &[Message]) -> Result<Vec<ToolCall>, TurnError> {
 
 fn prepare_tools(
     calls: Vec<ToolCall>,
-    tools: &impl ToolDispatcher,
+    tools: &(impl ToolDispatcher + ?Sized),
 ) -> Result<Vec<(ToolCall, ToolPreparation)>, TurnError> {
     calls
         .into_iter()
@@ -961,8 +967,8 @@ fn prepare_tools(
 
 async fn execute_tools(
     calls: Vec<(ToolCall, ToolPreparation)>,
-    tools: &impl ToolDispatcher,
-    session: &mut impl Session,
+    tools: &(impl ToolDispatcher + ?Sized),
+    session: &mut (impl Session + ?Sized),
     transcript: &mut Vec<Message>,
     events: &mpsc::Sender<TurnEvent>,
     cancel: &CancellationToken,

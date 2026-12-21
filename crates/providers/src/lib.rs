@@ -13,6 +13,7 @@ pub mod catalog;
 mod catalog_data;
 pub mod context_lengths;
 pub mod custom;
+pub mod delegation;
 mod fixture;
 pub mod key_cmd;
 pub mod model;
@@ -28,6 +29,7 @@ pub mod tls;
 pub mod transports;
 
 pub use api_mode::ApiMode;
-pub use fixture::FixtureModel;
+pub use delegation::{ParentRoute, ResolvedChildRoute, resolve_child_model};
+pub use fixture::{FixtureDelegation, FixtureModel};
 pub use model::{ChatModel, Completions, Messages, Responses, summary_wire_body};
 pub use registry::{Build, ProviderProfile, Transport};
