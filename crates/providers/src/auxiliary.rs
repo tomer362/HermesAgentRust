@@ -315,9 +315,17 @@ fn resolve_custom(
         .or_else(|| resolved.model.clone())
         .unwrap_or_else(|| main_model.to_owned());
     let base_url = &resolved.base_url;
-    let chat = crate::registry::transport(resolved.mode)
+    let transport = crate::registry::transport(resolved.mode);
+    let chat = transport
         .plain(base_url, model, definitions, system_prompt)
         .ok()?;
+    let default_headers =
+        crate::request_policy::default_headers(Some(&resolved.provider), base_url);
+    let chat = if default_headers.is_empty() {
+        chat
+    } else {
+        transport.with_headers(chat, &default_headers).ok()?
+    };
     let chat = crate::custom::finish(chat, &resolved).ok()?;
     let chat = match binding {
         Some(binding) => chat.with_pool(Some(binding)).ok()?,
@@ -379,6 +387,11 @@ fn resolve_bare_custom(
         chat = transport.with_key(chat, key).ok()?;
     }
     let label = provider_label.map_or_else(|| "custom".to_owned(), str::to_owned);
+    let default_headers =
+        crate::request_policy::default_headers(provider_label.or(Some(&label)), &base_url);
+    if !default_headers.is_empty() {
+        chat = transport.with_headers(chat, &default_headers).ok()?;
+    }
     Some((chat, label))
 }
 
@@ -462,7 +475,7 @@ fn resolve_profile_route(
         .plain(&base_url, model, definitions, system_prompt)
         .ok()?;
     let chat = transport.with_key(chat, key).ok()?;
-    let mut headers = Vec::new();
+    let mut headers = crate::request_policy::default_headers(Some(profile.name), &base_url);
     if is_opencode_target(profile.name, &base_url) {
         let key = session_id
             .map(crate::custom::affinity_key_from_session)
@@ -596,7 +609,7 @@ fn resolve_oauth(
         .plain(&base_url, model, definitions, system_prompt)
         .ok()?;
     let chat = transport.with_key(chat, key).ok()?;
-    let mut headers = Vec::new();
+    let mut headers = crate::request_policy::default_headers(Some(canonical), &base_url);
     if let Some(session_id) = session_id
         && is_opencode_target(canonical, &base_url)
     {

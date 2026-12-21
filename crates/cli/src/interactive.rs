@@ -2297,6 +2297,8 @@ impl Repl {
                     .clone()
                     .or_else(|| config.reasoning_for_model(&target)),
             })
+            .and_then(|built| built.with_default_headers(&config.default_headers))
+            .map(|built| built.with_session_scope(Some(session_id.as_str())))
             .and_then(|built| match &custom {
                 Some(route) => crate::providers::finish(built, route),
                 None => Ok(built),
@@ -2331,6 +2333,8 @@ impl Repl {
                     .clone()
                     .or_else(|| config.reasoning_for_model(&target)),
                 custom: custom.map(std::sync::Arc::new),
+                default_headers: config.default_headers.clone(),
+                session_scope: Some(session_id.clone()),
             });
             base_url = Some(base);
             api_mode = Some(mode.wire_name());

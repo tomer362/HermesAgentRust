@@ -146,6 +146,106 @@ impl ChatModel {
         self
     }
 
+    /// Store the configured provider name for request-time policy dispatch (all wire adapters).
+    #[must_use]
+    pub fn with_provider(mut self, provider: Option<String>) -> Self {
+        let provider = provider
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty());
+        match &mut self {
+            Self::Fixture(_) => {}
+            Self::Completions(model) => model.provider = provider,
+            Self::Messages(model) => model.provider = provider,
+            Self::Responses(model) => {
+                model.provider = provider.map(|name| name.to_ascii_lowercase());
+            }
+        }
+        self
+    }
+
+    /// Store the session/cache scope used by sticky routing fields and request headers.
+    #[must_use]
+    pub fn with_session_scope(mut self, scope: Option<&str>) -> Self {
+        match &mut self {
+            Self::Fixture(_) => {}
+            Self::Completions(model) => {
+                model.session_scope = scope
+                    .map(crate::custom::affinity_key_from_session)
+                    .filter(|scope| !scope.is_empty());
+            }
+            Self::Messages(_) => {}
+            Self::Responses(model) => {
+                if model.cache_scope.is_none() {
+                    model.cache_scope = scope
+                        .map(str::trim)
+                        .filter(|scope| !scope.is_empty())
+                        .map(str::to_owned);
+                }
+            }
+        }
+        self
+    }
+
+    /// Merge user `model.default_headers` over provider defaults on every request.
+    pub fn with_default_headers(self, headers: &[(String, String)]) -> Result<Self> {
+        if headers.is_empty() {
+            return Ok(self);
+        }
+        Ok(match self {
+            Self::Fixture(fixture) => Self::Fixture(fixture),
+            Self::Completions(model) => Self::Completions(model.with_default_headers(headers)?),
+            Self::Messages(model) => Self::Messages(model.with_default_headers(headers)?),
+            Self::Responses(model) => Self::Responses(model.with_default_headers(headers)?),
+        })
+    }
+
+    /// Attach an in-memory collector for the final provider request bodies.
+    #[must_use]
+    pub fn with_request_trace(mut self, trace: crate::request_trace::RequestTrace) -> Self {
+        match &mut self {
+            Self::Fixture(_) => {}
+            Self::Completions(model) => model.request_trace = Some(trace),
+            Self::Messages(model) => model.request_trace = Some(trace),
+            Self::Responses(model) => model.request_trace = Some(trace),
+        }
+        self
+    }
+
+    /// Inject the LM Studio published-options probe (default is the HTTP `/api/v1/models` probe).
+    #[must_use]
+    pub fn with_lmstudio_probe(
+        self,
+        probe: Arc<dyn crate::probes::LmStudioReasoningProbe>,
+    ) -> Self {
+        match self {
+            Self::Completions(model) => {
+                Self::Completions(model.with_lmstudio_probe(probe))
+            }
+            other => other,
+        }
+    }
+
+    /// Inject the Ollama `/api/show` thinking-capability probe.
+    #[must_use]
+    pub fn with_ollama_probe(self, probe: Arc<dyn crate::probes::OllamaThinkingProbe>) -> Self {
+        match self {
+            Self::Completions(model) => Self::Completions(model.with_ollama_probe(probe)),
+            other => other,
+        }
+    }
+
+    /// Provide a catalog-declared Router effort map for Responses requests (tests/injected cache).
+    #[must_use]
+    pub fn with_router_efforts(
+        mut self,
+        efforts: std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Self {
+        if let Self::Responses(model) = &mut self {
+            model.router_efforts = Some(efforts);
+        }
+        self
+    }
+
     /// The pool this client leases its key from, if any.
     pub fn pool(&self) -> Option<&crate::pool::Binding> {
         match self {
@@ -242,7 +342,10 @@ pub enum ChatModel {
 pub struct Completions {
     client: Client,
     endpoint: Url,
+    base_url: String,
     model: String,
+    provider: Option<String>,
+    session_scope: Option<String>,
     key: Option<String>,
     stream: bool,
     tools: Vec<Value>,
@@ -254,6 +357,8 @@ pub struct Completions {
     tls: TlsConfig,
     extra_body: serde_json::Map<String, Value>,
     key_source: Option<Arc<CommandTokenSource>>,
+    probes: crate::probes::RequestProbes,
+    request_trace: Option<crate::request_trace::RequestTrace>,
     pub(super) auxiliary: Option<Box<Auxiliary>>,
     pub(super) pool: Option<Box<crate::pool::Binding>>,
     pub(super) api_note: Option<String>,
@@ -289,7 +394,10 @@ impl Completions {
         Ok(Self {
             client,
             endpoint,
+            base_url: base_url.to_owned(),
             model,
+            provider: None,
+            session_scope: None,
             key,
             stream,
             tools,
@@ -301,10 +409,94 @@ impl Completions {
             tls: TlsConfig::default(),
             extra_body: serde_json::Map::new(),
             key_source: None,
+            probes: crate::probes::RequestProbes::default(),
+            request_trace: None,
             api_note: None,
             auxiliary: None,
             pool: None,
         })
+    }
+
+    /// Store the configured provider name for request-time policy dispatch.
+    #[must_use]
+    pub fn with_provider(mut self, provider: Option<String>) -> Self {
+        self.provider = provider
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty());
+        self
+    }
+
+    /// Store the session/cache scope used by sticky provider routing fields and headers.
+    #[must_use]
+    pub fn with_session_scope(mut self, scope: Option<String>) -> Self {
+        self.session_scope = scope
+            .map(|scope| crate::custom::affinity_key_from_session(&scope))
+            .filter(|scope| !scope.is_empty());
+        self
+    }
+
+    /// Inject the LM Studio reasoning-options probe (tests use a deterministic double).
+    #[must_use]
+    pub fn with_lmstudio_probe(
+        mut self,
+        probe: Arc<dyn crate::probes::LmStudioReasoningProbe>,
+    ) -> Self {
+        self.probes.lmstudio_probe = probe;
+        self.probes.lmstudio_cache.clear();
+        self
+    }
+
+    /// Inject the Ollama `/api/show` thinking-capability probe.
+    #[must_use]
+    pub fn with_ollama_probe(
+        mut self,
+        probe: Arc<dyn crate::probes::OllamaThinkingProbe>,
+    ) -> Self {
+        self.probes.ollama_probe = probe;
+        self.probes.ollama_cache.clear();
+        self
+    }
+
+    /// Attach an in-memory collector for final request bodies.
+    #[must_use]
+    pub fn with_request_trace(mut self, trace: crate::request_trace::RequestTrace) -> Self {
+        self.request_trace = Some(trace);
+        self
+    }
+
+    async fn lmstudio_options(&self, model: &str, api_key: &str) -> Vec<String> {
+        let now = std::time::Instant::now();
+        if let Some(cached) = self.probes.lmstudio_cache.get(model, &self.base_url, now) {
+            return cached;
+        }
+        let options = self
+            .probes
+            .lmstudio_probe
+            .reasoning_options(model, &self.base_url, api_key)
+            .await;
+        self.probes
+            .lmstudio_cache
+            .store(model, &self.base_url, options.clone(), std::time::Instant::now());
+        options
+    }
+
+    async fn ollama_thinking(&self, model: &str, api_key: &str) -> Option<bool> {
+        let now = std::time::Instant::now();
+        if let Some(cached) = self.probes.ollama_cache.get(model, &self.base_url, now) {
+            return cached;
+        }
+        let answer = self
+            .probes
+            .ollama_probe
+            .supports_thinking(model, &self.base_url, api_key)
+            .await;
+        self.probes.ollama_cache.store(
+            model,
+            &self.base_url,
+            answer,
+            std::time::Instant::now(),
+        );
+        answer
     }
 
     /// Apply the profile's `agent.reasoning_effort` to the Chat Completions body.
@@ -325,9 +517,16 @@ impl Completions {
         self
     }
 
-    /// Send a custom provider's `extra_headers` on every request.
+    /// Send a custom provider's `extra_headers` on every request (or merge provider/user headers).
     pub fn with_extra_headers(mut self, headers: &[(String, String)]) -> Result<Self> {
-        self.headers = headers.to_vec();
+        merge_headers(&mut self.headers, headers);
+        self.rebuild_client()?;
+        Ok(self)
+    }
+
+    /// Merge user `model.default_headers` over provider defaults on every request.
+    pub fn with_default_headers(mut self, headers: &[(String, String)]) -> Result<Self> {
+        merge_headers(&mut self.headers, headers);
         self.rebuild_client()?;
         Ok(self)
     }
@@ -385,6 +584,14 @@ impl Completions {
     ) -> Result<(String, Option<TokenUsage>), AdapterError> {
         let mut body = json!({"model": self.summary_model_name(route), "messages": messages});
         apply_extra_body(&mut body, &self.extra_body);
+        record_request_trace(
+            &self.request_trace,
+            "chat_completions",
+            self.provider.clone(),
+            &self.model,
+            &self.base_url,
+            &body,
+        );
         let mut request = self.client.post(self.endpoint.clone()).json(&body);
         if let Some(key) = self.request_key()? {
             request = request.bearer_auth(key);
@@ -490,24 +697,76 @@ impl Completions {
             };
             messages.push(wire_message);
         }
+        let profile = crate::request_policy::resolve_profile_name(
+            self.provider.as_deref(),
+            &self.base_url,
+        );
+        let api_key = self.key.clone().unwrap_or_default();
+        let lmstudio_options = if profile.as_deref() == Some("lmstudio") {
+            Some(
+                self.lmstudio_options(&self.model, api_key.trim())
+                    .await,
+            )
+        } else {
+            None
+        };
+        let ollama_thinking = if profile.as_deref() == Some("ollama-cloud")
+            && self.reasoning.is_some()
+        {
+            self.ollama_thinking(&self.model, api_key.trim()).await
+        } else {
+            None
+        };
+        let reasoning_request =
+            crate::request_policy::ReasoningRequest::from_config(self.reasoning.as_ref());
+        let policy_context = crate::request_policy::ProviderRequestContext {
+            provider: self.provider.as_deref(),
+            base_url: &self.base_url,
+            model: &self.model,
+            reasoning: reasoning_request.as_ref(),
+            lmstudio_reasoning_options: lmstudio_options.as_deref(),
+            ollama_supports_thinking: ollama_thinking,
+            session_id: self.session_scope.as_deref(),
+            ..Default::default()
+        };
+        let policy = crate::request_policy::build_request_plan(&policy_context);
         let mut body = json!({"model": self.model, "messages": messages, "stream": self.stream});
-        match &self.reasoning {
-            Some(hermes_config::model::ReasoningConfig::Disabled) => {
-                body["reasoning_effort"] = json!("none");
-            }
-            Some(hermes_config::model::ReasoningConfig::Effort(level)) => {
-                body["reasoning_effort"] = json!(level);
-            }
-            None => {}
-        }
         if tools_enabled {
             body["tools"] = json!(self.tools);
         }
         if let Some(cap) = max_tokens {
-            body["max_tokens"] = json!(cap);
+            let param = crate::request_policy::max_tokens_param(
+                self.provider.as_deref(),
+                &self.base_url,
+                &self.model,
+            )
+            .unwrap_or("max_tokens");
+            body[param] = json!(cap);
         }
+        policy.apply_to_body(&mut body);
         apply_extra_body(&mut body, &self.extra_body);
+        if let Some(trace) = &self.request_trace {
+            trace.record(
+                "chat_completions",
+                self.provider.clone(),
+                &self.model,
+                &self.base_url,
+                &body,
+            );
+        }
         let mut request = self.client.post(self.endpoint.clone()).json(&body);
+        if !policy.headers.is_empty() {
+            let mut headers = reqwest::header::HeaderMap::new();
+            for (name, value) in &policy.headers {
+                let name = reqwest::header::HeaderName::from_bytes(name.trim().as_bytes())
+                    .map_err(|_| io::Error::other("invalid request header name"))?;
+                let mut value = reqwest::header::HeaderValue::from_str(value)
+                    .map_err(|_| io::Error::other("invalid request header value"))?;
+                value.set_sensitive(true);
+                headers.insert(name, value);
+            }
+            request = request.headers(headers);
+        }
         if let Some(key) = self.request_key()? {
             request = request.bearer_auth(key);
         }
@@ -597,6 +856,33 @@ fn model_endpoint(base_url: &str) -> Result<(Client, Url)> {
     let endpoint = Url::parse(base_url).context("invalid model base URL")?;
     let client = build_client(&endpoint, &[], &TlsConfig::default())?;
     Ok((client, endpoint))
+}
+
+pub(super) fn merge_headers(existing: &mut Vec<(String, String)>, headers: &[(String, String)]) {
+    for (name, value) in headers {
+        if let Some((_, current)) = existing
+            .iter_mut()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        {
+            *current = value.clone();
+        } else {
+            existing.push((name.clone(), value.clone()));
+        }
+    }
+}
+
+/// Record the final request body on an attached trace (no-op without one).
+pub(super) fn record_request_trace(
+    trace: &Option<crate::request_trace::RequestTrace>,
+    api_mode: &'static str,
+    provider: Option<String>,
+    model: &str,
+    base_url: &str,
+    body: &Value,
+) {
+    if let Some(trace) = trace {
+        trace.record(api_mode, provider, model, base_url, body);
+    }
 }
 
 fn apply_extra_body(body: &mut Value, extra_body: &serde_json::Map<String, Value>) {
