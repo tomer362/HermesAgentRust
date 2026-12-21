@@ -10,7 +10,6 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -233,6 +232,9 @@ async fn kill_script_group(child: &mut tokio::process::Child) {
         // the parent runtime alive. Terminate the whole tree first.
         let _ = Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status()
             .await;
     }
@@ -277,26 +279,32 @@ pub async fn run_script(
             command.current_dir(candidate);
         }
     }
+    // Capture to temp files instead of pipes: on Windows, Tokio pipe reads are blocking
+    // background tasks, and a surviving grandchild can keep the pipe open after a cancelled
+    // direct child exits, delaying runtime shutdown until that grandchild finishes.
+    let stdout_file = match tempfile::NamedTempFile::new() {
+        Ok(file) => file,
+        Err(error) => return (false, format!("Script capture failed: {error}")),
+    };
+    let stderr_file = match tempfile::NamedTempFile::new() {
+        Ok(file) => file,
+        Err(error) => return (false, format!("Script capture failed: {error}")),
+    };
+    let stdout_handle = match stdout_file.reopen() {
+        Ok(handle) => handle,
+        Err(error) => return (false, format!("Script capture failed: {error}")),
+    };
+    let stderr_handle = match stderr_file.reopen() {
+        Ok(handle) => handle,
+        Err(error) => return (false, format!("Script capture failed: {error}")),
+    };
+    command
+        .stdout(Stdio::from(stdout_handle))
+        .stderr(Stdio::from(stderr_handle));
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => return (false, format!("Script execution failed: {error}")),
     };
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let stdout_task = tokio::spawn(async move {
-        let mut buffer = Vec::new();
-        if let Some(pipe) = &mut stdout_pipe {
-            let _ = pipe.read_to_end(&mut buffer).await;
-        }
-        buffer
-    });
-    let stderr_task = tokio::spawn(async move {
-        let mut buffer = Vec::new();
-        if let Some(pipe) = &mut stderr_pipe {
-            let _ = pipe.read_to_end(&mut buffer).await;
-        }
-        buffer
-    });
 
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
@@ -313,13 +321,13 @@ pub async fn run_script(
         status = child.wait() => (status.ok(), false, false),
     };
     let (stdout, stderr) = if cancelled || timed_out {
-        stdout_task.abort();
-        stderr_task.abort();
         (String::new(), String::new())
     } else {
         (
-            String::from_utf8_lossy(&stdout_task.await.unwrap_or_default()).into_owned(),
-            String::from_utf8_lossy(&stderr_task.await.unwrap_or_default()).into_owned(),
+            String::from_utf8_lossy(&std::fs::read(stdout_file.path()).unwrap_or_default())
+                .into_owned(),
+            String::from_utf8_lossy(&std::fs::read(stderr_file.path()).unwrap_or_default())
+                .into_owned(),
         )
     };
     let stdout = hermes_tools::redact::redact_sensitive_text(stdout.trim(), true);
