@@ -1544,6 +1544,11 @@ fn contains_lifecycle_command(text: &str) -> bool {
     patterns.iter().any(|pattern| pattern.is_match(text))
 }
 
+/// Runtime guard for a cron job's prompt and pre-run script, including referenced scripts.
+pub fn check_cron_lifecycle(root: &Path, prompt: &str, script: Option<&str>) -> Result<(), String> {
+    check_gateway_lifecycle(root, prompt, script)
+}
+
 fn check_gateway_lifecycle(root: &Path, prompt: &str, script: Option<&str>) -> Result<(), String> {
     let mut combined = prompt.to_owned();
     if let Some(script) = script {

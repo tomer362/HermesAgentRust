@@ -22,6 +22,9 @@ struct Step {
     /// Exact `[system, typed turns..., user]` request this summary step must receive.
     #[serde(default)]
     expected_request: Option<Vec<serde_json::Value>>,
+    /// Optional deterministic transport failure for tests (`--fixture` error steps).
+    #[serde(default)]
+    error: Option<String>,
     /// Optional delay before replying, letting tests exercise cancellation and timeouts.
     #[serde(default)]
     delay_ms: Option<u64>,
@@ -130,6 +133,9 @@ impl Model for FixtureModel {
             && expected != messages
         {
             return Err(io::Error::other("transcript differs from model fixture").into());
+        }
+        if let Some(error) = step.error {
+            return Err(io::Error::other(error).into());
         }
         step.reply
             .ok_or_else(|| io::Error::other("model fixture step has no reply").into())

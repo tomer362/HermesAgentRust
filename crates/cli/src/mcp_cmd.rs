@@ -1,16 +1,23 @@
-//! `hermes mcp add|remove` — edit the profile's `mcp_servers:` config block.
+//! `hermes mcp add|remove|test|configure` — manage the profile's `mcp_servers:` config block.
 //!
-//! Ports upstream `hermes_cli/mcp_config.py::cmd_mcp_add/cmd_mcp_remove` without the network
-//! half: the suspicious-config validation, overwrite confirmation, `--env` parsing and the
-//! header-auth token flow (the secret goes to the profile `.env`, config.yaml keeps a
-//! `Bearer ${MCP_<NAME>_API_KEY}` reference) are upstream's. The live connection probe, tool
-//! discovery/selection, OAuth and presets need an MCP client this port does not have yet.
+//! Ports upstream `hermes_cli/mcp_config.py` on top of the Rust MCP client: suspicious-config
+//! validation (stdio shell/exfil + remote URL/header/transport), overwrite confirmation,
+//! `--env` parsing, header-auth token flow (secret in profile `.env`, config keeps a
+//! `Bearer ${MCP_<NAME>_API_KEY}` reference), live connection probe, tool discovery and
+//! enable-all / select / cancel tool selection, save-anyway-disabled on probe failure, and
+//! `mcp test` exit codes (0 connected, 1 failed, 3 unknown). Interactive browser OAuth login,
+//! curses checklists and presets remain recorded gaps.
 
 use std::io::{BufRead, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use hermes_config::credentials::ProfileEnv;
 use hermes_config::document as doc;
+use hermes_tools::mcp::{
+    ListedTool, McpClient, ServerConfig, TokenStorage, parse_servers_with, sanitize_error,
+};
 use serde_json::{Value, json};
 
 fn info(text: &str) {
@@ -40,6 +47,20 @@ fn confirm(question: &str, default: bool) -> bool {
             "" => default,
             other => matches!(other, "y" | "yes"),
         },
+    }
+}
+
+/// Read one trimmed line; `None` on EOF/error.
+fn prompt_line(prompt: &str) -> Option<String> {
+    print!("  {prompt}: ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    match std::io::stdin().lock().read_line(&mut answer) {
+        Ok(0) | Err(_) => {
+            println!();
+            None
+        }
+        Ok(_) => Some(answer.trim().to_owned()),
     }
 }
 
@@ -128,6 +149,147 @@ fn save_server(root: &Path, name: &str, entry: &Value) -> Result<()> {
     crate::config_cmd::write_config(root, &updated)
 }
 
+fn redact_probe_text(text: &str) -> String {
+    sanitize_error(text)
+}
+
+/// Fail-closed CLI display for a credential-shaped MCP header: a value that is only `${ENV}`
+/// references (optionally with an auth scheme) may be shown; anything else is replaced with `***`.
+fn redact_header_display(value: &str) -> String {
+    let mut leftover = value.to_owned();
+    while let Some(start) = leftover.find("${") {
+        let Some(end) = leftover[start + 2..].find('}') else {
+            break;
+        };
+        leftover.replace_range(start..start + 2 + end + 1, "");
+    }
+    let trimmed = leftover.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    for scheme in ["bearer ", "basic ", "token ", "digest "] {
+        if lower.starts_with(scheme) {
+            leftover = trimmed[scheme.len()..].to_owned();
+            break;
+        }
+    }
+    if leftover
+        .trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, ';' | ',' | '\t'))
+        .is_empty()
+    {
+        value.to_owned()
+    } else {
+        "***".to_owned()
+    }
+}
+
+fn probe_config(
+    root: &Path,
+    name: &str,
+    entry: &Value,
+    connect_timeout: Option<f64>,
+) -> std::result::Result<ServerConfig, String> {
+    let mut rendered_entry = entry.clone();
+    if let Some(timeout) = connect_timeout {
+        rendered_entry["connect_timeout"] = json!(timeout);
+    }
+    let env = ProfileEnv::load(root);
+    let source = format!(
+        "mcp_servers:\n  {}: {}\n",
+        serde_json::to_string(name).map_err(|error| error.to_string())?,
+        serde_json::to_string(&rendered_entry).map_err(|error| error.to_string())?
+    );
+    let mut parsed = parse_servers_with(
+        &source,
+        &|key| env.resolve(key, |var| std::env::var(var).ok()),
+        None,
+    );
+    let mut config = parsed
+        .remove(name)
+        .ok_or_else(|| format!("MCP server '{name}' has an invalid config entry"))?;
+    config.hermes_home = Some(root.to_path_buf());
+    Ok(config)
+}
+
+/// Connect, initialize and list tools against one config entry on a dedicated runtime thread
+/// (the CLI runs inside a current-thread tokio runtime, so nested `block_on` needs its own thread).
+fn probe_server(
+    root: &Path,
+    name: &str,
+    entry: &Value,
+    connect_timeout: Option<f64>,
+) -> std::result::Result<Vec<ListedTool>, String> {
+    let config = probe_config(root, name, entry, connect_timeout)?;
+    let name = name.to_owned();
+    let thread_name = name.clone();
+    std::thread::Builder::new()
+        .name("hermes-mcp-probe".to_owned())
+        .spawn(move || -> std::result::Result<Vec<ListedTool>, String> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| format!("could not start probe runtime: {error}"))?;
+            runtime.block_on(async move {
+                let total = config.connect_timeout.saturating_mul(2)
+                    + Duration::from_secs(5);
+                let run = async {
+                    let mut client = McpClient::connect(&name, &config)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    let listing = client.list_tools().await.map_err(|error| error.to_string());
+                    client.shutdown().await;
+                    listing
+                };
+                match tokio::time::timeout(total, run).await {
+                    Ok(result) => result,
+                    Err(_) => Err(format!(
+                        "Connecting to MCP server '{thread_name}' timed out after {:.0}s (bounded by connect_timeout)",
+                        total.as_secs_f64()
+                    )),
+                }
+            })
+        })
+        .map_err(|error| format!("could not spawn probe thread: {error}"))?
+        .join()
+        .map_err(|_| "MCP probe thread panicked".to_owned())?
+}
+
+fn print_tools(tools: &[ListedTool], width: usize, desc_max: usize) {
+    for tool in tools {
+        let description = tool.description.replace('\n', " ");
+        let short: String = if description.chars().count() > desc_max {
+            let mut truncated: String = description
+                .chars()
+                .take(desc_max.saturating_sub(3))
+                .collect();
+            truncated.push_str("...");
+            truncated
+        } else {
+            description
+        };
+        println!("    {:<width$} {short}", tool.name, width = width);
+    }
+}
+
+fn probe_failure_next_step(name: &str, message: &str) -> String {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("credentials rejected")
+        || lower.contains("authentication failed")
+        || lower.contains("http 401")
+        || lower.contains("http 403")
+    {
+        return format!(
+            "The server rejected the sign-in. Check its headers/OAuth token, then run: hermes mcp test {name}"
+        );
+    }
+    if lower.contains("missing executable") {
+        return format!(
+            "Install that command, or set mcp_servers.{name}.command in config.yaml to its full path."
+        );
+    }
+    format!(
+        "Check the server is running and the URL/command in its config, then run: hermes mcp test {name}"
+    )
+}
+
 /// OAuth or Bearer-token setup for an HTTP server; false when the user cancelled.
 fn configure_http_auth(
     root: &Path,
@@ -139,7 +301,16 @@ fn configure_http_auth(
     println!();
     if auth == Some("oauth") {
         info(&format!("Starting OAuth flow for '{name}'..."));
-        warning("OAuth error: the OAuth flow is not ported");
+        let storage = TokenStorage::new(name, Some(root));
+        if storage.has_cached_tokens() {
+            entry["auth"] = json!("oauth");
+            success("OAuth configured (tokens will be refreshed on connect)");
+            return Ok(true);
+        }
+        warning(&format!(
+            "OAuth error: no cached OAuth token at {} and interactive browser login is not ported",
+            storage.tokens_path().display()
+        ));
         info("This server may not support OAuth.");
         if !confirm("Continue without authentication?", true) {
             info("Cancelled.");
@@ -147,7 +318,10 @@ fn configure_http_auth(
         }
         return Ok(true);
     }
-    info(&format!("Connecting to {url}"));
+    info(&format!(
+        "Connecting to {}",
+        hermes_tools::mcp::redact_url(url)
+    ));
     let needs_auth = confirm("Does this server require authentication?", true);
     if needs_auth && matches!(auth, Some("header") | None) {
         let key = env_key_for_server(name);
@@ -179,6 +353,73 @@ fn configure_http_auth(
     Ok(true)
 }
 
+/// Ask enable-all / select / cancel; returns `(enabled_count, total)` or None when cancelled.
+fn choose_tools(name: &str, tools: &[ListedTool], entry: &mut Value) -> Option<(usize, usize)> {
+    println!();
+    success(&format!(
+        "Connected! Found {} tool(s) from '{name}':",
+        tools.len()
+    ));
+    println!();
+    print_tools(tools, 40, 60);
+    println!();
+    let choice = prompt_line(&format!("Enable all {} tools? [Y/n/select]", tools.len()))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if matches!(choice.as_str(), "n" | "no") {
+        info("Cancelled \u{2014} server not saved.");
+        return None;
+    }
+    if !matches!(choice.as_str(), "s" | "select") {
+        return Some((tools.len(), tools.len()));
+    }
+    let raw = prompt_line(&format!(
+        "Select tools by number (1-{}, comma-separated)",
+        tools.len()
+    ))
+    .unwrap_or_default();
+    let mut chosen = Vec::new();
+    for part in raw.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let index = if let Ok(number) = token.parse::<usize>() {
+            number.checked_sub(1).filter(|index| *index < tools.len())
+        } else {
+            tools.iter().position(|tool| tool.name == token)
+        };
+        if let Some(index) = index
+            && !chosen.contains(&tools[index].name)
+        {
+            chosen.push(tools[index].name.clone());
+        }
+    }
+    if chosen.is_empty() {
+        info("No tools selected \u{2014} server not saved.");
+        return None;
+    }
+    entry["tools"] = json!({"include": chosen});
+    Some((chosen.len(), tools.len()))
+}
+
+fn finish_probe_failure(name: &str, message: &str, entry: &mut Value, root: &Path) -> Result<()> {
+    error(&format!(
+        "Failed to connect: {}",
+        redact_probe_text(message)
+    ));
+    info(&probe_failure_next_step(name, message));
+    if confirm("Save config anyway (you can test later)?", false) {
+        entry["enabled"] = json!(false);
+        if validate_or_warn(name, entry) {
+            save_server(root, name, entry)?;
+            success(&format!("Saved '{name}' to config (disabled)"));
+            info(&format!("Fix the issue, then: hermes mcp test {name}"));
+        }
+    }
+    Ok(())
+}
+
 /// Add or replace one server entry.
 #[allow(clippy::too_many_arguments)]
 pub fn add(
@@ -190,6 +431,7 @@ pub fn add(
     env: &[String],
     auth: Option<&str>,
     connect_timeout: Option<f64>,
+    transport: Option<&str>,
 ) -> Result<()> {
     let args = args.strip_prefix(&["--".to_owned()]).unwrap_or(args);
     let explicit_env = match parse_env_assignments(env) {
@@ -210,6 +452,10 @@ pub fn add(
         info("  hermes mcp add github --command npx --args @modelcontextprotocol/server-github");
         return Ok(());
     }
+    if transport.is_some() && url.is_none() {
+        error("--transport is only supported for HTTP/SSE MCP servers (--url)");
+        return Ok(());
+    }
     if !servers(root)?.contains_key(name) {
         // fresh install
     } else if !confirm(
@@ -221,7 +467,11 @@ pub fn add(
     }
 
     let mut entry = if let Some(url) = url {
-        json!({"url": url})
+        let mut entry = json!({"url": url});
+        if let Some(transport) = transport {
+            entry["transport"] = json!(transport);
+        }
+        entry
     } else {
         let mut entry = json!({"command": command.unwrap_or_default()});
         if !args.is_empty() {
@@ -243,16 +493,37 @@ pub fn add(
     {
         return Ok(());
     }
-    // The live probe and tool selection are not ported; the entry is saved enabled, as after a
-    // successful probe that enables every tool.
-    entry["enabled"] = json!(true);
-    if !validate_or_warn(name, &entry) {
-        return Ok(());
-    }
-    save_server(root, name, &entry)?;
     println!();
-    success(&format!("Saved '{name}' to {}/config.yaml", root.display()));
-    info("Connection probing and tool discovery are not ported; run `hermes mcp list` to review.");
+    println!("  Connecting to '{name}'...");
+    match probe_server(root, name, &entry, connect_timeout) {
+        Err(message) => finish_probe_failure(name, &message, &mut entry, root)?,
+        Ok(tools) if tools.is_empty() => {
+            warning("Server connected but reported no tools.");
+            if confirm("Save config anyway?", true) {
+                entry["enabled"] = json!(true);
+                if validate_or_warn(name, &entry) {
+                    save_server(root, name, &entry)?;
+                    success(&format!("Saved '{name}' to {}/config.yaml", root.display()));
+                }
+            }
+        }
+        Ok(tools) => {
+            let Some((count, total)) = choose_tools(name, &tools, &mut entry) else {
+                return Ok(());
+            };
+            entry["enabled"] = json!(true);
+            if !validate_or_warn(name, &entry) {
+                return Ok(());
+            }
+            save_server(root, name, &entry)?;
+            println!();
+            success(&format!(
+                "Saved '{name}' to {}/config.yaml ({count}/{total} tools enabled)",
+                root.display()
+            ));
+            info("Start a new session to use these tools, or reload MCP in open sessions.");
+        }
+    }
     Ok(())
 }
 
@@ -282,6 +553,189 @@ pub fn remove(root: &Path, name: &str) -> Result<()> {
     .context("remove the MCP server entry")?
     .context("MCP server entry was not found")?;
     crate::config_cmd::write_config(root, &updated)?;
+    let storage = TokenStorage::new(name, Some(root));
+    let had_tokens = storage.has_cached_tokens();
+    storage.remove(false);
     success(&format!("Removed '{name}' from config"));
+    if had_tokens {
+        success("Cleaned up OAuth tokens");
+    }
+    Ok(())
+}
+
+/// `hermes mcp test <name>` — exit code 0 connected, 1 failed, 3 unknown server.
+pub fn test(root: &Path, name: &str) -> Result<i32> {
+    let configured = servers(root)?;
+    let Some(entry) = configured.get(name) else {
+        error(&format!("Server '{name}' not found in config."));
+        if !configured.is_empty() {
+            info(&format!(
+                "Available: {}",
+                configured.keys().cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        return Ok(3);
+    };
+    println!();
+    println!("  Testing '{name}'...");
+    if let Some(url) = entry.get("url").and_then(Value::as_str) {
+        info(&format!(
+            "Transport: HTTP \u{2192} {}",
+            hermes_tools::mcp::redact_url(url)
+        ));
+    } else {
+        info(&format!(
+            "Transport: stdio \u{2192} {}",
+            entry.get("command").and_then(Value::as_str).unwrap_or("?")
+        ));
+    }
+    if entry.get("auth").and_then(Value::as_str) == Some("oauth") {
+        info("Auth: OAuth 2.0");
+    } else if let Some(headers) = entry.get("headers").and_then(Value::as_object)
+        && !headers.is_empty()
+    {
+        for key in headers.keys() {
+            let lower = key.to_ascii_lowercase();
+            if lower.contains("key") || lower.contains("auth") {
+                let value = headers.get(key).and_then(Value::as_str).unwrap_or("");
+                println!("    {key}: {}", redact_header_display(value));
+            }
+        }
+    } else {
+        info("Auth: none");
+    }
+    let started = Instant::now();
+    match probe_server(root, name, entry, None) {
+        Err(message) => {
+            error(&format!(
+                "Connection failed ({:.1}s): {}",
+                started.elapsed().as_secs_f64(),
+                redact_probe_text(&message)
+            ));
+            info(&probe_failure_next_step(name, &message));
+            Ok(1)
+        }
+        Ok(tools) => {
+            success(&format!(
+                "Connected ({:.0}ms)",
+                started.elapsed().as_secs_f64() * 1000.0
+            ));
+            success(&format!("Tools discovered: {}", tools.len()));
+            if !tools.is_empty() {
+                println!();
+                print_tools(&tools, 36, 55);
+            }
+            println!();
+            Ok(0)
+        }
+    }
+}
+
+/// Simple non-curses `hermes mcp configure <name>`: re-probe and edit tools.include.
+pub fn configure(root: &Path, name: &str) -> Result<()> {
+    let configured = servers(root)?;
+    let Some(entry) = configured.get(name).cloned() else {
+        error(&format!("Server '{name}' not found in config."));
+        if !configured.is_empty() {
+            info(&format!(
+                "Available: {}",
+                configured.keys().cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        return Ok(());
+    };
+    println!();
+    println!("  Connecting to '{name}' to discover tools...");
+    let tools = match probe_server(root, name, &entry, None) {
+        Ok(tools) if !tools.is_empty() => tools,
+        Ok(_) => {
+            warning("Server reports no tools.");
+            return Ok(());
+        }
+        Err(message) => {
+            error(&format!(
+                "Failed to connect: {}",
+                redact_probe_text(&message)
+            ));
+            return Ok(());
+        }
+    };
+    let existing_include = entry
+        .get("tools")
+        .and_then(|tools| tools.get("include"))
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect::<Vec<_>>());
+    let selected_count = match &existing_include {
+        Some(include) => tools
+            .iter()
+            .filter(|tool| include.iter().any(|name| *name == tool.name))
+            .count(),
+        None => tools.len(),
+    };
+    info(&format!(
+        "Currently {selected_count}/{} tools enabled for '{name}'.",
+        tools.len()
+    ));
+    println!();
+    print_tools(&tools, 36, 55);
+    let Some(raw) = prompt_line(&format!(
+        "Select tools by number (1-{}, comma-separated, 'all' for all)",
+        tools.len()
+    )) else {
+        info("No changes made.");
+        return Ok(());
+    };
+    if raw.eq_ignore_ascii_case("all") {
+        let mut updated = entry.clone();
+        if let Some(object) = updated.as_object_mut() {
+            object.remove("tools");
+        }
+        save_server(root, name, &updated)?;
+        success(&format!(
+            "Updated config: {0}/{0} tools enabled",
+            tools.len()
+        ));
+        return Ok(());
+    }
+    let mut chosen = Vec::new();
+    for part in raw.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let index = if let Ok(number) = token.parse::<usize>() {
+            number.checked_sub(1).filter(|index| *index < tools.len())
+        } else {
+            tools.iter().position(|tool| tool.name == token)
+        };
+        if let Some(index) = index
+            && !chosen.contains(&tools[index].name)
+        {
+            chosen.push(tools[index].name.clone());
+        }
+    }
+    if chosen.is_empty() {
+        error("No valid tools selected.");
+        return Ok(());
+    }
+    let mut updated = entry;
+    if chosen.len() == tools.len() {
+        if let Some(object) = updated.as_object_mut() {
+            object.remove("tools");
+        }
+    } else {
+        updated["tools"] = json!({"include": chosen});
+    }
+    save_server(root, name, &updated)?;
+    success(&format!(
+        "Updated config: {}/{} tools enabled",
+        if chosen.len() == tools.len() {
+            tools.len()
+        } else {
+            chosen.len()
+        },
+        tools.len()
+    ));
+    info("Run /reload mcp for changes to take effect.");
     Ok(())
 }

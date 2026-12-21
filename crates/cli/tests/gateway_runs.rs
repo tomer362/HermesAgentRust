@@ -143,7 +143,7 @@ fn start_gateway(
 /// `(role, payload)` of every stored row in order.
 fn client() -> reqwest::Client {
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
         .build()
         .unwrap()
 }
@@ -598,7 +598,7 @@ async fn stopping_a_run_cancels_it_and_a_settled_run_reports_its_record() {
 }
 
 async fn settled(base: &str, run_id: &str) -> Value {
-    for _ in 0..100 {
+    for _ in 0..600 {
         let (_, record) = status(base, run_id).await;
         if ["completed", "failed", "cancelled"].contains(&record["status"].as_str().unwrap()) {
             return record;

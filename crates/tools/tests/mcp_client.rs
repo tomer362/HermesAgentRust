@@ -272,7 +272,7 @@ async fn child_env_is_filtered_and_configured_env_reaches_the_server() {
 }
 
 #[tokio::test]
-async fn missing_executable_and_http_config_fail_before_spawn() {
+async fn missing_executable_and_invalid_remote_url_fail_before_spawn() {
     let missing = ServerConfig::for_command("definitely-not-an-mcp-binary-xyz");
     let error = match McpClient::connect("missing", &missing).await {
         Ok(_) => panic!("missing executable must fail"),
@@ -280,11 +280,17 @@ async fn missing_executable_and_http_config_fail_before_spawn() {
     };
     assert!(error.to_string().contains("missing executable"), "{error}");
 
-    let mut http = ServerConfig::for_command("unused");
-    http.command = None;
-    http.url = Some("https://example.invalid/mcp".to_owned());
+    let http = ServerConfig::for_url("ftp://example.invalid/mcp");
     let error = match McpClient::connect("http", &http).await {
-        Ok(_) => panic!("http must be rejected"),
+        Ok(_) => panic!("non-http URL must be rejected"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, McpError::Config(_)), "{error:?}");
+    assert!(error.to_string().contains("http or https"), "{error}");
+
+    let malformed = ServerConfig::for_url("not a url");
+    let error = match McpClient::connect("malformed", &malformed).await {
+        Ok(_) => panic!("malformed URL must be rejected"),
         Err(error) => error,
     };
     assert!(matches!(error, McpError::Config(_)), "{error:?}");
