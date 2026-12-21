@@ -1,10 +1,12 @@
 # Upstream inventory and coverage audit
 
-Audit of the pinned upstream (`403e2102`) against `dev/port` at #173. The
-checklist in [TODO.md](TODO.md) was grown feature by feature from the turn loop
-outward. It was never reconciled against a full upstream inventory, so whole
-subsystems have no checklist item at all. This file is that inventory. Every
-row must reach "done" with parity evidence before the port is complete.
+Reconciled audit of the pinned upstream (`403e21026342e4fb5856fee10926213e10b9e678`)
+against `dev/port` at `6acfe13`. The checklist in [TODO.md](TODO.md) was grown
+feature by feature from the turn loop outward, and the merged post-#196 work is
+now reflected in the ledger and the TSVs below. Every row still has to reach
+"done" (or an explicit human scope decision) with parity evidence before the
+port is complete. Bounded rows remain `partial` with their gaps in notes and in
+[parity.md](parity.md).
 
 ## Scale
 
@@ -12,12 +14,12 @@ row must reach "done" with parity evidence before the port is complete.
 | --- | --- | --- |
 | Python (non-test) | ~1.20M lines | — |
 | TypeScript clients (`ui-tui`, `web`, `apps/shared`, installer) | ~226k lines (+ desktop) | 0 |
-| Rust | — | ~57k src + ~21k tests |
-| Model-facing tools | ~45 | 13 |
-| CLI subcommands (`hermes_cli/subcommands`) | 55 | 12 |
-| Slash commands | ~95 | ~25 ported |
-| Messaging platforms | 22 + API server + webhooks | API server only |
-| Model provider plugins | 37 + auth flows | 3 wire adapters, custom providers |
+| Rust | — | ~223k src + ~68k tests (290k total, 158 test files) |
+| Model-facing tools | ~45 | 19 registered (plus plugin/MCP tools at runtime) |
+| CLI subcommands (`hermes_cli/subcommands`) | 55 | TSV: 325 rows (48 done, 149 partial) |
+| Slash commands | ~95 | TSV: 106 rows (21 partial) plus local registry |
+| Messaging platforms | 22 + API server + webhooks | API server, Telegram, Discord, Slack (all bounded/partial); dashboard API |
+| Model provider plugins | 37 + auth flows | ~42 profile data entries, 3 wire adapters, Codex/Nous/Anthropic OAuth, custom providers |
 
 ## Coverage by subsystem
 
@@ -29,18 +31,18 @@ little code), **partial**, **done**.
 | Area | Upstream | Status |
 | --- | --- | --- |
 | Turn loop, durability, tool batches | `conversation_loop`, `turn_*` | partial |
-| Context compaction | `context_compressor*` (290k file) | partial |
+| Context compaction | `context_compressor*` (290k file) | partial (lean strategy, tool stubs/dedup/images/archive pointers ported; legacy/micro/native etc open) |
 | Truncation, repetition, empty-response ladders | `turn_truncation`, `turn_empty_response`, `repetition_guard` | partial |
-| Auxiliary client (all aux tasks, fallback, health, rate-limit backoff, structured output, stream watchdog) | `auxiliary_client.py` (427k) + 20 modules | gap (compression only) |
-| Provider fallback chains and credential pools | `agent_init_fallback`, pools | partial (pools) |
-| Account usage, billing views, Nous account usage | `account_usage*`, `billing_*` | none |
-| Subagents / `delegate_task` | `agent/subagents/` (9.4k), `plugins/delegation` | none |
-| Checkpoints and `/rollback` | `agent/checkpoints/` | none |
-| LSP diagnostics | `agent/lsp/` | none |
-| Secret sources, vault backends, redaction | `secret_sources/`, `vault_backends/`, `redaction/` | partial (redaction only) |
-| Proxy sources | `proxy_sources/` | none |
-| Prompt cache lifecycle | `prompt_cache_lifecycle/` | partial |
-| Monitoring, completion notices, verify | `monitoring/`, `completion_notices/`, `verify/` | none |
+| Auxiliary client (all aux tasks, fallback, health, rate-limit backoff, structured output, stream watchdog) | `auxiliary_client.py` (427k) + 20 modules | partial (compression/background review callers; OAuth/pool/key_cmd/TLS/extra_body/inherit_from ported; other tasks open) |
+| Provider fallback chains and credential pools | `agent_init_fallback`, pools | partial (pools, Codex/Nous/Anthropic OAuth; fallback chains open) |
+| Account usage, billing views, Nous account usage | `account_usage*`, `billing_*` | partial (usage command subset) |
+| Subagents / `delegate_task` | `agent/subagents/` (9.4k), `plugins/delegation` | partial (synchronous joined runtime + delegate_task; background/live controls open) |
+| Checkpoints and `/rollback` | `agent/checkpoints/` | partial (maintenance/prune; rollback/rewind separate) |
+| LSP diagnostics | `agent/lsp/` | partial (stdio client/service/lint tiers; fake-server tested) |
+| Secret sources, vault backends, redaction | `secret_sources/`, `vault_backends/`, `redaction/` | partial (expanded redaction; vault/secret sources open) |
+| Proxy sources | `proxy_sources/` | none (Docker egress status/section only) |
+| Prompt cache lifecycle | `prompt_cache_lifecycle/` | partial (policy/lifecycle modules ported; host warmer/route-recording wiring open) |
+| Monitoring, completion notices, verify | `monitoring/`, `completion_notices/`, `verify/` | partial (verify CLI, doctor live probes, session refresh prompts; OTLP/notices open) |
 | Coding context, context breakdown | `coding_context`, `context_breakdown` | partial (`/context`) |
 | Pet | `agent/pet/` | none |
 | Background review | `background_review.py` | partial |
@@ -53,23 +55,24 @@ little code), **partial**, **done**.
 | Chat Completions, Anthropic Messages, Responses wires | partial |
 | Bedrock adapter (`bedrock_adapter.py` 94k) | none |
 | Azure Foundry / Azure identity | none |
-| Codex runtime + OAuth (`codex_runtime`, `auth_codex*`) | gap |
-| Nous portal auth (device flow, refresh), credential pools, `hermes auth` | partial |
-| Anon auth, OAuth grants store, PKCE plugin | none |
-| xAI, Qwen OAuth, MiniMax, Z.ai/Kimi, OpenRouter auth flows | none |
-| 37 provider plugins (deepseek, fireworks, google/vertex, huggingface, lmstudio, ollama-cloud, nvidia, together-style hosts, router, …) and their model catalogs, quirks and capability flags | none (custom providers only) |
-| Model picker, model catalogs, capability/context-length tables | none |
+| Codex runtime + OAuth (`codex_runtime`, `auth_codex*`) | partial (device-code + loopback PKCE OAuth, Responses request policy/issuer/retry ladder ported; Codex runtime remainder open) |
+| Nous portal auth (device flow, refresh), credential pools, `hermes auth` | partial (device flow, pools, auth subcommands, Anthropic/Codex OAuth; env seeding/leases/other providers open) |
+| Anon auth, OAuth grants store, PKCE plugin | partial (Anthropic/Codex PKCE; anon guest mint/handoff and grants store open) |
+| xAI, Qwen OAuth, MiniMax, Z.ai/Kimi, OpenRouter auth flows | none (profiles/catalogs exist; OAuth flows open) |
+| 37 provider plugins (deepseek, fireworks, google/vertex, huggingface, lmstudio, ollama-cloud, nvidia, together-style hosts, router, …) and their model catalogs, quirks and capability flags | partial (profile data, catalogs, capability/context tables, DeepSeek/LM Studio/TokenHub/profile quirks; native Vertex/Bedrock/Azure and dynamic plugins open) |
+| Model picker, model catalogs, capability/context-length tables | partial (offline catalogs/tables ported; interactive picker and live catalogs open) |
 
 ### Tools (`tools/`, plugins, ~83k)
 
 | Area | Status |
 | --- | --- |
-| read_file, write_file, patch (V4A), search_files, terminal, process, todo, memory, skills_*, web_* | partial–done |
-| clarify | none |
-| execute_code (code kernel, RPC, remote kernel) | none |
-| delegate_task | none |
-| session_search | none |
-| cronjob_manage | none |
+| read_file, write_file, patch (V4A), search_files, terminal, process, todo, memory, skills_*, web_* | partial–done (document toolchain, all web backends, Docker/PTY, LSP lint integration) |
+| clarify | partial (schema/CLI stdin prompt; gateway/TUI transports open) |
+| execute_code (code kernel, RPC, remote kernel) | partial (local persistent Python kernel + tool RPC; remote backends/AST guard open) |
+| delegate_task | partial (synchronous joined subagents, scopes/lineage/schema; background actions open) |
+| session_search | done (FTS5 discovery/hydration, scroll/read/search-in-session/browse/lineage) |
+| cronjob_manage | partial (full tool surface over jobs.json; manual run queues; delivery sender gap) |
+| lsp_diagnostics | partial (stdio LSP service/tool and lint tiers; managed install tiers open; generator row absent) |
 | send/react/message tools (`message_agent`, platform tools) | none |
 | vision_analyze, video_analyze | none |
 | image_generate (9 backends), video_generate (4) | none |
@@ -77,55 +80,62 @@ little code), **partial**, **done**.
 | browser (CDP, browser-use, browserbase, firecrawl, vault, dialog) | none |
 | computer_use (cua) | none |
 | kanban tools | none |
-| MCP client (discovery, OAuth, elicitation, tool agent) | gap (list only) |
-| deferral, arg coercion/validation, fuzzy match, file read tracking, write guards | partial |
-| Tool registry, toolsets, toolset distributions, capability checks | partial (hard-coded enum) |
+| MCP client (discovery, OAuth, elicitation, tool agent) | partial (stdio + Streamable HTTP + SSE, tools list/call, token refresh, schema/collision/trust; interactive OAuth/sampling/elicitation/supervision open) |
+| deferral, arg coercion/validation, fuzzy match, file read tracking, write guards | partial (approval shell parser/guards expanded) |
+| Tool registry, toolsets, toolset distributions, capability checks | partial (registry/Tool trait + 11 toolsets; platform distributions/includes partial) |
 
 ### Terminal backends (`terminal_backends/`, ~18k)
 
-Local only, behind the `hermes-exec` `ExecBackend` trait (`crates/exec`). Docker (egress, ownership), SSH, Modal, managed Modal, Daytona,
-Vercel sandbox, sudo/askpass, file sync, process-registry checkpoints and WSL:
-**none**.
+Local, Docker and local PTY backends behind the `hermes-exec` `ExecBackend` trait
+(`crates/exec`) with background process registry and Docker hardening/ownership/reaper.
+SSH, Modal, managed Modal, Daytona, Vercel sandbox, sudo/askpass, file sync,
+process-registry restart checkpoints and WSL: **none**. Docker/PTY tests use fake
+CLI/Unix surfaces rather than live daemons.
 
 ### Persistence (`persistence/`, `hermes_state*`, `sqlite_support`, ~110k)
 
-Session store, approvals, import: partial. Authority, gateway stores, workers,
-housekeeping, retention (`session_retention`), rescue, lineage adoption,
-storage limits and user copy: **none**.
+Session store, approvals, import (including WAL/sidecars/state columns), response store,
+run idempotency/events, delivery ledger, cron claims/executions and hosted-room reservations:
+partial. Authority, workers, housekeeping, retention (`session_retention`), rescue, lineage
+adoption, storage limits and user copy: **none**.
 
 ### Gateway (`gateway/`, ~150k) and platforms (`plugins/platforms`)
 
 | Area | Status |
 | --- | --- |
-| OpenAI-compatible API server: chat, sessions, idempotency, tools | partial |
-| API server runs, response store, profile prefix, cron routes, memory sessions, room dispatch | none |
+| OpenAI-compatible API server: chat, sessions, jobs, capabilities, responses, idempotency, tools | partial (sessions/jobs/capabilities/responses/room grants ported; gaps in DASHBOARD_PARITY.md) |
+| API server runs, response store, profile prefix, cron routes, memory sessions, room dispatch | partial (durable run events/retention/cap, response store, profile prefix, cron jobs/fire JWT, room grants; full hosted-room driver/ES JWT/session authority open) |
 | Inbound router, busy/queue (interrupt, queue), session keys and routes, `/new` | partial |
 | Goals, auto-resume, heartbeat, idle exit, restart, drain, housekeeping (`run*.py`, 1M+ chars) | none |
 | Authorization (allowlists), DM pairing | partial |
-| Owner identity, approval actor, access policy | none |
-| Delivery, delivery ledger, outbound, mirror, response filters, chunking, media fetch/policy/cache | none |
+| Owner identity, approval actor, access policy | partial (session authority behind clarify/resolve-unknown open) |
+| Delivery, delivery ledger, outbound, mirror, response filters, chunking, media fetch/policy/cache | partial (ledger liveness/claims/redelivery, chunker, media policy/cache ported; live outbound senders/mirror/queue handoff open) |
 | Platforms: telegram (text core) | partial |
-| Platforms: discord, slack, whatsapp(+cloud), signal, matrix, mattermost, teams, google_chat, email, sms, irc, line, ntfy, simplex, bluebubbles, buzz, photon, raft, a2a | none |
+| Platforms: discord, slack | partial (core + media/streaming/interactions/reactions extensions; gaps in PLATFORM_EXTENSIONS_GAPS.md) |
+| Platforms: whatsapp(+cloud), signal, matrix, mattermost, teams, google_chat, email, sms, irc, line, ntfy, simplex, bluebubbles, buzz, photon, raft, a2a | none |
 | Webhooks (ingress, coalesce, filters, MCP events), MS Graph | none |
-| Hosted rooms (~40 modules), kanban watchers, relay, control socket | none |
-| Bot loop guard, bot chain, peer notices | none |
+| Hosted rooms (~40 modules), kanban watchers, relay, control socket | partial (room-member grants/reservations/run scope; full hosted-room driver/log and watchers open) |
+| Bot loop guard, bot chain, peer notices | none (partial allowlist/interaction authz helpers only) |
 
 ### Scheduling (`cron/`, ~23k)
 
-Listing, schedule math, opt-in tick: partial. Scheduler daemon, delivery,
-quota/unreachable ladders, scripts/skills/toolsets in jobs, cron providers
-(chronos): **gap**.
+Listing, schedule math, tick, `cronjob_manage`, execution ledger, explicit opt-in
+daemon, delivery integration, quota/unreachable ladders and scripts/skills/no_agent/toolsets:
+partial (`docs/cron-scheduler.md`). Live standalone platform sender bridge, delivery_queue handoff,
+monitor/context_from archives/model pins, MCP toolset merge and cron providers (chronos API) remain
+open.
 
 ### CLI (`hermes_cli/`, ~350k, `cli.py`)
 
-Ported subcommands: chat, transcript, compaction, import, sessions, approvals,
-profile, gateway, cron, mcp, skills, pairing, auth (pools). **None**: acp, login/logout, backup,
-browser, bundles, checkpoints, clipboard, codex_runtime, completion,
-computer_use, config, connectors, console, curator, dashboard, debug, doctor,
-dump, egress, fallback, gui, hooks, insights, journey, logs, memory, migrate,
-moa, model, monitoring, pause, peer, pets, plugins, prompt_size,
-secrets, security, setup, skin, slack, status, tools, uninstall, update, usage,
-vault, verify, webapp, webhook, whatsapp, worktree.
+Ported subcommands (partial unless noted in TSV): chat, transcript, compaction, import/restore,
+import-session, sessions, approvals, profile, gateway, cron (incl. opt-in daemon), mcp
+(add/list/remove/test/configure), skills, pairing, auth (pools/OAuth), config, status, doctor,
+debug, dump, logs, memory, completion, backup, uninstall, update, verify, security audit,
+hooks, webhook, pairing, bundles, checkpoints, clipboard, fallback, moa, model summary,
+monitoring, prompt-size, usage, insights, skin, migrate xai, plugins (ported CLI set).
+**None/unported**: acp, login/logout, browser, codex_runtime, computer_use, connectors, console,
+curator, dashboard/gui, egress management, journey, pause/peer/pets, secrets/vault, setup,
+slack, webapp, whatsapp, worktree; `plugins install/update/search/browse/doctor/adopt/...` open.
 
 Classic CLI rendering (banner, status bar, modal, footer, render, process dock,
 inline images, skins, i18n/locales): **none** (plain line REPL).
@@ -134,20 +144,21 @@ inline images, skins, i18n/locales): **none** (plain line REPL).
 
 | Area | Status |
 | --- | --- |
-| `tui_gateway` JSON-RPC over stdio/WebSocket (~52k) | none |
-| `ui-tui` terminal client (~127k TS) | none |
-| `web` dashboard + PTY (~71k TS), `hermes_cli/web_routers` | none |
+| `tui_gateway` JSON-RPC over stdio/WebSocket (~52k) | partial (`crates/rpc`: transport/envelope/replay/18 methods + profile backend; ~131 methods and server-request/auth gaps in `crates/rpc/GAPS.md`) |
+| `ui-tui` terminal client (~127k TS) | partial (`crates/tui`: bounded Ratatui client with streaming/tools/sessions/prompts/reconnect; gaps in `crates/tui/GAPS.md`) |
+| `web` dashboard + PTY (~71k TS), `hermes_cli/web_routers` | partial (dashboard auth/API/embedded client/SSE chat in `crates/gateway/src/api_server/dashboard`; gaps in DASHBOARD_PARITY.md) |
 | `apps/desktop`, `apps/shared` | none |
 | ACP adapter (`acp_adapter/`, `hermes-acp`) | none |
 
 ### Extensions and operations
 
-Plugin loader/API/manifest/catalog, memory-provider plugins, context-engine
-plugins, config backends, dashboard auth, security-guidance, disk-cleanup,
-achievements, skills hub/curator, optional skills/MCPs: **none**.
-Install/update/repair/uninstall, bootstrap, launchers, startup watchdog,
-logging (`hermes_logging`), backups, docker/nix packaging, evals, batch runner,
-trajectory compressor: **none**.
+Bounded plugin host/manifest/external Python worker, dashboard token auth, backup/restore,
+uninstall safety plans, update verification/apply, project verify and security audit are
+partial (see `crates/tools/src/plugins/GAPS.md`, `PACKAGING_OPERATIONS_PARITY.md`, and
+`crates/gateway/DASHBOARD_PARITY.md`). Memory-provider/context-engine/config-backend plugins,
+bundled plugin catalog/install, skills hub/curator, optional skills/MCPs,
+installer/launchers/service management, startup watchdog, logging, docker/nix packaging, evals,
+batch runner and trajectory compressor remain **none/partial** as recorded above.
 
 ## Machine-checked inventory
 
@@ -156,14 +167,16 @@ pinned upstream by `scripts/inventory/generate.py` (Python 3 stdlib only; it
 parses with `ast`/text and never executes upstream code). Columns:
 `id`, `kind`, `upstream_source`, `status`, `port_ref`, `notes`. Status is one of
 `done`, `partial`, `gap`, `none`, `out_of_scope`; `port_ref` is a Rust path or
-TODO item and must be set for `done`. Initial statuses come from inspecting
-`crates/`: `done` only with tested Rust behavior (none yet), `partial` where
-code exists, `none` otherwise. Name-matched `partial` env vars and config keys were verified against the Rust
-code: pure name matches (OS vars, unread keys) were demoted to `none`; the rest stay
-`partial` with a note of what is missing. No row is `done` yet (needs full upstream
-behavior plus a named test). `none` rows in tools, slash commands, CLI subcommands
-and providers carry the upstream module and the rows they depend on. Nothing is `out_of_scope`;
-scope decisions belong to humans.
+TODO item and must be set for `done`. Statuses are reconciled by hand against the merged code and tests: `done` means the bounded
+Rust contract is tested (currently a small set: `session_search`, `ping`,
+`session.events.{since,stats}`, and several exact CLI subcommands), `partial` means tested code
+exists with explicit gaps in the notes/ledger, and `none` means no behavior yet. Pure
+name-matched env/config rows were demoted to `none` where unread; read/wired rows stay
+`partial` with concrete notes. `none` rows in tools, slash commands, CLI subcommands and
+providers carry the upstream module and dependency hints. Nothing is `out_of_scope`; scope
+decisions belong to humans. The generator's extraction does not emit a row for every upstream
+registration (for example `lsp_diagnostics` appears in `tools/toolsets.py`-independent code), so
+the prose ledger remains authoritative for those rows.
 
 ```sh
 # regenerate (preserves hand-edited status/port_ref/notes, merged by id)
@@ -183,17 +196,19 @@ checkout. Counts at generation:
 
 | File | Rows | done | partial | gap | none | out_of_scope |
 | --- | --- | --- | --- | --- | --- | --- |
-| `cli_subcommands.tsv` | 322 | 0 | 20 | 0 | 302 | 0 |
+| `cli_subcommands.tsv` | 325 | 48 | 149 | 0 | 128 | 0 |
 | `config_keys.tsv` | 227 | 0 | 224 | 0 | 3 | 0 |
-| `env_vars.tsv` | 618 | 0 | 19 | 0 | 599 | 0 |
-| `gateway_routes.tsv` | 386 | 0 | 12 | 0 | 374 | 0 |
-| `platforms.tsv` | 24 | 0 | 1 | 0 | 23 | 0 |
+| `env_vars.tsv` | 626 | 0 | 45 | 0 | 581 | 0 |
+| `gateway_routes.tsv` | 386 | 0 | 58 | 0 | 328 | 0 |
+| `platforms.tsv` | 24 | 0 | 4 | 0 | 20 | 0 |
 | `plugins.tsv` | 102 | 0 | 0 | 0 | 102 | 0 |
-| `providers.tsv` | 103 | 0 | 4 | 0 | 99 | 0 |
-| `rpc_methods.tsv` | 148 | 0 | 0 | 0 | 148 | 0 |
+| `providers.tsv` | 103 | 0 | 59 | 0 | 44 | 0 |
+| `rpc_methods.tsv` | 148 | 3 | 10 | 0 | 135 | 0 |
 | `slash_commands.tsv` | 106 | 0 | 21 | 0 | 85 | 0 |
-| `tools.tsv` | 63 | 0 | 13 | 0 | 50 | 0 |
-| `toolsets.tsv` | 674 | 0 | 19 | 0 | 655 | 0 |
+| `tools.tsv` | 63 | 1 | 17 | 0 | 45 | 0 |
+| `toolsets.tsv` | 674 | 1 | 28 | 0 | 645 | 0 |
+
+Counts reconciled at `6acfe13`; re-run the inventory test after editing any TSV.
 
 Row kinds: `tools.tsv` registry registrations, schema dicts and tools named by
 toolsets (kanban and `message_agent` register dynamically); `toolsets.tsv`
@@ -213,12 +228,11 @@ Derived from the TSVs (row counts in parentheses). Each tier unblocks the next;
 items within a tier are independent. Crate names are from the Redesign table.
 
 ### Tier 0: structure (unblocks everything)
-1. `contracts`/`config`: DONE for structure: credentials, profile selection and the profile config/SOUL helpers live in `hermes-config`; `config::schema::Config` types every `config_keys.tsv` key (3 non-key rows stay none). Remaining: rewire the per-feature coercing parsers (`approval`, `memory`, `model`, `web`, `review`) to read from `Config`, and port behavior for the 200 schema-only `partial` rows.
-2. `tools`: `Tool` trait + registry (schema, toolset, capability check, effect class) replacing the `Toolset` enum (unblocks 50 tool rows, 655 toolset rows).
-3. `providers`: `Provider` trait + registry with catalogs/quirks/capability flags (unblocks 99 provider rows).
-4. `exec`: terminal backend trait + process registry moved from `cli/terminal` (unblocks docker/ssh/modal rows, `execute_code`, `terminal.*` config). **Extracted** as `crates/exec` (`hermes-exec`): `ExecBackend` trait + `BackendRegistry` (`terminal.backend`, default `local`, unported names fail explicitly), `LocalBackend`, the background process registry and output capture. Remaining: the non-local backends themselves.
-5. `platforms`: `Platform` trait and delivery contract (unblocks 23 platform rows, 374 gateway routes).
-   Status: crate `hermes-gateway` (`crates/gateway`) now owns the API server (`api_server`), `Platform` trait, `PlatformRegistry` and delivery target/result/ledger record types; no transport implements the trait yet and outbound delivery is disabled, so the 23 platform rows and their routes stay `none`/`partial`.
+1. `contracts`/`config`: DONE for structure: credentials, profile selection and the profile config/SOUL helpers live in `hermes-config`; `config::schema::Config` types every `config_keys.tsv` key (3 non-key rows stay none). Config gaps (#224), dotenv layering (#221), managed scope, secret refs and terminal env bridges are ported. Remaining: rewire remaining per-feature coercing parsers to read from `Config`, and port behavior for schema-only `partial` rows (streaming/browser/most display/agent timeout keys).
+2. `tools`: `Tool` trait + registry (schema, toolset, capability check, effect class) is extracted (`crates/tools/src/registry.rs`); 19 tools and 11 core toolsets are registered, with dispatch/MCP/plugin seams. Remaining: broad unported tools/toolsets (vision/media/browser/computer/kanban/connectors) and upstream platform distributions.
+3. `providers`: profile data, catalogs, capability/context tables, request policy/quirks, request trace, credential pools, Codex/Nous/Anthropic OAuth and prompt-cache lifecycle are ported (partial). Remaining: dynamic provider plugins, Bedrock/Azure/Vertex adapters, live catalogs, fallback chains and other OAuth flows.
+4. `exec`: **Extracted** as `crates/exec` (`hermes-exec`) with `ExecBackend` trait, `BackendRegistry`, local + Docker + local PTY backends, the background process registry, output capture and `execute_code` local kernel. Remaining: SSH/Modal/Daytona/Vercel sandbox backends, persistent shell snapshots, process checkpoints/notifications.
+5. `platforms`: `Platform` trait and delivery contract live in `hermes-gateway`, with Telegram, Discord and Slack implementing the trait (bounded), an API-server trait shim, registry/settings/router integration, media policy/cache and chunker. Outbound delivery routing records obligations but live non-local senders are disabled. Remaining platforms/routes stay `none`/`partial`.
 
 ### `config`
 6. Config writer + `hermes config` subcommand (unblocks `/config`, `/reload`, setup, many slash rows).
@@ -226,53 +240,55 @@ items within a tier are independent. Crate names are from the Redesign table.
 8. Remaining `config_keys` sections: terminal.*, streaming, browser, stt, telemetry (11 demoted rows).
 
 ### `providers`
-9. Provider plugin data for the chat-completions-compatible hosts (deepseek, fireworks, nvidia, together-style, lmstudio, ollama, huggingface, alibaba, zai, minimax, xiaomi ...; ~45 `provider-profile` rows).
-10. Credential pools + fallback chains (`agent_init_fallback`), `hermes fallback`.
-11. Auth flows: API-key store (`auth_store_*`, `auth_constants`), then device flow/PKCE/OAuth grants (`auth_device_flow`, `auth_oauth_*`), then codex, nous, qwen, xai, minimax, zai/kimi, openrouter. Partial: device flow, Nous login/refresh, credential pools and `hermes auth` pool commands.
-12. Model picker + catalogs + capability/context-length tables (`hermes model`, `/model`).
-13. Bedrock and Azure Foundry adapters.
-14. Auxiliary client (all aux tasks, fallback, health, backoff) in `providers`, which unblocks vision, session_search summaries, video_analyze, STT.
+9. Provider plugin data/catalogs/quirks/capabilities: partial-DONE for the chat-completions-compatible hosts, profile data, catalogs, capability/context tables and request policy; dynamic plugins/live catalogs remain.
+10. Credential pools + fallback chains (`agent_init_fallback`), `hermes fallback`: partial (pools/OAuth; fallback execution chains open).
+11. Auth flows: partial (Nous device flow/refresh, Anthropic PKCE, Codex device/PKCE, credential pools and `hermes auth` commands); remaining xAI/Qwen/MiniMax/Z.ai-OpenRouter flows, env seeding, leases and shared store open.
+12. Model picker + catalogs + capability/context-length tables: partial (offline catalog/capability/context tables done; interactive `hermes model` picker and live `/v1/models` open).
+13. Bedrock and Azure Foundry adapters: open.
+14. Auxiliary client: partial (compression/background-review caller, OAuth/pool routing, key_cmd, TLS, extra_body, inherit_from; other aux tasks and fallback/health/watchdog open).
 
 ### `tools`
-15. `clarify` (needs agent interaction callback), `session_search` (sqlite FTS + aux), `vision_analyze`/`video_analyze` (aux).
-16. MCP client: discovery, OAuth, elicitation (`hermes mcp`, 24 `plugins`/mcp rows).
-17. `cronjob_manage` (needs `scheduler`).
-18. `execute_code` (needs `exec`), `delegate_task` (needs agent subagents).
+15. `clarify` (partial: CLI stdin prompt), `session_search` (DONE: FTS5/scroll/read/lineage/browse), `vision_analyze`/`video_analyze` (open, aux needed).
+16. MCP client: partial (stdio/HTTP/SSE client, tools list/call, OAuth token refresh, CLI add/test/configure, schema/collision/trust); interactive OAuth/DCR, sampling/elicitation, other MCP surfaces and supervision open.
+17. `cronjob_manage`: DONE for tool/journal over jobs.json; daemon execution/delivery partial (live sender gap).
+18. `execute_code` (DONE bounded local kernel/tool RPC; remote backends/AST guard open), `delegate_task` (DONE bounded synchronous runtime; background/live controls open).
 19. `image_generate`, `video_generate`, `text_to_speech`, transcription (need provider registry).
 20. Browser stack (`browser_cdp`, `browser_dialog`, `browser_exec`, `browser_vault`), then `computer_use`.
 21. Kanban tools (need kanban store in `sqlite`), `message_agent`/platform tools (need `platforms`).
 
 ### `agent` (runtime)
 22. Provider fallback integration, empty-response/truncation/repetition ladders completion.
-23. Subagents (`agent/subagents`), checkpoints and `/rollback`/`/rewind`/`/branch`.
-24. Busy/queue/steer/goal semantics (`/queue`, `/steer`, `/stop`, `/goal`, `/bg`, `/btw`).
-25. Account usage/billing views (`/usage` full, `/billing`, `hermes usage`).
-26. Monitoring, completion notices, verify, LSP diagnostics.
+23. Subagents (`agent/subagents`): partial (synchronous runtime + delegate_task); checkpoints maintenance CLI and session rewind/undo partial; `/branch` and full rollback open.
+24. Busy/queue/steer/goal semantics (`/queue`, `/steer`, `/stop`, `/goal`, `/bg`, `/btw`): partial (gateway router/busy modes; broad slash/goals open).
+25. Account usage/billing views (`/usage` full, `/billing`, `hermes usage`): partial (usage/insights slices).
+26. Monitoring, completion notices, verify, LSP diagnostics: partial (LSP diagnostics, verify/doctor live probes, session refresh prompts; OTLP/monitoring/browser live probe open).
 
 ### `sqlite`
 27. Session retention, lineage adoption, rescue, storage limits (`hermes sessions` 22 rows, `/branch`, `/autoprune`).
-28. Gateway stores (response store, run store, delivery ledger tables).
-    Status: the run idempotency store and the durable delivery-obligation ledger
-    (`SqliteDeliveryLedger`) exist in `crates/sqlite`; `DeliveryRouter::deliver_with` records
-    each attempt in the ledger, while the response store remains open.
+28. Gateway stores (response store, run store, delivery ledger tables, cron execution/claims,
+    hosted-room reservations).
+    Status: partial-DONE: response store, durable run idempotency/events, delivery ledger
+    (`SqliteDeliveryLedger`), cron executions/claims, session resources and hosted-room
+    reservations exist in `crates/sqlite`; live sender/queue handoff and remaining authority
+    tables remain open.
 
 ### `scheduler`
-29. Scheduler daemon, delivery, quota/unreachable ladders, jobs with scripts/skills/toolsets (`hermes cron` 15 rows; blocked on `platforms` for delivery).
+29. Scheduler daemon, delivery, quota/unreachable ladders, jobs with scripts/skills/toolsets (`hermes cron` 15 rows): partial-DONE via opt-in daemon + execution ledger + `deliver_cron` ledger integration (`docs/cron-scheduler.md`); live platform sender bridge, delivery_queue handoff, monitor/context archives and cron providers remain open.
 
 ### `gateway` and `platforms`
 30. Inbound router, session keys, authz/pairing, busy/queue: partial (steer, other slash commands, resets, owner notices open).
-31. Delivery ledger, chunking, media fetch/cache.
-32. API server remainder: runs store, profile prefix, cron routes (374 gateway routes; 12 partial).
-33. First transports via the trait: telegram (text core done; formatting, media, streaming open), discord, slack, then whatsapp, signal, matrix, email, sms.
-34. Webhooks ingress, MS Graph, remaining platforms.
+31. Delivery ledger, chunking, media fetch/cache: partial-DONE (owner liveness/claims/redelivery, chunker, media policy/cache; live senders/mirror/API media routes open).
+32. API server remainder: sessions/jobs/capabilities/responses/profile prefix/cron fire/room grants/dashboard routes are ported (58 `gateway_routes.tsv` partial rows); PTY/WS dashboard, some session/chat/Responses gaps and most web_routers remain open.
+33. Transports via the trait: Telegram, Discord and Slack are partial (core + extensions; gaps in PLATFORM_EXTENSIONS_GAPS.md); whatsapp, signal, matrix, email, sms etc remain open.
+34. Webhooks ingress, MS Graph, remaining platforms: open.
 
 ### `rpc`, clients, `plugins`
-35. `tui_gateway` JSON-RPC over stdio/WS (148 methods; unblocks `ui-tui`, desktop, dashboard).
-36. ACP adapter (`hermes acp`).
-37. Plugin host + manifest + external worker (102 plugin rows; unblocks memory/context-engine plugins, `hermes plugins` 31 rows).
-38. `cli` subcommand backlog that only needs finished rows: config, status, doctor, logs, dump, completion, backup, hooks, tools, memory (each depends on items 1, 2, 6).
-39. `tui` client (needs 35), then `web` dashboard/PTY and desktop.
-40. Ops: installer/update/uninstall, packaging, evals, batch runner, trajectory compressor.
+35. `tui_gateway` JSON-RPC over stdio/WS: partial (`crates/rpc` 13 implemented TSV methods/inline extras of 148; replay/transport/turn loop; ~131 methods, server->client requests, auth/tickets and multi-profile gaps in `crates/rpc/GAPS.md`).
+36. ACP adapter (`hermes acp`): open.
+37. Plugin host + manifest + external worker: partial (bounded host/worker/tool policy/hooks; in-process/entry-point plugins, full protocol, install/catalog CLI and hook wiring open; 102 plugin rows still none).
+38. `cli` subcommand backlog: largely ported for config, status, doctor, logs, dump, completion, backup/restore, hooks, tools, memory, uninstall, update, verify, security audit, MCP add/test/configure; remaining gaps per TSV notes.
+39. `tui` client and `web` dashboard: partial (`crates/tui`, dashboard API/embedded UI); desktop shell and PTY/console/WS remain open.
+40. Ops: partial (backup/restore, uninstall safety slice, update verification/apply, verify, security audit); installer/service management, packaging, evals, batch runner and trajectory compressor remain open.
 
 ## Structural problems found
 
