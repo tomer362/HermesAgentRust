@@ -248,8 +248,12 @@ async fn project_mode_runs_in_the_workspace_and_scrubs_secrets() {
     assert_eq!(result["status"], "success", "{result}");
     let output = result["output"].as_str().unwrap();
     let expected = fixture.workspace_path.canonicalize().unwrap();
-    assert!(
-        output.contains(expected.to_str().unwrap()),
+    let reported = std::path::Path::new(output.trim())
+        .canonicalize()
+        .unwrap_or_default();
+    assert_eq!(
+        reported,
+        expected,
         "{output} expected {}",
         expected.display()
     );
