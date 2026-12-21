@@ -7,6 +7,12 @@ individual feature rows as its contracts are inventoried. Attach the exact
 upstream revision, fixture or test invocation, compared outputs, and merged PR
 for every verified row.
 
+> **Supersession note (reconciled at `6acfe13`):** sections are kept in merge
+> order. Where an earlier section records a gap that a later merged feature
+> closed, the "Reconciliation through `dev/port` at `6acfe13`" section at the
+> end and [TODO.md](TODO.md)/[inventory.md](inventory.md) are authoritative.
+> Older notes are retained for historical evidence and PR attribution.
+
 | Capability | Upstream reference | Acceptance evidence | Status |
 | --- | --- | --- | --- |
 | CLI turn, streaming, tool result, resume | `run_agent.py`, `agent/conversation_loop.py`, `hermes_cli/main.py` | Differential comparison below, CLI event and failure tests, local contention test | Verified for the scripted slice in [PR #1](https://github.com/tomer362/HermesAgentRust/pull/1) |
@@ -14,20 +20,20 @@ for every verified row.
 | Named profile selection and state isolation | `hermes_cli/main.py`, `hermes_cli/profiles.py` | Five differential selection cases, separate SQLite histories, linked-state denial | Fixture CLI evidence in [PR #3](https://github.com/tomer362/HermesAgentRust/pull/3) |
 | Config, profiles, authentication, import, session lifecycle | `hermes_cli/`, `hermes_state.py`, `persistence/` | Precedence, profile isolation, ID preservation, rollback, restart | Verified one-session text import |
 | OpenAI-compatible text turns | `agent/chat_completion_nonstream.py`, `agent/turn_response_intake.py` | Loopback HTTP request and resume compared to Python | Scoped adapter |
-| Responses encrypted reasoning replay | `agent/codex_responses_adapter.py` (`_capture_encrypted_item`, `_replay_reasoning_items`, `_preflight_encrypted`) and `agent/transports/codex.py` (`_reasoning_fields` include) at `403e21026342e4fb5856fee10926213e10b9e678` | `provider::buffered_responses_replays_encrypted_reasoning_across_resume`, `provider::streamed_responses_replays_encrypted_reasoning_across_resume`; `tests/compare_codex_responses.py` and `compare_codex_responses_stream.py` compare replayed input and `include` across a resumed session | Implemented; generic route only, no issuer stamps, compaction items, or message-item ids |
-| Responses reasoning controls | `agent/transports/codex.py` (`_resolve_reasoning`, `_reasoning_fields`), `agent/reasoning_effort.py` (`clamp_effort`, `codex_supported_efforts`), `hermes_constants.py` (`parse_reasoning_effort`, `resolve_reasoning_config`), `agent/turn_empty_response.py` (thinking-only retry hint) and `agent/codex_responses_adapter.py` (`_ReplayItem` ordering) at `403e21026342e4fb5856fee10926213e10b9e678` | `provider::responses_reasoning_fields_follow_profile_effort`, `provider::{buffered,streamed}_responses_keeps_reasoning_only_turns`, `provider::responses_reasoning_only_turns_fail_after_nudges_are_exhausted`, `provider::{buffered,streamed}_responses_replays_reasoning_after_call_by_output_index`; `tests/compare_codex_responses.py` (`--reasoning-effort`, `--scenario order`, `--scenario thinking-only`) and `compare_codex_responses_stream.py --reasoning-effort` | Generic route only; profile-declared vocabularies remain open, along with `reasoning.context`, xAI/profile-reasoning routes, or Codex backend |
+| Responses encrypted reasoning replay | `agent/codex_responses_adapter.py` (`_capture_encrypted_item`, `_replay_reasoning_items`, `_preflight_encrypted`) and `agent/transports/codex.py` (`_reasoning_fields` include) at `403e21026342e4fb5856fee10926213e10b9e678` | `provider::buffered_responses_replays_encrypted_reasoning_across_resume`, `provider::streamed_responses_replays_encrypted_reasoning_across_resume`; `tests/compare_codex_responses.py` and `compare_codex_responses_stream.py` compare replayed input and `include` across a resumed session; Responses request-policy tests in `model/responses.rs`, `cli/tests/codex_responses_policy.rs` | Implemented; generic route plus Codex-backend/issuer provenance, compaction items and message-item id replay (#210); remaining request-policy caveats recorded below |
+| Responses reasoning controls | `agent/transports/codex.py` (`_resolve_reasoning`, `_reasoning_fields`), `agent/reasoning_effort.py` (`clamp_effort`, `codex_supported_efforts`), `hermes_constants.py` (`parse_reasoning_effort`, `resolve_reasoning_config`), `agent/turn_empty_response.py` (thinking-only retry hint) and `agent/codex_responses_adapter.py` (`_ReplayItem` ordering) at `403e21026342e4fb5856fee10926213e10b9e678` | `provider::responses_reasoning_fields_follow_profile_effort`, `provider::{buffered,streamed}_responses_keeps_reasoning_only_turns`, `provider::responses_reasoning_only_turns_fail_after_nudges_are_exhausted`, `provider::{buffered,streamed}_responses_replays_reasoning_after_call_by_output_index`; `tests/compare_codex_responses.py` (`--reasoning-effort`, `--scenario order`, `--scenario thinking-only`) and `compare_codex_responses_stream.py --reasoning-effort`; `cli/tests/provider_request_quirks.rs`, `model/responses.rs` route/reasoning tests | Implemented including profile-declared vocabularies, `reasoning.context`, xAI/profile-reasoning routes and the Codex backend (#210/#231); remaining provider policy caveats below |
 | Anthropic extended thinking | `agent/anthropic_adapter.py` (`_thinking_kwargs`, `_supports_adaptive_thinking`, `_supports_xhigh_effort`, `_accepts_thinking_disable`, `_is_pre_thinking_haiku`, `THINKING_BUDGET`, `ADAPTIVE_EFFORT_MAP`), `agent/transports/anthropic.py` (`normalize_response`), `agent/anthropic_message_convert.py` (`_sanitize_replay_block`, `_replay_ordered_blocks`, `assistant_replay_carrier`) and `agent/chat_completion_helpers.py` (`_call_anthropic` thinking watch) at `403e21026342e4fb5856fee10926213e10b9e678` | `anthropic_thinking::{request_thinking_fields_follow_profile_effort_and_model,buffered_thinking_replays_in_order_across_the_tool_loop_and_resume,streamed_thinking_replays_in_order_across_the_tool_loop_and_resume,thinking_before_text_is_not_visible_output,live_thinking_loop_is_cut}` and `model::anthropic::thinking` unit tests | Loopback only. Gaps: reasoning display, only the interleaved-thinking beta is sent, rejected-signature recovery, summary calls carry no thinking |
 | Buffered generic Responses turns | `agent/transports/codex.py`, `agent/codex_responses_adapter.py` at `403e21026342e4fb5856fee10926213e10b9e678` | `provider::codex_responses_preserves_preamble_and_replays_function_output`; `tests/compare_codex_responses.py` compares input conversion, tool schemas, normalization, and replay against the pinned transport | Implemented in scratch; buffered generic route only; failed, cancelled and other incomplete terminals are typed errors (`provider::responses_classifies_incomplete_and_failed_terminals`); `max_output_tokens` truncation with visible text and no function call continues up to 3 times, replaying each partial as an assistant message and adding the nudge from the second continuation (`provider::{buffered,streamed}_responses_continues_after_max_output_tokens`, `provider::responses_stops_continuing_after_three_attempts`), and content_filter returns the safety-filter reply with a generic provider label (`provider::responses_content_filter_returns_a_policy_reply`); gaps: reasoning-only truncation does not retry with reasoning off and a boosted cap, exhaustion errors instead of keeping the partial, and the refused turn is not dropped from history |
 | Streamed generic Responses turns | `agent/transports/codex.py`, `agent/codex_runtime.py` at `403e21026342e4fb5856fee10926213e10b9e678` | `provider::streamed_codex_responses_*`; `tests/compare_codex_responses_stream.py` compares streamed input, terminal assembly, calls, and text with the pinned transport/assembler | Implemented in scratch; generic SSE slice |
-| Context compaction (trigger, window, summary request, replacement history) | `agent/context_compressor.py` (`_compute_threshold_tokens`, `_find_tail_cut_by_tokens`, `_scan_window_handoffs`, `_build_summary_prompt`, `_summary_placement`, `_sanitize_tool_pairs`), `agent/model_metadata.py` (`estimate_messages_tokens_rough`), `agent/context_compressor_typed_input.py`, `hermes_cli/config_defaults.py` (`compression.*`) at `403e21026342e4fb5856fee10926213e10b9e678` | `crates/runtime/tests/compaction.rs`, `crates/cli/tests/compaction.rs`; `tests/compare_compaction_native.py` compares the Anthropic and Responses summary bodies with `build_anthropic_kwargs` and `_CodexCompletionsAdapter._build_responses_kwargs` over every compacting scenario; `crates/cli/tests/compaction.rs` and `gateway_compaction.rs` loopback tests; `tests/compare_compaction.py` runs the pinned `ContextCompressor` (lean mode) and `hermes compaction plan` over 16 transcripts and compares threshold, tail budget, token estimate, should-compress, window bounds, kept messages with summary placement, and the exact summarizer request (incl. iterative update) | Implemented for the default lean strategy on Chat Completions, Anthropic Messages and Responses (CLI and gateway turns); `legacy` tail mode, pre-summary pruning for tools the port lacks, duplicate-result back-references and archive pointers, input sampling above 160K chars, post-summary snapshot/anchor/recovery sections, timeouts for hygiene passes, micro and native compaction, images, system-prompt and tool-schema overhead in the estimate, the rest of the `auxiliary.compression` provider registry (`openai`, `anthropic`, `openrouter` and any `base_url` route with `api_key`, `key_env` and `api_mode` are ported through `crates/cli/src/auxiliary.rs`; keys and `OPENAI_BASE_URL` resolve through the profile `.env` then the process environment; an unknown provider keeps summaries on the main model), streamed Responses summaries, `prompt_cache_key`, and Responses reasoning controls on the summary call are open |
-| Providers, routing, context, memory, delegation | `agent/`, `providers/`, `plugins/` | Request and event replay, retry limits, cancellation, context and budget boundaries | Planned |
-| Tools, approvals, execution backends | `tools/`, `approval/`, `terminal_backends/` | Catalog and result contracts, admission, capability scope, process cleanup | Planned |
-| Execution backend contract, registry and local backend | `terminal_backends/environment.py` (`BaseEnvironment` spawn/run/background/stdin/cwd/cleanup), `terminal_backends/backends.py` (`_ENV_BUILDERS`, `_REQUIREMENT_CHECKERS`), `terminal_backends/local.py`, `terminal_backends/process_registry*.py` at `403e21026342e4fb5856fee10926213e10b9e678` | `exec::backend::tests::{local_is_the_default,unported_and_unknown_backends_fail_explicitly}`; `exec::registry::tests::{start_poll_and_exit,kill_takes_the_whole_group,wait_times_out_then_sees_exit,output_is_capped_to_the_rolling_tail,scoped_views_share_processes_but_only_see_their_own,dropping_the_registry_kills_running_groups,prunes_oldest_finished_over_the_cap,decoder_holds_split_characters,slices_like_python}`; `config::terminal::tests::{defaults_to_local,reads_the_backend}`; the existing `terminal::*` tool tests pass unchanged | Implemented for the local backend, the backend registry keyed by `terminal.backend` and the background process registry; unported or unknown backends fail explicitly instead of falling back to local. Open: Docker, SSH, Modal, Daytona and Vercel Sandbox backends, requirement checks and unavailable-reason reporting, PTYs, persistent shell snapshots, notifications/checkpoints, and surfacing the reason in `doctor`/startup notices |
-| Gateway, adapters, service APIs, ACP, scheduling | `gateway/`, `tui_gateway/`, `acp_adapter/`, `cron/` | Identity, auth, framing, replay, duplicate delivery, job claims, restart | Planned |
+| Context compaction (trigger, window, summary request, replacement history) | `agent/context_compressor.py` (`_compute_threshold_tokens`, `_find_tail_cut_by_tokens`, `_scan_window_handoffs`, `_build_summary_prompt`, `_summary_placement`, `_sanitize_tool_pairs`), `agent/model_metadata.py` (`estimate_messages_tokens_rough`), `agent/context_compressor_typed_input.py`, `hermes_cli/config_defaults.py` (`compression.*`) at `403e21026342e4fb5856fee10926213e10b9e678` | `crates/runtime/tests/compaction.rs`, `crates/cli/tests/compaction.rs`; `tests/compare_compaction_native.py` compares the Anthropic and Responses summary bodies with `build_anthropic_kwargs` and `_CodexCompletionsAdapter._build_responses_kwargs` over every compacting scenario; `crates/cli/tests/compaction.rs` and `gateway_compaction.rs` loopback tests; `tests/compare_compaction.py` runs the pinned `ContextCompressor` (lean mode) and `hermes compaction plan` over 16 transcripts and compares threshold, tail budget, token estimate, should-compress, window bounds, kept messages with summary placement, and the exact summarizer request (incl. iterative update) | Implemented for the default lean strategy on Chat Completions, Anthropic Messages and Responses (CLI and gateway turns); #207 added specialized stubs for remaining tools, duplicate-result back-references, image stripping/retirement and archive-before-stub pointers. Still open: `legacy` tail mode, input sampling above 160K chars, post-summary snapshot/anchor/recovery sections, hygiene-pass timeouts, micro and native compaction, system-prompt and tool-schema overhead in the estimate, streamed Responses summaries, `prompt_cache_key`, and Responses reasoning controls on the summary call; `auxiliary.compression` routes now include OAuth/pool providers and `key_cmd`/TLS/extra_body (#208/#224) |
+| Providers, routing, context, memory, delegation | `agent/`, `providers/`, `plugins/` | Request and event replay, retry limits, cancellation, context and budget boundaries | Partial: provider catalogs/quirks/request policy/Codex OAuth/prompt-cache lifecycle/aux routing and synchronous delegation are ported; remaining gaps are recorded in the sections below |
+| Tools, approvals, execution backends | `tools/`, `approval/`, `terminal_backends/` | Catalog and result contracts, admission, capability scope, process cleanup | Partial: registry tools incl. execute_code, delegate_task, cronjob_manage, lsp_diagnostics, full session_search, document toolchain, Docker/PTY, MCP client and shell guards are ported; gaps recorded below |
+| Execution backend contract, registry and local backend | `terminal_backends/environment.py` (`BaseEnvironment` spawn/run/background/stdin/cwd/cleanup), `terminal_backends/backends.py` (`_ENV_BUILDERS`, `_REQUIREMENT_CHECKERS`), `terminal_backends/local.py`, `terminal_backends/process_registry*.py` at `403e21026342e4fb5856fee10926213e10b9e678` | `exec::backend::tests::{local_is_the_default,unported_and_unknown_backends_fail_explicitly}`; `exec::registry::tests::{start_poll_and_exit,kill_takes_the_whole_group,wait_times_out_then_sees_exit,output_is_capped_to_the_rolling_tail,scoped_views_share_processes_but_only_see_their_own,dropping_the_registry_kills_running_groups,prunes_oldest_finished_over_the_cap,decoder_holds_split_characters,slices_like_python}`; `config::terminal::tests::{defaults_to_local,reads_the_backend}`; Docker tests in `exec::docker::tests`; PTY tests in `exec::pty` and `cli/tests/terminal.rs` | Implemented for local, Docker (`#203`) and local PTY (`#200`) backends, the registry keyed by `terminal.backend`, and the background process registry; unported or unknown backends fail explicitly. Open: SSH, Modal, Daytona and Vercel Sandbox backends, requirement-check/surfacing in doctor/startup, persistent shell snapshots, notifications/checkpoints |
+| Gateway, adapters, service APIs, ACP, scheduling | `gateway/`, `tui_gateway/`, `acp_adapter/`, `cron/` | Identity, auth, framing, replay, duplicate delivery, job claims, restart | Partial: API sessions/jobs/capabilities/rooms/responses, dashboard auth/API, Discord/Slack/Telegram, cron daemon/ledger/delivery, delivery ledger, MCP client and TUI RPC are merged; ACP and remaining platform/route gaps are listed below |
 | Platform delivery chunking | `gateway/platforms/base_chunking.py` (`chunk_markdown_message`), `gateway/platforms/helpers.py` (`fence_state_after`, `table_row_start`, `table_rollback_point`, `table_header_to_repeat`, `TABLE_SEPARATOR_RE`), `gateway/platforms/base.py` (`truncate_message`, `utf16_len`, `_custom_unit_to_cp`) at `403e21026342e4fb5856fee10926213e10b9e678` | `hermes_gateway::chunking::tests::{short_and_exact_messages_stay_in_one_chunk,pathological_small_limits_terminate_and_keep_every_character,a_fence_reopens_with_its_language_tag,a_split_retreats_before_a_markdown_link,escaped_brackets_are_plain_text,a_table_that_fits_moves_whole,an_oversized_table_repeats_its_header_and_keeps_rows_once,a_split_never_strands_a_header_without_rows,paragraph_mode_respects_the_limit_unless_an_atom_is_oversized,newline_mode_balances_every_chunk,paragraph_boundary_keeps_head_plus_tail,atoms_keep_a_fence_whole,streaming_fences_merge_and_separators_follow_the_boundary,greedy_packing_keeps_blocks_whole}`; the tests port upstream `test_platform_base.py` and `test_platform_base_chunk_tables.py` cases | Implemented for the transport-independent chunker: fences, inline code, links, pipe tables, indicators, UTF-16 measurement, the paragraph-atom and newline-preferred modes, greedy packing, fence balancing and streaming-fence merging. Open: the inbound router, transport adapters, media fetch and the delivery ledger |
-| Plugins, skills, MCP, and catalogs | `plugins/`, `plugin-catalog/`, `skills/`, `optional-mcps/` | Discovery and install, lifecycle, permissions, inventory, compatibility worker | Planned |
-| TUI, dashboard, desktop, and accessibility | `ui-tui/`, `web/`, `apps/` | Interaction flows, keyboard and terminal handling, shared session state | Planned |
-| Packaging, releases, documentation and evals | `scripts/`, `docker/`, `nix/`, `website/`, `evals/` | Target install, upgrade, repair, rollback, distributions and benchmark evidence | Planned |
+| Plugins, skills, MCP, and catalogs | `plugins/`, `plugin-catalog/`, `skills/`, `optional-mcps/` | Discovery and install, lifecycle, permissions, inventory, compatibility worker | Partial: bounded external plugin host, MCP client/transports/OAuth refresh and CLI probe are merged; install/catalogs/in-process plugins remain open |
+| TUI, dashboard, desktop, and accessibility | `ui-tui/`, `web/`, `apps/` | Interaction flows, keyboard and terminal handling, shared session state | Partial: TUI JSON-RPC core, bounded Ratatui TUI and bounded web dashboard APIs/embedded client are merged; desktop and upstream UI parity remain open |
+| Packaging, releases, documentation and evals | `scripts/`, `docker/`, `nix/`, `website/`, `evals/` | Target install, upgrade, repair, rollback, distributions and benchmark evidence | Partial: backup/restore, uninstall safety slice, update verification/apply, verify and security audit are merged; service/installer/packaging/release tooling remain open |
 
 Empty / thinking-only replies (`agent/turn_empty_response.py`) share `model/truncation.rs::EmptyLadder` across chat-completions, Anthropic and Responses: one post-tool nudge, then two thinking-only completion nudges, suffixed onto the tail message for that request only (`thinking_only_nudge::{thinking_only_replies_get_two_request_only_completion_nudges,the_ladder_ends_after_two_nudges_with_the_empty_response_error}`, `provider::{buffered,streamed}_responses_keeps_reasoning_only_turns` and the `model::truncation` ladder unit test). Gaps: paid empty-response retries with backoff, fallback provider, housekeeping reuse, machinery quiet exit, `(empty)` sentinel, reasoning display.
 
@@ -921,9 +927,8 @@ redaction to both sides and are capped at 100,000 bytes.
 `tests/compare_patch_file.py` checks ambiguous and successful literal and
 line-trimmed matches,
 write baselines, invalid JSON, missing files, and output bytes against
-pinned `patch_tool`. Rust also verifies diff redaction. The current scope
-uses literal matching. Lint results and non-UTF-8 files remain open;
-V4A patches are covered in "V4A multi-file patches" below.
+pinned `patch_tool`. Rust also verifies diff redaction. The later patch/lint work (#209/#211) added LSP/real-linter lint results, write tracking and
+document handling; V4A patches are covered in "V4A multi-file patches" below.
 
 ## V4A multi-file patches
 
@@ -1002,9 +1007,7 @@ Deliberate or open differences:
 - Delete of a file above the read limit (16 MiB native, 50 MiB upstream) is legal, as
   upstream: validation accepts it and apply removes it without reading, reporting
   `# Deleted: path`. Move of such a file is still refused.
-- Open: `lsp_diagnostics` and the LSP-dependent lint tiers (LSP-redundancy skip,
-  untrusted-workspace skip, Hermes-managed Node); Python is checked by an external
-  interpreter rather than in process, so a host without Python reports the skip text.
+- #209 later added `lsp_diagnostics` and the LSP-dependent lint tiers (see reconciliation entry). Python is checked by an external interpreter rather than in process, so a host without Python reports the skip text.
   Upstream's shell-linter delta re-lints the file on disk, so a failing `.js`/`.go`/`.rs`
   check reports `Pre-existing ...` only when pre-write content was captured, which
   upstream does for in-process extensions alone (so effectively never for them).
@@ -1062,8 +1065,8 @@ clamping, the output character budget, root and nested directories, and the
 500-entry listing cap. The CLI integration test also checks
 scope failures for traversal, hard links, protected files, state directory
 overlap, and directory symlinks on Unix. Symlink rows show target text without
-following it. Programmatic directory output, extraction, full content redaction,
-missing-file suggestions, read deduplication, large files, and remote backends
+following it. #211 later ported the document/read-tracking toolchain (extraction, clipboard/missing-name
+repair, read deduplication, large-file guidance); see the reconciliation entry. Remote backends
 remain open.
 
 ## Workspace filename search
@@ -1082,8 +1085,8 @@ precedence over the glob, and an offset beyond the file's only result. The compa
 relative paths and ignores discovery ordering within a complete page. Rust
 tests cover continuation pages, cancellation, and excluded subtrees.
 
-Ripgrep ignore rules, exact modification-time ordering, multi-root arguments,
-permission diagnostics, and repeated-search tracking remain open.
+#211 later ported repeated-search warnings and modified-file ordering; see the reconciliation
+entry. Ripgrep ignore rules, multi-root arguments and permission diagnostics remain open.
 
 ## Workspace regex search summaries
 
@@ -1097,8 +1100,7 @@ Five direct comparisons in `tests/compare_read_file.py` cover case-insensitive
 patterns, per-file line counts, glob filters, missing matches, and an offset past
 an explicit file. The comparison normalizes workspace paths and discovery order
 and excludes upstream's completeness note for ignore rules. Rust tests cover
-filtering and count-only results. Multiline patterns, full ignore
-rules, and upstream zero-match guidance remain open.
+filtering and count-only results. #211 later ported multiline patterns and zero-match guidance; full ignore rules remain open.
 
 Content mode returns matching lines with file paths and line numbers. It
 paginates by matching line, applies the workspace redaction passes, and
@@ -1157,9 +1159,9 @@ extracting output.
 
 `tests/compare_read_file.py` compares a complete PEM block with pinned Python.
 Rust tests cover partial pages, an unterminated block, and both matching-line
-and count searches over a PGP block. Inline text on delimiter lines is
-redacted with the rest of the line. PuTTY, age, and base64-encoded PEM formats
-remain open.
+and count searches over a PGP block. Inline text on delimiter lines is redacted with the rest of the line. PuTTY, PGP, age and
+base64-encoded PEM masks were added to `redact/text.rs` in #225 (read-tracking delimiters above
+remain PEM/PGP).
 
 ## Chat model-call budget
 
@@ -1211,8 +1213,8 @@ second turn against the pinned Python handler.
   --upstream /path/to/hermes-upstream --rust-binary /path/to/hermes
 ```
 
-Implicit session ID derivation, tool execution, `/v1/responses`, runs and sessions, profile multiplexing, and
-managed service lifecycle remain open.
+#202/#223/#236 later ported implicit/tool turns, `/v1/responses`, runs, sessions, profile prefix
+and room/job surfaces; profile multiplexing and managed service lifecycle remain open.
 
 The Anthropic differential can launch through these settings with
 `--from-profile` and compares the resulting request to the pinned adapter.
@@ -1247,8 +1249,8 @@ history is discarded, as upstream replaces it from the store. Without the
 header the gateway derives an implicit session ID (see "Gateway implicit
 session IDs") and sends the client history to the model for that turn. Only the current user message and the assistant reply are
 stored: the pinned agent flush stamps `conversation_history` rows as already
-durable and never writes them. `_build_response_conversation_history` governs
-the Responses store, which is a separate route and is not ported here.
+durable and never writes them. `_build_response_conversation_history` governs the Responses store, which #223 later ported on
+the separate `/v1/responses` route.
 
 `tests/compare_gateway_chat.py` runs 26 request shapes through the pinned
 handler with agent execution replaced, and compares status, error body and the
@@ -1696,7 +1698,9 @@ a wrongly typed value (non-text, negative count, non-finite cost, invalid
 `origin_json`) rejects the whole import with an error naming the session and
 column. The `system_prompt` column is imported as stored, so a resumed imported
 session sends its original Python prompt (see Built-in persistent memory). Model
-config, archive/pin flags, activity and compression state remain open.
+config is preserved; #219 later imported activity/compression state plus WAL snapshots and
+protocol sidecars (see reconciliation). Multimodal content, Bedrock issuer stamps and remaining
+columns/sidecars remain open.
 
 Imports also store each message's timestamp, token count, finish reason,
 reasoning, reasoning content, and reasoning details in nullable columns on the
@@ -1789,8 +1793,10 @@ counts, skill counts and non-default config overrides. Evidence:
 `dump_cli::{dump_reports_the_supported_setup_fields_without_secrets,
 show_keys_masks_credentials}` and `dump_cmd` unit tests. Upstream source:
 `hermes_cli/dump.py::run_dump` at the pinned commit. Gateway state comes from the
-fingerprinted pid file, then a port probe. Open gaps: git provenance, Python/openai SDK
-versions, plugin versions/sources and redacted fallback-provider projections.
+fingerprinted pid file, then a port probe. #217 added git provenance, credential-pool key
+detection, shell-only `.env` warnings, gateway process status and discovered plugin
+versions/sources (`dump_cli.rs`); Python/openai SDK versions and redacted fallback-provider
+projections remain open.
 
 ## Shell completion
 
@@ -1817,11 +1823,15 @@ through the registry, and the endpoint host selects the wire mode (xAI is
 Responses; MiniMax's `/anthropic` endpoint is Messages). Evidence:
 `registry::tests::{builtin_profiles_have_unique_names_and_routable_aliases,
 provider_hosts_select_the_upstream_wire_mode}`. Upstream sources:
-`plugins/model-providers/*/__init__.py` at the pinned commit. Open gaps: model
-catalogs and default auxiliary models, provider request quirks (DeepSeek thinking
-extras, LM Studio reasoning options, TokenHub effort), Vertex/Bedrock/Azure
-adapters, OAuth and credential-pool providers, dynamic endpoints (LM Studio,
-TokenHub, Router, Meta), and the model picker/capability tables.
+`plugins/model-providers/*/__init__.py` at the pinned commit. #204 added the
+offline provider catalogs, default auxiliary models, model normalization,
+capability/context-length tables and picker/merge tables (`crates/providers/src/{catalog,catalog_data,aux_models,capabilities,context_lengths,provider_data,model_normalize}.rs`;
+`providers/tests/provider_catalog.rs`). #231 added the DeepSeek/LM Studio/TokenHub
+and profile-declared request quirks and request traces (`provider_request_quirks.rs`).
+Open gaps: live catalog fetches/disk caches, native Vertex/Bedrock/Azure adapters,
+dynamic provider plugin profiles/callbacks, Router disk mirror/background warmer,
+provider-derived runtime base URLs, provider `default_max_tokens`/`fixed_temperature`
+and user `model.default_headers` on auxiliary routes.
 
 ## Profile configuration CLI
 
@@ -1859,13 +1869,15 @@ set_get_and_unset_nested_keys_preserve_comments,
 structured_literals_and_json_output_round_trip, credentials_are_masked_unless_raw,
 environment_settings_route_to_the_profile_env_file,
 bare_model_redirects_and_sections_need_force,
-check_lists_missing_optional_env_and_schema_keys,
-migrate_fills_missing_schema_keys_and_stamps_the_version}`.
-Open gaps: per-version migrations and retired-key removal, managed-scope pins,
-secret references, `${VAR}` expansion, env routing beyond credential-shaped
-names, terminal env bridges, the live-gateway notification, check diagnostics,
-scalar-as-one-item list slots, fresh-file boilerplate on `edit`, and exact
-`show` rendering.
+check_lists_missing_optional_env_and_schema_keys, managed_scope_pins_config_and_env_and_refuses_writes,
+config_set_stores_secret_references_in_env_for_credential_paths,
+terminal_config_set_syncs_and_unset_clears_env_bridge, config_show_matches_upstream_section_order_and_labels}`.
+#224 ported per-version migrations (v12 floor through step 56), retired-key
+removal, managed-scope config/.env pins, secret-reference writes, `${VAR}`
+lookup/expansion, check diagnostics, terminal env bridges, live-gateway
+notifications, scalar-as-one-item list slots, fresh-file edit bootstrap and
+config-show section order. Open gaps: interactive required-key prompts, step 34
+personality-catalog prompt scrub and managed-install service overlays.
 
 ## Profile credentials and environment
 
@@ -1878,9 +1890,12 @@ and never read from `.env`. Non-ASCII is stripped from `*_API_KEY`/`_TOKEN`/`_SE
 values. The process environment is never mutated; no other profile's file is opened. All three
 provider adapters, the Firecrawl settings, the gateway `API_SERVER_*` settings and
 `HERMES_YOLO_MODE` resolve through this one resolver; the ambient Anthropic and OpenAI key host
-scoping is unchanged. `profile show` still never opens `.env`. Open gaps: `${VAR}` interpolation,
-project-directory `.env`, `.op.env`, external secret sources, managed `.env`, and credentials
-stored in `config.yaml`.
+scoping is unchanged. `profile show` still never opens `.env`. #221/#224 added python-dotenv
+`${VAR}`/`${VAR:-default}` interpolation, `.op.env` gap filling, project `.env` fallback/sibling
+isolation and the managed `.env` overlay (`profile_env.rs`,
+`config::credentials::tests::{dotenv_values_interpolate_like_python_dotenv,
+layered_files_follow_upstream_precedence_and_interpolation}`). Open gaps: external secret
+sources/vault backends and credentials stored directly in `config.yaml`.
 
 ## Profile persona prompt
 
@@ -2377,11 +2392,11 @@ payload, and a call an approval or write guard refused (`BLOCKED`, `blocked`,
 no-consent warning. Other tools get the generic stub; one with several
 arguments, or a nested argument, keeps its full result because argument order
 and Python reprs are not preserved. The pinned comparison covers fourteen
-specialized, failed and refused cases. Results of tools the port does not have
-(browser, web, delegate, execute_code, skills, vision, clarify, cronjob),
-duplicate-result back-references, archive pointers and multimodal payloads
-remain open. `crates/runtime/src/compaction/summarize.rs` unit tests cover each
-summarizer.
+specialized, failed and refused cases. #207 added specialized stubs for browser/web/delegate/execute_code/skills/vision/
+clarify/cronjob, duplicate-result back-references, multimodal image stripping and
+byte-exact archive-before-stub pointers (`runtime/src/compaction/{summarize,archive,media}.rs`;
+`runtime/tests/compaction.rs`). `summarize.rs` unit tests cover each summarizer;
+the remaining lean/legacy/micro/native compaction caveats are in the top table row.
 
 ## System prompt rebuild at the compaction boundary
 
@@ -2611,9 +2626,13 @@ to `abandoned` and old delivered/abandoned rows are pruned. Evidence:
 `delivery_ledger::tests::{records_attempts_and_delivers,failures_retry_and_abandon_at_the_cap,
 due_rows_respect_the_retry_time_and_order,interrupted_rows_are_recovered_and_stale_rows_expire}`; `delivery::tests::ledgered_delivery_records_success_and_failure` covers the router recording obligation, attempt and delivered/failed outcomes.
 
-Open gaps: upstream owner-pid and process-start liveness, coordination claims, redelivery
-markers (`Recovered reply`, reconnect and flood), backoff tiers, flood-control retry parsing and
-the redelivery policy on top of the router wiring.
+#216 added owner-pid/process-start liveness, dead-owner claim/adoption sweeps, redelivery
+markers (`Recovered reply`, reconnect and flood), flood retry parsing, reconnect-only/dead-target
+filtering and backoff tiers (`delivery_ledger` and `delivery` tests;
+`gateway/delivery.rs::tests::cron_delivery_records_full_obligations_and_retries_with_backoff`).
+Open gaps: the default router still refuses live platform senders (so non-local delivery is
+recorded as failed unless a sender is injected), cron `delivery_queue.py` handoff, and some
+upstream settlement edge cases.
 
 ## Terminal config
 
@@ -2629,11 +2648,13 @@ Evidence: `terminal::tests::{defaults_to_local,reads_the_backend,reads_timeout_a
 reads_flags_lifetime_and_passthrough,null_or_unknown_flags_keep_their_defaults,
 defaults_agree_with_the_typed_schema}` and `terminal::tests::profile_timeout_sets_the_default_for_calls_without_one`.
 
-Open gaps: `terminal.cwd` is parsed but the local tool keeps the workspace cwd; `home_mode`,
-`lifetime_seconds`, `client_env_passthrough` and `docker_mount_cwd_to_workspace` await Docker,
-SSH and Modal backends; `process_wait_auto_notify` awaits the wait/poll notification path; the
-`TERMINAL_ENV` bridge and the remaining `terminal.*` keys (`temp_dir`, `env_passthrough`,
-`modal_mode`, `degraded_mode`, grace and oneshot waits) remain open.
+#203/#224 added Docker/container settings and the `TERMINAL_ENV` bridge
+(`terminal::tests::reads_docker_settings`, `env_backfills_omitted_keys_but_config_wins`,
+`bridges_config_values_and_reports_docker_image_pin_provenance`). Open gaps: `terminal.cwd`
+parsed but the local tool keeps the workspace cwd; `home_mode`/`lifetime_seconds`/
+`client_env_passthrough` incomplete for non-Docker backends; `process_wait_auto_notify` awaits the
+wait/poll notification path; remaining keys (`temp_dir`, `env_passthrough`, `modal_mode`,
+`degraded_mode`, grace and oneshot waits) remain open.
 
 ## Status command
 
@@ -2672,9 +2693,11 @@ a_failed_snapshot_leaves_no_staging_and_hidden_dirs_are_not_snapshots}` and CLI
 `backup_cli::{quick_snapshot_copies_state_files,labels_collide_into_a_suffix,
 sidecars_and_the_unported_full_backup_fail_with_actionable_text}`.
 
-Open gaps: the full zip backup, restore, `--output` handling, the broader upstream state-file
-list (auth.json, gateway/pairing stores, kanban, projects and response stores), SQLite backup()
-copying instead of a plain file copy, and snapshot restore from the CLI.
+Full ZIP backup/restore, `--output`, manifest validation, atomic rollback and default-name
+pruning are now ported in #237 (see PACKAGING_OPERATIONS_PARITY.md and the backup section below).
+Open gaps remain manifestless upstream zips/common-prefix layouts, memory-provider paths,
+ZIP64/archive memory bounds, cross-process `.backup.lock`, symlinks/empty dirs, mode-bit storage,
+SQLite live-holder coordination/`--keep-host`, and quick-snapshot CLI restore.
 
 ## Session search
 
@@ -2682,25 +2705,20 @@ Upstream: `tools/session_search_tool.py` (`_dispatch`, `_discover`, `_list_recen
 the pinned commit. Rust: `session_search` in `crates/tools/src/session_search.rs`, backed by
 `hermes_sqlite::search_sessions`.
 
-Ported: discovery scans stored message payloads case-insensitively, excludes hidden sources
-(`kanban`, `subagent`, `tool`), demotes `cron` below interactive sessions, filters roles
-(default `user,assistant`), ranks by matches then activity or by newest/oldest, and returns one
-hit per session with a marked snippet and message id (the row id of the store's `sequence`
-key; rewound `active = 0` rows are skipped). Snippets map case-folded matches back to the
-source characters. Browse lists recent sessions through the
-read-only inventory. Read/scroll/search-in-session return an explicit "not ported" error.
-Evidence: `session_search::tests::{finds_sessions_and_marks_the_snippet,
-newest_and_oldest_override_relevance,hidden_sources_are_excluded_and_cron_is_demoted,
-a_missing_database_is_empty_and_a_missing_query_is_rejected,a_sidecar_is_refused,
-searches_the_real_session_schema,snippets_survive_case_folding_that_changes_length}`;
-`hermes_tools::session_search::tests::{discovery_returns_ranked_sessions_with_a_snippet,
-browse_lists_recent_sessions_and_read_is_refused,missing_store_returns_empty_results}` and
-`registry::tests::session_search_is_offered_in_its_toolset`.
-
-Open gaps: FTS5 ranking and the index rebuild status, scroll/read/search-in-session shapes,
-compression-lineage projection, bookends and adaptive hydration, title-match discovery,
-`after`/`before`/`exclude_session_ids`, cross-profile reads, the `@session` link, tool-call
-argument search and upstream snippet redaction.
+#205 completed the five shapes: FTS5-ranked discovery with adaptive/full hydration and
+bookends, scroll around an anchored message id, read (whole/head-tail), search-in-session over
+the compression lineage, and browse; hidden-source exclusion, cron demotion, rewound vs
+compaction-archived visibility, role/date/exclude filters, tool-call argument search and derived
+snippet redaction (read remains verbatim). Evidence: `sqlite/src/session_search.rs` tests
+(`fts_ranking_prefers_denser_matches_and_supports_boolean_prefix_queries`,
+`searches_tool_calls_and_cron_demotion_by_lineage`) and `tools/src/session_search.rs` tests
+(`discovery_returns_ranked_sessions_with_hydration_bookends`,
+`scroll_returns_anchored_window_and_nearest_snap`,
+`search_in_session_is_scoped_to_lineage_and_returns_one_hit_per_message`,
+`discovery_redacts_derived_secrets_but_read_stays_verbatim`,
+`full_detail_hydrates_every_hit_and_filters_compaction_summaries_from_bookends`). Remaining
+caveat: reads are bounded to the selected profile store and sidecars are refused rather than
+mutating the database.
 
 ## Web tools
 
@@ -2780,17 +2798,14 @@ section is read from the profile's `config.yaml`
 (`hermes_config::web::WebConfig`). Tests drive each backend against loopback
 servers (`web/backend_tests.rs`).
 
-Open gaps: DDGS, xAI, OpenAI-native and the Nous Tool Gateway / managed
-Perplexity; the keyless tiers (Tavily/Exa/Parallel/Keenable without a key
-report the missing-key error) and `web.provider_tier` (they need the keyless MCP ring,
-which is not ported); Exa and Parallel are
-spoken to over REST rather than their SDKs, so SDK-specific error wording
-differs (`<Vendor> <kind> failed: HTTP <code>: <body>`); config values for credentials (the selected profile `.env` and process environment are read); managed-scope pins of `allow_private_urls` and `fake_ip_ranges`, netmask-form CIDR entries; the keyless rescue ring and keyless Firecrawl cloud; storing the full text
-of truncated pages (the footer uses upstream's "could not be stored" variant
-because `read_file` cannot reach `cache/web`); `web.extract_char_limit` and
-`web.extract_timeout` config; HTTP `Interrupted` cancellation; the `search`
-subset toolset; `WEB_TOOLS_DEBUG` logs; DNS pinning at connect time (the
-backend, not Rust, fetches pages, so rebinding applies to Firecrawl).
+#220 added DDGS, xAI, OpenAI-native marker, keyless tiers (anonymous Exa/Parallel MCP,
+Firecrawl cloud and Keenable), `web.provider_tier` routing, the keyless rescue ring and the
+managed Nous Tool Gateway / Perplexity (`tools/src/web/{ddgs,xai,keyless,managed}.rs`;
+`web/backend_tests.rs`). Open gaps: Exa/Parallel REST error wording vs SDKs; `web.extract_char_limit`
+and `web.extract_timeout`; storing full text of truncated pages (footer keeps upstream's
+"could not be stored" variant); HTTP `Interrupted` cancellation; the `search` subset toolset;
+`WEB_TOOLS_DEBUG`; DNS pinning at connect time (Rust-fetched pages are not rebinding-pinned);
+netmask-form CIDR entries. Managed-scope pins and keyless tiers are now ported.
 
 
 `security.website_blocklist` (`tools/website_policy.py`, `plugins/web/firecrawl/provider.py`,
@@ -3121,9 +3136,722 @@ prompt_size,refresh_prompts}.rs`, `crates/sqlite/src/prompt_refresh.rs`,
 
 Upstream at `403e21026342e4fb5856fee10926213e10b9e678`; code in `crates/cli/src/{approvals_suggest,approvals_cmd,hooks_cmd,webhook_cmd,mcp_cmd,file_lock}.rs`, `crates/tools/src/redact/text.rs`. Tests: `crates/cli/tests/{approvals_suggest,approvals_test,hooks_cli,webhook_cli,mcp_add_remove}.rs`.
 
-- `approvals suggest` (`hermes_cli/approvals_suggest.py:33-330`): messages filtered by timestamp window, Rust and OpenAI-format `tool_calls` parsed, hardline and unsafe classes excluded, glob derived from the raw command with the redacted-token fallback to the class key (`:213-224`), existing allowlist entries (globs and class keys) skipped, examples redacted with `redact_sensitive_text(force=True)` (`agent/redact.py:1459`), home folding per `approval/detection/home_fold.py:153-180` (native absolute spellings only). Redactor passes ported (`crates/tools/src/redact/text.rs`, `agent/redact.py:1513-1640`): private-key blocks, vendor prefixes, ENV/JSON/CLI-flag assignments, Authorization / secret-header / cookie headers (1576-1580, `redact_headers.py`), Telegram, Zhipu and Discord tokens (1535-1538, 1580), DB URL passwords and DB-URL query passwords, webhook URLs and bare-token userinfo (1419-1442, `redact_db_url.py`), userinfo and force-only network paths, keyword/value connection strings (`redact_connstr.py`), JWTs (1592) and force-only `NAME=user:pass` (1557-1574). Not ported: vault/secret-source registries; the YAML, spaced-config, dotted-config, Python-repr, credential-store, labelled-field and cookie-assignment passes; PGP/PuTTY/base64-PEM keys; control-character-split tokens; Webapp link and phone passes; the strict URL and form-body passes; `file_read`/`code_file`/`secret_file` modes; Telegram escape boundaries; Azure `AccountKey`; `$(secret-reader)`/Helm reference forms. The parser-budget "scan incomplete" class is only covered by the unsafe-class filter.
-- `approvals test` (`hermes_cli/approvals_test.py:36-136`): same verdict order (container skip, hardline, sudo-stdin guard, `approvals.deny`, yolo / `approvals.mode: off` bypass with profile `.env` `HERMES_YOLO_MODE`, allowlist, dangerous), JSON keys, text layout and exit codes 0/2/3. `approvals.deny` globs also match upstream's executable projections only approximately (`approval/detection/deny_projection.py:32-72`: basename fold, quote removal, whitespace collapse per simple command; heredoc masking, nested `eval` payloads and the work cap are not reproduced). The sudo-stdin guard (`approval/detection/sudo_stdin.py:59-80`) walks sudo's option grammar over the detection variants but not upstream's full command-position peeling; the `scan-incomplete-deny` verdict needs upstream's shell scan budget and is not derivable.
+- `approvals suggest` (`hermes_cli/approvals_suggest.py:33-330`): messages filtered by timestamp window, Rust and OpenAI-format `tool_calls` parsed, hardline and unsafe classes excluded, glob derived from the raw command with the redacted-token fallback to the class key (`:213-224`), existing allowlist entries (globs and class keys) skipped, examples redacted with `redact_sensitive_text(force=True)` (`agent/redact.py:1459`), home folding per `approval/detection/home_fold.py:153-180` (native absolute spellings only). Redactor passes ported (`crates/tools/src/redact/text.rs`, `agent/redact.py:1513-1640`): private-key/PGP/PuTTY/base64-PEM blocks, vendor prefixes, ENV/JSON/CLI-flag assignments, YAML/spaced-config/dotted-config/Python-repr/credential-store assignments, Authorization / secret-header / cookie headers, Telegram/Zhipu/Discord tokens, DB URL and query passwords, webhook/bare-token/userinfo credentials, connection strings, JWTs, force-only `NAME=user:pass`, opt-in strict URL and form-body passes (tests `masks_the_remaining_upstream_shapes`, `masks_pgp_putty_partial_and_base64_private_keys`, `masks_python_repr_secret_fields_and_keeps_metadata`, `masks_spaced_config_assignments_and_keeps_source_code`, `strict_url_and_form_body_passes_follow_the_opt_in`, `credential_store_modes_mask_every_line_format_and_keep_aws_helper`). Not ported: vault/secret-source registries; control-character-split tokens; Webapp link and phone passes; `file_read`/`code_file`/`secret_file` mode distinctions; Telegram escape boundaries; Azure `AccountKey`; `$(secret-reader)`/Helm reference forms. Shell scanner ports (#225): quote-aware shell lexing, wrapper/env-split/carrier payloads, literal-heredoc blanking, full sudo-stdin command-position walk, heredoc/eval deny projections and parser-budget `scan-incomplete` verdict (`crates/tools/src/terminal/{shell,guard}.rs`; tests `parser_budget_flags_upstream_unread_scripts`, `sudo_stdin_walk_matches_upstream_command_positions`, `nested_carrier_payloads_are_discovered`, `env_split_projects_literal_argv`, `approvals_test.rs` cases).
+- `approvals test` (`hermes_cli/approvals_test.py:36-136`): same verdict order (container skip, hardline, sudo-stdin guard, `approvals.deny`, yolo / `approvals.mode: off` bypass with profile `.env` `HERMES_YOLO_MODE`, allowlist, dangerous), JSON keys, text layout and exit codes 0/2/3. `approvals.deny` executable projections, heredoc/eval carriers and work bounds are ported (#225; `approvals_test.rs::deny_projections_follow_eval_env_split_quotes_and_data_boundaries`), and the parser-budget `scan-incomplete-deny` verdict is derived (`parser_budget_scan_incomplete_verdicts_follow_upstream`). Remaining drift is limited to the redaction/mode list above and any upstream shell-scanner edge cases not covered by the fixtures.
 - `hooks` (`hermes_cli/hooks.py`, `agent/shell_hooks.py`): list/test/revoke/doctor output text, config parsing (`_parse_hooks`, 50 `VALID_HOOKS`, timeout clamp), `_evaluate_result` (exit 2 block, `fail_closed`, dialect parsing) for the "parsed (Hermes wire shape)" line, `script_is_executable` / `_command_script_path` for `bash /missing/hook.sh` and `~/hook.sh`, mtime drift as the upstream string comparison, outbound webhook targets (`agent/outbound_webhooks.py:111-215`), allowlist writes under a `File::lock` lock file, config-order walk in `doctor`, and the Windows `.sh`/`.bash`/`.py` interpreter mapping (`shell_hooks.py:469-482`, cfg(windows), untested here).
 - `webhook` (`hermes_cli/webhook.py`): subscribe/list/remove/test with upstream validation (name, delivery target, route profile, cron job reference), signature pin kept on update, `enabled: false` kept, masked secret, signed test POST, insertion-ordered store written atomically under `.webhook_subscriptions.lock`. Gap: upstream's compare-and-swap conflict error is replaced by holding the lock across the whole read-modify-write.
 - `mcp add/remove` (`hermes_cli/mcp_config.py:640-767`): suspicious-config validation (`mcp_security.py` byte-identical to the pr186 port), overwrite confirmation, `--env` parsing, header-auth token saved to the profile `.env` as `MCP_<NAME>_API_KEY` with a `${...}` reference in config, confirmation on remove. Gap (no MCP client): the live connect probe, tool discovery and selection, OAuth and `--preset`.
 - `crates/sqlite/src/lib.rs::message_payloads_from_db` opens an explicit `--db` path through `resolve_parent` like `connect`/`connect_existing`: only the parent directory is canonicalized (macOS `/var` symlinks), the final component is still `symlink_metadata`-checked and opened with `SQLITE_OPEN_NOFOLLOW`.
+
+## Reconciliation through `dev/port` at `6acfe13`
+
+This section records the post-#196 merged feature work against pinned upstream
+`403e21026342e4fb5856fee10926213e10b9e678`. Evidence is Rust unit/integration tests and
+loopback fixtures in this repository; upstream Python suites were not run for these entries.
+
+### Prompt-cache lifecycle remainder
+
+Source: `agent/prompt_caching.py`, `agent/prompt_cache_boundary.py`, `agent/prompt_cache_routes.py`,
+`agent/prompt_cache_lifecycle/*`. Rust: `crates/providers/src/prompt_cache.rs`,
+`crates/providers/src/prompt_cache_lifecycle/{clock,economics,edge,replay,routes,tier,warmer}.rs`,
+`crates/config/src/providers.rs`, `crates/providers/src/model/anthropic/cache.rs`.
+
+Ported and tested: machine-paced vs human `auto` tier selection, adaptive 5m -> 1h upgrade,
+provider/route TTL ceilings and learned route behavior (`no-cache`, `write-on-hit`, learned
+lifetimes, marker preference), custom-provider `prompt_caching` capabilities, static system-prefix
+splits and stable-prefix registry, cache clock/tier evidence and economics, edge compaction/offload
+decisions, keep-alive replay caps, and the per-chat warmer state machine. Evidence:
+`prompt_cache::tests::{auto_tier_follows_session_pace,
+route_names_include_configured_and_url_inferred_profiles,
+route_ceiling_prefers_named_override_then_profile_data,
+effective_ttl_clamps_qwen_alibaba_bedrock_and_measured_routes,
+custom_provider_model_capabilities_match_normalized_route_and_exact_model,
+stable_prefix_registry_splits_only_proper_prefixes_with_nonblank_tail}` and
+`prompt_cache_lifecycle::tests::{routes_learn_no_cache_write_on_hit_and_lifetimes,
+route_learned_lifetime_shortens_the_warmer_window, clock_proves_tiers_and_renews_on_reads,
+openai_spec_holds_thirty_minutes_renewed_by_a_read,
+warmer_replays_the_original_request_capped_at_one_token_and_accounts_it,
+warmer_budget_is_three_idle_keep_alives_then_compaction_edge,
+two_real_misses_end_warming_and_a_new_turn_does_not_rearm,
+running_tool_keeps_warming_past_the_idle_budget_bounded_by_one_rewrite}`.
+
+Wiring and gaps: the Anthropic transport applies cache route/ceilings/static boundaries and the
+interactive REPL applies the adaptive tier upgrade; the lifecycle modules are transport-agnostic
+and are not yet driven by a host response-path recorder or timer loop for warmer scheduling/route
+persistence. Built-in Anthropic/Responses cache request behavior is otherwise unchanged.
+
+### Provider catalogs, capabilities and request quirks
+
+Sources: `hermes_cli/models_catalog_static.py`, `hermes_cli/models.py`,
+`hermes_cli/chat_catalog.py`, `hermes_cli/model_search.py`, `agent/auxiliary_client.py`,
+`agent/models_dev.py`, `agent/reasoning_effort.py`, `agent/lmstudio_reasoning.py`,
+`agent/model_metadata.py`, `agent/codex_responses_adapter.py`,
+`agent/provider_route_hooks.py`, `providers/base.py`, `plugins/model-providers/*` at pinned commit.
+Rust: `crates/providers/src/{catalog,catalog_data,aux_models,capabilities,context_lengths,provider_data,model_normalize,request_policy,request_trace,probes}.rs`,
+`crates/config/src/model.rs`, `crates/providers/src/profiles/*`.
+
+- #204: offline canonical provider catalog, groups/aliases, curated model catalogs, fallback lists,
+  picker merge/search/chat catalog, default auxiliary model tables, models.dev mapping, built-in
+  capability patches, OpenRouter-schema capability parsing, reasoning-effort vocabularies/clamps,
+  LM Studio option clamping, context-length family/endpoint/Codex/Bedrock tables and model-name
+  normalization. Evidence: `providers/tests/provider_catalog.rs` (17 tests including
+  `canonical_provider_catalog_matches_upstream_rows_and_profileless_fallbacks`,
+  `curated_catalogs_match_upstream_tables`,
+  `default_auxiliary_models_and_fast_tier_match_upstream`,
+  `context_length_defaults_and_matching_match_upstream`,
+  `endpoint_scoped_codex_and_bedrock_context_tables_match_upstream`).
+- #231: request-time quirks on all three wire adapters: DeepSeek V4 thinking/extra-body and effort
+  clamp, LM Studio `allowed_options` probe cache, Ollama show/thinking probe, TokenHub defaults,
+  OpenAI-compatible/provider profile effort vocabularies, OpenRouter/Nous extras, profile default
+  headers merged with user `default_headers`/`extra_headers`, `max_tokens` parameter routing, and
+  in-memory final-body `RequestTrace` (redaction/opt-in, no disk logging). Evidence:
+  `cli/tests/provider_request_quirks.rs::{deepseek_v4_emits_thinking_and_clamps_effort_on_the_chat_wire,
+  lmstudio_probes_allowed_options_once_and_clamps_the_effort,
+  tokenhub_defaults_to_high_and_omits_effort_when_thinking_is_off,
+  profile_default_headers_merge_with_user_default_headers,
+  custom_profile_declares_the_openai_compat_effort_vocabulary_on_responses}` and
+  `providers/tests/provider_request_quirks.rs`.
+- Gaps: runtime plugin profile callbacks and credential-refresh hooks; live OpenRouter/Nous
+  catalog fetch; Router disk mirror/background warmer (cache is in-memory/seeded); provider-derived
+  runtime base URLs (Kimi `sk-kimi-` -> `api.kimi.com`, cached Z.AI base URLs, Actual macOS CA
+  bundle); native Gemini/Vertex/Bedrock/Azure adapters; provider `default_max_tokens` and
+  `fixed_temperature` application; user `model.default_headers` on auxiliary routes. `ollama_num_ctx`
+  and `model.session_affinity_header` are supported by request-policy/custom-provider code but the
+  model-level config fields are not separately wired.
+
+### Codex OAuth and Responses request policy
+
+Sources: `hermes_cli/auth_codex.py`, `hermes_cli/auth_codex_browser.py`,
+`agent/codex_responses_adapter.py`, `agent/transports/codex.py`. Rust:
+`crates/providers/src/oauth/codex.rs`, `crates/providers/src/model/responses.rs`,
+`crates/providers/src/model/responses/{route,reasoning}.rs`.
+
+Ported: device-code login, fixed loopback callback (`localhost:1455/auth/callback`) PKCE login,
+single-use refresh grant stored in the credential pool, endpoint route classification
+(OpenAI API/xAI/Codex backend), issuer identity and wire model stamping, foreign issuer/model
+encrypted-reasoning drop, compaction items and message-item id replay, `prompt_cache_key`, native
+compaction/profile-reasoning quirks, `reasoning.context`-family handling, xAI/profile-reasoning
+routes, and the `invalid_encrypted_content` / token-expiry reasoning-strip retry ladder. Evidence:
+`cli/tests/codex_oauth.rs::codex_device_login_refreshes_and_serves_chat`;
+`cli/tests/codex_responses_policy.rs::{same_endpoint_model_switch_drops_foreign_reasoning,
+invalid_encrypted_content_400_strips_reasoning_and_retries_once,
+token_expired_401_with_cached_reasoning_strips_and_retries}`; Responses unit tests
+`message_item_ids_replay_per_endpoint_and_drop_when_linked_to_reasoning`,
+`reasoning_replay_requires_matching_issuer_and_model_but_keeps_legacy_items`,
+`compaction_items_are_recorded_but_not_replayed_without_native_compaction`,
+`xai_and_profile_reasoning_routes_shape_fields`, `first_encrypted_rung_only_strips_unverified_but_sent_items`.
+
+Gaps: the remaining request-policy caveats in the previous section (runtime plugin callbacks,
+live catalogs, Router mirror/warmer, provider-derived URLs, native Gemini/Vertex/Bedrock/Azure
+adapters, default_max_tokens/fixed_temperature, aux user headers). Browser login opens the local
+callback server only; interactive browser launch behavior is not exercised in CI.
+
+### Auxiliary provider registry, key_cmd, TLS and extra_body
+
+Sources: `agent/auxiliary_client.py`, `agent/command_token_source.py`,
+`agent/auxiliary_task_config.py`, `hermes_cli/plugins_aux_tasks.py`,
+`hermes_cli/config_providers.py`. Rust:
+`crates/config/src/{auxiliary_task,providers}.rs`,
+`crates/providers/src/{auxiliary,key_cmd,tls,custom}.rs`, callers in CLI/cron/gateway/background
+review.
+
+Ported: auxiliary route resolution for named built-in/OAuth/pool providers, custom providers with
+`key_cmd` (15 s mint timeout, TTL cache, 15-min fallback, redacted errors), `extra_body`,
+`ssl_ca_cert`/`ssl_verify`, `session_affinity_header`, per-model `prompt_caching`/`context_length`,
+plugin auxiliary task defaults with `inherit_from` base-task inheritance gated by
+`llm.allow_task_override`, and compression/background-review wiring for key_cmd/pool/affinity.
+Evidence: `config/src/providers.rs::tests::reads_extra_body_tls_and_session_affinity_header`,
+`providers/src/custom.rs::tests::route_carries_key_cmd_extra_body_tls_and_session_affinity`,
+`providers/src/auxiliary.rs::tests::resolves_named_custom_with_extra_body_tls_and_affinity_metadata`,
+`cli/tests/custom_provider.rs::{key_cmd_mints_the_bearer_and_beats_a_static_key,
+custom_entry_extra_body_merges_into_request_bodies,
+session_affinity_header_carries_the_conversation_id,
+compression_route_can_name_a_custom_provider}`,
+`cli/tests/compaction.rs::{auxiliary_compression_provider_leases_its_credential_pool,
+auxiliary_compression_provider_reads_oauth_auth_state,
+auxiliary_named_custom_provider_runs_key_cmd}`.
+
+Gaps: auxiliary callers exist only for compression and background review; other upstream
+auxiliary tasks and live plugin-registered tasks remain open. Local TLS tests cover config parsing
+and client construction; live custom CA endpoints are not part of CI.
+
+### Docker backend and local PTY
+
+Sources: `terminal_backends/docker.py`, `terminal_backends/process_registry.py`,
+`terminal_backends/pty_query_responder.py`. Rust: `crates/exec/src/docker.rs`,
+`crates/exec/src/pty.rs`, `crates/exec/src/registry.rs`, `crates/config/src/terminal.rs`,
+`crates/tools/src/terminal.rs`.
+
+- Docker: hardened lazy long-lived container (`--cap-drop ALL`, no-new-privileges, tmpfs/resource
+  limits), workspace/sandbox mounts, env forwarding/name-only filtering, network air-gap
+  contradiction refusal, host-user/snap-compat/s6 image modes, reuse/restart/cleanup/orphan reaper,
+  Docker/Podman runtime lookup and actionable unavailable errors. Evidence:
+  `exec/src/docker.rs::tests::{finds_override_docker_over_podman_and_runtime_names,
+  requirement_and_unavailable_errors_are_actionable,
+  starts_hardened_container_with_mounts_env_network_and_workspace_mapping,
+  network_contradiction_fails_closed_and_duplicate_none_is_emitted_once,
+  security_modes_cover_host_user_snap_compat_and_s6_images,
+  timeout_kills_command_and_returns_124, background_spawn_signal_kills_the_process_group,
+  cleanup_honors_persist_mode_and_force_remove,
+  reuse_restarts_exited_container_and_enforces_image_and_network_guards,
+  container_gone_is_recreated_and_retried_once}` and terminal Docker config tests. Tests use fake
+  Docker scripts, not a live daemon.
+- PTY: POSIX pseudo-terminal session leader at 30x120, async master reader, stdin/resize, terminal
+  query responder, PTY disable note for token-login commands and `process_manage` integration.
+  Evidence: `exec/src/pty.rs::tests` and `cli/tests/terminal.rs::{pty_background_allocates_a_real_terminal_without_a_fallback_note,
+  pty_is_disabled_with_upstream_note_for_token_login_commands}`.
+- Gaps: SSH, Modal, Daytona and Vercel Sandbox backends; non-Unix PTY; persistent shell snapshots;
+  spill files; wait notifications/watch patterns/heartbeat/`persist_on_release` and
+  `processes.json` restart recovery.
+
+### LSP diagnostics and lint tiers
+
+Source: `agent/lsp/*`, `tools/lsp_diagnostics` and lint integration in `tools/write_file`/`patch`.
+Rust: `crates/tools/src/lsp/{client,protocol,reporter,servers,service,workspace,managed_node}.rs`,
+`crates/tools/src/lsp_diagnostics.rs`, `crates/tools/src/lint.rs`, `write_file.rs`, `patch.rs`,
+`registry.rs`.
+
+Ported: stdio LSP JSON-RPC framing, server registry and config-declared custom servers, workspace
+root/trust/operator-root resolution, managed Node env, push/pull diagnostics formatting and
+truncation, line-shift baseline filtering, `lsp_diagnostics` tool schema/invocation, and LSP
+diagnostics carried in `write_file`/`patch` lint results. Evidence: `lsp/tests.rs` (14 tests
+including `protocol_encodes_and_reads_content_length_frames`,
+`client_gets_push_and_pull_diagnostics_over_stdio`,
+`service_returns_formatted_diagnostics_and_skips_unsafe_workspaces,
+silent_server_times_out_within_the_bounded_budget,
+diagnostics_for_edit_filters_the_pre_edit_baseline,
+lsp_diagnostics_tool_is_registered_and_returns_a_report,
+write_file_and_patch_carry_lsp_diagnostics`) against `tests/fake_lsp_server.py`.
+Gaps: managed Node install strategy tiers beyond the bounded env path; live servers are not
+available in CI (fake server only).
+
+### Document toolchain
+
+Source: `tools/read_extract.py`, `tools/file_operations.py`, `tools/file_read_tracking.py`,
+`tools/redact.py`, `tools/write_file.py`, `tools/search_files.py`. Rust:
+`crates/tools/src/documents.rs`, `read_file.rs`, `search_files.rs`, `write_file.rs`, `patch.rs`,
+`redact/text.rs`, `workspace.rs`, `workspace/read_state.rs`.
+
+Ported: Jupyter/DOCX/XLSX/SQLite extraction, binary/document detection, secret-file and image
+placeholder handling, read tracking (dedupe, stale-write protection, missing-name repair/creation
+invalidation), rewrite hints, FIFO/Windows namespace path refusals, multiline/zero-match search
+hints, completeness warnings and repeated-search blocking/reset. Evidence:
+`tools/tests/document_toolchain.rs` (15 tests including `extract_document_bytes_refuses_unsupported_types_and_bad_sqlite,
+redacts_file_read_content_and_secret_bearing_files,
+not_found_cache_is_defeated_by_creation_and_writes,
+missing_names_are_repaired_or_suggested,
+rewrite_hint_flags_large_near_identical_overwrites,
+search_supports_multiline_patterns_zero_match_hints_and_completeness,
+repeated_searches_warn_then_block_and_other_tools_reset,
+fifo_reads_return_a_note_without_opening_the_entry,
+nt_namespace_paths_are_rejected_raw)`.
+Gaps: PDF, legacy Office, ODF, RTF and EPUB anydoc conversion (`.pdf` falls through to raw read);
+remaining backend-specific file behavior and broader upstream path normalization.
+
+### Session search completion
+
+See the updated "Session search" section above and `session_search` in TODO. #205 implemented
+FTS5 ranking, adaptive/full hydration with bookends, scroll, read, lineage-scoped
+search-in-session, browse, tool-call argument search, compaction-lineage visibility and derived
+snippet redaction; evidence is in `crates/sqlite/src/session_search.rs` and
+`crates/tools/src/session_search.rs` unit tests. Reads stay profile-local and sidecars are refused.
+
+### Interactive slash-command remainder
+
+Source: `hermes_cli/commands.py`, `hermes_cli/partial_compress.py`,
+`agent/conversation_compression_manual.py`, `agent/context_breakdown.py`,
+`hermes_cli/proxy_cli.py`, `hermes_cli/session_export.py`. Rust:
+`crates/cli/src/{interactive,context_cmd,egress,manual_compress,save_transcript}.rs`,
+`crates/providers/src/model.rs`, `crates/sqlite/src/lib.rs`, `crates/runtime/src/compaction.rs`.
+
+Ported: `/model --reasoning`, `--refresh`, `--runtime`, built-in `--provider` names and custom/
+built-in picker; `/status` Docker egress section; expanded `/context all` costs;
+`/save` full metadata + `redact`; numeric resume picker; `/compress here|focus|--preview` with
+manual history splitting and `/undo` refusal across compaction boundaries. Evidence:
+`cli/tests/slash_remainder.rs::{model_reasoning_applies_during_global_and_once_and_restores,
+model_picker_selects_a_custom_provider_and_builtin_provider_names_route,
+model_runtime_option_and_refresh, model_runtime_enable_checks_codex_binary_and_persists,
+status_reports_egress_section_only_when_enabled_or_set_up,
+context_all_lists_skill_and_toolset_costs,
+save_writes_full_metadata_and_force_redacts_every_field,
+resume_picker_lists_sessions_and_bare_number_switches,
+compress_here_and_preview_preserve_the_tail_without_model_on_preview,
+compress_focus_and_preview_report_the_topic}`.
+
+Gaps: `/model` picker/provider discovery remains bounded to the port's registry/model catalog;
+no live model catalog; egress section reads local proxy config/TCP status rather than managing
+proxy services.
+
+### System prompt rebuild and tool-array pinning
+
+Sources: `agent/prompt_builder.py`, `agent/prompt_refresh.py`,
+`persistence/sqlite/_prompt_refresh.py`, `agent/conversation_loop.py`. Rust:
+`crates/gateway/src/session_prompt.rs`, `crates/sqlite/src/tool_pin.rs`,
+`crates/sqlite/src/prompt_refresh.rs`, `crates/tools/src/dispatcher.rs`.
+
+Ported: reuse stored prompt when runtime identity (model/provider/session/cwd) and pending refresh
+epoch match; rebuild on identity drift, operator refresh epoch and compaction boundaries; persist
+the rebuilt prompt and clear/record the epoch; pin and restore the session `tools[]` array across
+resume/new turns and recompute on schema drift. Evidence: `cli/tests/refresh_prompts.rs` (including
+`a_refresh_rebuilds_the_prompt_once_keeps_history_and_pins_tools`,
+`provider_drift_rebuilds_a_prompt_with_its_provider_trailer,
+a_resumed_session_restores_pinned_tool_bytes_and_new_sessions_get_current_schemas,
+warm_refresh_epoch_rebuilds_once_and_keeps_pinned_tools,
+sessions_refresh_expands_unique_prefix_and_resolves_compression_tip) and
+`sqlite/tests/prompt_refresh.rs`. Gaps: seeded-prompt retention path and drift log line noted in
+the compaction section.
+
+### Config gaps and layered environment
+
+See updated "Profile configuration CLI" and "Profile credentials and environment" sections.
+#224 added per-version migrations through step 56, managed-scope config/.env pins, secret
+references, scalar list slots, check diagnostics, terminal env bridges, live-gateway notification
+and show ordering (`cli/tests/config_cli.rs` migration/managed/secret/env-bridge tests;
+`config/src/{managed,secret_refs}.rs` unit tests). #221 added `${VAR}`/`${VAR:-default}`
+interpolation, `.op.env` layering, project `.env` fallback, spawn-credential precedence and
+remaining env readers (`cli/tests/profile_env.rs`; `config/src/credentials.rs` unit tests).
+Gaps: interactive required-key prompts, step 34 personality-catalog prompt scrub,
+external/vault secret sources and managed-install service overlays.
+
+### Imported WAL snapshots, protocol sidecars and session columns
+
+Sources: `hermes_state.py`, `persistence/sqlite/*`, `agent/anthropic_message_convert.py`,
+`agent/codex_responses_adapter.py`. Rust: `crates/sqlite/src/lib.rs`,
+`crates/providers/src/model/{reasoning_replay,responses,anthropic}.rs`.
+
+Ported: read-only WAL-mode snapshot import through immutable copy/transaction, protocol
+`anthropic_content_blocks` and `codex_message_items` sidecar parsing, preservation of block/array
+order and content through reasoning replay on resumed sessions, and session activity/compression
+columns. Evidence: `sqlite/tests/session_import.rs` and
+`cli/tests/import_reasoning_replay.rs::{anthropic_ordered_sidecar_replays_stored_block_order,
+responses_replays_imported_codex_message_items_sidecar,
+responses_replays_imported_encrypted_reasoning_items,
+anthropic_kimi_route_replays_stored_thinking_blocks_as_is,
+anthropic_deepseek_route_drops_signed_blocks_and_pads_with_reasoning,
+anthropic_third_party_relay_strips_thinking,
+chat_completions_pads_must_echo_routes}`. Gaps: multimodal content import, Bedrock issuer stamps,
+remaining columns/sidecars and profile/config migration.
+
+### Remaining web backends
+
+See updated "Web tools" section. #220 ported DDGS, xAI Web Search, OpenAI-native marker, keyless
+tiers/ring and managed Nous Tool Gateway (`tools/src/web/{ddgs,xai,keyless,managed}.rs`;
+`web/backend_tests.rs` including `ddgs_search_posts_the_form_and_normalizes_results,
+xai_search_posts_the_responses_payload_and_parses_json,
+provider_tier_routes_exa_free_to_the_keyless_mcp_and_paid_requires_a_key,
+keyless_ring_fails_over_on_rate_limits_and_annotates_served_by,
+keyed_backend_failure_gets_a_one_shot_keyless_rescue,
+managed_nous_routes_perplexity_search_and_firecrawl_extract)`.
+Gaps remain `web.extract_char_limit`/`extract_timeout`, search subset toolset, HTTP interruption,
+`WEB_TOOLS_DEBUG`, DNS pinning/rebinding protection, SDK-exact Exa/Parallel error wording and
+netmask CIDR entries.
+
+### Delivery ledger liveness, claims and redelivery (and cron delivery)
+
+See updated "Delivery ledger store" section. #216 added owner liveness, dead-owner claim/adoption
+sweeps, redelivery markers, flood/backoff policy, reconnect-only and dead-target filtering and
+runtime sweeps (`sqlite/src/delivery_ledger.rs` tests
+`crash_left_reply_is_unowned_attempting_and_idempotent`,
+`recoverable_sweep_claims_dead_owner_rows`,
+`recoverable_sweep_abandons_exhausted_and_filters_targets`,
+`runtime_sweep_claims_due_unchanged_rows_of_this_owner`; `gateway/src/delivery.rs` tests
+`send_path_degraded`/retry/dead-target and
+`cron_delivery_records_full_obligations_and_retries_with_backoff`).
+#230 wired cron obligations through `DeliveryRouter::deliver_cron` and settled delivery outcomes
+on executions/jobs; see the cron section below. Gaps: default standalone daemon has no live
+platform sender (records refusal/failure in the ledger), delivery_queue handoff and some upstream
+settlement edge cases remain.
+
+### Cron scheduler daemon, execution ledger, delivery and `cronjob_manage`
+
+Sources: `cron/scheduler*.py`, `cron/jobs.py`, `cron/executions.py`, `cron/missed_runs.py`,
+`cron/quota_hold.py`, `cron/unreachable_retry.py`, `cron/delivery_queue.py`,
+`cron/delivery_outcome.py`, `gateway/delivery.py`, `gateway/delivery_ledger.py`,
+`tools/cronjob_tools.py`. Rust: `crates/cli/src/{cron_scheduler,cron_script,cron_run}.rs`,
+`crates/sqlite/src/cron_executions.rs`, `crates/gateway/src/delivery.rs`,
+`crates/tools/src/cronjob_manage.rs`, `crates/config/src/model.rs`, `crates/cli/src/main.rs`.
+
+Ported:
+- `hermes cron daemon`: explicit opt-in flags, finite `--max-iterations`, per-profile daemon lock,
+  fake clock via `--now`, durable `cron/executions.db` ledger (claimed/running/completed/failed/
+  cancelled/missed/unknown, terminal immutability, 1000-row retention, missed booking, stale
+  claim/execution fencing), missed/grace/catch-up/collapsed booking, prompt/script/`no_agent`
+  jobs, attached skills, toolsets with interactive tools removed, redacted script output and
+  credential-env stripping, delivery through the gateway ledger with retries/backoff/outcomes,
+  quota-hold and unreachable ladders, live cancel/script process-group kill, SIGINT/SIGTERM and
+  ESTOP/lifecycle guards, bounded single-threaded passes. Evidence:
+  `cli/tests/cron_daemon.rs::{daemon_requires_explicit_opt_in_and_finite_bounds,
+  bounded_fake_clock_loop_runs_due_job_once_and_records_execution_ledger,
+  missed_policy_books_missed_rows_and_collapses_catch_up,
+  no_agent_scripts_succeed_silence_and_fail,
+  agent_jobs_load_skills_scripts_and_toolsets,
+  runtime_lifecycle_guard_blocks_scripts_and_pauses_job,
+  quota_hold_parks_interval_job_past_provider_window,
+  unreachable_failure_uses_bounded_retry_ladder_without_spending_repeat_budget,
+  outbound_delivery_refusals_are_recorded_in_gateway_ledger,
+  stale_claims_and_stale_execution_rows_are_fenced,
+  daemon_lock_prevents_a_second_scheduler_process,
+  cron_cancel_stops_a_running_script_and_books_cancelled}` and module unit tests in
+  `cron_scheduler.rs`, `cron_script.rs`, `cron_executions.rs`, `gateway/src/delivery.rs`.
+- `cronjob_manage`: schema/actions create/list/update/pause/resume/remove/run/cancel, validation,
+  prompt scan, jobs lock/atomic writes, skills/script/no_agent/monitor/context_from/delivery fields
+  and session-context environment variables. Evidence: `tools/tests/cronjob_manage.rs` (12 tests).
+- Gaps (also in `docs/cron-scheduler.md`): no live platform adapter sender for standalone daemon;
+  delivery retry success does not retroactively rewrite earlier execution/job outcomes; upstream
+  `delivery_queue.py` handoff/tombstones/wait timeout and `delivery_outcome.py` write-back;
+  `deliver=inbox`/bot-chat/all/home-channel/media/mirror; text-based quota/unreachable
+  classification; sparse quota recovery; monitor/context_from archive/model/reasoning pins refused;
+  skill bundles/slash injection/usage bumps; MCP toolset merge; script managed-store bootstrap/
+  env overlay/full lifecycle script walk; execution handoff adoption/canonical receipts/heartbeat/
+  retention-by-finished_at; parallel workers, detached/restart-safe worker, gateway ticker/
+  heartbeat/status file/logging; `cron run`/`tick` remain prompt-only.
+
+### MCP client core, remote transports, OAuth refresh and CLI probe
+
+Sources: `tools/mcp/*`, `hermes_cli/mcp_config.py`, `hermes_cli/subcommands/mcp.py`. Rust:
+`crates/tools/src/mcp/{client,transport,oauth,config,content,schema,registry}.rs`,
+`crates/tools/src/dispatcher.rs`, `crates/cli/src/{mcp_cmd,mcp_security,main}.rs`.
+
+Ported: stdio JSON-RPC client with bounded frames/timeouts/child reaping, Streamable HTTP and
+legacy HTTP+SSE transports with protocol version/`Mcp-Session-Id`, pagination and tool call
+rendering, config `${VAR}`/context interpolation, enable/disabled precedence, timeouts, include/
+exclude filters, schema normalization/annotation stripping/injection scanning, builtin name and
+cross-server collision handling, trust-tier approval and `Tools` attachment, safe child env,
+OAuth token storage/refresh (`mcp-tokens/*.json` 0600) with expiry/retry-401, TLS client certs,
+proxy/NO_PROXY and strict redirect header blocking, reconnect/retry controls, and CLI
+`mcp add|test|configure` live probes with tool selection and failure confirmation. Evidence:
+`tools/tests/mcp_client.rs` (13 tests), `tools/tests/mcp_http.rs` (9 tests including
+`streamable_http_json_sse_pagination_session_and_tool_call,
+legacy_sse_transport_lists_and_calls_tools,
+streamable_http_falls_back_to_sse_on_initial_400_family_rejection,
+oauth_token_store_refreshes_expired_tokens_and_retries_401,
+tls_client_cert_and_strict_redirect_and_proxy_validation`,
+`tools/src/mcp/tests.rs` (23 config/schema/content tests), and
+`cli/tests/mcp_add_remove.rs::{add_live_probe_selects_tools_and_cancel_does_not_save,
+add_probe_failure_saves_disabled_only_after_confirmation,
+add_rejects_invalid_remote_entries_before_probing,
+test_and_configure_use_live_probe_and_exit_codes}`.
+Gaps: interactive browser/device OAuth login, PKCE callback listener, dynamic client registration
+and issuer binding; sampling/elicitation; resources/prompts/utility tools; schema caching;
+long-lived background multi-server supervision; `mcp catalog|install|picker|login|reauth` and
+`--preset`; CLI OAuth token cleanup on remove; live OAuth/gateway integration beyond stored-token
+refresh.
+
+### Bounded plugin host and external Python worker
+
+See `crates/tools/src/plugins/GAPS.md` for the authoritative contract. Source: `hermes_cli/plugins*.py`,
+`plugin_host*.py`, plugin manifest/capability/event modules. Rust:
+`crates/tools/src/plugins/{host,manifest,worker,worker_entry.py,mod,tests}.rs`,
+`crates/tools/src/dispatcher.rs`, `crates/cli/src/main.rs`.
+
+Ported: profile plugin discovery (`plugin.yaml`/`plugin.yml`/`plugin.json`, category level,
+aliases), manifest validation/warnings, `plugins.enabled`/`disabled` selection, advisory
+`requires_plugins` ordering, `plugins.isolation: host`-only external Python worker with launcher
+prefix, bounded newline JSON protocol v1 `hello`/timeouts/cancel/restart budget, fail-closed child
+env with manifest-declared secrets from profile `.env`, PluginContext bridge for
+tools/hooks/unload/metadata and signature-adapted/async callbacks, tool registration policy
+(provider-safe names, builtin reservation/override capability/allowlist/collision/effect/trust/
+approval), `PluginTool` attach to `Tools`, and fail-closed `pre_tool_call` observer hook dispatch.
+Evidence: `tools/tests/plugins_host.rs` (14 tests including
+`sample_plugin_loads_registers_hooks_and_dispatches_through_tools,
+plugin_tool_allowlist_override_capability_and_trust_policy,
+worker_env_is_fail_closed_and_receives_only_declared_credentials,
+worker_handshake_rejects_wrong_protocol_and_times_out,
+worker_load_timeout_terminates_stalled_worker,
+worker_tool_timeout_terminates_stalled_worker_and_bounds_restarts,
+worker_crash_restarts_and_reloads_plugins,
+hook_failures_are_isolated_and_pre_tool_call_fails_closed,
+plugins_load_in_dependency_order_and_bad_manifests_are_isolated,
+workspace_and_config_are_never_exposed_through_worker_env)`.
+
+Gaps (crates/tools/src/plugins/GAPS.md): no in-process Python plugins (`in_process` does not
+execute Python); no entry-point/project plugin discovery; no nested `ctx.dispatch_tool`,
+host-owned LLM/state/event facades/provider object proxies/class adaptation/`spawn_task`; missing
+PluginContext registration surfaces (skills, slash/CLI commands, middleware, prompt sections,
+session env, redaction, locales, event bus, aux tasks, provider registrars, dashboard APIs,
+`call_mcp`, message injection, cards/approval transports); turn-loop hook calls not integrated
+beyond plugin tools; no dependency install/package manager/install-update-catalog-doctor CLI,
+provenance/capability consent/managed overlay; runtime version/python dependency gates not
+enforced; no OS sandbox/process-group termination; timeout disable semantics fall back to bounded
+defaults; CLI presentation unchanged; result normalization bounded only.
+
+### TUI JSON-RPC gateway core and Ratatui TUI
+
+Authoritative gap lists: `crates/rpc/GAPS.md`, `crates/tui/GAPS.md`. Sources: `tui_gateway/`,
+`ui-tui/`. Rust: `crates/rpc/src/*` and `crates/tui/src/*`.
+
+- `hermes-rpc` (#226): JSON-RPC 2.0 envelopes/error codes/unknown-method copy, contract key
+  validation (`4000` version skew), stdio + loopback/WebSocket transports, `gateway.ready`,
+  heartbeat/ping, bounded outbound mailbox/frame sizes, per-session monotonic `seq` and bounded
+  replay ring matching upstream limits, implemented methods (ping/gateway.capabilities/
+  client.capabilities/session.create/list/resume/status/interrupt/steer/close/delete/
+  active_list/events.since/events.stats/prompt.submit), chat event frames, and
+  `ProfileBackend` driving the runtime turn loop/SQLite/provider/tools. Evidence:
+  `crates/rpc/tests/gateway.rs` (5 integration suites including
+  `stdio_framing_handshake_ping_notifications_and_errors,
+  websocket_loopback_handshake_ping_and_notifications,
+  websocket_chat_streams_runtime_fixture_and_replays_events,
+  websocket_chat_stop_steer_busy_and_idempotency,
+  direct_dispatch_errors_and_fixture_turn_replay)`.
+  Gaps: one profile per server (`profile` accepted not routed), no auth/tickets/subprotocol/
+  server→client requests (approval/clarify/sudo fail closed through unattended decisions; TUI
+  prompt cards only exercised by fake gateway), session.create seed/branching rejected and extras
+  ignored, session.list/resume snapshot simplifications, busy prompt.submit 4009, tool event
+  payloads limited to call id/name, session.delete SQLite-only, bounded session.status, simplified
+  prompt identity, empty skin/change_events false; ~131 upstream methods unported (listed in
+  GAPS.md).
+- `hermes-tui` (#229): attach via ws URL/`HERMES_TUI_GATEWAY_URL`, stdio command/stdio,
+  `--profile-root` in-process server; transcript/streaming/tool rows, multi-line composer,
+  slash palette and local sessions/new/clear/resume/status/stop, busy local queue, server-request
+  prompt cards with responses/cancel, bounded reconnect/resume recovery/replay. Evidence:
+  `crates/tui/tests/app_tests.rs` (13 state-machine/TestBackend tests) and
+  `crates/tui/tests/loopback.rs` (5 loopback/stdio/ws/request/reconnect tests).
+  Gaps: no Ink reconciler/mouse/paste/hyperlinks/selection/clipboard, theming/skin/i18n,
+  markdown/ANSI/syntax/images/attachments, full slash catalog/completions, model picker,
+  subagent roster/todo/activity/status widgets, queue editing, shell/slash fallthrough RPCs,
+  session picker extras, prompt/vault extras, shared gateway owner/tickets/respawn, and single
+  focused-session simplifications (full list in crates/tui/GAPS.md).
+
+### Gateway API sessions/jobs/capabilities/rooms and Responses routes
+
+Sources: `gateway/platforms/api_server.py`, `api_server_openai_routes.py`,
+`api_server_room_grants.py`, `api_server_response_store.py`; `hermes_cli/dashboard_auth/*`.
+Rust: `crates/gateway/src/api_server/{mod,sessions,cron_api,rooms,responses,approval,runs}.rs`,
+`crates/sqlite/src/{session_resources,hosted_rooms,response_store,run_idempotency}.rs`,
+`crates/tools/src/cronjob_manage.rs`.
+
+Ported:
+- #236: `/v1/capabilities`, `/api/sessions` create/list/get/patch/delete/messages/fork/chat/
+  chat-stream/model-lock with session-resource store, deleted-id fence/tombstone, title rules,
+  model-lock persistence and sync/SSE chat; `/api/jobs` CRUD/pause/resume/run and `/api/cron/fire`
+  Chronos asymmetric-JWT webhook with ESTOP/dedupe; `/v1/room-members/*` invitations, capabilities,
+  refresh, revoke, run-close with HMAC-signed scoped grants, shared-state reservations/revocation
+  and scoped run dispatch; `/p/<profile>/` prefix handling. Evidence:
+  `crates/gateway/src/api_server/surface_tests.rs` (11 tests including
+  `capabilities_requires_auth_and_advertises_surface,
+  sessions_crud_messages_fork_and_deleted_id_fence,
+  profile_prefix_serves_owning_profile_and_rejects_foreign_prefix,
+  cron_jobs_crud_validation_and_auth,
+  cron_fire_authenticates_by_own_token_and_fails_closed,
+  cron_fire_verifies_jwt_dedupes_fire_at_and_honours_estop,
+  room_grants_invite_capabilities_refresh_revoke_and_fail_closed,
+  room_dispatch_requires_grant_and_is_scoped_on_runs,
+  room_dispatch_grants_run_scope_status_and_close,
+  session_chat_model_lock_and_idempotency_replay,
+  session_chat_stream_emits_ordered_events_and_done)`.
+- #223: `/v1/responses` buffered/SSE, `GET`/`DELETE /v1/responses/{id}`, durable
+  `response_store.db` LRU snapshots/conversation pointers/keyed idempotency,
+  `previous_response_id` chaining/inherited instructions, streamed approval registry wiring and
+  `/p/<profile>/` prefix. Evidence: `cli/tests/gateway_responses.rs` (6 tests).
+- #202: durable run event log/replay after restart, retention/ack horizons, `resolve_all` alias,
+  shared cap across runs/chat/Responses and room-grant run scope. Evidence:
+  `cli/tests/gateway_runs.rs` (24 tests including `durable_run_events_replay_after_a_restart,
+  approval_resolve_all_accepts_the_alias_and_answers_count,
+  chat_completions_turns_share_the_concurrent_run_cap,
+  a_settled_keyed_run_replays_with_its_record_after_a_restart,
+  a_graceful_shutdown_interrupts_unfinished_runs_durably`) and `sqlite/src/run_idempotency.rs`
+  tests.
+- #236/#223 gaps: ES JWT algorithms for Chronos fire; full hosted-room driver/log; session
+  authority behind clarify/resolve-unknown still answers the authority-less 409 refusal; some
+  session/chat/Responses surface caveats (route overrides/reasoning/service tier, approvals UI,
+  canonical admission settlement, message projection/listing approximations) remain recorded in
+  `crates/gateway/DASHBOARD_PARITY.md` and module comments.
+
+### Web dashboard auth, API, embedded client and SSE chat
+
+See `crates/gateway/DASHBOARD_PARITY.md` for the authoritative contract. Sources:
+`hermes_cli/web_routers/*`, `hermes_cli/dashboard_auth/*`, `web/src/*`. Rust:
+`crates/gateway/src/api_server/dashboard/*` (plus assets), shared API routes in
+`api_server/mod.rs`/`sessions.rs`, `crates/tools/src/skills_list.rs`.
+
+Ported: fail-closed dashboard gate with upstream public-path allowlist; `HERMES_DASHBOARD_SESSION_TOKEN`
+(literal/file:/minted) bearer/header/cookie auth, constant-time comparison, login-minted 12h
+sessions/logout; `HttpOnly`/`SameSite=Lax`/`Secure`+`__Host-` cookies, Origin/`Sec-Fetch-Site`
+CSRF checks, host header guard, CSP/security headers; login/password-login/logout/providers/me/
+ws-ticket routes; `/api/health`, `/api/status`, `/api/config` redacted, defaults/schema,
+`/api/env` masked catalog, `/api/model/{info,options,recommended-default}` plus `/api/providers`/
+`/api/models`, dashboard themes/plugins read-only, toolsets/terminal backends/skills/content
+read-only; sessions list/stats/messages and SSE chat; embedded HTML/CSS/JS client with token
+login/status/session browser/SSE chat/models/config/tools/skills. Evidence:
+`cli/tests/gateway_dashboard.rs::{dashboard_auth_denials_public_paths_assets_and_status,
+dashboard_cookie_login_csrf_origin_and_logout,
+dashboard_endpoints_shapes_redaction_sessions_and_chat_streaming,
+dashboard_public_bind_reports_auth_required_and_withholds_host_detail}`.
+
+Gaps (full list in DASHBOARD_PARITY.md): single deployment-token provider (no OAuth/OIDC/PKCE/
+multi-user/plugin auth providers); no WS chat/pub/events/PTY/console routes (ws-tickets minted but
+unconsumed); one profile per listener (no `?profile=`); read-only config/env/tools/skills; no
+session create/fork/delete/rename/archive/search/timeline/export/bulk routes beyond gateway
+sessions API (dashboard doc was written pre-#236; gateway API now owns those routes when API auth
+is used); message projection/listing approximations; no live model probes/pricing/model assignment
+writes; no dashboard plugins/themes/assets/hub and many other web routers/SPA features.
+
+### Discord and Slack platform adapters and extensions
+
+See `PLATFORM_EXTENSIONS_GAPS.md` and module headers. Sources: `plugins/platforms/{discord,slack}/`,
+`gateway/platforms/media.py`/media policy. Rust: `crates/gateway/src/{discord,slack}.rs`,
+`discord/{interactions,tests}.rs`, `slack/{block_kit,interactions,tests}.rs`, `media.rs`,
+`platform.rs`, `registry.rs`, `router.rs`, `serve.rs`, `settings.rs`.
+
+Ported: shared media layer (profile cache writer, content-addressed dedupe, MIME/size caps, SSRF
+and redirect checks, Slack CDN allowlist, credential stripping, bounded retries) and outbound
+media policy validation. Discord core (#201): Gateway v10 WS Hello/Identify/Resume/heartbeats/
+READY/dispatch, reconnect/backoff/dedupe, DM/guild/thread normalization, mention/channel/role
+gating, reply references/attachments, REST send chunking/allowed_mentions/429 retry-free reference
+fallback, typing/chat info; extensions (#234): multipart uploads, authenticated inbound download
+cache, edits/overflow split/draft streaming, reactions/lifecycle hooks, approval/slash-confirm/
+clarify components, slash/component interactions and authz helpers, thread participation mention
+gating. Slack core (#206): Socket Mode app token/WS ack/normalization/reconnect, Web API
+`chat.postMessage` with mrkdwn conversion/chunking/thread/unfurl/edit/reactions/conversations
+open/assistant status; extensions (#234): Block Kit renderer/sanitizer/fallback, approval/clarify/
+slash-confirm cards, block-action/slash envelopes + allowlist authorization, native streaming
+drafts, reactions/lifecycle, inbound file download/cache, external multipart upload, forwarded
+messages and reaction-trigger synthetic events. Evidence: `discord/tests.rs` (14 tests including
+`messages_normalize_dms_guilds_threads_and_replies,
+platform_filters_mentions_channels_bots_and_duplicates,
+connect_uses_the_token_and_send_typing_chat_info_work_against_rest,
+streaming_drafts_edit_in_place_seal_final_and_split_overflow_edits,
+reactions_processing_lifecycle_and_disabled_flag,
+media_upload_enforces_policy_and_inbound_cache_blocks_ssrf,
+interaction_envelopes_authorize_slash_and_components_record_decisions`); `slack/tests.rs` (21 tests
+including `block_kit_renderer_and_sanitizer_cover_lists_tables_mentions_and_limits,
+native_streaming_drafts_append_delta_strip_cursor_seal_and_recover,
+media_upload_enforces_policy_and_supports_external_upload_flow,
+inbound_media_files_cache_when_allowed_and_deny_ssrf_by_default,
+interactive_blocks_authorize_slash_confirms_clarify_and_slash_envelopes,
+forwarded_messages_and_reaction_triggers_are_projected`); `media.rs` policy unit tests.
+
+Gaps: Discord auto-threading/thread naming/history backfill/forum/voice/username-to-ID allowlist/
+allow_bots and bot-loop guard/command registry/proxies/liveness watchdog/recovery ledger/full
+approval requester binding; Slack model-picker/vault actions/thread hydration/thread-root
+media/assistant lifecycle/multiple workspaces/proxies/app-token lock/stream-finalize word-boundary
+edge; shared media DNS pinning/magic-byte transcoding/voice clips/Docker path translation/remote
+sandbox and connector downloads; interaction decisions are recorded locally and not yet bound to
+live gateway approval/clarify/slash-confirm waiters.
+
+### `execute_code` local session kernel and tool RPC
+
+Sources: `tools/code_execution_tool.py`, `tools/code_kernel.py`, `tools/code_execution_env.py`,
+`tools/code_execution_rpc.py`. Rust: `crates/tools/src/execute_code.rs`,
+`crates/exec/src/code.rs`, `crates/config/src/code_execution.rs`,
+`crates/tools/src/{dispatcher,terminal}.rs`, CLI/gateway wiring.
+
+Ported: schema listing enabled sandbox tools/cwd sentence, one-shot whole-script approval and
+invalid/refused preflight, persistent local Python child per `(owner, mode, interpreter, cwd,
+sandbox tools)` with reset/timeout/state-loss handling, stdout/stderr capture caps, redacted spill
+under `cache/exec`, `hermes_tools` RPC bridge over loopback TCP with constant-time token, allowed
+tool intersection, per-cell call budget, blocked background terminal params, tool error reporting
+and env scrub; project/strict modes and all `code_execution.*` config values wired. Evidence:
+`tools/tests/execute_code.rs` (6 tests including
+`schema_registry_toolset_and_effect_metadata,
+prepare_and_approval_metadata_follow_the_script_gate,
+real_python_persists_state_resets_and_streams_output,
+real_python_rpc_bridge_writes_and_reads_workspace_files,
+project_mode_runs_in_the_workspace_and_scrubs_secrets,
+fake_python_path_reports_a_structured_backend_error)` and
+`cli/tests/execute_code.rs` (5 tests including
+`approved_execute_code_runs_python_in_the_workspace,
+configured_timeout_kills_the_kernel_and_reports_state_loss,
+rpc_tool_errors_and_tool_calls_are_reported_in_the_cli_envelope,
+interactive_cli_prompts_for_the_whole_script)`; these require a Python executable and skip/fail
+bounded accordingly.
+
+Gaps (module docs): remote Docker/SSH/Modal/Daytona/Vercel sandbox backends and file-RPC transport;
+gateway-lifecycle AST guard; stale-module warnings; interrupted-cell signalling; runner-side
+>1 MB stdout spill; Windows parent-process watchdog/process-tree teardown; full env-passthrough
+scope resolution.
+
+### Bounded subagent runtime and `delegate_task`
+
+Sources: `tools/delegate_task_tool.py`, `tools/delegate_tool_tasks.py`,
+`agent/subagents/{spawn,output_schema,config}.py`. Rust: `crates/runtime/src/subagent.rs`,
+`crates/tools/src/{delegate_task,delegation}.rs`, `crates/providers/src/delegation.rs`,
+`crates/config/src/delegation.rs`, `crates/cli/src/{main,interactive,tools_cmd}.rs`,
+`crates/gateway/src/api_server/mod.rs`, `crates/sqlite/src/lib.rs`.
+
+Ported: joined synchronous `delegate_task` spawn batches with task/context/output_schema/images/
+group normalization and validation errors; depth/concurrency/iteration/child-timeout/summary-char
+limits; parallel children joined in order; scoped child toolsets (delegation/clarify/memory/cronjob
+blocked, orchestrator depth rules), workspace view, own durable SQLite session and parent lineage/
+model metadata; route inheritance or `delegation.*` route overrides; output-schema validation with
+one bounded correction retry and raw-summary preservation; summary spilling; CLI/gateway host
+installation; `delegation` toolset/tool registry exposure. Evidence:
+`runtime/tests/subagent.rs` (10 tests including
+`joined_results_are_sorted_and_delegation_context_is_bounded,
+depth_and_concurrency_limits_fail_before_spawning,
+parallel_children_run_concurrently,
+max_iterations_bounds_a_child_tool_loop,
+cancellation_and_timeout_produce_interrupted_and_timeout_entries,
+output_schema_retries_once_and_validates,
+invalid_schema_keeps_raw_summary_and_reports_errors,
+over_budget_summary_is_trimmed_and_spilled,
+spawn_errors_become_error_entries, leaf_prompt_has_no_delegation_capability)` and
+`cli/tests/delegation.rs` (10 tests including
+`delegated_child_gets_scoped_tools_summary_and_lineage,
+delegation_route_override_sets_child_model_and_inheritance_keeps_parent,
+delegation_model_config_overrides_child_model,
+output_schema_retries_once_in_the_child_conversation,
+batch_runs_per_task_scripts_and_preserves_order,
+nested_orchestrator_children_respect_max_spawn_depth_and_lineage,
+invalid_delegate_calls_return_upstream_errors,
+explicit_delegation_endpoint_receives_child_turn_on_override_route)`.
+
+Gaps: only `action='spawn'`; upstream background/independent-completion delivery,
+`list`/`steer`/`stop`/`continue` live controls, subagent RPC roster/tail events, resumable/
+auto-resume delegation and full agent-init inheritance knobs (e.g. MCP inheritance/prefix stagger)
+are not ported; plugin delegation backends are not loaded.
+
+### Packaging operations: backup/restore, uninstall, update, verify and security audit
+
+See `PACKAGING_OPERATIONS_PARITY.md` for the authoritative contract. Sources:
+`hermes_cli/{backup,backup_restore,backup_atomic,backup_integrity,backup_archive,archive_safe}.py`,
+`hermes_cli/subcommands/{backup,import_cmd,uninstall,update,verify,security}.py`,
+`hermes_cli/{uninstall,data_cleanup,update_cmd,steward,_install_repair,_update_takeover,verify_cmd,security_audit}.py`,
+`agent/verify/*`. Rust: `crates/cli/src/{backup_archive,backup_cmd,uninstall_cmd,update_cmd,verify_cmd,security_cmd,completion}.rs`,
+`crates/cli/src/main.rs`.
+
+Ported:
+- Full backup/restore (`backup_archive.rs`, `backup_cmd.rs`): ZIP reader/writer with CRC-32,
+  SHA-256 manifest validation, safe paths, SQLite `VACUUM INTO`/integrity checks, upstream
+  exclusions, atomic publish, default-name pruning, `import`/`restore` dry-run/confirm/force,
+  runtime-state skipping, 0600 secret restore and rollback journal. Evidence:
+  `cli/tests/backup_cli.rs` (7 tests including
+  `full_backup_and_restore_round_trip_skips_runtime_state_and_excluded_trees,
+  restore_rejects_tampered_manifest_sqlite_traversal_and_corrupt_archives,
+  restore_failure_rolls_back_previously_published_files,
+  full_backup_prunes_only_default_named_zips)`.
+- Uninstall safety/plans (`uninstall_cmd.rs`): Hermes-home proof, path/link/user-home guards,
+  `--data` vs `--full`, named-profile preservation/`--remove-profiles`, `--dry-run`, typed
+  confirmation/menu, `--gui-summary`/`--gui` no-GUI. Evidence: `cli/tests/uninstall_cli.rs`
+  (5 tests).
+- Update verification (`update_cmd.rs`): local/HTTP metadata source (`--metadata`/
+  `HERMES_UPDATE_METADATA_URL`), platform/channel artifact selection, `--check/--plan/--verify/
+  --dry-run`, size/SHA-256 validation, atomic replace with `.pre-update` backup, confirmation and
+  unsafe target refusal. Evidence: `cli/tests/update_cli.rs` (3 loopback/offline tests).
+- Verify (`verify_cmd.rs`): recipe detection/save/load (Node/Python/Go/Rust/Java/Gradle/Make/
+  docker-compose), phases/timeouts/readiness/JSON/human/exit codes, compose guard and process
+  teardown. Evidence: `cli/tests/verify_cli.rs` (5 tests).
+- Security audit (`security_cmd.rs`): pinned plugin requirements/MCP npx-uvx discovery, OSV batch/
+  detail queries (loopback override env), severity failure threshold, JSON/human report and skip
+  flags. Evidence: `cli/tests/security_cli.rs` (2 loopback tests).
+- Gaps (PACKAGING_OPERATIONS_PARITY.md): manifestless/common-prefix upstream ZIPs, memory-provider
+  paths, ZIP64/in-memory archive bounds, `.backup.lock`, empty dirs/symlinks/mode bits, live
+  gateway/OAuth-grant/SQLite-holder restore and `--keep-host`; OS wrapper/PATH/service/GUI/legacy
+  uninstall cleanup and `--mode`; upstream release/git/fleet update protocol, signatures, config
+  migration prompts, service restarts; `detect_project_facts`/evidence ledger/streaming verify
+  output/Windows teardown; Python venv scan no-op in standalone binary, sequential OSV lookups
+  and heuristic pyproject pin parsing. No live installer/release/documentation/eval packaging is
+  ported by this slice.
+
+### Approval command-position guards, scan-incomplete verdicts and redaction passes
+
+See updated "Approvals suggest/test..." section above. #225 added the quote-aware shell scanner
+(`crates/tools/src/terminal/shell.rs`), full sudo-stdin command-position walk, heredoc/eval deny
+projections and parser-budget `scan_incomplete` verdict, and the remaining `redact/text.rs`
+assignment/key/URL/form-body passes (`cli/tests/approvals_test.rs::{sudo_stdin_guard_and_user_deny_rules_block_before_the_bypass,
+deny_projections_follow_eval_env_split_quotes_and_data_boundaries,
+deny_and_sudo_walks_refuse_unreadable_carrier_chains,
+parser_budget_scan_incomplete_verdicts_follow_upstream}`; `terminal.rs` approval tests). Remaining
+gaps: vault/secret-source registries, control-character-split tokens, Webapp/Signal passes,
+file-mode distinctions, Telegram escape boundaries, Azure `AccountKey` and secret-reader/Helm
+reference forms.
