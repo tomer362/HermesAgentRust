@@ -190,7 +190,7 @@ impl WorkerError {
 #[derive(Clone)]
 pub struct WorkerConfig {
     /// Complete worker command excluding [`Self::launcher`] (e.g. `python3 -I -u -c ...`).
-    /// `None` uses the embedded Python worker through `python3`.
+    /// `None` uses the embedded Python worker through the platform Python executable.
     pub command: Option<Vec<String>>,
     /// `plugins.host.launcher` argv prefix (sandbox runner) prepended to the command.
     pub launcher: Vec<String>,
@@ -253,7 +253,7 @@ impl WorkerConfig {
             Some(command) if !command.is_empty() => command.clone(),
             Some(_) => return Err(WorkerError::Config("worker command is empty".to_owned())),
             None => vec![
-                "python3".to_owned(),
+                if cfg!(windows) { "python" } else { "python3" }.to_owned(),
                 "-I".to_owned(),
                 "-u".to_owned(),
                 "-c".to_owned(),

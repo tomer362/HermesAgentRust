@@ -77,7 +77,7 @@ fn default_options(profile: &Path, config: &Value) -> PluginRuntimeOptions {
 fn fake_options(profile: &Path, config: &Value, mode: &str) -> PluginRuntimeOptions {
     let mut options = default_options(profile, config);
     options.worker_command = Some(vec![
-        "python3".to_owned(),
+        if cfg!(windows) { "python" } else { "python3" }.to_owned(),
         "-I".to_owned(),
         "-u".to_owned(),
         fixture_dir("fake_worker.py").to_string_lossy().into_owned(),
