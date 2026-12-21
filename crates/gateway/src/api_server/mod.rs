@@ -908,7 +908,10 @@ fn gateway_tools(profile_root: &Path, source: &str, platform: &str) -> Result<To
     let terminal = selected
         .as_ref()
         .is_some_and(|names| names.iter().any(|name| name == "terminal"));
-    let workspace = if enabled("file") || terminal {
+    let code_execution = selected
+        .as_ref()
+        .is_some_and(|names| names.iter().any(|name| name == "code_execution"));
+    let workspace = if enabled("file") || terminal || code_execution {
         env::current_dir()
             .ok()
             .and_then(|dir| Workspace::open(&dir, profile_root).ok())
@@ -921,6 +924,9 @@ fn gateway_tools(profile_root: &Path, source: &str, platform: &str) -> Result<To
         }
         if terminal {
             toolsets.push(Toolset::TERMINAL);
+        }
+        if code_execution {
+            toolsets.push(Toolset::CODE_EXECUTION);
         }
     }
     Ok(Tools::new(false, &toolsets, workspace, profile_root).on_unattended_platform())
