@@ -685,7 +685,17 @@ fn signal_group(pid: u32, signal: rustix::process::Signal) {
 fn terminate_child(child: &mut Child) {
     #[cfg(unix)]
     signal_group(child.id(), rustix::process::Signal::TERM);
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // `cmd /C` spawns the actual command as a child; kill the whole tree so a timed-out
+        // phase cannot keep the runner blocked until the grandchild exits on its own.
+        let pid = child.id().to_string();
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid, "/T", "/F"])
+            .status();
+        let _ = child.kill();
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = child.kill();
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
