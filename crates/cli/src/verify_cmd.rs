@@ -692,6 +692,9 @@ fn terminate_child(child: &mut Child) {
         let pid = child.id().to_string();
         let _ = Command::new("taskkill")
             .args(["/PID", &pid, "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status();
         let _ = child.kill();
     }
