@@ -70,6 +70,7 @@ mod webhook_cmd;
 
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -1498,6 +1499,21 @@ async fn run() -> Result<()> {
                 workspace,
                 &root,
             );
+            // Only `plugins.isolation: host` starts the external Python worker; the default
+            // in-process runtime remains Python-free and profiles with no enabled plugins
+            // spawn nothing. Hook dispatch is exposed by the host runtime but not yet wired
+            // into the native turn loop (see crates/tools/src/plugins/GAPS.md).
+            let _plugin_host = match hermes_tools::plugins::PluginHost::load_profile(&root).await {
+                Ok(host) => {
+                    let host = Arc::new(host);
+                    let plugin_tools = host.plugin_tools().await;
+                    if !plugin_tools.is_empty() {
+                        tools = tools.with_plugin_tools(plugin_tools);
+                    }
+                    Some(host)
+                }
+                Err(_) => None,
+            };
             let is_resume = resume.is_some();
             let id = resume.unwrap_or_else(SessionId::new_interactive);
             let profile_config = ModelConfig::parse(&profiles::read_config(&root)?)
