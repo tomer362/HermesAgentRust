@@ -8,7 +8,6 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -248,6 +247,16 @@ fn launch_home(profile_root: &Path) -> PathBuf {
     root
 }
 
+fn private_file_options(options: &mut fs::OpenOptions) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = options;
+}
+
 fn grant_secret(profile_root: &Path) -> Result<Vec<u8>, String> {
     let home = launch_home(profile_root);
     fs::create_dir_all(&home).map_err(|error| error.to_string())?;
@@ -272,7 +281,8 @@ fn grant_secret(profile_root: &Path) -> Result<Vec<u8>, String> {
                 uuid::Uuid::new_v4().simple()
             ));
             let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true).mode(0o600);
+            options.write(true).create_new(true);
+            private_file_options(&mut options);
             match options.open(&temporary) {
                 Ok(mut file) => {
                     let _ = file.write_all(&material);
@@ -284,12 +294,10 @@ fn grant_secret(profile_root: &Path) -> Result<Vec<u8>, String> {
                         }
                         Err(_) => {
                             // Filesystem without hard links: publish with create_new fallback.
-                            match fs::OpenOptions::new()
-                                .write(true)
-                                .create_new(true)
-                                .mode(0o600)
-                                .open(&path)
-                            {
+                            let mut fallback = fs::OpenOptions::new();
+                            fallback.write(true).create_new(true);
+                            private_file_options(&mut fallback);
+                            match fallback.open(&path) {
                                 Ok(mut file) => {
                                     let _ = file.write_all(&material);
                                     let _ = file.sync_all();
