@@ -15,7 +15,7 @@
 //! appear in errors or diagnostics.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -224,11 +224,11 @@ impl WorkerConfig {
         }
     }
 
-    pub fn for_profile(profile: &PathBuf) -> Self {
+    pub fn for_profile(profile: &Path) -> Self {
         Self {
             command: None,
             launcher: Vec::new(),
-            profile: profile.clone(),
+            profile: profile.to_path_buf(),
             ambient_env: std::env::vars().collect(),
             profile_env: ProfileEnv::load(profile),
             allowed_env: BTreeSet::new(),
@@ -740,7 +740,7 @@ impl WorkerClient {
 
     fn restart_refused(&self) -> Option<WorkerError> {
         let count = self.prune_deaths();
-        (count > self.config.max_restarts).then(|| WorkerError::RestartRefused {
+        (count > self.config.max_restarts).then_some(WorkerError::RestartRefused {
             deaths: count,
             window: self.config.restart_window,
         })

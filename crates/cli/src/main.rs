@@ -1540,7 +1540,7 @@ async fn run() -> Result<()> {
                 .as_ref()
                 .map(|path| FixtureModel::open(path))
                 .transpose()?;
-            let tools = Tools::new(
+            let mut tools = Tools::new(
                 fixture.is_some() || fixture_tools,
                 &toolsets,
                 workspace,

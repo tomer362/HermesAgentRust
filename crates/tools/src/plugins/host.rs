@@ -1217,7 +1217,7 @@ pub fn is_builtin_tool_name(name: &str) -> bool {
     registry::lookup(name).is_some()
         || registry::ALL
             .iter()
-            .any(|entry| entry.name == name || entry.aliases.iter().any(|alias| *alias == name))
+            .any(|entry| entry.name == name || entry.aliases.contains(&name))
 }
 
 fn sanitized_error(prefix: &str, error: &WorkerError) -> String {
