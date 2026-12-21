@@ -237,6 +237,27 @@ fn mask_token(token: &str) -> String {
     head
 }
 
+/// Redact model-facing child summary/error strings in a `delegate_task` result object.
+/// Mirrors upstream `redact_child_result` for the fields this port returns.
+pub fn redact_sensitive_value(value: &mut serde_json::Value) {
+    let Some(results) = value
+        .get_mut("results")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    for entry in results {
+        let Some(object) = entry.as_object_mut() else {
+            continue;
+        };
+        for key in ["summary", "error", "schema_note"] {
+            if let Some(serde_json::Value::String(text)) = object.get_mut(key) {
+                *text = redact_sensitive_text(text, false);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::http_header;

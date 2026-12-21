@@ -12,6 +12,7 @@ use hermes_runtime::ToolEffect;
 
 use crate::clarify::{self, Clarify};
 use crate::cronjob_manage;
+use crate::delegate_task;
 use crate::dispatcher::Tool;
 use crate::execute_code::{self, ExecuteCode};
 use crate::lsp::LspService;
@@ -39,6 +40,7 @@ impl Toolset {
     pub const SESSION_SEARCH: Self = Self("session_search");
     pub const SKILLS: Self = Self("skills");
     pub const CRONJOB: Self = Self("cronjob");
+    pub const DELEGATION: Self = Self("delegation");
 
     pub fn name(self) -> &'static str {
         self.0
@@ -62,6 +64,7 @@ pub const TOOLSETS: &[Toolset] = &[
     Toolset::SESSION_SEARCH,
     Toolset::SKILLS,
     Toolset::CRONJOB,
+    Toolset::DELEGATION,
 ];
 
 /// The names of [`TOOLSETS`].
@@ -353,6 +356,13 @@ pub static ALL: &[ToolEntry] = &[
                 env.workspace().root_path().to_owned(),
             ))
         },
+    ),
+    entry(
+        delegate_task::TOOL,
+        Some(Toolset::DELEGATION),
+        EffectClass::External,
+        always,
+        |_| Tool::DelegateTask(Arc::new(delegate_task::DelegateTask::new())),
     ),
 ];
 

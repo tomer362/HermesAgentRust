@@ -5,12 +5,15 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use hermes_contracts::{Message, SessionId, ToolCall};
+use hermes_runtime::subagent::SubagentHost;
 use hermes_runtime::{AdapterError, ApprovalDecision, ToolDispatcher, ToolEffect, ToolPreparation};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
 
 use crate::clarify::{Clarify, ClarifyPrompt};
 use crate::cronjob_manage::CronjobManage;
+use crate::delegate_task::DelegateTask;
 use crate::execute_code::ExecuteCode;
 use crate::lsp::LspService;
 use crate::memory_tool::{self, MemoryStore, Target};
@@ -51,6 +54,7 @@ pub fn platform_default_toolsets(source: &str, platform: &str) -> io::Result<Vec
         ("memory", Toolset::MEMORY),
         ("skills", Toolset::SKILLS),
         ("cronjob", Toolset::CRONJOB),
+        ("delegation", Toolset::DELEGATION),
     ]
     .into_iter()
     .filter(|(name, _)| enabled(name))
@@ -89,6 +93,7 @@ pub enum Tool {
     SkillsList(Arc<SkillsTool>),
     SkillView(Arc<SkillsTool>),
     SkillManage(Arc<SkillManage>),
+    DelegateTask(Arc<DelegateTask>),
     Mcp(Arc<crate::mcp::McpTool>),
 }
 
@@ -114,6 +119,7 @@ impl Tool {
             Self::SkillsList(_) => skills_tool::LIST_TOOL,
             Self::SkillView(_) => skills_tool::VIEW_TOOL,
             Self::SkillManage(_) => skill_manage::TOOL,
+            Self::DelegateTask(_) => crate::delegate_task::TOOL,
             Self::Mcp(tool) => tool.name(),
         }
     }
@@ -128,6 +134,7 @@ impl Tool {
             Self::SkillsList(_) => skills_tool::list_definition(),
             Self::SkillView(_) => skills_tool::view_definition(),
             Self::SkillManage(manage) => manage.definition(),
+            Self::DelegateTask(task) => task.definition(),
             Self::FixtureEcho => json!({
                 "name": self.name(),
                 "description": "Return the supplied text unchanged.",
@@ -254,6 +261,12 @@ pub struct Tools {
     identity: PromptIdentity,
     /// Restored `tools[]` wire array (pinned order and bytes); `None` uses the fresh build.
     wire_definitions: Option<Vec<Value>>,
+    /// Toolsets this tool set was built from (children inherit their scoped subset).
+    toolsets: Vec<Toolset>,
+    workspace_root: Option<PathBuf>,
+    delegation_host: Option<Arc<dyn SubagentHost>>,
+    /// Live turn cancellation token, attached by `run_turn`.
+    cancel: Arc<Mutex<CancellationToken>>,
 }
 
 /// What a trusted prompt shows for one external call, and its grant identity.
@@ -271,6 +284,9 @@ impl Tools {
         profile: &Path,
     ) -> Self {
         let memory = load_memory(profile);
+        let workspace_root = workspace
+            .as_ref()
+            .map(|workspace| workspace.root_path().to_path_buf());
         let mut env = BuildEnv::new(profile, workspace.map(Arc::new), memory.clone());
         let tools = registry::resolve(fixture_echo, toolsets, &mut env);
         let process_registry_root = env.process_registry.take();
@@ -283,7 +299,33 @@ impl Tools {
             profile: profile.to_owned(),
             identity: PromptIdentity::default(),
             wire_definitions: None,
+            toolsets: toolsets.to_vec(),
+            workspace_root,
+            delegation_host: None,
+            cancel: Arc::new(Mutex::new(CancellationToken::new())),
         }
+    }
+
+    /// The toolsets this tool set was assembled from.
+    pub fn selected_toolsets(&self) -> Vec<Toolset> {
+        self.toolsets.clone()
+    }
+
+    /// The workspace root the file/terminal tools are scoped to, when built with one.
+    pub fn workspace_root(&self) -> Option<&Path> {
+        self.workspace_root.as_deref()
+    }
+
+    /// Install the shared delegation host into the `delegate_task` tool (and remember it
+    /// so session-scoped views update the host's parent session id).
+    pub fn with_delegation_host(mut self, host: Arc<dyn SubagentHost>) -> Self {
+        for tool in &self.tools {
+            if let Tool::DelegateTask(task) = tool {
+                task.set_host(Arc::clone(&host));
+            }
+        }
+        self.delegation_host = Some(host);
+        self
     }
 
     /// Set the runtime identity lines appended to the persisted system prompt and used by
@@ -509,6 +551,9 @@ impl Tools {
 
     /// Scope the terminal and process tools to the selected chat session.
     pub fn scope_process_registry(&mut self, session: &SessionId) {
+        if let Some(host) = &self.delegation_host {
+            host.set_parent_session_id(session.as_str());
+        }
         let Some(root) = &self.process_registry_root else {
             return;
         };
@@ -725,6 +770,13 @@ impl ToolDispatcher for Tools {
         self.rebuilt_system_prompt()
     }
 
+    fn set_cancel(&self, cancel: CancellationToken) {
+        *self
+            .cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = cancel;
+    }
+
     fn prepare(&self, call: &ToolCall) -> Result<ToolPreparation, AdapterError> {
         let Some(tool) = self.selected(&call.name) else {
             return Ok(ToolPreparation::Blocked(format!(
@@ -781,6 +833,9 @@ impl ToolDispatcher for Tools {
             // Poll, log, wait and kill act on in-memory state that does not outlive the
             // session, so a replay after recovery only reports the process as not found.
             Tool::Process(_) => Ok(()),
+            // Sandboxed delegation mutates child sessions/tools; checkpoint it as external
+            // so a crash mid-batch is reported as an unknown effect instead of replayed.
+            Tool::DelegateTask(_) => return Ok(ToolPreparation::Ready(ToolEffect::External)),
             // Read-only external requests: no approval, and a replay only repeats a read.
             Tool::WebSearch(_) | Tool::WebExtract(_) => Ok(()),
             // Local reads of profile files: a replay only repeats the read.
@@ -811,9 +866,12 @@ impl ToolDispatcher for Tools {
             }
             // Upstream's memory and skill write gates are off by default; an enabled skills
             // gate stages the write inside the tool instead of prompting.
-            Some(Tool::Memory(_) | Tool::SkillManage(_) | Tool::CronjobManage(_)) => {
-                ApprovalDecision::Approved
-            }
+            Some(
+                Tool::Memory(_)
+                | Tool::SkillManage(_)
+                | Tool::CronjobManage(_)
+                | Tool::DelegateTask(_),
+            ) => ApprovalDecision::Approved,
             Some(Tool::Clarify(_) | Tool::SessionSearch(_)) => ApprovalDecision::Unavailable,
             Some(Tool::Mcp(tool)) => {
                 if tool.requires_approval() {
@@ -914,6 +972,14 @@ impl Tools {
                     ApprovalContext::UnattendedPlatform | ApprovalContext::Cron
                 ),
             )),
+            Some(Tool::DelegateTask(task)) => {
+                let cancel = self
+                    .cancel
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                Ok(task.invoke(&call.arguments, cancel).await)
+            }
             Some(Tool::Mcp(tool)) => Ok(tool.call_for_model(&call.arguments).await),
             None => Err(io::Error::other("cannot dispatch an unavailable tool").into()),
         }

@@ -891,6 +891,9 @@ fn gateway_tools(profile_root: &Path, source: &str, platform: &str) -> Result<To
     if enabled("cronjob") {
         toolsets.push(Toolset::CRONJOB);
     }
+    if enabled("delegation") {
+        toolsets.push(Toolset::DELEGATION);
+    }
     // An explicit `web` entry always offers the tools; the default set follows upstream's
     // `check_fn`, which lights up on any available backend including the keyless tier.
     let explicit_web = selected
@@ -997,6 +1000,10 @@ impl ToolDispatcher for GatewayTools {
 
     fn rebuild_system_prompt(&self) -> Option<String> {
         self.inner.rebuild_system_prompt()
+    }
+
+    fn set_cancel(&self, cancel: CancellationToken) {
+        self.inner.set_cancel(cancel);
     }
 
     async fn invoke(&self, call: &ToolCall, history: &[Message]) -> Result<String, AdapterError> {
@@ -1112,9 +1119,32 @@ async fn prepare_gateway_turn(
                 .clone()
                 .filter(|name| !name.eq_ignore_ascii_case("auto"))
         });
+    let host_api_key = custom
+        .as_ref()
+        .map(|route| route.key.clone())
+        .filter(|key| !key.is_empty());
+    let gateway_host = std::sync::Arc::new(hermes_tools::delegation::DelegationHost::new(
+        hermes_tools::delegation::DelegationHostOptions {
+            profile: profile_root.to_path_buf(),
+            workspace_root: tools.workspace_root().map(PathBuf::from),
+            workspace_state: profile_root.to_path_buf(),
+            toolsets: tools.selected_toolsets(),
+            depth: 0,
+            parent_session_id: Some(session_id.clone()),
+            parent_model: model_name.clone(),
+            parent_provider: provider_name.clone(),
+            parent_base_url: base_url.clone(),
+            parent_mode: mode,
+            parent_api_key: host_api_key,
+            fixture: None,
+            compaction: Some(compaction.clone()),
+        },
+    ));
+    let mut tools = tools
+        .with_process_registry(processes.scoped(&session_id))
+        .with_delegation_host(gateway_host);
     let identity =
         hermes_tools::PromptIdentity::new(Some(model_name.clone()), provider_name, platform);
-    let mut tools = tools.with_process_registry(processes.scoped(&session_id));
     let soul = profiles::read_soul(profile_root)?;
     let static_system_prefix = tools.static_system_prefix(soul.as_deref());
     let stored = crate::session_prompt::resolve_with_identity(
@@ -1160,7 +1190,9 @@ async fn prepare_gateway_turn(
         cache_ttl: config.cache_ttl,
         route_ttl_ceilings: &config.route_ttl_ceilings,
         reasoning,
-    })?;
+    })?
+    .with_default_headers(&config.default_headers)?
+    .with_session_scope(Some(&session_id));
     let model = match &custom {
         Some(route) => providers::finish(model, route)?,
         None => model,
@@ -1180,6 +1212,8 @@ async fn prepare_gateway_turn(
         route_ttl_ceilings: config.route_ttl_ceilings.clone(),
         reasoning: config.reasoning_for_model(&main_model_name),
         custom: custom.map(Arc::new),
+        default_headers: config.default_headers.clone(),
+        session_scope: Some(session_id.clone()),
     };
     let model = auxiliary::apply_for(
         profile_root,
@@ -1813,6 +1847,20 @@ mod tests {
         );
         assert_eq!(resolve_model_name(Some("coder"), None), "coder");
         assert_eq!(resolve_model_name(Some("default"), None), "hermes-agent");
+    }
+
+    #[test]
+    fn default_gateway_toolset_offers_delegate_task() {
+        let temporary = tempfile::tempdir().unwrap();
+        let tools = super::gateway_tools(temporary.path(), "", "api_server").unwrap();
+        assert!(tools.has_tool("delegate_task"));
+        let definitions = tools.definitions().unwrap();
+        assert!(
+            definitions
+                .iter()
+                .any(|definition| definition["function"]["name"] == "delegate_task"),
+            "{definitions:?}"
+        );
     }
 
     #[tokio::test]

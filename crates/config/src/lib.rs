@@ -4,6 +4,7 @@ pub mod approval;
 pub mod auxiliary_task;
 pub mod code_execution;
 pub mod credentials;
+pub mod delegation;
 pub mod document;
 pub mod estop;
 pub mod gateway;

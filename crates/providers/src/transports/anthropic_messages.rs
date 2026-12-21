@@ -12,19 +12,23 @@ impl Transport for AnthropicMessages {
     }
 
     fn build(&self, args: Build<'_>) -> Result<ChatModel> {
-        Ok(ChatModel::Messages(
-            Messages::with_system_prompt(
-                args.base_url,
-                args.model,
-                args.stream,
-                args.definitions,
-                args.system_prompt,
-            )?
-            .with_prompt_caching(args.cache_ttl, args.route_ttl_ceilings)
-            .with_cache_route(args.provider, args.custom_providers, args.session_source)
-            .with_cache_boundaries(args.static_system_prefix, args.session_system_prompt)
-            .with_reasoning(args.reasoning),
-        ))
+        let mut inner = Messages::with_system_prompt(
+            args.base_url,
+            args.model,
+            args.stream,
+            args.definitions,
+            args.system_prompt,
+        )?
+        .with_prompt_caching(args.cache_ttl, args.route_ttl_ceilings)
+        .with_cache_route(args.provider, args.custom_providers, args.session_source)
+        .with_cache_boundaries(args.static_system_prefix, args.session_system_prompt)
+        .with_reasoning(args.reasoning)
+        .with_provider(args.provider.map(str::to_owned));
+        let headers = crate::request_policy::default_headers(args.provider, args.base_url);
+        if !headers.is_empty() {
+            inner = inner.with_extra_headers(&headers)?;
+        }
+        Ok(ChatModel::Messages(inner))
     }
 
     fn plain(
