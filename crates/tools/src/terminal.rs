@@ -30,6 +30,7 @@ pub mod allowlist;
 pub mod background;
 pub mod guard;
 pub mod process;
+pub mod shell;
 
 pub const FOREGROUND_MAX_TIMEOUT: u64 = 600;
 const DEFAULT_TIMEOUT: u64 = 180;
@@ -488,9 +489,32 @@ impl Terminal {
                 "BLOCKED (hardline): {description}. This command is on the unconditional blocklist and cannot be executed via the agent — not even with --yolo, /yolo, approvals.mode=off, or cron approve mode. If you genuinely need to run it, run it yourself in a terminal outside the agent."
             ));
         }
-        if self.session_yolo.load(Ordering::Relaxed)
-            || write_file::bypasses_prompt(self.profile.clone()).await
-        {
+        let sudo_password = hermes_config::credentials::ProfileEnv::load(&self.profile)
+            .resolve("SUDO_PASSWORD", |name| std::env::var(name).ok())
+            .is_some_and(|value| !value.is_empty());
+        let sudo_guard = guard::sudo_stdin(command, sudo_password);
+        if let Some(description) = match sudo_guard {
+            Ok(Some(description)) | Err(description) => Some(description),
+            Ok(None) => None,
+        } {
+            return Verdict::Block(format!(
+                "BLOCKED: {description}. Do not pipe passwords to 'sudo -S' — this is a brute-force attack vector. Set SUDO_PASSWORD in your .env file if the agent needs passwordless sudo, or run the sudo command manually in your own terminal."
+            ));
+        }
+        if let Some(pattern) = self.user_deny_rule(command).await {
+            return Verdict::Block(format!(
+                "BLOCKED: this command matches the user-defined deny rule '{pattern}' (approvals.deny in config.yaml). It cannot be executed via the agent — not even with --yolo, /yolo, or approvals.mode=off. Do NOT retry or rephrase this command; the user has explicitly forbidden it."
+            ));
+        }
+        let unread = guard::scan_incomplete(command);
+        let bypass = self.session_yolo.load(Ordering::Relaxed)
+            || write_file::bypasses_prompt(self.profile.clone()).await;
+        if unread && bypass {
+            return Verdict::Block(
+                "BLOCKED: this command is too long or complex for the approval guard to read to the end, so only a human may approve it, and approvals are bypassed (--yolo, /yolo or approvals.mode: off). Split it into smaller commands the guard can read, or ask the user to run it themselves. Do not run it from a file to get around this check.".into(),
+            );
+        }
+        if bypass {
             return Verdict::Run { note: None };
         }
         let entries = match self.grants().await {
@@ -538,7 +562,11 @@ impl Terminal {
             let question = ApprovalRequest {
                 tool_name: TOOL,
                 description: &shown,
-                scope: ApprovalScope::Permanent(pending[0]),
+                scope: if pending[0] == guard::SCAN_INCOMPLETE {
+                    ApprovalScope::Once
+                } else {
+                    ApprovalScope::Permanent(pending[0])
+                },
             };
             return match approvals.decide(session, &question, Some(prompt)).await {
                 ApprovalDecision::Approved => Verdict::Run {
@@ -562,9 +590,58 @@ impl Terminal {
         }
         let mode = self.mode(context).await;
         if mode == UnattendedMode::Approve {
+            if unread {
+                return Verdict::Block(
+                    "BLOCKED: this command is too long or complex for the approval guard to read to the end, so only a human may approve it, and no human is present to review it. Split it into smaller commands the guard can read, or ask the user to run it themselves. Do not run it from a file to get around this check.".into(),
+                );
+            }
             return Verdict::Run { note: None };
         }
         Verdict::Block(unattended_message(context, &description))
+    }
+
+    /// The first `approvals.deny` glob matching the command's detection variants or executable
+    /// projections (upstream `_match_user_deny_rule`), or the parser-limit description when the
+    /// deny walk could not read the whole command.
+    async fn user_deny_rule(&self, command: &str) -> Option<String> {
+        let profile = self.profile.clone();
+        let source = tokio::task::spawn_blocking(move || profile_config::read_config(&profile))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        let config = hermes_config::document::merged_config(&source).ok()?;
+        let globs = hermes_config::document::get_path(&config, "approvals.deny")
+            .ok()
+            .flatten()
+            .and_then(|value| value.as_array())?
+            .iter()
+            .filter_map(|value| value.as_str())
+            .map(str::trim)
+            .filter(|pattern| !pattern.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        if globs.is_empty() {
+            return None;
+        }
+        if shell::command_parser_limit_exceeded(command) {
+            return Some(shell::PARSER_LIMIT_DESCRIPTION.to_owned());
+        }
+        let (projections, capped) = guard::deny_projections(command);
+        if !capped.is_empty() {
+            return Some(shell::PARSER_LIMIT_DESCRIPTION.to_owned());
+        }
+        let variants = guard::detection_variants(command);
+        for variant in variants.iter().chain(projections.iter()) {
+            let candidate = variant.to_lowercase();
+            let candidate = candidate.trim();
+            for pattern in &globs {
+                if allowlist::fnmatch(&pattern.to_lowercase(), candidate) {
+                    return Some(pattern.clone());
+                }
+            }
+        }
+        None
     }
 
     /// The execution backend `terminal.backend` selects; one this port lacks is an error,
