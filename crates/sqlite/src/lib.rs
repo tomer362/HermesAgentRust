@@ -7,10 +7,12 @@ mod cron_history;
 mod cron_incidents;
 mod cron_notepad;
 mod delivery_ledger;
+mod hosted_rooms;
 mod insights;
 mod prompt_refresh;
 mod response_store;
 mod run_idempotency;
+mod session_resources;
 mod session_search;
 mod store_health;
 mod tool_pin;
@@ -39,6 +41,10 @@ pub use delivery_ledger::{
     STALE_AFTER_SECONDS, SqliteDeliveryLedger, flood_not_before, flood_retry_delay,
     flood_wait_seconds, is_flood_error,
 };
+pub use hosted_rooms::{
+    RoomGrantScope, peer_room_grant_is_current, reserve_peer_room, revoke_room_grant_scope,
+    room_grant_is_revoked, shared_state_path,
+};
 pub use insights::{
     InsightsActivity, InsightsModel, InsightsOverview, InsightsPlatform, InsightsReport,
     InsightsSkill, InsightsSkills, InsightsTool, InsightsTopSession, day_label,
@@ -52,6 +58,14 @@ pub use response_store::{IDENTITY_RETENTION_FACTOR, MAX_STORED_RESPONSES, Sqlite
 pub use run_idempotency::{
     ACKNOWLEDGED_RETENTION_SECONDS, FindOrClose, Lookup, MAX_STATUS_GRANT_TTL_SECONDS,
     RETENTION_SECONDS, Reservation, RunRecord, SqliteRunStore,
+};
+pub use session_resources::{
+    ApiSession, ForkSession, LockUpdate, MAX_SESSION_ID_CHARS, MAX_TITLE_LENGTH, MessagePage,
+    NewSession, SessionListQuery, SessionPage, SessionPatch, SessionResourceError,
+    clear_session_tombstone, create_session_api, delete_session_api, fork_session_api,
+    get_session_api, list_sessions_api, patch_session_api, sanitize_title, session_by_title,
+    session_history_messages, session_messages_api, session_model_config, session_tombstoned,
+    set_session_lock_api,
 };
 pub use session_search::{
     AnchoredView, AnchoredWindow, BOUNDARY_END_REASONS, DEMOTED_SOURCES, HIDDEN_SOURCES,

@@ -921,6 +921,7 @@ dependencies = [
  "hermes-tools",
  "regex",
  "reqwest",
+ "ring",
  "rusqlite",
  "saphyr",
  "saphyr-parser",
