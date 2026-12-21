@@ -1,0 +1,570 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use hermes_sqlite::{CronExecutions, SqliteCronClaims};
+use serde_json::{Value, json};
+
+fn cli(root: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(root)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn prepare(root: &Path, jobs: Vec<Value>) -> String {
+    fs::create_dir_all(root.join("cron")).unwrap();
+    fs::write(root.join("config.yaml"), "timezone: UTC\n").unwrap();
+    fs::write(
+        root.join("cron/jobs.json"),
+        json!({"jobs": jobs}).to_string(),
+    )
+    .unwrap();
+    let fixture = root.join("fixture.json");
+    fs::write(&fixture, r#"[{"reply":{"type":"text","chunks":["done"]}}]"#).unwrap();
+    fixture.to_str().unwrap().to_owned()
+}
+
+fn daemon(root: &Path, fixture: Option<&str>, now: &str, extra: &[&str]) -> Output {
+    let mut args = vec![
+        "cron",
+        "daemon",
+        "--enable-scheduler-daemon",
+        "--confirm-python-scheduler-stopped",
+        "--now",
+        now,
+        "--interval-seconds",
+        "60",
+    ];
+    if !extra.iter().any(|arg| *arg == "--max-iterations") {
+        args.push("--max-iterations");
+        args.push("1");
+    }
+    if let Some(fixture) = fixture {
+        args.push("--fixture");
+        args.push(fixture);
+    }
+    args.extend_from_slice(extra);
+    cli(root, &args)
+}
+
+fn assert_ok(out: &Output) -> String {
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn jobs(root: &Path) -> Vec<Value> {
+    let value: Value =
+        serde_json::from_slice(&fs::read(root.join("cron/jobs.json")).unwrap()).unwrap();
+    value["jobs"].as_array().unwrap().clone()
+}
+
+fn interval(id: &str, minutes: i64, next: &str) -> Value {
+    json!({
+        "id": id,
+        "name": id,
+        "prompt": "hi",
+        "enabled": true,
+        "state": "scheduled",
+        "schedule": {"kind": "interval", "minutes": minutes},
+        "next_run_at": next
+    })
+}
+
+#[test]
+fn daemon_requires_explicit_opt_in_and_finite_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let _fixture = prepare(root, vec![interval("j", 60, "2030-01-01T10:00:00+00:00")]);
+    let missing = cli(root, &["cron", "daemon"]);
+    assert!(!missing.status.success());
+    assert!(!root.join("cron/executions.db").exists());
+    assert!(!root.join("sessions.sqlite3").exists());
+    let zero = daemon(
+        root,
+        None,
+        "2030-01-01T10:00:00Z",
+        &["--max-iterations", "0"],
+    );
+    assert!(!zero.status.success());
+    assert!(String::from_utf8_lossy(&zero.stderr).contains("at least 1"));
+}
+
+#[tokio::test]
+async fn bounded_fake_clock_loop_runs_due_job_once_and_records_execution_ledger() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let fixture = prepare(root, vec![interval("j", 60, "2030-01-01T10:00:00+00:00")]);
+    let out = assert_ok(&daemon(
+        root,
+        Some(&fixture),
+        "2030-01-01T10:00:00Z",
+        &["--max-iterations", "3"],
+    ));
+    assert!(out.contains("j: ran 2030-01-01T10:00:00+00:00: succeeded (suppressed)"), "{out}");
+    assert!(out.contains("j: response: done"), "{out}");
+    let stored = &jobs(root)[0];
+    assert_eq!(stored["last_status"], "ok");
+    assert_eq!(stored["last_run_silent"], false);
+    assert_eq!(stored["next_run_at"], "2030-01-01T11:00:00+00:00");
+    assert_eq!(stored["last_dispatch"]["kind"], "on_time");
+    let executions = CronExecutions::open(root.into()).unwrap();
+    let execution = executions.latest("j").unwrap().unwrap();
+    assert_eq!(execution.status, "completed");
+    assert_eq!(execution.delivery_outcome.as_deref(), Some("suppressed"));
+    let claims = SqliteCronClaims::open(root.into()).await.unwrap();
+    assert_eq!(
+        claims
+            .outcome("j", "2030-01-01T10:00:00+00:00")
+            .await
+            .unwrap(),
+        Some(hermes_sqlite::CronOutcome::Succeeded)
+    );
+}
+
+#[test]
+fn missed_policy_books_missed_rows_and_collapses_catch_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut skipped = interval("skip", 60, "2030-01-01T06:00:00+00:00");
+    skipped["catch_up"] = json!(false);
+    let mut caught = interval("catch", 60, "2030-01-01T06:00:00+00:00");
+    caught["catch_up"] = json!(true);
+    let fixture = prepare(root, vec![skipped, caught]);
+    let out = assert_ok(&daemon(root, Some(&fixture), "2030-01-01T10:00:00Z", &[]));
+    assert!(out.contains("skip: missed") && out.contains("catch-up off"), "{out}");
+    assert!(out.contains("catch: ran"), "{out}");
+    let stored = jobs(root);
+    let skip = stored.iter().find(|job| job["id"] == "skip").unwrap();
+    assert!(skip["last_run_at"].is_null());
+    assert_eq!(skip["next_run_at"], "2030-01-01T11:00:00+00:00");
+    let catch = stored.iter().find(|job| job["id"] == "catch").unwrap();
+    assert_eq!(catch["last_status"], "ok");
+    assert_eq!(catch["last_dispatch"]["kind"], "catch_up");
+    assert_eq!(catch["next_run_at"], "2030-01-01T11:00:00+00:00");
+    let executions = CronExecutions::open(root.into()).unwrap();
+    let missed: Vec<_> = executions
+        .list(Some("skip"), 10)
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.status == "missed")
+        .collect();
+    assert_eq!(missed.len(), 1);
+    assert!(missed[0].error.as_deref().unwrap().contains("missed \u{00d7}5"), "{:?}", missed[0]);
+    let collapsed: Vec<_> = executions
+        .list(Some("catch"), 10)
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.status == "missed")
+        .collect();
+    assert_eq!(collapsed.len(), 1);
+    assert!(collapsed[0].error.as_deref().unwrap().contains("collapsed into one catch-up run"));
+    let runs = assert_ok(&cli(root, &["cron", "runs", "skip"]));
+    assert!(runs.contains("missed"), "{runs}");
+}
+
+#[test]
+fn no_agent_scripts_succeed_silence_and_fail() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("scripts")).unwrap();
+    fs::write(root.join("scripts/alert.sh"), "echo 'script works'\n").unwrap();
+    fs::write(root.join("scripts/empty.sh"), "true\n").unwrap();
+    fs::write(
+        root.join("scripts/gate.sh"),
+        "echo '{\"wakeAgent\": false}'\n",
+    )
+    .unwrap();
+    fs::write(root.join("scripts/fail.sh"), "echo out; echo err >&2; exit 2\n").unwrap();
+    let job = |id: &str, script: &str| {
+        let mut job = interval(id, 60, "2030-01-01T10:00:00+00:00");
+        job["prompt"] = json!("");
+        job["no_agent"] = json!(true);
+        job["script"] = json!(script);
+        job
+    };
+    let _fixture = prepare(
+        root,
+        vec![
+            job("a", "alert.sh"),
+            job("e", "empty.sh"),
+            job("g", "gate.sh"),
+            job("f", "fail.sh"),
+        ],
+    );
+    let out = assert_ok(&daemon(root, None, "2030-01-01T10:00:00Z", &[]));
+    assert!(out.contains("a: ran") && out.contains("a: response: script works"), "{out}");
+    assert!(out.contains("e: ran") && out.contains("g: ran"), "{out}");
+    assert!(!out.contains("e: response") && !out.contains("g: response"), "{out}");
+    assert!(out.contains("f: ran") && out.contains("failed"), "{out}");
+    let stored = jobs(root);
+    for id in ["a", "e", "g"] {
+        let entry = stored.iter().find(|job| job["id"] == id).unwrap();
+        assert_eq!(entry["last_status"], "ok", "{id}: {entry}");
+    }
+    assert_eq!(stored[0]["last_run_silent"], false);
+    assert_eq!(stored[1]["last_run_silent"], true);
+    assert_eq!(stored[2]["last_run_silent"], true);
+    let failed = stored.iter().find(|job| job["id"] == "f").unwrap();
+    assert_eq!(failed["last_status"], "error");
+    assert_eq!(failed["failure_streak"], 1);
+    assert!(
+        failed["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("Script exited with code 2"),
+        "{failed}"
+    );
+    let incidents = assert_ok(&cli(root, &["cron", "incidents"]));
+    assert!(incidents.contains("f"), "{incidents}");
+}
+
+#[test]
+fn agent_jobs_load_skills_scripts_and_toolsets() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("skills/greeter")).unwrap();
+    fs::write(
+        root.join("skills/greeter/SKILL.md"),
+        "---\nname: greeter\ndescription: Test skill\n---\n# Greeter\nSKILL_UNIQUE_PHRASE\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("scripts")).unwrap();
+    fs::write(root.join("scripts/pre.sh"), "echo PRE_SCRIPT_PHRASE\n").unwrap();
+    let mut job = interval("rich", 60, "2030-01-01T10:00:00+00:00");
+    job["script"] = json!("pre.sh");
+    job["skills"] = json!(["greeter"]);
+    job["enabled_toolsets"] = json!(["todo", "memory"]);
+    let fixture = prepare(root, vec![job]);
+    let out = assert_ok(&daemon(root, Some(&fixture), "2030-01-01T10:00:00Z", &[]));
+    assert!(out.contains("rich: ran") && out.contains("rich: response: done"), "{out}");
+    let connection = rusqlite::Connection::open(root.join("sessions.sqlite3")).unwrap();
+    let payloads: Vec<String> = {
+        let mut statement = connection
+            .prepare("SELECT payload FROM messages WHERE session_id LIKE 'cron-%'")
+            .unwrap();
+        let rows = statement.query_map([], |row| row.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    let joined = payloads.join("\n");
+    assert!(joined.contains("SKILL_UNIQUE_PHRASE"), "{joined}");
+    assert!(joined.contains("PRE_SCRIPT_PHRASE"), "{joined}");
+    let tool_names: String = connection
+        .query_row(
+            "SELECT tool_names FROM session_metadata WHERE session_id LIKE 'cron-%' \
+             AND tool_names IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let parsed: Value = serde_json::from_str(&tool_names).unwrap();
+    let names: Vec<String> = parsed["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|definition| definition["function"]["name"].as_str().map(str::to_owned))
+        .collect();
+    assert!(names.contains(&"todo_list".to_owned()), "{names:?}");
+    assert!(names.contains(&"memory".to_owned()), "{names:?}");
+    assert!(!names.contains(&"cronjob_manage".to_owned()), "{names:?}");
+    assert!(!names.contains(&"terminal".to_owned()), "{names:?}");
+}
+
+#[test]
+fn runtime_lifecycle_guard_blocks_scripts_and_pauses_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("scripts")).unwrap();
+    let marker = root.join("ran.marker");
+    fs::write(
+        root.join("scripts/bad.sh"),
+        format!(
+            "hermes gateway restart\ntouch {}\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    let mut job = interval("bad", 60, "2030-01-01T10:00:00+00:00");
+    job["no_agent"] = json!(true);
+    job["script"] = json!("bad.sh");
+    job["prompt"] = json!("");
+    let _fixture = prepare(root, vec![job]);
+    let out = assert_ok(&daemon(root, None, "2030-01-01T10:00:00Z", &[]));
+    assert!(out.contains("bad: blocked by lifecycle guard"), "{out}");
+    assert!(!marker.exists(), "blocked script must not execute");
+    let stored = &jobs(root)[0];
+    assert_eq!(stored["state"], "paused");
+    assert_eq!(stored["enabled"], false);
+    assert!(
+        stored["paused_reason"]
+            .as_str()
+            .unwrap()
+            .contains("gateway lifecycle command")
+    );
+}
+
+#[test]
+fn quota_hold_parks_interval_job_past_provider_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let fixture = prepare(root, vec![interval("q", 1, "2030-01-01T10:00:00+00:00")]);
+    fs::write(
+        &fixture,
+        r#"[{"error":"Codex provider quota exhausted (429); retry after 120s."}]"#,
+    )
+    .unwrap();
+    let out = assert_ok(&daemon(root, Some(&fixture), "2030-01-01T10:00:00Z", &[]));
+    assert!(out.contains("failed"), "{out}");
+    let stored = &jobs(root)[0];
+    assert_eq!(stored["last_status"], "error");
+    assert_eq!(stored["failure_streak"], 1);
+    assert!(stored["last_error"].as_str().unwrap().contains("quota"), "{stored}");
+    assert_eq!(stored["next_run_at"], "2030-01-01T10:03:00+00:00");
+    assert_eq!(stored["quota_hold_until"], "2030-01-01T10:03:00+00:00");
+    let executions = CronExecutions::open(root.into()).unwrap();
+    let execution = executions.latest("q").unwrap().unwrap();
+    assert_eq!(execution.status, "failed");
+    assert_eq!(execution.delivery_outcome.as_deref(), Some("suppressed"));
+
+    // Inside the hold window the job does not fire again.
+    fs::write(&fixture, r#"[{"reply":{"type":"text","chunks":["after hold"]}}]"#).unwrap();
+    let inside = assert_ok(&daemon(root, Some(&fixture), "2030-01-01T10:02:00Z", &[]));
+    assert!(!inside.contains("ran"), "{inside}");
+    assert_eq!(jobs(root)[0]["last_status"], "error");
+    // At the boundary it fires once and clears the hold marker.
+    let resumed = assert_ok(&daemon(root, Some(&fixture), "2030-01-01T10:03:00Z", &[]));
+    assert!(resumed.contains("ran") && resumed.contains("succeeded"), "{resumed}");
+    let stored = &jobs(root)[0];
+    assert_eq!(stored["last_status"], "ok");
+    assert!(stored.get("quota_hold_until").is_none_or(Value::is_null));
+    assert_eq!(stored["next_run_at"], "2030-01-01T10:04:00+00:00");
+}
+
+#[test]
+fn unreachable_failure_uses_bounded_retry_ladder_without_spending_repeat_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut job = interval("u", 24 * 60, "2030-01-01T10:00:00+00:00");
+    job["repeat"] = json!({"times": null, "completed": 0});
+    let fixture = prepare(root, vec![job]);
+    fs::write(&fixture, r#"[{"error":"ConnectError: nodename nor servname provided"}]"#).unwrap();
+    let out = assert_ok(&daemon(root, Some(&fixture), "2030-01-01T10:00:00Z", &[]));
+    assert!(out.contains("failed"), "{out}");
+    let stored = &jobs(root)[0];
+    assert_eq!(stored["last_status"], "error");
+    assert_eq!(stored["next_run_at"], "2030-01-01T10:05:00+00:00");
+    assert_eq!(stored["unreachable_retry"]["attempt"], 1);
+    assert_eq!(stored["unreachable_retry"]["at"], "2030-01-01T10:05:00+00:00");
+    assert_eq!(stored["unreachable_retry"]["cause"], "model_unreachable");
+    assert_eq!(stored["repeat"]["completed"], 1);
+
+    fs::write(&fixture, r#"[{"reply":{"type":"text","chunks":["recovered"]}}]"#).unwrap();
+    let retried = assert_ok(&daemon(root, Some(&fixture), "2030-01-01T10:05:00Z", &[]));
+    assert!(retried.contains("ran") && retried.contains("succeeded"), "{retried}");
+    let stored = &jobs(root)[0];
+    assert_eq!(stored["last_status"], "ok");
+    assert_eq!(stored["repeat"]["completed"], 1, "a ladder rung must not count again");
+    assert!(stored.get("unreachable_retry").is_none_or(Value::is_null));
+    assert_eq!(stored["next_run_at"], "2030-01-02T10:05:00+00:00");
+}
+
+#[test]
+fn outbound_delivery_refusals_are_recorded_in_gateway_ledger() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut job = interval("j", 60, "2030-01-01T10:00:00+00:00");
+    job["deliver"] = json!("telegram:123");
+    let mut origin = interval("o", 60, "2030-01-01T10:00:00+00:00");
+    origin["deliver"] = json!("origin");
+    let fixture = prepare(root, vec![job, origin]);
+    fs::write(
+        &fixture,
+        r#"[{"reply":{"type":"text","chunks":["done"]}},{"reply":{"type":"text","chunks":["done2"]}}]"#,
+    )
+    .unwrap();
+    let out = assert_ok(&daemon(root, Some(&fixture), "2030-01-01T10:00:00Z", &[]));
+    assert!(out.contains("succeeded (delivery failed"), "{out}");
+    let stored = jobs(root);
+    let telegram = stored.iter().find(|job| job["id"] == "j").unwrap();
+    assert_eq!(telegram["last_status"], "delivery_failed");
+    assert!(
+        telegram["last_delivery_error"]
+            .as_str()
+            .unwrap()
+            .contains("outbound delivery is disabled"),
+        "{telegram}"
+    );
+    let unresolved = stored.iter().find(|job| job["id"] == "o").unwrap();
+    assert_eq!(unresolved["last_status"], "ok");
+    let executions = CronExecutions::open(root.into()).unwrap();
+    let telemetry = executions.latest("j").unwrap().unwrap();
+    assert_eq!(telemetry.status, "completed");
+    assert_eq!(telemetry.delivery_outcome.as_deref(), Some("failed"));
+    let origin_execution = executions.latest("o").unwrap().unwrap();
+    assert_eq!(origin_execution.delivery_outcome.as_deref(), Some("not_configured"));
+    let ledger = hermes_sqlite::SqliteDeliveryLedger::open(root.into());
+    let row = ledger
+        .get(&format!("cron:{}:0", telemetry.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.job_id.as_deref(), Some("j"));
+    assert_eq!(row.content.as_deref(), Some("done"));
+    assert_eq!(row.state, hermes_sqlite::DeliveryState::Failed);
+    assert_eq!(row.attempts, 1);
+    assert_eq!(row.platform.as_deref(), Some("telegram"));
+    assert_eq!(row.chat_id.as_deref(), Some("123"));
+    assert!(ledger.list().unwrap().iter().all(|row| !row.id.contains(&origin_execution.id)));
+}
+
+#[tokio::test]
+async fn stale_claims_and_stale_execution_rows_are_fenced() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let fixture = prepare(root, vec![interval("j", 60, "2030-01-01T10:00:00+00:00")]);
+    let now = chrono::DateTime::parse_from_rfc3339("2030-01-01T10:00:00Z")
+        .unwrap()
+        .timestamp();
+    let claims = SqliteCronClaims::open(root.into()).await.unwrap();
+    claims
+        .try_claim_at("j", "2030-01-01T10:00:00+00:00", now - 2000)
+        .await
+        .unwrap()
+        .unwrap();
+    let executions = CronExecutions::open(root.into()).unwrap();
+    executions
+        .create(
+            "j",
+            "scheduler",
+            Some("2030-01-01T09:00:00+00:00"),
+            "dead-process",
+            999_999,
+            None,
+            "2030-01-01T09:00:00Z",
+        )
+        .unwrap();
+    let out = assert_ok(&daemon(root, Some(&fixture), "2030-01-01T10:00:00Z", &[]));
+    assert!(out.contains("recovered stale execution"), "{out}");
+    assert!(out.contains("recovered stale claim"), "{out}");
+    assert!(out.contains("already finished; advanced"), "{out}");
+    let stored = &jobs(root)[0];
+    assert!(stored["last_run_at"].is_null());
+    assert_eq!(stored["next_run_at"], "2030-01-01T11:00:00+00:00");
+    assert_eq!(
+        claims
+            .outcome("j", "2030-01-01T10:00:00+00:00")
+            .await
+            .unwrap(),
+        Some(hermes_sqlite::CronOutcome::Failed)
+    );
+    let rows = executions.list(Some("j"), 10).unwrap();
+    assert!(rows.iter().any(|row| row.status == "unknown" && row.process_id == "dead-process"));
+}
+
+#[test]
+fn daemon_lock_prevents_a_second_scheduler_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let _fixture = prepare(root, vec![]);
+    fs::create_dir_all(root.join("cron")).unwrap();
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(root.join("cron/.scheduler-daemon.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    let out = daemon(root, None, "2030-01-01T10:00:00Z", &[]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("already running"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn cron_cancel_stops_a_running_script_and_books_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("scripts")).unwrap();
+    let marker = root.join("finished.marker");
+    fs::write(
+        root.join("scripts/sleep.sh"),
+        format!("sleep 20\ntouch {}\n", marker.display()),
+    )
+    .unwrap();
+    let mut job = interval("cancel", 60, &chrono::Utc::now().to_rfc3339());
+    job["no_agent"] = json!(true);
+    job["script"] = json!("sleep.sh");
+    job["prompt"] = json!("");
+    job["failure_streak"] = json!(0);
+    let _fixture = prepare(root, vec![job]);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(root)
+        .args([
+            "cron",
+            "daemon",
+            "--enable-scheduler-daemon",
+            "--confirm-python-scheduler-stopped",
+            "--max-iterations",
+            "1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let mut claimed = false;
+    while started.elapsed() < Duration::from_secs(15) {
+        if let Ok(connection) = rusqlite::Connection::open(root.join("sessions.sqlite3"))
+            && let Ok(exists) = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM cron_claims WHERE job_id='cancel')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            && exists
+        {
+            claimed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(claimed, "daemon did not claim the script job");
+    let cancel = cli(root, &["cron", "cancel", "cancel", "--reason", "operator stop"]);
+    assert!(cancel.status.success());
+    let finished = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            finished.elapsed() < Duration::from_secs(15),
+            "daemon did not stop after cancel"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let output = child.wait_with_output().unwrap();
+    let out = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(status.success(), "{out}{}", String::from_utf8_lossy(&output.stderr));
+    assert!(out.contains("cancel: ran") && out.contains("cancelled"), "{out}");
+    assert!(!marker.exists(), "cancelled script must not complete");
+    let stored = &jobs(root)[0];
+    assert_eq!(stored["last_status"], "cancelled");
+    assert_eq!(stored["failure_streak"], 0);
+    assert!(stored["last_error"].is_null());
+    let executions = CronExecutions::open(root.into()).unwrap();
+    let execution = executions.latest("cancel").unwrap().unwrap();
+    assert_eq!(execution.status, "cancelled");
+}

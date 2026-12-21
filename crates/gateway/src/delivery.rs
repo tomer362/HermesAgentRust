@@ -485,6 +485,61 @@ pub struct DeliveryLedgerRecord {
 
 pub const OUTBOUND_DISABLED: &str = "outbound delivery is disabled";
 
+/// One cron delivery request: content plus the job/execution identity the ledger row carries.
+#[derive(Clone, Debug)]
+pub struct CronDeliveryRequest<'a> {
+    pub execution_id: &'a str,
+    pub job_id: &'a str,
+    pub session_key: &'a str,
+    pub content: &'a str,
+    pub adapter_profile: Option<&'a str>,
+    pub targets: &'a [DeliveryTarget],
+}
+
+/// Result of one cron target attempt, paired with the durable ledger row id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CronDeliveryResult {
+    pub obligation_id: String,
+    pub result: DeliveryResult,
+}
+
+/// Default transport policy: outbound delivery is not implemented in this port, so every
+/// non-local target fails with the same refusal the router's legacy path uses.
+pub fn refused_send(target: &DeliveryTarget, _content: &str) -> DeliveryResult {
+    refused(target)
+}
+
+fn cron_obligation_id(execution_id: &str, index: usize) -> String {
+    format!("cron:{execution_id}:{index}")
+}
+
+/// Parse the ledger's stored cron obligation back into a delivery target.
+fn target_from_record(record: &hermes_sqlite::DeliveryLedgerRecord) -> DeliveryTarget {
+    let platform = record
+        .platform
+        .clone()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| {
+            record
+                .target
+                .split(':')
+                .next()
+                .unwrap_or(record.target.as_str())
+                .to_owned()
+        });
+    if platform.eq_ignore_ascii_case("local") {
+        return DeliveryTarget::parse("local", None, |_| false);
+    }
+    DeliveryTarget {
+        platform: PlatformId::new(&platform),
+        chat_id: record.chat_id.clone().filter(|value| !value.is_empty()),
+        thread_id: record.thread_id.clone(),
+        is_origin: false,
+        is_explicit: record.chat_id.as_deref().is_some_and(|value| !value.is_empty()),
+        unknown_platform: None,
+    }
+}
+
 /// Routes content to targets. Outbound transports are not implemented, so the default router
 /// refuses every non-local target; when a ledger is configured, every attempt is recorded there.
 #[derive(Default)]
@@ -507,6 +562,80 @@ impl DeliveryRouter {
     /// Refuse every target, recording each attempt when a ledger is configured.
     pub fn deliver(&self, targets: &[DeliveryTarget]) -> Vec<DeliveryResult> {
         self.deliver_with(targets, refused, now())
+    }
+
+    /// Deliver one cron job's content through `send`, recording a full ledger obligation per
+    /// target (job id, execution-derived stable id, platform/chat/thread and content). Failures
+    /// carry the same retry/backoff or dead-target disposition as `retry_not_before`.
+    pub fn deliver_cron(
+        &self,
+        request: &CronDeliveryRequest<'_>,
+        mut send: impl FnMut(&DeliveryTarget, &str) -> DeliveryResult,
+        now: f64,
+    ) -> Vec<CronDeliveryResult> {
+        request
+            .targets
+            .iter()
+            .enumerate()
+            .map(|(index, target)| {
+                let obligation_id = cron_obligation_id(request.execution_id, index);
+                let target_string = target.to_target_string();
+                if let Some(ledger) = &self.ledger {
+                    let _ = ledger.record_obligation(
+                        &NewObligation {
+                            obligation_id: &obligation_id,
+                            target: &target_string,
+                            job_id: Some(request.job_id),
+                            session_key: request.session_key,
+                            platform: target.platform.as_str(),
+                            chat_id: target.chat_id.as_deref().unwrap_or(""),
+                            thread_id: target.thread_id.as_deref(),
+                            content: request.content,
+                            adapter_profile: request.adapter_profile,
+                            owner: owner_stamp(),
+                        },
+                        now,
+                    );
+                    let _ = ledger.mark_attempting(&obligation_id, now);
+                }
+                let result = send(target, request.content);
+                if let Some(ledger) = &self.ledger {
+                    record_cron_ledger_outcome(ledger, &obligation_id, &result, now);
+                }
+                CronDeliveryResult {
+                    obligation_id,
+                    result,
+                }
+            })
+            .collect()
+    }
+
+    /// Retry due cron ledger obligations (failed rows whose backoff elapsed). Non-cron ledger
+    /// rows are left to the gateway's own runtime sweeps.
+    pub fn retry_cron_due(
+        &self,
+        limit: u32,
+        mut send: impl FnMut(&DeliveryTarget, &str) -> DeliveryResult,
+        now: f64,
+    ) -> Vec<CronDeliveryResult> {
+        let Some(ledger) = &self.ledger else {
+            return Vec::new();
+        };
+        let due = ledger.due(now, limit).unwrap_or_default();
+        due.into_iter()
+            .filter(|record| record.id.starts_with("cron:"))
+            .map(|record| {
+                let target = target_from_record(&record);
+                let content = record.content.clone().unwrap_or_default();
+                let _ = ledger.mark_attempting(&record.id, now);
+                let result = send(&target, &content);
+                record_cron_ledger_outcome(ledger, &record.id, &result, now);
+                CronDeliveryResult {
+                    obligation_id: record.id,
+                    result,
+                }
+            })
+            .collect()
     }
 
     /// Deliver through `send`, recording the obligation, attempt and outcome transitions.
@@ -581,6 +710,38 @@ impl DeliveryRouter {
                 result
             })
             .collect()
+    }
+}
+
+fn record_cron_ledger_outcome(
+    ledger: &SqliteDeliveryLedger,
+    obligation_id: &str,
+    result: &DeliveryResult,
+    now: f64,
+) {
+    if result.success {
+        let _ = ledger.mark_delivered(obligation_id, now);
+        return;
+    }
+    let error = result.error.as_deref().unwrap_or("delivery failed");
+    if error.trim_start().starts_with("unknown_platform:") {
+        let _ = ledger.mark_failed(obligation_id, error, None, now);
+        let _ = ledger.mark_abandoned(obligation_id, now);
+        return;
+    }
+    let attempts = ledger
+        .get(obligation_id)
+        .ok()
+        .flatten()
+        .map_or(1, |row| row.attempts);
+    match retry_not_before(now, Some(error), attempts) {
+        Some(next_attempt_at) => {
+            let _ = ledger.mark_failed(obligation_id, error, Some(next_attempt_at), now);
+        }
+        None => {
+            let _ = ledger.mark_failed(obligation_id, error, None, now);
+            let _ = ledger.mark_abandoned(obligation_id, now);
+        }
     }
 }
 
@@ -1037,5 +1198,93 @@ mod tests {
         assert_ne!(a, compute_obligation_id("sk1", "msg2", "hello"));
         assert_ne!(a, compute_obligation_id("sk1", "msg1", "other"));
         assert_eq!(a.len(), 24);
+    }
+
+    #[test]
+    fn cron_delivery_records_full_obligations_and_retries_with_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = SqliteDeliveryLedger::open(dir.path().into());
+        let router = DeliveryRouter::with_ledger(ledger.clone());
+        let targets = vec![
+            DeliveryTarget::parse("telegram:42:7", None, known),
+            DeliveryTarget::parse("nope:1", None, known),
+        ];
+        let request = CronDeliveryRequest {
+            execution_id: "exec-1",
+            job_id: "job-1",
+            session_key: "cron:job-1",
+            content: "report body",
+            adapter_profile: Some("work"),
+            targets: &targets,
+        };
+        let results = router.deliver_cron(
+            &request,
+            |target, content| {
+                assert_eq!(content, "report body");
+                if target.platform.as_str() == "telegram" {
+                    DeliveryResult {
+                        target: target.to_target_string(),
+                        success: false,
+                        message_id: None,
+                        error: Some("temporary network error".into()),
+                    }
+                } else {
+                    refused(target)
+                }
+            },
+            100.0,
+        );
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].obligation_id, "cron:exec-1:0");
+        let first = ledger.get("cron:exec-1:0").unwrap().unwrap();
+        assert_eq!(first.job_id.as_deref(), Some("job-1"));
+        assert_eq!(first.content.as_deref(), Some("report body"));
+        assert_eq!(first.platform.as_deref(), Some("telegram"));
+        assert_eq!(first.chat_id.as_deref(), Some("42"));
+        assert_eq!(first.thread_id.as_deref(), Some("7"));
+        assert_eq!(first.adapter_profile.as_deref(), Some("work"));
+        assert_eq!(first.state, hermes_sqlite::DeliveryState::Failed);
+        assert_eq!(first.attempts, 1);
+        assert_eq!(first.next_attempt_at, Some(220.0));
+        // Unknown platform is refused as a dead target: no retry backoff survives.
+        assert_eq!(
+            ledger.get("cron:exec-1:1").unwrap().unwrap().state,
+            hermes_sqlite::DeliveryState::Abandoned
+        );
+
+        // Before the backoff deadline nothing is retried; once it elapses the fake platform receives it.
+        let mut sent = Vec::new();
+        let early = router.retry_cron_due(
+            10,
+            |target, content| {
+                sent.push((target.to_target_string(), content.to_owned()));
+                DeliveryResult {
+                    target: target.to_target_string(),
+                    success: true,
+                    message_id: Some("m1".into()),
+                    error: None,
+                }
+            },
+            219.0,
+        );
+        assert!(early.is_empty(), "{sent:?}");
+        let due = router.retry_cron_due(
+            10,
+            |target, content| {
+                sent.push((target.to_target_string(), content.to_owned()));
+                DeliveryResult {
+                    target: target.to_target_string(),
+                    success: true,
+                    message_id: Some("m1".into()),
+                    error: None,
+                }
+            },
+            220.0,
+        );
+        assert_eq!(sent, vec![("telegram:42:7".to_owned(), "report body".to_owned())]);
+        assert_eq!(due.len(), 1);
+        let delivered = ledger.get("cron:exec-1:0").unwrap().unwrap();
+        assert_eq!(delivered.state, hermes_sqlite::DeliveryState::Delivered);
+        assert_eq!(delivered.attempts, 2);
     }
 }
