@@ -21,7 +21,7 @@
 //! Remaining gaps: auto-threading and thread naming/participation persistence, history backfill
 //! and missed-message recovery, forum channel posting, voice/Opus, username allowlist resolution,
 //! `DISCORD_ALLOW_BOTS` and the bot loop guard, live interaction authorization callback (snapshot
-//! + env reload only), gateway command registry sync, proxies, the Gateway liveness watchdog,
+//! and env reload only), gateway command registry sync, proxies, the Gateway liveness watchdog,
 //! reaction cleanup on errors, and the Discord recovery ledger.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -1838,13 +1838,12 @@ impl DiscordPlatform {
         }
         let mut part =
             reqwest::multipart::Part::bytes(bytes.clone()).file_name(default_name.clone());
-        if let Some(mime) = mime.as_deref() {
-            if let Ok(with_mime) = reqwest::multipart::Part::bytes(bytes)
+        if let Some(mime) = mime.as_deref()
+            && let Ok(with_mime) = reqwest::multipart::Part::bytes(bytes)
                 .file_name(default_name.clone())
                 .mime_str(mime)
-            {
-                part = with_mime;
-            }
+        {
+            part = with_mime;
         }
         let form = reqwest::multipart::Form::new()
             .text("payload_json", payload.to_string())
@@ -1942,8 +1941,6 @@ impl DiscordPlatform {
                 };
                 if kind == 6 && !rendered.is_empty() {
                     parts.push(format!("<@{rendered}>"));
-                } else if kind == 4 && !rendered.is_empty() {
-                    parts.push(rendered);
                 } else if !rendered.is_empty() {
                     parts.push(rendered);
                 }

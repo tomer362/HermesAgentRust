@@ -77,9 +77,7 @@ async fn api(
         .unwrap_or("")
         .to_owned();
     let multipart = content_type.starts_with("multipart/form-data");
-    let parsed: Value = if body.is_empty() {
-        Value::Null
-    } else if multipart {
+    let parsed: Value = if body.is_empty() || multipart {
         Value::Null
     } else {
         serde_json::from_slice(&body).unwrap_or(Value::Null)

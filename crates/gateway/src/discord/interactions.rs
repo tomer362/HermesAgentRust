@@ -6,6 +6,9 @@ use std::collections::HashSet;
 
 use serde_json::{Value, json};
 
+/// Optional live authorization probe layered over the connect-time allowlist snapshot.
+pub type LiveAuth<'a> = &'a dyn Fn(&str) -> Option<bool>;
+
 fn truthy(raw: Option<String>) -> bool {
     raw.is_some_and(|value| {
         matches!(
@@ -87,9 +90,9 @@ fn csv_set(raw: &str) -> HashSet<String> {
     {
         return items
             .into_iter()
-            .filter_map(|item| match item {
-                Value::String(text) => Some(text.trim().to_owned()),
-                other => Some(other.to_string()),
+            .map(|item| match item {
+                Value::String(text) => text.trim().to_owned(),
+                other => other.to_string(),
             })
             .filter(|item| !item.is_empty())
             .collect();
@@ -123,6 +126,7 @@ pub fn component_chat_context(
     ("group", channel_id, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn user_gate_allows(
     interaction: &Value,
     user_id: &str,
@@ -130,7 +134,7 @@ fn user_gate_allows(
     allowed_roles: &HashSet<String>,
     pairing_approved: bool,
     env: &dyn Fn(&str) -> Option<String>,
-    live_auth: Option<&dyn Fn(&str) -> Option<bool>>,
+    live_auth: Option<LiveAuth<'_>>,
     in_dm: bool,
 ) -> bool {
     if truthy(env("DISCORD_ALLOW_ALL_USERS")) || truthy(env("GATEWAY_ALLOW_ALL_USERS")) {
@@ -178,7 +182,7 @@ pub fn component_check_auth(
     allowed_role_ids: &HashSet<String>,
     pairing_approved: bool,
     env: &dyn Fn(&str) -> Option<String>,
-    live_auth: Option<&dyn Fn(&str) -> Option<bool>>,
+    live_auth: Option<LiveAuth<'_>>,
 ) -> bool {
     let Some(user_id) = interaction_user_id(interaction) else {
         return false;
@@ -252,7 +256,7 @@ pub fn slash_authorization(
     ignored_channels: &HashSet<String>,
     pairing_approved: bool,
     env: &dyn Fn(&str) -> Option<String>,
-    live_auth: Option<&dyn Fn(&str) -> Option<bool>>,
+    live_auth: Option<LiveAuth<'_>>,
 ) -> Result<(), String> {
     let (keys, in_dm) = channel_keys_from_interaction(interaction);
     if !in_dm {

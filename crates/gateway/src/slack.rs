@@ -96,6 +96,9 @@ const DEDUP_MAX: usize = 5000;
 const PROCESSED_TS_MAX: usize = 5000;
 const CACHE_MAX: usize = 5000;
 
+type SlashContextKey = (String, String, String);
+type SlashContextMap = HashMap<SlashContextKey, (String, Instant)>;
+
 /// Known gateway slash-command names (upstream `COMMAND_REGISTRY` names and aliases), used to
 /// rewrite a leading `!cmd` typed in a Slack thread where slash commands are rejected.
 const KNOWN_COMMANDS: &[&str] = &[
@@ -548,7 +551,7 @@ pub struct SlackPlatform {
     clarify_messages: Mutex<HashMap<String, (String, String, String)>>,
     clarify_resolved: Mutex<HashMap<String, bool>>,
     interaction_decisions: Mutex<Vec<Value>>,
-    slash_contexts: Mutex<HashMap<(String, String, String), (String, Instant)>>,
+    slash_contexts: Mutex<SlashContextMap>,
     reacting_messages: Mutex<HashSet<String>>,
 }
 
@@ -2575,9 +2578,8 @@ impl SlackPlatform {
             sealed = self.seal_stream(key, stream, None).await;
         }
         let wants_blocks = self.maybe_blocks(text).is_some();
-        let committed;
-        if sealed && !replace && !wants_blocks {
-            committed = true;
+        let committed = if sealed && !replace && !wants_blocks {
+            true
         } else {
             let shown = if replace {
                 text.to_owned()
@@ -2587,8 +2589,8 @@ impl SlackPlatform {
             let edited = self
                 .edit_message_inner(&key.1, &stream.ts, &shown, true, metadata)
                 .await;
-            committed = edited.success || (sealed && !replace);
-        }
+            edited.success || (sealed && !replace)
+        };
         if !committed {
             return None;
         }
@@ -2933,6 +2935,7 @@ impl SlackPlatform {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn complete_external_upload(
         &self,
         upload_url: &str,
@@ -3462,6 +3465,7 @@ impl SlackPlatform {
             Ok(payload) => {
                 let ts = id_text(payload.get("ts"));
                 if let Some(ts) = ts.as_deref() {
+                    let resolved_chat = self.dm_target(chat_id).await;
                     self.clarify_resolved
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3471,11 +3475,7 @@ impl SlackPlatform {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .insert(
                             clarify_id.to_owned(),
-                            (
-                                self.dm_target(chat_id).await,
-                                ts.to_owned(),
-                                question.to_owned(),
-                            ),
+                            (resolved_chat, ts.to_owned(), question.to_owned()),
                         );
                     let _ = session_key;
                 }
@@ -3765,14 +3765,13 @@ impl SlackPlatform {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if contexts.len() >= CACHE_MAX {
             contexts.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(30 * 60));
-            if contexts.len() >= CACHE_MAX {
-                if let Some(oldest) = contexts
+            if contexts.len() >= CACHE_MAX
+                && let Some(oldest) = contexts
                     .iter()
                     .min_by_key(|(_, (_, at))| *at)
                     .map(|(key, _)| key.clone())
-                {
-                    contexts.remove(&oldest);
-                }
+            {
+                contexts.remove(&oldest);
             }
         }
         contexts.insert(
