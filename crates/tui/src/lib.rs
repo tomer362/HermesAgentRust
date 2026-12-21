@@ -1,0 +1,27 @@
+//! Bounded Ratatui/Crossterm terminal client for the Hermes JSON-RPC gateway.
+//!
+//! The crate is split into a transport layer ([`transport`]), a JSON-RPC
+//! client loop ([`client`]), wire payload parsing ([`protocol`]), a pure
+//! application state machine ([`app`]) and the Ratatui renderer ([`ui`]).
+//! `hermes-tui` (the binary) wires them to a real terminal; CI exercises the
+//! same state machine and RPC loop over loopback stdio/WebSocket transports
+//! and Ratatui's `TestBackend`.
+
+#![forbid(unsafe_code)]
+
+pub mod app;
+pub mod client;
+pub mod protocol;
+pub mod transport;
+pub mod ui;
+
+pub use app::{
+    App, AppOptions, ConnectionState, Effect, PendingPrompt, PromptKind, RecoveryPlan, RequestTag,
+    Role, SessionPickerState, SlashCommandDef, StreamingTurn, TranscriptEntry,
+    plan_gateway_recovery,
+};
+pub use client::{ClientIncoming, RpcClient, RpcConnection, spawn_client};
+pub use transport::{
+    BoxedFrameIo, ChildStdioIo, FrameIo, StdioFrameIo, TransportError, WebSocketFrameIo,
+    connect_websocket,
+};

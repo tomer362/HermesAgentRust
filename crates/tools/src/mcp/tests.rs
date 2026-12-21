@@ -111,6 +111,150 @@ mcp_servers:
 }
 
 #[test]
+fn parses_remote_transport_auth_tls_proxy_and_lifecycle_options() {
+    let servers = parse(
+        r#"
+mcp_servers:
+  remote:
+    url: https://example.invalid/mcp
+    transport: sse
+    auth: oauth
+    headers:
+      Authorization: Bearer ${API_KEY}
+    ssl_verify: false
+    client_cert: ["${userHome}/cert.pem", "${userHome}/key.pem"]
+    strict_redirect_headers: true
+    proxy: "http://proxy.invalid:8080"
+    protocol: legacy
+    keepalive_interval: 42
+    idle_timeout_seconds: 60
+    max_lifetime_seconds: 0
+    max_reconnect_retries: 7
+    max_initial_connect_retries: 2
+    reconnect_backoff_seconds: 0.5
+    reconnect_backoff_max_seconds: 10
+    parked_retry_interval_seconds: 120
+    oauth:
+      client_id: client
+      client_secret: "${API_KEY}"
+      scope: "read write"
+      token_endpoint: "https://idp.invalid/token"
+      user_agent: Hermes-Test/1
+      timeout: 15
+  nested_lifecycle:
+    url: https://example.invalid/mcp
+    lifecycle:
+      keepalive_interval: 30
+      idle_timeout_seconds: 20
+      max_lifetime_seconds: 300
+"#,
+    );
+    let remote = &servers["remote"];
+    assert_eq!(remote.transport.as_deref(), Some("sse"));
+    assert_eq!(remote.auth.as_deref(), Some("oauth"));
+    assert!(remote.is_oauth());
+    assert_eq!(
+        remote.http_transport().unwrap(),
+        super::transport::HttpTransport::Sse
+    );
+    assert!(!remote.ssl_verify);
+    assert_eq!(remote.headers["Authorization"], "Bearer secret-value");
+    assert!(
+        remote
+            .client_cert
+            .as_deref()
+            .unwrap()
+            .ends_with("/cert.pem")
+    );
+    assert!(remote.client_key.as_deref().unwrap().ends_with("/key.pem"));
+    assert!(remote.client_cert_passphrase.is_none());
+    assert!(remote.strict_redirect_headers);
+    assert_eq!(remote.proxy.as_deref(), Some("http://proxy.invalid:8080"));
+    assert_eq!(remote.protocol, "legacy");
+    assert_eq!(remote.oauth.client_id.as_deref(), Some("client"));
+    assert_eq!(remote.oauth.client_secret.as_deref(), Some("secret-value"));
+    assert_eq!(remote.oauth.scope.as_deref(), Some("read write"));
+    assert_eq!(
+        remote.oauth.token_endpoint.as_deref(),
+        Some("https://idp.invalid/token")
+    );
+    assert_eq!(
+        remote.oauth.timeout,
+        Some(std::time::Duration::from_secs(15))
+    );
+    let lifecycle = &remote.lifecycle;
+    assert_eq!(
+        lifecycle.keepalive_interval,
+        Some(std::time::Duration::from_secs(42))
+    );
+    assert_eq!(
+        lifecycle.idle_timeout,
+        Some(std::time::Duration::from_secs(60))
+    );
+    assert_eq!(lifecycle.max_lifetime, None);
+    assert_eq!(lifecycle.max_reconnect_retries, 7);
+    assert_eq!(lifecycle.max_initial_connect_retries, 2);
+    assert_eq!(
+        lifecycle.reconnect_backoff_base,
+        std::time::Duration::from_millis(500)
+    );
+    assert_eq!(
+        lifecycle.reconnect_backoff_max,
+        std::time::Duration::from_secs(10)
+    );
+    assert_eq!(
+        lifecycle.parked_retry_interval,
+        std::time::Duration::from_secs(120)
+    );
+
+    let defaults = parse("mcp_servers:\n  s: {url: https://example.invalid/mcp}\n");
+    let config = &defaults["s"];
+    assert_eq!(
+        config.http_transport().unwrap(),
+        super::transport::HttpTransport::StreamableHttp
+    );
+    assert!(config.ssl_verify);
+    assert!(!config.strict_redirect_headers);
+    assert_eq!(config.protocol, "auto");
+    assert_eq!(config.lifecycle.max_reconnect_retries, 5);
+    assert_eq!(config.lifecycle.max_initial_connect_retries, 3);
+
+    let nested = &servers["nested_lifecycle"];
+    assert_eq!(
+        nested.lifecycle.keepalive_interval,
+        Some(std::time::Duration::from_secs(30))
+    );
+    assert_eq!(
+        nested.lifecycle.idle_timeout,
+        Some(std::time::Duration::from_secs(20))
+    );
+    assert_eq!(
+        nested.lifecycle.max_lifetime,
+        Some(std::time::Duration::from_secs(300))
+    );
+}
+
+#[test]
+fn client_cert_list_third_element_is_passphrase_and_invalid_transport_fails_closed() {
+    let servers = parse(
+        r#"
+mcp_servers:
+  cert:
+    url: https://example.invalid/mcp
+    client_cert: ["/tmp/cert.pem", "/tmp/key.pem", "secret"]
+  bad_transport:
+    url: https://example.invalid/mcp
+    transport: websocket
+"#,
+    );
+    let cert = &servers["cert"];
+    assert_eq!(cert.client_cert.as_deref(), Some("/tmp/cert.pem"));
+    assert_eq!(cert.client_key.as_deref(), Some("/tmp/key.pem"));
+    assert_eq!(cert.client_cert_passphrase.as_deref(), Some("secret"));
+    assert!(servers["bad_transport"].http_transport().is_err());
+}
+
+#[test]
 fn global_tool_timeout_precedence_and_invalid_values() {
     let servers = parse(
         r#"

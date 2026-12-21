@@ -2,9 +2,16 @@
 //! `agent/transports/codex.py` `_resolve_reasoning` / `_reasoning_fields` and
 //! `agent/reasoning_effort.py` at the pinned upstream commit.
 
+use std::collections::BTreeMap;
+
 use hermes_config::model::ReasoningConfig;
 use reqwest::Url;
 use serde_json::{Value, json};
+
+use crate::capabilities;
+use crate::request_policy;
+
+use super::route;
 
 const LADDER: [&str; 8] = [
     "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
@@ -143,6 +150,34 @@ fn grok_supports_reasoning_effort(model: &str) -> bool {
             .any(|prefix| name.starts_with(prefix))
 }
 
+fn resolve_with_declared(
+    _model: &str,
+    _base_url: &str,
+    config: Option<&ReasoningConfig>,
+    declared: Option<Vec<String>>,
+) -> Option<(Option<String>, bool)> {
+    let declared = declared?;
+    if declared.is_empty() {
+        return Some((None, false));
+    }
+    let mut effort = "medium".to_owned();
+    let mut enabled = true;
+    match config {
+        Some(ReasoningConfig::Disabled) => enabled = false,
+        Some(ReasoningConfig::Effort(level)) => effort.clone_from(level),
+        None => {}
+    }
+    if !enabled {
+        let has_none = declared
+            .iter()
+            .any(|level| level.trim().eq_ignore_ascii_case("none"));
+        return Some((has_none.then(|| "none".to_owned()), false));
+    }
+    let supported: Vec<&str> = declared.iter().map(String::as_str).collect();
+    let clamped = capabilities::clamp_effort(Some(&effort), &supported, &[]).unwrap_or(effort);
+    Some((Some(clamped), true))
+}
+
 fn resolve_with(
     model: &str,
     base_url: &str,
@@ -175,18 +210,47 @@ fn resolve_with(
     (Some(clamp(&effort, supported)), true)
 }
 
-/// Whether the route sends a reasoning effort (used to gate `reasoning.context`).
-pub(super) fn enabled(
+fn resolve_with_provider(
     model: &str,
     base_url: &str,
     config: Option<&ReasoningConfig>,
     is_xai: bool,
+    provider: Option<&str>,
+    router_efforts: Option<&BTreeMap<String, Vec<String>>>,
+) -> (Option<String>, bool) {
+    if is_xai {
+        return resolve_with(model, base_url, config, true);
+    }
+    let codex_backend = route::is_codex_backend(base_url);
+    let official_openai = codex_backend || route::is_openai_api_origin(base_url);
+    if !official_openai
+        && let Some(resolved) = resolve_with_declared(
+            model,
+            base_url,
+            config,
+            request_policy::declared_efforts(provider, base_url, model, router_efforts),
+        )
+    {
+        return resolved;
+    }
+    resolve_with(model, base_url, config, false)
+}
+
+/// Provider/host-aware `enabled` (profile-declared vocabularies applied).
+pub(super) fn enabled_with_provider(
+    model: &str,
+    base_url: &str,
+    config: Option<&ReasoningConfig>,
+    is_xai: bool,
+    provider: Option<&str>,
+    router_efforts: Option<&BTreeMap<String, Vec<String>>>,
 ) -> bool {
-    resolve_with(model, base_url, config, is_xai).1
+    resolve_with_provider(model, base_url, config, is_xai, provider, router_efforts).1
 }
 
 /// The `reasoning` / `include` request fields (`_reasoning_fields`). Returns
 /// `(reasoning, include)`.
+#[cfg(test)]
 pub(super) fn fields_for(
     model: &str,
     base_url: &str,
@@ -196,8 +260,49 @@ pub(super) fn fields_for(
     profile_payload: Option<&Value>,
     all_turns: bool,
 ) -> (Option<Value>, Vec<&'static str>) {
+    fields_with_resolved(
+        model,
+        resolve_with(model, base_url, config, is_xai),
+        is_xai,
+        profile_reasoning,
+        profile_payload,
+        all_turns,
+    )
+}
+
+/// Provider-aware fields: profile-declared vocabularies (host first, then provider name) apply
+/// before the built-in Codex per-model ladder, mirroring upstream `_profile_declared_efforts`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fields_for_provider(
+    model: &str,
+    base_url: &str,
+    config: Option<&ReasoningConfig>,
+    is_xai: bool,
+    provider: Option<&str>,
+    router_efforts: Option<&BTreeMap<String, Vec<String>>>,
+    profile_reasoning: bool,
+    profile_payload: Option<&Value>,
+    all_turns: bool,
+) -> (Option<Value>, Vec<&'static str>) {
+    fields_with_resolved(
+        model,
+        resolve_with_provider(model, base_url, config, is_xai, provider, router_efforts),
+        is_xai,
+        profile_reasoning,
+        profile_payload,
+        all_turns,
+    )
+}
+
+fn fields_with_resolved(
+    model: &str,
+    (effort, enabled): (Option<String>, bool),
+    is_xai: bool,
+    profile_reasoning: bool,
+    profile_payload: Option<&Value>,
+    all_turns: bool,
+) -> (Option<Value>, Vec<&'static str>) {
     const INCLUDE: &str = "reasoning.encrypted_content";
-    let (effort, enabled) = resolve_with(model, base_url, config, is_xai);
     if enabled && is_xai {
         if grok_supports_reasoning_effort(model) {
             return (
@@ -249,6 +354,77 @@ mod tests {
         fields(model, url, config.as_ref())
             .0
             .and_then(|v| v["effort"].as_str().map(str::to_owned))
+    }
+
+    #[test]
+    fn provider_declared_efforts_apply_to_responses_before_the_codex_ladder() {
+        let router = BTreeMap::from([
+            (
+                "grok-4.6".to_owned(),
+                vec!["minimal".to_owned(), "low".to_owned(), "high".to_owned()],
+            ),
+            ("gpt-4.1-mini".to_owned(), Vec::new()),
+        ]);
+        let config = Some(ReasoningConfig::Effort("max".into()));
+        let (reasoning, include) = fields_for_provider(
+            "grok-4.6",
+            "https://api.router.com/v1",
+            config.as_ref(),
+            false,
+            Some("router"),
+            Some(&router),
+            false,
+            None,
+            false,
+        );
+        assert_eq!(
+            reasoning,
+            Some(json!({"effort": "high", "summary": "auto"}))
+        );
+        assert_eq!(include, vec!["reasoning.encrypted_content"]);
+
+        let (reasoning, include) = fields_for_provider(
+            "gpt-4.1-mini",
+            "https://api.router.com/v1",
+            config.as_ref(),
+            false,
+            Some("router"),
+            Some(&router),
+            false,
+            None,
+            false,
+        );
+        assert_eq!(reasoning, None);
+        assert!(include.is_empty());
+
+        // A custom relay keeps ``max``; a custom entry at the official OpenAI origin does not.
+        let (reasoning, _) = fields_for_provider(
+            "deepseek-flash",
+            "https://relay.example/v1",
+            config.as_ref(),
+            false,
+            Some("custom:relay"),
+            None,
+            false,
+            None,
+            false,
+        );
+        assert_eq!(reasoning, Some(json!({"effort": "max", "summary": "auto"})));
+        let (reasoning, _) = fields_for_provider(
+            "gpt-5.2",
+            "https://api.openai.com/v1",
+            config.as_ref(),
+            false,
+            Some("custom:oai"),
+            None,
+            false,
+            None,
+            false,
+        );
+        assert_eq!(
+            reasoning,
+            Some(json!({"effort": "xhigh", "summary": "auto"}))
+        );
     }
 
     #[test]

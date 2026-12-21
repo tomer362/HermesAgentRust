@@ -40,7 +40,7 @@ const PLACEHOLDER_SECRETS: [&str; 11] = [
 ];
 
 /// A resolved custom-provider route.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Route {
     pub provider: String,
     pub base_url: String,
