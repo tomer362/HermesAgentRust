@@ -98,7 +98,10 @@ fn dry_run_prints_a_plan_without_mutating_and_full_uninstall_preserves_named_pro
         "{text}"
     );
     assert!(text.contains(&state.display().to_string()), "{text}");
-    assert!(text.contains("profiles/coder"), "{text}");
+    assert!(
+        text.contains(&state.join("profiles").join("coder").display().to_string()),
+        "{text}"
+    );
     assert!(state.join("config.yaml").is_file());
     assert!(state.join(".env").is_file());
     assert!(state.join("profiles/coder/config.yaml").is_file());
