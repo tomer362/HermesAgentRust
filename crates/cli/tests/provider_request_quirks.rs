@@ -25,9 +25,7 @@ impl Seen {
     fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find_map(|line| {
             let (key, value) = line.split_once(':')?;
-            key.trim()
-                .eq_ignore_ascii_case(name)
-                .then(|| value.trim())
+            key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
         })
     }
 }
@@ -187,10 +185,23 @@ fn deepseek_v4_emits_thinking_and_clamps_effort_on_the_chat_wire() {
     let seen = task.join().unwrap();
     assert_eq!(seen.len(), 2);
     assert_eq!(seen[0].path, "/v1/chat/completions");
-    assert_eq!(seen[0].body.as_ref().unwrap()["thinking"], json!({"type": "enabled"}));
+    assert_eq!(
+        seen[0].body.as_ref().unwrap()["thinking"],
+        json!({"type": "enabled"})
+    );
     assert_eq!(seen[0].body.as_ref().unwrap()["reasoning_effort"], "max");
-    assert_eq!(seen[1].body.as_ref().unwrap()["thinking"], json!({"type": "disabled"}));
-    assert!(seen[1].body.as_ref().unwrap().get("reasoning_effort").is_none());
+    assert_eq!(
+        seen[1].body.as_ref().unwrap()["thinking"],
+        json!({"type": "disabled"})
+    );
+    assert!(
+        seen[1]
+            .body
+            .as_ref()
+            .unwrap()
+            .get("reasoning_effort")
+            .is_none()
+    );
 }
 
 #[test]
@@ -201,11 +212,7 @@ fn lmstudio_probes_allowed_options_once_and_clamps_the_effort() {
             "capabilities": {"reasoning": {"allowed_options": ["off", "low", "high", "xhigh"]}}
         }]
     }));
-    let (address, task) = server(vec![
-        models,
-        completion("first"),
-        completion("second"),
-    ]);
+    let (address, task) = server(vec![models, completion("first"), completion("second")]);
     let state = tempdir().unwrap();
     write_config(
         state.path(),
@@ -275,7 +282,14 @@ fn tokenhub_defaults_to_high_and_omits_effort_when_thinking_is_off() {
     );
     let seen = task.join().unwrap();
     assert_eq!(seen[0].body.as_ref().unwrap()["reasoning_effort"], "high");
-    assert!(seen[1].body.as_ref().unwrap().get("reasoning_effort").is_none());
+    assert!(
+        seen[1]
+            .body
+            .as_ref()
+            .unwrap()
+            .get("reasoning_effort")
+            .is_none()
+    );
 }
 
 #[test]

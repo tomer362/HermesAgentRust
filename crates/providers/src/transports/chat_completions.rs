@@ -15,8 +15,8 @@ impl Transport for ChatCompletions {
         let normalized = crate::request_policy::resolve_profile_name(args.provider, args.base_url)
             .as_deref()
             == Some("lmstudio");
-        let normalized_url = normalized
-            .then(|| crate::registry::normalize_lmstudio_base_url(args.base_url));
+        let normalized_url =
+            normalized.then(|| crate::registry::normalize_lmstudio_base_url(args.base_url));
         let base_url = normalized_url.as_deref().unwrap_or(args.base_url);
         let mut inner = Completions::with_system_prompt(
             base_url,

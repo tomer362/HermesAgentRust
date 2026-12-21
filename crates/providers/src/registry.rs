@@ -195,7 +195,8 @@ pub fn profile_for_host(base_url: &str) -> Option<&'static ProviderProfile> {
     let host = base_url_hostname(base_url)?;
     crate::profiles::ALL.iter().copied().find(|profile| {
         profile.name != "lmstudio"
-            && base_url_hostname(profile.base_url).is_some_and(|domain| host_matches(&host, &domain))
+            && base_url_hostname(profile.base_url)
+                .is_some_and(|domain| host_matches(&host, &domain))
     })
 }
 

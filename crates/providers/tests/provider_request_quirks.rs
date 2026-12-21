@@ -57,7 +57,10 @@ fn router_catalog_seeds_and_clamps_via_public_api() {
     ])
     .unwrap();
     assert_eq!(parsed["mini"], Vec::<String>::new());
-    set_router_efforts(BTreeMap::from([("m".to_owned(), vec!["low".to_owned(), "high".to_owned()])]));
+    set_router_efforts(BTreeMap::from([(
+        "m".to_owned(),
+        vec!["low".to_owned(), "high".to_owned()],
+    )]));
     assert_eq!(router_supported_efforts("m").unwrap(), vec!["low", "high"]);
     let _ = seed_router_efforts(&json!({"data": [
         {"id": "r", "router": {"capabilities": {"reasoning": {"supported": true, "efforts": [{"value": "medium"}]}}}}
@@ -73,7 +76,11 @@ fn router_catalog_seeds_and_clamps_via_public_api() {
 #[test]
 fn default_headers_and_trace_events_are_public() {
     let headers = default_headers(Some("fireworks"), "https://api.fireworks.ai/inference/v1");
-    assert!(headers.iter().any(|(name, value)| name == "HTTP-Referer" && value.contains("hermes-agent")));
+    assert!(
+        headers
+            .iter()
+            .any(|(name, value)| name == "HTTP-Referer" && value.contains("hermes-agent"))
+    );
     let trace = RequestTrace::new();
     trace.record(
         "chat_completions",

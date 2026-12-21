@@ -168,12 +168,13 @@ fn resolve_with_declared(
         None => {}
     }
     if !enabled {
-        let has_none = declared.iter().any(|level| level.trim().eq_ignore_ascii_case("none"));
+        let has_none = declared
+            .iter()
+            .any(|level| level.trim().eq_ignore_ascii_case("none"));
         return Some((has_none.then(|| "none".to_owned()), false));
     }
     let supported: Vec<&str> = declared.iter().map(String::as_str).collect();
-    let clamped = capabilities::clamp_effort(Some(&effort), &supported, &[])
-        .unwrap_or(effort);
+    let clamped = capabilities::clamp_effort(Some(&effort), &supported, &[]).unwrap_or(effort);
     Some((Some(clamped), true))
 }
 
@@ -408,10 +409,7 @@ mod tests {
             None,
             false,
         );
-        assert_eq!(
-            reasoning,
-            Some(json!({"effort": "max", "summary": "auto"}))
-        );
+        assert_eq!(reasoning, Some(json!({"effort": "max", "summary": "auto"})));
         let (reasoning, _) = fields_for_provider(
             "gpt-5.2",
             "https://api.openai.com/v1",

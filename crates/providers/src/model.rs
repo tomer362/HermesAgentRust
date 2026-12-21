@@ -218,9 +218,7 @@ impl ChatModel {
         probe: Arc<dyn crate::probes::LmStudioReasoningProbe>,
     ) -> Self {
         match self {
-            Self::Completions(model) => {
-                Self::Completions(model.with_lmstudio_probe(probe))
-            }
+            Self::Completions(model) => Self::Completions(model.with_lmstudio_probe(probe)),
             other => other,
         }
     }
@@ -448,10 +446,7 @@ impl Completions {
 
     /// Inject the Ollama `/api/show` thinking-capability probe.
     #[must_use]
-    pub fn with_ollama_probe(
-        mut self,
-        probe: Arc<dyn crate::probes::OllamaThinkingProbe>,
-    ) -> Self {
+    pub fn with_ollama_probe(mut self, probe: Arc<dyn crate::probes::OllamaThinkingProbe>) -> Self {
         self.probes.ollama_probe = probe;
         self.probes.ollama_cache.clear();
         self
@@ -474,9 +469,12 @@ impl Completions {
             .lmstudio_probe
             .reasoning_options(model, &self.base_url, api_key)
             .await;
-        self.probes
-            .lmstudio_cache
-            .store(model, &self.base_url, options.clone(), std::time::Instant::now());
+        self.probes.lmstudio_cache.store(
+            model,
+            &self.base_url,
+            options.clone(),
+            std::time::Instant::now(),
+        );
         options
     }
 
@@ -490,12 +488,9 @@ impl Completions {
             .ollama_probe
             .supports_thinking(model, &self.base_url, api_key)
             .await;
-        self.probes.ollama_cache.store(
-            model,
-            &self.base_url,
-            answer,
-            std::time::Instant::now(),
-        );
+        self.probes
+            .ollama_cache
+            .store(model, &self.base_url, answer, std::time::Instant::now());
         answer
     }
 
@@ -697,26 +692,20 @@ impl Completions {
             };
             messages.push(wire_message);
         }
-        let profile = crate::request_policy::resolve_profile_name(
-            self.provider.as_deref(),
-            &self.base_url,
-        );
+        let profile =
+            crate::request_policy::resolve_profile_name(self.provider.as_deref(), &self.base_url);
         let api_key = self.key.clone().unwrap_or_default();
         let lmstudio_options = if profile.as_deref() == Some("lmstudio") {
-            Some(
-                self.lmstudio_options(&self.model, api_key.trim())
-                    .await,
-            )
+            Some(self.lmstudio_options(&self.model, api_key.trim()).await)
         } else {
             None
         };
-        let ollama_thinking = if profile.as_deref() == Some("ollama-cloud")
-            && self.reasoning.is_some()
-        {
-            self.ollama_thinking(&self.model, api_key.trim()).await
-        } else {
-            None
-        };
+        let ollama_thinking =
+            if profile.as_deref() == Some("ollama-cloud") && self.reasoning.is_some() {
+                self.ollama_thinking(&self.model, api_key.trim()).await
+            } else {
+                None
+            };
         let reasoning_request =
             crate::request_policy::ReasoningRequest::from_config(self.reasoning.as_ref());
         let policy_context = crate::request_policy::ProviderRequestContext {

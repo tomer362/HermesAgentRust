@@ -495,8 +495,14 @@ fn parse_default_headers(root: &Yaml<'_>) -> Vec<(String, String)> {
     }
     let mut headers = Vec::new();
     let model = field(root, "model");
-    collect(model.and_then(|model| field(model, "default_headers")), &mut headers);
-    collect(model.and_then(|model| field(model, "extra_headers")), &mut headers);
+    collect(
+        model.and_then(|model| field(model, "default_headers")),
+        &mut headers,
+    );
+    collect(
+        model.and_then(|model| field(model, "extra_headers")),
+        &mut headers,
+    );
     headers
 }
 
@@ -859,6 +865,11 @@ mod header_tests {
                 ("X-On".to_owned(), "True".to_owned()),
             ]
         );
-        assert!(ModelConfig::parse("model: {default: m}\n").unwrap().default_headers.is_empty());
+        assert!(
+            ModelConfig::parse("model: {default: m}\n")
+                .unwrap()
+                .default_headers
+                .is_empty()
+        );
     }
 }

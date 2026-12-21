@@ -29,7 +29,7 @@ use hermes_config::model::ReasoningConfig;
 use crate::api_mode::ApiMode;
 use crate::capabilities::{
     self, ACTUAL_RELAY_EFFORTS, DEEPSEEK_V4_EFFORTS, DEEPSEEK_V4_OVERRIDES, EFFORT_LADDER,
-    GLM52_EFFORTS, GLM52_OVERRIDES, GLM53_EFFORTS, GLM53_OVERRIDES, GLM_5_2_TOKENS, GLM_5_3_TOKENS,
+    GLM_5_2_TOKENS, GLM_5_3_TOKENS, GLM52_EFFORTS, GLM52_OVERRIDES, GLM53_EFFORTS, GLM53_OVERRIDES,
     KIMI_K2_EFFORTS, KIMI_K3_EFFORTS, KIMI_K3_OVERRIDES, META_AI_EFFORTS, NEBIUS_EFFORTS,
     OLLAMA_CLOUD_EFFORTS, OLLAMA_CLOUD_OVERRIDES, OPENAI_COMPAT_WIRE_EFFORTS, OX_ALPHA_EFFORTS,
     OX_ALPHA_OVERRIDES, SOLAR_EFFORTS,
@@ -229,15 +229,13 @@ pub fn resolve_profile_name(provider: Option<&str>, base_url: &str) -> Option<St
     if lower == "custom" || lower.starts_with("custom:") {
         return Some("custom".to_owned());
     }
-    if let Some(profile) = registry::route_profile(&lower)
-        .or_else(|| registry::profile(&lower))
-    {
+    if let Some(profile) = registry::route_profile(&lower).or_else(|| registry::profile(&lower)) {
         return Some(profile.name.to_owned());
     }
     let normalized = hermes_config::providers::normalize_name(&lower);
     if normalized != lower
-        && let Some(profile) = registry::route_profile(&normalized)
-            .or_else(|| registry::profile(&normalized))
+        && let Some(profile) =
+            registry::route_profile(&normalized).or_else(|| registry::profile(&normalized))
     {
         return Some(profile.name.to_owned());
     }
@@ -266,8 +264,7 @@ fn profile_default_reasoning(
         _ => return None,
     };
     let provider_id = provider.unwrap_or(profile);
-    if capabilities::model_capabilities(provider_id, model)
-        .and_then(|caps| caps.supports_reasoning)
+    if capabilities::model_capabilities(provider_id, model).and_then(|caps| caps.supports_reasoning)
         == Some(false)
     {
         return None;
@@ -279,11 +276,7 @@ fn serialized_reasoning(r: &ReasoningRequest, default_effort: Option<&str>) -> V
     Value::Object(r.reasoning_object(default_effort))
 }
 
-fn clamp(
-    effort: Option<&str>,
-    supported: &[&str],
-    overrides: &[(&str, &str)],
-) -> Option<String> {
+fn clamp(effort: Option<&str>, supported: &[&str], overrides: &[(&str, &str)]) -> Option<String> {
     capabilities::clamp_effort(effort, supported, overrides)
 }
 
@@ -328,12 +321,8 @@ fn deepseek_extras(
     if !capabilities::deepseek_model_supports_thinking(model) {
         return (Map::new(), Map::new());
     }
-    let (extras, top) = reasoning_toggle(
-        reasoning,
-        DEEPSEEK_V4_EFFORTS,
-        DEEPSEEK_V4_OVERRIDES,
-        true,
-    );
+    let (extras, top) =
+        reasoning_toggle(reasoning, DEEPSEEK_V4_EFFORTS, DEEPSEEK_V4_OVERRIDES, true);
     let effort = reasoning
         .and_then(ReasoningRequest::effort_lower)
         .unwrap_or_default();
@@ -417,7 +406,8 @@ fn minimax_global_openai_url(base_url: &str) -> bool {
     let Ok(url) = Url::parse(base_url.trim()) else {
         return false;
     };
-    url.host_str().is_some_and(|host| host.eq_ignore_ascii_case("api.minimax.io"))
+    url.host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case("api.minimax.io"))
         && url.path().trim_end_matches('/').eq_ignore_ascii_case("/v1")
 }
 
@@ -568,9 +558,7 @@ pub fn supports_reasoning_extra_body(ctx: &ProviderRequestContext<'_>) -> bool {
                 "tencent/hy",
                 "xiaomi/",
             ];
-            PREFIXES
-                .iter()
-                .any(|prefix| model.starts_with(prefix))
+            PREFIXES.iter().any(|prefix| model.starts_with(prefix))
         }
         _ => false,
     }
@@ -579,10 +567,7 @@ pub fn supports_reasoning_extra_body(ctx: &ProviderRequestContext<'_>) -> bool {
 fn apply_openrouter_extra_body(ctx: &ProviderRequestContext<'_>, plan: &mut ProviderRequestPlan) {
     let model = ctx.model;
     let pin = openrouter_pin(model);
-    let mut preferences = ctx
-        .provider_preferences
-        .and_then(Value::as_object)
-        .cloned();
+    let mut preferences = ctx.provider_preferences.and_then(Value::as_object).cloned();
     if let Some((base, tags)) = pin {
         let has_only = preferences
             .as_ref()
@@ -592,7 +577,11 @@ fn apply_openrouter_extra_body(ctx: &ProviderRequestContext<'_>, plan: &mut Prov
             let prefs = preferences.get_or_insert_with(Map::new);
             prefs.insert(
                 "only".to_owned(),
-                Value::Array(tags.iter().map(|tag| Value::String((*tag).to_owned())).collect()),
+                Value::Array(
+                    tags.iter()
+                        .map(|tag| Value::String((*tag).to_owned()))
+                        .collect(),
+                ),
             );
         }
     }
@@ -605,9 +594,11 @@ fn apply_openrouter_extra_body(ctx: &ProviderRequestContext<'_>, plan: &mut Prov
     if model == "openrouter/pareto-code"
         && let Some(score) = ctx.openrouter_min_coding_score
     {
-        let score = score
-            .as_f64()
-            .or_else(|| score.as_str().and_then(|text| text.trim().parse::<f64>().ok()));
+        let score = score.as_f64().or_else(|| {
+            score
+                .as_str()
+                .and_then(|text| text.trim().parse::<f64>().ok())
+        });
         if let Some(score) = score
             && (0.0..=1.0).contains(&score)
         {
@@ -650,11 +641,9 @@ fn openrouter_extras(ctx: &ProviderRequestContext<'_>, plan: &mut ProviderReques
                 }
             }
         } else if let Some(reasoning) = plan.reasoning.as_ref() {
-            if let Some(clamped) = clamp_openrouter_to_catalog(
-                reasoning,
-                ctx.model,
-                ctx.openrouter_capabilities,
-            ) {
+            if let Some(clamped) =
+                clamp_openrouter_to_catalog(reasoning, ctx.model, ctx.openrouter_capabilities)
+            {
                 let mut object = Map::new();
                 if clamped.is_disabled() {
                     object.insert("enabled".to_owned(), Value::Bool(false));
@@ -688,8 +677,7 @@ fn openrouter_extras(ctx: &ProviderRequestContext<'_>, plan: &mut ProviderReques
             .iter()
             .any(|prefix| ctx.model.to_ascii_lowercase().starts_with(prefix))
     {
-        plan.headers
-            .push(("x-grok-conv-id".to_owned(), scope));
+        plan.headers.push(("x-grok-conv-id".to_owned(), scope));
     }
 }
 
@@ -706,8 +694,7 @@ fn nous_extras(ctx: &ProviderRequestContext<'_>, plan: &mut ProviderRequestPlan)
                 .insert("session_id".to_owned(), Value::String(sticky));
         }
     }
-    plan.extra_body
-        .insert("tags".to_owned(), json!(tags));
+    plan.extra_body.insert("tags".to_owned(), json!(tags));
     if !plan.supports_reasoning {
         return;
     }
@@ -721,9 +708,7 @@ fn nous_extras(ctx: &ProviderRequestContext<'_>, plan: &mut ProviderRequestPlan)
         Some(reasoning) if reasoning.is_disabled() => {
             let cannot_disable = match ctx.nous_capabilities {
                 None => true,
-                Some(caps) => {
-                    caps.supports_reasoning != Some(true) || caps.mandatory
-                }
+                Some(caps) => caps.supports_reasoning != Some(true) || caps.mandatory,
             };
             if !cannot_disable {
                 plan.extra_body.insert(
@@ -769,11 +754,7 @@ fn build_profile_extras(ctx: &ProviderRequestContext<'_>, plan: &mut ProviderReq
             if let Some(submodel) = model
                 .trim()
                 .strip_prefix("deepseek/")
-                .or_else(|| {
-                    model
-                        .trim()
-                        .strip_prefix("DeepSeek/")
-                })
+                .or_else(|| model.trim().strip_prefix("DeepSeek/"))
             {
                 let (extra, top) = deepseek_extras(reasoning, submodel);
                 plan.extra_body.extend(extra);
@@ -795,10 +776,8 @@ fn build_profile_extras(ctx: &ProviderRequestContext<'_>, plan: &mut ProviderReq
                 // Auxiliary/unprobed calls keep the generic nested reasoning shape.
                 if let Some(reasoning) = reasoning {
                     if reasoning.is_disabled() {
-                        plan.extra_body.insert(
-                            "reasoning".to_owned(),
-                            json!({"enabled": false}),
-                        );
+                        plan.extra_body
+                            .insert("reasoning".to_owned(), json!({"enabled": false}));
                     } else {
                         let effort = reasoning.effort().unwrap_or("medium");
                         plan.extra_body.insert(
@@ -813,7 +792,9 @@ fn build_profile_extras(ctx: &ProviderRequestContext<'_>, plan: &mut ProviderReq
                     return;
                 }
                 let effort = capabilities::resolve_lmstudio_effort(
-                    reasoning.map(ReasoningRequest::is_disabled).map(|disabled| !disabled),
+                    reasoning
+                        .map(ReasoningRequest::is_disabled)
+                        .map(|disabled| !disabled),
                     reasoning.and_then(ReasoningRequest::effort),
                     Some(options),
                 );
@@ -835,7 +816,8 @@ fn build_profile_extras(ctx: &ProviderRequestContext<'_>, plan: &mut ProviderReq
                     plan.top_level
                         .insert("reasoning_effort".to_owned(), json!("none"));
                     if looks_like_ollama_endpoint(ctx.base_url) {
-                        plan.extra_body.insert("think".to_owned(), Value::Bool(false));
+                        plan.extra_body
+                            .insert("think".to_owned(), Value::Bool(false));
                     }
                 } else if let Some(effort) = effort.filter(|value| !value.is_empty()) {
                     let host = host_of(ctx.base_url);
@@ -844,8 +826,7 @@ fn build_profile_extras(ctx: &ProviderRequestContext<'_>, plan: &mut ProviderReq
                             .insert("reasoning_effort".to_owned(), json!("default"));
                     } else {
                         let clamped =
-                            clamp(Some(&effort), OPENAI_COMPAT_WIRE_EFFORTS, &[])
-                                .unwrap_or(effort);
+                            clamp(Some(&effort), OPENAI_COMPAT_WIRE_EFFORTS, &[]).unwrap_or(effort);
                         plan.top_level
                             .insert("reasoning_effort".to_owned(), Value::String(clamped));
                     }
@@ -858,8 +839,10 @@ fn build_profile_extras(ctx: &ProviderRequestContext<'_>, plan: &mut ProviderReq
                     plan.top_level
                         .insert("reasoning_effort".to_owned(), json!("none"));
                 } else if let Some(effort) = reasoning.effort() {
-                    plan.top_level
-                        .insert("reasoning_effort".to_owned(), Value::String(effort.to_owned()));
+                    plan.top_level.insert(
+                        "reasoning_effort".to_owned(),
+                        Value::String(effort.to_owned()),
+                    );
                 }
             }
         }
@@ -881,12 +864,8 @@ fn build_profile_extras(ctx: &ProviderRequestContext<'_>, plan: &mut ProviderReq
             }
         }
         "kimi-coding" | "kimi-coding-cn" => {
-            let (mut extra, top) = reasoning_toggle(
-                reasoning,
-                KIMI_K3_EFFORTS,
-                KIMI_K3_OVERRIDES,
-                false,
-            );
+            let (mut extra, top) =
+                reasoning_toggle(reasoning, KIMI_K3_EFFORTS, KIMI_K3_OVERRIDES, false);
             let keep_all = model.to_ascii_lowercase().contains("k2");
             if keep_all
                 && let Some(thinking) = extra.get_mut("thinking")
@@ -897,8 +876,12 @@ fn build_profile_extras(ctx: &ProviderRequestContext<'_>, plan: &mut ProviderReq
             plan.extra_body.extend(extra);
             plan.top_level.extend(top);
         }
-        "alibaba" | "alibaba-cn" | "alibaba-coding-plan" | "alibaba-coding-plan-cn"
-        | "alibaba-token-plan" | "alibaba-token-plan-cn" => {
+        "alibaba"
+        | "alibaba-cn"
+        | "alibaba-coding-plan"
+        | "alibaba-coding-plan-cn"
+        | "alibaba-token-plan"
+        | "alibaba-token-plan-cn" => {
             plan.extra_body.extend(dashscope_preserve_thinking(model));
         }
         "actual" => {
@@ -910,12 +893,8 @@ fn build_profile_extras(ctx: &ProviderRequestContext<'_>, plan: &mut ProviderReq
                     plan.top_level
                         .insert("reasoning_effort".to_owned(), json!("none"));
                 } else {
-                    let (extra, top) = reasoning_toggle(
-                        Some(reasoning),
-                        ACTUAL_RELAY_EFFORTS,
-                        &[],
-                        true,
-                    );
+                    let (extra, top) =
+                        reasoning_toggle(Some(reasoning), ACTUAL_RELAY_EFFORTS, &[], true);
                     plan.extra_body.extend(extra);
                     plan.top_level.extend(top);
                 }
@@ -955,11 +934,7 @@ fn build_profile_extras(ctx: &ProviderRequestContext<'_>, plan: &mut ProviderReq
             let Some(effort) = effort.filter(|value| !value.is_empty()) else {
                 return;
             };
-            let clamped = clamp(
-                Some(&effort),
-                OLLAMA_CLOUD_EFFORTS,
-                OLLAMA_CLOUD_OVERRIDES,
-            );
+            let clamped = clamp(Some(&effort), OLLAMA_CLOUD_EFFORTS, OLLAMA_CLOUD_OVERRIDES);
             if let Some(clamped) = clamped
                 && OLLAMA_CLOUD_EFFORTS.contains(&clamped.as_str())
             {
@@ -991,11 +966,7 @@ fn build_profile_extras(ctx: &ProviderRequestContext<'_>, plan: &mut ProviderReq
             if bare.contains("glm-5.2") || bare.contains("glm-5-2") || bare.contains("glm-5p2") {
                 let effort = reasoning.and_then(ReasoningRequest::requested_effort);
                 if !matches!(effort.as_deref(), None | Some("none")) {
-                    let clamped = clamp(
-                        effort.as_deref(),
-                        GLM52_EFFORTS,
-                        GLM52_OVERRIDES,
-                    );
+                    let clamped = clamp(effort.as_deref(), GLM52_EFFORTS, GLM52_OVERRIDES);
                     let value = clamped
                         .filter(|value| GLM52_EFFORTS.contains(&value.as_str()))
                         .unwrap_or_else(|| "high".to_owned());
@@ -1010,12 +981,8 @@ fn build_profile_extras(ctx: &ProviderRequestContext<'_>, plan: &mut ProviderReq
                     plan.top_level.extend(top);
                 }
             } else if capabilities::opencode_deepseek_supports_thinking(model) {
-                let (extra, top) = reasoning_toggle(
-                    reasoning,
-                    DEEPSEEK_V4_EFFORTS,
-                    DEEPSEEK_V4_OVERRIDES,
-                    false,
-                );
+                let (extra, top) =
+                    reasoning_toggle(reasoning, DEEPSEEK_V4_EFFORTS, DEEPSEEK_V4_OVERRIDES, false);
                 plan.extra_body.extend(extra);
                 plan.top_level.extend(top);
             }
@@ -1070,23 +1037,17 @@ fn build_profile_extras(ctx: &ProviderRequestContext<'_>, plan: &mut ProviderReq
                 Some(r) if r.is_disabled() || r.effort_lower().as_deref() == Some("none") => {
                     "minimal".to_owned()
                 }
-                Some(r) => clamp(
-                    r.effort(),
-                    META_AI_EFFORTS,
-                    &[],
-                )
-                .filter(|value| META_AI_EFFORTS.contains(&value.as_str()))
-                .unwrap_or_else(|| "medium".to_owned()),
+                Some(r) => clamp(r.effort(), META_AI_EFFORTS, &[])
+                    .filter(|value| META_AI_EFFORTS.contains(&value.as_str()))
+                    .unwrap_or_else(|| "medium".to_owned()),
                 None => "medium".to_owned(),
             };
             plan.top_level
                 .insert("reasoning_effort".to_owned(), Value::String(mapped));
         }
         "qwen-oauth" => {
-            plan.extra_body.insert(
-                "vl_high_resolution_images".to_owned(),
-                Value::Bool(true),
-            );
+            plan.extra_body
+                .insert("vl_high_resolution_images".to_owned(), Value::Bool(true));
             if let Some(metadata) = ctx.qwen_session_metadata {
                 plan.top_level
                     .insert("metadata".to_owned(), metadata.clone());
@@ -1148,9 +1109,7 @@ fn build_profile_extras(ctx: &ProviderRequestContext<'_>, plan: &mut ProviderReq
                     },
                 );
             }
-            if is_52
-                && let Some(effort) = zai_effort(reasoning, model)
-            {
+            if is_52 && let Some(effort) = zai_effort(reasoning, model) {
                 plan.top_level
                     .insert("reasoning_effort".to_owned(), Value::String(effort));
             }
@@ -1370,7 +1329,10 @@ fn openrouter_headers() -> Vec<(String, String)> {
     vec![
         ("HTTP-Referer".to_owned(), REFERER.to_owned()),
         ("X-Title".to_owned(), TITLE.to_owned()),
-        ("X-OpenRouter-Categories".to_owned(), "productivity,cli-agent".to_owned()),
+        (
+            "X-OpenRouter-Categories".to_owned(),
+            "productivity,cli-agent".to_owned(),
+        ),
     ]
 }
 
@@ -1530,8 +1492,10 @@ pub fn max_tokens_param(
     model: &str,
 ) -> Option<&'static str> {
     let profile = resolve_profile_name(provider, base_url);
-    if matches!(profile.as_deref(), Some("openai" | "openai-api" | "openai-codex" | "azure-foundry"))
-        || is_azure_openai_url(base_url)
+    if matches!(
+        profile.as_deref(),
+        Some("openai" | "openai-api" | "openai-codex" | "azure-foundry")
+    ) || is_azure_openai_url(base_url)
         || model_forces_max_completion_tokens(model)
     {
         Some("max_completion_tokens")
@@ -1550,7 +1514,11 @@ pub fn api_mode_name(mode: ApiMode) -> &'static str {
 mod tests {
     use super::*;
 
-    fn context<'a>(provider: &'a str, base_url: &'a str, model: &'a str) -> ProviderRequestContext<'a> {
+    fn context<'a>(
+        provider: &'a str,
+        base_url: &'a str,
+        model: &'a str,
+    ) -> ProviderRequestContext<'a> {
         ProviderRequestContext::new(Some(provider), base_url, model)
     }
 
@@ -1573,7 +1541,11 @@ mod tests {
         assert_eq!(plan.extra_body["thinking"], json!({"type": "disabled"}));
         assert!(plan.top_level.is_empty());
 
-        let v3 = context("deepseek", "https://api.deepseek.com/v1", "deepseek-v3-0324");
+        let v3 = context(
+            "deepseek",
+            "https://api.deepseek.com/v1",
+            "deepseek-v3-0324",
+        );
         let mut v3 = v3;
         v3.reasoning = Some(&reasoning);
         let plan = build_request_plan(&v3);
@@ -1616,7 +1588,12 @@ mod tests {
         // max clamps to xhigh, which this model does not publish -> omit the field.
         assert!(plan.top_level.is_empty());
 
-        let options = vec!["off".to_owned(), "low".to_owned(), "high".to_owned(), "xhigh".to_owned()];
+        let options = vec![
+            "off".to_owned(),
+            "low".to_owned(),
+            "high".to_owned(),
+            "xhigh".to_owned(),
+        ];
         ctx.lmstudio_reasoning_options = Some(&options);
         let plan = build_request_plan(&ctx);
         assert!(plan.supports_reasoning);
@@ -1632,7 +1609,10 @@ mod tests {
         // No probe (auxiliary) keeps the generic nested reasoning shape.
         ctx.lmstudio_reasoning_options = None;
         let plan = build_request_plan(&ctx);
-        assert_eq!(plan.extra_body["reasoning"], json!({"enabled": true, "effort": "max"}));
+        assert_eq!(
+            plan.extra_body["reasoning"],
+            json!({"enabled": true, "effort": "max"})
+        );
         assert!(plan.top_level.is_empty());
     }
 
@@ -1715,32 +1695,57 @@ mod tests {
         let mut fireworks = context("fireworks", "https://api.fireworks.ai/inference/v1", "m");
         let off = ReasoningRequest::from_parts(Some(false), None);
         fireworks.reasoning = Some(&off);
-        assert_eq!(build_request_plan(&fireworks).top_level["reasoning_effort"], "none");
+        assert_eq!(
+            build_request_plan(&fireworks).top_level["reasoning_effort"],
+            "none"
+        );
 
         let mut deepinfra = context("deepinfra", "https://api.deepinfra.com/v1/openai", "m");
         let ultra = ReasoningRequest::from_parts(Some(true), Some("ultra"));
         deepinfra.reasoning = Some(&ultra);
-        assert_eq!(build_request_plan(&deepinfra).top_level["reasoning_effort"], "max");
+        assert_eq!(
+            build_request_plan(&deepinfra).top_level["reasoning_effort"],
+            "max"
+        );
 
         let meta = context("meta-ai", "https://api.meta.ai/v1", "muse-spark-1.2");
-        assert_eq!(build_request_plan(&meta).top_level["reasoning_effort"], "medium");
+        assert_eq!(
+            build_request_plan(&meta).top_level["reasoning_effort"],
+            "medium"
+        );
         let mut meta = context("meta-ai", "https://api.meta.ai/v1", "muse-spark-1.2");
         let max = ReasoningRequest::from_parts(Some(true), Some("max"));
         meta.reasoning = Some(&max);
-        assert_eq!(build_request_plan(&meta).top_level["reasoning_effort"], "xhigh");
+        assert_eq!(
+            build_request_plan(&meta).top_level["reasoning_effort"],
+            "xhigh"
+        );
         let mut meta = context("meta-ai", "https://api.meta.ai/v1", "muse-spark-1.2");
         meta.reasoning = Some(&off);
-        assert_eq!(build_request_plan(&meta).top_level["reasoning_effort"], "minimal");
+        assert_eq!(
+            build_request_plan(&meta).top_level["reasoning_effort"],
+            "minimal"
+        );
 
-        let mut ollama = context("ollama-cloud", "https://ollama.com/v1", "deepseek-v4-pro:cloud");
+        let mut ollama = context(
+            "ollama-cloud",
+            "https://ollama.com/v1",
+            "deepseek-v4-pro:cloud",
+        );
         ollama.supports_reasoning = Some(true);
         let xhigh = ReasoningRequest::from_parts(Some(true), Some("xhigh"));
         ollama.reasoning = Some(&xhigh);
-        assert_eq!(build_request_plan(&ollama).top_level["reasoning_effort"], "max");
+        assert_eq!(
+            build_request_plan(&ollama).top_level["reasoning_effort"],
+            "max"
+        );
         let mut ollama_off = context("ollama-cloud", "https://ollama.com/v1", "m");
         ollama_off.supports_reasoning = Some(true);
         ollama_off.reasoning = Some(&off);
-        assert_eq!(build_request_plan(&ollama_off).top_level["reasoning_effort"], "none");
+        assert_eq!(
+            build_request_plan(&ollama_off).top_level["reasoning_effort"],
+            "none"
+        );
 
         let mut actual = context("actual", "https://api.actual.inc/v1", "m");
         let none = ReasoningRequest::from_parts(Some(true), Some("none"));
@@ -1756,19 +1761,33 @@ mod tests {
 
     #[test]
     fn opencode_zai_upstage_nous_gateway_minimax_behavior() {
-        let mut zen = context("opencode-zen", "https://opencode.ai/zen/v1", "x-preview-f-free");
+        let mut zen = context(
+            "opencode-zen",
+            "https://opencode.ai/zen/v1",
+            "x-preview-f-free",
+        );
         let xhigh = ReasoningRequest::from_parts(Some(true), Some("xhigh"));
         zen.reasoning = Some(&xhigh);
-        assert_eq!(build_request_plan(&zen).top_level["reasoning_effort"], "max");
+        assert_eq!(
+            build_request_plan(&zen).top_level["reasoning_effort"],
+            "max"
+        );
         let medium = ReasoningRequest::from_parts(Some(true), Some("medium"));
         zen.reasoning = Some(&medium);
-        assert_eq!(build_request_plan(&zen).top_level["reasoning_effort"], "low");
+        assert_eq!(
+            build_request_plan(&zen).top_level["reasoning_effort"],
+            "low"
+        );
         let off = ReasoningRequest::from_parts(Some(false), None);
         zen.reasoning = Some(&off);
         assert!(build_request_plan(&zen).top_level.is_empty());
 
         let high = ReasoningRequest::from_parts(Some(true), Some("high"));
-        let mut go = context("opencode-go", "https://opencode.ai/zen/go/v1", "deepseek/deepseek-v4-pro");
+        let mut go = context(
+            "opencode-go",
+            "https://opencode.ai/zen/go/v1",
+            "deepseek/deepseek-v4-pro",
+        );
         go.reasoning = Some(&high);
         let plan = build_request_plan(&go);
         assert_eq!(plan.top_level["reasoning_effort"], "high");
@@ -1787,33 +1806,55 @@ mod tests {
         let medium = ReasoningRequest::from_parts(Some(true), Some("medium"));
         zai.reasoning = Some(&medium);
         let plan = build_request_plan(&zai);
-        assert_eq!(plan.extra_body["thinking"], json!({"type": "enabled", "clear_thinking": false}));
+        assert_eq!(
+            plan.extra_body["thinking"],
+            json!({"type": "enabled", "clear_thinking": false})
+        );
         assert_eq!(plan.top_level["reasoning_effort"], "medium");
         zai.reasoning = Some(&off);
         let plan = build_request_plan(&zai);
-        assert_eq!(plan.extra_body["thinking"], json!({"type": "enabled", "clear_thinking": false}));
+        assert_eq!(
+            plan.extra_body["thinking"],
+            json!({"type": "enabled", "clear_thinking": false})
+        );
         assert_eq!(plan.top_level["reasoning_effort"], "low");
 
         let mut solar = context("upstage", "https://api.upstage.ai/v1", "solar-pro3");
-        assert_eq!(build_request_plan(&solar).top_level["reasoning_effort"], "medium");
+        assert_eq!(
+            build_request_plan(&solar).top_level["reasoning_effort"],
+            "medium"
+        );
         let hyperthink = ReasoningRequest::from_parts(Some(true), Some("hyperthink"));
         solar.reasoning = Some(&hyperthink);
-        assert_eq!(build_request_plan(&solar).top_level["reasoning_effort"], "high");
+        assert_eq!(
+            build_request_plan(&solar).top_level["reasoning_effort"],
+            "high"
+        );
         let solar_mini = context("upstage", "https://api.upstage.ai/v1", "solar-mini-250422");
         assert!(build_request_plan(&solar_mini).top_level.is_empty());
 
-        let mut nous = context("nous", "https://nousresearch.com/v1", "deepseek/deepseek-v4-pro");
+        let mut nous = context(
+            "nous",
+            "https://nousresearch.com/v1",
+            "deepseek/deepseek-v4-pro",
+        );
         assert_eq!(
             build_request_plan(&nous).extra_body["reasoning"],
             json!({"enabled": true, "effort": "medium"})
         );
-        assert!(build_request_plan(&nous).extra_body["tags"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|tag| tag.as_str().unwrap().starts_with("client=hermes-client-v")));
+        assert!(
+            build_request_plan(&nous).extra_body["tags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tag| tag.as_str().unwrap().starts_with("client=hermes-client-v"))
+        );
         nous.reasoning = Some(&off);
-        assert!(!build_request_plan(&nous).extra_body.contains_key("reasoning"));
+        assert!(
+            !build_request_plan(&nous)
+                .extra_body
+                .contains_key("reasoning")
+        );
         let optional_caps = capabilities::ReasoningCapabilities {
             supports_reasoning: Some(true),
             supported_efforts: None,
@@ -1830,7 +1871,10 @@ mod tests {
         let mut gateway = context("ai-gateway", "https://ai-gateway.vercel.sh/v1", "m");
         let high = ReasoningRequest::from_parts(Some(true), Some("high"));
         gateway.reasoning = Some(&high);
-        assert_eq!(build_request_plan(&gateway).extra_body["reasoning"], json!({"enabled": true, "effort": "high"}));
+        assert_eq!(
+            build_request_plan(&gateway).extra_body["reasoning"],
+            json!({"enabled": true, "effort": "high"})
+        );
 
         let mut minimax = context("minimax", "https://api.minimax.io/v1", "MiniMax-M3");
         minimax.reasoning = Some(&high);
@@ -1841,7 +1885,11 @@ mod tests {
 
     #[test]
     fn openrouter_shapes_reasoning_speed_pins_and_grok_header() {
-        let mandatory = context("openrouter", "https://openrouter.ai/api/v1", "anthropic/claude-fable-5");
+        let mandatory = context(
+            "openrouter",
+            "https://openrouter.ai/api/v1",
+            "anthropic/claude-fable-5",
+        );
         let mut mandatory = mandatory;
         let high = ReasoningRequest::from_parts(Some(true), Some("high"));
         mandatory.reasoning = Some(&high);
@@ -1849,11 +1897,18 @@ mod tests {
         assert_eq!(plan.top_level["verbosity"], "high");
         assert!(!plan.extra_body.contains_key("reasoning"));
 
-        let mut optional = context("openrouter", "https://openrouter.ai/api/v1", "deepseek/deepseek-v4");
+        let mut optional = context(
+            "openrouter",
+            "https://openrouter.ai/api/v1",
+            "deepseek/deepseek-v4",
+        );
         optional.reasoning = Some(&high);
         optional.session_id = Some("sess-abc123");
         let plan = build_request_plan(&optional);
-        assert_eq!(plan.extra_body["reasoning"], json!({"enabled": true, "effort": "high"}));
+        assert_eq!(
+            plan.extra_body["reasoning"],
+            json!({"enabled": true, "effort": "high"})
+        );
         assert_eq!(plan.extra_body["session_id"], "sess-abc123");
 
         let mut grok = context("openrouter", "https://openrouter.ai/api/v1", "x-ai/grok-4");
@@ -1864,13 +1919,24 @@ mod tests {
             [("x-grok-conv-id".to_owned(), "cron_job42".to_owned())]
         );
 
-        let mut slug = context("openrouter", "https://openrouter.ai/api/v1", "openai/gpt-6-astra-fast");
+        let mut slug = context(
+            "openrouter",
+            "https://openrouter.ai/api/v1",
+            "openai/gpt-6-astra-fast",
+        );
         slug.session_id = None;
         let plan = build_request_plan(&slug);
         assert_eq!(plan.top_level["model"], "openai/gpt-6-astra");
-        assert_eq!(plan.extra_body["provider"], json!({"only": ["openai/fast"]}));
+        assert_eq!(
+            plan.extra_body["provider"],
+            json!({"only": ["openai/fast"]})
+        );
 
-        let mut pareto = context("openrouter", "https://openrouter.ai/api/v1", "openrouter/pareto-code");
+        let mut pareto = context(
+            "openrouter",
+            "https://openrouter.ai/api/v1",
+            "openrouter/pareto-code",
+        );
         let score = json!("0.65");
         pareto.openrouter_min_coding_score = Some(&score);
         let plan = build_request_plan(&pareto);
@@ -1895,11 +1961,17 @@ mod tests {
             {"id": "bare"}
         ]});
         let parsed = seed_router_efforts(&payload).unwrap();
-        assert_eq!(parsed.get("grok-4.6").unwrap(), &vec!["minimal".to_owned(), "low".to_owned(), "high".to_owned()]);
+        assert_eq!(
+            parsed.get("grok-4.6").unwrap(),
+            &vec!["minimal".to_owned(), "low".to_owned(), "high".to_owned()]
+        );
         assert_eq!(parsed.get("gpt-4.1-mini").unwrap(), &Vec::<String>::new());
         assert!(!parsed.contains_key("alien"));
         assert!(!parsed.contains_key("bare"));
-        assert_eq!(router_supported_efforts("grok-4.6").unwrap(), vec!["minimal", "low", "high"]);
+        assert_eq!(
+            router_supported_efforts("grok-4.6").unwrap(),
+            vec!["minimal", "low", "high"]
+        );
         assert_eq!(
             declared_efforts(None, "https://api.router.com/v1", "grok-4.6", None).unwrap(),
             vec!["minimal", "low", "high"]
@@ -1923,11 +1995,17 @@ mod tests {
         // Custom relays declare the widest OpenAI-compatible wire set; actual its relay set.
         assert_eq!(
             declared_efforts(Some("custom:relay"), "https://relay.example/v1", "m", None).unwrap(),
-            OPENAI_COMPAT_WIRE_EFFORTS.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()
+            OPENAI_COMPAT_WIRE_EFFORTS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect::<Vec<_>>()
         );
         assert_eq!(
             declared_efforts(Some("actual"), "https://api.actual.inc/v1", "m", None).unwrap(),
-            ACTUAL_RELAY_EFFORTS.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()
+            ACTUAL_RELAY_EFFORTS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect::<Vec<_>>()
         );
         clear_router_efforts();
         assert!(router_supported_efforts("grok-4.6").is_none());
@@ -1936,48 +2014,94 @@ mod tests {
     #[test]
     fn default_headers_match_profile_and_host_routes() {
         let headers = default_headers(Some("openrouter"), "http://127.0.0.1:1/v1");
-        assert!(headers.iter().any(|(k, v)| k == "HTTP-Referer" && v == REFERER));
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "HTTP-Referer" && v == REFERER)
+        );
         assert!(headers.iter().any(|(k, v)| k == "X-Title" && v == TITLE));
         assert!(headers.iter().any(|(k, _)| k == "X-OpenRouter-Categories"));
 
         let fireworks = default_headers(Some("fireworks"), "http://127.0.0.1:1/v1");
-        assert!(fireworks.iter().any(|(k, v)| k == "User-Agent" && v.starts_with("HermesAgent/")));
+        assert!(
+            fireworks
+                .iter()
+                .any(|(k, v)| k == "User-Agent" && v.starts_with("HermesAgent/"))
+        );
         let kimi = default_headers(Some("kimi-coding"), "http://127.0.0.1:1/v1");
-        assert!(kimi.iter().any(|(k, v)| k == "Accept-Encoding" && v == "gzip"));
+        assert!(
+            kimi.iter()
+                .any(|(k, v)| k == "Accept-Encoding" && v == "gzip")
+        );
         let nvidia = default_headers(Some("nvidia"), "https://integrate.api.nvidia.com/v1");
-        assert!(nvidia.iter().any(|(k, v)| k == "X-BILLING-INVOKE-ORIGIN" && v == "HermesAgent"));
+        assert!(
+            nvidia
+                .iter()
+                .any(|(k, v)| k == "X-BILLING-INVOKE-ORIGIN" && v == "HermesAgent")
+        );
         let xai = default_headers(Some("xai"), "https://api.x.ai/v1");
-        assert!(xai.iter().any(|(k, v)| k == "User-Agent" && v.starts_with("Hermes-Agent/")));
+        assert!(
+            xai.iter()
+                .any(|(k, v)| k == "User-Agent" && v.starts_with("Hermes-Agent/"))
+        );
         let generic = default_headers(Some("custom"), "http://127.0.0.1:1/v1");
         assert!(generic.is_empty());
     }
 
     #[test]
     fn max_tokens_helper_matches_upstream_families_and_hosts() {
-        for model in ["gpt-5", "gpt-4o", "gpt-4.1", "o1", "o3", "openai/gpt-5.4", "openai/o3-mini"] {
+        for model in [
+            "gpt-5",
+            "gpt-4o",
+            "gpt-4.1",
+            "o1",
+            "o3",
+            "openai/gpt-5.4",
+            "openai/o3-mini",
+        ] {
             assert!(model_forces_max_completion_tokens(model), "{model}");
         }
-        for model in ["gpt-3.5-turbo", "gpt-4", "claude-3-opus", "", "local-gpt-5-clone"] {
+        for model in [
+            "gpt-3.5-turbo",
+            "gpt-4",
+            "claude-3-opus",
+            "",
+            "local-gpt-5-clone",
+        ] {
             assert!(!model_forces_max_completion_tokens(model), "{model}");
         }
         assert_eq!(
-            max_tokens_param(Some("azure-foundry"), "https://x.openai.azure.com/openai/v1", "mistral-large"),
+            max_tokens_param(
+                Some("azure-foundry"),
+                "https://x.openai.azure.com/openai/v1",
+                "mistral-large"
+            ),
             Some("max_completion_tokens")
         );
         assert_eq!(
-            max_tokens_param(Some("openrouter"), "https://openrouter.ai/api/v1", "openai/gpt-4.1"),
+            max_tokens_param(
+                Some("openrouter"),
+                "https://openrouter.ai/api/v1",
+                "openai/gpt-4.1"
+            ),
             Some("max_completion_tokens")
         );
-        assert_eq!(max_tokens_param(Some("custom"), "http://127.0.0.1:8080/v1", "my-local"), None);
+        assert_eq!(
+            max_tokens_param(Some("custom"), "http://127.0.0.1:8080/v1", "my-local"),
+            None
+        );
     }
 
     #[test]
     fn plan_apply_merges_extra_and_top_level_with_model_rewrite() {
         let mut body = json!({"model": "original", "messages": []});
         let mut plan = ProviderRequestPlan::default();
-        plan.extra_body.insert("thinking".to_owned(), json!({"type": "enabled"}));
-        plan.top_level.insert("model".to_owned(), json!("rewritten"));
-        plan.top_level.insert("reasoning_effort".to_owned(), json!("high"));
+        plan.extra_body
+            .insert("thinking".to_owned(), json!({"type": "enabled"}));
+        plan.top_level
+            .insert("model".to_owned(), json!("rewritten"));
+        plan.top_level
+            .insert("reasoning_effort".to_owned(), json!("high"));
         plan.apply_to_body(&mut body);
         assert_eq!(body["model"], "rewritten");
         assert_eq!(body["thinking"]["type"], "enabled");

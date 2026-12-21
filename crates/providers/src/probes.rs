@@ -49,16 +49,13 @@ impl<V: Clone> ProbeCache<V> {
     pub fn get(&self, model: &str, base_url: &str, now: Instant) -> Option<V> {
         let entries = self.lock();
         let (value, stored) = entries.get(&(model.to_owned(), base_url.to_owned()))?;
-        let fresh = (self.definitive)(value)
-            || now.saturating_duration_since(*stored) < self.ttl;
+        let fresh = (self.definitive)(value) || now.saturating_duration_since(*stored) < self.ttl;
         fresh.then(|| value.clone())
     }
 
     pub fn store(&self, model: &str, base_url: &str, value: V, now: Instant) {
-        self.lock().insert(
-            (model.to_owned(), base_url.to_owned()),
-            (value, now),
-        );
+        self.lock()
+            .insert((model.to_owned(), base_url.to_owned()), (value, now));
     }
 
     /// Probe synchronously unless a valid cached answer exists.
@@ -205,12 +202,7 @@ impl LmStudioReasoningProbe for HttpLmStudioProbe {
 /// Ollama `/api/show` `capabilities` contains `thinking` probe (tri-state).
 #[async_trait]
 pub trait OllamaThinkingProbe: Send + Sync {
-    async fn supports_thinking(
-        &self,
-        model: &str,
-        base_url: &str,
-        api_key: &str,
-    ) -> Option<bool>;
+    async fn supports_thinking(&self, model: &str, base_url: &str, api_key: &str) -> Option<bool>;
 }
 
 #[derive(Clone, Debug, Default)]
@@ -247,12 +239,7 @@ pub fn parse_ollama_supports_thinking(payload: &Value) -> Option<bool> {
 
 #[async_trait]
 impl OllamaThinkingProbe for HttpOllamaThinkingProbe {
-    async fn supports_thinking(
-        &self,
-        model: &str,
-        base_url: &str,
-        api_key: &str,
-    ) -> Option<bool> {
+    async fn supports_thinking(&self, model: &str, base_url: &str, api_key: &str) -> Option<bool> {
         let root = ollama_server_root(base_url)?;
         let Ok(url) = Url::parse(&format!("{root}/api/show")) else {
             return None;
@@ -346,10 +333,11 @@ mod tests {
             Vec::new()
         });
         assert!(first.is_empty());
-        let second = cache.get_or_probe("m", "http://h/v1", start + Duration::from_secs(59), || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            vec!["low".into()]
-        });
+        let second =
+            cache.get_or_probe("m", "http://h/v1", start + Duration::from_secs(59), || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                vec!["low".into()]
+            });
         assert!(second.is_empty());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
