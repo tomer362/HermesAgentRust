@@ -3,6 +3,7 @@
 mod approvals_cmd;
 mod approvals_suggest;
 mod auth_cmd;
+mod backup_archive;
 mod backup_cmd;
 mod bundles_cmd;
 mod checkpoints_cmd;
@@ -52,6 +53,7 @@ mod prompt_size;
 mod qmd_export;
 mod refresh_prompts;
 mod save_transcript;
+mod security_cmd;
 mod sessions_cmd;
 mod sessions_export;
 mod sessions_filters;
@@ -67,7 +69,10 @@ mod slash_registry;
 mod status_cmd;
 mod tools_cmd;
 mod trace_export;
+mod uninstall_cmd;
+mod update_cmd;
 mod usage_cmd;
+mod verify_cmd;
 mod webhook_cmd;
 
 use std::io::{self, Write};
@@ -117,6 +122,32 @@ enum MigrateAction {
         /// Skip the timestamped backup when applying.
         #[arg(long)]
         no_backup: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SecurityAction {
+    /// Run a one-shot supply-chain audit.
+    Audit {
+        /// Emit machine-readable JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
+        /// Exit non-zero when any finding meets this severity.
+        #[arg(
+            long,
+            default_value = "critical",
+            value_parser = ["low", "moderate", "high", "critical"]
+        )]
+        fail_on: String,
+        /// Skip scanning the Hermes Python venv (no-op for this binary).
+        #[arg(long)]
+        skip_venv: bool,
+        /// Skip scanning plugin requirements files.
+        #[arg(long)]
+        skip_plugins: bool,
+        /// Skip scanning pinned MCP servers in config.yaml.
+        #[arg(long)]
+        skip_mcp: bool,
     },
 }
 
@@ -305,6 +336,11 @@ enum Action {
         #[command(subcommand)]
         action: Option<MigrateAction>,
     },
+    /// Supply-chain audit (OSV.dev) for plugins and pinned MCP servers.
+    Security {
+        #[command(subcommand)]
+        action: Option<SecurityAction>,
+    },
     /// View and edit configuration.
     Config {
         #[command(subcommand)]
@@ -349,7 +385,7 @@ enum Action {
     },
     /// Back up the profile's state files.
     Backup {
-        /// Output path for a full zip backup (not ported yet).
+        /// Output path for a full zip backup (default: ~/hermes-backup-<timestamp>.zip).
         #[arg(short, long)]
         output: Option<PathBuf>,
         /// Quick snapshot of critical state files.
@@ -358,9 +394,119 @@ enum Action {
         /// Label for a quick snapshot.
         #[arg(short, long)]
         label: Option<String>,
-        /// Keep this many older full backups (default 3).
+        /// Keep this many older full backups (default 3; 0 keeps everything).
         #[arg(short, long, default_value_t = 3)]
         keep: usize,
+    },
+    /// Restore a full Hermes backup from a zip file.
+    #[command(visible_alias = "restore")]
+    Import {
+        /// Path to the backup zip file.
+        zipfile: PathBuf,
+        /// Overwrite existing files without confirmation.
+        #[arg(short, long)]
+        force: bool,
+        /// Validate and print the restore plan without changing files.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove Hermes profile data with safety guards and confirmation.
+    Uninstall {
+        /// Full uninstall — remove the profile's data (named profiles are kept unless --remove-profiles).
+        #[arg(long, conflicts_with_all = ["data", "gui"])]
+        full: bool,
+        /// Remove only the active home's user data, leaving installed code/sibling profiles intact.
+        #[arg(long, conflicts_with_all = ["full", "gui"])]
+        data: bool,
+        /// Uninstall only the desktop Chat GUI (not available in this port).
+        #[arg(long, conflicts_with_all = ["full", "data"])]
+        gui: bool,
+        /// Print a JSON summary of installed GUI/agent artifacts and exit.
+        #[arg(long)]
+        gui_summary: bool,
+        /// Also remove named profiles on a full uninstall.
+        #[arg(long)]
+        remove_profiles: bool,
+        /// Skip confirmation prompts.
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Print what uninstall would remove without changing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Check for, verify and install a Hermes update artifact.
+    Update {
+        /// Check whether an update is available without installing anything.
+        #[arg(long)]
+        check: bool,
+        /// Show the update plan and exit without changing anything.
+        #[arg(long)]
+        plan: bool,
+        /// Skip confirmation prompts.
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Validate metadata/plan without downloading or changing files.
+        #[arg(long)]
+        dry_run: bool,
+        /// URL or path of the update metadata JSON (or HERMES_UPDATE_METADATA_URL).
+        #[arg(long)]
+        metadata: Option<String>,
+        /// Compare/select the given release channel.
+        #[arg(long)]
+        channel: Option<String>,
+        /// Override the artifact source with a local file.
+        #[arg(long)]
+        artifact: Option<PathBuf>,
+        /// Directory containing the installed artifact to verify or replace.
+        #[arg(long)]
+        install_dir: Option<PathBuf>,
+        /// Override the platform key used to select an artifact.
+        #[arg(long)]
+        platform: Option<String>,
+        /// Verify the installed artifact against metadata checksum without changes.
+        #[arg(long)]
+        verify: bool,
+        /// Reinstall the verified artifact when the installed copy is missing or mismatched.
+        #[arg(long)]
+        repair: bool,
+        /// Apply even when the metadata version is not newer than this build.
+        #[arg(long)]
+        force: bool,
+        /// Do not keep a pre-update backup of the replaced artifact.
+        #[arg(long)]
+        no_backup: bool,
+        /// Emit machine-readable JSON where supported.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Detect a project's run recipe and smoke-test it.
+    Verify {
+        /// Project root to verify (default: current directory).
+        path: Option<PathBuf>,
+        /// Only detect and print the recipe as JSON; run nothing.
+        #[arg(long)]
+        detect_only: bool,
+        /// Save the recipe as .hermes/environment.json in the project.
+        #[arg(long)]
+        save: bool,
+        /// Run command phases but skip starting the app / readiness poll.
+        #[arg(long)]
+        skip_start: bool,
+        /// Run only the given phase(s); repeatable.
+        #[arg(long = "phase", value_parser = ["bootstrap", "build", "test", "start"])]
+        phase: Vec<String>,
+        /// Override the port used for the readiness poll.
+        #[arg(long)]
+        port: Option<u16>,
+        /// Per-phase timeout in seconds (default: 600).
+        #[arg(long, default_value_t = 600.0)]
+        timeout: f64,
+        /// Readiness poll timeout in seconds (default: 60).
+        #[arg(long, default_value_t = 60.0)]
+        ready_timeout: f64,
+        /// Emit a machine-readable JSON result.
+        #[arg(long)]
+        json: bool,
     },
     /// Show status of all components.
     Status {
@@ -1495,9 +1641,13 @@ async fn run() -> Result<()> {
         println!("{}", completion::script(*shell, &root.join("profiles")));
         return Ok(());
     }
-    let root = cli
-        .state_dir
-        .context("set --state-dir or HERMES_RUST_HOME")?;
+    let root = match cli.state_dir.clone() {
+        Some(root) => root,
+        None if matches!(cli.action, Action::Verify { .. } | Action::Update { .. }) => {
+            std::env::temp_dir()
+        }
+        None => anyhow::bail!("set --state-dir or HERMES_RUST_HOME"),
+    };
     let profiles_dir = root.join("profiles");
 
     let profiles = Profiles::at(root)?;
@@ -2896,6 +3046,35 @@ async fn run() -> Result<()> {
                 }
             }
         }
+        Action::Security { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            let args = match action {
+                Some(SecurityAction::Audit {
+                    json,
+                    fail_on,
+                    skip_venv,
+                    skip_plugins,
+                    skip_mcp,
+                }) => security_cmd::SecurityAuditArgs {
+                    json,
+                    fail_on,
+                    skip_venv,
+                    skip_plugins,
+                    skip_mcp,
+                },
+                None => security_cmd::SecurityAuditArgs {
+                    json: false,
+                    fail_on: "critical".to_owned(),
+                    skip_venv: false,
+                    skip_plugins: false,
+                    skip_mcp: false,
+                },
+            };
+            let code = security_cmd::run(&root, args).await;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
         Action::Config { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
             config_cmd::run(&root, action)?;
@@ -2928,6 +3107,102 @@ async fn run() -> Result<()> {
                 backup_cmd::quick(&root, label.as_deref())?;
             } else {
                 backup_cmd::full(&root, output, keep)?;
+            }
+        }
+        Action::Import {
+            zipfile,
+            force,
+            dry_run,
+        } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            backup_cmd::restore(&root, &zipfile, force, dry_run)?;
+        }
+        Action::Uninstall {
+            full,
+            data,
+            gui,
+            gui_summary,
+            remove_profiles,
+            yes,
+            dry_run,
+        } => {
+            let state_root = profiles.state_root().to_path_buf();
+            let home = profiles.select(cli.profile.as_deref())?;
+            uninstall_cmd::run(
+                &state_root,
+                &home,
+                uninstall_cmd::UninstallArgs {
+                    full,
+                    data,
+                    gui,
+                    gui_summary,
+                    yes,
+                    dry_run,
+                    remove_profiles,
+                },
+            )?;
+        }
+        Action::Update {
+            check,
+            plan,
+            yes,
+            dry_run,
+            metadata,
+            channel,
+            artifact,
+            install_dir,
+            platform,
+            verify,
+            repair,
+            force,
+            no_backup,
+            json,
+        } => {
+            let code = update_cmd::run(update_cmd::UpdateArgs {
+                check,
+                plan,
+                yes,
+                dry_run,
+                metadata,
+                channel,
+                artifact,
+                install_dir,
+                platform,
+                verify,
+                repair,
+                force,
+                no_backup,
+                json,
+            })
+            .await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Action::Verify {
+            path,
+            detect_only,
+            save,
+            skip_start,
+            phase,
+            port,
+            timeout,
+            ready_timeout,
+            json,
+        } => {
+            let code = verify_cmd::run(verify_cmd::VerifyArgs {
+                path,
+                detect_only,
+                save,
+                skip_start,
+                phases: phase,
+                port,
+                timeout,
+                ready_timeout,
+                json,
+            });
+            if code != 0 {
+                std::process::exit(code);
             }
         }
         Action::Status { full, deep } => {

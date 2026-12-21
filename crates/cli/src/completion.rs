@@ -25,6 +25,22 @@ fn shell_quote(path: &str) -> String {
 /// Print the completion script for `shell` from the live CLI parser, completing profiles under
 /// `profiles_dir`.
 pub fn script(shell: Shell, profiles_dir: &std::path::Path) -> String {
+    // Building clap's full command tree has a large debug-build stack frame; run it on a
+    // dedicated stack so callers on small (e.g. test) thread stacks are not sensitive to it.
+    let directory = profiles_dir.to_path_buf();
+    match std::thread::Builder::new()
+        .name("hermes-completion".to_owned())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || build_script(shell, &directory))
+    {
+        Ok(handle) => handle
+            .join()
+            .unwrap_or_else(|_| build_script(shell, profiles_dir)),
+        Err(_) => build_script(shell, profiles_dir),
+    }
+}
+
+fn build_script(shell: Shell, profiles_dir: &std::path::Path) -> String {
     let tree = walk(&Cli::command());
     let directory = shell_quote(&profiles_dir.display().to_string());
     match shell {
