@@ -1692,7 +1692,9 @@ async fn run() -> Result<()> {
                         cache_ttl,
                         route_ttl_ceilings: &route_ttl_ceilings,
                         reasoning: profile_config.reasoning_for_model(&main_model_name),
-                    })?;
+                    })?
+                    .with_default_headers(&config.default_headers)?
+                    .with_session_scope(Some(id.as_str()));
                     let built = match &custom {
                         Some(route) => providers::finish(built, route)?,
                         None => built,
@@ -1712,6 +1714,8 @@ async fn run() -> Result<()> {
                         route_ttl_ceilings: route_ttl_ceilings.clone(),
                         reasoning: profile_config.reasoning_for_model(&main_model_name),
                         custom: custom.map(std::sync::Arc::new),
+                        default_headers: config.default_headers.clone(),
+                        session_scope: Some(id.as_str().to_owned()),
                     });
                     auxiliary::apply_for(
                         &root,

@@ -1184,7 +1184,9 @@ async fn prepare_gateway_turn(
         cache_ttl: config.cache_ttl,
         route_ttl_ceilings: &config.route_ttl_ceilings,
         reasoning,
-    })?;
+    })?
+    .with_default_headers(&config.default_headers)?
+    .with_session_scope(Some(&session_id));
     let model = match &custom {
         Some(route) => providers::finish(model, route)?,
         None => model,
@@ -1204,6 +1206,8 @@ async fn prepare_gateway_turn(
         route_ttl_ceilings: config.route_ttl_ceilings.clone(),
         reasoning: config.reasoning_for_model(&main_model_name),
         custom: custom.map(Arc::new),
+        default_headers: config.default_headers.clone(),
+        session_scope: Some(session_id.clone()),
     };
     let model = auxiliary::apply_for(
         profile_root,

@@ -287,7 +287,8 @@ pub(crate) fn build_model(
         cache_ttl: config.cache_ttl,
         route_ttl_ceilings: &config.route_ttl_ceilings,
         reasoning,
-    })?;
+    })?
+    .with_default_headers(&config.default_headers)?;
     let built = match &custom {
         Some(route) => crate::providers::finish(built, route)?,
         None => built,

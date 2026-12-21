@@ -20,11 +20,14 @@ pub mod model;
 pub mod model_normalize;
 pub mod oauth;
 pub mod pool;
+pub mod probes;
 pub mod profiles;
 pub mod prompt_cache;
 pub mod prompt_cache_lifecycle;
 pub mod provider_data;
 pub mod registry;
+pub mod request_policy;
+pub mod request_trace;
 pub mod tls;
 pub mod transports;
 
