@@ -45,6 +45,9 @@ fn test_state() -> (TempDir, GatewayState) {
         response_locks: Arc::new(ResponseLocks::default()),
         processes: Arc::default(),
         reviews: Arc::default(),
+        dashboard: Arc::new(
+            super::dashboard::DashboardState::from_environment().expect("test dashboard state"),
+        ),
     };
     (directory, state)
 }

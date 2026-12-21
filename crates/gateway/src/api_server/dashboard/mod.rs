@@ -2335,6 +2335,7 @@ async fn session_chat(
         None,
         &turn,
         API_SERVER_PLATFORM,
+        None,
     )
     .await
     {
@@ -2604,6 +2605,7 @@ async fn session_chat_stream(
         Some(stream_setup),
         &turn,
         API_SERVER_PLATFORM,
+        None,
     )
     .await
     {
