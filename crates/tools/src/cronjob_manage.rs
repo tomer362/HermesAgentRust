@@ -3762,6 +3762,216 @@ impl CronjobManage {
     }
 }
 
+/// Extract the human error message from an internal tool_error JSON string.
+fn api_error_message(error: String) -> String {
+    serde_json::from_str::<Value>(&error)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or(error)
+}
+
+fn api_fetch_job(root: &Path, job_id: &str) -> Result<Option<Value>, String> {
+    let jobs = load_jobs(root).map_err(|error| format!("{error:#}"))?;
+    Ok(jobs
+        .into_iter()
+        .find(|job| job.get("id").and_then(Value::as_str) == Some(job_id))
+        .map(normalize_job_record))
+}
+
+/// HTTP cron API: `GET /api/jobs` list over normalized stored records.
+pub fn api_cron_list(root: &Path, include_disabled: bool) -> Result<Vec<Value>, String> {
+    let jobs = load_jobs(root).map_err(|error| format!("{error:#}"))?;
+    Ok(jobs
+        .into_iter()
+        .map(normalize_job_record)
+        .filter(|job| {
+            include_disabled
+                || job
+                    .get("enabled")
+                    .map(|value| py_truthy(Some(value)))
+                    .unwrap_or(true)
+        })
+        .map(|mut job| {
+            if let Some(object) = job.as_object_mut() {
+                object
+                    .entry("latest_execution".to_owned())
+                    .or_insert(Value::Null);
+                object
+                    .entry("live_execution".to_owned())
+                    .or_insert(Value::Null);
+            }
+            job
+        })
+        .collect())
+}
+
+/// HTTP cron API: `GET /api/jobs/{job_id}` exact-ID lookup.
+pub fn api_cron_get(root: &Path, job_id: &str) -> Result<Option<Value>, String> {
+    api_fetch_job(root, job_id)
+}
+
+/// HTTP cron API: `POST /api/jobs` (create).
+pub fn api_cron_create(
+    root: &Path,
+    arguments: &Value,
+    origin: Option<Value>,
+) -> Result<Value, String> {
+    let (now, zone) = local_now(root).map_err(api_error_message)?;
+    let args = Args::parse(arguments);
+    let (_, job_value, _) = create_job(root, &args, now, zone).map_err(api_error_message)?;
+    let job_id = job_value
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    if let Some(origin) = origin
+        && !origin.is_null()
+    {
+        let updated = with_jobs_lock(root, || {
+            let mut store = load_for_create(root)?;
+            let jobs = jobs_mut(&mut store)?;
+            let Some(index) = resolve_job_index(jobs, &job_id).ok().flatten() else {
+                return Ok(Value::Null);
+            };
+            if let Some(object) = jobs[index].as_object_mut() {
+                object.insert("origin".into(), origin);
+            }
+            let job = normalize_job_record(jobs[index].clone());
+            save_store(root, &store)?;
+            Ok(job)
+        })
+        .map_err(|error| format!("{error:#}"))?;
+        if !updated.is_null() {
+            return Ok(updated);
+        }
+    }
+    Ok(job_value)
+}
+
+/// HTTP cron API: `PATCH /api/jobs/{job_id}` over the whitelisted fields.
+pub fn api_cron_update(
+    root: &Path,
+    job_id: &str,
+    updates: &Map<String, Value>,
+) -> Result<Option<Value>, String> {
+    let Some(job) = api_fetch_job(root, job_id)? else {
+        return Ok(None);
+    };
+    let mut tool_args = Map::new();
+    tool_args.insert("action".to_owned(), Value::String("update".into()));
+    tool_args.insert("job_id".to_owned(), Value::String(job_id.to_owned()));
+    let mut only_enabled = true;
+    for (key, value) in updates {
+        if key == "enabled" {
+            continue;
+        }
+        only_enabled = false;
+        tool_args.insert(key.clone(), value.clone());
+    }
+    if !only_enabled {
+        let manager = CronjobManage::new(root);
+        let args = Args::parse(&Value::Object(tool_args));
+        let response = manager.action_update(&args, &job);
+        let parsed: Value = serde_json::from_str(&response).unwrap_or(Value::Null);
+        if parsed.get("success") != Some(&Value::Bool(true)) {
+            return Err(api_error_message(response));
+        }
+    }
+    if let Some(enabled) = updates.get("enabled") {
+        let enabled = py_truthy(Some(enabled));
+        let (now, _) = local_now(root).map_err(api_error_message)?;
+        let mut fields = Map::new();
+        fields.insert("enabled".into(), Value::Bool(enabled));
+        if enabled {
+            fields.insert("state".into(), Value::String("scheduled".into()));
+            fields.insert("paused_at".into(), Value::Null);
+            fields.insert("paused_reason".into(), Value::Null);
+        } else {
+            fields.insert("state".into(), Value::String("paused".into()));
+            fields.insert("paused_at".into(), Value::String(now.to_rfc3339()));
+        }
+        apply_update(root, job_id, fields).map_err(api_error_message)?;
+    }
+    api_fetch_job(root, job_id)
+}
+
+/// HTTP cron API: `POST /api/jobs/{job_id}/pause`.
+pub fn api_cron_pause(
+    root: &Path,
+    job_id: &str,
+    reason: Option<&str>,
+) -> Result<Option<Value>, String> {
+    let Some(job) = api_fetch_job(root, job_id)? else {
+        return Ok(None);
+    };
+    let mut args = Map::new();
+    if let Some(reason) = reason {
+        args.insert("reason".to_owned(), Value::String(reason.to_owned()));
+    }
+    let manager = CronjobManage::new(root);
+    let response = manager.action_pause(&Args::parse(&Value::Object(args)), &job);
+    let parsed: Value = serde_json::from_str(&response).unwrap_or(Value::Null);
+    if parsed.get("success") != Some(&Value::Bool(true)) {
+        return Err(api_error_message(response));
+    }
+    api_fetch_job(root, job_id)
+}
+
+/// HTTP cron API: `POST /api/jobs/{job_id}/resume`.
+pub fn api_cron_resume(root: &Path, job_id: &str) -> Result<Option<Value>, String> {
+    let Some(job) = api_fetch_job(root, job_id)? else {
+        return Ok(None);
+    };
+    let manager = CronjobManage::new(root);
+    let response = manager.action_resume(&job);
+    let parsed: Value = serde_json::from_str(&response).unwrap_or(Value::Null);
+    if parsed.get("success") != Some(&Value::Bool(true)) {
+        return Err(api_error_message(response));
+    }
+    api_fetch_job(root, job_id)
+}
+
+/// HTTP cron API: `DELETE /api/jobs/{job_id}`.
+pub fn api_cron_remove(root: &Path, job_id: &str) -> Result<bool, String> {
+    let Some(job) = api_fetch_job(root, job_id)? else {
+        return Ok(false);
+    };
+    let manager = CronjobManage::new(root);
+    let response = manager.action_remove(&job);
+    let parsed: Value = serde_json::from_str(&response).unwrap_or(Value::Null);
+    if parsed.get("success") != Some(&Value::Bool(true)) {
+        return Err(api_error_message(response));
+    }
+    Ok(true)
+}
+
+/// HTTP cron API: `POST /api/jobs/{job_id}/run` (queues the job for the next scheduler tick).
+pub fn api_cron_trigger(
+    root: &Path,
+    job_id: &str,
+    extra_prompt: Option<&str>,
+) -> Result<Option<Value>, String> {
+    let Some(job) = api_fetch_job(root, job_id)? else {
+        return Ok(None);
+    };
+    let mut args = Map::new();
+    if let Some(prompt) = extra_prompt {
+        args.insert("prompt".to_owned(), Value::String(prompt.to_owned()));
+    }
+    let manager = CronjobManage::new(root);
+    let response = manager.action_run(&Args::parse(&Value::Object(args)), &job);
+    let parsed: Value = serde_json::from_str(&response).unwrap_or(Value::Null);
+    if parsed.get("success") != Some(&Value::Bool(true)) {
+        return Err(api_error_message(response));
+    }
+    api_fetch_job(root, job_id)
+}
+
 /// Upstream `check_cronjob_requirements()`: interactive/gateway/exec-ask session markers or the
 /// cron-session marker. The Rust registry offers the tool to its own surfaces directly.
 pub fn check_cronjob_requirements() -> bool {
