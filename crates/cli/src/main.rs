@@ -1520,9 +1520,11 @@ async fn run() -> Result<()> {
         } => {
             let root = profiles.select(cli.profile.as_deref())?;
             anyhow::ensure!(
-                (toolsets.contains(&Toolset::FILE) || toolsets.contains(&Toolset::TERMINAL))
+                (toolsets.contains(&Toolset::FILE)
+                    || toolsets.contains(&Toolset::TERMINAL)
+                    || toolsets.contains(&Toolset::CODE_EXECUTION))
                     == workspace.is_some(),
-                "--workspace must be specified together with --toolset file or terminal"
+                "--workspace must be specified together with --toolset file, terminal or code_execution"
             );
             let workspace = workspace
                 .map(|path| Workspace::open(&path, profiles.state_root()))

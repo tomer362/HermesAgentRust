@@ -11,6 +11,7 @@ pub mod delegation;
 pub mod directory;
 pub mod dispatcher;
 pub mod documents;
+pub mod execute_code;
 pub mod lint;
 pub mod lsp;
 pub mod lsp_diagnostics;

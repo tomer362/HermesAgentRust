@@ -139,6 +139,7 @@ fn label(toolset: Toolset) -> &'static str {
         "clarify" => "Clarifying questions",
         "file" => "Workspace file reads, writes and patches",
         "terminal" => "Local terminal and background processes",
+        "code_execution" => "Python code execution with tool RPC",
         "memory" => "Persistent memory",
         "web" => "Web search and extraction",
         "skills" => "Skills list, view and manage",
@@ -236,7 +237,7 @@ fn change(root: &Path, platform: &str, names: &[String], enable: bool) -> Result
         .collect();
     if !inert.is_empty() {
         let hint = if platform == "cli" {
-            " pass `--toolset` to `hermes chat` to use them (with `--workspace` for file and terminal)"
+            " pass `--toolset` to `hermes chat` to use them (with `--workspace` for file, terminal and code_execution)"
         } else {
             " this port's gateway does not offer them yet"
         };
