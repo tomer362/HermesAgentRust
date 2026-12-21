@@ -1,9 +1,10 @@
-//! MCP server configuration parsing for the bounded stdio client core.
+//! MCP server configuration parsing for stdio, Streamable HTTP and SSE clients.
 //!
 //! Mirrors upstream `tools/mcp/config.py` + `tools/mcp/common.py`: reads `mcp_servers:` from
 //! the profile config, resolves `${VAR}` / `${env:VAR}` and Cursor context placeholders,
-//! honours `enabled` / legacy `disabled`, per-server and global tool timeouts and the
-//! `tools.include` / `tools.exclude` filters (exact names and fnmatch-style globs).
+//! honours `enabled` / legacy `disabled`, per-server and global tool timeouts, remote
+//! transport/auth/TLS/proxy options, reconnect/keepalive controls and the `tools.include` /
+//! `tools.exclude` filters (exact names and fnmatch-style globs).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -71,6 +72,47 @@ pub fn matches_filter(tool_name: &str, patterns: &[String]) -> bool {
     })
 }
 
+/// Retry/lifecycle controls ported from upstream `tools/mcp/client.py` constants and
+/// `tools/mcp/server_run.py` (`keepalive_interval`, `idle_timeout_seconds`,
+/// `max_lifetime_seconds`, reconnect budgets/backoff).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LifecycleConfig {
+    pub keepalive_interval: Option<Duration>,
+    pub idle_timeout: Option<Duration>,
+    pub max_lifetime: Option<Duration>,
+    pub max_reconnect_retries: u32,
+    pub max_initial_connect_retries: u32,
+    pub reconnect_backoff_base: Duration,
+    pub reconnect_backoff_max: Duration,
+    pub parked_retry_interval: Duration,
+}
+
+impl Default for LifecycleConfig {
+    fn default() -> Self {
+        Self {
+            keepalive_interval: None,
+            idle_timeout: None,
+            max_lifetime: None,
+            max_reconnect_retries: 5,
+            max_initial_connect_retries: 3,
+            reconnect_backoff_base: Duration::from_secs(1),
+            reconnect_backoff_max: Duration::from_secs(60),
+            parked_retry_interval: Duration::from_secs(300),
+        }
+    }
+}
+
+/// Per-server OAuth client settings (`mcp_servers.<name>.oauth`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OAuthConfig {
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub scope: Option<String>,
+    pub token_endpoint: Option<String>,
+    pub user_agent: Option<String>,
+    pub timeout: Option<Duration>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ServerConfig {
     pub command: Option<String>,
@@ -84,6 +126,23 @@ pub struct ServerConfig {
     pub connect_timeout: Duration,
     pub tool_filter: ToolFilter,
     pub trust: TrustTier,
+    /// `transport: sse` selects the legacy SSE transport; absent/`http`/`streamable-http`
+    /// selects Streamable HTTP. Unknown values fail closed when connecting.
+    pub transport: Option<String>,
+    /// `auth: oauth` or `header` (the latter is only CLI metadata; headers carry the token).
+    pub auth: Option<String>,
+    pub oauth: OAuthConfig,
+    pub ssl_verify: bool,
+    pub client_cert: Option<String>,
+    pub client_key: Option<String>,
+    pub client_cert_passphrase: Option<String>,
+    pub strict_redirect_headers: bool,
+    pub protocol: String,
+    pub proxy: Option<String>,
+    pub lifecycle: LifecycleConfig,
+    /// Profile home used to locate `mcp-tokens/` for OAuth auth. `None` falls back to
+    /// `$HERMES_HOME` / `~/.hermes`.
+    pub hermes_home: Option<PathBuf>,
 }
 
 impl ServerConfig {
@@ -101,11 +160,60 @@ impl ServerConfig {
             connect_timeout: Duration::from_secs_f64(DEFAULT_CONNECT_TIMEOUT_SECS),
             tool_filter: ToolFilter::default(),
             trust: TrustTier::Full,
+            transport: None,
+            auth: None,
+            oauth: OAuthConfig::default(),
+            ssl_verify: true,
+            client_cert: None,
+            client_key: None,
+            client_cert_passphrase: None,
+            strict_redirect_headers: false,
+            protocol: "auto".to_owned(),
+            proxy: None,
+            lifecycle: LifecycleConfig::default(),
+            hermes_home: None,
         }
+    }
+
+    pub fn for_url(url: impl Into<String>) -> Self {
+        let mut config = Self::for_command(String::new());
+        config.command = None;
+        config.url = Some(url.into());
+        config
     }
 
     pub fn is_stdio(&self) -> bool {
         self.url.is_none() && self.command.is_some()
+    }
+
+    pub fn is_http(&self) -> bool {
+        self.url.is_some()
+    }
+
+    /// Resolved remote transport: `sse` selects SSE, absent/`http`/`streamable-http` selects
+    /// Streamable HTTP, anything else is rejected (fail closed).
+    pub fn http_transport(&self) -> Result<crate::mcp::HttpTransport, String> {
+        match self
+            .transport
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            None | Some("") | Some("http") | Some("streamable-http") | Some("streamable_http") => {
+                Ok(crate::mcp::HttpTransport::StreamableHttp)
+            }
+            Some("sse") => Ok(crate::mcp::HttpTransport::Sse),
+            Some(other) => Err(format!(
+                "unsupported transport '{other}' (expected streamable-http or sse)"
+            )),
+        }
+    }
+
+    pub fn is_oauth(&self) -> bool {
+        self.auth
+            .as_deref()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("oauth"))
     }
 }
 
@@ -119,11 +227,15 @@ pub fn parse_servers(source: &str) -> BTreeMap<String, ServerConfig> {
 pub fn load_servers(profile: &Path) -> BTreeMap<String, ServerConfig> {
     let source = profile_config::read_config(profile).unwrap_or_default();
     let profile_env = ProfileEnv::load(profile);
-    parse_servers_with(
+    let mut servers = parse_servers_with(
         &source,
         &|name| profile_env.resolve(name, |var| std::env::var(var).ok()),
         None,
-    )
+    );
+    for server in servers.values_mut() {
+        server.hermes_home = Some(profile.to_path_buf());
+    }
+    servers
 }
 
 /// Parse `mcp_servers` with an explicit environment resolver and optional workspace folder.
@@ -174,6 +286,74 @@ fn parse_server(
     let cwd = text("cwd")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
+    let (parsed_env, parsed_headers) = parse_string_maps(map, env, workspace);
+    let enabled = boolish(map.get("enabled"), true) && !boolish(map.get("disabled"), false);
+    let tool_timeout = map
+        .get("timeout")
+        .and_then(numeric_positive)
+        .or(global_tool_timeout)
+        .unwrap_or(DEFAULT_TOOL_TIMEOUT_SECS);
+    let connect_timeout = map
+        .get("connect_timeout")
+        .and_then(numeric_positive)
+        .unwrap_or(DEFAULT_CONNECT_TIMEOUT_SECS);
+    let tool_filter = parse_tool_filter(map.get("tools"));
+    let trust = TrustTier::parse(map.get("trust"));
+    let transport = text("transport")
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let auth = text("auth")
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let oauth = parse_oauth(map.get("oauth"), env, workspace);
+    let ssl_verify = boolish(map.get("ssl_verify"), true);
+    let (client_cert, client_key, client_cert_passphrase) = parse_client_cert(
+        map.get("client_cert"),
+        map.get("client_key"),
+        env,
+        workspace,
+    );
+    let strict_redirect_headers = boolish(map.get("strict_redirect_headers"), false);
+    let protocol = text("protocol")
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "auto".to_owned());
+    let proxy = text("proxy")
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let lifecycle = parse_lifecycle(map, env, workspace);
+    Some(ServerConfig {
+        command,
+        args,
+        env: parsed_env,
+        cwd,
+        url,
+        headers: parsed_headers,
+        enabled,
+        tool_timeout: Duration::from_secs_f64(tool_timeout),
+        connect_timeout: Duration::from_secs_f64(connect_timeout),
+        tool_filter,
+        trust,
+        transport,
+        auth,
+        oauth,
+        ssl_verify,
+        client_cert,
+        client_key,
+        client_cert_passphrase,
+        strict_redirect_headers,
+        protocol,
+        proxy,
+        lifecycle,
+        hermes_home: None,
+    })
+}
+
+fn parse_string_maps(
+    map: &BTreeMap<String, SchemaValue>,
+    env: &dyn Fn(&str) -> Option<String>,
+    workspace: &Path,
+) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
     let mut parsed_env = BTreeMap::new();
     if let Some(SchemaValue::Map(values)) = map.get("env") {
         for (key, value) in values {
@@ -197,31 +377,112 @@ fn parse_server(
             headers.insert(key.clone(), rendered.text);
         }
     }
-    let enabled = boolish(map.get("enabled"), true) && !boolish(map.get("disabled"), false);
-    let tool_timeout = map
+    (parsed_env, headers)
+}
+
+fn parse_oauth(
+    value: Option<&SchemaValue>,
+    env: &dyn Fn(&str) -> Option<String>,
+    workspace: &Path,
+) -> OAuthConfig {
+    let Some(SchemaValue::Map(map)) = value else {
+        return OAuthConfig::default();
+    };
+    let text = |key: &str| -> Option<String> {
+        let raw = string_like(map.get(key)?)?;
+        Some(render_text(&raw, env, workspace).text)
+    };
+    let timeout = map
         .get("timeout")
         .and_then(numeric_positive)
-        .or(global_tool_timeout)
-        .unwrap_or(DEFAULT_TOOL_TIMEOUT_SECS);
-    let connect_timeout = map
-        .get("connect_timeout")
-        .and_then(numeric_positive)
-        .unwrap_or(DEFAULT_CONNECT_TIMEOUT_SECS);
-    let tool_filter = parse_tool_filter(map.get("tools"));
-    let trust = TrustTier::parse(map.get("trust"));
-    Some(ServerConfig {
-        command,
-        args,
-        env: parsed_env,
-        cwd,
-        url,
-        headers,
-        enabled,
-        tool_timeout: Duration::from_secs_f64(tool_timeout),
-        connect_timeout: Duration::from_secs_f64(connect_timeout),
-        tool_filter,
-        trust,
-    })
+        .map(Duration::from_secs_f64);
+    OAuthConfig {
+        client_id: text("client_id").filter(|value| !value.is_empty()),
+        client_secret: text("client_secret").filter(|value| !value.is_empty()),
+        scope: text("scope").filter(|value| !value.is_empty()),
+        token_endpoint: text("token_endpoint").filter(|value| !value.is_empty()),
+        user_agent: text("user_agent").filter(|value| !value.is_empty()),
+        timeout,
+    }
+}
+
+fn parse_client_cert(
+    cert: Option<&SchemaValue>,
+    key: Option<&SchemaValue>,
+    env: &dyn Fn(&str) -> Option<String>,
+    workspace: &Path,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let render = |value: &SchemaValue| -> Option<String> {
+        let raw = string_like(value)?;
+        Some(render_text(&raw, env, workspace).text)
+    };
+    let key_text = key
+        .and_then(render)
+        .filter(|value| !value.trim().is_empty());
+    match cert {
+        None | Some(SchemaValue::Null) => (None, key_text, None),
+        Some(SchemaValue::Seq(items)) => {
+            let mut values = items.iter().filter_map(render);
+            let first = values.next().filter(|value| !value.trim().is_empty());
+            let second = values.next().filter(|value| !value.trim().is_empty());
+            let third = values.next().filter(|value| !value.trim().is_empty());
+            (first, second.or(key_text), third)
+        }
+        Some(value) => (
+            render(value).filter(|value| !value.trim().is_empty()),
+            key_text,
+            None,
+        ),
+    }
+}
+
+fn parse_lifecycle(
+    map: &BTreeMap<String, SchemaValue>,
+    env: &dyn Fn(&str) -> Option<String>,
+    workspace: &Path,
+) -> LifecycleConfig {
+    let nested = map.get("lifecycle").and_then(SchemaValue::as_map);
+    let lookup = |key: &str| -> Option<&SchemaValue> {
+        map.get(key)
+            .or_else(|| nested.and_then(|inner| inner.get(key)))
+    };
+    let render = |value: &SchemaValue| -> Option<String> {
+        Some(render_text(&string_like(value)?, env, workspace).text)
+    };
+    // Upstream `_get_lifecycle_seconds`: positive seconds enable, 0 disables, negative/non-number ignored.
+    let seconds = |key: &str, allow_zero_disable: bool| -> Option<Duration> {
+        let raw = lookup(key)?;
+        let text = render(raw)?;
+        let value: f64 = text.trim().parse().ok()?;
+        if !value.is_finite() || value < 0.0 {
+            return None;
+        }
+        if value == 0.0 && allow_zero_disable {
+            return None;
+        }
+        Some(Duration::from_secs_f64(value))
+    };
+    let count = |key: &str, default: u32| -> u32 {
+        lookup(key)
+            .and_then(&render)
+            .and_then(|text| text.trim().parse::<i64>().ok())
+            .filter(|value| *value >= 0)
+            .map(|value| value as u32)
+            .unwrap_or(default)
+    };
+    LifecycleConfig {
+        keepalive_interval: seconds("keepalive_interval", false),
+        idle_timeout: seconds("idle_timeout_seconds", true),
+        max_lifetime: seconds("max_lifetime_seconds", true),
+        max_reconnect_retries: count("max_reconnect_retries", 5),
+        max_initial_connect_retries: count("max_initial_connect_retries", 3),
+        reconnect_backoff_base: seconds("reconnect_backoff_seconds", false)
+            .unwrap_or(Duration::from_secs(1)),
+        reconnect_backoff_max: seconds("reconnect_backoff_max_seconds", false)
+            .unwrap_or(Duration::from_secs(60)),
+        parked_retry_interval: seconds("parked_retry_interval_seconds", false)
+            .unwrap_or(Duration::from_secs(300)),
+    }
 }
 
 fn parse_tool_filter(tools: Option<&SchemaValue>) -> ToolFilter {

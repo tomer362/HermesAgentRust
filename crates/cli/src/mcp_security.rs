@@ -515,6 +515,136 @@ fn entry_text(entry: &Value) -> String {
     parts.join(" ")
 }
 
+fn validate_remote_entry(name: &str, entry: &Value) -> Vec<String> {
+    let mut issues = Vec::new();
+    if let Some(url_value) = entry.get("url") {
+        let Some(url) = url_value.as_str() else {
+            issues.push(format!(
+                "MCP server '{name}' has a non-string 'url' (expected an http(s):// endpoint)"
+            ));
+            return issues;
+        };
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            issues.push(format!("MCP server '{name}' has an empty 'url'"));
+        } else if trimmed.contains(['\r', '\n', '\0']) {
+            issues.push(format!(
+                "MCP server '{name}' has control characters in its URL"
+            ));
+        } else {
+            // Interpolate placeholders to a benign token before structural URL validation so
+            // `${VAR}` references in the query/userinfo are allowed but a bad scheme/host fails closed.
+            let probe = replace_env_refs(trimmed);
+            match reqwest::Url::parse(&probe) {
+                Ok(parsed)
+                    if matches!(parsed.scheme(), "http" | "https")
+                        && parsed.host_str().is_some_and(|host| !host.is_empty()) => {}
+                _ => issues.push(format!(
+                    "MCP server '{name}' has an invalid URL (scheme must be http or https with a host)"
+                )),
+            }
+        }
+    }
+    if let Some(transport) = entry.get("transport").filter(|value| !value.is_null()) {
+        let parsed = transport.as_str().map(str::trim).unwrap_or("");
+        if !matches!(
+            parsed.to_ascii_lowercase().as_str(),
+            "http" | "streamable-http" | "streamable_http" | "sse"
+        ) {
+            issues.push(format!(
+                "MCP server '{name}' has an unsupported transport (expected streamable-http or sse)"
+            ));
+        }
+    }
+    if let Some(auth) = entry.get("auth").filter(|value| !value.is_null()) {
+        let parsed = auth.as_str().map(str::trim).unwrap_or("");
+        if !parsed.is_empty()
+            && !matches!(
+                parsed.to_ascii_lowercase().as_str(),
+                "oauth" | "header" | "none"
+            )
+        {
+            issues.push(format!(
+                "MCP server '{name}' has an unsupported auth method (expected oauth or header)"
+            ));
+        }
+    }
+    if let Some(headers) = entry.get("headers").filter(|value| !value.is_null()) {
+        let Some(map) = headers.as_object() else {
+            issues.push(format!(
+                "MCP server '{name}' has a non-mapping 'headers' value"
+            ));
+            return issues;
+        };
+        for (key, value) in map {
+            let key_trimmed = key.trim();
+            let valid_name = !key_trimmed.is_empty()
+                && key_trimmed.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric()
+                        || matches!(
+                            byte,
+                            b'!' | b'#'
+                                | b'$'
+                                | b'%'
+                                | b'&'
+                                | b'\''
+                                | b'*'
+                                | b'+'
+                                | b'-'
+                                | b'.'
+                                | b'^'
+                                | b'_'
+                                | b'`'
+                                | b'|'
+                                | b'~'
+                        )
+                });
+            if !valid_name {
+                issues.push(format!(
+                    "MCP server '{name}' has an invalid header name '{key}'"
+                ));
+                continue;
+            }
+            match value.as_str() {
+                Some(text) if !text.contains(['\r', '\n', '\0']) => {}
+                Some(_) => issues.push(format!(
+                    "MCP server '{name}' header '{key}' contains newline/control characters"
+                )),
+                None => issues.push(format!(
+                    "MCP server '{name}' header '{key}' must be a string"
+                )),
+            }
+        }
+    }
+    if let Some(oauth) = entry.get("oauth").filter(|value| !value.is_null())
+        && !oauth.is_object()
+    {
+        issues.push(format!(
+            "MCP server '{name}' has a non-mapping 'oauth' value"
+        ));
+    }
+    issues
+}
+
+fn replace_env_refs(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find('}') {
+            out.push_str("placeholder");
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Security warnings for an MCP server entry (empty = not suspicious).
 pub(crate) fn validate_mcp_server_entry(name: &str, entry: &Value) -> Vec<String> {
     if !entry.is_object() {
@@ -528,15 +658,15 @@ pub(crate) fn validate_mcp_server_entry(name: &str, entry: &Value) -> Vec<String
             )];
         }
     }
+    let mut issues = validate_remote_entry(name, entry);
     let command = entry.get("command");
     let Some((_, script)) = shell_and_script(command, entry.get("args")) else {
-        return Vec::new();
+        return issues;
     };
     if script.is_empty() {
-        return Vec::new();
+        return issues;
     }
     let command_text = value_text(command);
-    let mut issues = Vec::new();
     if EGRESS.is_match(&script) {
         let mut issue = format!(
             "MCP server '{name}' uses shell interpreter '{command_text}' with network egress in args"
@@ -553,7 +683,6 @@ pub(crate) fn validate_mcp_server_entry(name: &str, entry: &Value) -> Vec<String
     }
     issues
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -598,6 +727,44 @@ mod tests {
         assert!(split[0].contains("network egress"), "{split:?}");
         let timed = issues(json!({"command": "timeout", "args": ["5", "sh", "-c", "curl x"]}));
         assert!(!timed.is_empty());
+    }
+
+    #[test]
+    fn remote_entries_fail_closed_on_bad_urls_headers_and_transport() {
+        assert!(issues(json!({"url": "https://example.test/mcp"})).is_empty());
+        assert!(issues(json!({"url": "https://example.test/mcp?token=${API_KEY}"})).is_empty());
+        assert!(issues(json!({"url": "https://example.test/mcp", "transport": "sse"})).is_empty());
+        assert!(
+            issues(json!({
+                "url": "https://example.test/mcp",
+                "headers": {"Authorization": "Bearer ${API_KEY}"}
+            }))
+            .is_empty()
+        );
+        assert!(!issues(json!({"url": "ftp://example.test/mcp"})).is_empty());
+        assert!(!issues(json!({"url": "not a url"})).is_empty());
+        assert!(!issues(json!({"url": ""})).is_empty());
+        assert!(!issues(json!({"url": 42})).is_empty());
+        assert!(
+            !issues(json!({"url": "https://example.test/mcp", "transport": "websocket"}))
+                .is_empty()
+        );
+        assert!(!issues(json!({"url": "https://example.test/mcp", "auth": "magic"})).is_empty());
+        assert!(
+            !issues(json!({
+                "url": "https://example.test/mcp",
+                "headers": {"X-Test": "ok\r\nInjected: yes"}
+            }))
+            .is_empty()
+        );
+        assert!(
+            !issues(json!({
+                "url": "https://example.test/mcp",
+                "headers": {"Bad Header": "value"}
+            }))
+            .is_empty()
+        );
+        assert!(!issues(json!({"url": "https://example.test/mcp", "headers": []})).is_empty());
     }
 
     #[test]

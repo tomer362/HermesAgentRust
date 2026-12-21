@@ -855,10 +855,17 @@ enum McpAction {
         /// Timeout in seconds for the initial connection and tool discovery.
         #[arg(long)]
         connect_timeout: Option<f64>,
+        /// Remote transport: streamable-http (default) or sse.
+        #[arg(long, value_parser = ["http", "streamable-http", "sse"])]
+        transport: Option<String>,
     },
     /// Remove an MCP server entry by name.
     #[command(visible_alias = "rm")]
     Remove { name: String },
+    /// Test connection to a configured MCP server and list its tools.
+    Test { name: String },
+    /// Re-probe a configured MCP server and update its enabled tools.
+    Configure { name: String },
     /// List configured MCP servers using safe summary fields.
     #[command(visible_alias = "ls")]
     List {
@@ -2522,6 +2529,7 @@ async fn run() -> Result<()> {
                 env,
                 auth,
                 connect_timeout,
+                transport,
             } => {
                 let root = profiles.select(cli.profile.as_deref())?;
                 mcp_cmd::add(
@@ -2533,6 +2541,7 @@ async fn run() -> Result<()> {
                     &env,
                     auth.as_deref(),
                     connect_timeout,
+                    transport.as_deref(),
                 )?;
             }
             McpAction::Remove { name } => {
@@ -2542,6 +2551,17 @@ async fn run() -> Result<()> {
             McpAction::List { json } => {
                 let root = profiles.select(cli.profile.as_deref())?;
                 mcp_list::list(&root, json)?;
+            }
+            McpAction::Test { name } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                let code = mcp_cmd::test(&root, &name)?;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+            }
+            McpAction::Configure { name } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                mcp_cmd::configure(&root, &name)?;
             }
         },
         Action::Webhook { action } => {
