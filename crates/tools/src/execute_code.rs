@@ -762,7 +762,13 @@ mod tests {
         assert!(!output.contains("0123456789abcdef"), "{output}");
         let spill = result["stdout_spill_path"].as_str().unwrap();
         assert!(Path::new(spill).exists(), "{spill}");
-        assert!(spill.starts_with(tmp.path().join("profile/cache/exec").to_str().unwrap()));
+        let expected_dir = std::fs::canonicalize(tmp.path().join("profile/cache/exec")).unwrap();
+        let actual = std::fs::canonicalize(spill).unwrap();
+        assert!(
+            actual.starts_with(&expected_dir),
+            "{spill} not under {}",
+            expected_dir.display()
+        );
         let spilled = std::fs::read_to_string(spill).unwrap();
         assert!(!spilled.contains("supersecretvalue"));
         assert!(spilled.contains("DB_PASSWORD="));
