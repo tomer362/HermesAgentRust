@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hermes Agent Dashboard</title>
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/dashboard.css">
+<script src="/assets/dashboard.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="brand-mark"></span> Hermes</div>
+  <nav class="tabs" aria-label="Dashboard views">
+    <button type="button" class="tab active" data-tab="status">Status</button>
+    <button type="button" class="tab" data-tab="sessions">Sessions</button>
+    <button type="button" class="tab" data-tab="chat">Chat</button>
+    <button type="button" class="tab" data-tab="models">Models</button>
+    <button type="button" class="tab" data-tab="config">Config</button>
+    <button type="button" class="tab" data-tab="tools">Tools</button>
+  </nav>
+  <div class="session-actions">
+    <span id="auth-state" class="muted">Checking…</span>
+    <button type="button" id="refresh-button" class="secondary">Refresh</button>
+    <button type="button" id="logout-button" class="secondary hidden">Sign out</button>
+  </div>
+</header>
+<main>
+  <section id="login-view" class="card login-card hidden">
+    <h1>Sign in</h1>
+    <p class="muted">Enter the dashboard session token provisioned for this gateway.</p>
+    <form id="login-form" autocomplete="off">
+      <label for="login-token">Session token</label>
+      <input id="login-token" name="token" type="password" required autofocus>
+      <p id="login-error" class="error hidden" role="alert"></p>
+      <button type="submit">Continue</button>
+    </form>
+  </section>
+
+  <section id="view-status" class="view">
+    <div class="view-head">
+      <h1>Status</h1>
+      <p class="muted">Gateway liveness, authentication shape and local session counts.</p>
+    </div>
+    <div id="status-grid" class="grid"></div>
+    <pre id="status-json" class="code"></pre>
+  </section>
+
+  <section id="view-sessions" class="view hidden">
+    <div class="view-head">
+      <h1>Sessions</h1>
+      <p class="muted">Browse stored conversations and open their transcripts.</p>
+    </div>
+    <div class="split">
+      <div class="panel">
+        <div class="panel-head">
+          <input id="sessions-filter" type="search" placeholder="Filter by title or id">
+          <button type="button" id="sessions-reload" class="secondary">Reload</button>
+        </div>
+        <ul id="sessions-list" class="list"></ul>
+      </div>
+      <div class="panel">
+        <div id="session-detail" class="muted">Select a session to view its transcript.</div>
+      </div>
+    </div>
+  </section>
+
+  <section id="view-chat" class="view hidden">
+    <div class="view-head">
+      <h1>Chat</h1>
+      <p class="muted">Send a message to a session and stream the response.</p>
+    </div>
+    <div class="chat-controls">
+      <label for="chat-session">Session ID</label>
+      <input id="chat-session" type="text" placeholder="session id">
+      <button type="button" id="chat-new" class="secondary">New session ID</button>
+    </div>
+    <div id="chat-transcript" class="chat-transcript" aria-live="polite"></div>
+    <div id="chat-status" class="muted"></div>
+    <form id="chat-form" class="chat-form">
+      <textarea id="chat-input" rows="3" placeholder="Write a message…" required></textarea>
+      <button type="submit">Send</button>
+    </form>
+  </section>
+
+  <section id="view-models" class="view hidden">
+    <div class="view-head">
+      <h1>Models</h1>
+      <p class="muted">Configured model route, providers and curated model catalogs.</p>
+    </div>
+    <div id="models-summary" class="card"></div>
+    <div id="models-list" class="grid"></div>
+  </section>
+
+  <section id="view-config" class="view hidden">
+    <div class="view-head">
+      <h1>Config</h1>
+      <p class="muted">Loaded configuration with credential-shaped values redacted.</p>
+    </div>
+    <pre id="config-json" class="code"></pre>
+  </section>
+
+  <section id="view-tools" class="view hidden">
+    <div class="view-head">
+      <h1>Tools &amp; Skills</h1>
+      <p class="muted">Available toolsets and profile-local skills.</p>
+    </div>
+    <h2>Toolsets</h2>
+    <div id="tools-list" class="grid"></div>
+    <h2>Skills</h2>
+    <div id="skills-list" class="grid"></div>
+  </section>
+</main>
+<footer class="footer muted">Hermes Agent · self-contained dashboard</footer>
+</body>
+</html>

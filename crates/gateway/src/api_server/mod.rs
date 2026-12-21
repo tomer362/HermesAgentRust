@@ -46,6 +46,7 @@ use tower::Layer;
 
 mod approval;
 mod cron_api;
+mod dashboard;
 mod idempotency;
 mod messages;
 pub mod platform;
@@ -178,6 +179,8 @@ struct GatewayState {
     processes: Arc<hermes_tools::terminal::background::Registry>,
     /// Per-session post-turn background reviewers.
     reviews: Arc<GatewayReviews>,
+    /// Dashboard authentication state, session cookies, WS tickets and bound-host guard.
+    dashboard: Arc<dashboard::DashboardState>,
 }
 
 impl GatewayState {
@@ -220,6 +223,10 @@ impl GatewayState {
             response_locks: Arc::default(),
             processes: Arc::default(),
             reviews: Arc::default(),
+            dashboard: Arc::new(
+                dashboard::DashboardState::from_environment()
+                    .context("initialize dashboard authentication")?,
+            ),
         })
     }
 }
@@ -259,6 +266,7 @@ where
     let host = hermes_config::credentials::get("API_SERVER_HOST")
         .filter(|host| !host.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_HOST.to_owned());
+    state.dashboard.configure_binding(&host);
     let port = hermes_config::credentials::get("API_SERVER_PORT")
         .and_then(|port| port.parse::<u16>().ok())
         .unwrap_or(DEFAULT_PORT);
@@ -320,7 +328,7 @@ where
 }
 
 fn router(state: GatewayState) -> Router {
-    Router::new()
+    let gateway = Router::new()
         .route("/health", get(health))
         .route("/v1/health", get(health))
         .route("/v1/models", get(models))
@@ -433,7 +441,10 @@ fn router(state: GatewayState) -> Router {
             "/v1/responses/{response_id}",
             get(responses::get).delete(responses::delete),
         )
-        .with_state(state)
+        .with_state(state.clone());
+    let dashboard = dashboard::router(state.clone())
+        .layer(middleware::from_fn_with_state(state, dashboard::gate));
+    gateway.merge(dashboard)
 }
 
 /// Resolve the shared-listener `/p/<profile>/` prefix like upstream's profile-prefix

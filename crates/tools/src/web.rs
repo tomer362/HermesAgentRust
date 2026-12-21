@@ -10,7 +10,7 @@ mod ddgs;
 mod keyless;
 mod managed;
 mod policy;
-mod safety;
+pub mod safety;
 mod text;
 mod xai;
 
