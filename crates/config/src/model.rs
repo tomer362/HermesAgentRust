@@ -92,6 +92,9 @@ pub struct ModelConfig {
     pub max_tokens: Option<u64>,
     /// `model.provider`, trimmed; `None` when unset.
     pub provider: Option<String>,
+    /// `model.default_headers` merged with the `model.extra_headers` alias (alias wins).
+    /// Values may carry credentials and must never be logged.
+    pub default_headers: Vec<(String, String)>,
     /// `model.persist_switch_by_default`: a `/model` switch persists without `--global`.
     pub persist_switch_by_default: bool,
     /// `providers:` / `custom_providers:` entries a provider name may select.
@@ -266,6 +269,7 @@ impl ModelConfig {
                 .and_then(|model| field(model, "max_tokens"))
                 .and_then(positive),
             provider: model_setting("provider"),
+            default_headers: parse_default_headers(&root),
             persist_switch_by_default: model
                 .and_then(|model| field(model, "persist_switch_by_default"))
                 .and_then(scalar)
@@ -463,6 +467,52 @@ fn parse_cache_ttl(root: &Yaml<'_>) -> CacheTtl {
         },
         _ => CacheTtl::FiveMinutes,
     }
+}
+
+/// `model.default_headers` with the `model.extra_headers` alias merged over it (upstream
+/// `_apply_user_default_headers`: user values win over provider/SDK defaults).
+fn parse_default_headers(root: &Yaml<'_>) -> Vec<(String, String)> {
+    fn collect(node: Option<&Yaml<'_>>, out: &mut Vec<(String, String)>) {
+        let Some(mapping) = node.and_then(Yaml::as_mapping) else {
+            return;
+        };
+        for (key, value) in mapping {
+            let Some(Scalar::String(key)) = scalar(key) else {
+                continue;
+            };
+            let Some(value) = scalar(value) else {
+                continue;
+            };
+            let text = match value {
+                Scalar::String(value) => value.into_owned(),
+                Scalar::Integer(value) => value.to_string(),
+                Scalar::FloatingPoint(value) => value.into_inner().to_string(),
+                Scalar::Boolean(true) => "True".to_owned(),
+                Scalar::Boolean(false) => "False".to_owned(),
+                Scalar::Null => continue,
+            };
+            let name = key.into_owned();
+            if let Some((_, existing)) = out
+                .iter_mut()
+                .find(|(existing, _)| existing.eq_ignore_ascii_case(&name))
+            {
+                *existing = text;
+            } else {
+                out.push((name, text));
+            }
+        }
+    }
+    let mut headers = Vec::new();
+    let model = field(root, "model");
+    collect(
+        model.and_then(|model| field(model, "default_headers")),
+        &mut headers,
+    );
+    collect(
+        model.and_then(|model| field(model, "extra_headers")),
+        &mut headers,
+    );
+    headers
 }
 
 fn parse_reasoning_effort(node: &Yaml<'_>) -> Option<ReasoningConfig> {
@@ -801,6 +851,34 @@ mod tests {
         assert_eq!(
             config.reasoning_for_model("model-x"),
             Some(Effort("high".into()))
+        );
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::ModelConfig;
+
+    #[test]
+    fn parses_model_default_headers_with_extra_headers_alias_winning() {
+        let config = ModelConfig::parse(
+            "model:\n  default_headers:\n    X-Title: base\n    X-Team: blue\n    X-Count: 3\n    X-On: true\n  extra_headers:\n    X-Title: alias\n    X-Empty: null\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.default_headers,
+            [
+                ("X-Title".to_owned(), "alias".to_owned()),
+                ("X-Team".to_owned(), "blue".to_owned()),
+                ("X-Count".to_owned(), "3".to_owned()),
+                ("X-On".to_owned(), "True".to_owned()),
+            ]
+        );
+        assert!(
+            ModelConfig::parse("model: {default: m}\n")
+                .unwrap()
+                .default_headers
+                .is_empty()
         );
     }
 }

@@ -112,6 +112,11 @@ pub fn credential_envs(profile: &ProviderProfile) -> &'static [&'static str] {
     match profile.name {
         "meta-ai" => &["META_API_KEY", "META_MODEL_API_KEY"],
         "router" => &["ROUTER_API_KEY"],
+        "commandcode" | "commandcode-anthropic" => &["COMMANDCODE_API_KEY"],
+        "kimi-coding" => &["KIMI_CODING_API_KEY"],
+        "kimi-coding-cn" => &["KIMI_CN_API_KEY"],
+        "alibaba-coding-plan" | "alibaba-coding-plan-cn" => &["DASHSCOPE_API_KEY"],
+        "alibaba-token-plan" | "alibaba-token-plan-cn" => &["ALIBABA_TOKEN_PLAN_API_KEY"],
         "anthropic" => &["ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"],
         "zai" => &["ZAI_API_KEY", "Z_AI_API_KEY"],
         "stepfun" => &["STEPFUN_API_KEY"],
@@ -129,7 +134,7 @@ pub fn requires_credential(profile: &ProviderProfile) -> bool {
 pub fn declared_api_mode(profile: &ProviderProfile) -> Option<ApiMode> {
     match profile.name {
         "meta-ai" | "router" | "xai" | "openai-api" => Some(ApiMode::CodexResponses),
-        "anthropic" => Some(ApiMode::AnthropicMessages),
+        "anthropic" | "commandcode-anthropic" => Some(ApiMode::AnthropicMessages),
         _ => None,
     }
 }
@@ -184,10 +189,14 @@ fn host_matches(host: &str, domain: &str) -> bool {
 }
 
 /// `profile_for_host`: the built-in provider whose endpoint host serves `base_url`.
+/// LM Studio's display URL is loopback-only and upstream leaves its profile `hostnames` empty so
+/// every local server is not misclassified as LM Studio; keep loopback unclaimed here too.
 pub fn profile_for_host(base_url: &str) -> Option<&'static ProviderProfile> {
     let host = base_url_hostname(base_url)?;
     crate::profiles::ALL.iter().copied().find(|profile| {
-        base_url_hostname(profile.base_url).is_some_and(|domain| host_matches(&host, &domain))
+        profile.name != "lmstudio"
+            && base_url_hostname(profile.base_url)
+                .is_some_and(|domain| host_matches(&host, &domain))
     })
 }
 

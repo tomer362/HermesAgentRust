@@ -25,7 +25,9 @@ pub struct Messages {
     cache: cache::Policy,
     client: Client,
     endpoint: Url,
+    base_url: String,
     pub(super) model: String,
+    pub(super) provider: Option<String>,
     key: Option<HeaderValue>,
     pub(super) tools: Vec<Value>,
     stream: bool,
@@ -40,6 +42,7 @@ pub struct Messages {
     pub(super) auxiliary: Option<Box<super::Auxiliary>>,
     pub(super) pool: Option<Box<crate::pool::Binding>>,
     pub(super) api_note: Option<String>,
+    pub(super) request_trace: Option<crate::request_trace::RequestTrace>,
 }
 
 impl Messages {
@@ -126,7 +129,9 @@ impl Messages {
             reasoning: None,
             client,
             endpoint,
+            base_url: base_url.to_owned(),
             model,
+            provider: None,
             key,
             tools,
             stream,
@@ -139,7 +144,24 @@ impl Messages {
             api_note: None,
             auxiliary: None,
             pool: None,
+            request_trace: None,
         })
+    }
+
+    /// Store the configured provider name for request-time policy/headers.
+    #[must_use]
+    pub fn with_provider(mut self, provider: Option<String>) -> Self {
+        self.provider = provider
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty());
+        self
+    }
+
+    /// Attach an in-memory collector for final request bodies.
+    #[must_use]
+    pub fn with_request_trace(mut self, trace: crate::request_trace::RequestTrace) -> Self {
+        self.request_trace = Some(trace);
+        self
     }
 
     /// Apply the profile's `agent.reasoning_effort` (`_thinking_kwargs`).
@@ -213,9 +235,16 @@ impl Messages {
         })
     }
 
-    /// Send a custom provider's `extra_headers` on every request.
+    /// Send a custom provider's `extra_headers` on every request (merged over provider defaults).
     pub fn with_extra_headers(mut self, headers: &[(String, String)]) -> Result<Self> {
-        self.headers = headers.to_vec();
+        super::merge_headers(&mut self.headers, headers);
+        self.rebuild_client()?;
+        Ok(self)
+    }
+
+    /// Merge user `model.default_headers` over provider defaults.
+    pub fn with_default_headers(mut self, headers: &[(String, String)]) -> Result<Self> {
+        super::merge_headers(&mut self.headers, headers);
         self.rebuild_client()?;
         Ok(self)
     }
@@ -390,6 +419,14 @@ impl Messages {
         let model = self.summary_model_name(route);
         body["model"] = json!(model);
         body["max_tokens"] = json!(output_limit(model));
+        super::record_request_trace(
+            &self.request_trace,
+            "anthropic_messages",
+            self.provider.clone(),
+            &self.model,
+            &self.base_url,
+            &body,
+        );
         let request = self
             .client
             .post(self.endpoint.clone())
@@ -463,6 +500,14 @@ impl Messages {
         if let Some(cap) = max_tokens {
             body["max_tokens"] = json!(thinking.max_tokens(cap));
         }
+        super::record_request_trace(
+            &self.request_trace,
+            "anthropic_messages",
+            self.provider.clone(),
+            &self.model,
+            &self.base_url,
+            &body,
+        );
         let mut request = self
             .client
             .post(self.endpoint.clone())

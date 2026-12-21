@@ -50,6 +50,8 @@ pub struct Responses {
     pub(super) profile_reasoning_payload: Option<Value>,
     pub(super) all_turns_rejected: Mutex<HashSet<String>>,
     pub(super) replay_rejected: Mutex<HashSet<String>>,
+    pub(super) router_efforts: Option<std::collections::BTreeMap<String, Vec<String>>>,
+    pub(super) request_trace: Option<crate::request_trace::RequestTrace>,
 }
 
 impl Responses {
@@ -124,6 +126,8 @@ impl Responses {
             profile_reasoning_payload: None,
             all_turns_rejected: Mutex::new(HashSet::new()),
             replay_rejected: Mutex::new(HashSet::new()),
+            router_efforts: None,
+            request_trace: None,
         })
     }
 
@@ -145,6 +149,23 @@ impl Responses {
     #[must_use]
     pub fn with_profile_reasoning(mut self, payload: Option<Value>) -> Self {
         self.profile_reasoning_payload = payload;
+        self
+    }
+
+    /// Inject a catalog-declared Router effort map for this Responses client.
+    #[must_use]
+    pub fn with_router_efforts(
+        mut self,
+        efforts: std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Self {
+        self.router_efforts = Some(efforts);
+        self
+    }
+
+    /// Attach an in-memory collector for final request bodies.
+    #[must_use]
+    pub fn with_request_trace(mut self, trace: crate::request_trace::RequestTrace) -> Self {
+        self.request_trace = Some(trace);
         self
     }
 
@@ -185,9 +206,16 @@ impl Responses {
         Ok(self.key.clone())
     }
 
-    /// Send a custom provider's `extra_headers` on every request.
+    /// Send a custom provider's `extra_headers` on every request (merged over provider defaults).
     pub fn with_extra_headers(mut self, headers: &[(String, String)]) -> Result<Self> {
-        self.headers = headers.to_vec();
+        super::merge_headers(&mut self.headers, headers);
+        self.rebuild_client()?;
+        Ok(self)
+    }
+
+    /// Merge user `model.default_headers` over provider defaults.
+    pub fn with_default_headers(mut self, headers: &[(String, String)]) -> Result<Self> {
+        super::merge_headers(&mut self.headers, headers);
         self.rebuild_client()?;
         Ok(self)
     }
@@ -254,6 +282,14 @@ impl Responses {
     ) -> Result<(String, Option<hermes_contracts::TokenUsage>), AdapterError> {
         let mut body = self.summary_body(wire)?;
         body["model"] = json!(self.summary_model_name(route));
+        super::record_request_trace(
+            &self.request_trace,
+            "codex_responses",
+            self.provider.clone(),
+            &self.model,
+            &self.base_url,
+            &body,
+        );
         let mut request = self.client.post(self.endpoint.clone()).json(&body);
         if let Some(key) = self.request_key()? {
             request = request.bearer_auth(key);
@@ -431,7 +467,14 @@ impl Responses {
         {
             return false;
         }
-        reasoning::enabled(&self.model, &self.base_url, self.reasoning.as_ref(), false)
+        reasoning::enabled_with_provider(
+            &self.model,
+            &self.base_url,
+            self.reasoning.as_ref(),
+            false,
+            self.provider.as_deref(),
+            self.router_efforts.as_ref(),
+        )
     }
 
     fn all_turns_retryable(&self, error: &AdapterError) -> bool {
@@ -526,11 +569,13 @@ impl Responses {
             append_hint(&mut input, hint);
         }
         input.extend_from_slice(extra);
-        let (reasoning_field, mut include) = reasoning::fields_for(
+        let (reasoning_field, mut include) = reasoning::fields_for_provider(
             &self.model,
             &self.base_url,
             self.reasoning.as_ref(),
             is_xai,
+            self.provider.as_deref(),
+            self.router_efforts.as_ref(),
             quirks.profile_reasoning,
             self.profile_reasoning_payload.as_ref(),
             all_turns,
@@ -568,6 +613,14 @@ impl Responses {
             body["prompt_cache_retention"] = json!(retention);
         }
         apply_extra_body(&mut body, &self.extra_body);
+        super::record_request_trace(
+            &self.request_trace,
+            "codex_responses",
+            self.provider.clone(),
+            &self.model,
+            &self.base_url,
+            &body,
+        );
         let mut request = self.client.post(self.endpoint.clone()).json(&body);
         if let Some(key) = self.request_key()? {
             request = request.bearer_auth(key);
