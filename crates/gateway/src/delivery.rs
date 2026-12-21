@@ -535,7 +535,10 @@ fn target_from_record(record: &hermes_sqlite::DeliveryLedgerRecord) -> DeliveryT
         chat_id: record.chat_id.clone().filter(|value| !value.is_empty()),
         thread_id: record.thread_id.clone(),
         is_origin: false,
-        is_explicit: record.chat_id.as_deref().is_some_and(|value| !value.is_empty()),
+        is_explicit: record
+            .chat_id
+            .as_deref()
+            .is_some_and(|value| !value.is_empty()),
         unknown_platform: None,
     }
 }
@@ -1281,7 +1284,10 @@ mod tests {
             },
             220.0,
         );
-        assert_eq!(sent, vec![("telegram:42:7".to_owned(), "report body".to_owned())]);
+        assert_eq!(
+            sent,
+            vec![("telegram:42:7".to_owned(), "report body".to_owned())]
+        );
         assert_eq!(due.len(), 1);
         let delivered = ledger.get("cron:exec-1:0").unwrap().unwrap();
         assert_eq!(delivered.state, hermes_sqlite::DeliveryState::Delivered);

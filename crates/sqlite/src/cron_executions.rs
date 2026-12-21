@@ -214,7 +214,13 @@ impl CronExecutions {
         let detail = if success {
             None
         } else {
-            Some(error.unwrap_or("unknown failure").chars().take(500).collect::<String>())
+            Some(
+                error
+                    .unwrap_or("unknown failure")
+                    .chars()
+                    .take(500)
+                    .collect::<String>(),
+            )
         };
         let connection = open_conn(&self.root)?;
         let changed = connection.execute(
@@ -252,7 +258,16 @@ impl CronExecutions {
                 id, job_id, source, process_id, pid, process_started_at,
                 status, claimed_at, finished_at, error, scheduled_instant)
              VALUES (?1, ?2, 'scheduler', ?3, ?4, ?5, 'missed', ?6, ?6, ?7, ?8)",
-            params![id, job_id, process_id, pid, process_started_at, now, error, first_instant],
+            params![
+                id,
+                job_id,
+                process_id,
+                pid,
+                process_started_at,
+                now,
+                error,
+                first_instant
+            ],
         )?;
         prune(&connection)?;
         self.get(&id)
@@ -269,9 +284,7 @@ impl CronExecutions {
         let connection = open_conn(&self.root)?;
         Ok(connection
             .query_row(
-                &format!(
-                    "{SELECT} WHERE job_id=?1 ORDER BY claimed_at DESC, id DESC LIMIT 1"
-                ),
+                &format!("{SELECT} WHERE job_id=?1 ORDER BY claimed_at DESC, id DESC LIMIT 1"),
                 [job_id],
                 row,
             )
@@ -338,11 +351,7 @@ impl CronExecutions {
     }
 
     /// Replace a terminal attempt's `queued` delivery outcome with the real result.
-    pub fn settle_delivery_outcome(
-        &self,
-        id: &str,
-        outcome: &str,
-    ) -> Result<bool, AdapterError> {
+    pub fn settle_delivery_outcome(&self, id: &str, outcome: &str) -> Result<bool, AdapterError> {
         let connection = open_conn(&self.root)?;
         let changed = connection.execute(
             "UPDATE executions SET delivery_outcome=?
@@ -380,7 +389,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = CronExecutions::open(dir.path().into()).unwrap();
         let claimed = store
-            .create("job", "test", Some("2030-01-01T10:00:00Z"), "proc", 42, Some(99), "2030-01-01T10:00:00Z")
+            .create(
+                "job",
+                "test",
+                Some("2030-01-01T10:00:00Z"),
+                "proc",
+                42,
+                Some(99),
+                "2030-01-01T10:00:00Z",
+            )
             .unwrap();
         assert_eq!(claimed.status, "claimed");
         let running = store
@@ -388,17 +405,42 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(running.status, "running");
-        assert!(store.mark_running(&claimed.id, "other", 42, "2030-01-01T10:00:02Z").unwrap().is_none());
+        assert!(
+            store
+                .mark_running(&claimed.id, "other", 42, "2030-01-01T10:00:02Z")
+                .unwrap()
+                .is_none()
+        );
         let done = store
-            .finish(&claimed.id, "proc", 42, true, None, false, Some("delivered"), "2030-01-01T10:00:03Z")
+            .finish(
+                &claimed.id,
+                "proc",
+                42,
+                true,
+                None,
+                false,
+                Some("delivered"),
+                "2030-01-01T10:00:03Z",
+            )
             .unwrap()
             .unwrap();
         assert_eq!(done.status, "completed");
         assert_eq!(done.delivery_outcome.as_deref(), Some("delivered"));
-        assert!(store
-            .finish(&claimed.id, "proc", 42, false, Some("late"), false, None, "2030-01-01T10:00:04Z")
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .finish(
+                    &claimed.id,
+                    "proc",
+                    42,
+                    false,
+                    Some("late"),
+                    false,
+                    None,
+                    "2030-01-01T10:00:04Z"
+                )
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(store.latest("job").unwrap().unwrap(), done);
     }
 
@@ -407,19 +449,61 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = CronExecutions::open(dir.path().into()).unwrap();
         let missed = store
-            .record_missed("job", 3, Some("2030-01-01T10:00:00Z"), "slept", "proc", 42, None, "2030-01-01T11:00:00Z")
+            .record_missed(
+                "job",
+                3,
+                Some("2030-01-01T10:00:00Z"),
+                "slept",
+                "proc",
+                42,
+                None,
+                "2030-01-01T11:00:00Z",
+            )
             .unwrap()
             .unwrap();
         assert_eq!(missed.status, "missed");
         assert!(missed.error.unwrap().contains("missed \u{00d7}3"));
         let claimed = store
-            .create("job", "test", None, "proc", 42, None, "2030-01-01T11:00:00Z")
+            .create(
+                "job",
+                "test",
+                None,
+                "proc",
+                42,
+                None,
+                "2030-01-01T11:00:00Z",
+            )
             .unwrap();
         store
-            .finish(&claimed.id, "proc", 42, true, None, false, Some("queued"), "2030-01-01T11:00:01Z")
+            .finish(
+                &claimed.id,
+                "proc",
+                42,
+                true,
+                None,
+                false,
+                Some("queued"),
+                "2030-01-01T11:00:01Z",
+            )
             .unwrap();
-        assert!(store.settle_delivery_outcome(&claimed.id, "failed").unwrap());
-        assert!(!store.settle_delivery_outcome(&claimed.id, "delivered").unwrap());
-        assert_eq!(store.get(&claimed.id).unwrap().unwrap().delivery_outcome.as_deref(), Some("failed"));
+        assert!(
+            store
+                .settle_delivery_outcome(&claimed.id, "failed")
+                .unwrap()
+        );
+        assert!(
+            !store
+                .settle_delivery_outcome(&claimed.id, "delivered")
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .get(&claimed.id)
+                .unwrap()
+                .unwrap()
+                .delivery_outcome
+                .as_deref(),
+            Some("failed")
+        );
     }
 }

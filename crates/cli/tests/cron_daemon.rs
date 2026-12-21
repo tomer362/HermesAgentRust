@@ -111,7 +111,10 @@ async fn bounded_fake_clock_loop_runs_due_job_once_and_records_execution_ledger(
         "2030-01-01T10:00:00Z",
         &["--max-iterations", "3"],
     ));
-    assert!(out.contains("j: ran 2030-01-01T10:00:00+00:00: succeeded (suppressed)"), "{out}");
+    assert!(
+        out.contains("j: ran 2030-01-01T10:00:00+00:00: succeeded (suppressed)"),
+        "{out}"
+    );
     assert!(out.contains("j: response: done"), "{out}");
     let stored = &jobs(root)[0];
     assert_eq!(stored["last_status"], "ok");
@@ -142,7 +145,10 @@ fn missed_policy_books_missed_rows_and_collapses_catch_up() {
     caught["catch_up"] = json!(true);
     let fixture = prepare(root, vec![skipped, caught]);
     let out = assert_ok(&daemon(root, Some(&fixture), "2030-01-01T10:00:00Z", &[]));
-    assert!(out.contains("skip: missed") && out.contains("catch-up off"), "{out}");
+    assert!(
+        out.contains("skip: missed") && out.contains("catch-up off"),
+        "{out}"
+    );
     assert!(out.contains("catch: ran"), "{out}");
     let stored = jobs(root);
     let skip = stored.iter().find(|job| job["id"] == "skip").unwrap();
@@ -160,7 +166,15 @@ fn missed_policy_books_missed_rows_and_collapses_catch_up() {
         .filter(|row| row.status == "missed")
         .collect();
     assert_eq!(missed.len(), 1);
-    assert!(missed[0].error.as_deref().unwrap().contains("missed \u{00d7}5"), "{:?}", missed[0]);
+    assert!(
+        missed[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("missed \u{00d7}5"),
+        "{:?}",
+        missed[0]
+    );
     let collapsed: Vec<_> = executions
         .list(Some("catch"), 10)
         .unwrap()
@@ -168,7 +182,13 @@ fn missed_policy_books_missed_rows_and_collapses_catch_up() {
         .filter(|row| row.status == "missed")
         .collect();
     assert_eq!(collapsed.len(), 1);
-    assert!(collapsed[0].error.as_deref().unwrap().contains("collapsed into one catch-up run"));
+    assert!(
+        collapsed[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("collapsed into one catch-up run")
+    );
     let runs = assert_ok(&cli(root, &["cron", "runs", "skip"]));
     assert!(runs.contains("missed"), "{runs}");
 }
@@ -185,7 +205,11 @@ fn no_agent_scripts_succeed_silence_and_fail() {
         "echo '{\"wakeAgent\": false}'\n",
     )
     .unwrap();
-    fs::write(root.join("scripts/fail.sh"), "echo out; echo err >&2; exit 2\n").unwrap();
+    fs::write(
+        root.join("scripts/fail.sh"),
+        "echo out; echo err >&2; exit 2\n",
+    )
+    .unwrap();
     let job = |id: &str, script: &str| {
         let mut job = interval(id, 60, "2030-01-01T10:00:00+00:00");
         job["prompt"] = json!("");
@@ -203,9 +227,15 @@ fn no_agent_scripts_succeed_silence_and_fail() {
         ],
     );
     let out = assert_ok(&daemon(root, None, "2030-01-01T10:00:00Z", &[]));
-    assert!(out.contains("a: ran") && out.contains("a: response: script works"), "{out}");
+    assert!(
+        out.contains("a: ran") && out.contains("a: response: script works"),
+        "{out}"
+    );
     assert!(out.contains("e: ran") && out.contains("g: ran"), "{out}");
-    assert!(!out.contains("e: response") && !out.contains("g: response"), "{out}");
+    assert!(
+        !out.contains("e: response") && !out.contains("g: response"),
+        "{out}"
+    );
     assert!(out.contains("f: ran") && out.contains("failed"), "{out}");
     let stored = jobs(root);
     for id in ["a", "e", "g"] {
@@ -247,7 +277,10 @@ fn agent_jobs_load_skills_scripts_and_toolsets() {
     job["enabled_toolsets"] = json!(["todo", "memory"]);
     let fixture = prepare(root, vec![job]);
     let out = assert_ok(&daemon(root, Some(&fixture), "2030-01-01T10:00:00Z", &[]));
-    assert!(out.contains("rich: ran") && out.contains("rich: response: done"), "{out}");
+    assert!(
+        out.contains("rich: ran") && out.contains("rich: response: done"),
+        "{out}"
+    );
     let connection = rusqlite::Connection::open(root.join("sessions.sqlite3")).unwrap();
     let payloads: Vec<String> = {
         let mut statement = connection
@@ -288,10 +321,7 @@ fn runtime_lifecycle_guard_blocks_scripts_and_pauses_job() {
     let marker = root.join("ran.marker");
     fs::write(
         root.join("scripts/bad.sh"),
-        format!(
-            "hermes gateway restart\ntouch {}\n",
-            marker.display()
-        ),
+        format!("hermes gateway restart\ntouch {}\n", marker.display()),
     )
     .unwrap();
     let mut job = interval("bad", 60, "2030-01-01T10:00:00+00:00");
@@ -328,7 +358,10 @@ fn quota_hold_parks_interval_job_past_provider_window() {
     let stored = &jobs(root)[0];
     assert_eq!(stored["last_status"], "error");
     assert_eq!(stored["failure_streak"], 1);
-    assert!(stored["last_error"].as_str().unwrap().contains("quota"), "{stored}");
+    assert!(
+        stored["last_error"].as_str().unwrap().contains("quota"),
+        "{stored}"
+    );
     assert_eq!(stored["next_run_at"], "2030-01-01T10:03:00+00:00");
     assert_eq!(stored["quota_hold_until"], "2030-01-01T10:03:00+00:00");
     let executions = CronExecutions::open(root.into()).unwrap();
@@ -337,13 +370,20 @@ fn quota_hold_parks_interval_job_past_provider_window() {
     assert_eq!(execution.delivery_outcome.as_deref(), Some("suppressed"));
 
     // Inside the hold window the job does not fire again.
-    fs::write(&fixture, r#"[{"reply":{"type":"text","chunks":["after hold"]}}]"#).unwrap();
+    fs::write(
+        &fixture,
+        r#"[{"reply":{"type":"text","chunks":["after hold"]}}]"#,
+    )
+    .unwrap();
     let inside = assert_ok(&daemon(root, Some(&fixture), "2030-01-01T10:02:00Z", &[]));
     assert!(!inside.contains("ran"), "{inside}");
     assert_eq!(jobs(root)[0]["last_status"], "error");
     // At the boundary it fires once and clears the hold marker.
     let resumed = assert_ok(&daemon(root, Some(&fixture), "2030-01-01T10:03:00Z", &[]));
-    assert!(resumed.contains("ran") && resumed.contains("succeeded"), "{resumed}");
+    assert!(
+        resumed.contains("ran") && resumed.contains("succeeded"),
+        "{resumed}"
+    );
     let stored = &jobs(root)[0];
     assert_eq!(stored["last_status"], "ok");
     assert!(stored.get("quota_hold_until").is_none_or(Value::is_null));
@@ -357,23 +397,40 @@ fn unreachable_failure_uses_bounded_retry_ladder_without_spending_repeat_budget(
     let mut job = interval("u", 24 * 60, "2030-01-01T10:00:00+00:00");
     job["repeat"] = json!({"times": null, "completed": 0});
     let fixture = prepare(root, vec![job]);
-    fs::write(&fixture, r#"[{"error":"ConnectError: nodename nor servname provided"}]"#).unwrap();
+    fs::write(
+        &fixture,
+        r#"[{"error":"ConnectError: nodename nor servname provided"}]"#,
+    )
+    .unwrap();
     let out = assert_ok(&daemon(root, Some(&fixture), "2030-01-01T10:00:00Z", &[]));
     assert!(out.contains("failed"), "{out}");
     let stored = &jobs(root)[0];
     assert_eq!(stored["last_status"], "error");
     assert_eq!(stored["next_run_at"], "2030-01-01T10:05:00+00:00");
     assert_eq!(stored["unreachable_retry"]["attempt"], 1);
-    assert_eq!(stored["unreachable_retry"]["at"], "2030-01-01T10:05:00+00:00");
+    assert_eq!(
+        stored["unreachable_retry"]["at"],
+        "2030-01-01T10:05:00+00:00"
+    );
     assert_eq!(stored["unreachable_retry"]["cause"], "model_unreachable");
     assert_eq!(stored["repeat"]["completed"], 1);
 
-    fs::write(&fixture, r#"[{"reply":{"type":"text","chunks":["recovered"]}}]"#).unwrap();
+    fs::write(
+        &fixture,
+        r#"[{"reply":{"type":"text","chunks":["recovered"]}}]"#,
+    )
+    .unwrap();
     let retried = assert_ok(&daemon(root, Some(&fixture), "2030-01-01T10:05:00Z", &[]));
-    assert!(retried.contains("ran") && retried.contains("succeeded"), "{retried}");
+    assert!(
+        retried.contains("ran") && retried.contains("succeeded"),
+        "{retried}"
+    );
     let stored = &jobs(root)[0];
     assert_eq!(stored["last_status"], "ok");
-    assert_eq!(stored["repeat"]["completed"], 1, "a ladder rung must not count again");
+    assert_eq!(
+        stored["repeat"]["completed"], 1,
+        "a ladder rung must not count again"
+    );
     assert!(stored.get("unreachable_retry").is_none_or(Value::is_null));
     assert_eq!(stored["next_run_at"], "2030-01-02T10:05:00+00:00");
 }
@@ -411,7 +468,10 @@ fn outbound_delivery_refusals_are_recorded_in_gateway_ledger() {
     assert_eq!(telemetry.status, "completed");
     assert_eq!(telemetry.delivery_outcome.as_deref(), Some("failed"));
     let origin_execution = executions.latest("o").unwrap().unwrap();
-    assert_eq!(origin_execution.delivery_outcome.as_deref(), Some("not_configured"));
+    assert_eq!(
+        origin_execution.delivery_outcome.as_deref(),
+        Some("not_configured")
+    );
     let ledger = hermes_sqlite::SqliteDeliveryLedger::open(root.into());
     let row = ledger
         .get(&format!("cron:{}:0", telemetry.id))
@@ -423,7 +483,13 @@ fn outbound_delivery_refusals_are_recorded_in_gateway_ledger() {
     assert_eq!(row.attempts, 1);
     assert_eq!(row.platform.as_deref(), Some("telegram"));
     assert_eq!(row.chat_id.as_deref(), Some("123"));
-    assert!(ledger.list().unwrap().iter().all(|row| !row.id.contains(&origin_execution.id)));
+    assert!(
+        ledger
+            .list()
+            .unwrap()
+            .iter()
+            .all(|row| !row.id.contains(&origin_execution.id))
+    );
 }
 
 #[tokio::test]
@@ -467,7 +533,10 @@ async fn stale_claims_and_stale_execution_rows_are_fenced() {
         Some(hermes_sqlite::CronOutcome::Failed)
     );
     let rows = executions.list(Some("j"), 10).unwrap();
-    assert!(rows.iter().any(|row| row.status == "unknown" && row.process_id == "dead-process"));
+    assert!(
+        rows.iter()
+            .any(|row| row.status == "unknown" && row.process_id == "dead-process")
+    );
 }
 
 #[test]
@@ -542,7 +611,10 @@ fn cron_cancel_stops_a_running_script_and_books_cancelled() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(claimed, "daemon did not claim the script job");
-    let cancel = cli(root, &["cron", "cancel", "cancel", "--reason", "operator stop"]);
+    let cancel = cli(
+        root,
+        &["cron", "cancel", "cancel", "--reason", "operator stop"],
+    );
     assert!(cancel.status.success());
     let finished = Instant::now();
     let status = loop {
@@ -557,8 +629,15 @@ fn cron_cancel_stops_a_running_script_and_books_cancelled() {
     };
     let output = child.wait_with_output().unwrap();
     let out = String::from_utf8_lossy(&output.stdout).into_owned();
-    assert!(status.success(), "{out}{}", String::from_utf8_lossy(&output.stderr));
-    assert!(out.contains("cancel: ran") && out.contains("cancelled"), "{out}");
+    assert!(
+        status.success(),
+        "{out}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        out.contains("cancel: ran") && out.contains("cancelled"),
+        "{out}"
+    );
     assert!(!marker.exists(), "cancelled script must not complete");
     let stored = &jobs(root)[0];
     assert_eq!(stored["last_status"], "cancelled");

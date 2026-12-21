@@ -78,7 +78,9 @@ fn blocked_env(name: &str) -> bool {
 /// Resolve a job script confined to `<profile>/scripts/`.
 pub fn resolve_script_path(root: &Path, script: &str) -> std::result::Result<PathBuf, String> {
     if script.contains('\0') {
-        return Err(format!("Blocked: script path contains a NUL byte: {script:?}"));
+        return Err(format!(
+            "Blocked: script path contains a NUL byte: {script:?}"
+        ));
     }
     let raw = script.trim();
     if raw.is_empty() {
@@ -143,10 +145,13 @@ fn validate_python_interpreter(raw: &str) -> std::result::Result<String, String>
             "Interpreter must be an absolute or ~-prefixed path (got {raw:?}). Bare names like 'python3' are not stable across PATH changes."
         ));
     }
-    let metadata = std::fs::metadata(&expanded)
-        .map_err(|_| format!("Interpreter not found: {raw}"))?;
+    let metadata =
+        std::fs::metadata(&expanded).map_err(|_| format!("Interpreter not found: {raw}"))?;
     if !metadata.is_file() {
-        return Err(format!("Interpreter path is not a file: {}", expanded.display()));
+        return Err(format!(
+            "Interpreter path is not a file: {}",
+            expanded.display()
+        ));
     }
     let name = expanded
         .file_name()
@@ -223,9 +228,10 @@ pub fn parse_wake_gate(output: &str) -> bool {
         return true;
     };
     match serde_json::from_str::<serde_json::Value>(last.trim()) {
-        Ok(serde_json::Value::Object(object)) => {
-            !matches!(object.get("wakeAgent"), Some(serde_json::Value::Bool(false)))
-        }
+        Ok(serde_json::Value::Object(object)) => !matches!(
+            object.get("wakeAgent"),
+            Some(serde_json::Value::Bool(false))
+        ),
         _ => true,
     }
 }
@@ -308,7 +314,11 @@ pub async fn run_script(
     if timed_out {
         return (
             false,
-            format!("Script timed out after {}s: {}", timeout.as_secs(), path.display()),
+            format!(
+                "Script timed out after {}s: {}",
+                timeout.as_secs(),
+                path.display()
+            ),
         );
     }
     let code = status.and_then(|status| status.code()).unwrap_or(-1);
@@ -351,7 +361,9 @@ mod tests {
         assert!(parse_wake_gate(""));
         assert!(!parse_wake_gate("hello\n{\"wakeAgent\": false}\n"));
         assert!(!parse_wake_gate("hello\n{\"wakeAgent\": false}\n\n"));
-        assert!(parse_wake_gate("{\"wakeAgent\": true}\n{\"wakeAgent\": false}\n{\"x\":1}"));
+        assert!(parse_wake_gate(
+            "{\"wakeAgent\": true}\n{\"wakeAgent\": false}\n{\"x\":1}"
+        ));
         assert!(parse_wake_gate("not json"));
     }
 
@@ -364,10 +376,16 @@ mod tests {
         std::fs::write(dir.path().join("outside.sh"), "echo nope\n").unwrap();
         assert!(resolve_script_path(&root, "ok.sh").is_ok());
         let escaped = resolve_script_path(&root, "../outside.sh").unwrap_err();
-        assert!(escaped.contains("outside") || escaped.contains("not found"), "{escaped}");
+        assert!(
+            escaped.contains("outside") || escaped.contains("not found"),
+            "{escaped}"
+        );
         let absolute = resolve_script_path(&root, dir.path().join("outside.sh").to_str().unwrap())
             .unwrap_err();
-        assert!(absolute.contains("outside the scripts directory"), "{absolute}");
+        assert!(
+            absolute.contains("outside the scripts directory"),
+            "{absolute}"
+        );
         let null = resolve_script_path(&root, "bad\0.sh").unwrap_err();
         assert!(null.contains("NUL"), "{null}");
     }
@@ -395,7 +413,8 @@ mod tests {
         .await;
         assert!(ok, "{output}");
         assert_eq!(output, "hello");
-        let (ok, output) = run_script(root, "fail.sh", None, None, Duration::from_secs(5), &cancel).await;
+        let (ok, output) =
+            run_script(root, "fail.sh", None, None, Duration::from_secs(5), &cancel).await;
         assert!(!ok);
         assert!(output.contains("code 3"), "{output}");
         assert!(output.contains("stderr"), "{output}");

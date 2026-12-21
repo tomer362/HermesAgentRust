@@ -17,7 +17,10 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, Offset, SecondsFormat, TimeZone, Timelike, Utc};
+use chrono::{
+    DateTime, Duration as ChronoDuration, FixedOffset, Offset, SecondsFormat, TimeZone, Timelike,
+    Utc,
+};
 use chrono_tz::Tz;
 use hermes_config::model::ModelConfig;
 use hermes_gateway::delivery::{
@@ -30,9 +33,7 @@ use hermes_runtime::cron_planning::{
     cron_grace_seconds, dispatch_lateness, interval_grace_seconds, plan_cron_due, plan_due,
     recover_missing_next_run,
 };
-use hermes_sqlite::{
-    CronExecutions, CronOutcome, SqliteCronClaims, SqliteDeliveryLedger,
-};
+use hermes_sqlite::{CronExecutions, CronOutcome, SqliteCronClaims, SqliteDeliveryLedger};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
@@ -313,7 +314,10 @@ fn parse_origin(value: Option<&Value>) -> Option<SessionSource> {
 
 fn spec(ctx: &Ctx, object: &Map<String, Value>) -> Result<Spec> {
     verify_fields(object)?;
-    let no_agent = object.get("no_agent").and_then(Value::as_bool).unwrap_or(false);
+    let no_agent = object
+        .get("no_agent")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let prompt = object
         .get("prompt")
         .and_then(Value::as_str)
@@ -478,9 +482,9 @@ fn catches_up(spec: &Spec, profile_default: bool) -> bool {
 
 fn next_recurring(ctx: &Ctx, spec: &Spec, after: DateTime<Utc>) -> Option<DateTime<FixedOffset>> {
     match spec.kind {
-        Kind::Interval(minutes) => Some(
-            ctx.local(after.checked_add_signed(ChronoDuration::try_minutes(minutes)?)?),
-        ),
+        Kind::Interval(minutes) => {
+            Some(ctx.local(after.checked_add_signed(ChronoDuration::try_minutes(minutes)?)?))
+        }
         Kind::Cron => spec
             .expression
             .as_ref()?
@@ -490,11 +494,7 @@ fn next_recurring(ctx: &Ctx, spec: &Spec, after: DateTime<Utc>) -> Option<DateTi
     }
 }
 
-fn next_after_cursor(
-    ctx: &Ctx,
-    spec: &Spec,
-    cursor: DateTime<Utc>,
-) -> Option<DateTime<Utc>> {
+fn next_after_cursor(ctx: &Ctx, spec: &Spec, cursor: DateTime<Utc>) -> Option<DateTime<Utc>> {
     match spec.kind {
         Kind::Interval(minutes) => cursor
             .checked_add_signed(ChronoDuration::try_minutes(minutes)?)
@@ -551,12 +551,18 @@ fn sanitize_error(error: &str) -> String {
 fn is_silence_response(text: &str) -> bool {
     let is_token = |line: &str| {
         let token = line.trim().to_ascii_lowercase();
-        matches!(token.as_str(), "[silent]" | "silent" | "no_reply" | "no reply")
+        matches!(
+            token.as_str(),
+            "[silent]" | "silent" | "no_reply" | "no reply"
+        )
     };
     if is_token(text) {
         return true;
     }
-    let lines: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
     lines.first().is_some_and(|line| is_token(line))
         || lines.last().is_some_and(|line| is_token(line))
 }
@@ -566,10 +572,7 @@ fn agent_failure_marker(response: &str) -> Option<String> {
     if !first.contains("[CRON_FAILURE]") {
         return None;
     }
-    let detail = response
-        .trim_start_matches(first)
-        .trim()
-        .to_owned();
+    let detail = response.trim_start_matches(first).trim().to_owned();
     Some(if detail.is_empty() {
         "[CRON_FAILURE]".to_owned()
     } else {
@@ -593,14 +596,22 @@ enum DeliveryMode {
 fn resolve_delivery(raw: &str, origin: &Option<SessionSource>) -> DeliveryMode {
     let mut targets = Vec::new();
     let mut unresolved_origin = false;
-    for part in raw.split(',').map(str::trim).filter(|part| !part.is_empty()) {
+    for part in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+    {
         let lower = part.to_ascii_lowercase();
         if lower == "local" {
             continue;
         }
         if lower == "origin" {
             if let Some(origin) = origin {
-                targets.push(DeliveryTarget::parse("origin", Some(origin), platform_known));
+                targets.push(DeliveryTarget::parse(
+                    "origin",
+                    Some(origin),
+                    platform_known,
+                ));
             } else {
                 unresolved_origin = true;
             }
@@ -666,8 +677,8 @@ fn deliver_content(
         DeliveryMode::Suppressed => Disposition::Suppressed,
         DeliveryMode::NotConfigured => Disposition::NotConfigured,
         DeliveryMode::Targets(targets) => {
-            let now = ctx.now.timestamp() as f64
-                + f64::from(ctx.now.timestamp_subsec_millis()) / 1000.0;
+            let now =
+                ctx.now.timestamp() as f64 + f64::from(ctx.now.timestamp_subsec_millis()) / 1000.0;
             let request = CronDeliveryRequest {
                 execution_id,
                 job_id,
@@ -676,9 +687,11 @@ fn deliver_content(
                 adapter_profile: None,
                 targets: &targets,
             };
-            let results = ctx
-                .router
-                .deliver_cron(&request, |target, body| (ctx.config.sender)(target, body), now);
+            let results = ctx.router.deliver_cron(
+                &request,
+                |target, body| (ctx.config.sender)(target, body),
+                now,
+            );
             let errors: Vec<String> = results
                 .iter()
                 .filter(|entry| !entry.result.success)
@@ -845,8 +858,9 @@ fn resolve_toolsets(ctx: &Ctx, spec: &Spec) -> Result<Vec<Toolset>> {
             Some(names) => names
                 .iter()
                 .map(|name| {
-                    Toolset::from_name(name)
-                        .with_context(|| format!("unknown toolset in platform_toolsets.cron: {name}"))
+                    Toolset::from_name(name).with_context(|| {
+                        format!("unknown toolset in platform_toolsets.cron: {name}")
+                    })
                 })
                 .collect::<Result<Vec<_>>>()?,
             None => vec![Toolset::TODO, Toolset::MEMORY, Toolset::SKILLS],
@@ -942,9 +956,7 @@ fn build_prompt(
                 "The data-collection script failed. Report this to the user.",
             )
         };
-        prompt = format!(
-            "## {heading}\n{intro}\n\n```\n{output}\n```\n\n{prompt}"
-        );
+        prompt = format!("## {heading}\n{intro}\n\n```\n{output}\n```\n\n{prompt}");
     }
     prompt = cron_run::notepad_prompt(&ctx.root, id, prompt);
     let base = format!("{CRON_HINT}{}{prompt}", run_time_line(ctx, spec));
@@ -978,11 +990,10 @@ fn build_prompt(
 fn build_tools(ctx: &Ctx, spec: &Spec) -> Result<Tools> {
     let toolsets = resolve_toolsets(ctx, spec)?;
     let workspace = match cron_script::validate_workdir(spec.workdir.as_deref()) {
-        Ok(Some(path)) => hermes_tools::workspace::Workspace::open(
-            &path,
-            &ctx.root.join(".cron-workspace-state"),
-        )
-        .ok(),
+        Ok(Some(path)) => {
+            hermes_tools::workspace::Workspace::open(&path, &ctx.root.join(".cron-workspace-state"))
+                .ok()
+        }
         _ => None,
     };
     Ok(Tools::new(false, &toolsets, workspace, &ctx.root).in_cron())
@@ -991,9 +1002,7 @@ fn build_tools(ctx: &Ctx, spec: &Spec) -> Result<Tools> {
 fn recover_stale_executions(ctx: &Ctx) -> Result<Vec<String>> {
     let mut lines = Vec::new();
     for row in ctx.executions.inflight().map_err(cron_run::adapter)? {
-        if row.process_id == process_id()
-            && row.pid == i64::from(std::process::id())
-        {
+        if row.process_id == process_id() && row.pid == i64::from(std::process::id()) {
             continue;
         }
         if owner_alive(row.pid, row.process_started_at) {
@@ -1034,8 +1043,7 @@ pub async fn tick(
         return Ok(report);
     }
     let config_source = profiles::read_config(&config.root).unwrap_or_default();
-    let model_config =
-        ModelConfig::parse(&config_source).context("read profile model settings")?;
+    let model_config = ModelConfig::parse(&config_source).context("read profile model settings")?;
     let profile_zone = model_config
         .timezone
         .as_deref()
@@ -1045,8 +1053,7 @@ pub async fn tick(
     let claims = SqliteCronClaims::open(config.root.clone())
         .await
         .map_err(cron_run::adapter)?;
-    let executions = CronExecutions::open(config.root.clone())
-        .map_err(cron_run::adapter)?;
+    let executions = CronExecutions::open(config.root.clone()).map_err(cron_run::adapter)?;
     let router = DeliveryRouter::with_ledger(SqliteDeliveryLedger::open(config.root.clone()));
     let ctx = Ctx {
         config: config.clone(),
@@ -1060,9 +1067,7 @@ pub async fn tick(
         router,
     };
 
-    report
-        .lines
-        .append(&mut recover_stale_executions(&ctx)?);
+    report.lines.append(&mut recover_stale_executions(&ctx)?);
 
     // Drain due cron delivery retries (failed ledger rows whose backoff elapsed).
     let epoch = now.timestamp() as f64 + f64::from(now.timestamp_subsec_millis()) / 1000.0;
@@ -1077,10 +1082,7 @@ pub async fn tick(
             if entry.result.success {
                 "delivered".to_owned()
             } else {
-                entry
-                    .result
-                    .error
-                    .unwrap_or_else(|| "failed".to_owned())
+                entry.result.error.unwrap_or_else(|| "failed".to_owned())
             }
         ));
     }
@@ -1159,7 +1161,10 @@ async fn job(
         Some(Value::Bool(flag)) => *flag,
         _ => bail!("invalid enabled state"),
     };
-    let paused = state == "paused" || object.get("paused_at").is_some_and(|value| !value.is_null());
+    let paused = state == "paused"
+        || object
+            .get("paused_at")
+            .is_some_and(|value| !value.is_null());
     if !enabled || paused || state == "completed" {
         return Ok((out, false, 0));
     }
@@ -1262,7 +1267,8 @@ async fn job(
         .is_some()
     {
         if recurring {
-            let following = next_recurring(ctx, &spec, ctx.now).context("cannot compute next run")?;
+            let following =
+                next_recurring(ctx, &spec, ctx.now).context("cannot compute next run")?;
             update(ctx, id, |job| {
                 job.insert("next_run_at".into(), json!(following.to_rfc3339()));
             })?;
@@ -1293,10 +1299,11 @@ async fn job(
             && expr
                 .next_after((next - ChronoDuration::minutes(1)).into(), zone)
                 .is_ok_and(|expected| expected.with_timezone(&Utc) == next);
-        let parked_exception =
-            quota_hold_recovery_exception(&object, &occurrence) || retry_exception(&object, &occurrence);
+        let parked_exception = quota_hold_recovery_exception(&object, &occurrence)
+            || retry_exception(&object, &occurrence);
         if !on_lattice && !parked_exception {
-            let following = next_recurring(ctx, &spec, ctx.now).context("cannot compute next run")?;
+            let following =
+                next_recurring(ctx, &spec, ctx.now).context("cannot compute next run")?;
             update(ctx, id, |job| {
                 job.insert("next_run_at".into(), json!(following.to_rfc3339()));
                 job.remove("quota_hold_until");
@@ -1380,10 +1387,7 @@ async fn job(
         DuePlan::Missed { provisional_next } => {
             let (count, capped) = count_missed_slots(ctx, &spec, next, ctx.now);
             if let Some(following) = provisional_next {
-                let detail = format!(
-                    "skipped, catch-up off; next run {}",
-                    following.to_rfc3339()
-                );
+                let detail = format!("skipped, catch-up off; next run {}", following.to_rfc3339());
                 record_missed_lines(ctx, id, count.max(1), &occurrence, &detail, capped)?;
                 missed_events = count.max(1);
                 update(ctx, id, |job| {
@@ -1481,7 +1485,10 @@ async fn job(
             job.insert("last_dispatch".into(), stamp);
         });
         if let Err(error) = result {
-            ctx.claims.release(&claim).await.map_err(cron_run::adapter)?;
+            ctx.claims
+                .release(&claim)
+                .await
+                .map_err(cron_run::adapter)?;
             return Err(error.context("could not persist advancement; claim released"));
         }
     }
@@ -1509,9 +1516,17 @@ async fn job(
         .map_err(cron_run::adapter)?;
 
     let cancel = CancellationToken::new();
-    let watcher = spawn_claim_watcher(ctx.claims.clone(), claim.clone(), shutdown.clone(), cancel.clone());
+    let watcher = spawn_claim_watcher(
+        ctx.claims.clone(),
+        claim.clone(),
+        shutdown.clone(),
+        cancel.clone(),
+    );
 
-    let verdict = execute_job(ctx, id, &spec, &claim, &mut model, &tools, &cancel, shutdown).await;
+    let verdict = execute_job(
+        ctx, id, &spec, &claim, &mut model, &tools, &cancel, shutdown,
+    )
+    .await;
 
     watcher.abort();
 
@@ -1556,10 +1571,7 @@ async fn job(
     let (content, failed, silent) = match &verdict {
         Verdict::Success { response, silent } => (response.clone(), false, *silent),
         Verdict::Failed { error, alert } => {
-            let name = object
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or(id);
+            let name = object.get("name").and_then(Value::as_str).unwrap_or(id);
             let body = alert.clone().unwrap_or_else(|| {
                 format!(
                     "\u{26a0} Cron job '{name}' failed\n\n{error}\n\nTime: {}",
@@ -1800,9 +1812,7 @@ async fn execute_job(
             if let Some(error) = agent_failure_marker(&response) {
                 return Verdict::Failed {
                     error: error.clone(),
-                    alert: Some(format!(
-                        "\u{26a0} Cron job '{id}' failed\n\n{error}"
-                    )),
+                    alert: Some(format!("\u{26a0} Cron job '{id}' failed\n\n{error}")),
                 };
             }
             if response.trim().is_empty() {
@@ -1863,10 +1873,7 @@ fn record_run(
     let enabled_before = true;
     update(ctx, id, |job| {
         job.insert("last_run_at".into(), json!(finished));
-        job.insert(
-            "last_run_silent".into(),
-            json!(silent && success),
-        );
+        job.insert("last_run_silent".into(), json!(silent && success));
         job.remove("manual_run_at");
         job.remove("manual_run_prompt");
         job.remove("last_delivery_unverified");
@@ -1912,14 +1919,8 @@ fn record_run(
         }
 
         let mut done = !recurring;
-        if !ladder_rung
-            && let Some(repeat) = job.get_mut("repeat").and_then(Value::as_object_mut)
-        {
-            let completed = repeat
-                .get("completed")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                + 1;
+        if !ladder_rung && let Some(repeat) = job.get_mut("repeat").and_then(Value::as_object_mut) {
+            let completed = repeat.get("completed").and_then(Value::as_u64).unwrap_or(0) + 1;
             repeat.insert("completed".into(), json!(completed));
             if let Some(times) = repeat.get("times").and_then(Value::as_u64)
                 && times > 0
@@ -1977,11 +1978,12 @@ fn record_run(
                         if spec.kind == Kind::Cron {
                             job.insert(
                                 "quota_hold_cron_expr".into(),
-                                json!(job
-                                    .get("schedule")
-                                    .and_then(|schedule| schedule.get("expr"))
-                                    .cloned()
-                                    .unwrap_or(Value::Null)),
+                                json!(
+                                    job.get("schedule")
+                                        .and_then(|schedule| schedule.get("expr"))
+                                        .cloned()
+                                        .unwrap_or(Value::Null)
+                                ),
                             );
                         } else {
                             job.remove("quota_hold_cron_expr");
@@ -2084,9 +2086,7 @@ fn acquire_daemon_lock(root: &Path) -> Result<DaemonLock> {
         Err(std::fs::TryLockError::WouldBlock) => {
             bail!("Another cron scheduler daemon is already running for this profile")
         }
-        Err(std::fs::TryLockError::Error(error)) => {
-            Err(error).context("lock scheduler daemon")
-        }
+        Err(std::fs::TryLockError::Error(error)) => Err(error).context("lock scheduler daemon"),
     }
 }
 
@@ -2167,7 +2167,10 @@ mod tests {
         assert!(is_silence_response("no_reply\n"));
         assert!(is_silence_response("report\n\n[silent]"));
         assert!(!is_silence_response("here is [SILENT] mid-sentence"));
-        assert_eq!(agent_failure_marker("[CRON_FAILURE]\nboom"), Some("boom".to_owned()));
+        assert_eq!(
+            agent_failure_marker("[CRON_FAILURE]\nboom"),
+            Some("boom".to_owned())
+        );
         assert_eq!(agent_failure_marker("ok"), None);
     }
 
@@ -2184,19 +2187,29 @@ mod tests {
         );
         assert_eq!(
             classify_failure("ConnectError: nodename nor servname provided"),
-            FailurePolicy::Unreachable { cause: "model_unreachable" }
+            FailurePolicy::Unreachable {
+                cause: "model_unreachable"
+            }
         );
         assert_eq!(
             classify_failure("OperationalError: database is locked"),
-            FailurePolicy::Unreachable { cause: "storage_busy" }
+            FailurePolicy::Unreachable {
+                cause: "storage_busy"
+            }
         );
         assert_eq!(classify_failure("model said no"), FailurePolicy::None);
     }
 
     #[test]
     fn delivery_targets_split_local_origin_and_platform() {
-        assert!(matches!(resolve_delivery("local", &None), DeliveryMode::Suppressed));
-        assert!(matches!(resolve_delivery("origin", &None), DeliveryMode::NotConfigured));
+        assert!(matches!(
+            resolve_delivery("local", &None),
+            DeliveryMode::Suppressed
+        ));
+        assert!(matches!(
+            resolve_delivery("origin", &None),
+            DeliveryMode::NotConfigured
+        ));
         let origin = Some(SessionSource::new(PlatformId::new("telegram"), "42"));
         match resolve_delivery("origin, slack:#ops:7", &origin) {
             DeliveryMode::Targets(targets) => {
@@ -2258,11 +2271,23 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         let first = tick(&config, now, &shutdown).await.unwrap();
-        assert!(first.lines.iter().any(|line| line.contains("succeeded (delivery failed")), "{:?}", first.lines);
+        assert!(
+            first
+                .lines
+                .iter()
+                .any(|line| line.contains("succeeded (delivery failed")),
+            "{:?}",
+            first.lines
+        );
         let stored: Value =
             serde_json::from_slice(&std::fs::read(root.join("cron/jobs.json")).unwrap()).unwrap();
         assert_eq!(stored["jobs"][0]["last_status"], "delivery_failed");
-        assert!(stored["jobs"][0]["last_delivery_error"].as_str().unwrap().contains("network"));
+        assert!(
+            stored["jobs"][0]["last_delivery_error"]
+                .as_str()
+                .unwrap()
+                .contains("network")
+        );
         let executions = CronExecutions::open(root.clone()).unwrap();
         let execution = executions.latest("j").unwrap().unwrap();
         assert_eq!(execution.status, "completed");
@@ -2282,7 +2307,14 @@ mod tests {
         let second = tick(&config, now + ChronoDuration::seconds(121), &shutdown)
             .await
             .unwrap();
-        assert!(second.lines.iter().any(|line| line.contains("delivery retry") && line.contains("delivered")), "{:?}", second.lines);
+        assert!(
+            second
+                .lines
+                .iter()
+                .any(|line| line.contains("delivery retry") && line.contains("delivered")),
+            "{:?}",
+            second.lines
+        );
         let row = ledger
             .get(&format!("cron:{}:0", execution.id))
             .unwrap()
