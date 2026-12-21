@@ -1,0 +1,15 @@
+name: demo-plugin
+version: 1.2.3
+description: Sample plugin for the bounded external Python plugin host
+provides_tools:
+  - plugin_echo
+  - plugin_write
+provides_hooks:
+  - post_tool_call
+  - pre_tool_call
+requires_env:
+  - DEMO_PLUGIN_KEY
+config_schema:
+  api_key:
+    type: secret
+    env: DEMO_PLUGIN_KEY

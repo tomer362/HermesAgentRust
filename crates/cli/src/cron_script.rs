@@ -179,7 +179,9 @@ fn script_command(path: &Path, interpreter: Option<&str>) -> std::result::Result
     let mut command = if matches!(ext.as_str(), "sh" | "bash") {
         let mut command = Command::new("bash");
         let script_arg = if cfg!(windows) {
-            path.to_string_lossy().replace('\\', "/")
+            let text = path.to_string_lossy();
+            let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+            text.replace('\\', "/")
         } else {
             path.to_string_lossy().into_owned()
         };
