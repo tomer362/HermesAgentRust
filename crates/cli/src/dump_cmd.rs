@@ -51,16 +51,18 @@ pub(crate) const API_KEYS: [(&str, &str); 28] = [
     ("GITHUB_TOKEN", "github"),
 ];
 
-pub(crate) const PLATFORM_ENV: [(&str, &str); 9] = [
+pub(crate) const PLATFORM_ENV: [(&str, &str); 11] = [
     ("telegram", "TELEGRAM_BOT_TOKEN"),
     ("discord", "DISCORD_BOT_TOKEN"),
     ("slack", "SLACK_BOT_TOKEN"),
     ("whatsapp", "WHATSAPP_ENABLED"),
+    ("whatsapp_cloud", "WHATSAPP_CLOUD_ACCESS_TOKEN"),
     ("signal", "SIGNAL_HTTP_URL"),
     ("email", "EMAIL_ADDRESS"),
     ("sms", "TWILIO_ACCOUNT_SID"),
-    ("matrix", "MATRIX_HOMESERVER_URL"),
+    ("matrix", "MATRIX_HOMESERVER"),
     ("mattermost", "MATTERMOST_URL"),
+    ("api_server", "API_SERVER_KEY"),
 ];
 
 /// Upstream `PROVIDER_REGISTRY` env-var ownership, in registry priority order. Each provider id

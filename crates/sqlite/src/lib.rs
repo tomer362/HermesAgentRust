@@ -3242,6 +3242,101 @@ pub async fn set_session_identity(
     .await?
 }
 
+/// One seeded session written immediately (branch or create-time seed).
+#[derive(Clone, Debug)]
+pub struct SeedSession {
+    pub id: SessionId,
+    pub source: String,
+    pub cwd: Option<String>,
+    pub title: Option<String>,
+    pub model: Option<String>,
+    pub provider: Option<String>,
+    pub parent_session_id: Option<String>,
+    pub system_prompt: Option<String>,
+    pub messages: Vec<Message>,
+}
+
+/// Persist a seeded (branch or create-time) session immediately: metadata, lineage
+/// marker, pinned prompt, title and copied messages in one transaction. Returns the
+/// final (possibly deduplicated) title.
+pub async fn seed_session(
+    root: PathBuf,
+    seed: SeedSession,
+) -> Result<Option<String>, AdapterError> {
+    let SeedSession {
+        id,
+        source,
+        cwd,
+        title,
+        model,
+        provider,
+        parent_session_id,
+        system_prompt,
+        messages,
+    } = seed;
+    tokio::task::spawn_blocking(move || {
+        let (root, _) = prepare_profile_layout(&root)?;
+        let mut connection = connect(&root.join("sessions.sqlite3"))?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        initialize_session_schema(&transaction)?;
+        let final_title = if let Some(base) = title.filter(|title| !title.trim().is_empty()) {
+            let base = base.trim().to_owned();
+            let mut candidate = base.clone();
+            let mut suffix = 1_u32;
+            loop {
+                let exists: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session_metadata WHERE title = ?1 AND session_id != ?2)",
+                    params![candidate, id.as_str()],
+                    |row| row.get(0),
+                )?;
+                if !exists {
+                    break Some(candidate);
+                }
+                suffix += 1;
+                candidate = format!("{base} #{suffix}");
+            }
+        } else {
+            None
+        };
+        let model_config = parent_session_id
+            .as_ref()
+            .map(|parent| serde_json::json!({"_branched_from": parent}).to_string());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |elapsed| elapsed.as_secs_f64());
+        transaction.execute(
+            "INSERT INTO session_metadata(session_id, source, parent_session_id, started_at, cwd, \
+             title, model, billing_provider, model_config, system_prompt, message_count, tool_call_count) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0)",
+            params![
+                id.as_str(),
+                source,
+                parent_session_id,
+                now,
+                cwd,
+                final_title,
+                model,
+                provider,
+                model_config,
+                system_prompt,
+            ],
+        )?;
+        let appended = messages.len() as u64;
+        let calls = tool_call_total(&messages) as u64;
+        if !messages.is_empty() {
+            let mut insert = transaction
+                .prepare("INSERT INTO messages(session_id, payload) VALUES (?1, ?2)")?;
+            for message in &messages {
+                insert.execute(params![id.as_str(), serde_json::to_string(message)?])?;
+            }
+            bump_session_counters(&transaction, id.as_str(), count(appended), count(calls))?;
+        }
+        transaction.commit()?;
+        Ok(final_title)
+    })
+    .await?
+}
+
 /// Every non-empty stored system prompt, read-only: `(session_id, prompt)`. A missing store or
 /// metadata table yields an empty list instead of creating anything.
 pub fn stored_prompts(root: &Path) -> Result<Vec<(String, String)>, AdapterError> {

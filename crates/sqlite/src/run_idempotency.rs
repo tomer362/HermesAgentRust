@@ -143,31 +143,41 @@ impl SqliteRunStore {
             fs::create_dir_all(parent)?;
         }
         let connection = connect(&self.db_path)?;
-        connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS run_idempotency (
-                scope TEXT NOT NULL,
-                idempotency_key TEXT NOT NULL,
-                fingerprint TEXT NOT NULL,
-                run_id TEXT NOT NULL,
-                status_json TEXT NOT NULL,
-                owner_pid INTEGER NOT NULL DEFAULT 0,
-                owner_started TEXT NOT NULL DEFAULT '',
-                retention_until REAL NOT NULL DEFAULT 0,
-                acknowledged_at REAL,
-                created_at REAL NOT NULL,
-                updated_at REAL NOT NULL,
-                PRIMARY KEY (scope, idempotency_key)
-            );
-            CREATE UNIQUE INDEX IF NOT EXISTS run_idempotency_run_id
-                ON run_idempotency(run_id);
-            CREATE TABLE IF NOT EXISTS run_events (
-                run_id TEXT NOT NULL,
-                seq INTEGER NOT NULL,
-                event_json TEXT,
-                created_at REAL NOT NULL,
-                PRIMARY KEY (run_id, seq)
-            );",
+        // Schema creation takes a write lock. Only issue the DDL when the tables are absent
+        // so hot read/write paths do not contend with each other on every connection.
+        let initialized: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_idempotency') \
+             AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_events')",
+            [],
+            |row| row.get(0),
         )?;
+        if !initialized {
+            connection.execute_batch(
+                "CREATE TABLE IF NOT EXISTS run_idempotency (
+                    scope TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    status_json TEXT NOT NULL,
+                    owner_pid INTEGER NOT NULL DEFAULT 0,
+                    owner_started TEXT NOT NULL DEFAULT '',
+                    retention_until REAL NOT NULL DEFAULT 0,
+                    acknowledged_at REAL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (scope, idempotency_key)
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS run_idempotency_run_id
+                    ON run_idempotency(run_id);
+                CREATE TABLE IF NOT EXISTS run_events (
+                    run_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    event_json TEXT,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (run_id, seq)
+                );",
+            )?;
+        }
         ensure_columns(&connection)?;
         Ok(connection)
     }
@@ -308,7 +318,11 @@ impl SqliteRunStore {
         let Some(mut connection) = self.existing()? else {
             return Ok(Lookup::Missing);
         };
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = if retention_until > 0.0 {
+            connection.transaction_with_behavior(TransactionBehavior::Immediate)?
+        } else {
+            connection.transaction_with_behavior(TransactionBehavior::Deferred)?
+        };
         if retention_until > 0.0 {
             transaction.execute(
                 EXTEND_RETENTION_BY_KEY,

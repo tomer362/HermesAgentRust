@@ -195,6 +195,7 @@ fn clone_choice(choice: &PromptChoice) -> PromptChoice {
         PromptChoice::Session => PromptChoice::Session,
         PromptChoice::Always => PromptChoice::Always,
         PromptChoice::Deny => PromptChoice::Deny,
+        PromptChoice::TimedOut => PromptChoice::TimedOut,
         PromptChoice::Unavailable => PromptChoice::Unavailable,
     }
 }
