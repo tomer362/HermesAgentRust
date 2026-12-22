@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -185,6 +186,9 @@ struct Fake {
     expect_bot_token: Mutex<String>,
     expect_app_token: Mutex<String>,
     ws_url: String,
+    api_base: Mutex<String>,
+    uploads: Mutex<Vec<Vec<u8>>>,
+    stream_seq: AtomicUsize,
 }
 
 impl Fake {
@@ -195,6 +199,16 @@ impl Fake {
             ws_url,
             ..Self::default()
         }
+    }
+
+    fn push_envelope(&self, kind: &str, payload: Value) {
+        let seq = self.ts_seq.fetch_add(1, Ordering::SeqCst);
+        let envelope = json!({
+            "envelope_id": format!("env-{seq}"),
+            "type": kind,
+            "payload": payload,
+        });
+        self.send_outgoing(Outgoing::Text(envelope.to_string()));
     }
 
     fn bodies(&self, method: &str) -> Vec<Value> {
@@ -241,6 +255,11 @@ fn header_token(headers: &HeaderMap) -> String {
         .and_then(|value| value.strip_prefix("Bearer "))
         .unwrap_or("")
         .to_owned()
+}
+
+async fn upload(State(fake): State<Arc<Fake>>, body: Bytes) -> Response {
+    fake.uploads.lock().unwrap().push(body.to_vec());
+    Json(json!({"ok": true})).into_response()
 }
 
 async fn api(
@@ -339,7 +358,22 @@ async fn api(
             json!({"ok": true, "channel": channel, "ts": format!("900.{n:06}")})
         }
         "chat.update" => json!({"ok": true, "ts": body.get("ts").cloned().unwrap_or(json!("1"))}),
-        "reactions.add" | "assistant.threads.setStatus" => json!({"ok": true}),
+        "reactions.add"
+        | "reactions.remove"
+        | "chat.delete"
+        | "assistant.threads.setStatus"
+        | "chat.postEphemeral" => json!({"ok": true}),
+        "files.getUploadURLExternal" => {
+            let base = fake.api_base.lock().unwrap().clone();
+            json!({"ok": true, "upload_url": format!("{base}/upload/F1"), "file_id": "F1"})
+        }
+        "files.completeUploadExternal" => json!({"ok": true, "files": [{"id": "F1"}]}),
+        "files.info" => json!({"ok": true, "file": {}}),
+        "chat.startStream" => {
+            let n = fake.stream_seq.fetch_add(1, Ordering::SeqCst);
+            json!({"ok": true, "ts": format!("123.{n}")})
+        }
+        "chat.appendStream" | "chat.stopStream" => json!({"ok": true}),
         _ => json!({"ok": false, "error": "unknown_method"}),
     };
     Json(payload).into_response()
@@ -393,7 +427,11 @@ async fn websocket_session(fake: Arc<Fake>, stream: tokio::net::TcpStream) {
 async fn server() -> (Arc<Fake>, String) {
     let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws_address = ws_listener.local_addr().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let api_base = format!("http://{address}/api");
     let fake = Arc::new(Fake::new(format!("ws://{ws_address}/ws")));
+    *fake.api_base.lock().unwrap() = api_base.clone();
     {
         let fake = fake.clone();
         tokio::spawn(async move {
@@ -405,11 +443,20 @@ async fn server() -> (Arc<Fake>, String) {
     }
     let app = Router::new()
         .route("/api/{method}", post(api))
+        .route("/api/upload/{id}", post(upload))
+        .route("/api/files/{name}", axum::routing::get(file_bytes))
         .with_state(fake.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (fake, format!("http://{address}/api"))
+    (fake, api_base)
+}
+
+async fn file_bytes() -> Response {
+    (
+        StatusCode::OK,
+        [("content-type", "image/png")],
+        b"\x89PNG\r\n\x1a\npngbytes".to_vec(),
+    )
+        .into_response()
 }
 
 fn platform(base: &str) -> SlackPlatform {
@@ -428,6 +475,16 @@ async fn wait_for_socket(fake: &Fake, count: usize) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("fake Socket Mode never reached {count} connection(s)");
+}
+
+async fn wait_for<F: Fn() -> bool>(condition: F) {
+    for _ in 0..200 {
+        if condition() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("condition was not met in time");
 }
 
 async fn recv_within(
@@ -844,4 +901,637 @@ fn settings_and_registry_wire_slack_tokens() {
     }}});
     let off_settings = crate::settings::GatewaySettings::from_config(&off_config, &|_| None);
     assert!(crate::serve::messaging_platforms(&registry, &off_settings, &|_| None).is_empty());
+}
+
+// ----- Extended feature coverage: Block Kit, streaming, media, interactions -----
+
+#[test]
+fn block_kit_renderer_and_sanitizer_cover_lists_tables_mentions_and_limits() {
+    assert!(render_blocks("", None).is_none());
+    let blocks = render_blocks("# Title", None).unwrap();
+    assert_eq!(blocks[0]["type"], "header");
+    assert_eq!(blocks[0]["text"]["text"], "Title");
+
+    let nested = render_blocks("- a\n  - b\n    - c", None).unwrap();
+    let rich = nested
+        .iter()
+        .find(|block| block["type"] == "rich_text")
+        .unwrap();
+    let indents: Vec<i64> = rich["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|element| element["type"] == "rich_text_list")
+        .map(|element| element["indent"].as_i64().unwrap())
+        .collect();
+    assert_eq!(indents, vec![0, 1, 2]);
+
+    let mentions = render_blocks("- ping <@U123> in <#C456> and <!here>", None).unwrap();
+    let elements = mentions[0]["elements"][0]["elements"][0]["elements"]
+        .as_array()
+        .unwrap();
+    assert!(elements.contains(&json!({"type": "user", "user_id": "U123"})));
+    assert!(elements.contains(&json!({"type": "channel", "channel_id": "C456"})));
+    assert!(elements.contains(&json!({"type": "broadcast", "range": "here"})));
+    assert!(!elements.iter().any(|element| element["type"] == "link"));
+
+    let table = render_blocks(
+        "| Name | Status |\n|---|:---:|\n| a | ok |\n| b | fail |",
+        None,
+    )
+    .unwrap();
+    assert_eq!(table[0]["type"], "table");
+    assert_eq!(table[0]["rows"].as_array().unwrap().len(), 3);
+
+    let big = format!(
+        "| a | b |\n|---|---|\n{}",
+        (0..120)
+            .map(|i| format!("| x{i} | y |\n"))
+            .collect::<String>()
+    );
+    let fallback = render_blocks(&big, None).unwrap();
+    assert_eq!(fallback[0]["type"], "rich_text");
+    assert_eq!(fallback[0]["elements"][0]["type"], "rich_text_preformatted");
+
+    let dividers = (0..MAX_BLOCKS + 10)
+        .map(|_| "---")
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    assert!(render_blocks(&dividers, None).is_none());
+
+    let invalid = vec![
+        json!({"type": "section", "text": {"type": "mrkdwn", "text": "x".repeat(4000)}}),
+        json!({"type": "section", "text": {"type": "mrkdwn", "text": "  "}}),
+        json!({"type": "actions", "elements": []}),
+        json!({"type": "table", "rows": [], "column_settings": [null, {"align": "left"}]}),
+    ];
+    let sanitized = sanitize_blocks(Some(invalid)).unwrap();
+    assert_eq!(sanitized.len(), 1);
+    assert!(
+        sanitized[0]["text"]["text"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .count()
+            <= MAX_SECTION_TEXT
+    );
+}
+
+#[tokio::test]
+async fn block_kit_is_opt_in_integrates_on_send_and_final_edits_and_falls_back() {
+    let (fake, base) = server().await;
+    let default = platform(&base);
+    assert!(
+        default
+            .send("C1", "# Title\n\nbody", None, None)
+            .await
+            .success
+    );
+    assert!(fake.bodies("chat.postMessage")[0].get("blocks").is_none());
+
+    let extra = BTreeMap::from([
+        ("rich_blocks".to_owned(), json!(true)),
+        ("feedback_buttons".to_owned(), json!(true)),
+    ]);
+    let adapter = platform(&base).with_extra(extra);
+    assert!(
+        adapter
+            .send("C1", "# Title\n\n- a\n  - b", None, None)
+            .await
+            .success
+    );
+    let post = fake.bodies("chat.postMessage").pop().unwrap();
+    assert!(post["text"].is_string());
+    let blocks = post["blocks"].as_array().unwrap();
+    assert_eq!(blocks[0]["type"], "header");
+    assert_eq!(blocks.last().unwrap()["type"], "context_actions");
+
+    // Streaming edits stay plain; finalize edits get Block Kit.
+    let before = fake.bodies("chat.update").len();
+    assert!(
+        adapter
+            .edit_message_with("C1", "111.2", "# Title\n\nbody", false, None)
+            .await
+            .success
+    );
+    assert!(fake.bodies("chat.update")[before].get("blocks").is_none());
+    assert!(
+        adapter
+            .edit_message_with("C1", "111.2", "# Title\n\nbody", true, None)
+            .await
+            .success
+    );
+    assert!(
+        fake.bodies("chat.update")[before + 1]
+            .get("blocks")
+            .is_some()
+    );
+
+    // Rejected blocks retry once with blocks=[] and text only.
+    fake.failures.lock().unwrap().push((
+        "chat.update".to_owned(),
+        200,
+        None,
+        json!({"ok": false, "error": "invalid_blocks"}),
+    ));
+    let before = fake.bodies("chat.update").len();
+    let result = adapter
+        .edit_message_with("C1", "111.2", "# Title\n\nbody", true, None)
+        .await;
+    assert!(result.success);
+    let updates = &fake.bodies("chat.update")[before..];
+    assert_eq!(updates.len(), 2);
+    assert!(updates[0].get("blocks").is_some());
+    assert_eq!(updates[1]["blocks"], json!([]));
+
+    let markdown = platform(&base).with_extra(BTreeMap::from([(
+        "markdown_blocks".to_owned(),
+        json!(true),
+    )]));
+    assert!(
+        markdown
+            .send("C1", "| a | b |\n|---|---|\n| 1 | 2 |", None, None)
+            .await
+            .success
+    );
+    let post = fake.bodies("chat.postMessage").pop().unwrap();
+    assert_eq!(post["blocks"][0]["type"], "markdown");
+    assert!(post["text"].is_string());
+}
+
+#[tokio::test]
+async fn native_streaming_drafts_append_delta_strip_cursor_seal_and_recover() {
+    let (fake, base) = server().await;
+    let adapter = platform(&base);
+    assert!(adapter.capabilities().supports_draft_streaming);
+    let meta = json!({"thread_id": "111.000", "user_id": "U123"});
+
+    let first = adapter.send_draft("D1", 7, "Hello wo", Some(&meta)).await;
+    assert!(first.success);
+    assert_eq!(first.message_id.as_deref(), Some("123.0"));
+    let start = fake.bodies("chat.startStream").pop().unwrap();
+    assert_eq!(start["channel"], "D1");
+    assert_eq!(start["thread_ts"], "111.000");
+    assert_eq!(start["markdown_text"], "Hello wo");
+    assert_eq!(start["recipient_user_id"], "U123");
+
+    assert!(
+        adapter
+            .send_draft("D1", 7, "Hello world!", Some(&meta))
+            .await
+            .success
+    );
+    assert_eq!(
+        fake.bodies("chat.appendStream").last().unwrap()["markdown_text"],
+        "rld!"
+    );
+
+    let before = fake.bodies("chat.appendStream").len();
+    assert!(
+        !adapter
+            .send_draft("D1", 7, "Hello \u{2589}", Some(&meta))
+            .await
+            .success
+    );
+    // Prefix mismatch sealed the open stream.
+    assert_eq!(fake.bodies("chat.stopStream").len(), 1);
+    assert_eq!(fake.bodies("chat.appendStream").len(), before);
+
+    // Fresh stream, cursor glyph stripped, then final send seals with remaining delta only.
+    assert!(
+        adapter
+            .send_draft("D1", 8, "Hello \u{2589}", Some(&meta))
+            .await
+            .success
+    );
+    assert_eq!(
+        fake.bodies("chat.startStream").last().unwrap()["markdown_text"],
+        "Hello"
+    );
+    let posts = fake.bodies("chat.postMessage").len();
+    let final_result = adapter
+        .send("D1", "Hello world, done.", None, Some(&meta))
+        .await;
+    assert!(final_result.success);
+    assert_eq!(final_result.message_id.as_deref(), Some("123.1"));
+    assert_eq!(
+        fake.bodies("chat.stopStream").last().unwrap()["markdown_text"],
+        " world, done."
+    );
+    assert_eq!(fake.bodies("chat.postMessage").len(), posts);
+
+    // Expired stream reopens seeded with only the unsent tail.
+    fake.failures.lock().unwrap().push((
+        "chat.appendStream".to_owned(),
+        200,
+        None,
+        json!({"ok": false, "error": "message_not_in_streaming_state"}),
+    ));
+    let reopened = adapter.send_draft("D1", 9, "Hello", Some(&meta)).await;
+    assert!(reopened.success);
+    let expired = adapter
+        .send_draft("D1", 9, "Hello world!", Some(&meta))
+        .await;
+    assert!(expired.success);
+    assert_eq!(
+        fake.bodies("chat.startStream").last().unwrap()["markdown_text"],
+        " world!"
+    );
+
+    // Feature-gate rejection disables native streaming capability.
+    fake.failures.lock().unwrap().push((
+        "chat.startStream".to_owned(),
+        200,
+        None,
+        json!({"ok": false, "error": "not_allowed"}),
+    ));
+    let failed = adapter.send_draft("D1", 10, "new", Some(&meta)).await;
+    assert!(!failed.success);
+    assert!(!adapter.capabilities().supports_draft_streaming);
+}
+
+#[tokio::test]
+async fn media_upload_enforces_policy_and_supports_external_upload_flow() {
+    let (fake, base) = server().await;
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path();
+    let secret = profile.join(".env");
+    std::fs::write(&secret, "TOKEN=secret").unwrap();
+    let sensitive = platform(&base)
+        .with_profile(profile)
+        .with_media_policy(MediaPolicy::from_config("", profile));
+    let before = fake.bodies("files.getUploadURLExternal").len();
+    let blocked = sensitive
+        .send_media(
+            "C1",
+            &MediaAttachment {
+                kind: MessageType::Document,
+                location: secret.to_string_lossy().into_owned(),
+                mime_type: Some("text/plain".into()),
+                file_name: Some(".env".into()),
+            },
+            Some("secret"),
+        )
+        .await;
+    assert!(!blocked.success);
+    assert_eq!(blocked.error_kind, Some(SendErrorKind::Forbidden));
+    assert_eq!(fake.bodies("files.getUploadURLExternal").len(), before);
+    assert!(fake.uploads.lock().unwrap().is_empty());
+
+    let cache = profile.join("cache/images");
+    std::fs::create_dir_all(&cache).unwrap();
+    let image = cache.join("ok.png");
+    std::fs::write(&image, b"png-bytes").unwrap();
+    let uploaded = sensitive
+        .send_media(
+            "C1",
+            &MediaAttachment {
+                kind: MessageType::Photo,
+                location: image.to_string_lossy().into_owned(),
+                mime_type: Some("image/png".into()),
+                file_name: Some("ok.png".into()),
+            },
+            Some("caption here"),
+        )
+        .await;
+    assert!(uploaded.success, "{:?}", uploaded.error);
+    assert_eq!(uploaded.message_id.as_deref(), Some("F1"));
+    let get_url = fake.bodies("files.getUploadURLExternal").pop().unwrap();
+    assert_eq!(get_url["filename"], "ok.png");
+    assert_eq!(get_url["length"], 9);
+    let upload_body = fake.uploads.lock().unwrap().last().unwrap().clone();
+    assert!(upload_body.windows(9).any(|window| window == b"png-bytes"));
+    assert!(upload_body.windows(7).any(|window| window == b"ok.png\""));
+    let complete = fake.bodies("files.completeUploadExternal").pop().unwrap();
+    assert_eq!(complete["channel_id"], "C1");
+    assert_eq!(complete["initial_comment"], "caption here");
+
+    // Unsafe remote URL is rejected before any network call (SSRF guard).
+    let unsafe_result = platform(&base)
+        .send_media(
+            "C1",
+            &MediaAttachment {
+                kind: MessageType::Photo,
+                location: "http://169.254.169.254/latest/meta-data/".into(),
+                mime_type: None,
+                file_name: None,
+            },
+            None,
+        )
+        .await;
+    assert!(!unsafe_result.success);
+    assert!(unsafe_result.error.unwrap_or_default().contains("Blocked"));
+}
+
+#[test]
+fn slack_cdn_allowlist_only_accepts_https_slack_hosts() {
+    assert!(media::is_slack_cdn_url(
+        "https://files.slack.com/files-pri/T1-F1/a.png"
+    ));
+    assert!(media::is_slack_cdn_url("https://files-origin.slack.com/x"));
+    assert!(!media::is_slack_cdn_url(
+        "https://files.slack.com.evil.example.com/x"
+    ));
+    assert!(!media::is_slack_cdn_url("http://files.slack.com/x"));
+    assert!(!media::is_slack_cdn_url("https://169.254.169.254/x"));
+}
+
+#[tokio::test]
+async fn inbound_media_files_cache_when_allowed_and_deny_ssrf_by_default() {
+    let (fake, base) = server().await;
+    let temp = tempfile::tempdir().unwrap();
+    let adapter = platform(&base)
+        .with_profile(temp.path())
+        .with_allow_private_urls(true);
+    let (sender, mut receiver) = mpsc::channel(4);
+    let payload = json!({
+        "team_id": "T1",
+        "event": {
+            "type": "message", "channel": "C1", "channel_type": "channel",
+            "user": "U2", "text": "look <@UBOT>", "ts": "1900.000001",
+            "files": [{
+                "id": "F1", "name": "pic.png", "mimetype": "image/png", "size": 14,
+                "url_private_download": format!("{base}/files/pic.png"),
+            }]
+        }
+    });
+    let adapter = adapter.with_env(|name| (name == "SLACK_ALLOWED_USERS").then(|| "U2".to_owned()));
+    let _ = adapter.handle_event_payload(&payload, &sender).await;
+    let event = recv_within(&mut receiver, Duration::from_secs(2))
+        .await
+        .expect("event with media");
+    assert_eq!(event.message_type, MessageType::Photo);
+    assert_eq!(event.media.len(), 1);
+    let cached = std::path::Path::new(&event.media[0].location);
+    assert!(
+        cached.is_file(),
+        "expected cached file at {}",
+        cached.display()
+    );
+    assert!(cached.starts_with(temp.path().join("cache").join("images")));
+    assert_eq!(std::fs::read(cached).unwrap(), b"\x89PNG\r\n\x1a\npngbytes");
+
+    // Default strict policy blocks loopback before touching the network.
+    let strict = platform(&base).with_profile(temp.path());
+    let (sender, mut receiver) = mpsc::channel(4);
+    let payload2 = json!({
+        "team_id": "T1",
+        "event": {
+            "type": "message", "channel": "C1", "channel_type": "channel",
+            "user": "U2", "text": "look <@UBOT>", "ts": "1900.000002",
+            "files": [{
+                "id": "F2", "name": "evil.png", "mimetype": "image/png", "size": 5,
+                "url_private_download": "http://169.254.169.254/latest/meta-data/",
+            }]
+        }
+    });
+    let _ = strict.handle_event_payload(&payload2, &sender).await;
+    let event = recv_within(&mut receiver, Duration::from_secs(2))
+        .await
+        .expect("event with denied media notice");
+    assert!(
+        event.text.contains("[Slack attachment notice]"),
+        "{}",
+        event.text
+    );
+    assert_eq!(
+        event.media[0].location,
+        "http://169.254.169.254/latest/meta-data/"
+    );
+    let _ = fake;
+}
+
+#[tokio::test]
+async fn interactive_blocks_authorize_slash_confirms_clarify_and_slash_envelopes() {
+    let (fake, base) = server().await;
+    let adapter = Arc::new(
+        platform(&base)
+            .with_env(|name| (name == "SLACK_ALLOWED_USERS").then(|| "U_OWNER".to_owned())),
+    );
+    assert!(adapter.connect().await.unwrap());
+    let posts = fake.bodies("chat.postMessage").len();
+    let approval = adapter
+        .send_exec_approval("C1", "rm -rf /important", "sess-1", Some("dangerous"))
+        .await;
+    assert!(approval.success);
+    let approval_ts = approval.message_id.unwrap();
+    let posted = fake.bodies("chat.postMessage").pop().unwrap();
+    assert_eq!(posted["blocks"][0]["type"], "section");
+    assert!(
+        posted["blocks"][0]["text"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("rm -rf /important")
+    );
+    assert!(
+        posted["blocks"][0]["text"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("dangerous")
+    );
+    let action_ids: Vec<String> = posted["blocks"][1]["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|element| element["action_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        action_ids,
+        vec![
+            "hermes_approve_once",
+            "hermes_approve_session",
+            "hermes_approve_always",
+            "hermes_deny"
+        ]
+    );
+
+    // Smart-deny card hides persistent approvals.
+    let smart = adapter
+        .send_exec_approval_with("C1", "rm -rf /", "s", None, false, true, true, true, None)
+        .await;
+    assert!(smart.success);
+    let posted = fake.bodies("chat.postMessage").pop().unwrap();
+    let ids: Vec<&str> = posted["blocks"][1]["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|element| element["action_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["hermes_approve_once", "hermes_deny"]);
+    assert!(
+        posted["blocks"][0]["text"]["text"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("one operation")
+    );
+
+    // Unauthorized click: no update, no recorded decision.
+    let updates_before = fake.bodies("chat.update").len();
+    let block_payload = json!({
+        "type": "block_actions",
+        "channel": {"id": "C1"},
+        "user": {"id": "U_ATTACKER", "name": "mallory"},
+        "message": {"ts": approval_ts, "blocks": posted["blocks"].clone()},
+        "actions": [{"action_id": "hermes_approve_once", "value": "sess-1"}],
+    });
+    assert!(adapter.handle_block_actions(&block_payload).await.is_none());
+    assert_eq!(fake.bodies("chat.update").len(), updates_before);
+    assert!(adapter.interaction_decisions().is_empty());
+
+    // Authorized click updates the card, removes buttons, records once, double-click ignored.
+    let auth_payload = json!({
+        "type": "block_actions",
+        "channel": {"id": "C1"},
+        "user": {"id": "U_OWNER", "name": "owner"},
+        "message": {"ts": approval_ts, "blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": "Approve rm?"}}]},
+        "actions": [{"action_id": "hermes_approve_once", "value": "sess-1"}],
+    });
+    let decision = adapter.handle_block_actions(&auth_payload).await.unwrap();
+    assert_eq!(decision["choice"], "once");
+    assert_eq!(decision["session_key"], "sess-1");
+    assert_eq!(adapter.interaction_decisions().len(), 1);
+    let update = fake.bodies("chat.update").pop().unwrap();
+    assert_eq!(update["blocks"][1]["type"], "context");
+    assert!(
+        update["blocks"][1]["elements"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Approved once")
+    );
+    assert!(adapter.handle_block_actions(&auth_payload).await.is_none());
+    assert_eq!(fake.bodies("chat.update").len(), updates_before + 1);
+
+    // Slash-confirm and clarify cards.
+    let confirm = adapter
+        .send_slash_confirm("C1", "Reload MCP", "Proceed?", "sess-2", "conf-1", None)
+        .await;
+    assert!(confirm.success);
+    let posted = fake.bodies("chat.postMessage").pop().unwrap();
+    assert_eq!(
+        posted["blocks"][1]["elements"][0]["action_id"],
+        "hermes_confirm_once"
+    );
+    assert_eq!(posted["blocks"][1]["elements"][0]["value"], "sess-2|conf-1");
+
+    let clarify = adapter
+        .send_clarify(
+            "C1",
+            "Which environment?",
+            &["staging".to_owned(), "production".to_owned()],
+            "cid1",
+            "sess-3",
+            None,
+        )
+        .await;
+    assert!(clarify.success);
+    let posted = fake.bodies("chat.postMessage").pop().unwrap();
+    let elements = posted["blocks"][1]["elements"].as_array().unwrap();
+    assert_eq!(elements.len(), 3);
+    assert_eq!(elements[0]["action_id"], "hermes_clarify_choice_0");
+    assert_eq!(elements[0]["value"], "cid1|0");
+    assert_eq!(elements[2]["action_id"], "hermes_clarify_other");
+    let _ = posts;
+
+    // Slash-request and interactive envelopes through Socket Mode.
+    let (sender, mut receiver) = mpsc::channel(8);
+    let shutdown = CancellationToken::new();
+    let listener = {
+        let adapter = adapter.clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move { adapter.listen(sender, shutdown).await })
+    };
+    wait_for_socket(&fake, 1).await;
+    fake.push_envelope(
+        "slash_commands",
+        json!({
+            "command": "/hermes", "text": "model sonnet", "channel_id": "C1",
+            "user_id": "U_OWNER", "team_id": "T1",
+            "response_url": format!("{base}/response"),
+            "message": {"thread_ts": "123.4"},
+        }),
+    );
+    let slash_event = recv_within(&mut receiver, Duration::from_secs(2))
+        .await
+        .expect("slash event");
+    assert_eq!(slash_event.text, "/model sonnet");
+    assert_eq!(slash_event.message_type, MessageType::Command);
+    assert_eq!(slash_event.source.chat_id, "C1");
+    assert_eq!(slash_event.source.thread_id.as_deref(), Some("123.4"));
+    assert_eq!(slash_event.source.scope_id.as_deref(), Some("T1"));
+    assert_eq!(slash_event.source.user_id.as_deref(), Some("U_OWNER"));
+
+    // Envelope click goes through the socket handler too.
+    fake.push_envelope("interactive", auth_payload);
+    wait_for(|| adapter.interaction_decisions().len() == 1).await;
+    shutdown.cancel();
+    listener.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn forwarded_messages_and_reaction_triggers_are_projected() {
+    let (fake, base) = server().await;
+    let adapter = Arc::new(
+        platform(&base)
+            .with_env(|name| (name == "SLACK_REACTIONS").then(|| "true".to_owned()))
+            .with_extra(BTreeMap::from([(
+                "reaction_triggers".to_owned(),
+                json!(["eyes"]),
+            )])),
+    );
+    assert!(adapter.connect().await.unwrap());
+    let (sender, mut receiver) = mpsc::channel(4);
+    let forward = json!({
+        "team_id": "T1",
+        "event": {
+            "type": "message", "channel": "C1", "channel_type": "channel",
+            "user": "U2", "text": "<@UBOT> look into this", "ts": "2000.000001",
+            "attachments": [{
+                "is_share": true, "is_msg_unfurl": true,
+                "author_name": "Scout", "from_url": "https://acme.slack.com/archives/C1/p1",
+                "text": "Original body text", "channel_name": "eng-ci",
+                "files": [{"id": "F9", "name": "report.pdf", "mimetype": "application/pdf"}],
+            }]
+        }
+    });
+    let _ = adapter.handle_event_payload(&forward, &sender).await;
+    let event = recv_within(&mut receiver, Duration::from_secs(2))
+        .await
+        .expect("forwarded event");
+    assert!(event.text.contains("look into this"));
+    assert!(
+        event
+            .text
+            .contains("Forwarded Slack message from Scout in #eng-ci")
+    );
+    assert!(event.text.contains("Original body text"));
+    assert!(
+        event
+            .text
+            .contains("Link: https://acme.slack.com/archives/C1/p1")
+    );
+    assert!(
+        event
+            .text
+            .contains("Files: [file: report.pdf (application/pdf)] (not downloadable)")
+    );
+    assert!(event.text.contains("[End of forwarded message]"));
+
+    // Reaction trigger produces a synthetic force-processed message.
+    let payload = json!({
+        "team_id": "T1",
+        "event": {
+            "type": "reaction_added", "user": "U2", "reaction": "eyes",
+            "item": {"type": "message", "channel": "C1", "ts": "2000.000009"},
+            "event_ts": "2000.000010",
+        }
+    });
+    let _ = adapter.handle_event_payload(&payload, &sender).await;
+    let reaction = recv_within(&mut receiver, Duration::from_secs(2))
+        .await
+        .expect("reaction event");
+    assert_eq!(reaction.text, "reaction:added:eyes");
+    assert_eq!(reaction.message_id.as_deref(), Some("2000.000010"));
+    assert_eq!(reaction.source.thread_id.as_deref(), Some("2000.000009"));
+    let _ = fake;
 }

@@ -45,12 +45,16 @@ use tokio_util::sync::CancellationToken;
 use tower::Layer;
 
 mod approval;
+mod cron_api;
+mod dashboard;
 mod idempotency;
 mod messages;
 pub mod platform;
 mod responses;
 mod review;
+mod rooms;
 mod runs;
+mod sessions;
 mod tool_progress;
 
 use approval::{ApprovalRegistry, RunGuard, SsePrompt, StreamApprovals};
@@ -98,6 +102,39 @@ enum RequestedSession {
     Named(hermes_contracts::SessionId),
 }
 
+/// Upstream `implicit_api_session`: a deleted derived ID stays retired, so a new conversation
+/// with the same opening moves to the next generation `api-<sha256(id + NUL + generation)>`.
+async fn implicit_session_after_deletes(
+    profile_root: PathBuf,
+    base: hermes_contracts::SessionId,
+) -> hermes_contracts::SessionId {
+    let mut generation = 0u64;
+    loop {
+        let candidate = if generation == 0 {
+            base.to_string()
+        } else {
+            let digest = Sha256::digest(format!("{}\0{generation}", base.as_str()).as_bytes());
+            let hex: String = digest
+                .iter()
+                .take(8)
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            format!("api-{hex}")
+        };
+        let root = profile_root.clone();
+        let id = candidate.clone();
+        let tombstoned = tokio::task::spawn_blocking(move || {
+            hermes_sqlite::session_tombstoned(&root, &id).unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false);
+        if !tombstoned {
+            return candidate.parse().expect("generated session IDs are valid");
+        }
+        generation = generation.saturating_add(1);
+    }
+}
+
 /// Mirror upstream `_derive_chat_session_id`: `api-` plus the first 16 hex digits of
 /// SHA-256 over the system prompt, a newline and the first user message.
 fn derive_chat_session_id(
@@ -129,8 +166,10 @@ struct GatewayState {
     approvals: Arc<ApprovalRegistry>,
     /// Live `/v1/runs` event streams, plus the SQLite-backed keys and statuses.
     runs: Arc<runs::RunRegistry>,
-    /// Per process, in memory, as upstream's `_idem_cache`.
+    /// In-memory `Idempotency-Key` cache for buffered chat completions.
     idempotency: Arc<IdempotencyCache<CompletedTurn>>,
+    /// In-memory `Idempotency-Key` cache for buffered session-chat turns.
+    session_chat_idempotency: Arc<IdempotencyCache<sessions::CompletedSessionChat>>,
     /// Responses API state in the profile's `response_store.db`.
     responses: Arc<SqliteResponseStore>,
     /// Single-flight locks for durable Responses idempotency keys.
@@ -140,6 +179,8 @@ struct GatewayState {
     processes: Arc<hermes_tools::terminal::background::Registry>,
     /// Per-session post-turn background reviewers.
     reviews: Arc<GatewayReviews>,
+    /// Dashboard authentication state, session cookies, WS tickets and bound-host guard.
+    dashboard: Arc<dashboard::DashboardState>,
 }
 
 impl GatewayState {
@@ -174,6 +215,7 @@ impl GatewayState {
                     .map_err(|error| anyhow::anyhow!("open the run store: {error}"))?,
             ),
             idempotency: Arc::new(IdempotencyCache::new()),
+            session_chat_idempotency: Arc::new(IdempotencyCache::new()),
             responses: Arc::new(
                 SqliteResponseStore::open(profile_root.clone())
                     .map_err(|error| anyhow::anyhow!("open the response store: {error}"))?,
@@ -181,6 +223,10 @@ impl GatewayState {
             response_locks: Arc::default(),
             processes: Arc::default(),
             reviews: Arc::default(),
+            dashboard: Arc::new(
+                dashboard::DashboardState::from_environment()
+                    .context("initialize dashboard authentication")?,
+            ),
         })
     }
 }
@@ -220,6 +266,7 @@ where
     let host = hermes_config::credentials::get("API_SERVER_HOST")
         .filter(|host| !host.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_HOST.to_owned());
+    state.dashboard.configure_binding(&host);
     let port = hermes_config::credentials::get("API_SERVER_PORT")
         .and_then(|port| port.parse::<u16>().ok())
         .unwrap_or(DEFAULT_PORT);
@@ -281,10 +328,85 @@ where
 }
 
 fn router(state: GatewayState) -> Router {
-    Router::new()
+    let gateway = Router::new()
         .route("/health", get(health))
         .route("/v1/health", get(health))
         .route("/v1/models", get(models))
+        .route("/v1/capabilities", get(capabilities))
+        .route(
+            "/api/sessions",
+            get(dashboard::compat_sessions_list)
+                .post(sessions::create)
+                .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
+        .route(
+            "/api/sessions/{session_id}",
+            get(dashboard::compat_session_get)
+                .patch(sessions::patch)
+                .delete(sessions::delete)
+                .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
+        .route(
+            "/api/sessions/{session_id}/messages",
+            get(dashboard::compat_session_messages),
+        )
+        .route(
+            "/api/sessions/{session_id}/fork",
+            post(sessions::fork).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
+        .route(
+            "/api/sessions/{session_id}/chat",
+            post(dashboard::compat_session_chat).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
+        .route(
+            "/api/sessions/{session_id}/chat/stream",
+            post(dashboard::compat_session_chat_stream)
+                .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
+        .route(
+            "/api/sessions/{session_id}/model",
+            post(sessions::model_lock).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
+        .route(
+            "/api/jobs",
+            get(cron_api::list)
+                .post(cron_api::create)
+                .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
+        .route(
+            "/api/jobs/{job_id}",
+            get(cron_api::get)
+                .patch(cron_api::update)
+                .delete(cron_api::delete)
+                .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
+        .route("/api/jobs/{job_id}/pause", post(cron_api::pause))
+        .route("/api/jobs/{job_id}/resume", post(cron_api::resume))
+        .route(
+            "/api/jobs/{job_id}/run",
+            post(cron_api::run).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
+        .route(
+            "/api/cron/fire",
+            post(cron_api::fire).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
+        .route(
+            "/v1/room-members/invitations",
+            post(rooms::issue_invitation).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
+        .route("/v1/room-members/capabilities", get(rooms::capabilities))
+        .route(
+            "/v1/room-members/grants/refresh",
+            post(rooms::refresh).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
+        .route(
+            "/v1/room-members/grants/revoke",
+            post(rooms::revoke).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
+        .route(
+            "/v1/room-members/runs/close",
+            post(rooms::run_close).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
         .route(
             "/v1/chat/completions",
             post(chat_completions).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
@@ -320,7 +442,10 @@ fn router(state: GatewayState) -> Router {
             "/v1/responses/{response_id}",
             get(responses::get).delete(responses::delete),
         )
-        .with_state(state)
+        .with_state(state.clone());
+    let dashboard = dashboard::router(state.clone())
+        .layer(middleware::from_fn_with_state(state, dashboard::gate));
+    gateway.merge(dashboard)
 }
 
 /// Resolve the shared-listener `/p/<profile>/` prefix like upstream's profile-prefix
@@ -447,10 +572,13 @@ async fn chat_completions(
     };
     let session_id = match session_id_header(&headers) {
         Ok(Some(session_id)) => RequestedSession::Explicit(session_id),
-        Ok(None) => RequestedSession::Implicit(derive_chat_session_id(
-            turn.system_prompt.as_deref(),
-            &turn.first_user,
-        )),
+        Ok(None) => RequestedSession::Implicit(
+            implicit_session_after_deletes(
+                state.profile_root.clone(),
+                derive_chat_session_id(turn.system_prompt.as_deref(), &turn.first_user),
+            )
+            .await,
+        ),
         Err(message) => {
             return api_error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
         }
@@ -481,6 +609,7 @@ async fn chat_completions(
             Some(stream),
             &turn,
             API_SERVER_PLATFORM,
+            None,
         )
         .await
         {
@@ -517,7 +646,8 @@ async fn chat_completions(
     let compute = async move {
         let _slot = slot;
         let (session_id, answer, usage) =
-            run_gateway_turn(&root, &processes, &reviews, &owned_turn, session_id).await?;
+            run_gateway_turn_with_route(&root, &processes, &reviews, &owned_turn, session_id, None)
+                .await?;
         Ok(CompletedTurn {
             session_id,
             answer,
@@ -1015,6 +1145,18 @@ impl ToolDispatcher for GatewayTools {
     }
 }
 
+/// A request-selected model route threaded into [`prepare_gateway_turn`] for the session
+/// control surface (`/api/sessions/{id}/chat`, model lock). Absent fields fall back to the
+/// profile's configured route.
+#[derive(Clone, Debug, Default)]
+pub(super) struct TurnRoute {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn prepare_gateway_turn(
     profile_root: &Path,
     processes: &hermes_tools::terminal::background::Registry,
@@ -1023,21 +1165,133 @@ async fn prepare_gateway_turn(
     stream: Option<StreamSetup>,
     turn: &ChatTurn,
     platform: &str,
+    turn_route: Option<&TurnRoute>,
 ) -> Result<PreparedGatewayTurn> {
     let streaming = stream.is_some();
-    let config = ModelConfig::parse(&profiles::read_config(profile_root)?)
-        .context("read selected profile model settings")?;
+    let config_source = profiles::read_config(profile_root)?;
+    let config =
+        ModelConfig::parse(&config_source).context("read selected profile model settings")?;
     let mut compaction = crate::compaction::policy(&config);
     compaction.archive_root = Some(profile_root.to_path_buf());
-    let custom = providers::main_route(&config, None, None);
-    let base_url = custom
-        .as_ref()
-        .map(|route| route.base_url.clone())
-        .or_else(|| config.base_url.clone())
-        .context("model.base_url is required for the gateway")?;
-    let model_name = config
+    let mut custom = providers::main_route(&config, None, None);
+    let mut selected_model = config
         .model
         .clone()
+        .or_else(|| custom.as_ref().and_then(|route| route.model.clone()));
+    let mut selected_base_url = custom
+        .as_ref()
+        .map(|route| route.base_url.clone())
+        .or_else(|| config.base_url.clone());
+    if let Some(override_route) = turn_route {
+        if let Some(model) = override_route
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+        {
+            selected_model = Some(model.to_owned());
+        }
+        let explicit_base_url = override_route
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty());
+        let explicit_key = override_route
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned);
+        let provider = override_route
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|provider| !provider.is_empty());
+        if let Some(provider) = provider {
+            if let Some(entry) = providers::find(&config.custom_providers, provider) {
+                let route =
+                    providers::route(entry, explicit_base_url, explicit_key.clone(), None, None);
+                selected_base_url = Some(route.base_url.clone());
+                custom = Some(route);
+            } else if let Ok(Some(mut route)) =
+                providers::builtin_route_pooled(provider, profile_root)
+            {
+                if let Some(base_url) = explicit_base_url {
+                    route.base_url = base_url.trim_end_matches('/').to_owned();
+                    route.mode = ApiMode::infer_from_url(&route.base_url);
+                }
+                if let Some(key) = explicit_key {
+                    route.key = key;
+                    route.key_source = None;
+                }
+                if let Some(model) = selected_model.clone() {
+                    route.model = Some(model);
+                }
+                selected_base_url = Some(route.base_url.clone());
+                custom = Some(route);
+            } else if let Some(base_url) = explicit_base_url {
+                let key = explicit_key.unwrap_or_default();
+                let mode = ApiMode::infer_from_url(base_url);
+                selected_base_url = Some(base_url.trim_end_matches('/').to_owned());
+                custom = Some(providers::Route {
+                    provider: provider.to_owned(),
+                    base_url: base_url.trim_end_matches('/').to_owned(),
+                    model: selected_model.clone(),
+                    mode,
+                    key,
+                    key_source: None,
+                    headers: Vec::new(),
+                    extra_body: None,
+                    tls: Default::default(),
+                    session_affinity_header: None,
+                    affinity_key: None,
+                    pool_key: provider.to_owned(),
+                });
+            } else {
+                anyhow::bail!("model provider '{provider}' is not configured");
+            }
+        } else if explicit_base_url.is_some() || explicit_key.is_some() {
+            if let Some(route) = custom.as_mut() {
+                if let Some(base_url) = explicit_base_url {
+                    route.base_url = base_url.trim_end_matches('/').to_owned();
+                    route.mode = ApiMode::infer_from_url(&route.base_url);
+                    selected_base_url = Some(route.base_url.clone());
+                }
+                if let Some(key) = explicit_key {
+                    route.key = key;
+                    route.key_source = None;
+                }
+            } else if let Some(base_url) = explicit_base_url {
+                let key = explicit_key.unwrap_or_default();
+                let mode = ApiMode::infer_from_url(base_url);
+                selected_base_url = Some(base_url.trim_end_matches('/').to_owned());
+                custom = Some(providers::Route {
+                    provider: override_route
+                        .provider
+                        .clone()
+                        .unwrap_or_else(|| "custom".to_owned()),
+                    base_url: base_url.trim_end_matches('/').to_owned(),
+                    model: selected_model.clone(),
+                    mode,
+                    key,
+                    key_source: None,
+                    headers: Vec::new(),
+                    extra_body: None,
+                    tls: Default::default(),
+                    session_affinity_header: None,
+                    affinity_key: None,
+                    pool_key: "custom".to_owned(),
+                });
+            }
+        }
+    }
+    let base_url = selected_base_url
+        .clone()
+        .or_else(|| custom.as_ref().map(|route| route.base_url.clone()))
+        .or_else(|| config.base_url.clone())
+        .context("model.base_url is required for the gateway")?;
+    let model_name = selected_model
+        .or_else(|| config.model.clone())
         .or_else(|| custom.as_ref().and_then(|route| route.model.clone()))
         .context("model.default is required for the gateway")?;
     let served_model = model_name.clone();
@@ -1289,12 +1543,13 @@ fn layer_system_prompt(persona: Option<String>, ephemeral: Option<&str>) -> Opti
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-async fn run_gateway_turn(
+async fn run_gateway_turn_with_route(
     profile_root: &Path,
     processes: &hermes_tools::terminal::background::Registry,
     reviews: &GatewayReviews,
     turn: &ChatTurn,
     requested_session: RequestedSession,
+    turn_route: Option<&TurnRoute>,
 ) -> Result<(String, String, TokenUsage)> {
     let mut prepared = prepare_gateway_turn(
         profile_root,
@@ -1304,6 +1559,7 @@ async fn run_gateway_turn(
         None,
         turn,
         API_SERVER_PLATFORM,
+        turn_route,
     )
     .await?;
     let (sender, mut receiver) = mpsc::channel(16);
@@ -1374,6 +1630,7 @@ impl crate::router::TurnRunner for AgentTurnRunner {
             None,
             &turn,
             request.platform.as_str(),
+            None,
         )
         .await?;
         // A turn this session's previous message started may have been interrupted mid-batch.
@@ -1716,6 +1973,90 @@ async fn models(State(state): State<GatewayState>, headers: HeaderMap) -> Respon
     .into_response()
 }
 
+/// `GET /v1/capabilities` — the stable, machine-readable API surface for external UIs.
+async fn capabilities(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state.api_key) {
+        return auth_error();
+    }
+    let features = json!({
+        "chat_completions": true,
+        "chat_completions_streaming": true,
+        "responses_api": true,
+        "responses_streaming": true,
+        "run_submission": true,
+        "runs_idempotency": {
+            "supported": true,
+            "durable": state.runs.is_durable(),
+            "retention_seconds": hermes_sqlite::RETENTION_SECONDS,
+        },
+        "run_status": true,
+        "run_events_sse": true,
+        "run_stop": true,
+        "run_steer": true,
+        "run_approval_response": true,
+        "tool_progress_events": true,
+        "approval_events": true,
+        "session_resources": true,
+        "model_options": true,
+        "session_chat": true,
+        "session_chat_streaming": true,
+        "session_fork": true,
+        "session_model_lock": true,
+        "reasoning_streaming": true,
+        "admin_config_rw": false,
+        "jobs_admin": false,
+        "memory_write_api": false,
+        "skills_api": true,
+        "audio_api": false,
+        "realtime_voice": false,
+        "session_continuity_header": "X-Hermes-Session-Id",
+        "session_key_header": "X-Hermes-Session-Key",
+        "run_unknown_resolution": false,
+        "cors": false,
+    });
+    let endpoints = json!({
+        "health": {"method": "GET", "path": "/health"},
+        "health_detailed": {"method": "GET", "path": "/health/detailed"},
+        "models": {"method": "GET", "path": "/v1/models"},
+        "model_options": {"method": "GET", "path": "/api/model/options"},
+        "chat_completions": {"method": "POST", "path": "/v1/chat/completions"},
+        "responses": {"method": "POST", "path": "/v1/responses"},
+        "runs": {"method": "POST", "path": "/v1/runs"},
+        "run_status": {"method": "GET", "path": "/v1/runs/{run_id}"},
+        "run_events": {"method": "GET", "path": "/v1/runs/{run_id}/events"},
+        "run_approval": {"method": "POST", "path": "/v1/runs/{run_id}/approval"},
+        "run_steer": {"method": "POST", "path": "/v1/runs/{run_id}/steer"},
+        "run_stop": {"method": "POST", "path": "/v1/runs/{run_id}/stop"},
+        "skills": {"method": "GET", "path": "/v1/skills"},
+        "toolsets": {"method": "GET", "path": "/v1/toolsets"},
+        "sessions": {"method": "GET", "path": "/api/sessions"},
+        "session_create": {"method": "POST", "path": "/api/sessions"},
+        "session": {"method": "GET", "path": "/api/sessions/{session_id}"},
+        "session_update": {"method": "PATCH", "path": "/api/sessions/{session_id}"},
+        "session_delete": {"method": "DELETE", "path": "/api/sessions/{session_id}"},
+        "session_messages": {"method": "GET", "path": "/api/sessions/{session_id}/messages"},
+        "session_fork": {"method": "POST", "path": "/api/sessions/{session_id}/fork"},
+        "session_chat": {"method": "POST", "path": "/api/sessions/{session_id}/chat"},
+        "session_chat_stream": {"method": "POST", "path": "/api/sessions/{session_id}/chat/stream"},
+        "session_model_lock": {"method": "POST", "path": "/api/sessions/{session_id}/model"},
+    });
+    Json(json!({
+        "object": "hermes.api_server.capabilities",
+        "platform": "hermes-agent",
+        "model": state.model_name.as_ref(),
+        "auth": {"type": "bearer", "required": true},
+        "runtime": {
+            "mode": "server_agent",
+            "tool_execution": "server",
+            "split_runtime": false,
+            "description": "The API server creates a server-side Hermes AIAgent; tools execute on the API-server host unless a future explicit split-runtime mode is enabled.",
+        },
+        "features": features,
+        "endpoints": endpoints,
+    }))
+    .into_response()
+}
+
 fn authorized(headers: &HeaderMap, expected: &str) -> bool {
     let Some(header) = headers
         .get(header::AUTHORIZATION)
@@ -1789,6 +2130,9 @@ pub(crate) async fn shutdown_signal() {
     }
     let _ = tokio::signal::ctrl_c().await;
 }
+
+#[cfg(test)]
+mod surface_tests;
 
 #[cfg(test)]
 mod tests {

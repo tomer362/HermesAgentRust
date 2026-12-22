@@ -62,6 +62,7 @@ pub struct DelegationHost {
     parent_api_key: Option<String>,
     fixture: Option<FixtureDelegation>,
     compaction: Option<CompactionPolicy>,
+    setup_lock: tokio::sync::Mutex<()>,
 }
 
 impl DelegationHost {
@@ -80,6 +81,7 @@ impl DelegationHost {
             parent_api_key: options.parent_api_key,
             fixture: options.fixture,
             compaction: options.compaction,
+            setup_lock: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -249,23 +251,30 @@ impl SubagentHost for DelegationHost {
             )
             .map_err(|error| -> AdapterError { std::io::Error::other(error).into() })?
         };
-        hermes_sqlite::pin_system_prompt(
-            self.profile.clone(),
-            child_session_id.clone(),
-            request.system_prompt.clone(),
-        )
-        .await?;
-        let session =
-            SqliteSession::open(self.profile.clone(), child_session_id.clone(), false).await?;
-        hermes_sqlite::set_delegation_lineage(
-            self.profile.clone(),
-            child_session_id.clone(),
-            request.parent_session_id.as_deref().unwrap_or(""),
-            &request.subagent_id,
-            Some(&resolved.model),
-            resolved.provider.as_deref(),
-        )
-        .await?;
+        // Parallel children write the same profile SQLite store during setup. Serialize
+        // their short schema/session initialization transactions so Windows SQLite locking
+        // cannot turn a burst of concurrent child spawns into a setup failure.
+        let session = {
+            let _setup = self.setup_lock.lock().await;
+            hermes_sqlite::pin_system_prompt(
+                self.profile.clone(),
+                child_session_id.clone(),
+                request.system_prompt.clone(),
+            )
+            .await?;
+            let session =
+                SqliteSession::open(self.profile.clone(), child_session_id.clone(), false).await?;
+            hermes_sqlite::set_delegation_lineage(
+                self.profile.clone(),
+                child_session_id.clone(),
+                request.parent_session_id.as_deref().unwrap_or(""),
+                &request.subagent_id,
+                Some(&resolved.model),
+                resolved.provider.as_deref(),
+            )
+            .await?;
+            session
+        };
 
         let child_host = std::sync::Arc::new(DelegationHost::new(DelegationHostOptions {
             profile: self.profile.clone(),

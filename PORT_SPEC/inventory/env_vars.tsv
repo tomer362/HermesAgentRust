@@ -9,7 +9,7 @@ env:AA_API_KEY	env_var	scripts/aa_quality_sync.py	none
 env:AI_AGENT	env_var	gateway/run.py (+1 more)	none		
 env:AI_GATEWAY_API_KEY	env_var	hermes_cli/model_setup_flows.py	none		
 env:ALPHA_VANTAGE_KEY	env_var	optional-skills/finance/stocks/scripts/stocks_client.py	none		
-env:ANTHROPIC_API_KEY	env_var	optional-skills/security/godmode/scripts/auto_jailbreak.py	partial	crates/cli/src/auxiliary.rs	aux client credential lookup only (cli/src/auxiliary.rs); no pool/fallback chain
+env:ANTHROPIC_API_KEY	env_var	optional-skills/security/godmode/scripts/auto_jailbreak.py	partial	crates/providers/src/auxiliary.rs; crates/providers/src/pool.rs	main route/auxiliary credential lookup and pool resolution; official-host scoping; tests provider.rs, auth_pool.rs
 env:ANTHROPIC_TOKEN	env_var	hermes_cli/auth.py:211 (+ agent/anthropic_credentials.py:886)	partial	crates/providers/src/model/anthropic.rs; crates/providers/src/registry.rs	OAuth/setup token: ambient key for the official Anthropic endpoint (resolve_anthropic_token order, before ANTHROPIC_API_KEY) and a builtin route credential; sent as Bearer + claude-code/oauth betas (model/anthropic.rs); Claude Code credentials file/keychain read as the last fallback (oauth/anthropic.rs, honours auth.adopt_external_logins)
 env:API_BASE_URL	env_var	optional-skills/mcp/fastmcp/templates/api_wrapper.py	none		
 env:API_SERVER_CORS_ORIGINS	env_var	gateway/config_env.py (+1 more)	none		
@@ -78,9 +78,9 @@ env:DBUS_SESSION_BUS_ADDRESS	env_var	hermes_cli/gateway.py	none
 env:DEEPINFRA_API_KEY	env_var	.env.example	none		
 env:DEEPINFRA_IMAGE_MODEL	env_var	plugins/image_gen/deepinfra/__init__.py	none		
 env:DETAIL	env_var	scripts/ci/skills_index_watchdog_issue.py	none		
-env:DISCORD_ALLOWED_ROLES	env_var	.env.example	none		
-env:DISCORD_ALLOWED_USERS	env_var	.env.example (+2 more)	none		
-env:DISCORD_BOT_TOKEN	env_var	.env.example (+2 more)	none		
+env:DISCORD_ALLOWED_ROLES	env_var	.env.example	partial	crates/gateway/src/discord.rs; crates/gateway/src/authz.rs	role allowlist parsed into authorize helpers; tests discord/tests.rs; live interaction authorization binding partial
+env:DISCORD_ALLOWED_USERS	env_var	.env.example (+2 more)	partial	crates/gateway/src/discord.rs; crates/gateway/src/authz.rs	DM/guild allowlist plus roles/channel/mention gates; tests discord/tests.rs; username-to-ID resolution and home-channel delivery open
+env:DISCORD_BOT_TOKEN	env_var	.env.example (+2 more)	partial	crates/gateway/src/discord.rs	Discord adapter token from platforms.discord.token or env (hardened profile .env resolution); tests crates/gateway/src/discord/tests.rs, cli/tests/gateway_telegram.rs pattern for gateway serve
 env:DISCORD_HOME_CHANNEL	env_var	.env.example	none		
 env:DISPLAY	env_var	hermes_cli/auth_device_flow.py (+5 more)	none		
 env:EDITOR	env_var	hermes_cli/cli_commands_mixin.py (+3 more)	none		
@@ -100,12 +100,12 @@ env:EMAIL_SMTP_PORT	env_var	.env.example	none
 env:EVENT_NAME	env_var	scripts/ci/classify_changes.py	none		
 env:EVM_RPC_URL	env_var	optional-skills/blockchain/evm/scripts/evm_client.py	none		
 env:EVOLVER_MODEL	env_var	optional-skills/research/darwinian-evolver/scripts/parrot_openrouter.py (+1 more)	none		
-env:EXA_API_KEY	env_var	.env.example	partial	crates/cli/src/web.rs	web backend key (config/src/web.rs, cli/src/web.rs)
+env:EXA_API_KEY	env_var	.env.example	partial	crates/tools/src/web/backends.rs; crates/config/src/web.rs	Exa keyed search/extract backend; keyless Exa route also ported; tests web/backend_tests.rs
 env:FAL_IMAGE_MODEL	env_var	tools/image_generation_tool.py	none		
 env:FAL_KEY	env_var	.env.example	none		
 env:FAL_VIDEO_MODEL	env_var	plugins/video_gen/fal/__init__.py	none		
 env:FFMPEG_PATH	env_var	plugins/platforms/discord/ffmpeg_utils.py	none		
-env:FIRECRAWL_API_KEY	env_var	.env.example	partial	crates/cli/src/web.rs	web backend key; no firecrawl crawl/browser features
+env:FIRECRAWL_API_KEY	env_var	.env.example	partial	crates/tools/src/web/backends.rs; crates/config/src/web.rs	Firecrawl search/extract and managed gateway key; no firecrawl browser/crawl features; tests web/backend_tests.rs, web/tests.rs
 env:FIRECRAWL_BROWSER_TTL	env_var	plugins/browser/firecrawl/provider.py	none		
 env:FIREWORKS_API_KEY	env_var	.env.example	none		
 env:GATEWAY_ALLOW_ALL_USERS	env_var	.env.example (+2 more)	none		
@@ -165,7 +165,7 @@ env:HERMES_ACCEPT_HOOKS	env_var	hermes_cli/main.py	none
 env:HERMES_ACTION_ID	env_var	hermes_cli/update_cmd_maint.py (+1 more)	none		
 env:HERMES_AGENT	env_var	gateway/run.py (+1 more)	none		
 env:HERMES_AGENT_TIMEOUT	env_var	tui_gateway/hosted_room_service.py	none		
-env:HERMES_ALLOW_PRIVATE_URLS	env_var	utils/url_safety.py	partial	crates/cli/src/web.rs	web SSRF policy override (web/safety.rs); not applied to browser tools (none exist)
+env:HERMES_ALLOW_PRIVATE_URLS	env_var	utils/url_safety.py	partial	crates/tools/src/web/safety.rs; crates/config/src/web.rs	web SSRF policy override (explicit-false precedence); applied to web tools, not browser (none)
 env:HERMES_ALLOW_ROOT_GATEWAY	env_var	hermes_cli/gateway.py	none		
 env:HERMES_API_CALL_STALE_TIMEOUT	env_var	run_agent.py	none		
 env:HERMES_ARCHIVE_TAG	env_var	scripts/bundles/release_artifacts.py (+1 more)	none		
@@ -188,7 +188,7 @@ env:HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH	env_var	plugins/dashboard_auth/bas
 env:HERMES_DASHBOARD_DRAIN_SECRET	env_var	plugins/dashboard_auth/drain/__init__.py	none		
 env:HERMES_DASHBOARD_PORTAL_URL	env_var	hermes_cli/dashboard_register.py (+1 more)	none		
 env:HERMES_DASHBOARD_PUBLIC_URL	env_var	hermes_cli/dashboard_auth/prefix.py	none		
-env:HERMES_DASHBOARD_SESSION_TOKEN	env_var	hermes_cli/process_identity.py (+3 more)	none		
+env:HERMES_DASHBOARD_SESSION_TOKEN	env_var	hermes_cli/process_identity.py (+3 more)	partial	crates/gateway/src/api_server/dashboard/mod.rs	dashboard deployment token (literal or file:<path>, or freshly minted); bearer/header/cookie auth + CSRF/host guards; tests crates/cli/tests/gateway_dashboard.rs; OAuth/OIDC and ws endpoint open
 env:HERMES_DASHBOARD_WS_HOST	env_var	hermes_cli/web_server_chat.py	none		
 env:HERMES_DATA_DIR_SUFFIX	env_var	hermes_constants.py	none		
 env:HERMES_DEFER_AGENT_STARTUP	env_var	hermes_cli/cli_info_mixin.py (+4 more)	none		
@@ -233,7 +233,7 @@ env:HERMES_GATEWAY_PLATFORM_CONNECT_TIMEOUT	env_var	gateway/run.py (+1 more)	non
 env:HERMES_GATEWAY_SESSION	env_var	agent/managed_worker.py	none		
 env:HERMES_GATEWAY_START_WINDOW_S	env_var	hermes_cli/gateway.py	none		
 env:HERMES_GWS_BIN	env_var	skills/productivity/google-workspace/scripts/google_api.py	none		
-env:HERMES_HOME	env_var	gateway/hosted_room_peer.py (+45 more)	partial	crates/cli/src/credentials.rs	profile/credential root (config/src/credentials.rs); profile layering partial
+env:HERMES_HOME	env_var	gateway/hosted_room_peer.py (+45 more)	partial	crates/config/src/credentials.rs; crates/config/src/managed.rs	profile/credential root and managed dir resolution; launch-only env key; profile layering and managed overlay implemented (#221/#224); config profile migration open
 env:HERMES_HOME_MODE	env_var	hermes_constants.py	none		
 env:HERMES_HOSTING	env_var	hermes_cli/observability/shared_metrics_install.py (+1 more)	none		
 env:HERMES_HUMAN_DELAY_MAX_MS	env_var	.env.example	none		
@@ -263,7 +263,7 @@ env:HERMES_LANGUAGE	env_var	agent/i18n.py	none
 env:HERMES_LOCAL_STT_COMMAND	env_var	hermes_cli/nous_subscription.py	none		
 env:HERMES_MACHINE_ID	env_var	cron/jobs.py	none		
 env:HERMES_MANAGED	env_var	hermes_constants.py	none		
-env:HERMES_MANAGED_DIR	env_var	hermes_cli/doctor_config.py (+1 more)	partial	crates/cli/src/credentials.rs	read in credentials.rs only; no managed-install behavior
+env:HERMES_MANAGED_DIR	env_var	hermes_cli/doctor_config.py (+1 more)	partial	crates/config/src/managed.rs; crates/config/src/credentials.rs	administrator-managed config.yaml/.env overlay pins and read-only enforcement; tests config_cli managed_scope_*; managed-install CLI/flows open
 env:HERMES_MATRIX_TEXT_BATCH_DELAY_SECONDS	env_var	plugins/platforms/matrix/adapter.py	none		
 env:HERMES_MATRIX_TEXT_BATCH_SPLIT_DELAY_SECONDS	env_var	plugins/platforms/matrix/adapter.py	none		
 env:HERMES_MAX_ITERATIONS	env_var	gateway/run.py (+2 more)	none		
@@ -306,7 +306,7 @@ env:HERMES_QWEN_BASE_URL	env_var	.env.example (+1 more)	none
 env:HERMES_REDACT_SECRETS	env_var	agent/redact.py (+6 more)	none		
 env:HERMES_RESTART_DRAIN_TIMEOUT	env_var	hermes_cli/gateway.py	none		
 env:HERMES_REVISION	env_var	hermes_cli/source_check.py	none		
-env:HERMES_ROOM_LINK_URL	env_var	gateway/hosted_room_peer.py	none		
+env:HERMES_ROOM_LINK_URL	env_var	gateway/hosted_room_peer.py	partial	crates/gateway/src/api_server/rooms.rs	room-link endpoint mapping override used by room-member grant routes; tests surface_tests room_dispatch/grants
 env:HERMES_RUNTIME_DIR	env_var	pm/environments.py (+2 more)	none		
 env:HERMES_S6_SUPERVISED_CHILD	env_var	gateway/dependency_generation_exit.py (+2 more)	none		
 env:HERMES_SAFE_MODE	env_var	hermes_cli/main.py	none		
@@ -346,7 +346,7 @@ env:HERMES_TUI_CHECKPOINTS	env_var	tui_gateway/checkpoints.py	none
 env:HERMES_TUI_DIR	env_var	hermes_cli/main_tui_launch.py (+1 more)	none		
 env:HERMES_TUI_FORCE_BUILD	env_var	hermes_cli/main_tui_launch.py	none		
 env:HERMES_TUI_GATEWAY_NO_FLUSH	env_var	tui_gateway/transport.py	none		
-env:HERMES_TUI_GATEWAY_URL	env_var	cron/scheduler_gateway_gate.py (+8 more)	none		
+env:HERMES_TUI_GATEWAY_URL	env_var	cron/scheduler_gateway_gate.py (+8 more)	partial	crates/tui/src/main.rs; crates/tui/src/transport.rs	Ratatui TUI default WebSocket endpoint; tests crates/tui/tests/{app_tests,loopback}.rs; no launcher owner/respawn
 env:HERMES_TUI_MAX_TURNS	env_var	tui_gateway/agent_callbacks.py	none		
 env:HERMES_TUI_NO_EARLY_DISABLE	env_var	hermes_cli/main.py	none		
 env:HERMES_TUI_PASS_SESSION_ID	env_var	tui_gateway/agent_factory.py	none		
@@ -366,7 +366,7 @@ env:HERMES_VOICE_DEBUG	env_var	hermes_cli/voice.py (+1 more)	none
 env:HERMES_VOICE_TTS	env_var	tui_gateway/methods_voice.py	none		
 env:HERMES_WEB_DIST	env_var	hermes_cli/main.py (+2 more)	none		
 env:HERMES_WRITE_SAFE_ROOT	env_var	agent/file_safety.py	none		
-env:HERMES_XAI_BASE_URL	env_var	hermes_cli/auth_xai.py (+1 more)	none		
+env:HERMES_XAI_BASE_URL	env_var	hermes_cli/auth_xai.py (+1 more)	partial	crates/tools/src/web/managed.rs; crates/providers/src/auxiliary.rs	xAI web search/aux endpoint override; falls back to XAI_BASE_URL; tests web/backend_tests.rs
 env:HERMES_YOLO_MODE	env_var	approval/gate.py (+3 more)	partial	crates/cli/src/write_file.rs	write_file approval bypass (write_file.rs); other consumers per parity.md only
 env:HF_BASE_URL	env_var	.env.example	none		
 env:HF_TOKEN	env_var	.env.example (+1 more)	none		
@@ -437,8 +437,8 @@ env:OAUTHLIB_RELAX_TOKEN_SCOPE	env_var	plugins/platforms/google_chat/oauth.py (+
 env:OLLAMA_API_KEY	env_var	.env.example	none		
 env:OLLAMA_BASE_URL	env_var	.env.example	none		
 env:OMO_AST_GREP_SG_PATH	env_var	optional-skills/software-development/ast-grep/scripts/ast_grep_helper.py	none		
-env:OPENAI_API_KEY	env_var	hermes_cli/cli_init_mixin.py (+3 more)	partial	crates/cli/src/auxiliary.rs	aux client credential lookup only; no pools
-env:OPENAI_BASE_URL	env_var	agent/auxiliary_client.py (+7 more)	partial	crates/cli/src/auxiliary.rs	aux client base URL only
+env:OPENAI_API_KEY	env_var	hermes_cli/cli_init_mixin.py (+3 more)	partial	crates/providers/src/auxiliary.rs; crates/providers/src/pool.rs	auxiliary/credential lookup with official-host scoping and pools; tests provider.rs, auth_pool.rs, profile_env.rs
+env:OPENAI_BASE_URL	env_var	agent/auxiliary_client.py (+7 more)	partial	crates/providers/src/auxiliary.rs	auxiliary base URL fallback through profile .env then process env; tests auxiliary/compaction tests
 env:OPENCODE_GO_API_KEY	env_var	.env.example	none		
 env:OPENCODE_GO_BASE_URL	env_var	.env.example	none		
 env:OPENCODE_ZEN_API_KEY	env_var	.env.example	none		
@@ -450,7 +450,7 @@ env:OP_SERVICE_ACCOUNT_TOKEN	env_var	hermes_cli/env_loader.py	none
 env:OSC7577_TOKEN	env_var	hermes_cli/terminal_notify.py	none		
 env:OSV_CHECK_CACHE_TTL	env_var	tools/mcp/osv_check.py	none		
 env:OSV_ENDPOINT	env_var	tools/mcp/osv_check.py	none		
-env:PARALLEL_API_KEY	env_var	.env.example	partial	crates/cli/src/web.rs	web backend key
+env:PARALLEL_API_KEY	env_var	.env.example	partial	crates/tools/src/web/backends.rs; crates/config/src/web.rs	Parallel keyed search/extract plus keyless fallback; tests web/backend_tests.rs
 env:PATH	env_var	browser/lightpanda.py (+17 more)	none		incidental OS read (lint.rs tool lookup); was name-matched only
 env:PATHEXT	env_var	hermes_cli/kanban_db_dispatch.py (+2 more)	none		
 env:PDD_AGE_IDENTITY	env_var	optional-skills/security/unbroker/scripts/paths.py	none		
@@ -504,9 +504,9 @@ env:SIGNAL_ACCOUNT	env_var	plugins/platforms/signal/setup.py	none
 env:SIGNAL_ALLOWED_USERS	env_var	plugins/platforms/signal/setup.py	none		
 env:SIGNAL_GROUP_ALLOWED_USERS	env_var	plugins/platforms/signal/setup.py	none		
 env:SIGNAL_HTTP_URL	env_var	plugins/platforms/signal/setup.py	none		
-env:SLACK_ALLOWED_USERS	env_var	.env.example	none		
-env:SLACK_APP_TOKEN	env_var	.env.example	none		
-env:SLACK_BOT_TOKEN	env_var	.env.example (+1 more)	none		
+env:SLACK_ALLOWED_USERS	env_var	.env.example	partial	crates/gateway/src/slack.rs; crates/gateway/src/authz.rs	Slack DM/guild allowlist and pairing suppression; tests slack/tests.rs; username resolution/home-channel delivery open
+env:SLACK_APP_TOKEN	env_var	.env.example	partial	crates/gateway/src/slack.rs	Socket Mode app token (config or env) pairing with bot token; tests slack/tests.rs; app-token lock open
+env:SLACK_BOT_TOKEN	env_var	.env.example (+1 more)	partial	crates/gateway/src/slack.rs	Slack Web API/Socket Mode bot token (config or env); tests slack/tests.rs; multi-workspace/proxy open
 env:SLACK_HOME_CHANNEL	env_var	plugins/platforms/slack/gateway_env.py	none		
 env:SLACK_HOME_CHANNEL_NAME	env_var	plugins/platforms/slack/gateway_env.py	none		
 env:SLACK_HOME_CHANNEL_THREAD_ID	env_var	plugins/platforms/slack/gateway_env.py	none		
@@ -534,8 +534,8 @@ env:TEAMS_HOME_CHANNEL	env_var	.env.example	none
 env:TEAMS_HOME_CHANNEL_NAME	env_var	.env.example	none		
 env:TEAMS_PORT	env_var	.env.example	none		
 env:TEAMS_TENANT_ID	env_var	.env.example	none		
-env:TELEGRAM_ALLOWED_USERS	env_var	.env.example (+1 more)	none		
-env:TELEGRAM_BOT_TOKEN	env_var	.env.example (+1 more)	none		
+env:TELEGRAM_ALLOWED_USERS	env_var	.env.example (+1 more)	partial	crates/gateway/src/telegram.rs; crates/gateway/src/authz.rs	Telegram DM/group allowlists and pairing suppression; tests gateway_telegram.rs, authz tests
+env:TELEGRAM_BOT_TOKEN	env_var	.env.example (+1 more)	partial	crates/gateway/src/telegram.rs	Telegram token from config or env; loopback Bot API tests crates/cli/tests/gateway_telegram.rs
 env:TELEGRAM_CRON_THREAD_ID	env_var	.env.example	none		
 env:TELEGRAM_FALLBACK_IPS	env_var	plugins/platforms/telegram/gateway_env.py	none		
 env:TELEGRAM_HOME_CHANNEL	env_var	.env.example	none		
@@ -573,9 +573,9 @@ env:TOKENHUB_API_KEY	env_var	.env.example	none
 env:TOKENHUB_BASE_URL	env_var	.env.example	none		
 env:TOKENPLAN_API_KEY	env_var	.env.example	none		
 env:TOKENPLAN_BASE_URL	env_var	.env.example	none		
-env:TOOL_GATEWAY_DOMAIN	env_var	tools/managed_tool_gateway.py	none		
-env:TOOL_GATEWAY_SCHEME	env_var	tools/managed_tool_gateway.py	none		
-env:TOOL_GATEWAY_USER_TOKEN	env_var	tools/managed_tool_gateway.py	none		
+env:TOOL_GATEWAY_DOMAIN	env_var	tools/managed_tool_gateway.py	partial	crates/tools/src/web/managed.rs	Nous Tool Gateway domain for managed web providers; tests web/backend_tests.rs managed_nous_*
+env:TOOL_GATEWAY_SCHEME	env_var	tools/managed_tool_gateway.py	partial	crates/tools/src/web/managed.rs	Nous Tool Gateway scheme override; tests web/backend_tests.rs managed_nous_*
+env:TOOL_GATEWAY_USER_TOKEN	env_var	tools/managed_tool_gateway.py	partial	crates/tools/src/web/managed.rs	explicit Nous Tool Gateway bearer token; falls back to auth.json nous/guest connector token; tests web/backend_tests.rs managed_nous_*
 env:TWILIO_AUTH_TOKEN	env_var	plugins/platforms/sms/gateway_env.py	none		
 env:UPSTAGE_API_KEY	env_var	.env.example	none		
 env:UPSTAGE_BASE_URL	env_var	.env.example	none		
@@ -610,8 +610,8 @@ env:WHATSAPP_CLOUD_VERIFY_TOKEN	env_var	plugins/platforms/whatsapp_cloud/setup_w
 env:WHATSAPP_ENABLED	env_var	.env.example (+3 more)	none		
 env:WHATSAPP_HOME_CHANNEL	env_var	hermes_cli/main_platform_setup.py	none		
 env:WHATSAPP_MODE	env_var	hermes_cli/main_platform_setup.py	none		
-env:XAI_API_KEY	env_var	hermes_cli/setup_tts.py (+5 more)	none		
-env:XAI_BASE_URL	env_var	hermes_cli/auth_xai.py (+1 more)	none		
+env:XAI_API_KEY	env_var	hermes_cli/setup_tts.py (+5 more)	partial	crates/providers/src/profiles/xai.rs; crates/tools/src/web/managed.rs	xAI provider key and web search fallback; tests provider_request_quirks/provider catalog and web/backend_tests.rs
+env:XAI_BASE_URL	env_var	hermes_cli/auth_xai.py (+1 more)	partial	crates/providers/src/profiles/xai.rs; crates/tools/src/web/managed.rs	xAI endpoint override for provider route and web search; tests provider catalog/web backend tests
 env:XAI_IMAGE_MODEL	env_var	plugins/image_gen/xai/__init__.py	none		
 env:XAI_STT_BASE_URL	env_var	speech/transcription/cloud.py (+2 more)	none		
 env:XAUTHORITY	env_var	bots/desktop/thumbnail.py	none		

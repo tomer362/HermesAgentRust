@@ -21,8 +21,9 @@ hermes-providers.workspace = true
 hermes-runtime.workspace = true
 hermes-sqlite.workspace = true
 hermes-tools.workspace = true
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
 regex = "1"
+ring = "0.17"
 serde.workspace = true
 serde_json.workspace = true
 saphyr = { version = "0.4.1", default-features = false }

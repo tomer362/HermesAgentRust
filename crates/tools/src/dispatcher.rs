@@ -95,6 +95,7 @@ pub enum Tool {
     SkillManage(Arc<SkillManage>),
     DelegateTask(Arc<DelegateTask>),
     Mcp(Arc<crate::mcp::McpTool>),
+    Plugin(Arc<crate::plugins::PluginTool>),
 }
 
 impl Tool {
@@ -121,6 +122,7 @@ impl Tool {
             Self::SkillManage(_) => skill_manage::TOOL,
             Self::DelegateTask(_) => crate::delegate_task::TOOL,
             Self::Mcp(tool) => tool.name(),
+            Self::Plugin(tool) => tool.name(),
         }
     }
 
@@ -156,6 +158,7 @@ impl Tool {
             Self::WriteFile { .. } => write_file::definition(),
             Self::Patch { .. } => patch::definition(),
             Self::Mcp(tool) => tool.schema(),
+            Self::Plugin(tool) => tool.schema(),
         };
         Ok(json!({"type": "function", "function": function}))
     }
@@ -386,6 +389,31 @@ impl Tools {
         self.with_mcp_tools(toolset.into_tools())
     }
 
+    /// Attach plugin tools registered by [`crate::plugins::PluginHost`]. Colliding names are
+    /// skipped unless the hosted registration was explicitly granted override authority by the
+    /// plugin host's capability/allowlist policy; in that case the built-in slot is replaced in
+    /// place so description and schema stay stable.
+    pub fn with_plugin_tools(
+        mut self,
+        tools: impl IntoIterator<Item = crate::plugins::PluginTool>,
+    ) -> Self {
+        for tool in tools {
+            let name = tool.name().to_owned();
+            if let Some(existing) = self
+                .tools
+                .iter()
+                .position(|candidate| candidate.name() == name)
+            {
+                if tool.overrides_builtin() {
+                    self.tools[existing] = Tool::Plugin(Arc::new(tool));
+                }
+                continue;
+            }
+            self.tools.push(Tool::Plugin(Arc::new(tool)));
+        }
+        self
+    }
+
     /// Let the terminal guard honor the interactive session's `/yolo` flag.
     pub fn use_session_yolo(&mut self, flag: Arc<std::sync::atomic::AtomicBool>) {
         for tool in &mut self.tools {
@@ -470,6 +498,11 @@ impl Tools {
                     ),
                 )
             }
+            (Tool::Plugin(tool), _) if tool.requires_approval() => (
+                "plugin",
+                format!("Run plugin tool {} from {}", tool.name(), tool.plugin_key()),
+                format!("tool:{}:{}", tool.plugin_key(), tool.name()),
+            ),
             _ => return None,
         };
         Some(ExternalRequest {
@@ -844,6 +877,9 @@ impl ToolDispatcher for Tools {
             // MCP calls can have side effects; always ask the approval layer (which grants
             // trust: full servers immediately and blocks untrusted write tools).
             Tool::Mcp(_) => return Ok(ToolPreparation::Ready(ToolEffect::External)),
+            Tool::Plugin(tool) => {
+                return Ok(ToolPreparation::Ready(tool.effect().runtime_effect()));
+            }
         };
         if let Err(error) = path_result {
             return Ok(ToolPreparation::Blocked(error.to_string()));
@@ -877,6 +913,15 @@ impl ToolDispatcher for Tools {
                 if tool.requires_approval() {
                     // Upstream prompts for write-capable tools on `trust: untrusted`
                     // servers; the MCP trust prompt surface is not ported yet, so fail closed.
+                    ApprovalDecision::Unavailable
+                } else {
+                    ApprovalDecision::Approved
+                }
+            }
+            Some(Tool::Plugin(tool)) => {
+                if tool.requires_approval() {
+                    // Approval-required plugin tools fail closed until a trusted prompt
+                    // surface for them is ported.
                     ApprovalDecision::Unavailable
                 } else {
                     ApprovalDecision::Approved
@@ -981,6 +1026,7 @@ impl Tools {
                 Ok(task.invoke(&call.arguments, cancel).await)
             }
             Some(Tool::Mcp(tool)) => Ok(tool.call_for_model(&call.arguments).await),
+            Some(Tool::Plugin(tool)) => Ok(tool.call_for_model(&call.arguments).await),
             None => Err(io::Error::other("cannot dispatch an unavailable tool").into()),
         }
     }

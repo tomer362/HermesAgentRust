@@ -295,6 +295,29 @@ pub(crate) fn read_profile_skills(
     Ok(result)
 }
 
+/// Dashboard catalog rows for every profile-local skill, including disabled ones.
+/// Mirrors the shape the upstream `GET /api/skills` route emits for locally installed skills.
+pub fn catalog_for_dashboard(profile_root: &Path) -> Result<Vec<serde_json::Value>> {
+    let config = crate::profile_config::read_config(profile_root)?;
+    let disabled = disabled_skill_names(&config, selected_platform().as_deref());
+    let skills = read_profile_skills(profile_root, "all", false, &disabled)?;
+    Ok(skills
+        .into_iter()
+        .map(|skill| {
+            serde_json::json!({
+                "name": skill.name,
+                "description": skill.description,
+                "category": skill.category,
+                "path": skill.path,
+                "enabled": skill.enabled,
+                "locked": false,
+                "usage": 0,
+                "provenance": "agent",
+            })
+        })
+        .collect())
+}
+
 fn scan_directory(
     directory: &Dir,
     relative: &Path,

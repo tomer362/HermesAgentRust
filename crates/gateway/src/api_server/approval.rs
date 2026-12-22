@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 
-use super::{GatewayState, auth_error, authorized};
+use super::GatewayState;
 
 /// Finished runs kept so a late answer reports `approval_not_active`, not a missing run.
 const RETAINED_RUNS: usize = 256;
@@ -329,11 +329,11 @@ pub async fn answer(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !authorized(&headers, &state.api_key) {
-        return auth_error();
-    }
-    let owner = state.idempotency_scope.as_ref();
-    if !state.approvals.owns(&run_id, owner) {
+    let owner = match super::rooms::authorize_run(&state, &headers, Some("approve")) {
+        Ok(owner) => owner,
+        Err(response) => return response,
+    };
+    if !state.approvals.owns(&run_id, &owner) {
         return openai_error(
             StatusCode::NOT_FOUND,
             &format!("Run not found: {run_id}"),
@@ -369,7 +369,7 @@ pub async fn answer(
         || super::messages::coerce_request_bool(body.get("resolve_all"));
     match state.approvals.resolve(
         &run_id,
-        owner,
+        &owner,
         request_id.as_deref(),
         resolve_all,
         prompt_choice,
