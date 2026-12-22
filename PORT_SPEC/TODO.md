@@ -51,10 +51,11 @@ upstream tool, command, route and key with its port status.
     multi-select limits, the `(Recommended)` label, redacted display copy, answered/skipped/
     unanswered result JSON, and a plain-REPL stdin prompt with numbered choices, an `Other`
     free-text path and cancel-on-EOF. Gateway/TUI transports remain open.
-  - [x] Port `session_search` discovery and browse: case-insensitive scan over stored message
-    payloads, hidden-source exclusion, cron demotion, role filtering, newest/oldest ordering
-    and marked snippets. Scroll/read/search-in-session shapes, FTS5 ranking, lineage projection
-    and hydration bookends remain open.
+  - [x] Port `session_search`: FTS5-ranked discovery with adaptive/full hydration and bookends,
+    hidden-source exclusion, cron demotion, role/date/exclude filters, scroll, read,
+    lineage-scoped search-in-session, browse and sidecar refusal
+    (`crates/tools/src/session_search.rs`, `crates/sqlite/src/session_search.rs`). Tests cover
+    all five shapes, snapshots, compaction-lineage visibility and redaction differences.
   - [x] Gate external invocations on per-call approval and persist refusals
     without starting the tool.
   - [ ] Port approval prompts, policy configuration, and grants.
@@ -74,11 +75,12 @@ upstream tool, command, route and key with its port status.
         plus the registry, prefix expansion and unknown-command hints.
       - [x] Port `/retry` and `/undo [N]` over a durable soft-delete session rewind
         (`SqliteSession::rewind_user_turns`; compaction-prefix turns are refused).
-      - [ ] Port the remaining slash commands:
-        `/model` `--reasoning`, `--refresh`, `--runtime`, built-in (non-custom) `--provider`
-        names and the picker, `/status` egress line,
-        expanded `/context all`, full `/save` metadata and force-mode redaction, picker/number resume selection, and
-        `/compress here|focus|--preview`.
+      - [x] Port the remaining slash commands (#214):
+        `/model` `--reasoning`, `--refresh`, `--runtime`, built-in `--provider` names and
+        picker, `/status` egress line, expanded `/context all`, full `/save` metadata and
+        `redact`, numbered resume picker, and `/compress here|focus|--preview`
+        (`crates/cli/src/{interactive,context_cmd,egress,manual_compress,save_transcript}.rs`;
+        `cli/tests/slash_remainder.rs`).
       - [x] Port `/yolo` (per-session approval bypass, locked by a profile `.env` or
         process `HERMES_YOLO_MODE`, cleared by `/new` and `/resume`) and `/memory`
         (`pending`, `approve`, `reject`, `approval <on|off>` over `memory.write_approval`
@@ -94,7 +96,11 @@ upstream tool, command, route and key with its port status.
         with the upstream warning when a title is invalid or already used.
       - [x] Show a read-only estimated context breakdown in interactive chat.
       - [x] Export the current local transcript with `/save json|md|html` without overwriting files.
-      - [ ] Port the TUI and multi-line input.
+      - [x] Port the bounded TUI and multi-line input (`crates/tui`, #229): streaming/tool
+        transcript, multi-line composer/editing/history, session picker/resume/new/status/stop,
+        slash palette, server-request prompt cards and reconnect/replay recovery
+        (`tui/tests/{app_tests,loopback}.rs`). Remaining upstream UI gaps are in
+        `crates/tui/GAPS.md`; the classic line REPL remains single-line.
       - [x] Wire the gateway approval transport: streamed chat turns emit
         `approval.request` and take answers at `POST /v1/runs/{id}/approval`;
         buffered turns resolve from `approvals.unattended_mode`.
@@ -113,11 +119,14 @@ upstream tool, command, route and key with its port status.
         (`hermes_sqlite::SqliteRunStore`, 24 hour retention of terminal rows),
         replay and status survive a restart, and a run whose gateway died
         reads `interrupted`.
-      - [ ] Port the rest of `/v1/runs` (room-grant retention and
-        `acknowledged_at`, durable events, session authority behind clarify and
-        resolve-unknown, cap on chat and responses turns),
-        `resolve_all`, and
-        approvals on the Responses and session-chat surfaces.
+      - [x] Port durable `/v1/runs` enhancements: durable run event log/replay after restart,
+        retention horizons (`acknowledged_at`, room-grant horizon), `resolve_all` approval alias,
+        shared concurrency cap across runs/chat completions/Responses, room-grant run scoping and
+        streamed approval answers (`sqlite/src/run_idempotency.rs`,
+        `gateway/src/api_server/{runs,approval}.rs`; `gateway_runs.rs`,
+        `gateway_responses.rs`). Open: session authority behind clarify/resolve-unknown still
+        answers the upstream authority-less refusal (`409 not_found`) and full parity for
+        chat/Responses surfaces has the caveats in `DASHBOARD_PARITY.md`.
     - [ ] Decide whether ordinary workspace writes should stay fail-closed.
       Upstream gates only `~/.ssh/config` and shell startup files, which Rust
       already hard-denies by path.
@@ -127,8 +136,31 @@ upstream tool, command, route and key with its port status.
       `command_allowlist`.
     - [x] Consult imported grants at approval time: the `terminal` tool matches
       `command_allowlist` entries (exact text or glob, gated by the compound-command check) and grants by pattern key and legacy alias.
+    - [x] Port approval command-position and parser-budget guards: quote-aware shell lexing,
+      wrapper/env-split/carrier payload analysis, heredoc blanking, full sudo-stdin walk,
+      heredoc/eval deny projections, shell scan work bounds and the parser-budget
+      `scan-incomplete` verdict (`crates/tools/src/terminal/{shell,guard}.rs`; tests
+      `approvals_test.rs`, `terminal.rs`, shell/guard unit tests). `redact/text.rs` adds YAML,
+      spaced-config, Python-repr, credential-store, PGP/PuTTY/base64-PEM, strict URL and
+      form-body passes. Open: vault/secret-source registries, control-character-split tokens,
+      Webapp/Signal passes, Telegram escape boundaries, Azure AccountKey and secret-reader/Helm
+      references in redaction; see the remaining gaps at the end of this file.
   - [x] Enforce selected toolset scope before approval and replay blocked
     calls as ordinary tool results.
+  - [x] Port `execute_code` with a persistent local Python session kernel and loopback tool
+    RPC (`crates/tools/src/execute_code.rs`, `crates/exec/src/code.rs`): schema/approval gate,
+    stdout head/tail cap and redacted spill, tool-call budget, blocked background params, env
+    scrub, project/strict modes and `code_execution.*` config (`tools/tests/execute_code.rs`,
+    `cli/tests/execute_code.rs`). Open: remote sandbox/file-RPC backends, gateway-lifecycle AST
+    guard, stale-module warnings, interrupted-cell signalling and Windows watchdog/process-tree
+    teardown.
+  - [x] Port the bounded subagent runtime and `delegate_task` (`crates/runtime/src/subagent.rs`,
+    `crates/tools/src/{delegate_task,delegation}.rs`): joined synchronous batches, depth/
+    concurrency/iteration/timeout/summary limits, scoped child toolsets/workspace and durable
+    lineage, output_schema correction retry, route inheritance/overrides and summary spill
+    (`runtime/tests/subagent.rs`, `cli/tests/delegation.rs`). Open: background/independent
+    completion delivery, live `delegate_task` actions list/steer/stop/continue, subagent RPC
+    roster/tail events and resumable delegation.
   - [x] Port `hermes tools list|enable|disable --platform` and the bare/`--summary` report:
     registry-backed validation, the port's default CLI toolsets, comment-preserving
     `platform_toolsets.<platform>` writes, and per-platform summaries.
@@ -137,11 +169,20 @@ upstream tool, command, route and key with its port status.
   - [ ] Port path and backend execution scope and remaining toolsets.
     - [x] Extract command execution into `hermes-exec`: the `ExecBackend` contract (run with
       timeout, background spawn, signal, stdin, cwd mapping, cleanup), a backend registry keyed
-      by `terminal.backend` (local implemented; upstream-known but unported names fail explicitly
-      and unknown names use upstream's `Unknown environment type`), bounded output capture, and
-      the background process registry moved out of `hermes-tools`. Docker, SSH, Modal, Daytona
-      and Vercel Sandbox backends, requirement checks, PTYs, persistent shell snapshots and
-      surfacing the unavailable reason remain open.
+      by `terminal.backend` (local + Docker implemented; upstream-known but unported names fail
+      explicitly and unknown names use upstream's `Unknown environment type`), bounded output
+      capture, and the background process registry moved out of `hermes-tools`.
+    - [x] Port the Docker execution backend (`crates/exec/src/docker.rs`): hardened long-lived
+      container (`--cap-drop ALL`, no-new-privileges, tmpfs/resource limits), workspace/sandbox
+      mounts, env forwarding, network contradiction refusal, security modes, reuse/cleanup/reaper
+      and requirement errors (`docker.rs` fake-CLI tests). Open: SSH, Modal, Daytona and Vercel
+      Sandbox backends, requirement-check reporting and surfacing unavailable reasons in
+      doctor/startup.
+    - [x] Port local PTY background sessions and process stdin/resize (`crates/exec/src/pty.rs`):
+      controlling terminal at 30x120 with query responder, token-login PTY disable note, and
+      `process_manage` stdin/resize (`terminal.rs`, `tests/terminal.rs`). Open: non-Unix PTYs,
+      persistent shell state, spill files, notifications/watch/heartbeat and `processes.json`
+      restart recovery.
     - [x] Port the `web` toolset (`web_search`, `web_extract`) on upstream's default
       Firecrawl backend (`FIRECRAWL_API_KEY` / `FIRECRAWL_API_URL`): schemas, SSRF and
       secret-URL gates, char budget with head+tail truncation, base64 image placeholders,
@@ -152,7 +193,13 @@ upstream tool, command, route and key with its port status.
       and the `web_extract` disk cache under `cache/web` (`web.cache_enabled`,
       `web.cache_ttl_minutes`, `web.cache_exempt_hosts`; cached final URLs re-run the website
       blocklist and private-URL gates on every hit).
-      DDGS, xAI, OpenAI-native, the Nous gateway, keyless tiers and `web.provider_tier` remain open.
+    - [x] Port the remaining web backends: DDGS HTML search, xAI Web Search, OpenAI-native marker
+      provider, keyless free-tier ring (anonymous Exa/Parallel MCP, Firecrawl cloud, Keenable)
+      with `web.provider_tier` routing and one-shot rescue, and the managed Nous Tool Gateway
+      (`crates/tools/src/web/{ddgs,xai,keyless,managed,backends}.rs`;
+      `web/backend_tests.rs`). Open: `web.extract_char_limit`/`extract_timeout`, search subset
+      toolset, HTTP `Interrupted` cancellation, `WEB_TOOLS_DEBUG`, DNS pinning at connect time
+      and DNS-rebinding-safe fetches for non-Rust fetches.
     - [x] Port the `security.website_blocklist` policy for `web_extract` (config domains and
       shared files, `*.` globs, parent-domain match, fail-open on bad config, `blocked_by_policy`
       on refused entries and on blocklisted redirect targets). Open: the other URL-capable tools
@@ -172,9 +219,8 @@ upstream tool, command, route and key with its port status.
     - [x] Gateway-lifetime background process registry shared across requests, ids
       scoped per session (foreign ids answer `not_found`), killed on SIGINT/SIGTERM
       shutdown. The `processes.json` restart-recovery checkpoint is a recorded gap.
-    - [ ] Terminal gaps: PTY and stdin for background processes, non-local
-      backends, persistent shell state, the full detection tables, spill files, and
-      default `hermes-api-server` exposure (see the parity ledger).
+    - [ ] Terminal gaps: SSH/Modal/Daytona/Vercel backends, persistent shell state, spill files,
+      wait notifications and default `hermes-api-server` exposure (see the parity ledger).
     - [x] Add workspace-scoped `read_file` for UTF-8 text pagination.
     - [x] List workspace directories through `read_file`.
     - [x] Find workspace names by glob through `search_files`.
@@ -216,10 +262,17 @@ upstream tool, command, route and key with its port status.
       and the per-file `lint` result field for added and updated files.
     - [x] Run the real linters (`node`, `npx tsc`, `go vet`, `rustfmt`, Python parse) when
       present, with the lint-delta text, and add `lint` to `write_file` and single-file `patch`.
-    - [ ] `lsp_diagnostics` and the LSP-dependent lint tiers (LSP skip, trusted-workspace
-      skip, managed Node).
-    - [ ] Port document reads, redaction and read tracking, writes,
-      search, and backend-specific file behavior.
+    - [x] Port `lsp_diagnostics` and the LSP-dependent lint tiers: JSON-RPC client, server
+      registry/config, workspace trust/root handling, diagnostic formatting/truncation,
+      line-shift baseline filtering, managed Node env, and lint results on `write_file`/`patch`
+      (`crates/tools/src/{lsp,lsp_diagnostics.rs}`; `lsp/tests.rs`, fake LSP server tests).
+      Open: live-managed Node install tiers beyond the bounded env/install strategy.
+    - [x] Port the document toolchain in `read_file`/`search_files`/`write_file`/`patch`:
+      notebook/DOCX/XLSX/SQLite extraction, binary/secret-file and image placeholder handling,
+      read tracking and missing-name repair, rewrite hints, FIFO/path guards and document-aware
+      search (`crates/tools/src/{documents.rs,redact/text.rs,workspace.rs}`;
+      `tests/document_toolchain.rs`). Open: PDF/legacy Office/ODF/RTF/EPUB anydoc conversion and
+      remaining backend-specific file behavior.
 - [ ] **Profiles, configuration, and migration.** Port config precedence,
   credential resolution, profile lifecycle, and snapshot import into a separate
   Rust store. Verify preserved IDs and relationships, rollback, stale state,
@@ -238,9 +291,13 @@ upstream tool, command, route and key with its port status.
   - [x] Port `hermes config migrate` schema filling: add missing `DEFAULT_CONFIG` keys with their
     defaults, preserve comments, stamp `_config_version`, report missing optional environment
     variables, and refuse a file written by a newer build.
-  - [ ] Port the remaining config gaps: per-version migrations and retired-key removal, managed-scope
-    pins, secret references, `${VAR}` expansion, check diagnostics, the live-gateway notification,
-    terminal env bridges, scalar-as-one-item list slots, and exact `config show` rendering.
+  - [x] Port config gaps: per-version migrations (v12 floor through step 56) and retired-key
+    removal, managed-scope config/.env pins, secret-reference writes to profile `.env`, `${VAR}`
+    expansion, check diagnostics, live-gateway notification, terminal env bridges,
+    scalar-as-one-item list slots, fresh-file edit bootstrap and config-show section order
+    (`crates/cli/src/config_cmd.rs`, `crates/config/src/{managed,secret_refs,document,terminal}.rs`;
+    `config_cli.rs` migration/managed/secret/env-bridge tests). Remaining: interactive required-key
+    prompts, step 34 personality-catalog prompt scrub and managed-install service overlays.
   - [x] Read the `terminal` section's timeout, cwd, home_mode, lifetime_seconds,
     process_wait_auto_notify, client_env_passthrough and docker_mount_cwd_to_workspace;
     `terminal.timeout` drives the default command timeout, while the backend-dependent values
@@ -248,7 +305,8 @@ upstream tool, command, route and key with its port status.
   - [x] Port `hermes dump` setup summaries: version/OS/profile/home, model and provider, effective
     terminal backend, API-key presence with optional redacted prefixes, toolsets, MCP servers,
     memory provider, platforms, cron and skill counts, and user config overrides.
-  - [ ] Port dump's git provenance and plugin versions/sources.
+  - [x] Port dump's git provenance, credential-pool key detection, shell-only `.env` warnings,
+    live/stopped gateway status and discovered plugin versions/sources (`dump_cli.rs` tests).
   - [x] Port `hermes completion bash|zsh|fish`: walk the live clap parser and print the
     upstream-style script, including top-level commands, subcommands and flags, and
     profile-name completion after `-p`/`--profile` and for profile actions that take a name.
@@ -256,8 +314,19 @@ upstream tool, command, route and key with its port status.
     state directory is an open gap.
   - [x] Port `hermes backup --quick`: timestamped state snapshots under `state-snapshots/`
     with config.yaml, .env, sessions.sqlite3 and cron/jobs.json, a size manifest, atomic
-    staging, label collisions and pruning beyond the quick retention limit. The full zip
-    backup and snapshot restore remain open.
+    staging, label collisions and pruning beyond the quick retention limit.
+  - [x] Port full backup/restore, uninstall, update verification/repair, project verify and
+    supply-chain security audit (`PACKAGING_OPERATIONS_PARITY.md`): `hermes backup` full ZIP with
+    manifest/hash/SQLite snapshot/exclusions/pruning, `hermes import`/`restore` validated atomic
+    rollback restore (`backup_archive.rs`, `backup_cmd.rs`; `backup_cli.rs`); `hermes uninstall`
+    guarded data/full/dry-run/typed-confirm plans (`uninstall_cmd.rs`; `uninstall_cli.rs`);
+    `hermes update` injectable metadata/artifact check/plan/verify/apply/repair
+    (`update_cmd.rs`; `update_cli.rs`); `hermes verify` recipe detection/phases/readiness/JSON
+    (`verify_cmd.rs`; `verify_cli.rs`); `hermes security audit` OSV scan for pinned plugin/MCP
+    requirements (`security_cmd.rs`; `security_cli.rs`). Remaining gaps (manifestless upstream
+    zips/ZIP64/live restore coordination, OS wrapper/service/GUI uninstall cleanup, git/fleet
+    update and signatures, detect_project_facts/evidence ledger, venv scan and parallel OSV) are
+    listed in `PACKAGING_OPERATIONS_PARITY.md`.
   - [x] Port `hermes status`: the one-screen summary (model, provider, authenticated providers,
     gateway, platforms, jobs) and the environment, terminal, API-key, platform, cron and session
     sections; `--full`/`--deep` print every ported section. The Nous tool gateway, platform
@@ -275,7 +344,13 @@ upstream tool, command, route and key with its port status.
   - [ ] Diagnostics gaps: OTLP exporter for gateway monitoring, browser live probe, s6/Windows
     supervision checks and `gateway install/uninstall/setup` (service management).
   - [x] Resolve credentials and env through the selected profile `.env` (python-dotenv syntax, `.env` beats process env, launch-only keys, profile isolation, no process-env mutation) for all three provider adapters, Firecrawl, the gateway API settings and yolo mode.
-  - [ ] Credential gaps: `${VAR}` interpolation, project `.env`, `.op.env`/external secret sources, managed `.env`, credentials in `config.yaml`, remaining raw env reads (terminal timeout, proxies, skills platform).
+  - [x] Port layered env and interpolation: python-dotenv `${VAR}`/`${VAR:-default}` expansion,
+    profile `.env` > process env precedence, `.op.env`, project `.env` fallback/sibling-profile
+    isolation, spawn-credential precedence and managed `.env` overlay; remaining raw env reads
+    (terminal timeout/proxies/skills platform) resolve through the profile env
+    (`crates/config/src/credentials.rs`; `profile_env.rs`, `config_cli.rs`). Open: external secret
+    sources/vault backends, secret-store references beyond `${VAR}` and credentials stored
+    directly in `config.yaml`.
   - [x] Preserve session parent IDs and timestamps in atomic imports.
   - [x] Preserve Python session source labels during atomic imports.
   - [x] Preserve Python session title, model, end reason, and token counters during atomic imports.
@@ -286,7 +361,12 @@ upstream tool, command, route and key with its port status.
   - [x] Report `hermes sessions stats`: total sessions (excluding archived rows when the flags exist), total stored messages, per-source session counts and database size, without loading content or creating the database.
   - [x] Map imported `reasoning`, `reasoning_content`, `reasoning_details` and `codex_reasoning_items` into replayed assistant messages per adapter (Chat Completions carriers and must-echo pad, Anthropic thinking blocks with per-route signature policy, Responses encrypted items).
   - [x] Import validated Python session model configuration as metadata.
-  - [ ] Import multimodal content, sidecar-backed snapshots, `anthropic_content_blocks`/`codex_message_items` sidecars, Bedrock issuer stamps, and the remaining session columns (activity and compression state); migrate profile and configuration state.
+  - [x] Import WAL snapshots, protocol sidecars (`anthropic_content_blocks`,
+    `codex_message_items`) and session activity/compression state columns, preserving sidecar
+    block/array content through replay (`sqlite/tests/session_import.rs`,
+    `cli/tests/import_reasoning_replay.rs`).
+  - [ ] Import multimodal content, Bedrock issuer stamps, remaining sidecars/columns and migrate
+    profile and configuration state.
   - [x] Preserve Python archive, auto-archive and pin flags as profile-local import metadata.
 - [ ] **Model providers and routing.** Inventory every bundled provider and
   port authentication, adapters, streaming, mixed text and tools, retry and
@@ -297,21 +377,33 @@ upstream tool, command, route and key with its port status.
     kilocode, opencode-zen/go and xai) with upstream names, aliases, endpoints, credential
     variables and base-URL overrides, and verify host-inferred wire modes (xAI Responses,
     MiniMax Messages).
-  - [ ] Finish provider plugin data and quirks: model catalogs and default auxiliary models,
-    DeepSeek thinking extras, LM Studio reasoning options, TokenHub effort, Vertex/Bedrock/Azure
-    adapters, OAuth and credential-pool providers, model picker and capability tables.
+  - [x] Add provider model catalogs, default auxiliary models, model normalization,
+    capability/context-length tables and reasoning effort vocabularies/clamps
+    (`crates/providers/src/{catalog,catalog_data,aux_models,capabilities,context_lengths,provider_data,model_normalize}.rs`;
+    `provider_catalog.rs`). Open: live catalog fetches/disk caches, Vertex/Bedrock/Azure adapters
+    and native provider plugin callbacks.
+  - [x] Wire request-time provider quirks and request traces: DeepSeek V4 thinking extras,
+    LM Studio allowed-options probe cache, Ollama show/thinking probe, TokenHub effort, profile
+    default headers, profile-declared effort vocabularies, OpenRouter/Nous extras, reasoning
+    policy on all three adapters, max_tokens parameter mapping and in-memory RequestTrace
+    (`crates/providers/src/{request_policy,request_trace,probes}.rs`;
+    `cli/tests/provider_request_quirks.rs`, `providers/tests/provider_request_quirks.rs`). Open:
+    runtime plugin callbacks/credential refresh hooks, live OpenRouter/Nous catalog fetch, Router
+    disk mirror/background warmer, provider-derived runtime base URLs, provider
+    default_max_tokens/fixed_temperature, user model.default_headers on auxiliary routes.
   - [x] Port credential pools (`crates/providers/src/pool.rs`): `auth.json` `credential_pool.<key>`
     entries, `credential_pool_strategies` (fill_first, round_robin, random, least_used), request
     counts, upstream exhaustion TTLs and reset times, dead entries and the 24 h prune, and rotation on
     401/402/429 inside every main model client (CLI, interactive `/model`, cron, gateway) with a
     one-shot refresh on an OAuth 401. Port `hermes auth add|list|remove|reset|refresh` and the Nous
-    Portal device-code login and refresh-token grant (`crates/providers/src/oauth.rs`). Open:
-    seeding pools from env vars and singleton logins, the cross-process pool lock, leases and
-    `max_concurrent`, per-model cooldowns, error-body reasons and classifier verdicts (billing),
-    `auth priority|status|logout|disconnect|upgrade`, the shared Nous store and `providers.nous`
-    singleton, the Nous inference URL as the route endpoint, JWT labels, OAuth for other providers
-    (Codex, Anthropic, xAI, Qwen, MiniMax), pools for auxiliary and background-review clients, and a
-    masked key prompt.
+    Portal device-code login and refresh-token grant (`crates/providers/src/oauth.rs`). `auth
+    priority|status|logout|disconnect|upgrade` and Anthropic PKCE login are ported (#192); Codex
+    device-code/loopback-PKCE login is ported (#210); `auth upgrade` is the plain Nous device-code
+    sign-in. Open: seeding pools from env vars and singleton logins, cross-process pool lock, leases
+    and `max_concurrent`, per-model cooldowns, error-body reasons/classifier verdicts (billing),
+    shared Nous store/providers.nous singleton, Nous inference URL as route endpoint, JWT labels,
+    OAuth for xAI/Qwen/MiniMax and other providers, pools for auxiliary/background-review clients,
+    masked key prompt and plugin-provider dispatch.
   - [x] Send buffered Anthropic Messages requests and replay parallel tools.
   - [x] Persist and replay assistant text that accompanies a tool batch.
   - [x] Receive Anthropic text and fragmented tool arguments over SSE.
@@ -324,13 +416,31 @@ upstream tool, command, route and key with its port status.
   - [x] Type non-completed Responses terminals (buffered and streamed) like upstream `_normalize_codex_response`: `incomplete` with `content_filter` is a provider block, other `incomplete` reasons (`max_output_tokens`) are truncation, `failed`/`cancelled` carry only the status (provider error body is never echoed); all fail the turn without dispatching calls, except: `max_output_tokens` truncation with visible text and no function call is continued up to 3 times (partials replayed as assistant messages, nudge from the second), and `content_filter` returns upstream's safety-filter reply (generic provider label). Open: reasoning-only truncation retry with reasoning off and a boosted output cap, keeping the partial on continuation exhaustion, and dropping the refused turn from history.
   - [x] Recover chat-completions and Anthropic output-cap truncation like upstream `turn_truncation.py` (shared `model/truncation.rs`): `finish_reason=length` / `stop_reason=max_tokens|model_context_window_exceeded` text turns are continued (fragment as assistant row plus the output-limit nudge, up to the 4-truncation ceiling, which keeps the stitched partial or the no-visible-text copy), reasoning-tag-only truncation ends the turn with the thinking-exhausted copy, a truncated tool call is retried up to 4 times with upstream's boosted `max_tokens` (never executed; refusal copy afterwards), and `content_filter`/`guardrail_intervened`/Anthropic `refusal` (with `stop_details`) return the safety-filter reply. Repetition guard ported separately (next item). Open: prompt-filled-window notice, Ollama/GLM suspicious-stop rewrite, content-filter fallback chain, reasoning-off retry (these adapters send no reasoning config), dropping the refused turn from history, and `max_completion_tokens` routing for the boost.
   - [x] Port upstream `agent/repetition_guard.py` (`model/repetition.rs`): `is_repetition_dominated` (line echo, 60-char window count, periodic run; 400-char minimum), `is_runaway_repetition` (also at most half distinct lines) and `RunawayStreamWatch`. A length-truncated text fragment that is repetition-dominated ends the turn with the `Response Stopped - Repetition Detected` copy before any continuation; a completed (`stop`/`end_turn`) buffered reply of 16,000+ chars that is runaway is discarded with the same copy; the chat-completions stream is cut mid-loop once the watch trips (checks from 16,000 chars, tail window 64,000). Upstream has no repeated-identical-tool-call guard in `agent/`, so none is added. The Anthropic text stream and the chat-completions `reasoning_content`/`reasoning` channel are watched too (a runaway cuts the stream with the same copy), and the completed-reply stop path also covers Responses (`runaway_stop_copy`). Upstream has no Responses stream watch and no repetition abort on the Codex incomplete continuation (only the stop path applies there), so none is added. The Anthropic thinking channel is watched too (see the thinking item below). Open: chat `reasoning_details` (ignored), stop-path check on streamed text (only buffered replies are joined), the interrupt-checkpoint `REPETITION_LOOP_INTERRUPTED` replacement (no interrupt checkpoints yet), `failure_reason`/`failure_retryable` result stamping (no turn-result fields exist).
-  - [ ] Port Codex OAuth, endpoint routing quirks, issuer stamping and cross-model drop, compaction items, message-item id replay, cache controls, profile-declared effort vocabularies, `reasoning.context`, xAI and profile-reasoning routes, the `invalid_encrypted_content` retry ladder, and full request policy.
+  - [x] Port Codex OAuth (device-code and fixed-port loopback PKCE login, single-use refresh grant
+    stored in the pool) and Responses request policy: endpoint routing/quirks, issuer stamping
+    and cross-model/foreign-issuer drop, compaction items and message-item id replay, cache
+    controls, profile-declared effort vocabularies, `reasoning.context`, xAI and
+    profile-reasoning routes, the `invalid_encrypted_content` retry ladder and request-policy
+    extras (`crates/providers/src/oauth/codex.rs`, `model/responses/route.rs`,
+    `request_policy.rs`; `cli/tests/{codex_oauth,codex_responses_policy}.rs`, Responses unit
+    tests). Open gaps are the provider request-policy caveats above (runtime plugin callbacks,
+    live catalogs, Router disk mirror/warmer, provider-derived runtime base URLs, native
+    Gemini/Vertex/Bedrock/Azure adapters, default_max_tokens/fixed_temperature, aux user
+    default_headers).
   - [x] Place Anthropic Messages `cache_control` breakpoints (system and last three, or the tool-cache layout on `api.anthropic.com`), honour `prompt_caching.cache_ttl` (`auto`/`5m`/`1h`/off) and the route policy.
   - [x] Clamp Anthropic Messages cache TTL via route overrides inferred from the endpoint.
   - [x] Share upstream's empty / thinking-only response ladder (`agent/turn_empty_response.py::recover_empty_response`) across chat-completions, Anthropic and Responses (`model/truncation.rs::EmptyLadder`): a completed turn with no visible text and no tool call (reasoning-only via `reasoning_content`/`reasoning`, Anthropic `thinking` blocks, or an inline `<think>` block, or an empty reply) is retried with a request-only suffix on the tail user/tool message, never stored: one tool-results nudge when the tail is a tool message (not for inline thinking), then up to two thinking-only completion reminders. Previously chat-completions sent empty-content replies on and Anthropic failed thinking-only `end_turn`. Open: budgeted empty-response retries with jittered backoff and the deterministic-empty guard, fallback provider on exhaustion, housekeeping-tool reuse of prior content, machinery-turn quiet exit and the `(empty)` sentinel (exhaustion still ends as the existing `model returned an empty response` error), truly empty replies after the ladder are not retried.
   - [x] Port Anthropic extended thinking (`model/anthropic/thinking.rs`, `reasoning_replay.rs`): `_thinking_kwargs` from `agent.reasoning_effort` (adaptive `thinking`+`display: summarized`+`output_config.effort` for Claude 4.6+/unknown Claude/Kimi with xhigh to max on the 4.6 family; manual `budget_tokens` plus `temperature: 1` and `max_tokens >= budget + 4096` for legacy Claude and compat models such as MiniMax; none for Haiku through 4.5; `disabled`/`between_tools`/omitted off per family; nothing when no effort is configured), the `interleaved-thinking` beta header when thinking is on, buffered and streamed `thinking`/`redacted_thinking` parsing with `signature_delta`, sanitised blocks stored as `reasoning_details` (plus joined `reasoning`) and the ordered `anthropic_content_blocks` sidecar for signed thinking interleaved with `tool_use` (replayed in stored order, tool inputs re-sourced from the calls), replay through the existing per-route `_manage_thinking_signatures`, and a `RunawayStreamWatch` on thinking deltas (a runaway cuts the stream with the repetition copy). `with_reasoning` is wired in `providers.rs`, `cron_run.rs`, `gateway.rs` (`gateway_thinking`) and `/model` switches (`ChatModel::set_name`). Open: reasoning display (no reasoning turn event exists; needs a `show_reasoning` config key, a reasoning channel on `TextOutput` for all three adapters and CLI rendering, so not done with the nudge port), the other `_COMMON_BETAS` and the Bedrock/OAuth betas, `thinking_timeout_guidance`, rejected-signature recovery, Bedrock-minted reasoning filtering, summary calls carry no thinking.
   - [x] Resolve profile `agent.reasoning_overrides` against the selected model for Responses requests.
-  - [ ] Port the adaptive `auto` 1h upgrade, provider-name TTL overrides and routes, custom-provider `prompt_caching` capabilities, static system prefix splits, and the cache warmer.
+  - [x] Port prompt-cache lifecycle remainder: adaptive `auto` 1h upgrade, provider-name/route TTL
+    ceilings and learned per-route behavior, custom-provider `prompt_caching` capabilities,
+    context witnesses/clock and economics, stable system-prefix splits, keep-alive replay and the
+    bounded cache warmer (`crates/providers/src/prompt_cache.rs`,
+    `prompt_cache_lifecycle/*`; tests `prompt_cache/tests.rs`,
+    `prompt_cache_lifecycle/tests.rs`). Anthropic transport wires cache route/ceilings/static
+    prefix, and interactive `/model` wires the adaptive tier upgrade. Open: host response-path
+    wiring for clock/route-store recording and the warmer timer loop (the lifecycle modules are
+    transport-agnostic); Responses cache quirks listed in provider request-policy caveats.
   - [x] Infer supported native API modes from the selected provider URL.
   - [x] Emit normalized token usage for completed buffered provider replies.
   - [x] Emit normalized token usage for successful provider streams.
@@ -381,8 +491,11 @@ upstream tool, command, route and key with its port status.
     guards (deletes are refused outright), `/refine`, `display.memory_notifications`.
   - [x] Persist each session's assembled system prompt, reuse it on resume across the
     CLI, gateway (chat completions, runs) and cron, and import it from Python snapshots.
-  - [ ] Port upstream's system-prompt rebuild conditions beyond a missing prompt (runtime
-    identity lines, refresh epochs, compression rebuilds) and tool-array pinning.
+  - [x] Port system-prompt rebuild conditions: runtime identity lines (model/provider/session/cwd),
+    refresh epochs, compression rebuilds and stored `tools[]` pinning/restoration across CLI,
+    gateway and cron (`crates/gateway/src/session_prompt.rs`, `crates/sqlite/src/tool_pin.rs`;
+    `refresh_prompts.rs`, `sqlite/tests/prompt_refresh.rs`). Open: seeded-prompt retention path
+    and drift log line noted in parity.md.
   - [x] Configure the chat model-call budget through the selected profile or CLI.
   - [x] Compact long Chat Completions history: the `compression.*` trigger, the
     protected head and token-budget tail with intact tool pairs, the upstream
@@ -402,16 +515,25 @@ upstream tool, command, route and key with its port status.
     compaction commit boundary.
   - [x] Read skill-scaffold user turns (`/skill`, bundle, auto-load) as typed in the anchor index,
     task snapshot, focus hint and fallback summary.
-  - [ ] Finish context compaction: stubs for tools the port lacks (browser, web, delegate, execute_code,
-    skill, vision, clarify, cronjob), duplicate-result back-references, image stripping and archive
-    pointers.
+  - [x] Finish context compaction stubs and cleanup: specialized stubs for browser/web/delegate/
+    execute_code/skill/vision/clarify/cronjob and generic fallback, duplicate-result
+    back-references, image stripping/retirement and byte-exact archive-before-stub pointers with
+    cleanup on rejected commits (`crates/runtime/src/compaction/*`;
+    `runtime/src/compaction/{summarize,archive,media}.rs` tests, `runtime/tests/compaction.rs`).
+    Remaining compaction caveats remain the lean-strategy/legacy/micro/native list in parity.md.
   - [x] Classify summary failures by typed class and HTTP status carried from the provider adapters,
     retry once on the main model after a distinct `auxiliary.compression.model` fails, back off after a
     structural no-op, skip the summary call after two fallbacks in a row or a feasibility strike, and
     record usage for summary calls that fail after a response.
   - [x] Route `auxiliary.compression` to its own endpoint: non-`auto` named providers (`openai`, `anthropic`, `openrouter`, or any with a `base_url`), a distinct `base_url` and `api_key`/`key_env`, `api_mode` or URL-inferred api mode, and usage billed under the auxiliary model and endpoint, keeping the main-model retry.
   - [x] Named custom providers (`providers:` dict and legacy `custom_providers:` list) as the main model route (`model.provider`, CLI chat, gateway, cron) and as `auxiliary.compression.provider`: alias matching, `base_url`/`url`/`api`, `api_key`, `key_env`, `api_mode`/`transport`, default model, `extra_headers`, `enabled: false`, and upstream's key order and `no-key-required` placeholder.
-  - [ ] Port the rest of the auxiliary provider registry (OAuth and pool providers, `key_cmd`, custom `extra_body`/TLS/`session_affinity_header`, `inherit_from` plugin tasks), and other auxiliary tasks.
+  - [x] Port the remaining auxiliary provider registry: OAuth/pool providers, `key_cmd` minting
+    with TTL cache, custom `extra_body`/TLS (`ssl_ca_cert`/`ssl_verify`) and
+    `session_affinity_header`, `inherit_from` plugin auxiliary-task defaults (with permission
+    gating) and `key_cmd`/pool/affinity wiring for compression and background review
+    (`crates/config/src/auxiliary_task.rs`, `crates/providers/src/{auxiliary,key_cmd,tls}.rs`;
+    `cli/tests/{custom_provider,compaction}.rs`). Open: remaining auxiliary task callers beyond
+    compression/background review and live plugin-registered tasks.
   - [x] Send compaction summary requests through the Anthropic Messages and
     Responses adapters (upstream request body per api_mode, tool history as
     text on Messages) and compact gateway turns with the profile's
@@ -419,11 +541,14 @@ upstream tool, command, route and key with its port status.
 - [ ] **Gateway, scheduling, and protocols.** Port session ownership, messaging
   adapters, gateway APIs, stdio and WebSocket JSON-RPC, ACP, cron, and PTY
   transport. Verify auth, framing, delivery, duplicate suppression, and restart.
-  - [x] Port the durable delivery-obligation ledger store (`SqliteDeliveryLedger`):
-    pending → attempting → delivered/failed/abandoned rows, the attempt cap, retry times,
-    interrupted-row recovery and stale/terminal pruning. Owner-pid liveness, coordination
-    claims, redelivery markers and backoff timers remain open; the router now records each
-    attempt through `deliver_with`.
+  - [x] Port the durable delivery-obligation ledger store and redelivery policy
+    (`SqliteDeliveryLedger`, `crates/gateway/src/delivery.rs`): pending → attempting →
+    delivered/failed/abandoned rows, attempt cap, retry times, interrupted/stale recovery,
+    owner-pid/process-start liveness, claim/adoption sweeps, redelivery markers (recovered/
+    reconnected/flood), flood retry parsing, reconnect-only and dead-target filtering, and
+    backoff tiers (`delivery_ledger` and `delivery` unit tests). Open: default router still refuses
+    live platform sends (transports not wired to senders), cron delivery_queue handoff and some
+    upstream settlement edge cases; see docs/cron-scheduler.md.
   - [x] Port the transport-independent delivery chunker in `hermes-gateway` (`chunking`)
     (`gateway/platforms/base_chunking.py` and its helpers): fence close/reopen with the
     language tag, retreat out of inline code spans and open Markdown links, move a table
@@ -431,7 +556,12 @@ upstream tool, command, route and key with its port status.
     pipes as code, `(1/3)` indicators, and UTF-16 measurement for Telegram. Also the
     `split_text_fence_aware` paragraph-atom and newline-preferred modes, `greedy_pack_blocks`,
     fence balancing and streaming-fence merging.
-  - [x] Cron job management (create/edit/remove/pause/resume/run/cancel/incidents/notepad) with the upstream jobs lock; see parity.md "Cron job management". Open: delivery targets (incident `alerted`), skills/script/no-agent/monitor job execution, agent.log lines.
+  - [x] Cron job management (create/edit/remove/pause/resume/run/cancel/incidents/notepad) with the upstream jobs lock; see parity.md "Cron job management". Open: incident `alerted` delivery and agent.log lines.
+  - [x] Port the model-facing `cronjob_manage` tool and `cronjob` toolset over the profile
+    `cron/jobs.json` with upstream argument validation, prompt scan, skills/script/no-agent/
+    monitor/context_from/delivery fields and jobs lock (`crates/tools/src/cronjob_manage.rs`;
+    `tools/tests/cronjob_manage.rs`, `cli/tests/gateway.rs`). Manual `run` queues for the next
+    scheduler tick; non-local delivery is refused until a live sender is wired.
   - [x] List cron jobs from the selected profile without activating scheduling.
   - [x] Expand standard named schedules such as `@daily` into five-field cron expressions.
   - [x] Propose missing next-run recovery for normalized one-shot and interval jobs.
@@ -439,7 +569,18 @@ upstream tool, command, route and key with its port status.
   - [x] Recognize three-letter month and weekday names in supported cron expressions.
   - [x] Verify the stored occurrence of a supported numeric cron job before an explicit prompt-only run.
   - [x] Add persistent, explicitly released per-job claim groundwork; scheduler integration and Python recovery parity remain open.
-  - [x] Add an explicit, opt-in `hermes cron tick` single pass: stale-claim recovery, grace and missed-run handling, durable claims, prompt-only execution, `jobs.json` outcome and advancement. No loop, daemon, delivery, or skills/scripts/toolsets; the Python ledger, quota/unreachable ladders remain open.
+  - [x] Add an explicit, opt-in `hermes cron tick` single pass: stale-claim recovery, grace and missed-run handling, durable claims, prompt-only execution, `jobs.json` outcome and advancement. This single-pass command remains prompt-only; the opt-in daemon below owns the loop, execution ledger, scripts/skills/toolsets and delivery.
+  - [x] Port the explicit opt-in cron scheduler daemon (`hermes cron daemon`, requires
+    `--enable-scheduler-daemon --confirm-python-scheduler-stopped`, finite `--max-iterations`,
+    per-profile lock): durable execution ledger (`cron/executions.db`) and claim fencing,
+    missed/grace/catch-up booking, prompt/script/no_agent jobs, attached skills and toolsets,
+    delivery through `DeliveryRouter::deliver_cron` + ledger with retry/backoff, quota hold and
+    unreachable ladders, live cancel/SIGTERM shutdown, ESTOP/lifecycle guards and redacted script
+    execution (`docs/cron-scheduler.md`; `cli/tests/cron_daemon.rs`, `cron_scheduler.rs`,
+    `cron_script.rs`, `sqlite/src/cron_executions.rs`, `gateway/src/delivery.rs`). Open: live
+    platform sender bridge for standalone daemon, delivery_queue handoff, monitor/context_from
+    archives/model pins, MCP toolset merge, script bootstrap/env overlay, parallel workers,
+    gateway ticker and agent.log logging.
   - [x] Apply profile `cron.catch_up_missed` in an explicit tick, with per-job overrides and grace limits.
   - [x] Serve native gateway health routes and authenticated model listing.
   - [x] Serve authenticated, buffered chat completions for a plain-text user turn.
@@ -455,6 +596,23 @@ upstream tool, command, route and key with its port status.
   - [x] Port server-side tool execution for gateway chat turns, with the
     profile model-call budget and `hermes.tool.progress` SSE events.
   - [x] Port gateway chat idempotency keys and `X-Hermes-Session-Key`.
+  - [x] Port the gateway API sessions/jobs/capabilities/room-grant surface (#236):
+    `/api/sessions` CRUD/messages/fork/chat/chat-stream/model-lock over
+    `crates/sqlite/src/session_resources.rs` with deleted-id fence and dashboard
+    compatibility; `/v1/capabilities`; `/api/jobs` CRUD/actions and `/api/cron/fire`;
+    `/v1/room-members/*` invitation/grant/refresh/revoke/run-close with HMAC grants,
+    shared-state reservations/revocation and scoped run dispatch
+    (`crates/gateway/src/api_server/{sessions,cron_api,rooms,surface_tests}.rs`,
+    `crates/sqlite/src/hosted_rooms.rs`; `surface_tests.rs`). Open: full hosted-room driver/log,
+    ES JWT algorithms for Chronos fire, session authority behind clarify/resolve-unknown and
+    dashboard parity caveats in `crates/gateway/DASHBOARD_PARITY.md`.
+  - [x] Port Responses API routes and profile prefix (#223): `POST/GET/DELETE /v1/responses`
+    with buffered/SSE turns, durable `response_store.db` snapshots/conversation pointers/keyed
+    idempotency, `previous_response_id` chaining/inherited instructions, streamed approvals
+    through `/v1/runs/{id}/approval`, and `/p/<profile>/` stripping/foreign rejection
+    (`gateway/src/api_server/responses.rs`, `sqlite/src/response_store.rs`;
+    `cli/tests/gateway_responses.rs`). Open: canonical admission settlement and upstream
+    response-store lookups noted in `response_store.rs`.
   - [x] Port the inbound messaging router (`crates/gateway/src/router.rs`): upstream session keys,
     allowlist/pairing authorization, unauthorized-DM `pair`/`ignore`/`decline`, a persisted
     key → session route with `/new` and `/reset`, one turn per session with `busy_input_mode`
@@ -473,6 +631,21 @@ upstream tool, command, route and key with its port status.
   - [x] Port the DM pairing store and `hermes pairing list|approve|revoke|clear-pending`
     (upstream files and limits). Open: the cross-process file lock, legacy `pairing/` migration,
     allowlist mirroring on approve/revoke, WhatsApp alias matching.
+  - [x] Port the Discord platform core and extensions (`crates/gateway/src/discord.rs`,
+    `discord/interactions.rs`, `media.rs`): Gateway v10 WebSocket/REST text transport, mention/
+    channel/role gates, attachments/inbound cached media, multipart uploads, edits/streaming
+    drafts, reactions/lifecycle, approval/slash/clarify components and interaction envelopes
+    (`discord/tests.rs`, `gateway_telegram.rs` patterns). Open gaps: auto-threading/history
+    backfill/forum/voice/allow_bots/command registry/proxies/liveness/recovery ledger and live
+    approval waiter binding (PLATFORM_EXTENSIONS_GAPS.md).
+  - [x] Port the Slack platform core and extensions (`crates/gateway/src/slack.rs`,
+    `slack/block_kit.rs`, `slack/interactions.rs`, `media.rs`): Socket Mode transport, mrkdwn
+    conversion/chunking, Block Kit renderer/sanitizer and fallback, approval/clarify/slash-confirm
+    cards, block-action/slash envelopes, native streaming drafts, reactions, media
+    download/upload policy/CDN allowlist, forwarded messages and reaction triggers
+    (`slack/tests.rs`). Open gaps: model-picker/vault actions, thread hydration, multi-workspace,
+    proxies, app-token lock, stream-finalize edge case and live approval waiter binding
+    (PLATFORM_EXTENSIONS_GAPS.md).
 - [ ] **Plugins, skills, and integrations.** Port bundled tools and plugins,
   media, execution backends, MCP, skills, and discovery catalogs. Verify
   permission and lifecycle behavior and the opt-in external Python bridge.
@@ -498,9 +671,43 @@ upstream tool, command, route and key with its port status.
     when no `--toolset` flag is given. Open: file, terminal and web stay behind explicit flags.
   - [x] Filter the local catalog by source and profile skill enablement.
   - [x] List configured MCP servers from the selected profile without contacting them.
+  - [x] Port the bounded MCP client core and remote transports (`crates/tools/src/mcp/*`):
+    stdio + Streamable HTTP + legacy HTTP+SSE, config interpolation/env/filters, initialize/
+    paginated `tools/list`/`tools/call`, schema normalization/collision/builtin-name guard,
+    trust/approval policy, OAuth token store + refresh, client cert/TLS/proxy/strict-redirect
+    validation, reconnect/retry, and CLI `mcp add|test|configure` live probe/tool selection
+    (`tools/tests/{mcp_client,mcp_http}.rs`, `cli/tests/mcp_add_remove.rs`). Open: interactive
+    OAuth login/DCR/PKCE, sampling/elicitation, resources/prompts/utility tools, schema caching,
+    long-lived multi-server supervision and `--preset`.
+  - [x] Add bounded plugin host and external Python worker bridge (#233): manifest discovery/
+    validation/selection/dependency order, explicit `plugins.isolation: host` worker with
+    protocol-v1 handshake/timeouts/cancel/restart budget/empty-env secret scoping, PluginContext
+    registration bridge, tool policy (collision/override/allowlist/trust/approval) attached to
+    `Tools`, and fail-closed lifecycle hook dispatch (`crates/tools/src/plugins/*`,
+    `GAPS.md`; `tools/tests/plugins_host.rs`). Open: in-process Python plugins, entry-point/
+    project plugins, full bidirectional host protocol and other PluginContext surfaces, turn-loop
+    hook invocation, install/update/pack/doctor CLI, sandbox/process-group isolation, timeout
+    disable semantics and result normalization (crates/tools/src/plugins/GAPS.md).
 - [ ] **Client rewrites.** Port the TUI, dashboard, and desktop shell using the
   agreed Rust stack. Verify shared sessions, input, accessibility, terminal
   behavior, and recovery through normal entry points.
+  - [x] Add the bounded TUI JSON-RPC gateway core (`crates/rpc`): JSON-RPC 2.0 envelopes and
+    contract key validation, stdio + loopback/WebSocket transports, bounded outbound mailboxes,
+    per-session replay ring/seq, implemented session/prompt/gateway/client methods, and the
+    profile-backed runtime turn adapter (`crates/rpc/src/*`; `tests/gateway.rs`). Open methods
+    and behavioral gaps are tracked in `crates/rpc/GAPS.md`.
+  - [x] Add the bounded Ratatui TUI client (`crates/tui`): stdio/WebSocket/in-process attach,
+    transcript/streaming/tool rows, sessions/new/resume/status/stop, multi-line composer,
+    slash palette, server-request prompt cards and bounded reconnect/replay recovery
+    (`crates/tui/src/*`; `tests/app_tests.rs`, `tests/loopback.rs`). Open upstream UI/theme/
+    markdown/attachments/voice/etc. gaps are tracked in `crates/tui/GAPS.md`.
+  - [x] Add bounded web dashboard auth/JSON API/embedded client/SSE chat (#235):
+    token/cookie/CSRF/host-guard gate, login/logout/ws-ticket/providers, status/config/env/
+    model/tools/skills read-only APIs, session listing/messages/stats, SSE session chat, and
+    embedded HTML/CSS/JS client (`crates/gateway/src/api_server/dashboard/*`;
+    `cli/tests/gateway_dashboard.rs`). Open WS/PTY/console, OAuth/OIDC, writes/uploads/cron UI,
+    plugins/themes/assets and session mutation details are tracked in
+    `crates/gateway/DASHBOARD_PARITY.md`.
 - [ ] **Packaging and operations.** Port supported install, update, repair,
   service, and uninstall flows for Linux, macOS, Windows, WSL2, and Android/Termux
   where applicable. Port release tooling, documentation, and evals.
@@ -512,9 +719,9 @@ upstream tool, command, route and key with its port status.
 
 ## Misc CLI follow-ups
 
-- Model catalog and picker: the Rust port has no per-provider model lists or live `/v1/models` catalog, so upstream's `hermes model` picker (`subcommands/model.py`, `main.py:select_provider_and_model`, Nous login flags), `moa configure` (`moa_cmd.py:_cmd_configure`, `_pick_slot`) and `fallback add` (`fallback_cmd.py:cmd_fallback_add`) are open; `hermes model` stays a partial non-interactive summary.
+- Model catalog and picker: offline provider/model catalog, aliases, capability and context tables exist (`crates/providers/src/catalog.rs` etc.), but upstream's interactive `hermes model` picker (`subcommands/model.py`, `main.py:select_provider_and_model`, Nous login flags), `moa configure` (`moa_cmd.py:_cmd_configure`, `_pick_slot`), `fallback add` (`fallback_cmd.py:cmd_fallback_add`) and live `/v1/models` catalog remain open; `hermes model` stays a partial non-interactive summary.
 - `skills opt-out --remove` / `opt-in --sync` (`skills_hub.py:do_opt_out`, `do_opt_in`) need the bundled-skill manifest and sync (`tools/skills_sync_bundled_ops.py`), which the port lacks.
-- `plugins`: install, update, update-all, search, browse, doctor, check-updates, adopt, trust-update-url, pack install (`plugins_cmd_install.py`, `plugins_cmd_update.py`, `plugins_cmd_catalog.py`, `plugin_packs.py`) and a line-by-line audit of the ported subcommands; planned as a separate feature.
+- `plugins`: the bounded external Python plugin host is ported (#233), but install, update, update-all, search, browse, doctor, check-updates, adopt, trust-update-url, pack install (`plugins_cmd_install.py`, `plugins_cmd_update.py`, `plugins_cmd_catalog.py`, `plugin_packs.py`), in-process Python plugins, project/entry-point discovery and a line-by-line audit of the ported `plugins` subcommands remain open.
 
 ## Completion
 
@@ -529,4 +736,4 @@ throughput. Verify that all accepted PRs are present on `dev/port`.
 - `profile create --clone/--clone-all` drops symlinks on non-Unix (upstream `copytree(symlinks=True)`, profiles.py:1155-1195, also re-creates NTFS junctions); `crates/config/src/profile_clone.rs:copy_tree`.
 - `profile_remove::force_kill` is a no-op off Unix; `gateway_pid::terminate` already uses `taskkill /T /F` there, so the SIGTERM-then-SIGKILL escalation (profiles.py:1597-1610) collapses to one forced kill.
 
-- [ ] Approvals, hooks, webhook and MCP config commands: `approvals suggest|test`, `hooks list|test|revoke|doctor`, `webhook subscribe|list|remove|test` and `mcp add|remove` are ported with upstream output (see the parity ledger). Open: MCP connection probe, tool discovery/selection, OAuth and presets (`hermes_cli/mcp_config.py:710-747`, needs an MCP client); the unported `redact_sensitive_text` passes listed in `redact/text.rs` and the parity ledger (YAML/spaced-config/Python-repr/credential-store assignments, PGP/PuTTY keys, strict URL and form-body passes, `file_read`/`code_file` modes); heredoc/eval handling in the `approvals.deny` projections (`approval/detection/deny_projection.py:32`); upstream's parser-budget scan-incomplete verdict (`approval/detection/patterns.py:414`) and the full sudo-stdin command-position walk (`approval/detection/sudo_stdin.py`).
+- [ ] Approvals, hooks, webhook and MCP config commands: `approvals suggest|test`, `hooks list|test|revoke|doctor`, `webhook subscribe|list|remove|test` and `mcp add|remove|test|configure` are ported with upstream output (see the parity ledger). The shell command-position walk, heredoc/eval deny projections, parser-budget `scan-incomplete` verdict and additional redaction passes are ported in #225; MCP live probe/tool discovery/selection and remote transports/OAuth refresh are ported in #218/#232. Open: interactive MCP OAuth login/DCR/PKCE and presets; remaining `redact_sensitive_text` passes (vault/secret-source registries, control-character-split tokens, Webapp/Signal link and phone passes, Telegram escape boundaries, Azure `AccountKey`, `$(secret-reader)`/Helm references); `file_read`/`code_file`/`secret_file` mode distinctions; managed-install overlays; and remaining MCP session/sampling/elicitation features.

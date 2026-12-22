@@ -33,8 +33,8 @@ toolset-include:safe/image_gen	toolset_include	tools/toolsets.py	none
 toolset-include:safe/vision	toolset_include	tools/toolsets.py	none		
 toolset-include:safe/web	toolset_include	tools/toolsets.py	none		
 toolset-tool:catalog/manage_catalog	toolset_tool	tools/toolsets.py	none		
-toolset-tool:clarify/clarify	toolset_tool	tools/toolsets.py	partial	crates/tools/src/clarify.rs	CLI stdin prompt; gateway/TUI transports open
-toolset-tool:code_execution/execute_code	toolset_tool	tools/toolsets.py	none		
+toolset-tool:clarify/clarify	toolset_tool	tools/toolsets.py	partial	crates/tools/src/clarify.rs; crates/tools/src/registry.rs	clarify tool in clarify toolset; gateway/TUI transports open
+toolset-tool:code_execution/execute_code	toolset_tool	tools/toolsets.py	partial	crates/tools/src/execute_code.rs; crates/tools/src/registry.rs	execute_code in code_execution toolset; local Python kernel with tool RPC, remote backends open
 toolset-tool:coding/browser_cdp	toolset_tool	tools/toolsets.py	none		
 toolset-tool:coding/browser_dialog	toolset_tool	tools/toolsets.py	none		
 toolset-tool:coding/browser_exec	toolset_tool	tools/toolsets.py	none		
@@ -60,10 +60,10 @@ toolset-tool:coding/web_search	toolset_tool	tools/toolsets.py	none
 toolset-tool:coding/write_file	toolset_tool	tools/toolsets.py	none		
 toolset-tool:computer_use/computer_use	toolset_tool	tools/toolsets.py	none		
 toolset-tool:connections/manage_connections	toolset_tool	tools/toolsets.py	none		
-toolset-tool:cronjob/cronjob_manage	toolset_tool	tools/toolsets.py	none		
+toolset-tool:cronjob/cronjob_manage	toolset_tool	tools/toolsets.py	partial	crates/tools/src/cronjob_manage.rs; crates/tools/src/registry.rs	cronjob_manage in cronjob toolset; manual run queues and non-local delivery refused
 toolset-tool:debugging/process_manage	toolset_tool	tools/toolsets.py	none		
 toolset-tool:debugging/terminal	toolset_tool	tools/toolsets.py	none		
-toolset-tool:delegation/delegate_task	toolset_tool	tools/toolsets.py	none		
+toolset-tool:delegation/delegate_task	toolset_tool	tools/toolsets.py	partial	crates/tools/src/delegate_task.rs; crates/tools/src/registry.rs	delegate_task in delegation toolset; synchronous joined spawn only
 toolset-tool:desktop_ui/annotate_preview	toolset_tool	tools/toolsets.py	none		
 toolset-tool:desktop_ui/close_terminal	toolset_tool	tools/toolsets.py	none		
 toolset-tool:desktop_ui/desktop_preview	toolset_tool	tools/toolsets.py	none		
@@ -77,10 +77,10 @@ toolset-tool:desktop_ui/set_theme	toolset_tool	tools/toolsets.py	none
 toolset-tool:desktop_ui/show_tip	toolset_tool	tools/toolsets.py	none		
 toolset-tool:discord/discord	toolset_tool	tools/toolsets.py	none		
 toolset-tool:discord_admin/discord_admin	toolset_tool	tools/toolsets.py	none		
-toolset-tool:file/patch	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
-toolset-tool:file/read_file	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
-toolset-tool:file/search_files	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
-toolset-tool:file/write_file	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
+toolset-tool:file/patch	toolset_tool	tools/toolsets.py	partial	crates/tools/src/patch.rs; crates/tools/src/registry.rs	targeted + V4A patch with LSP lint
+toolset-tool:file/read_file	toolset_tool	tools/toolsets.py	partial	crates/tools/src/read_file.rs; crates/tools/src/registry.rs	workspace text/doc reads with redaction/tracking
+toolset-tool:file/search_files	toolset_tool	tools/toolsets.py	partial	crates/tools/src/search_files.rs; crates/tools/src/registry.rs	workspace glob/content search with redaction and warnings
+toolset-tool:file/write_file	toolset_tool	tools/toolsets.py	partial	crates/tools/src/write_file.rs; crates/tools/src/registry.rs	workspace writes with approval gates/encoding/LSP lint
 toolset-tool:hermes-api-server/browser_cdp	toolset_tool	tools/toolsets.py	none		
 toolset-tool:hermes-api-server/browser_dialog	toolset_tool	tools/toolsets.py	none		
 toolset-tool:hermes-api-server/browser_exec	toolset_tool	tools/toolsets.py	none		
@@ -604,42 +604,42 @@ toolset-tool:hermes-whatsapp/web_extract	toolset_tool	tools/toolsets.py	none
 toolset-tool:hermes-whatsapp/web_search	toolset_tool	tools/toolsets.py	none		
 toolset-tool:hermes-whatsapp/write_file	toolset_tool	tools/toolsets.py	none		
 toolset-tool:image_gen/image_generate	toolset_tool	tools/toolsets.py	none		
-toolset-tool:memory/memory	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
+toolset-tool:memory/memory	toolset_tool	tools/toolsets.py	partial	crates/tools/src/memory_tool.rs; crates/tools/src/registry.rs	built-in memory tool; external providers open
 toolset-tool:onboarding/setup_beat	toolset_tool	tools/toolsets.py	none		
 toolset-tool:project/desktop_project	toolset_tool	tools/toolsets.py	none		
 toolset-tool:search/web_search	toolset_tool	tools/toolsets.py	none		
-toolset-tool:session_search/session_search	toolset_tool	tools/toolsets.py	none		
-toolset-tool:skills/skill_manage	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
-toolset-tool:skills/skill_view	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
-toolset-tool:skills/skills_list	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
-toolset-tool:terminal/process_manage	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
-toolset-tool:terminal/terminal	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
-toolset-tool:todo/todo_list	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
+toolset-tool:session_search/session_search	toolset_tool	tools/toolsets.py	done	crates/tools/src/session_search.rs; crates/tools/src/registry.rs	all five session_search shapes and registry membership
+toolset-tool:skills/skill_manage	toolset_tool	tools/toolsets.py	partial	crates/tools/src/skill_manage.rs; crates/tools/src/registry.rs	skill_manage with staging/validation; curator/linter open
+toolset-tool:skills/skill_view	toolset_tool	tools/toolsets.py	partial	crates/tools/src/skills_tool.rs; crates/tools/src/registry.rs	progressive skill view
+toolset-tool:skills/skills_list	toolset_tool	tools/toolsets.py	partial	crates/tools/src/skills_list.rs; crates/tools/src/registry.rs	profile skill listing/prompt index
+toolset-tool:terminal/process_manage	toolset_tool	tools/toolsets.py	partial	crates/tools/src/terminal/process.rs; crates/tools/src/registry.rs	background process management incl. PTY/stdin
+toolset-tool:terminal/terminal	toolset_tool	tools/toolsets.py	partial	crates/tools/src/terminal.rs; crates/tools/src/registry.rs	local/PTY/Docker terminal with guards
+toolset-tool:todo/todo_list	toolset_tool	tools/toolsets.py	partial	crates/tools/src/todo.rs; crates/tools/src/registry.rs	native todo tool
 toolset-tool:tts/text_to_speech	toolset_tool	tools/toolsets.py	none		
 toolset-tool:video/video_analyze	toolset_tool	tools/toolsets.py	none		
 toolset-tool:video_gen/video_generate	toolset_tool	tools/toolsets.py	none		
 toolset-tool:video_gen/xai_video_edit	toolset_tool	tools/toolsets.py	none		
 toolset-tool:video_gen/xai_video_extend	toolset_tool	tools/toolsets.py	none		
 toolset-tool:vision/vision_analyze	toolset_tool	tools/toolsets.py	none		
-toolset-tool:web/web_extract	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
-toolset-tool:web/web_search	toolset_tool	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
+toolset-tool:web/web_extract	toolset_tool	tools/toolsets.py	partial	crates/tools/src/web.rs; crates/tools/src/registry.rs	web extract backends with SSRF/blocklist/cache; extract limit/timeout gaps
+toolset-tool:web/web_search	toolset_tool	tools/toolsets.py	partial	crates/tools/src/web.rs; crates/tools/src/registry.rs	web search backends with memo cache/keyless/managed routes; debug/DNS gaps
 toolset-tool:x_search/x_search	toolset_tool	tools/toolsets.py	none		
 toolset:bot_room	toolset	tools/toolsets.py	none		
 toolset:browser	toolset	tools/toolsets.py	none		
 toolset:catalog	toolset	tools/toolsets.py	none		
-toolset:clarify	toolset	tools/toolsets.py	partial	crates/tools/src/clarify.rs	CLI stdin prompt; gateway/TUI transports open
-toolset:code_execution	toolset	tools/toolsets.py	none		
+toolset:clarify	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs; crates/tools/src/clarify.rs	clarify toolset; CLI stdin prompt, gateway/TUI transports and server authority open
+toolset:code_execution	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs; crates/tools/src/execute_code.rs	code_execution toolset with execute_code local session kernel; remote backends/AST guard etc open
 toolset:coding	toolset	tools/toolsets.py	none		
 toolset:computer_use	toolset	tools/toolsets.py	none		
 toolset:connections	toolset	tools/toolsets.py	none		
 toolset:context_engine	toolset	tools/toolsets.py	none		
-toolset:cronjob	toolset	tools/toolsets.py	none		
+toolset:cronjob	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs; crates/tools/src/cronjob_manage.rs	cronjob toolset with cronjob_manage; manual run queues for scheduler, non-local delivery refused
 toolset:debugging	toolset	tools/toolsets.py	none		
-toolset:delegation	toolset	tools/toolsets.py	none		
+toolset:delegation	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs; crates/tools/src/delegate_task.rs	delegation toolset with synchronous delegate_task; background/roster actions open
 toolset:desktop_ui	toolset	tools/toolsets.py	none		
 toolset:discord	toolset	tools/toolsets.py	none		
 toolset:discord_admin	toolset	tools/toolsets.py	none		
-toolset:file	toolset	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
+toolset:file	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs	file toolset (read_file/search_files/lsp_diagnostics/write_file/patch); document extraction and remaining read/write modes partial
 toolset:hermes-acp	toolset	tools/toolsets.py	none		
 toolset:hermes-api-server	toolset	tools/toolsets.py	none		
 toolset:hermes-bluebubbles	toolset	tools/toolsets.py	none		
@@ -658,18 +658,18 @@ toolset:hermes-webhook	toolset	tools/toolsets.py	none
 toolset:hermes-whatsapp	toolset	tools/toolsets.py	none		
 toolset:image_gen	toolset	tools/toolsets.py	none		
 toolset:kanban	toolset	tools/toolsets.py	none		
-toolset:memory	toolset	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
+toolset:memory	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs; crates/tools/src/memory_tool.rs	built-in memory toolset; external memory providers open
 toolset:onboarding	toolset	tools/toolsets.py	none		
 toolset:project	toolset	tools/toolsets.py	none		
 toolset:safe	toolset	tools/toolsets.py	none		
 toolset:search	toolset	tools/toolsets.py	none		
-toolset:session_search	toolset	tools/toolsets.py	none		
-toolset:skills	toolset	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
-toolset:terminal	toolset	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
-toolset:todo	toolset	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
+toolset:session_search	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs; crates/tools/src/session_search.rs	session_search toolset with all five recall shapes
+toolset:skills	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs	skills toolset (skills_list/skill_view/skill_manage); hub/external roots open
+toolset:terminal	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs; crates/tools/src/terminal.rs	terminal toolset (terminal/process_manage) with local/PTY/Docker backends; non-local backends/notifications open
+toolset:todo	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs; crates/tools/src/todo.rs	todo toolset with todo_list and resume snapshot
 toolset:tts	toolset	tools/toolsets.py	none		
 toolset:video	toolset	tools/toolsets.py	none		
 toolset:video_gen	toolset	tools/toolsets.py	none		
 toolset:vision	toolset	tools/toolsets.py	none		
-toolset:web	toolset	tools/toolsets.py	partial	crates/cli/src/tools.rs	hard-coded Toolset enum in cli/src/tools.rs; no registry, upstream includes/composition not modelled
+toolset:web	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs; crates/tools/src/web.rs	web toolset with full backend set; extract timeout/limit and debug/DNS gaps open
 toolset:x_search	toolset	tools/toolsets.py	none		

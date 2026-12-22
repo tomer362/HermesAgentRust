@@ -136,7 +136,9 @@ async fn stdio_loopback_handshake_capabilities_sessions_and_streaming() {
         )
         .await
         .expect("capabilities");
-    assert_eq!(caps["server_requests"], json!([]));
+    let advertised = caps["server_requests"].as_array().unwrap();
+    assert!(advertised.iter().any(|value| value == "approval"));
+    assert!(advertised.iter().any(|value| value == "clarify"));
     assert_eq!(
         client.request("ping", json!({})).await.unwrap(),
         json!({"pong": true})
@@ -929,4 +931,72 @@ async fn client_loopback_handles_server_requests_protocol_noise_and_disconnect()
         ClientIncoming::Disconnected(_) => {}
         other => panic!("expected disconnect, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn app_driver_round_trips_real_clarify_and_approval_prompts() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = write_fixture(
+        &dir,
+        r#"[
+            {"reply": {"type": "tool_calls", "calls": [
+                {"id": "call-c", "name": "clarify", "arguments": {"questions": [
+                    {"question": "Pick one", "choices": ["alpha", "beta"]}
+                ]}},
+                {"id": "call-w", "name": "write_file",
+                 "arguments": {"path": "never-written.txt", "content": "x"}}
+            ]}},
+            {"reply": {"type": "text", "chunks": ["All done"]}}
+        ]"#,
+    );
+    let server = RpcServer::with_fixture(dir.path().to_path_buf(), fixture);
+    let (client, incoming) = stdio_client(server);
+    let mut harness = Harness::new(client, incoming);
+    harness.start(1_000);
+    harness
+        .pump_until(Duration::from_secs(10), |app| app.session_id.is_some())
+        .await;
+    type_text(&mut harness.app, "start");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            matches!(
+                app.visible_prompt().map(|prompt| &prompt.kind),
+                Some(hermes_tui::app::PromptKind::Clarify(_))
+            )
+        })
+        .await;
+    let rendered = render_app_to_string(&harness.app, 90, 28);
+    assert!(rendered.contains("Pick one"), "{rendered}");
+    assert!(rendered.contains("alpha"), "{rendered}");
+    // Quick-pick the second choice; the app sends one final response frame.
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Char('2'), KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            matches!(
+                app.visible_prompt().map(|prompt| &prompt.kind),
+                Some(hermes_tui::app::PromptKind::Approval(_))
+            )
+        })
+        .await;
+    let rendered = render_app_to_string(&harness.app, 90, 28);
+    assert!(rendered.contains("never-written.txt"), "{rendered}");
+    // Esc denies the workspace write, then the scripted turn completes.
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            !app.running && app.transcript.iter().any(|entry| entry.text == "All done")
+        })
+        .await;
+    assert!(harness.app.prompts.is_empty());
+    harness.client.close();
 }

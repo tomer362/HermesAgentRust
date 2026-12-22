@@ -38,9 +38,8 @@ use tokio_util::sync::CancellationToken;
 use super::approval::{RunGuard, openai_error};
 use super::messages::{ChatTurn, normalize_chat_content};
 use super::{
-    GatewayState, RequestedSession, StreamSetup, TURN_TIMEOUT, auth_error, authorized,
-    echo_session_key, merge_usage, prepare_gateway_turn, session_key_header, tool_progress,
-    validate_session_id,
+    GatewayState, RequestedSession, StreamSetup, TURN_TIMEOUT, echo_session_key, merge_usage,
+    prepare_gateway_turn, session_key_header, tool_progress, validate_session_id,
 };
 use hermes_tools::redact::{KeyLine, PRIVATE_KEY_MARKER, PrivateKeyBlocks};
 
@@ -397,6 +396,10 @@ impl RunRegistry {
         self.limit
     }
 
+    pub(super) fn is_durable(&self) -> bool {
+        self.durable.is_some()
+    }
+
     /// Load a run this process no longer (or never) held from the durable store, so
     /// status, stop and replay answer after a restart.
     pub(super) async fn hydrate(&self, run_id: &str, scope: &str) {
@@ -566,8 +569,33 @@ impl RunRegistry {
         })
     }
 
+    /// Register an ephemeral `/api/sessions/{id}/chat/stream` run so it is pollable through
+    /// `GET /v1/runs/{run_id}` while the SSE turn is alive and after it settles.
+    pub(super) fn register_session_stream(
+        &self,
+        owner: &Arc<str>,
+        run_id: &str,
+        session_id: &str,
+        model: &str,
+    ) -> CancellationToken {
+        let created = now();
+        let status = fields([
+            ("object", json!("hermes.run")),
+            ("run_id", json!(run_id)),
+            ("status", json!("queued")),
+            ("updated_at", json!(created)),
+            ("created_at", json!(created)),
+            ("session_id", json!(session_id)),
+            ("model", json!(model)),
+        ]);
+        let run = Run::new(Arc::clone(owner), status);
+        let cancel = run.cancel.clone();
+        self.lock().insert(run_id, run);
+        cancel
+    }
+
     /// Back to `running` unless the run is stopping or settled.
-    fn mark_running(&self, run_id: &str) {
+    pub(super) fn mark_running(&self, run_id: &str) {
         if let Some(run) = self.lock().runs.get_mut(run_id)
             && !run.settled()
         {
@@ -630,7 +658,7 @@ impl RunRegistry {
     }
 
     /// Publish the terminal event and status, then close the stream.
-    fn finish(&self, run_id: &str, status: &str, terminal: Map<String, Value>) {
+    pub(super) fn finish(&self, run_id: &str, status: &str, terminal: Map<String, Value>) {
         let event_name = format!("run.{status}");
         let mut inner = self.lock();
         let Some(run) = inner.runs.get_mut(run_id).filter(|run| !run.finished()) else {
@@ -843,11 +871,12 @@ pub(super) async fn status(
     Path(run_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if !authorized(&headers, &state.api_key) {
-        return auth_error();
-    }
-    state.runs.hydrate(&run_id, &state.idempotency_scope).await;
-    match state.runs.owned_status(&run_id, &state.idempotency_scope) {
+    let owner = match super::rooms::authorize_run(&state, &headers, Some("status")) {
+        Ok(owner) => owner,
+        Err(response) => return response,
+    };
+    state.runs.hydrate(&run_id, &owner).await;
+    match state.runs.owned_status(&run_id, &owner) {
         Some(status) => Json(status).into_response(),
         None => run_not_found(&run_id),
     }
@@ -859,11 +888,12 @@ pub(super) async fn stop(
     Path(run_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if !authorized(&headers, &state.api_key) {
-        return auth_error();
-    }
-    state.runs.hydrate(&run_id, &state.idempotency_scope).await;
-    match state.runs.stop(&run_id, &state.idempotency_scope) {
+    let owner = match super::rooms::authorize_run(&state, &headers, Some("stop")) {
+        Ok(owner) => owner,
+        Err(response) => return response,
+    };
+    state.runs.hydrate(&run_id, &owner).await;
+    match state.runs.stop(&run_id, &owner) {
         Stop::NotFound => run_not_found(&run_id),
         Stop::NotActive => openai_error(
             StatusCode::CONFLICT,
@@ -897,10 +927,11 @@ pub(super) async fn steer(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !authorized(&headers, &state.api_key) {
-        return auth_error();
-    }
-    let owner = state.idempotency_scope.as_ref();
+    let owner = match super::rooms::authorize_run(&state, &headers, None) {
+        Ok(owner) => owner,
+        Err(response) => return response,
+    };
+    let owner = owner.as_str();
     state.runs.hydrate(&run_id, owner).await;
     let refused = || {
         openai_error(
@@ -957,11 +988,12 @@ pub(super) async fn clarify(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !authorized(&headers, &state.api_key) {
-        return auth_error();
-    }
-    state.runs.hydrate(&run_id, &state.idempotency_scope).await;
-    if !state.runs.owns(&run_id, &state.idempotency_scope) {
+    let owner = match super::rooms::authorize_run(&state, &headers, Some("approve")) {
+        Ok(owner) => owner,
+        Err(response) => return response,
+    };
+    state.runs.hydrate(&run_id, &owner).await;
+    if !state.runs.owns(&run_id, &owner) {
         return run_not_found(&run_id);
     }
     match json_object(&body) {
@@ -977,11 +1009,12 @@ pub(super) async fn resolve_unknown(
     Path(run_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if !authorized(&headers, &state.api_key) {
-        return auth_error();
-    }
-    state.runs.hydrate(&run_id, &state.idempotency_scope).await;
-    if !state.runs.owns(&run_id, &state.idempotency_scope) {
+    let owner = match super::rooms::authorize_run(&state, &headers, Some("stop")) {
+        Ok(owner) => owner,
+        Err(response) => return response,
+    };
+    state.runs.hydrate(&run_id, &owner).await;
+    if !state.runs.owns(&run_id, &owner) {
         return run_not_found(&run_id);
     }
     authority_not_found()
@@ -1060,11 +1093,12 @@ pub(super) async fn events(
     Query(query): Query<EventsQuery>,
     headers: HeaderMap,
 ) -> Response {
-    if !authorized(&headers, &state.api_key) {
-        return auth_error();
-    }
-    state.runs.hydrate(&run_id, &state.idempotency_scope).await;
-    let Some(version) = state.runs.subscribe(&run_id, &state.idempotency_scope) else {
+    let owner = match super::rooms::authorize_run(&state, &headers, Some("status")) {
+        Ok(owner) => owner,
+        Err(response) => return response,
+    };
+    state.runs.hydrate(&run_id, &owner).await;
+    let Some(version) = state.runs.subscribe(&run_id, &owner) else {
         return run_not_found(&run_id);
     };
     let raw = headers
@@ -1228,9 +1262,11 @@ pub(super) async fn create(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !authorized(&headers, &state.api_key) {
-        return auth_error();
-    }
+    let owner = match super::rooms::authorize_run(&state, &headers, Some("dispatch")) {
+        Ok(owner) => owner,
+        Err(response) => return response,
+    };
+    let owner: Arc<str> = Arc::from(owner);
     let session_key = match session_key_header(&headers) {
         Ok(key) => key,
         Err(message) => return openai_error(StatusCode::BAD_REQUEST, message, None),
@@ -1238,6 +1274,10 @@ pub(super) async fn create(
     let body = match serde_json::from_slice::<Value>(&body) {
         Ok(body) if body.is_object() => body,
         _ => return openai_error(StatusCode::BAD_REQUEST, "Invalid JSON", None),
+    };
+    let body = match super::rooms::normalize_run_dispatch(&state, &headers, body).await {
+        Ok(body) => body,
+        Err(response) => return response,
     };
     let idempotency_key = headers
         .get("Idempotency-Key")
@@ -1298,13 +1338,7 @@ pub(super) async fn create(
     });
     let cancel = match state
         .runs
-        .admit(
-            &state.idempotency_scope,
-            &run_id,
-            session_id.as_str(),
-            &model,
-            key,
-        )
+        .admit(&owner, &run_id, session_id.as_str(), &model, key)
         .await
     {
         Admission::Created(cancel) => cancel,
@@ -1328,7 +1362,7 @@ pub(super) async fn create(
             return accepted(&original, current, session_key, true);
         }
     };
-    state.approvals.register(&run_id, &state.idempotency_scope);
+    state.approvals.register(&run_id, &owner);
     let turn = ChatTurn {
         system_prompt: instructions,
         history,
@@ -1425,6 +1459,7 @@ async fn execute(
         Some(setup),
         &turn,
         super::API_SERVER_PLATFORM,
+        None,
     )
     .await
     {
@@ -1617,7 +1652,7 @@ fn redact_text(text: &str) -> String {
 
 /// Upstream `_tool_completed_preview`: redacted first, then cut so a secret's prefix
 /// never survives truncation.
-fn tool_result_preview(result: &str) -> String {
+pub(super) fn tool_result_preview(result: &str) -> String {
     let redacted = redact_text(result);
     if redacted.chars().count() <= TOOL_PREVIEW_MAX_CHARS {
         return redacted;
@@ -1639,7 +1674,7 @@ fn truthy(value: Option<&Value>) -> bool {
 }
 
 /// The JSON-shape part of upstream `_detect_tool_failure`.
-fn is_failure(tool: &str, result: &str) -> bool {
+pub(super) fn is_failure(tool: &str, result: &str) -> bool {
     let Ok(Value::Object(data)) = serde_json::from_str::<Value>(result) else {
         return false;
     };

@@ -21,6 +21,7 @@ pub mod media;
 pub mod memory_review;
 pub mod memory_tool;
 pub mod patch;
+pub mod plugins;
 pub use hermes_config::profile_config;
 pub mod read_file;
 pub mod redact;

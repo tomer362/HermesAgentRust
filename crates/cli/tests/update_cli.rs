@@ -1,0 +1,521 @@
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+
+use tempfile::TempDir;
+
+fn cli(state: &Path, arguments: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(state)
+        .args(arguments)
+        .output()
+        .unwrap()
+}
+
+fn cli_stdin(state: &Path, arguments: &[&str], input: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(state)
+        .args(arguments)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Loopback metadata + artifact server; returns its base URL.
+fn serve(metadata: String, artifact: Vec<u8>) -> String {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            sender
+                .send(format!("http://{}", listener.local_addr().unwrap()))
+                .unwrap();
+            let metadata = std::sync::Arc::new(metadata);
+            let artifact = std::sync::Arc::new(artifact);
+            let app = axum::Router::new()
+                .route(
+                    "/metadata.json",
+                    axum::routing::get({
+                        let metadata = metadata.clone();
+                        move || {
+                            let metadata = metadata.clone();
+                            async move {
+                                (
+                                    axum::http::StatusCode::OK,
+                                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                    (*metadata).clone(),
+                                )
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/hermes.bin",
+                    axum::routing::get({
+                        let artifact = artifact.clone();
+                        move || {
+                            let artifact = artifact.clone();
+                            async move {
+                                (
+                                    axum::http::StatusCode::OK,
+                                    [(
+                                        axum::http::header::CONTENT_TYPE,
+                                        "application/octet-stream",
+                                    )],
+                                    (*artifact).clone(),
+                                )
+                            }
+                        }
+                    }),
+                );
+            axum::serve(listener, app).await.unwrap();
+        });
+    });
+    receiver.recv().unwrap()
+}
+
+fn metadata_for(version: &str, url: &str, sha256: &str, size: usize) -> String {
+    serde_json::json!({
+        "version": version,
+        "channel": "stable",
+        "notes": "test release",
+        "artifacts": [
+            {
+                "platform": "*",
+                "target": "hermes",
+                "url": url,
+                "sha256": sha256,
+                "size": size,
+            }
+        ]
+    })
+    .to_string()
+}
+
+#[test]
+fn check_plan_apply_verify_and_repair_with_loopback_metadata() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("state");
+    let artifact_bytes = b"#!/bin/sh\necho hermes-v2\n".to_vec();
+    let digest = sha256_hex(&artifact_bytes);
+    let (sender, receiver) = mpsc::channel();
+    let artifact_for_server = artifact_bytes.clone();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            sender.send(base.clone()).unwrap();
+            let metadata = metadata_for(
+                "9.9.9",
+                &format!("{base}/hermes.bin"),
+                &digest,
+                artifact_bytes_len(&artifact_for_server),
+            );
+            let artifact = std::sync::Arc::new(artifact_for_server);
+            let metadata = std::sync::Arc::new(metadata);
+            let app = axum::Router::new()
+                .route(
+                    "/metadata.json",
+                    axum::routing::get({
+                        let metadata = metadata.clone();
+                        move || {
+                            let metadata = metadata.clone();
+                            async move { (axum::http::StatusCode::OK, (*metadata).clone()) }
+                        }
+                    }),
+                )
+                .route(
+                    "/hermes.bin",
+                    axum::routing::get({
+                        let artifact = artifact.clone();
+                        move || {
+                            let artifact = artifact.clone();
+                            async move { (axum::http::StatusCode::OK, (*artifact).clone()) }
+                        }
+                    }),
+                );
+            axum::serve(listener, app).await.unwrap();
+        });
+    });
+    let base = receiver.recv().unwrap();
+    let metadata_url = format!("{base}/metadata.json");
+    let install = temporary.path().join("install");
+    let target = install.join("hermes");
+
+    let check = cli(
+        &state,
+        &["update", "--check", "--json", "--metadata", &metadata_url],
+    );
+    assert!(check.status.success(), "{}", stderr(&check));
+    let parsed: serde_json::Value = serde_json::from_str(stdout(&check).trim()).unwrap();
+    assert_eq!(parsed["current_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(parsed["latest_version"], "9.9.9");
+    assert_eq!(parsed["update_available"], serde_json::json!(true));
+    assert!(!install.exists());
+
+    let plan = cli(
+        &state,
+        &[
+            "update",
+            "--plan",
+            "--metadata",
+            &metadata_url,
+            "--install-dir",
+            install.to_str().unwrap(),
+        ],
+    );
+    assert!(plan.status.success(), "{}", stderr(&plan));
+    let text = stdout(&plan);
+    assert!(text.contains("Update plan:"), "{text}");
+    assert!(text.contains("Available version: 9.9.9"), "{text}");
+    assert!(text.contains(&target.display().to_string()), "{text}");
+    assert!(text.contains("No changes made."), "{text}");
+    assert!(!install.exists());
+
+    let dry = cli(
+        &state,
+        &[
+            "update",
+            "--dry-run",
+            "--metadata",
+            &metadata_url,
+            "--install-dir",
+            install.to_str().unwrap(),
+        ],
+    );
+    assert!(dry.status.success(), "{}", stderr(&dry));
+    assert!(stdout(&dry).contains("Dry run: no changes made."));
+    assert!(!install.exists());
+
+    let applied = cli(
+        &state,
+        &[
+            "update",
+            "--yes",
+            "--metadata",
+            &metadata_url,
+            "--install-dir",
+            install.to_str().unwrap(),
+        ],
+    );
+    assert!(applied.status.success(), "{}", stderr(&applied));
+    let text = stdout(&applied);
+    assert!(text.contains("Updated"), "{text}");
+    assert_eq!(std::fs::read(&target).unwrap(), artifact_bytes);
+
+    let verified = cli(
+        &state,
+        &[
+            "update",
+            "--verify",
+            "--metadata",
+            &metadata_url,
+            "--install-dir",
+            install.to_str().unwrap(),
+        ],
+    );
+    assert!(verified.status.success(), "{}", stderr(&verified));
+    assert!(stdout(&verified).contains("Installed artifact verified:"));
+
+    std::fs::write(&target, b"corrupted").unwrap();
+    let invalid = cli(
+        &state,
+        &[
+            "update",
+            "--verify",
+            "--metadata",
+            &metadata_url,
+            "--install-dir",
+            install.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(
+        stdout(&invalid).contains("Verification failed:"),
+        "{}",
+        stdout(&invalid)
+    );
+
+    let repaired = cli(
+        &state,
+        &[
+            "update",
+            "--repair",
+            "--yes",
+            "--metadata",
+            &metadata_url,
+            "--install-dir",
+            install.to_str().unwrap(),
+        ],
+    );
+    assert!(repaired.status.success(), "{}", stderr(&repaired));
+    assert!(
+        stdout(&repaired).contains("Repaired"),
+        "{}",
+        stdout(&repaired)
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), artifact_bytes);
+    let backups: Vec<_> = std::fs::read_dir(&install)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_name().to_string_lossy().contains(".pre-update-"))
+        .collect();
+    assert_eq!(backups.len(), 1);
+    assert_eq!(std::fs::read(backups[0].path()).unwrap(), b"corrupted");
+}
+
+fn artifact_bytes_len(bytes: &[u8]) -> usize {
+    bytes.len()
+}
+
+#[test]
+fn checksum_size_mismatch_and_confirmation_cancel_leave_target_untouched() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("state");
+    let install = temporary.path().join("install");
+    std::fs::create_dir_all(&install).unwrap();
+    let target = install.join("hermes");
+    std::fs::write(&target, b"old-binary").unwrap();
+    let artifact_bytes = b"new-binary".to_vec();
+    let digest = sha256_hex(&artifact_bytes);
+    // Point the server's artifact route at the fixture and write metadata files for each scenario.
+    let base = serve(String::new(), artifact_bytes.clone());
+    let metadata = metadata_for(
+        "9.9.9",
+        &format!("{base}/hermes.bin"),
+        &digest,
+        artifact_bytes.len(),
+    );
+    let metadata_path = temporary.path().join("metadata.json");
+    std::fs::write(&metadata_path, &metadata).unwrap();
+
+    let cancelled = cli_stdin(
+        &state,
+        &[
+            "update",
+            "--metadata",
+            metadata_path.to_str().unwrap(),
+            "--install-dir",
+            install.to_str().unwrap(),
+        ],
+        "no\n",
+    );
+    assert!(cancelled.status.success(), "{}", stderr(&cancelled));
+    assert!(
+        stdout(&cancelled).contains("Update cancelled."),
+        "{}",
+        stdout(&cancelled)
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"old-binary");
+
+    // Wrong checksum: rejected before any write or backup.
+    let bad_meta = temporary.path().join("bad-checksum.json");
+    std::fs::write(
+        &bad_meta,
+        metadata_for(
+            "9.9.9",
+            &format!("{base}/hermes.bin"),
+            &"0".repeat(64),
+            artifact_bytes.len(),
+        ),
+    )
+    .unwrap();
+    let bad = cli(
+        &state,
+        &[
+            "update",
+            "--yes",
+            "--metadata",
+            bad_meta.to_str().unwrap(),
+            "--install-dir",
+            install.to_str().unwrap(),
+        ],
+    );
+    assert!(!bad.status.success());
+    assert!(
+        stderr(&bad).contains("checksum mismatch"),
+        "{}",
+        stderr(&bad)
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"old-binary");
+
+    // Wrong size: rejected too.
+    let bad_size = temporary.path().join("bad-size.json");
+    std::fs::write(
+        &bad_size,
+        metadata_for(
+            "9.9.9",
+            &format!("{base}/hermes.bin"),
+            &digest,
+            artifact_bytes.len() + 1,
+        ),
+    )
+    .unwrap();
+    let bad = cli(
+        &state,
+        &[
+            "update",
+            "--yes",
+            "--metadata",
+            bad_size.to_str().unwrap(),
+            "--install-dir",
+            install.to_str().unwrap(),
+        ],
+    );
+    assert!(!bad.status.success());
+    assert!(stderr(&bad).contains("size mismatch"), "{}", stderr(&bad));
+    assert_eq!(std::fs::read(&target).unwrap(), b"old-binary");
+
+    // Confirmed replacement keeps a pre-update backup of the old artifact.
+    let applied = cli(
+        &state,
+        &[
+            "update",
+            "--yes",
+            "--metadata",
+            metadata_path.to_str().unwrap(),
+            "--install-dir",
+            install.to_str().unwrap(),
+        ],
+    );
+    assert!(applied.status.success(), "{}", stderr(&applied));
+    assert_eq!(std::fs::read(&target).unwrap(), artifact_bytes);
+    let backup = std::fs::read_dir(&install)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .find(|path| path.to_string_lossy().contains(".pre-update-"))
+        .unwrap();
+    assert_eq!(std::fs::read(backup).unwrap(), b"old-binary");
+}
+
+#[test]
+fn offline_metadata_file_local_artifact_and_unsafe_target_rejected() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("state");
+    let install = temporary.path().join("install");
+    let artifact_path = temporary.path().join("hermes-new");
+    let artifact_bytes = b"local-artifact-bytes".to_vec();
+    std::fs::write(&artifact_path, &artifact_bytes).unwrap();
+    let digest = sha256_hex(&artifact_bytes);
+    let metadata_path = temporary.path().join("metadata.json");
+    std::fs::write(
+        &metadata_path,
+        serde_json::json!({
+            "version": "9.9.9",
+            "channel": "stable",
+            "artifact": {
+                "target": "hermes",
+                "path": artifact_path.display().to_string(),
+                "sha256": digest,
+                "size": artifact_bytes.len(),
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let applied = cli(
+        &state,
+        &[
+            "update",
+            "--yes",
+            "--metadata",
+            metadata_path.to_str().unwrap(),
+            "--install-dir",
+            install.to_str().unwrap(),
+        ],
+    );
+    assert!(applied.status.success(), "{}", stderr(&applied));
+    assert_eq!(
+        std::fs::read(install.join("hermes")).unwrap(),
+        artifact_bytes
+    );
+
+    let unsafe_metadata = temporary.path().join("unsafe.json");
+    std::fs::write(
+        &unsafe_metadata,
+        serde_json::json!({
+            "version": "9.9.9",
+            "channel": "stable",
+            "artifact": {
+                "target": "../escape",
+                "path": artifact_path.display().to_string(),
+                "sha256": digest,
+                "size": artifact_bytes.len(),
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let refused = cli(
+        &state,
+        &[
+            "update",
+            "--plan",
+            "--metadata",
+            unsafe_metadata.to_str().unwrap(),
+            "--install-dir",
+            install.to_str().unwrap(),
+        ],
+    );
+    assert!(!refused.status.success());
+    assert!(
+        format!("{}{}", stdout(&refused), stderr(&refused)).contains("unsafe target"),
+        "{}{}",
+        stdout(&refused),
+        stderr(&refused)
+    );
+    assert!(!temporary.path().join("escape").exists());
+
+    // Channel mismatch is refused.
+    let wrong_channel = cli(
+        &state,
+        &[
+            "update",
+            "--check",
+            "--channel",
+            "canary",
+            "--metadata",
+            metadata_path.to_str().unwrap(),
+        ],
+    );
+    assert!(!wrong_channel.status.success());
+    assert!(
+        stderr(&wrong_channel).contains("metadata is for channel"),
+        "{}",
+        stderr(&wrong_channel)
+    );
+}
