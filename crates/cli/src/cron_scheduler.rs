@@ -583,7 +583,14 @@ fn agent_failure_marker(response: &str) -> Option<String> {
 fn platform_known(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
-        "telegram" | "discord" | "slack" | "api_server" | "local"
+        "telegram"
+            | "discord"
+            | "slack"
+            | "whatsapp_cloud"
+            | "matrix"
+            | "email"
+            | "api_server"
+            | "local"
     )
 }
 
