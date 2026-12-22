@@ -15,13 +15,17 @@ use crate::cronjob_manage;
 use crate::delegate_task;
 use crate::dispatcher::Tool;
 use crate::execute_code::{self, ExecuteCode};
+use crate::image_generate::ImageGenerate;
 use crate::lsp::LspService;
 use crate::lsp_diagnostics;
 use crate::memory_tool::MemoryStore;
 use crate::session_search::{self, SessionSearch};
 use crate::skill_manage::{self, SkillManage};
 use crate::skills_tool::{self, SkillsTool};
+use crate::speech::{TextToSpeech, TranscribeAudio};
 use crate::terminal::{Terminal, background::Registry, process};
+use crate::video_generate::VideoGenerate;
+use crate::vision_analyze::VisionAnalyze;
 use crate::web::{self, Web};
 use crate::workspace::Workspace;
 
@@ -37,6 +41,12 @@ impl Toolset {
     pub const CODE_EXECUTION: Self = Self("code_execution");
     pub const MEMORY: Self = Self("memory");
     pub const WEB: Self = Self("web");
+    pub const VISION: Self = Self("vision");
+    pub const VIDEO: Self = Self("video");
+    pub const IMAGE_GEN: Self = Self("image_gen");
+    pub const VIDEO_GEN: Self = Self("video_gen");
+    pub const TTS: Self = Self("tts");
+    pub const STT: Self = Self("stt");
     pub const SESSION_SEARCH: Self = Self("session_search");
     pub const SKILLS: Self = Self("skills");
     pub const CRONJOB: Self = Self("cronjob");
@@ -61,6 +71,12 @@ pub const TOOLSETS: &[Toolset] = &[
     Toolset::CODE_EXECUTION,
     Toolset::MEMORY,
     Toolset::WEB,
+    Toolset::VISION,
+    Toolset::VIDEO,
+    Toolset::IMAGE_GEN,
+    Toolset::VIDEO_GEN,
+    Toolset::TTS,
+    Toolset::STT,
     Toolset::SESSION_SEARCH,
     Toolset::SKILLS,
     Toolset::CRONJOB,
@@ -264,6 +280,60 @@ pub static ALL: &[ToolEntry] = &[
         always,
         |env| Tool::WebExtract(env.web()),
     ),
+    entry(
+        crate::vision_analyze::VISION_TOOL,
+        Some(Toolset::VISION),
+        EffectClass::ReadOnly,
+        |env| VisionAnalyze::available(&env.profile),
+        |env| Tool::VisionAnalyze(Arc::new(VisionAnalyze::new(&env.profile))),
+    ),
+    entry(
+        crate::vision_analyze::VIDEO_TOOL,
+        Some(Toolset::VIDEO),
+        EffectClass::ReadOnly,
+        |env| VisionAnalyze::available(&env.profile),
+        |env| Tool::VideoAnalyze(Arc::new(VisionAnalyze::new(&env.profile))),
+    ),
+    ToolEntry {
+        native_write_policy: true,
+        ..entry(
+            crate::image_generate::TOOL,
+            Some(Toolset::IMAGE_GEN),
+            EffectClass::External,
+            |env| ImageGenerate::available(&env.profile),
+            |env| Tool::ImageGenerate(Arc::new(ImageGenerate::new(&env.profile))),
+        )
+    },
+    ToolEntry {
+        native_write_policy: true,
+        ..entry(
+            crate::video_generate::TOOL,
+            Some(Toolset::VIDEO_GEN),
+            EffectClass::External,
+            |env| VideoGenerate::available(&env.profile),
+            |env| Tool::VideoGenerate(Arc::new(VideoGenerate::new(&env.profile))),
+        )
+    },
+    ToolEntry {
+        native_write_policy: true,
+        ..entry(
+            crate::speech::TTS_TOOL,
+            Some(Toolset::TTS),
+            EffectClass::WorkspaceWrite,
+            |env| TextToSpeech::available(&env.profile),
+            |env| Tool::TextToSpeech(Arc::new(TextToSpeech::new(&env.profile))),
+        )
+    },
+    ToolEntry {
+        aliases: &["transcription", "transcribe"],
+        ..entry(
+            crate::speech::TRANSCRIBE_TOOL,
+            Some(Toolset::STT),
+            EffectClass::ReadOnly,
+            |env| TranscribeAudio::available(&env.profile),
+            |env| Tool::TranscribeAudio(Arc::new(TranscribeAudio::new(&env.profile))),
+        )
+    },
     entry(
         "read_file",
         Some(Toolset::FILE),
