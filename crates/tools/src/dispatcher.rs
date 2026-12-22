@@ -15,13 +15,17 @@ use crate::clarify::{Clarify, ClarifyPrompt};
 use crate::cronjob_manage::CronjobManage;
 use crate::delegate_task::DelegateTask;
 use crate::execute_code::ExecuteCode;
+use crate::image_generate::ImageGenerate;
 use crate::lsp::LspService;
 use crate::memory_tool::{self, MemoryStore, Target};
 use crate::registry::{self, BuildEnv, Toolset};
 use crate::session_search::SessionSearch;
 use crate::skill_manage::{self, SkillManage};
 use crate::skills_tool::{self, SkillsTool};
+use crate::speech::{TextToSpeech, TranscribeAudio};
 use crate::terminal::{self, Terminal, background::Registry, process};
+use crate::video_generate::VideoGenerate;
+use crate::vision_analyze::VisionAnalyze;
 use crate::web::{self, Web};
 use crate::write_file::ApprovalContext;
 use crate::{
@@ -90,6 +94,12 @@ pub enum Tool {
     ExecuteCode(ExecuteCode),
     WebSearch(Arc<Web>),
     WebExtract(Arc<Web>),
+    VisionAnalyze(Arc<VisionAnalyze>),
+    VideoAnalyze(Arc<VisionAnalyze>),
+    ImageGenerate(Arc<ImageGenerate>),
+    VideoGenerate(Arc<VideoGenerate>),
+    TextToSpeech(Arc<TextToSpeech>),
+    TranscribeAudio(Arc<TranscribeAudio>),
     SkillsList(Arc<SkillsTool>),
     SkillView(Arc<SkillsTool>),
     SkillManage(Arc<SkillManage>),
@@ -116,6 +126,12 @@ impl Tool {
             Self::ExecuteCode(_) => crate::execute_code::TOOL,
             Self::WebSearch(_) => web::SEARCH_TOOL,
             Self::WebExtract(_) => web::EXTRACT_TOOL,
+            Self::VisionAnalyze(_) => crate::vision_analyze::VISION_TOOL,
+            Self::VideoAnalyze(_) => crate::vision_analyze::VIDEO_TOOL,
+            Self::ImageGenerate(_) => crate::image_generate::TOOL,
+            Self::VideoGenerate(_) => crate::video_generate::TOOL,
+            Self::TextToSpeech(_) => crate::speech::TTS_TOOL,
+            Self::TranscribeAudio(_) => crate::speech::TRANSCRIBE_TOOL,
             Self::SkillsList(_) => skills_tool::LIST_TOOL,
             Self::SkillView(_) => skills_tool::VIEW_TOOL,
             Self::SkillManage(_) => skill_manage::TOOL,
@@ -131,6 +147,12 @@ impl Tool {
             Self::ExecuteCode(execute) => execute.definition(),
             Self::WebSearch(_) => web::search_definition(),
             Self::WebExtract(_) => web::extract_definition(),
+            Self::VisionAnalyze(_) => VisionAnalyze::vision_definition(),
+            Self::VideoAnalyze(_) => VisionAnalyze::video_definition(),
+            Self::ImageGenerate(image) => image.definition(),
+            Self::VideoGenerate(video) => video.definition(),
+            Self::TextToSpeech(tts) => tts.definition(),
+            Self::TranscribeAudio(_) => TranscribeAudio::definition(),
             Self::SkillsList(_) => skills_tool::list_definition(),
             Self::SkillView(_) => skills_tool::view_definition(),
             Self::SkillManage(manage) => manage.definition(),
@@ -758,9 +780,10 @@ impl Tools {
     }
 
     fn selected(&self, name: &str) -> Option<&Tool> {
-        self.tools
-            .iter()
-            .find(|tool| tool.name() == name || matches!(tool, Tool::TodoList) && name == "todo")
+        // Resolve registry aliases (e.g. `todo` -> `todo_list`, `transcription` ->
+        // `transcribe_audio`) before matching built-in tools; MCP tools are not in ALL.
+        let canonical = registry::lookup(name).map_or(name, |entry| entry.name);
+        self.tools.iter().find(|tool| tool.name() == canonical)
     }
 }
 
@@ -837,7 +860,17 @@ impl ToolDispatcher for Tools {
             // so a crash mid-batch is reported as an unknown effect instead of replayed.
             Tool::DelegateTask(_) => return Ok(ToolPreparation::Ready(ToolEffect::External)),
             // Read-only external requests: no approval, and a replay only repeats a read.
-            Tool::WebSearch(_) | Tool::WebExtract(_) => Ok(()),
+            Tool::WebSearch(_)
+            | Tool::WebExtract(_)
+            | Tool::VisionAnalyze(_)
+            | Tool::VideoAnalyze(_)
+            | Tool::TranscribeAudio(_) => Ok(()),
+            // Paid generation calls and local audio writes own their side-effect policy;
+            // checkpoint them as external so a crash mid-call is reported as unknown, not
+            // replayed into a duplicate paid job.
+            Tool::ImageGenerate(_) | Tool::VideoGenerate(_) | Tool::TextToSpeech(_) => {
+                return Ok(ToolPreparation::Ready(ToolEffect::External));
+            }
             // Local reads of profile files: a replay only repeats the read.
             Tool::SkillsList(_) | Tool::SkillView(_) => Ok(()),
             Tool::TodoList => Ok(()),
@@ -870,7 +903,10 @@ impl ToolDispatcher for Tools {
                 Tool::Memory(_)
                 | Tool::SkillManage(_)
                 | Tool::CronjobManage(_)
-                | Tool::DelegateTask(_),
+                | Tool::DelegateTask(_)
+                | Tool::ImageGenerate(_)
+                | Tool::VideoGenerate(_)
+                | Tool::TextToSpeech(_),
             ) => ApprovalDecision::Approved,
             Some(Tool::Clarify(_) | Tool::SessionSearch(_)) => ApprovalDecision::Unavailable,
             Some(Tool::Mcp(tool)) => {
@@ -963,6 +999,12 @@ impl Tools {
             }
             Some(Tool::WebSearch(web)) => Ok(web.search(&call.arguments).await),
             Some(Tool::WebExtract(web)) => Ok(web.extract(&call.arguments).await),
+            Some(Tool::VisionAnalyze(vision)) => Ok(vision.invoke_vision(&call.arguments).await),
+            Some(Tool::VideoAnalyze(vision)) => Ok(vision.invoke_video(&call.arguments).await),
+            Some(Tool::ImageGenerate(image)) => Ok(image.invoke(&call.arguments).await),
+            Some(Tool::VideoGenerate(video)) => Ok(video.invoke(&call.arguments).await),
+            Some(Tool::TextToSpeech(tts)) => Ok(tts.invoke(&call.arguments).await),
+            Some(Tool::TranscribeAudio(transcribe)) => Ok(transcribe.invoke(&call.arguments).await),
             Some(Tool::SkillsList(skills)) => Ok(skills.list(&call.arguments)),
             Some(Tool::SkillView(skills)) => Ok(skills.view(&call.arguments)),
             Some(Tool::SkillManage(manage)) => Ok(manage.invoke(

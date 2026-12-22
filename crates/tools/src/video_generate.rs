@@ -1,0 +1,1699 @@
+//! The model-facing `video_generate` tool: FAL.ai family routing (text-to-video and
+//! image-to-video), xAI Grok Imagine async jobs and the OpenRouter `/videos` async API.
+//!
+//! Mirrors `tools/video_generation_tool.py`, `plugins/video_gen/fal/__init__.py`,
+//! `plugins/video_gen/xai/__init__.py` and `plugins/video_gen/openrouter/__init__.py` at
+//! `403e21026342e4fb5856fee10926213e10b9e678`, with injectable REST endpoints
+//! (`video_gen.<provider>.base_url` / provider env vars) for loopback tests.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use hermes_config::media::VideoGenConfig;
+use serde_json::{Map, Value, json};
+
+use crate::media::{self, MediaKind, pretty, resolve_media, timeout_secs};
+
+pub const TOOL: &str = "video_generate";
+pub const DEFAULT_ASPECT_RATIO: &str = "16:9";
+pub const DEFAULT_RESOLUTION: &str = "720p";
+pub const COMMON_ASPECT_RATIOS: [&str; 8] =
+    ["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3", "21:9"];
+pub const COMMON_RESOLUTIONS: [&str; 5] = ["480p", "540p", "720p", "768p", "1080p"];
+const DEFAULT_FAL_BASE_URL: &str = "https://queue.fal.run";
+const DEFAULT_XAI_BASE_URL: &str = "https://api.x.ai/v1";
+const DEFAULT_OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
+const MAX_INLINE_IMAGE_CHARS: usize = 3_500_000;
+
+const GENERIC_DESCRIPTION: &str = "Generate video from text, a still image or reference images (configured model). Pass `image_url` to animate an image or `reference_image_urls` for reference-to-video. Video edit/extend workflows are not part of this unified surface; use a dedicated provider-specific tool when one is available. The backend and model family are user-configured via `hermes tools` → Video Generation; the agent does not pick them. Long-running generations may take 30 seconds to several minutes — the call blocks until the video is ready. Returns the result in the `video` field — either an HTTP URL or an absolute file path; reference it in your response using the current platform's file-delivery convention.";
+
+pub struct VideoGenerate {
+    profile: PathBuf,
+}
+
+impl VideoGenerate {
+    pub fn new(profile: &Path) -> Self {
+        Self {
+            profile: profile.to_owned(),
+        }
+    }
+
+    pub fn available(profile: &Path) -> bool {
+        let config = media::media_config(profile).video_gen;
+        !config.provider.is_empty()
+            || !config.model.is_empty()
+            || !config.fal.base_url.is_empty()
+            || !config.xai.base_url.is_empty()
+            || !config.openrouter.base_url.is_empty()
+            || [
+                "FAL_KEY",
+                "FAL_BASE_URL",
+                "FAL_QUEUE_BASE_URL",
+                "FAL_VIDEO_MODEL",
+                "XAI_API_KEY",
+                "XAI_BASE_URL",
+                "OPENROUTER_API_KEY",
+                "OPENROUTER_BASE_URL",
+            ]
+            .iter()
+            .any(|name| media::profile_env(profile, name).is_some())
+    }
+
+    pub fn definition(&self) -> Value {
+        let config = media::media_config(&self.profile).video_gen;
+        let provider = resolve_provider(&config, &self.profile);
+        let mut parts = vec![GENERIC_DESCRIPTION.to_owned()];
+        let Some(provider) = provider else {
+            parts.push("\nNo video backend is available. Calls will return an error until the user picks one via `hermes tools` → Video Generation.".to_owned());
+            return json!({
+                "name": TOOL,
+                "description": parts.join("\n"),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "prompt": prompt_property()
+                    },
+                    "required": ["prompt"]
+                }
+            });
+        };
+        let caps = capabilities(&config, &self.profile, &provider);
+        let can_i2v = caps.modalities.contains(&"image");
+        if can_i2v && !caps.modalities.contains(&"text") {
+            parts.push("- image-to-video only: image_url is REQUIRED".to_owned());
+        } else if !can_i2v {
+            parts.push("- text-to-video only (no image input)".to_owned());
+        }
+        if caps.audio_always_on && !caps.supports_audio {
+            parts.push("- audio: native stereo audio is generated with every video (always on; no toggle) — describe the desired sound in the prompt".to_owned());
+        }
+        let mut properties = Map::new();
+        properties.insert("prompt".to_owned(), prompt_property());
+        if can_i2v {
+            properties.insert(
+                "image_url".to_owned(),
+                json!({"type": "string", "description": "Still image to animate (image-to-video): a public HTTPS URL or a local file path. Omit for text-to-video."}),
+            );
+            if caps.max_reference_images > 0 {
+                properties.insert(
+                    "reference_image_urls".to_owned(),
+                    json!({
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "maxItems": caps.max_reference_images,
+                        "description": "Reference images, as public HTTPS URLs or local file paths (style or character refs)."
+                    }),
+                );
+            }
+        }
+        properties.insert(
+            "duration".to_owned(),
+            json!({
+                "type": "integer",
+                "minimum": caps.min_duration,
+                "maximum": caps.max_duration,
+                "description": "Video duration in seconds. Omit for the provider default."
+            }),
+        );
+        properties.insert(
+            "aspect_ratio".to_owned(),
+            json!({
+                "type": "string",
+                "enum": if caps.aspect_ratios.is_empty() { json!(COMMON_ASPECT_RATIOS) } else { json!(caps.aspect_ratios) },
+                "description": "Output aspect ratio.",
+                "default": DEFAULT_ASPECT_RATIO
+            }),
+        );
+        properties.insert(
+            "resolution".to_owned(),
+            json!({
+                "type": "string",
+                "enum": if caps.resolutions.is_empty() { json!(COMMON_RESOLUTIONS) } else { json!(caps.resolutions) },
+                "description": "Output resolution.",
+                "default": DEFAULT_RESOLUTION
+            }),
+        );
+        if caps.supports_negative_prompt {
+            properties.insert(
+                "negative_prompt".to_owned(),
+                json!({"type": "string", "description": "Content to avoid in the output."}),
+            );
+        }
+        if caps.supports_audio {
+            properties.insert(
+                "audio".to_owned(),
+                json!({"type": "boolean", "description": "Enable native audio generation (affects pricing tier)."}),
+            );
+        }
+        if caps.supports_seed {
+            properties.insert(
+                "seed".to_owned(),
+                json!({"type": "integer", "description": "Seed for reproducible outputs."}),
+            );
+        }
+        if caps.supports_upscale {
+            properties.insert(
+                "upscale".to_owned(),
+                json!({"type": "boolean", "description": "High-resolution pass via the backend's video upscaler (~2x, extra cost/latency). Omit for native resolution."}),
+            );
+        }
+        json!({
+            "name": TOOL,
+            "description": parts.join("\n"),
+            "parameters": {
+                "type": "object",
+                "properties": Value::Object(properties),
+                "required": ["prompt"]
+            }
+        })
+    }
+
+    pub async fn invoke(&self, arguments: &Value) -> String {
+        let config = media::media_config(&self.profile).video_gen;
+        let prompt = arguments
+            .get("prompt")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let configured_provider = config.provider.trim().to_ascii_lowercase();
+        let provider = resolve_provider(&config, &self.profile);
+        let error_provider = configured_provider.clone();
+        let fail = |error: String, error_type: &str, model: String| -> String {
+            let mut value = json!({
+                "success": false,
+                "video": null,
+                "error": media::bounded_redacted(&error),
+                "error_type": error_type,
+                "model": model,
+                "prompt": prompt,
+                "aspect_ratio": DEFAULT_ASPECT_RATIO,
+                "provider": error_provider
+            });
+            media::redact_value(&mut value);
+            pretty(&value)
+        };
+        let Some(provider) = provider else {
+            if !configured_provider.is_empty() {
+                return fail(
+                    format!(
+                        "video_gen.provider='{configured_provider}' is set but no plugin registered that name. Run `hermes plugins list` to see installed video gen backends, or `hermes tools` → Video Generation to pick one."
+                    ),
+                    "provider_not_registered",
+                    String::new(),
+                );
+            }
+            return fail(
+                "No video generation backend is configured. Run `hermes tools` → Video Generation to enable one (xAI, FAL, OpenRouter, or DeepInfra).".to_owned(),
+                "no_provider_configured",
+                String::new(),
+            );
+        };
+        if !matches!(provider.as_str(), "fal" | "xai" | "openrouter") {
+            return fail(
+                format!(
+                    "video_gen.provider='{provider}' is set but no plugin registered that name. Run `hermes plugins list` to see installed video gen backends, or `hermes tools` → Video Generation to pick one."
+                ),
+                "provider_not_registered",
+                String::new(),
+            );
+        }
+        if prompt.is_empty() {
+            return fail(
+                "prompt is required for video generation".to_owned(),
+                "missing_prompt",
+                String::new(),
+            );
+        }
+        if arguments.get("operation").is_some() || arguments.get("video_url").is_some() {
+            return fail(
+                "video_generate only supports text-to-video, image-to-video, and reference-to-video; use a provider-specific tool for video edit/extend".to_owned(),
+                "invalid_request",
+                String::new(),
+            );
+        }
+        let model = configured_model(&config, &self.profile, &provider);
+        let duration = coerce_int(arguments.get("duration"));
+        let aspect_ratio = arguments
+            .get("aspect_ratio")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(DEFAULT_ASPECT_RATIO)
+            .to_owned();
+        let resolution = arguments
+            .get("resolution")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(DEFAULT_RESOLUTION)
+            .to_owned();
+        let negative_prompt = arguments
+            .get("negative_prompt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let audio = coerce_bool(arguments.get("audio"));
+        let seed = coerce_int(arguments.get("seed"));
+
+        // Resolve/inline image inputs through the shared media chokepoint.
+        let image_arg = arguments
+            .get("image_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let raw_refs: Vec<String> = match arguments.get("reference_image_urls") {
+            Some(Value::String(text)) => vec![text.trim().to_owned()],
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|text| text.trim().to_owned())
+                .filter(|text| !text.is_empty())
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut image_url = match image_arg {
+            Some(source) => match self.inline_source(source, &provider).await {
+                Ok(url) => Some(url),
+                Err(error) => return fail(error, "io_error", model),
+            },
+            None => None,
+        };
+        let mut reference_image_urls = Vec::new();
+        for source in &raw_refs {
+            match self.inline_source(source, &provider).await {
+                Ok(url) => reference_image_urls.push(url),
+                Err(error) => return fail(error, "io_error", model),
+            }
+        }
+        let reference_image_urls =
+            (!reference_image_urls.is_empty()).then_some(reference_image_urls);
+        if provider == "fal" {
+            let total: usize = image_url.iter().map(String::len).sum::<usize>()
+                + reference_image_urls
+                    .as_ref()
+                    .map(|items| items.iter().map(String::len).sum::<usize>())
+                    .unwrap_or(0);
+            if total > MAX_INLINE_IMAGE_CHARS {
+                return fail(
+                    format!(
+                        "Inline source images exceed the video provider request budget ({total} > {MAX_INLINE_IMAGE_CHARS} chars). Use smaller source images."
+                    ),
+                    "source_too_large",
+                    model,
+                );
+            }
+        }
+        let result = match provider.as_str() {
+            "fal" => {
+                self.generate_fal(
+                    &config,
+                    &model,
+                    &prompt,
+                    image_url.take(),
+                    reference_image_urls.as_deref(),
+                    duration,
+                    &aspect_ratio,
+                    &resolution,
+                    negative_prompt.as_deref(),
+                    audio,
+                    seed,
+                    arguments
+                        .get("upscale")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                )
+                .await
+            }
+            "xai" => {
+                if image_url.is_some() && reference_image_urls.is_some() {
+                    return fail(
+                        "image_url and reference_image_urls cannot be combined on xAI".to_owned(),
+                        "conflicting_inputs",
+                        model,
+                    );
+                }
+                self.generate_xai(
+                    &config,
+                    &model,
+                    &prompt,
+                    image_url.take(),
+                    reference_image_urls.as_deref(),
+                    duration,
+                    &aspect_ratio,
+                    &resolution,
+                )
+                .await
+            }
+            "openrouter" => {
+                let had_image = image_url.is_some();
+                self.generate_openrouter(
+                    &config,
+                    &model,
+                    &prompt,
+                    image_url.take(),
+                    reference_image_urls.as_deref(),
+                    duration,
+                    &aspect_ratio,
+                    &resolution,
+                    audio,
+                    seed,
+                    had_image,
+                )
+                .await
+            }
+            _ => unreachable!(),
+        };
+        match result {
+            Ok(mut value) => {
+                media::redact_value(&mut value);
+                pretty(&value)
+            }
+            Err((error, error_type)) => fail(error, error_type, model),
+        }
+    }
+
+    async fn inline_source(&self, source: &str, provider: &str) -> Result<String, String> {
+        let trimmed = source.trim();
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            if provider == "openrouter" && !trimmed.starts_with("https://") {
+                return Err(
+                    "image inputs must be public HTTPS URLs or data:image/ URLs (OpenRouter fetches them itself)".to_owned(),
+                );
+            }
+            return Ok(trimmed.to_owned());
+        }
+        if trimmed.starts_with("data:") {
+            if provider == "openrouter" && !trimmed.to_ascii_lowercase().starts_with("data:image/")
+            {
+                return Err(
+                    "image inputs must be public HTTPS URLs or data:image/ URLs (OpenRouter fetches them itself)".to_owned(),
+                );
+            }
+            return Ok(trimmed.to_owned());
+        }
+        let resolved = resolve_media(&self.profile, trimmed, MediaKind::Image, timeout_secs(30))
+            .await
+            .map_err(|error| format!("Could not read source image: {error}"))?;
+        Ok(media::data_url(&resolved.bytes, &resolved.mime))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn generate_fal(
+        &self,
+        config: &VideoGenConfig,
+        configured_model: &str,
+        prompt: &str,
+        image_url: Option<String>,
+        reference_image_urls: Option<&[String]>,
+        duration: Option<i64>,
+        aspect_ratio: &str,
+        resolution: &str,
+        negative_prompt: Option<&str>,
+        audio: Option<bool>,
+        seed: Option<i64>,
+        upscale: bool,
+    ) -> Result<Value, (String, &'static str)> {
+        let _ = reference_image_urls;
+        let (family_id, family) = resolve_family(configured_model);
+        let modality = if image_url.is_some() { "image" } else { "text" };
+        let endpoint = if modality == "image" {
+            family.image_endpoint
+        } else {
+            family.text_endpoint
+        };
+        let Some(endpoint) = endpoint else {
+            return Err((
+                if modality == "image" {
+                    format!(
+                        "FAL family {family_id} has no image-to-video endpoint. Pick a family with image-to-video support via `hermes tools` → Video Generation."
+                    )
+                } else {
+                    format!(
+                        "FAL family {family_id} has no text-to-video endpoint. Pass an image_url to use its image-to-video endpoint, or pick a different family."
+                    )
+                },
+                "modality_unsupported",
+            ));
+        };
+        let base_url = media::endpoint_override(
+            &self.profile,
+            &config.fal.base_url,
+            &["FAL_BASE_URL", "FAL_QUEUE_BASE_URL"],
+            DEFAULT_FAL_BASE_URL,
+        );
+        let api_key = media::profile_env(&self.profile, "FAL_KEY");
+        if api_key.is_none() && !is_loopback(&base_url) {
+            return Err((
+                "No FAL backend available. Either set FAL_KEY (run `hermes tools` → Video Generation → FAL to configure) or sign in to Nous (`hermes setup`) for managed gateway access.".to_owned(),
+                "auth_required",
+            ));
+        }
+        let payload = build_family_payload(
+            &family,
+            prompt,
+            image_url.as_deref(),
+            duration,
+            aspect_ratio,
+            resolution,
+            negative_prompt,
+            audio,
+            seed,
+        );
+        let result = fal_video_submit(
+            &base_url,
+            api_key.as_deref(),
+            endpoint,
+            &payload,
+            Duration::from_secs(240),
+        )
+        .await
+        .map_err(|error| (format!("FAL video generation failed: {error}"), "api_error"))?;
+        let video_url = result.url.ok_or_else(|| {
+            (
+                "FAL returned no video URL in response".to_owned(),
+                "empty_response",
+            )
+        })?;
+        let mut upscaled = false;
+        let mut final_url = video_url.clone();
+        if upscale {
+            let upscale_payload = json!({
+                "video_url": video_url,
+                "upscale_mode": "factor",
+                "upscale_factor": 2
+            });
+            if let Ok(up) = fal_video_submit(
+                &base_url,
+                api_key.as_deref(),
+                "fal-ai/seedvr/upscale/video",
+                &upscale_payload,
+                Duration::from_secs(240),
+            )
+            .await
+                && let Some(url) = up.url
+            {
+                final_url = url;
+                upscaled = true;
+            }
+        }
+        let payload_duration = payload
+            .get("duration")
+            .map(|value| {
+                if let Some(number) = value.as_i64() {
+                    number
+                } else {
+                    value
+                        .as_str()
+                        .map(|text| {
+                            text.chars()
+                                .filter(char::is_ascii_digit)
+                                .collect::<String>()
+                        })
+                        .and_then(|digits| digits.parse::<i64>().ok())
+                        .unwrap_or(0)
+                }
+            })
+            .unwrap_or(0);
+        Ok(json!({
+            "success": true,
+            "video": final_url,
+            "model": family_id,
+            "prompt": prompt,
+            "modality": modality,
+            "aspect_ratio": if payload.get("aspect_ratio").is_some() { aspect_ratio } else { "" },
+            "duration": payload_duration,
+            "provider": "fal",
+            "endpoint": endpoint,
+            "upscaled": upscaled
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn generate_xai(
+        &self,
+        config: &VideoGenConfig,
+        configured_model: &str,
+        prompt: &str,
+        image_url: Option<String>,
+        reference_image_urls: Option<&[String]>,
+        duration: Option<i64>,
+        aspect_ratio: &str,
+        resolution: &str,
+    ) -> Result<Value, (String, &'static str)> {
+        let base_url = media::endpoint_override(
+            &self.profile,
+            &config.xai.base_url,
+            &["XAI_BASE_URL"],
+            DEFAULT_XAI_BASE_URL,
+        );
+        let Some(api_key) = media::profile_env(&self.profile, "XAI_API_KEY")
+            .or_else(|| is_loopback(&base_url).then(|| "not-needed".to_owned()))
+        else {
+            return Err((
+                "No xAI credentials found. Sign in via `hermes auth add xai-oauth` (SuperGrok / Premium+) or set XAI_API_KEY from https://console.x.ai/.".to_owned(),
+                "auth_required",
+            ));
+        };
+        let refs: Vec<String> = reference_image_urls
+            .map(|items| items.to_vec())
+            .unwrap_or_default();
+        if refs.len() > 7 {
+            return Err((
+                "reference_image_urls supports at most 7 images on xAI".to_owned(),
+                "too_many_references",
+            ));
+        }
+        let modality = if !refs.is_empty() {
+            "reference"
+        } else if image_url.is_some() {
+            "image"
+        } else {
+            "text"
+        };
+        let model = if !configured_model.trim().is_empty() {
+            configured_model.trim().to_owned()
+        } else if modality == "image" {
+            "grok-imagine-video-1.5".to_owned()
+        } else {
+            "grok-imagine-video".to_owned()
+        };
+        let model = if modality == "reference" && model != "grok-imagine-video" {
+            "grok-imagine-video".to_owned()
+        } else if modality == "image"
+            && (model == "grok-imagine-video"
+                || matches!(
+                    model.as_str(),
+                    "grok-imagine-video-1.5-preview" | "grok-imagine-video-1.5-2026-05-30"
+                ))
+            && configured_model == "grok-imagine-video"
+        {
+            // xAI's image-to-video default model when config leaves the generic default.
+            "grok-imagine-video-1.5".to_owned()
+        } else {
+            model
+        };
+        let aspect = if ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"].contains(&aspect_ratio)
+        {
+            aspect_ratio
+        } else {
+            DEFAULT_ASPECT_RATIO
+        };
+        let resolution = match resolution.to_ascii_lowercase().as_str() {
+            "480p" => "480p",
+            _ => "720p",
+        };
+        let max_seconds = if modality == "reference" { 10 } else { 15 };
+        let duration = duration.unwrap_or(8).clamp(1, max_seconds);
+        let mut payload = json!({
+            "model": model,
+            "prompt": prompt,
+            "duration": duration,
+            "aspect_ratio": aspect,
+            "resolution": resolution
+        });
+        if let Some(url) = &image_url {
+            payload["image"] = json!({"url": url});
+        }
+        if !refs.is_empty() {
+            payload["reference_images"] = json!(
+                refs.iter()
+                    .map(|url| json!({"url": url}))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let client = http_client(60, Duration::from_secs(120))?;
+        let (status, bytes) = post_json(
+            &client,
+            &format!("{base_url}/videos/generations"),
+            Some(&api_key),
+            &payload,
+        )
+        .await
+        .map_err(|error| (format!("xAI video generation failed: {error}"), "api_error"))?;
+        if !status.is_success() {
+            return Err((
+                format!(
+                    "xAI submit failed ({}): {}",
+                    status.as_u16(),
+                    media::error_detail(&bytes)
+                ),
+                "api_error",
+            ));
+        }
+        let submitted: Value = serde_json::from_slice(&bytes).map_err(|_| {
+            (
+                "xAI video response was not valid JSON".to_owned(),
+                "api_error",
+            )
+        })?;
+        let Some(request_id) = submitted
+            .get("request_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            return Err((
+                "xAI video response did not include request_id".to_owned(),
+                "api_error",
+            ));
+        };
+        let deadline = Instant::now() + Duration::from_secs(240);
+        let (status_text, body) = loop {
+            if Instant::now() >= deadline {
+                return Err((
+                    "Timed out waiting for xAI video request after 240s".to_owned(),
+                    "timeout",
+                ));
+            }
+            let (status, bytes) = get_json(
+                &client,
+                &format!("{base_url}/videos/{request_id}"),
+                Some(&api_key),
+            )
+            .await
+            .map_err(|error| (format!("xAI video poll failed: {error}"), "api_error"))?;
+            if !status.is_success() {
+                return Err((
+                    format!(
+                        "xAI video poll failed ({}): {}",
+                        status.as_u16(),
+                        media::error_detail(&bytes)
+                    ),
+                    "api_error",
+                ));
+            }
+            let body: Value = serde_json::from_slice(&bytes)
+                .map_err(|_| ("xAI video poll was not valid JSON".to_owned(), "api_error"))?;
+            let status_text = body
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(
+                status_text.as_str(),
+                "done" | "failed" | "error" | "expired" | "cancelled"
+            ) {
+                break (status_text, body);
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        };
+        if status_text != "done" {
+            let message = body
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .or_else(|| body.get("message").and_then(Value::as_str))
+                .unwrap_or("video request failed")
+                .to_owned();
+            return Err((message, "api_error"));
+        }
+        let video = body.get("video").cloned().unwrap_or_else(|| json!({}));
+        let stored_public = video
+            .pointer("/file_output/public_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|url| !url.is_empty());
+        let temporary = video
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|url| !url.is_empty());
+        let Some(public_video_url) = stored_public.or(temporary) else {
+            return Err((
+                "xAI video request completed without a video URL".to_owned(),
+                "empty_response",
+            ));
+        };
+        Ok(json!({
+            "success": true,
+            "video": public_video_url,
+            "model": body.get("model").and_then(Value::as_str).unwrap_or(&model),
+            "prompt": prompt,
+            "modality": modality,
+            "aspect_ratio": aspect,
+            "duration": video.get("duration").and_then(Value::as_i64).unwrap_or(duration),
+            "provider": "xai",
+            "request_id": request_id,
+            "operation": "generate"
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn generate_openrouter(
+        &self,
+        config: &VideoGenConfig,
+        configured_model: &str,
+        prompt: &str,
+        image_url: Option<String>,
+        reference_image_urls: Option<&[String]>,
+        duration: Option<i64>,
+        aspect_ratio: &str,
+        resolution: &str,
+        audio: Option<bool>,
+        seed: Option<i64>,
+        had_image: bool,
+    ) -> Result<Value, (String, &'static str)> {
+        let base_url = media::endpoint_override(
+            &self.profile,
+            &config.openrouter.base_url,
+            &["OPENROUTER_BASE_URL"],
+            DEFAULT_OPENROUTER_BASE_URL,
+        );
+        let Some(api_key) = media::resolve_secret(&self.profile, "", "", &["OPENROUTER_API_KEY"])
+            .or_else(|| is_loopback(&base_url).then(|| "not-needed".to_owned()))
+        else {
+            return Err((
+                "No OpenRouter credential: set OPENROUTER_API_KEY or run `hermes auth add openrouter`"
+                    .to_owned(),
+                "missing_credentials",
+            ));
+        };
+        let model = if configured_model.trim().is_empty() {
+            "minimax/hailuo-3-max".to_owned()
+        } else {
+            configured_model.trim().to_owned()
+        };
+        let refs: Vec<String> = reference_image_urls
+            .map(|items| items.iter().take(3).cloned().collect())
+            .unwrap_or_default();
+        let aspect = if COMMON_ASPECT_RATIOS.contains(&aspect_ratio) {
+            aspect_ratio
+        } else {
+            DEFAULT_ASPECT_RATIO
+        };
+        let resolution = if COMMON_RESOLUTIONS.contains(&resolution) {
+            resolution
+        } else {
+            DEFAULT_RESOLUTION
+        };
+        let mut payload = Map::new();
+        payload.insert("model".to_owned(), json!(model));
+        payload.insert("prompt".to_owned(), json!(prompt));
+        payload.insert("aspect_ratio".to_owned(), json!(aspect));
+        payload.insert("resolution".to_owned(), json!(resolution));
+        let used_duration = duration.unwrap_or(8).clamp(1, 30);
+        payload.insert("duration".to_owned(), json!(used_duration));
+        if let Some(url) = image_url {
+            payload.insert(
+                "frame_images".to_owned(),
+                json!([{
+                    "type": "image_url",
+                    "image_url": {"url": url},
+                    "frame_type": "first_frame"
+                }]),
+            );
+        }
+        if !refs.is_empty() {
+            payload.insert(
+                "input_references".to_owned(),
+                json!(
+                    refs.iter()
+                        .map(|url| json!({"type": "image_url", "image_url": {"url": url}}))
+                        .collect::<Vec<_>>()
+                ),
+            );
+        }
+        if let Some(audio) = audio {
+            payload.insert("generate_audio".to_owned(), json!(audio));
+        }
+        if let Some(seed) = seed {
+            payload.insert("seed".to_owned(), json!(seed));
+        }
+        let client = http_client(60, Duration::from_secs(120))?;
+        let (status, bytes) = post_json(
+            &client,
+            &format!("{base_url}/videos"),
+            Some(&api_key),
+            &Value::Object(payload),
+        )
+        .await
+        .map_err(|error| {
+            (
+                format!("OpenRouter video generation failed: {error}"),
+                "api_error",
+            )
+        })?;
+        if !status.is_success() {
+            return Err((
+                format!(
+                    "OpenRouter rejected the request (HTTP {}): {}",
+                    status.as_u16(),
+                    media::error_detail(&bytes)
+                ),
+                "api_error",
+            ));
+        }
+        let submitted: Value = serde_json::from_slice(&bytes).map_err(|_| {
+            (
+                "OpenRouter response was not valid JSON".to_owned(),
+                "api_error",
+            )
+        })?;
+        let Some(job_id) = submitted
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            return Err((
+                "OpenRouter submit response did not contain a job id".to_owned(),
+                "api_error",
+            ));
+        };
+        let deadline = Instant::now() + Duration::from_secs(240);
+        let (job_status, job) = loop {
+            if Instant::now() >= deadline {
+                return Err((
+                    "OpenRouter video job did not finish within 240s (last status=unknown)"
+                        .to_owned(),
+                    "timeout",
+                ));
+            }
+            let (status, bytes) = get_json(
+                &client,
+                &format!("{base_url}/videos/{job_id}"),
+                Some(&api_key),
+            )
+            .await
+            .map_err(|error| (format!("OpenRouter poll failed: {error}"), "api_error"))?;
+            if !status.is_success() {
+                return Err((
+                    format!(
+                        "OpenRouter poll failed (HTTP {}): {}",
+                        status.as_u16(),
+                        media::error_detail(&bytes)
+                    ),
+                    "api_error",
+                ));
+            }
+            let job: Value = serde_json::from_slice(&bytes)
+                .map_err(|_| ("OpenRouter poll was not valid JSON".to_owned(), "api_error"))?;
+            let job_status = job
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_ascii_lowercase();
+            if matches!(
+                job_status.as_str(),
+                "completed" | "failed" | "cancelled" | "canceled" | "expired"
+            ) {
+                break (job_status, job);
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        };
+        if job_status != "completed" {
+            let message = job
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("video job failed")
+                .to_owned();
+            return Err((message, "job_failed"));
+        }
+        let content_url = format!("{base_url}/videos/{job_id}/content");
+        let (status, bytes) = get_json(&client, &content_url, Some(&api_key))
+            .await
+            .map_err(|error| {
+                (
+                    format!("OpenRouter video download failed: {error}"),
+                    "api_error",
+                )
+            })?;
+        if !status.is_success() {
+            return Err((
+                format!(
+                    "OpenRouter video download failed (HTTP {}): {}",
+                    status.as_u16(),
+                    media::error_detail(&bytes)
+                ),
+                "api_error",
+            ));
+        }
+        if bytes.is_empty() {
+            return Err(("Video was empty (0 bytes).".to_owned(), "empty_response"));
+        }
+        let directory = self.profile.join("cache/generated/videos");
+        std::fs::create_dir_all(&directory)
+            .map_err(|error| (format!("Could not save video: {error}"), "io_error"))?;
+        let extension = if bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+            "webm"
+        } else {
+            "mp4"
+        };
+        let path = directory.join(format!("openrouter_{job_id}.{extension}"));
+        std::fs::write(&path, &bytes)
+            .map_err(|error| (format!("Could not save video: {error}"), "io_error"))?;
+        let saved = std::fs::canonicalize(&path).unwrap_or(path);
+        Ok(json!({
+            "success": true,
+            "video": saved.display().to_string(),
+            "model": model,
+            "prompt": prompt,
+            "modality": if had_image { "image" } else { "text" },
+            "aspect_ratio": aspect,
+            "duration": used_duration,
+            "provider": "openrouter",
+            "job_id": job_id
+        }))
+    }
+}
+
+fn prompt_property() -> Value {
+    json!({
+        "type": "string",
+        "description": "Text instruction describing the desired video, motion, subject, style, camera movement, etc."
+    })
+}
+
+fn coerce_int(value: Option<&Value>) -> Option<i64> {
+    match value? {
+        Value::Number(number) => number.as_i64(),
+        Value::String(text) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty())
+                .then(|| trimmed.parse::<i64>().ok())
+                .flatten()
+        }
+        _ => None,
+    }
+}
+
+fn coerce_bool(value: Option<&Value>) -> Option<bool> {
+    match value? {
+        Value::Bool(flag) => Some(*flag),
+        Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Some(true),
+            "false" | "0" | "no" | "off" => Some(false),
+            _ => None,
+        },
+        Value::Number(number) => number.as_i64().map(|n| n != 0),
+        _ => None,
+    }
+}
+
+pub fn resolve_provider(config: &VideoGenConfig, profile: &Path) -> Option<String> {
+    let explicit = config.provider.trim().to_ascii_lowercase();
+    if !explicit.is_empty() {
+        return Some(explicit);
+    }
+    if media::profile_env(profile, "FAL_KEY").is_some()
+        || media::profile_env(profile, "FAL_BASE_URL").is_some()
+        || media::profile_env(profile, "FAL_QUEUE_BASE_URL").is_some()
+        || !config.fal.base_url.is_empty()
+    {
+        return Some("fal".to_owned());
+    }
+    if media::profile_env(profile, "XAI_API_KEY").is_some() || !config.xai.base_url.is_empty() {
+        return Some("xai".to_owned());
+    }
+    if media::profile_env(profile, "OPENROUTER_API_KEY").is_some()
+        || !config.openrouter.base_url.is_empty()
+    {
+        return Some("openrouter".to_owned());
+    }
+    None
+}
+
+fn configured_model(config: &VideoGenConfig, profile: &Path, provider: &str) -> String {
+    let configured = match provider {
+        "fal" => [config.model.trim(), config.fal.model.trim(), ""]
+            .into_iter()
+            .chain(std::iter::once(""))
+            .find(|value| !value.is_empty())
+            .unwrap_or("")
+            .to_owned(),
+        "xai" => {
+            let value = if !config.xai.model.is_empty() {
+                config.xai.model.trim()
+            } else {
+                config.model.trim()
+            };
+            value.to_owned()
+        }
+        "openrouter" => {
+            let value = if !config.openrouter.model.is_empty() {
+                config.openrouter.model.trim()
+            } else {
+                config.model.trim()
+            };
+            value.to_owned()
+        }
+        _ => config.model.trim().to_owned(),
+    };
+    if !configured.is_empty() {
+        return configured;
+    }
+    match provider {
+        "fal" => media::profile_env(profile, "FAL_VIDEO_MODEL")
+            .unwrap_or_else(|| DEFAULT_FAL_MODEL.to_owned()),
+        "xai" => "grok-imagine-video".to_owned(),
+        "openrouter" => "minimax/hailuo-3-max".to_owned(),
+        _ => String::new(),
+    }
+}
+
+const DEFAULT_FAL_MODEL: &str = "pixverse-v6";
+
+#[derive(Clone)]
+struct Family {
+    id: &'static str,
+    text_endpoint: Option<&'static str>,
+    image_endpoint: Option<&'static str>,
+    aspect_ratios: &'static [&'static str],
+    resolutions: &'static [&'static str],
+    durations: Option<(i64, i64)>,
+    duration_enum: Option<&'static [i64]>,
+    duration_int: bool,
+    duration_suffix: &'static str,
+    audio: bool,
+    audio_param_key: &'static str,
+    audio_always_on: bool,
+    negative: bool,
+    seed: bool,
+    image_param_key: &'static str,
+    image_drop_keys: &'static [&'static str],
+}
+
+impl Family {
+    fn supports_image(&self) -> bool {
+        self.image_endpoint.is_some()
+    }
+    fn supports_text(&self) -> bool {
+        self.text_endpoint.is_some()
+    }
+}
+
+fn family(id: &str) -> Option<Family> {
+    let family = match id {
+        "pixverse-v6" => Family {
+            id: "pixverse-v6",
+            text_endpoint: Some("fal-ai/pixverse/v6/text-to-video"),
+            image_endpoint: Some("fal-ai/pixverse/v6/image-to-video"),
+            aspect_ratios: &[],
+            resolutions: &["360p", "540p", "720p", "1080p"],
+            durations: Some((1, 15)),
+            duration_enum: None,
+            duration_int: false,
+            duration_suffix: "",
+            audio: true,
+            audio_param_key: "generate_audio",
+            audio_always_on: false,
+            negative: true,
+            seed: true,
+            image_param_key: "image_url",
+            image_drop_keys: &[],
+        },
+        "ltx-2.3" => Family {
+            id: "ltx-2.3",
+            text_endpoint: Some("fal-ai/ltx-2.3-22b/text-to-video"),
+            image_endpoint: Some("fal-ai/ltx-2.3-22b/image-to-video"),
+            aspect_ratios: &[],
+            resolutions: &[],
+            durations: None,
+            duration_enum: None,
+            duration_int: false,
+            duration_suffix: "",
+            audio: true,
+            audio_param_key: "generate_audio",
+            audio_always_on: false,
+            negative: true,
+            seed: true,
+            image_param_key: "image_url",
+            image_drop_keys: &[],
+        },
+        "ltx-2.5" => Family {
+            id: "ltx-2.5",
+            text_endpoint: Some("lightricks/ltx-2.5/text-to-video/fast"),
+            image_endpoint: Some("lightricks/ltx-2.5/image-to-video/fast"),
+            aspect_ratios: &["16:9", "9:16"],
+            resolutions: &["720p", "1080p", "1440p", "2160p"],
+            durations: Some((6, 20)),
+            duration_enum: Some(&[6, 8, 10, 12, 14, 16, 18, 20]),
+            duration_int: true,
+            duration_suffix: "",
+            audio: true,
+            audio_param_key: "generate_audio",
+            audio_always_on: false,
+            negative: false,
+            seed: false,
+            image_param_key: "image_url",
+            image_drop_keys: &[],
+        },
+        "seedance-2.0-mini" => Family {
+            id: "seedance-2.0-mini",
+            text_endpoint: Some("bytedance/seedance-2.0/mini/text-to-video"),
+            image_endpoint: Some("bytedance/seedance-2.0/mini/image-to-video"),
+            aspect_ratios: &["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"],
+            resolutions: &["480p", "720p"],
+            durations: Some((4, 15)),
+            duration_enum: None,
+            duration_int: false,
+            duration_suffix: "",
+            audio: true,
+            audio_param_key: "generate_audio",
+            audio_always_on: false,
+            negative: false,
+            seed: false,
+            image_param_key: "image_url",
+            image_drop_keys: &[],
+        },
+        "veo3.1" => Family {
+            id: "veo3.1",
+            text_endpoint: Some("fal-ai/veo3.1"),
+            image_endpoint: Some("fal-ai/veo3.1/image-to-video"),
+            aspect_ratios: &["16:9", "9:16"],
+            resolutions: &["720p", "1080p", "4k"],
+            durations: Some((4, 8)),
+            duration_enum: Some(&[4, 6, 8]),
+            duration_int: false,
+            duration_suffix: "s",
+            audio: true,
+            audio_param_key: "generate_audio",
+            audio_always_on: false,
+            negative: true,
+            seed: true,
+            image_param_key: "image_url",
+            image_drop_keys: &[],
+        },
+        "seedance-2.0" => Family {
+            id: "seedance-2.0",
+            text_endpoint: Some("bytedance/seedance-2.0/text-to-video"),
+            image_endpoint: Some("bytedance/seedance-2.0/image-to-video"),
+            aspect_ratios: &["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"],
+            resolutions: &["480p", "720p", "1080p"],
+            durations: Some((4, 15)),
+            duration_enum: None,
+            duration_int: false,
+            duration_suffix: "",
+            audio: true,
+            audio_param_key: "generate_audio",
+            audio_always_on: false,
+            negative: false,
+            seed: false,
+            image_param_key: "image_url",
+            image_drop_keys: &[],
+        },
+        "wan-3.0" => Family {
+            id: "wan-3.0",
+            text_endpoint: Some("alibaba/wan-3.0/text-to-video"),
+            image_endpoint: Some("alibaba/wan-3.0/image-to-video"),
+            aspect_ratios: &["16:9", "4:3", "1:1", "3:4", "9:16"],
+            resolutions: &["480p", "720p", "1080p"],
+            durations: Some((2, 30)),
+            duration_enum: None,
+            duration_int: true,
+            duration_suffix: "",
+            audio: true,
+            audio_param_key: "audio",
+            audio_always_on: false,
+            negative: false,
+            seed: true,
+            image_param_key: "start_image_url",
+            image_drop_keys: &[],
+        },
+        "kling-v3" => Family {
+            id: "kling-v3",
+            text_endpoint: Some("fal-ai/kling-video/v3/standard/text-to-video"),
+            image_endpoint: Some("fal-ai/kling-video/v3/standard/image-to-video"),
+            aspect_ratios: &["16:9", "9:16", "1:1"],
+            resolutions: &[],
+            durations: Some((3, 15)),
+            duration_enum: None,
+            duration_int: false,
+            duration_suffix: "",
+            audio: true,
+            audio_param_key: "generate_audio",
+            audio_always_on: false,
+            negative: true,
+            seed: false,
+            image_param_key: "start_image_url",
+            image_drop_keys: &["aspect_ratio"],
+        },
+        "minimax-h3-max" => Family {
+            id: "minimax-h3-max",
+            text_endpoint: Some("minimax/h3-max/text-to-video"),
+            image_endpoint: Some("minimax/h3-max/image-to-video"),
+            aspect_ratios: &["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"],
+            resolutions: &["480P", "768P"],
+            durations: Some((5, 15)),
+            duration_enum: None,
+            duration_int: true,
+            duration_suffix: "",
+            audio: false,
+            audio_param_key: "generate_audio",
+            audio_always_on: true,
+            negative: false,
+            seed: true,
+            image_param_key: "image_url",
+            image_drop_keys: &["aspect_ratio"],
+        },
+        _ => return None,
+    };
+    Some(family)
+}
+
+fn resolve_family(configured: &str) -> (String, Family) {
+    let trimmed = configured.trim();
+    if let Some(found) = family(trimmed) {
+        return (trimmed.to_owned(), found);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for id in [
+        "pixverse-v6",
+        "ltx-2.3",
+        "ltx-2.5",
+        "seedance-2.0-mini",
+        "veo3.1",
+        "seedance-2.0",
+        "wan-3.0",
+        "kling-v3",
+        "minimax-h3-max",
+    ] {
+        let Some(candidate) = family(id) else {
+            continue;
+        };
+        if [candidate.text_endpoint, candidate.image_endpoint]
+            .into_iter()
+            .flatten()
+            .any(|endpoint| {
+                endpoint == trimmed
+                    || endpoint.starts_with(&format!("{trimmed}/"))
+                    || endpoint.contains(&lower)
+            })
+        {
+            return (id.to_owned(), candidate);
+        }
+    }
+    (
+        DEFAULT_FAL_MODEL.to_owned(),
+        family(DEFAULT_FAL_MODEL).expect("default family"),
+    )
+}
+
+fn clamp_duration(family: &Family, duration: Option<i64>) -> Option<i64> {
+    let duration = duration?;
+    let clamped = if let Some(values) = family.duration_enum {
+        *values
+            .iter()
+            .min_by_key(|candidate| ((*candidate - duration).abs(), **candidate))
+            .expect("non-empty duration enum")
+    } else if let Some((min, max)) = family.durations {
+        duration.clamp(min, max)
+    } else {
+        return None;
+    };
+    Some(clamped)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_family_payload(
+    family: &Family,
+    prompt: &str,
+    image_url: Option<&str>,
+    duration: Option<i64>,
+    aspect_ratio: &str,
+    resolution: &str,
+    negative_prompt: Option<&str>,
+    audio: Option<bool>,
+    seed: Option<i64>,
+) -> Value {
+    let mut payload = Map::new();
+    payload.insert("prompt".to_owned(), json!(prompt));
+    if let Some(url) = image_url {
+        payload.insert(family.image_param_key.to_owned(), json!(url));
+    }
+    if let Some(seed) = seed {
+        payload.insert("seed".to_owned(), json!(seed));
+    }
+    if !family.aspect_ratios.is_empty() && family.aspect_ratios.contains(&aspect_ratio) {
+        payload.insert("aspect_ratio".to_owned(), json!(aspect_ratio));
+    }
+    if !family.resolutions.is_empty() && family.resolutions.contains(&resolution) {
+        payload.insert("resolution".to_owned(), json!(resolution));
+    }
+    if let Some(clamped) = clamp_duration(family, duration) {
+        if family.duration_int {
+            payload.insert("duration".to_owned(), json!(clamped));
+        } else {
+            payload.insert(
+                "duration".to_owned(),
+                json!(format!("{clamped}{}", family.duration_suffix)),
+            );
+        }
+    }
+    if family.audio
+        && let Some(audio) = audio
+    {
+        payload.insert(family.audio_param_key.to_owned(), json!(audio));
+    }
+    if family.negative
+        && let Some(negative) = negative_prompt
+    {
+        payload.insert("negative_prompt".to_owned(), json!(negative));
+    }
+    if image_url.is_some() {
+        for key in family.image_drop_keys {
+            payload.remove(*key);
+        }
+    }
+    if family.id == "minimax-h3-max" {
+        payload.insert("prompt_expansion_mode".to_owned(), json!("balanced"));
+    }
+    Value::Object(payload)
+}
+
+struct Capabilities {
+    modalities: Vec<&'static str>,
+    aspect_ratios: Vec<String>,
+    resolutions: Vec<String>,
+    min_duration: i64,
+    max_duration: i64,
+    supports_audio: bool,
+    audio_always_on: bool,
+    supports_negative_prompt: bool,
+    supports_seed: bool,
+    supports_upscale: bool,
+    max_reference_images: usize,
+}
+
+fn capabilities(config: &VideoGenConfig, profile: &Path, provider: &str) -> Capabilities {
+    if provider == "fal" {
+        let model = configured_model(config, profile, "fal");
+        let (_, family) = resolve_family(&model);
+        let durations = family.durations.unwrap_or((1, 15));
+        let mut modalities = Vec::new();
+        if family.supports_text() {
+            modalities.push("text");
+        }
+        if family.supports_image() {
+            modalities.push("image");
+        }
+        return Capabilities {
+            modalities,
+            aspect_ratios: family
+                .aspect_ratios
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect(),
+            resolutions: family
+                .resolutions
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect(),
+            min_duration: durations.0,
+            max_duration: durations.1,
+            supports_audio: family.audio,
+            audio_always_on: family.audio_always_on,
+            supports_negative_prompt: family.negative,
+            supports_seed: family.seed,
+            supports_upscale: true,
+            max_reference_images: 0,
+        };
+    }
+    if provider == "xai" {
+        return Capabilities {
+            modalities: vec!["text", "image"],
+            aspect_ratios: ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"]
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect(),
+            resolutions: vec!["480p".to_owned(), "720p".to_owned()],
+            min_duration: 1,
+            max_duration: 15,
+            supports_audio: false,
+            audio_always_on: false,
+            supports_negative_prompt: false,
+            supports_seed: true,
+            supports_upscale: false,
+            max_reference_images: 7,
+        };
+    }
+    Capabilities {
+        modalities: vec!["text", "image"],
+        aspect_ratios: COMMON_ASPECT_RATIOS
+            .iter()
+            .map(|value| (*value).to_owned())
+            .collect(),
+        resolutions: COMMON_RESOLUTIONS
+            .iter()
+            .map(|value| (*value).to_owned())
+            .collect(),
+        min_duration: 1,
+        max_duration: 30,
+        supports_audio: true,
+        audio_always_on: false,
+        supports_negative_prompt: false,
+        supports_seed: true,
+        supports_upscale: false,
+        max_reference_images: 3,
+    }
+}
+
+fn is_loopback(url: &str) -> bool {
+    reqwest::Url::parse(url).ok().is_some_and(|parsed| {
+        parsed.host_str().is_some_and(|host| {
+            matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]") || host.starts_with("127.")
+        })
+    })
+}
+
+fn http_client(
+    connect_secs: u64,
+    total: Duration,
+) -> Result<reqwest::Client, (String, &'static str)> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(connect_secs.min(total.as_secs())))
+        .timeout(total)
+        .build()
+        .map_err(|error| (error.to_string(), "api_error"))
+}
+
+async fn post_json(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: Option<&str>,
+    body: &Value,
+) -> Result<(reqwest::StatusCode, Vec<u8>), String> {
+    let mut request = client
+        .post(url)
+        .header("x-idempotency-key", uuid::Uuid::new_v4().to_string())
+        .json(body);
+    if let Some(key) = api_key {
+        request = request.bearer_auth(key);
+    }
+    let response = request.send().await.map_err(request_error)?;
+    let status = response.status();
+    let bytes = media::read_body_bounded(response, media::MAX_RESPONSE_BYTES).await?;
+    Ok((status, bytes))
+}
+
+async fn get_json(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: Option<&str>,
+) -> Result<(reqwest::StatusCode, Vec<u8>), String> {
+    let mut request = client.get(url);
+    if let Some(key) = api_key {
+        request = request.bearer_auth(key);
+    }
+    let response = request.send().await.map_err(request_error)?;
+    let status = response.status();
+    let bytes = media::read_body_bounded(response, media::MAX_RESPONSE_BYTES).await?;
+    Ok((status, bytes))
+}
+
+fn request_error(error: reqwest::Error) -> String {
+    if error.is_timeout() {
+        "request timed out".to_owned()
+    } else {
+        format!("{}", error.without_url())
+    }
+}
+
+struct FalVideo {
+    url: Option<String>,
+}
+
+async fn fal_video_submit(
+    base_url: &str,
+    api_key: Option<&str>,
+    endpoint: &str,
+    payload: &Value,
+    timeout: Duration,
+) -> Result<FalVideo, String> {
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let endpoint = endpoint.trim_start_matches('/');
+    let url = format!("{}/{}", base_url.trim_end_matches('/'), endpoint);
+    let mut request = client
+        .post(&url)
+        .header("x-idempotency-key", uuid::Uuid::new_v4().to_string())
+        .json(payload);
+    if let Some(key) = api_key.filter(|key| !key.is_empty()) {
+        request = request.header("Authorization", format!("Key {key}"));
+    }
+    let response = request.send().await.map_err(request_error)?;
+    let status = response.status();
+    let bytes = media::read_body_bounded(response, media::MAX_RESPONSE_BYTES).await?;
+    if !status.is_success() {
+        return Err(format!(
+            "HTTP {}: {}",
+            status.as_u16(),
+            media::error_detail(&bytes)
+        ));
+    }
+    let body: Value =
+        serde_json::from_slice(&bytes).map_err(|_| "FAL response was not valid JSON".to_owned())?;
+    if let Some(url) = video_url_from_result(&body) {
+        return Ok(FalVideo { url: Some(url) });
+    }
+    let Some(request_id) = body.get("request_id").and_then(Value::as_str) else {
+        return Err("FAL queue response did not include request_id".to_owned());
+    };
+    let status_url = body
+        .get("status_url")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{url}/requests/{request_id}/status"));
+    let response_url = body
+        .get("response_url")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{url}/requests/{request_id}"));
+    let deadline = Instant::now() + timeout;
+    loop {
+        if Instant::now() >= deadline {
+            return Err("FAL task timed out waiting for result".to_owned());
+        }
+        let mut request = client.get(&status_url);
+        if let Some(key) = api_key.filter(|key| !key.is_empty()) {
+            request = request.header("Authorization", format!("Key {key}"));
+        }
+        let response = request.send().await.map_err(request_error)?;
+        let status = response.status();
+        let bytes = media::read_body_bounded(response, media::MAX_RESPONSE_BYTES).await?;
+        if !status.is_success() {
+            return Err(format!(
+                "HTTP {}: {}",
+                status.as_u16(),
+                media::error_detail(&bytes)
+            ));
+        }
+        let status_body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        let state = status_body
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if matches!(state.as_str(), "FAILED" | "ERROR" | "CANCELLED" | "EXPIRED") {
+            return Err(format!("FAL task failed: {}", media::error_detail(&bytes)));
+        }
+        if let Some(url) = video_url_from_result(&status_body) {
+            return Ok(FalVideo { url: Some(url) });
+        }
+        if matches!(state.as_str(), "COMPLETED" | "SUCCESS" | "OK" | "") {
+            let mut request = client.get(&response_url);
+            if let Some(key) = api_key.filter(|key| !key.is_empty()) {
+                request = request.header("Authorization", format!("Key {key}"));
+            }
+            let response = request.send().await.map_err(request_error)?;
+            let status = response.status();
+            let bytes = media::read_body_bounded(response, media::MAX_RESPONSE_BYTES).await?;
+            if !status.is_success() {
+                return Err(format!(
+                    "HTTP {}: {}",
+                    status.as_u16(),
+                    media::error_detail(&bytes)
+                ));
+            }
+            let result: Value = serde_json::from_slice(&bytes)
+                .map_err(|_| "FAL response was not valid JSON".to_owned())?;
+            let url = video_url_from_result(&result);
+            return Ok(FalVideo { url });
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
+fn video_url_from_result(body: &Value) -> Option<String> {
+    let candidate = body.get("video").or_else(|| {
+        body.get("response")
+            .and_then(|response| response.get("video"))
+    });
+    match candidate? {
+        Value::String(url) => Some(url.clone()),
+        Value::Object(map) => map.get("url").and_then(Value::as_str).map(str::to_owned),
+        _ => None,
+    }
+    .filter(|url| !url.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn family_payload_clamps_and_filters() {
+        let (_, pix) = resolve_family("pixverse-v6");
+        let payload = build_family_payload(
+            &pix,
+            "a dog",
+            None,
+            Some(99),
+            "16:9",
+            "1080p",
+            Some("blurry"),
+            Some(true),
+            Some(42),
+        );
+        assert_eq!(payload["duration"], "15");
+        assert_eq!(payload["resolution"], "1080p");
+        assert_eq!(payload["generate_audio"], true);
+        assert_eq!(payload["negative_prompt"], "blurry");
+        assert_eq!(payload["seed"], 42);
+        assert!(payload.get("aspect_ratio").is_none());
+
+        let (_, veo) = resolve_family("veo3.1");
+        let payload =
+            build_family_payload(&veo, "x", None, Some(7), "16:9", "720p", None, None, None);
+        assert_eq!(payload["duration"], "6s");
+        assert_eq!(payload["aspect_ratio"], "16:9");
+
+        let (_, wan) = resolve_family("wan-3.0");
+        let payload = build_family_payload(
+            &wan,
+            "x",
+            Some("https://example.com/a.png"),
+            Some(5),
+            "16:9",
+            "720p",
+            None,
+            Some(true),
+            None,
+        );
+        assert_eq!(payload["start_image_url"], "https://example.com/a.png");
+        assert_eq!(payload["duration"], 5);
+        assert_eq!(payload["audio"], true);
+    }
+
+    #[test]
+    fn family_resolution_accepts_endpoint_paths_and_defaults() {
+        assert_eq!(resolve_family("pixverse-v6").0, "pixverse-v6");
+        assert_eq!(
+            resolve_family("fal-ai/pixverse/v6/text-to-video").0,
+            "pixverse-v6"
+        );
+        assert_eq!(resolve_family("unknown").0, DEFAULT_FAL_MODEL);
+        assert!(resolve_family("ltx-2.5").1.supports_image());
+    }
+
+    #[test]
+    fn already_safe_endpoint_and_coercion_helpers() {
+        assert_eq!(coerce_int(Some(&json!("8"))), Some(8));
+        assert_eq!(coerce_int(Some(&json!(""))), None);
+        assert_eq!(coerce_bool(Some(&json!("YES"))), Some(true));
+        assert_eq!(coerce_bool(Some(&json!("maybe"))), None);
+        assert!(is_loopback("http://127.0.0.1:9000"));
+        assert!(!is_loopback("https://api.fal.ai"));
+    }
+}
