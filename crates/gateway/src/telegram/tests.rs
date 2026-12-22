@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::routing::post;
+use axum::http::HeaderMap;
+use axum::routing::{get, post};
 use tokio::sync::mpsc;
 
 use super::*;
@@ -10,6 +12,7 @@ use super::*;
 #[derive(Default)]
 struct Fake {
     calls: Mutex<Vec<(String, Value)>>,
+    raw: Mutex<Vec<(String, Vec<u8>)>>,
     updates: Mutex<Vec<Value>>,
     /// Canned failures for the next calls of a method.
     failures: Mutex<Vec<(String, Value)>>,
@@ -25,18 +28,35 @@ impl Fake {
             .map(|(_, body)| body.clone())
             .collect()
     }
+
+    fn raw_calls(&self, method: &str) -> Vec<Vec<u8>> {
+        self.raw
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name == method)
+            .map(|(_, body)| body.clone())
+            .collect()
+    }
 }
 
 async fn api(
     State(fake): State<Arc<Fake>>,
     Path((bot, method)): Path<(String, String)>,
-    Json(body): Json<Value>,
+    _headers: HeaderMap,
+    body: Bytes,
 ) -> Json<Value> {
     assert_eq!(bot, "botTEST:TOKEN");
+    let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     fake.calls
         .lock()
         .unwrap()
-        .push((method.clone(), body.clone()));
+        .push((method.clone(), parsed.clone()));
+    fake.raw
+        .lock()
+        .unwrap()
+        .push((method.clone(), body.to_vec()));
+    let body = parsed;
     {
         let mut failures = fake.failures.lock().unwrap();
         if let Some(index) = failures.iter().position(|(name, _)| *name == method) {
@@ -60,16 +80,39 @@ async fn api(
             }
             Value::Array(ready)
         }
-        "sendMessage" => json!({"message_id": 900}),
+        "getFile" => json!({
+            "file_id": "file-1",
+            "file_path": "photos/file_1.jpg",
+            "file_size": 12
+        }),
+        "sendMessage" | "sendPhoto" | "sendDocument" | "sendAudio" | "sendVoice" | "sendVideo"
+        | "sendSticker" => json!({"message_id": 900}),
+        "editMessageText" => json!({"message_id": 900}),
         _ => json!(true),
     };
     Json(json!({"ok": true, "result": result}))
+}
+
+async fn file(
+    State(fake): State<Arc<Fake>>,
+    Path((bot, path)): Path<(String, String)>,
+) -> impl axum::response::IntoResponse {
+    assert_eq!(bot, "botTEST:TOKEN");
+    fake.calls
+        .lock()
+        .unwrap()
+        .push((format!("GET {path}"), Value::Null));
+    (
+        [("content-type", "image/jpeg")],
+        b"\x89PNG\r\n\x1a\nimg".to_vec(),
+    )
 }
 
 async fn server() -> (Arc<Fake>, String) {
     let fake = Arc::new(Fake::default());
     let app = axum::Router::new()
         .route("/{bot}/{method}", post(api))
+        .route("/file/{bot}/{*path}", get(file))
         .with_state(fake.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -280,4 +323,483 @@ fn capabilities_measure_utf16_and_the_registry_builds_from_config() {
     };
     config.extra.insert("token".into(), json!("T"));
     assert!(registry.create_adapter("telegram", &config).is_some());
+}
+
+// ----- Extended feature coverage: media, edits/streaming, reactions, interactions, mention gating -----
+
+#[test]
+fn media_messages_normalize_attachments_and_forum_general_topic() {
+    let photo = message_event(&json!({
+        "message_id": 10, "caption": "look",
+        "chat": {"id": 1, "type": "private"},
+        "from": {"id": 1},
+        "photo": [
+            {"file_id": "small", "file_size": 10, "mime_type": "image/jpeg"},
+            {"file_id": "large", "file_size": 99, "mime_type": "image/jpeg"},
+        ],
+    }))
+    .unwrap();
+    assert_eq!(photo.message_type, MessageType::Photo);
+    assert_eq!(photo.media.len(), 1);
+    assert_eq!(photo.media[0].location, "telegram-file:large");
+    assert_eq!(photo.media[0].file_name.as_deref(), Some("photo.jpg"));
+
+    let voice = message_event(&json!({
+        "message_id": 11,
+        "chat": {"id": 1, "type": "private"},
+        "from": {"id": 1},
+        "voice": {"file_id": "v1", "duration": 3, "mime_type": "audio/ogg"},
+    }))
+    .unwrap();
+    assert_eq!(voice.message_type, MessageType::Voice);
+    assert_eq!(voice.text, "");
+    assert_eq!(voice.media[0].location, "telegram-file:v1");
+
+    let document = message_event(&json!({
+        "message_id": 12, "caption": "report",
+        "chat": {"id": 1, "type": "private"},
+        "from": {"id": 1},
+        "document": {"file_id": "d1", "file_name": "report.pdf", "mime_type": "application/pdf"},
+    }))
+    .unwrap();
+    assert_eq!(document.message_type, MessageType::Document);
+    assert_eq!(document.media[0].file_name.as_deref(), Some("report.pdf"));
+
+    let audio = message_event(&json!({
+        "message_id": 13,
+        "chat": {"id": 1, "type": "private"},
+        "from": {"id": 1},
+        "audio": {"file_id": "a1", "mime_type": "audio/mpeg"},
+    }))
+    .unwrap();
+    assert_eq!(audio.message_type, MessageType::Audio);
+
+    let video = message_event(&json!({
+        "message_id": 14,
+        "chat": {"id": 1, "type": "private"},
+        "from": {"id": 1},
+        "video": {"file_id": "vid1", "mime_type": "video/mp4", "file_name": "clip.mp4"},
+    }))
+    .unwrap();
+    assert_eq!(video.message_type, MessageType::Video);
+    assert_eq!(video.media[0].file_name.as_deref(), Some("clip.mp4"));
+
+    let general = message_event(&json!({
+        "message_id": 15, "text": "hello",
+        "chat": {"id": -100, "type": "supergroup", "is_forum": true, "title": "Forum"},
+        "from": {"id": 1},
+    }))
+    .unwrap();
+    assert_eq!(general.source.chat_type, ChatType::Forum);
+    assert_eq!(general.source.thread_id.as_deref(), Some("1"));
+    assert_eq!(general.source.parent_chat_id.as_deref(), Some("-100"));
+}
+
+#[test]
+fn mention_detection_uses_entities_and_cleans_trigger_text() {
+    let entity_message = json!({
+        "text": "hey @hermes_bot and @otherbot in https://x.test/@hermes_bot",
+        "entities": [
+            {"type": "mention", "offset": 4, "length": 11},
+            {"type": "mention", "offset": 20, "length": 9},
+        ],
+    });
+    assert!(message_mentions_bot(
+        &entity_message,
+        Some("hermes_bot"),
+        Some("777")
+    ));
+
+    let url_only = json!({"text": "https://x.test/@hermes_bot"});
+    assert!(!message_mentions_bot(
+        &url_only,
+        Some("hermes_bot"),
+        Some("777")
+    ));
+
+    let command = json!({
+        "text": "/new@hermes_bot",
+        "entities": [{"type": "bot_command", "offset": 0, "length": 15}],
+    });
+    assert!(message_mentions_bot(
+        &command,
+        Some("hermes_bot"),
+        Some("777")
+    ));
+    assert_eq!(
+        clean_trigger_text("/new@hermes_bot", Some("hermes_bot")),
+        "/new"
+    );
+    assert_eq!(
+        clean_trigger_text("  @hermes_bot   hello  ", Some("hermes_bot")),
+        "hello"
+    );
+
+    let text_mention = json!({
+        "text": "hi there",
+        "entities": [{"type": "text_mention", "offset": 0, "length": 2, "user": {"id": 777}}],
+    });
+    assert!(message_mentions_bot(
+        &text_mention,
+        Some("hermes_bot"),
+        Some("777")
+    ));
+}
+
+#[tokio::test]
+async fn inbound_media_downloads_and_caches_into_profile() {
+    let (fake, base) = server().await;
+    let profile = tempfile::tempdir().unwrap();
+    let telegram = platform(&base)
+        .with_profile(profile.path())
+        .with_allow_private_urls(true);
+    let mut event = message_event(&json!({
+        "message_id": 20, "caption": "see",
+        "chat": {"id": 1, "type": "private"},
+        "from": {"id": 1},
+        "photo": [{"file_id": "file-1", "file_size": 12, "mime_type": "image/jpeg"}],
+    }))
+    .unwrap();
+    telegram.cache_event_media(&mut event).await;
+    assert_eq!(fake.calls("getFile")[0]["file_id"], json!("file-1"));
+    let cached = std::path::PathBuf::from(&event.media[0].location);
+    assert!(cached.is_file(), "{}", cached.display());
+    assert!(cached.starts_with(profile.path().join("cache/images")));
+    assert_eq!(std::fs::read(&cached).unwrap(), b"\x89PNG\r\n\x1a\nimg");
+    assert!(event.text.starts_with("see"));
+
+    // Strict default blocks loopback URLs and leaves a user-visible notice.
+    let strict = platform(&base).with_profile(profile.path());
+    let mut blocked = message_event(&json!({
+        "message_id": 21,
+        "chat": {"id": 1, "type": "private"},
+        "from": {"id": 1},
+        "document": {"file_id": "file-1", "file_name": "secret.pdf"},
+    }))
+    .unwrap();
+    strict.cache_event_media(&mut blocked).await;
+    assert!(blocked.text.contains("[Telegram attachment notice]"));
+    assert_eq!(blocked.media[0].location, "telegram-file:file-1");
+}
+
+#[tokio::test]
+async fn outbound_media_uploads_multipart_and_enforces_policy() {
+    let (fake, base) = server().await;
+    let profile = tempfile::tempdir().unwrap();
+    let secret = profile.path().join(".env");
+    std::fs::write(&secret, b"API_KEY=secret").unwrap();
+    let telegram = platform(&base)
+        .with_profile(profile.path())
+        .with_media_policy(MediaPolicy::from_profile(profile.path()));
+
+    let blocked = telegram
+        .send_media(
+            "1",
+            &MediaAttachment {
+                kind: MessageType::Document,
+                location: secret.to_string_lossy().into_owned(),
+                mime_type: Some("text/plain".into()),
+                file_name: Some(".env".into()),
+            },
+            Some("secret"),
+        )
+        .await;
+    assert!(!blocked.success);
+    assert_eq!(blocked.error_kind, Some(SendErrorKind::Forbidden));
+    assert!(fake.calls("sendDocument").is_empty());
+
+    let cache = profile.path().join("cache/images");
+    std::fs::create_dir_all(&cache).unwrap();
+    let image = cache.join("ok.png");
+    std::fs::write(&image, b"png-upload-bytes").unwrap();
+    let uploaded = telegram
+        .send_media_with(
+            "1",
+            &MediaAttachment {
+                kind: MessageType::Photo,
+                location: image.to_string_lossy().into_owned(),
+                mime_type: Some("image/png".into()),
+                file_name: Some("ok.png".into()),
+            },
+            Some("caption"),
+            Some("5"),
+            Some(&json!({"thread_id": "9"})),
+        )
+        .await;
+    assert!(uploaded.success, "{:?}", uploaded.error);
+    assert_eq!(uploaded.message_id.as_deref(), Some("900"));
+    let raw = fake.raw_calls("sendPhoto");
+    assert_eq!(raw.len(), 1);
+    let body = String::from_utf8_lossy(&raw[0]);
+    assert!(body.contains("png-upload-bytes"));
+    assert!(body.contains("caption"));
+    assert!(body.contains("message_thread_id"));
+    assert!(body.contains("reply_to_message_id"));
+}
+
+#[tokio::test]
+async fn edits_split_overflow_drafts_stream_and_reactions_work() {
+    let (fake, base) = server().await;
+    let telegram = platform(&base);
+
+    let edited = telegram.edit_message("1", "42", "updated").await;
+    assert!(edited.success);
+    assert_eq!(
+        fake.calls("editMessageText")[0],
+        json!({"chat_id": "1", "message_id": 42, "text": "updated"})
+    );
+
+    let long = "a".repeat(MAX_MESSAGE_LENGTH + 10);
+    let split = telegram.edit_message("1", "42", &long).await;
+    assert!(split.success);
+    assert_eq!(fake.calls("editMessageText").len(), 2);
+    assert_eq!(fake.calls("sendMessage").len(), 1);
+
+    let draft = telegram.send_draft("1", 7, "partial", None).await;
+    assert!(draft.success);
+    assert_eq!(
+        fake.calls("sendMessageDraft")[0],
+        json!({"chat_id": "1", "draft_id": 7, "text": "partial"})
+    );
+
+    assert!(telegram.react("1", "42", "👀").await.success);
+    let reaction = fake.calls("setMessageReaction").pop().unwrap();
+    assert_eq!(
+        reaction["reaction"],
+        json!([{"type": "emoji", "emoji": "👀"}])
+    );
+    assert!(telegram.remove_reaction("1", "42", "👀").await.success);
+    let removed = fake.calls("setMessageReaction").pop().unwrap();
+    assert_eq!(removed["reaction"], json!([]));
+    assert!(telegram.delete_message("1", "42").await);
+
+    let mut event = message_event(&json!({
+        "message_id": 42, "text": "hi",
+        "chat": {"id": 1, "type": "private"},
+        "from": {"id": 1},
+    }))
+    .unwrap();
+    telegram.on_processing_start(&event).await;
+    assert_eq!(
+        fake.calls("setMessageReaction").pop().unwrap()["reaction"],
+        json!([{"type": "emoji", "emoji": "👀"}])
+    );
+    event.message_id = Some("42".into());
+    telegram.on_processing_complete(&event, true).await;
+    assert_eq!(
+        fake.calls("setMessageReaction").pop().unwrap()["reaction"],
+        json!([{"type": "emoji", "emoji": "👍"}])
+    );
+    telegram.on_processing_complete(&event, false).await;
+    assert_eq!(
+        fake.calls("setMessageReaction").pop().unwrap()["reaction"],
+        json!([{"type": "emoji", "emoji": "👎"}])
+    );
+    assert!(telegram.capabilities().supports_draft_streaming);
+}
+
+#[tokio::test]
+async fn inline_prompts_authorize_callbacks_and_record_decisions() {
+    let (fake, base) = server().await;
+    let telegram = Arc::new(platform(&base).with_allowed_users(["42".to_owned()]));
+    assert!(telegram.connect().await.unwrap());
+
+    let approval = telegram
+        .send_exec_approval("42", "rm -rf /tmp/x", "sess-1", Some("dangerous"))
+        .await;
+    assert!(approval.success);
+    let posted = fake.calls("sendMessage").pop().unwrap();
+    let keyboard = posted["reply_markup"]["inline_keyboard"].clone();
+    let buttons = keyboard.as_array().unwrap();
+    assert_eq!(buttons.len(), 2);
+    let data = buttons[0][0]["callback_data"].as_str().unwrap().to_owned();
+    assert!(data.starts_with("ea:once:"));
+    assert!(posted["text"].as_str().unwrap().contains("rm -rf /tmp/x"));
+
+    let click = |id: &str, user: &str, data: &str| {
+        json!({
+            "update_id": 1,
+            "callback_query": {
+                "id": id,
+                "from": {"id": user.parse::<i64>().unwrap(), "is_bot": false, "username": "owner"},
+                "data": data,
+                "message": {
+                    "message_id": 900,
+                    "text": "Approval required",
+                    "chat": {"id": 42, "type": "private"},
+                },
+            }
+        })
+    };
+
+    assert!(
+        telegram
+            .handle_callback_query(&click("q1", "42", &data))
+            .await
+    );
+    let answer = fake.calls("answerCallbackQuery").pop().unwrap();
+    assert_eq!(answer["callback_query_id"], json!("q1"));
+    assert!(answer["text"].as_str().unwrap().contains("Approved once"));
+    let edit = fake.calls("editMessageText").pop().unwrap();
+    assert_eq!(edit["reply_markup"], json!({"inline_keyboard": []}));
+    let decisions = telegram.interaction_decisions();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0]["choice"], json!("once"));
+    assert_eq!(decisions[0]["session_key"], json!("sess-1"));
+
+    // Double click refused.
+    assert!(
+        telegram
+            .handle_callback_query(&click("q2", "42", &data))
+            .await
+    );
+    let answer = fake.calls("answerCallbackQuery").pop().unwrap();
+    assert!(
+        answer["text"]
+            .as_str()
+            .unwrap()
+            .contains("already been resolved")
+    );
+    assert_eq!(telegram.interaction_decisions().len(), 1);
+
+    // Stranger refused before state mutation.
+    let stranger = telegram
+        .send_slash_confirm("42", "Confirm", "Run /reset?", "sess-2", "c1", None)
+        .await;
+    assert!(stranger.success);
+    let posted = fake.calls("sendMessage").pop().unwrap();
+    let data = posted["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(data, "sc:once:c1");
+    assert!(
+        telegram
+            .handle_callback_query(&click("q3", "99", &data))
+            .await
+    );
+    let answer = fake.calls("answerCallbackQuery").pop().unwrap();
+    assert!(answer["text"].as_str().unwrap().contains("not authorized"));
+    assert_eq!(telegram.interaction_decisions().len(), 1);
+    assert!(
+        telegram
+            .handle_callback_query(&click("q4", "42", &data))
+            .await
+    );
+    assert_eq!(telegram.interaction_decisions().len(), 2);
+    assert_eq!(
+        telegram.interaction_decisions()[1]["kind"],
+        json!("slash_confirm")
+    );
+
+    // Clarify choice tap.
+    let clarify = telegram
+        .send_clarify(
+            "42",
+            "Which environment?",
+            &["staging".to_owned(), "production".to_owned()],
+            "cl1",
+            "sess-3",
+            None,
+        )
+        .await;
+    assert!(clarify.success);
+    let posted = fake.calls("sendMessage").pop().unwrap();
+    let data = posted["reply_markup"]["inline_keyboard"][1][0]["callback_data"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(data, "cl:cl1:1");
+    assert!(
+        telegram
+            .handle_callback_query(&click("q5", "42", &data))
+            .await
+    );
+    let decisions = telegram.interaction_decisions();
+    assert_eq!(decisions.len(), 3);
+    assert_eq!(decisions[2]["kind"], json!("clarify"));
+    assert_eq!(decisions[2]["choice"], json!("production"));
+    assert_eq!(decisions[2]["index"], json!(1));
+
+    // Stale callback answer reports false instead of panicking.
+    fake.failures.lock().unwrap().push((
+        "answerCallbackQuery".to_owned(),
+        json!({"ok": false, "error_code": 400, "description": "Bad Request: query is too old and response timeout expired or query id is invalid"}),
+    ));
+    assert!(
+        !telegram
+            .answer_callback_query("old", Some("late"), false)
+            .await
+    );
+}
+
+#[tokio::test]
+async fn group_mention_gating_filters_and_cleans_triggers() {
+    let (fake, base) = server().await;
+    let mut config = PlatformConfig {
+        enabled: true,
+        ..PlatformConfig::default()
+    };
+    config.extra.insert("require_mention".into(), json!(true));
+    let telegram = Arc::new(platform(&base).with_config(config));
+    assert!(telegram.connect().await.unwrap());
+    fake.updates.lock().unwrap().extend([
+        json!({"update_id": 1, "message": {
+            "message_id": 1, "text": "chatter without mention",
+            "chat": {"id": -100, "type": "supergroup", "title": "Team"},
+            "from": {"id": 1, "is_bot": false, "username": "ann"},
+        }}),
+        json!({"update_id": 2, "message": {
+            "message_id": 2, "text": "@hermes_bot hello group",
+            "entities": [{"type": "mention", "offset": 0, "length": 11}],
+            "chat": {"id": -100, "type": "supergroup", "title": "Team"},
+            "from": {"id": 1, "is_bot": false, "username": "ann"},
+        }}),
+        json!({"update_id": 3, "message": {
+            "message_id": 3, "text": "reply follow-up",
+            "chat": {"id": -100, "type": "supergroup", "title": "Team"},
+            "from": {"id": 1, "is_bot": false, "username": "ann"},
+            "reply_to_message": {"message_id": 99, "from": {"id": 777, "is_bot": true, "username": "hermes_bot"}},
+        }}),
+    ]);
+    let (sender, mut receiver) = mpsc::channel(8);
+    let shutdown = CancellationToken::new();
+    let listener = {
+        let telegram = telegram.clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move { telegram.listen(sender, shutdown).await })
+    };
+    let first = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.text, "hello group");
+    assert_eq!(first.source.chat_id, "-100");
+    let second = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.text, "reply follow-up");
+    assert!(receiver.try_recv().is_err());
+    shutdown.cancel();
+    listener.await.unwrap().unwrap();
+}
+
+#[test]
+fn registry_entry_wires_profile_and_callbacks() {
+    let registry = crate::registry::PlatformRegistry::with_builtin();
+    let entry = registry.get("telegram").unwrap();
+    assert_eq!(entry.authz, authz_names());
+    let profile = tempfile::tempdir().unwrap();
+    let mut config = PlatformConfig {
+        enabled: true,
+        ..PlatformConfig::default()
+    };
+    config.extra.insert("token".into(), json!("T"));
+    config.extra.insert(
+        "profile_root".into(),
+        json!(profile.path().to_string_lossy()),
+    );
+    let adapter = registry.create_adapter("telegram", &config).unwrap();
+    assert_eq!(adapter.id(), PlatformId::new("telegram"));
 }

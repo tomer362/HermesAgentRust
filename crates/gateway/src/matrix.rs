@@ -1,0 +1,1875 @@
+//! Matrix homeserver adapter (Client-Server API), ported from upstream
+//! `plugins/platforms/matrix/adapter.py`.
+//!
+//! Text-first: password or access-token authentication (`whoami` / `login`), `/sync` long polling
+//! with since tokens, `m.room.message` normalization (text, media, replies, threads, mentions,
+//! DM vs group via `m.direct` / member count), mention gating (`require_mention` default true,
+//! `free_response_rooms`, `allowed_rooms`), outbound chunking by UTF-8 bytes, edits
+//! (`m.replace`), reactions (`m.annotation`) with redaction for removal, typing, authenticated
+//! media upload/download cached under `<profile>/cache/...`, and processing lifecycle reactions.
+//!
+//! Remaining gaps: end-to-end encryption (Olm/Megolm), invite auto-join, cross-signing/key
+//! verification, model/picker/approval reaction prompts, catch-up replay windows, proxies,
+//! formatted HTML/markdown rendering beyond plain body, and encrypted media decryption.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use regex::Regex;
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+use crate::authz::AuthzNames;
+use crate::chunking::chunk_markdown_message_with;
+use crate::media::{self, FetchPolicy, MediaKind, MediaPolicy};
+use crate::platform::{
+    ChatType, InboundSender, LengthUnit, MediaAttachment, MessageEvent, MessageType, Platform,
+    PlatformCapabilities, PlatformConfig, PlatformId, SendErrorKind, SendResult, SessionSource,
+};
+use crate::registry::{PlatformEntry, PlatformSource};
+
+pub const DEFAULT_MAX_MESSAGE_LENGTH: usize = 15_000;
+const MAX_MESSAGE_LENGTH_CEILING: usize = 15_000;
+const DEFAULT_MAX_MEDIA_BYTES: u64 = 100 * 1024 * 1024;
+const DEFAULT_SYNC_TIMEOUT_MS: u64 = 30_000;
+const SEEN_EVENT_LIMIT: usize = 1000;
+
+/// Authorization env names declared by upstream `matrix/gateway_env.py`.
+pub fn authz_names() -> AuthzNames {
+    AuthzNames {
+        allowed_users_env: Some("MATRIX_ALLOWED_USERS".to_owned()),
+        allow_all_env: Some("MATRIX_ALLOW_ALL_USERS".to_owned()),
+        allow_bots_env: None,
+        group_users_env: None,
+        group_chats_env: None,
+        allowlist_suppresses_pairing: true,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MatrixConfig {
+    pub homeserver: String,
+    pub access_token: String,
+    pub user_id: String,
+    pub password: String,
+    pub device_id: String,
+    pub max_message_length: usize,
+    pub max_media_bytes: u64,
+    pub require_mention: bool,
+    pub thread_require_mention: bool,
+    pub auto_thread: bool,
+    pub session_scope: String,
+    pub process_notices: bool,
+    pub reactions: bool,
+    pub allowed_rooms: HashSet<String>,
+    pub free_response_rooms: HashSet<String>,
+    pub sync_timeout_ms: u64,
+}
+
+impl Default for MatrixConfig {
+    fn default() -> Self {
+        Self {
+            homeserver: String::new(),
+            access_token: String::new(),
+            user_id: String::new(),
+            password: String::new(),
+            device_id: String::new(),
+            max_message_length: DEFAULT_MAX_MESSAGE_LENGTH,
+            max_media_bytes: DEFAULT_MAX_MEDIA_BYTES,
+            require_mention: true,
+            thread_require_mention: false,
+            auto_thread: true,
+            session_scope: "auto".to_owned(),
+            process_notices: false,
+            reactions: true,
+            allowed_rooms: HashSet::new(),
+            free_response_rooms: HashSet::new(),
+            sync_timeout_ms: DEFAULT_SYNC_TIMEOUT_MS,
+        }
+    }
+}
+
+fn extra_text(
+    extra: &BTreeMap<String, Value>,
+    key: &str,
+    env_name: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    extra
+        .get(key)
+        .and_then(|value| match value {
+            Value::String(text) => Some(text.trim().to_owned()),
+            Value::Number(number) => Some(number.to_string()),
+            Value::Bool(flag) => Some(flag.to_string()),
+            _ => None,
+        })
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            env(env_name)
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        })
+}
+
+fn extra_bool(
+    extra: &BTreeMap<String, Value>,
+    key: &str,
+    env_name: &str,
+    default: bool,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    match extra.get(key) {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => default,
+        },
+        Some(Value::Number(number)) => number.as_f64().is_some_and(|value| value != 0.0),
+        _ => match env(env_name) {
+            Some(text) => match text.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" => false,
+                _ => default,
+            },
+            None => default,
+        },
+    }
+}
+
+fn extra_csv(
+    extra: &BTreeMap<String, Value>,
+    key: &str,
+    env_name: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> HashSet<String> {
+    let raw = extra.get(key).map_or_else(
+        || env(env_name).unwrap_or_default(),
+        |value| match value {
+            Value::String(text) => text.clone(),
+            Value::Array(items) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(","),
+            _ => String::new(),
+        },
+    );
+    crate::authz::allow_set(&raw).into_iter().collect()
+}
+
+impl MatrixConfig {
+    pub fn new(homeserver: impl Into<String>, access_token: impl Into<String>) -> Self {
+        Self {
+            homeserver: homeserver.into().trim().trim_end_matches('/').to_owned(),
+            access_token: access_token.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Parse `platforms.matrix` extra with `MATRIX_*` env fallbacks.
+    pub fn from_extra(
+        extra: &BTreeMap<String, Value>,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> Self {
+        let defaults = Self::default();
+        let homeserver = extra_text(extra, "homeserver", "MATRIX_HOMESERVER", env)
+            .or_else(|| env("MATRIX_HOMESERVER_URL").map(|value| value.trim().to_owned()))
+            .unwrap_or_default();
+        let max_message_length = extra_text(
+            extra,
+            "max_message_length",
+            "MATRIX_MAX_MESSAGE_LENGTH",
+            env,
+        )
+        .and_then(|raw| raw.parse::<usize>().ok())
+        .map_or(defaults.max_message_length, |value| {
+            value.clamp(500, MAX_MESSAGE_LENGTH_CEILING)
+        });
+        let session_scope = extra_text(extra, "session_scope", "MATRIX_SESSION_SCOPE", env)
+            .map(|scope| scope.to_ascii_lowercase())
+            .filter(|scope| matches!(scope.as_str(), "auto" | "room" | "thread"))
+            .unwrap_or_else(|| defaults.session_scope.clone());
+        Self {
+            homeserver: homeserver.trim_end_matches('/').to_owned(),
+            access_token: extra_text(extra, "access_token", "MATRIX_ACCESS_TOKEN", env)
+                .unwrap_or_default(),
+            user_id: extra_text(extra, "user_id", "MATRIX_USER_ID", env).unwrap_or_default(),
+            password: extra_text(extra, "password", "MATRIX_PASSWORD", env).unwrap_or_default(),
+            device_id: extra_text(extra, "device_id", "MATRIX_DEVICE_ID", env).unwrap_or_default(),
+            max_message_length,
+            max_media_bytes: extra_text(extra, "max_media_bytes", "MATRIX_MAX_MEDIA_BYTES", env)
+                .and_then(|raw| raw.parse::<u64>().ok())
+                .unwrap_or(defaults.max_media_bytes)
+                .max(1),
+            require_mention: extra_bool(
+                extra,
+                "require_mention",
+                "MATRIX_REQUIRE_MENTION",
+                defaults.require_mention,
+                env,
+            ),
+            thread_require_mention: extra_bool(
+                extra,
+                "thread_require_mention",
+                "MATRIX_THREAD_REQUIRE_MENTION",
+                defaults.thread_require_mention,
+                env,
+            ),
+            auto_thread: extra_bool(
+                extra,
+                "auto_thread",
+                "MATRIX_AUTO_THREAD",
+                defaults.auto_thread,
+                env,
+            ),
+            session_scope,
+            process_notices: extra_bool(
+                extra,
+                "process_notices",
+                "MATRIX_PROCESS_NOTICES",
+                defaults.process_notices,
+                env,
+            ),
+            reactions: extra_bool(
+                extra,
+                "reactions",
+                "MATRIX_REACTIONS",
+                defaults.reactions,
+                env,
+            ),
+            allowed_rooms: extra_csv(extra, "allowed_rooms", "MATRIX_ALLOWED_ROOMS", env),
+            free_response_rooms: extra_csv(
+                extra,
+                "free_response_rooms",
+                "MATRIX_FREE_RESPONSE_ROOMS",
+                env,
+            ),
+            sync_timeout_ms: extra_text(extra, "sync_timeout_ms", "MATRIX_SYNC_TIMEOUT_MS", env)
+                .and_then(|raw| raw.parse::<u64>().ok())
+                .unwrap_or(defaults.sync_timeout_ms),
+        }
+    }
+
+    pub fn authenticated(&self) -> bool {
+        !self.access_token.trim().is_empty()
+            || (!self.user_id.trim().is_empty() && !self.password.is_empty())
+    }
+}
+
+/// Matrix Client-Server API failure.
+#[derive(Debug, Clone)]
+struct MatrixError {
+    status: u16,
+    errcode: Option<String>,
+    message: String,
+    retry_after: Option<f64>,
+}
+
+impl std::fmt::Display for MatrixError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.errcode {
+            Some(code) => write!(
+                formatter,
+                "Matrix API error {code} (HTTP {}): {}",
+                self.status, self.message
+            ),
+            None => write!(
+                formatter,
+                "Matrix request failed (HTTP {}): {}",
+                self.status, self.message
+            ),
+        }
+    }
+}
+
+impl std::error::Error for MatrixError {}
+
+impl MatrixError {
+    fn kind(&self) -> SendErrorKind {
+        let code = self.errcode.as_deref().unwrap_or("");
+        match code {
+            "M_UNKNOWN_TOKEN" | "M_FORBIDDEN" | "M_MISSING_TOKEN" | "M_UNAUTHORIZED" => {
+                SendErrorKind::Forbidden
+            }
+            "M_NOT_FOUND" => SendErrorKind::NotFound,
+            "M_LIMIT_EXCEEDED" => SendErrorKind::RateLimited,
+            "M_TOO_LARGE" => SendErrorKind::TooLong,
+            "M_BAD_JSON" | "M_NOT_JSON" | "M_INVALID_PARAM" | "M_UNRECOGNIZED" => {
+                SendErrorKind::BadFormat
+            }
+            _ => match self.status {
+                401 | 403 => SendErrorKind::Forbidden,
+                404 => SendErrorKind::NotFound,
+                429 => SendErrorKind::RateLimited,
+                400 => SendErrorKind::BadFormat,
+                status if status >= 500 || status == 0 => SendErrorKind::Transient,
+                _ => SendErrorKind::Unknown,
+            },
+        }
+    }
+
+    fn transport(message: impl Into<String>) -> Self {
+        Self {
+            status: 0,
+            errcode: None,
+            message: message.into(),
+            retry_after: None,
+        }
+    }
+
+    fn is_auth_failure(&self) -> bool {
+        matches!(
+            self.errcode.as_deref(),
+            Some("M_UNKNOWN_TOKEN" | "M_MISSING_TOKEN" | "M_UNAUTHORIZED")
+        ) || self.status == 401
+    }
+}
+
+struct SeenEvents {
+    order: VecDeque<String>,
+    set: HashSet<String>,
+}
+
+impl SeenEvents {
+    fn new() -> Self {
+        Self {
+            order: VecDeque::new(),
+            set: HashSet::new(),
+        }
+    }
+
+    fn insert(&mut self, event_id: &str) -> bool {
+        if event_id.is_empty() {
+            return true;
+        }
+        if self.set.contains(event_id) {
+            return false;
+        }
+        if self.order.len() >= SEEN_EVENT_LIMIT
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.set.remove(&oldest);
+        }
+        self.order.push_back(event_id.to_owned());
+        self.set.insert(event_id.to_owned());
+        true
+    }
+}
+
+pub struct MatrixPlatform {
+    client: reqwest::Client,
+    config: MatrixConfig,
+    extra: BTreeMap<String, Value>,
+    access_token: Mutex<String>,
+    user_id: Mutex<Option<String>>,
+    device_id: Mutex<Option<String>>,
+    profile: Option<PathBuf>,
+    media_policy: Option<MediaPolicy>,
+    allow_private_urls: bool,
+    seen: Mutex<SeenEvents>,
+    txn: AtomicU64,
+    reaction_events: Mutex<HashMap<(String, String, String), String>>,
+    pending_reactions: Mutex<HashMap<(String, String), String>>,
+    stop: Mutex<Option<CancellationToken>>,
+}
+
+impl MatrixPlatform {
+    pub fn new(config: MatrixConfig) -> Result<Self> {
+        if config.homeserver.trim().is_empty() {
+            bail!("Matrix requires a homeserver URL");
+        }
+        if !config.authenticated() {
+            bail!("Matrix requires an access token or user_id + password");
+        }
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .context("build the Matrix HTTP client")?;
+        Ok(Self {
+            client,
+            access_token: Mutex::new(config.access_token.trim().to_owned()),
+            user_id: Mutex::new(
+                (!config.user_id.trim().is_empty()).then(|| config.user_id.trim().to_owned()),
+            ),
+            device_id: Mutex::new(
+                (!config.device_id.trim().is_empty()).then(|| config.device_id.trim().to_owned()),
+            ),
+            config,
+            extra: BTreeMap::new(),
+            profile: None,
+            media_policy: None,
+            allow_private_urls: false,
+            seen: Mutex::new(SeenEvents::new()),
+            txn: AtomicU64::new(1),
+            reaction_events: Mutex::default(),
+            pending_reactions: Mutex::default(),
+            stop: Mutex::default(),
+        })
+    }
+
+    #[must_use]
+    pub fn with_profile(mut self, profile: impl Into<PathBuf>) -> Self {
+        self.profile = Some(profile.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_media_policy(mut self, policy: MediaPolicy) -> Self {
+        self.media_policy = Some(policy);
+        self
+    }
+
+    #[must_use]
+    pub fn with_allow_private_urls(mut self, allow: bool) -> Self {
+        self.allow_private_urls = allow;
+        self
+    }
+
+    #[must_use]
+    pub fn with_sync_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.config.sync_timeout_ms = timeout_ms;
+        self
+    }
+
+    #[must_use]
+    pub fn with_extra(mut self, extra: BTreeMap<String, Value>) -> Self {
+        self.extra = extra;
+        self
+    }
+
+    pub fn user_id(&self) -> Option<String> {
+        self.user_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn token(&self) -> String {
+        self.access_token
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn homeserver(&self) -> &str {
+        self.config.homeserver.trim_end_matches('/')
+    }
+
+    fn encode_segment(segment: &str) -> String {
+        let mut out = String::with_capacity(segment.len());
+        for byte in segment.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                out.push(byte as char);
+            } else {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        out
+    }
+
+    fn next_txn(&self) -> String {
+        let counter = self.txn.fetch_add(1, Ordering::Relaxed);
+        format!("hermes-{counter}-{}", uuid::Uuid::new_v4().simple())
+    }
+
+    fn redact(&self, text: &str) -> String {
+        let token = self.token();
+        if token.is_empty() {
+            text.to_owned()
+        } else {
+            text.replace(&token, "<redacted>")
+        }
+    }
+
+    async fn request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+        timeout: Duration,
+    ) -> Result<Value, MatrixError> {
+        let url = format!("{}{}", self.homeserver(), path);
+        let mut request = self
+            .client
+            .request(method, &url)
+            .timeout(timeout)
+            .header("Accept", "application/json");
+        let token = self.token();
+        if !token.is_empty() {
+            request = request.bearer_auth(token);
+        }
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|error| MatrixError::transport(self.redact(&error.to_string())))?;
+        let status = response.status().as_u16();
+        let retry_header = response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<f64>().ok());
+        let payload: Value = response.json().await.unwrap_or(Value::Null);
+        if (200..300).contains(&status) {
+            return Ok(payload);
+        }
+        let errcode = payload
+            .get("errcode")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let message = payload
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown error")
+            .to_owned();
+        let retry_after = payload
+            .get("retry_after_ms")
+            .and_then(Value::as_f64)
+            .map(|ms| ms / 1000.0)
+            .or(retry_header);
+        Err(MatrixError {
+            status,
+            errcode,
+            message,
+            retry_after,
+        })
+    }
+
+    fn send_result(&self, result: Result<Value, MatrixError>) -> SendResult {
+        match result {
+            Ok(payload) => SendResult::ok(
+                payload
+                    .get("event_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            ),
+            Err(error) => {
+                let mut failed = SendResult::failed(error.to_string(), error.kind());
+                failed.retry_after_secs = error.retry_after;
+                failed
+            }
+        }
+    }
+
+    async fn send_event(
+        &self,
+        room_id: &str,
+        event_type: &str,
+        content: &Value,
+    ) -> Result<Value, MatrixError> {
+        let txn = self.next_txn();
+        let path = format!(
+            "/_matrix/client/v3/rooms/{}/send/{}/{}",
+            Self::encode_segment(room_id),
+            Self::encode_segment(event_type),
+            txn
+        );
+        self.request(
+            reqwest::Method::PUT,
+            &path,
+            Some(content),
+            Duration::from_secs(45),
+        )
+        .await
+    }
+
+    fn build_text_content(text: &str) -> Value {
+        let mut content = json!({"msgtype": "m.text", "body": text});
+        let mentions: Vec<String> = {
+            static MENTION: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r"(?:^|[^\w/])@([A-Za-z0-9._=\-/+]+:[A-Za-z0-9.:\-]+)").unwrap()
+            });
+            let mut found: Vec<String> = MENTION
+                .captures_iter(text)
+                .filter_map(|capture| capture.get(1).map(|m| format!("@{}", m.as_str())))
+                .collect();
+            found.sort();
+            found.dedup();
+            found
+        };
+        if !mentions.is_empty() {
+            content["m.mentions"] = json!({"user_ids": mentions});
+        }
+        content
+    }
+
+    fn apply_relations(content: &mut Value, reply_to: Option<&str>, metadata: Option<&Value>) {
+        let thread_id = metadata
+            .and_then(|metadata| metadata.get("thread_id"))
+            .and_then(|value| match value {
+                Value::String(text) if !text.is_empty() => Some(text.clone()),
+                Value::Number(number) => Some(number.to_string()),
+                _ => None,
+            });
+        if let Some(reply_to) = reply_to.filter(|value| !value.trim().is_empty()) {
+            content["m.relates_to"] = json!({"m.in_reply_to": {"event_id": reply_to}});
+        }
+        if let Some(thread_id) = thread_id {
+            let relates = content
+                .as_object_mut()
+                .and_then(|object| object.get_mut("m.relates_to"))
+                .and_then(Value::as_object_mut);
+            if let Some(relates) = relates {
+                relates.insert("rel_type".to_owned(), json!("m.thread"));
+                relates.insert("event_id".to_owned(), json!(thread_id));
+                relates.insert("is_falling_back".to_owned(), json!(true));
+                relates
+                    .entry("m.in_reply_to".to_owned())
+                    .or_insert_with(|| json!({"event_id": reply_to.unwrap_or(&thread_id)}));
+            } else {
+                content["m.relates_to"] = json!({
+                    "rel_type": "m.thread",
+                    "event_id": thread_id,
+                    "is_falling_back": true,
+                    "m.in_reply_to": {"event_id": reply_to.unwrap_or(&thread_id)},
+                });
+            }
+        }
+    }
+
+    fn validate_outbound_media(&self, location: &str) -> Option<SendResult> {
+        let policy = self.media_policy.as_ref()?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs_f64())
+            .unwrap_or(0.0);
+        if policy.validate(location, now).is_none() {
+            return Some(SendResult::failed(
+                format!("media delivery blocked by policy: {location}"),
+                SendErrorKind::Forbidden,
+            ));
+        }
+        None
+    }
+
+    fn download_policy(&self) -> FetchPolicy {
+        FetchPolicy {
+            allow_private: self.allow_private_urls,
+            fake_ip_ranges: Vec::new(),
+            max_bytes: self.config.max_media_bytes,
+            require_slack_cdn: false,
+            max_redirects: 3,
+        }
+    }
+
+    async fn upload_media_bytes(
+        &self,
+        bytes: Vec<u8>,
+        filename: &str,
+        mime: &str,
+    ) -> Result<String, MatrixError> {
+        let api = self.homeserver();
+        let url = format!("{api}/_matrix/media/v3/upload");
+        let response = self
+            .client
+            .post(url)
+            .query(&[("filename", filename)])
+            .bearer_auth(self.token())
+            .header("Content-Type", mime)
+            .body(bytes)
+            .timeout(Duration::from_secs(120))
+            .send()
+            .await
+            .map_err(|error| MatrixError::transport(self.redact(&error.to_string())))?;
+        let status = response.status().as_u16();
+        let payload: Value = response.json().await.unwrap_or(Value::Null);
+        if !(200..300).contains(&status) {
+            return Err(MatrixError {
+                status,
+                errcode: payload
+                    .get("errcode")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                message: payload
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("upload failed")
+                    .to_owned(),
+                retry_after: None,
+            });
+        }
+        payload
+            .get("content_uri")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .filter(|uri| uri.starts_with("mxc://"))
+            .ok_or_else(|| MatrixError::transport("upload response missing content_uri"))
+    }
+
+    /// Upload a media attachment and send it as an `m.image`/`m.file`/`m.audio`/`m.video` event.
+    pub async fn send_media_with(
+        &self,
+        room_id: &str,
+        attachment: &MediaAttachment,
+        caption: Option<&str>,
+        reply_to: Option<&str>,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        let location = attachment.location.trim();
+        if location.is_empty() {
+            return SendResult::failed("media location is empty", SendErrorKind::BadFormat);
+        }
+        let (bytes, filename, mime) = if location.starts_with("http://")
+            || location.starts_with("https://")
+        {
+            match media::fetch_media(&self.client, location, None, &self.download_policy()).await {
+                Ok(fetched) => {
+                    let mime = fetched
+                        .content_type
+                        .or_else(|| attachment.mime_type.clone())
+                        .unwrap_or_else(|| "application/octet-stream".to_owned());
+                    let filename = attachment
+                        .file_name
+                        .clone()
+                        .or_else(|| {
+                            location
+                                .split('?')
+                                .next()
+                                .and_then(|url| url.rsplit('/').next())
+                                .filter(|name| !name.is_empty())
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_else(|| "attachment.bin".to_owned());
+                    (fetched.bytes, filename, mime)
+                }
+                Err(error) => return SendResult::failed(error, SendErrorKind::BadFormat),
+            }
+        } else {
+            let path_text = location.strip_prefix("file://").unwrap_or(location);
+            let path = Path::new(path_text);
+            if !path.is_file() {
+                return SendResult::failed(
+                    format!("File not found: {path_text}"),
+                    SendErrorKind::NotFound,
+                );
+            }
+            if let Some(blocked) = self.validate_outbound_media(path_text) {
+                return blocked;
+            }
+            let Ok(bytes) = std::fs::read(path) else {
+                return SendResult::failed(
+                    format!("Cannot read file {path_text}"),
+                    SendErrorKind::Unknown,
+                );
+            };
+            if bytes.len() as u64 > self.config.max_media_bytes {
+                return SendResult::failed(
+                    format!(
+                        "Media file exceeds Matrix limit ({} > {} bytes)",
+                        bytes.len(),
+                        self.config.max_media_bytes
+                    ),
+                    SendErrorKind::TooLong,
+                );
+            }
+            let filename = attachment
+                .file_name
+                .clone()
+                .or_else(|| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| "attachment.bin".to_owned());
+            let mime = attachment
+                .mime_type
+                .clone()
+                .unwrap_or_else(|| mime_for_filename(&filename).to_owned());
+            (bytes, filename, mime)
+        };
+        let size = bytes.len();
+        let mxc = match self.upload_media_bytes(bytes, &filename, &mime).await {
+            Ok(uri) => uri,
+            Err(error) => {
+                let mut failed = SendResult::failed(error.to_string(), error.kind());
+                failed.retry_after_secs = error.retry_after;
+                return failed;
+            }
+        };
+        let msgtype = match attachment.kind {
+            MessageType::Photo => "m.image",
+            MessageType::Video => "m.video",
+            MessageType::Audio | MessageType::Voice => "m.audio",
+            _ => "m.file",
+        };
+        let mut content = json!({
+            "msgtype": msgtype,
+            "body": caption.filter(|value| !value.trim().is_empty()).unwrap_or(&filename),
+            "url": mxc,
+            "info": {"mimetype": mime, "size": size},
+        });
+        if attachment.kind == MessageType::Voice {
+            content["org.matrix.msc3245.voice"] = json!({});
+        }
+        Self::apply_relations(&mut content, reply_to, metadata);
+        self.send_result(self.send_event(room_id, "m.room.message", &content).await)
+    }
+
+    /// Download and cache an event's `mxc://` attachments into `<profile>/cache/...`.
+    pub async fn cache_event_media(&self, event: &mut MessageEvent) {
+        let Some(profile) = self.profile.clone() else {
+            return;
+        };
+        let mut notices = Vec::new();
+        for attachment in &mut event.media {
+            let Some(rest) = attachment.location.strip_prefix("mxc://") else {
+                continue;
+            };
+            let Some((server, media_id)) = rest.split_once('/') else {
+                notices.push("attachment: malformed mxc URL".to_owned());
+                continue;
+            };
+            let server = Self::encode_segment(server);
+            let media_id = Self::encode_segment(media_id);
+            let url = format!(
+                "{}/_matrix/client/v1/media/download/{server}/{media_id}",
+                self.homeserver()
+            );
+            let bearer = format!("Bearer {}", self.token());
+            match media::fetch_media_with_headers(
+                &self.client,
+                &url,
+                &[("Authorization", bearer.as_str())],
+                &self.download_policy(),
+            )
+            .await
+            {
+                Ok(fetched) => {
+                    let mime = fetched
+                        .content_type
+                        .or_else(|| attachment.mime_type.clone());
+                    let kind = match attachment.kind {
+                        MessageType::Photo => MediaKind::Image,
+                        MessageType::Video => MediaKind::Video,
+                        MessageType::Audio | MessageType::Voice => MediaKind::Audio,
+                        _ => mime
+                            .as_deref()
+                            .map_or(MediaKind::Document, MediaKind::from_mime),
+                    };
+                    let ext = attachment
+                        .file_name
+                        .as_deref()
+                        .and_then(|name| Path::new(name).extension().and_then(|e| e.to_str()))
+                        .map(|ext| format!(".{ext}"))
+                        .unwrap_or_else(|| {
+                            media::extension_for_mime(mime.as_deref().unwrap_or(""), ".bin")
+                        });
+                    match media::cache_media_bytes(&profile, kind, &ext, &fetched.bytes) {
+                        Ok(path) => {
+                            attachment.mime_type = mime;
+                            attachment.location = path.to_string_lossy().into_owned();
+                        }
+                        Err(error) => {
+                            notices.push(format!("{media_id}: cache write failed: {error}"))
+                        }
+                    }
+                }
+                Err(error) => notices.push(format!("{media_id}: {error}")),
+            }
+        }
+        if !notices.is_empty() {
+            let block = format!(
+                "[Matrix attachment notice]\n{}",
+                notices
+                    .iter()
+                    .map(|notice| format!("- {notice}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            event.text = if event.text.trim().is_empty() {
+                block
+            } else {
+                format!("{block}\n\n{}", event.text)
+            };
+        }
+    }
+
+    async fn run_sync_once(
+        &self,
+        since: Option<&str>,
+        inbound: &InboundSender,
+    ) -> Result<Option<String>, MatrixError> {
+        let mut url = reqwest::Url::parse(&format!("{}/_matrix/client/v3/sync", self.homeserver()))
+            .map_err(|error| MatrixError::transport(error.to_string()))?;
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("timeout", &self.config.sync_timeout_ms.to_string());
+            if let Some(since) = since {
+                query.append_pair("since", since);
+            }
+            query.append_pair("filter", r#"{"room":{"timeline":{"limit":50}}}"#);
+        }
+        let response = self
+            .client
+            .get(url)
+            .bearer_auth(self.token())
+            .timeout(Duration::from_millis(self.config.sync_timeout_ms + 15_000))
+            .send()
+            .await
+            .map_err(|error| MatrixError::transport(self.redact(&error.to_string())))?;
+        let status = response.status().as_u16();
+        let payload: Value = response.json().await.unwrap_or(Value::Null);
+        if !(200..300).contains(&status) {
+            return Err(MatrixError {
+                status,
+                errcode: payload
+                    .get("errcode")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                message: payload
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("sync failed")
+                    .to_owned(),
+                retry_after: None,
+            });
+        }
+        let next_batch = payload
+            .get("next_batch")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let bot_user_id = self.user_id().unwrap_or_default();
+        let events = parse_sync(&payload, &bot_user_id, &self.config, &self.extra);
+        for mut event in events {
+            let event_id = event.message_id.clone().unwrap_or_default();
+            {
+                let mut seen = self
+                    .seen
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !seen.insert(&event_id) {
+                    continue;
+                }
+            }
+            if !event.media.is_empty() {
+                self.cache_event_media(&mut event).await;
+            }
+            if inbound.send(event).await.is_err() {
+                break;
+            }
+        }
+        Ok(next_batch)
+    }
+}
+
+fn mime_for_filename(name: &str) -> &'static str {
+    match Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("mp4") => "video/mp4",
+        Some("ogg" | "opus") => "audio/ogg",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("pdf") => "application/pdf",
+        Some("txt" | "md") => "text/plain",
+        _ => "application/octet-stream",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inbound normalization
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct MatrixNormalizeOptions<'a> {
+    pub is_dm: bool,
+    pub bot_user_id: &'a str,
+    pub require_mention: bool,
+    pub thread_require_mention: bool,
+    pub free_response: bool,
+    pub auto_thread: bool,
+    pub session_scope: &'a str,
+    pub process_notices: bool,
+}
+
+fn strip_html(raw: &str) -> String {
+    static BREAK: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)<br\s*/?>|</p>|</div>").unwrap());
+    static TAGS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]+>").unwrap());
+    let with_breaks = BREAK.replace_all(raw, "\n");
+    let plain = TAGS.replace_all(&with_breaks, "");
+    plain
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .trim()
+        .to_owned()
+}
+
+fn thread_root(content: &Value) -> Option<String> {
+    let relates = content.get("m.relates_to")?;
+    if relates.get("rel_type").and_then(Value::as_str) == Some("m.thread") {
+        relates
+            .get("event_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+    } else {
+        None
+    }
+}
+
+fn reply_to_event(content: &Value) -> Option<String> {
+    let relates = content.get("m.relates_to")?;
+    relates
+        .get("m.in_reply_to")
+        .and_then(|reply| reply.get("event_id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
+fn split_reply_fallback(body: &str) -> (String, Option<String>) {
+    if !body.starts_with("> ") {
+        return (body.to_owned(), None);
+    }
+    let mut lines = body.lines();
+    let mut quoted = Vec::new();
+    let mut consumed = 0usize;
+    for line in lines.by_ref() {
+        if let Some(rest) = line.strip_prefix('>') {
+            quoted.push(rest.trim_start().to_owned());
+            consumed += line.len() + 1;
+        } else {
+            break;
+        }
+    }
+    if quoted.is_empty() {
+        return (body.to_owned(), None);
+    }
+    let rest = body.get(consumed..).unwrap_or("").trim_start().to_owned();
+    (rest, Some(quoted.join("\n")))
+}
+
+fn strip_mention(body: &str, bot_user_id: &str) -> String {
+    let mut cleaned = body.to_owned();
+    if !bot_user_id.is_empty() {
+        cleaned = cleaned.replace(bot_user_id, "");
+        if let Some(localpart) = bot_user_id
+            .strip_prefix('@')
+            .and_then(|rest| rest.split(':').next())
+            .filter(|local| !local.is_empty())
+            && let Ok(pattern) = Regex::new(&format!(r"(?i)@{}\b", regex::escape(localpart)))
+        {
+            cleaned = pattern.replace_all(&cleaned, "").into_owned();
+        }
+    }
+    static SPACING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[ \t]{2,}").unwrap());
+    SPACING.replace_all(cleaned.trim(), " ").trim().to_owned()
+}
+
+fn content_mentions_bot(content: &Value, body: &str, bot_user_id: &str) -> bool {
+    if bot_user_id.is_empty() {
+        return false;
+    }
+    if let Some(user_ids) = content
+        .get("m.mentions")
+        .and_then(|mentions| mentions.get("user_ids"))
+        .and_then(Value::as_array)
+        && user_ids.iter().any(|id| id.as_str() == Some(bot_user_id))
+    {
+        return true;
+    }
+    if body.contains(bot_user_id) {
+        return true;
+    }
+    if let Some(formatted) = content.get("formatted_body").and_then(Value::as_str)
+        && formatted.contains(&format!("matrix.to/#/{bot_user_id}"))
+    {
+        return true;
+    }
+    if let Some(localpart) = bot_user_id
+        .strip_prefix('@')
+        .and_then(|rest| rest.split(':').next())
+        .filter(|local| !local.is_empty())
+        && Regex::new(&format!(r"(?i)\b{}\b", regex::escape(localpart)))
+            .is_ok_and(|pattern| pattern.is_match(body))
+    {
+        return true;
+    }
+    false
+}
+
+fn looks_like_filename(body: &str) -> bool {
+    let trimmed = body.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) || trimmed.len() > 128 {
+        return false;
+    }
+    Path::new(trimmed)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| !ext.is_empty() && ext.len() <= 8)
+}
+
+/// Normalize one Matrix room event into a gateway event, applying mention/thread/reply policy.
+pub fn message_event(
+    room_id: &str,
+    event: &Value,
+    options: &MatrixNormalizeOptions<'_>,
+) -> Option<MessageEvent> {
+    let event_id = event.get("event_id").and_then(Value::as_str)?;
+    let sender = event.get("sender").and_then(Value::as_str)?;
+    if !options.bot_user_id.is_empty() && sender == options.bot_user_id {
+        return None;
+    }
+    let room_type = event
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("m.room.message");
+    if room_type != "m.room.message" {
+        return None;
+    }
+    let content = event.get("content")?;
+    let relates = content.get("m.relates_to");
+    if relates
+        .and_then(|relates| relates.get("rel_type"))
+        .and_then(Value::as_str)
+        == Some("m.replace")
+    {
+        return None;
+    }
+    let msgtype = content
+        .get("msgtype")
+        .and_then(Value::as_str)
+        .unwrap_or("m.text");
+    if msgtype == "m.notice" && !options.process_notices {
+        return None;
+    }
+    let body = content
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let body = if body.is_empty() {
+        content
+            .get("formatted_body")
+            .and_then(Value::as_str)
+            .map(strip_html)
+            .unwrap_or_default()
+    } else {
+        body
+    };
+    let (mut text, reply_to_text) = split_reply_fallback(&body);
+    let reply_to = reply_to_event(content);
+    let is_media =
+        msgtype == "m.image" || msgtype == "m.file" || msgtype == "m.audio" || msgtype == "m.video";
+    let mut media = Vec::new();
+    let mut message_type = MessageType::Text;
+    if is_media {
+        let url = content
+            .get("url")
+            .or_else(|| content.get("file").and_then(|file| file.get("url")))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if url.starts_with("mxc://") {
+            let info = content.get("info").cloned().unwrap_or(Value::Null);
+            let mime = info
+                .get("mimetype")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let kind = match msgtype {
+                "m.image" => MessageType::Photo,
+                "m.video" => MessageType::Video,
+                "m.audio" => {
+                    if content.get("org.matrix.msc3245.voice").is_some() {
+                        MessageType::Voice
+                    } else {
+                        MessageType::Audio
+                    }
+                }
+                _ => MessageType::Document,
+            };
+            media.push(MediaAttachment {
+                kind,
+                location: url,
+                mime_type: mime,
+                file_name: (!body.trim().is_empty()).then(|| body.trim().to_owned()),
+            });
+            message_type = match kind {
+                MessageType::Photo => MessageType::Photo,
+                MessageType::Video => MessageType::Video,
+                MessageType::Audio => MessageType::Audio,
+                MessageType::Voice => MessageType::Voice,
+                _ => MessageType::Document,
+            };
+        }
+        if looks_like_filename(&text) {
+            text.clear();
+        }
+    }
+    if text.is_empty() && media.is_empty() {
+        return None;
+    }
+    let mentioned = content_mentions_bot(content, &body, options.bot_user_id);
+    let has_thread = thread_root(content).is_some();
+    if !options.is_dm {
+        if options.require_mention
+            && !options.free_response
+            && !mentioned
+            && !text.trim_start().starts_with('/')
+            && !text.trim_start().starts_with('!')
+        {
+            return None;
+        }
+        if options.thread_require_mention && has_thread && !options.free_response && !mentioned {
+            return None;
+        }
+    }
+    if mentioned && options.require_mention {
+        text = strip_mention(&text, options.bot_user_id);
+    }
+    let mut thread_id = thread_root(content);
+    if thread_id.is_none() && !options.is_dm {
+        let synthetic = options.session_scope == "thread"
+            || (options.session_scope != "room" && options.auto_thread);
+        if synthetic {
+            thread_id = Some(event_id.to_owned());
+        }
+    }
+    if text.starts_with('!') {
+        // Matrix clients reserve `/` for local commands; typed `!command` reaches the gateway.
+        if let Some(command) = text.strip_prefix('!') {
+            let (name, rest) = command
+                .split_once(char::is_whitespace)
+                .map_or((command, ""), |(name, rest)| (name, rest.trim()));
+            if !name.is_empty() {
+                text = if rest.is_empty() {
+                    format!("/{name}")
+                } else {
+                    format!("/{name} {rest}")
+                };
+            }
+        }
+    }
+    let has_media = !media.is_empty();
+    let mut event_out =
+        MessageEvent::text(SessionSource::new(PlatformId::new("matrix"), room_id), text);
+    if has_media {
+        event_out.message_type = message_type;
+    }
+    event_out.media = media;
+    event_out.source.chat_type = if options.is_dm {
+        ChatType::Dm
+    } else {
+        ChatType::Group
+    };
+    event_out.source.chat_name = Some(room_id.to_owned());
+    event_out.source.user_id = Some(sender.to_owned());
+    event_out.source.user_name = Some(
+        sender
+            .strip_prefix('@')
+            .and_then(|rest| rest.split(':').next())
+            .unwrap_or(sender)
+            .to_owned(),
+    );
+    event_out.source.thread_id.clone_from(&thread_id);
+    event_out.source.parent_chat_id = thread_id.as_ref().map(|_| room_id.to_owned());
+    event_out.source.message_id = Some(event_id.to_owned());
+    event_out.source.scope_id = room_id.split_once(':').map(|(_, server)| server.to_owned());
+    event_out.message_id = Some(event_id.to_owned());
+    event_out.reply_to_message_id = reply_to;
+    event_out.reply_to_text = reply_to_text;
+    #[allow(clippy::cast_precision_loss)]
+    {
+        event_out.timestamp = event
+            .get("origin_server_ts")
+            .and_then(Value::as_i64)
+            .map(|ms| ms as f64 / 1000.0);
+    }
+    Some(event_out)
+}
+
+fn direct_rooms(sync: &Value) -> HashSet<String> {
+    let mut rooms = HashSet::new();
+    for event in sync
+        .get("account_data")
+        .and_then(|data| data.get("events"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if event.get("type").and_then(Value::as_str) != Some("m.direct") {
+            continue;
+        }
+        if let Some(content) = event.get("content").and_then(Value::as_object) {
+            for value in content.values() {
+                for room in value.as_array().into_iter().flatten() {
+                    if let Some(room) = room.as_str() {
+                        rooms.insert(room.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    rooms
+}
+
+fn room_member_count(sync: &Value, room_id: &str) -> Option<usize> {
+    let room = sync.get("rooms")?.get("join")?.get(room_id)?;
+    let mut members = HashSet::new();
+    for key in ["state", "timeline"] {
+        for event in room
+            .get(key)
+            .and_then(|section| section.get("events"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if event.get("type").and_then(Value::as_str) != Some("m.room.member") {
+                continue;
+            }
+            let Some(state_key) = event.get("state_key").and_then(Value::as_str) else {
+                continue;
+            };
+            let membership = event
+                .get("content")
+                .and_then(|content| content.get("membership"))
+                .and_then(Value::as_str);
+            if membership == Some("join") {
+                members.insert(state_key.to_owned());
+            } else if membership == Some("leave") {
+                members.remove(state_key);
+            }
+        }
+    }
+    (!members.is_empty()).then_some(members.len())
+}
+
+/// Parse a `/sync` response into normalized gateway events.
+pub fn parse_sync(
+    sync: &Value,
+    bot_user_id: &str,
+    config: &MatrixConfig,
+    extra: &BTreeMap<String, Value>,
+) -> Vec<MessageEvent> {
+    let dm_rooms = direct_rooms(sync);
+    let auto_thread = match extra.get("auto_thread") {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::String(text)) => !matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "false" | "0" | "no" | "off"
+        ),
+        _ => config.auto_thread,
+    };
+    let mut events = Vec::new();
+    let Some(join) = sync
+        .get("rooms")
+        .and_then(|rooms| rooms.get("join"))
+        .and_then(Value::as_object)
+    else {
+        return events;
+    };
+    for (room_id, room) in join {
+        let member_count = room_member_count(sync, room_id);
+        let is_dm = member_count.is_some_and(|count| count <= 2) || dm_rooms.contains(room_id);
+        if !is_dm && !config.allowed_rooms.is_empty() && !config.allowed_rooms.contains(room_id) {
+            continue;
+        }
+        let free_response = is_dm || config.free_response_rooms.contains(room_id);
+        let Some(timeline) = room
+            .get("timeline")
+            .and_then(|timeline| timeline.get("events"))
+        else {
+            continue;
+        };
+        let timeline = timeline.as_array().cloned().unwrap_or_default();
+        let mut known_bodies: HashMap<String, String> = HashMap::new();
+        for event in &timeline {
+            if event.get("type").and_then(Value::as_str) == Some("m.room.message")
+                && let Some(event_id) = event.get("event_id").and_then(Value::as_str)
+                && let Some(body) = event
+                    .get("content")
+                    .and_then(|content| content.get("body"))
+                    .and_then(Value::as_str)
+            {
+                known_bodies.insert(event_id.to_owned(), body.to_owned());
+            }
+        }
+        for event in &timeline {
+            let options = MatrixNormalizeOptions {
+                is_dm,
+                bot_user_id,
+                require_mention: config.require_mention,
+                thread_require_mention: config.thread_require_mention,
+                free_response,
+                auto_thread,
+                session_scope: &config.session_scope,
+                process_notices: config.process_notices,
+            };
+            if let Some(mut normalized) = message_event(room_id, event, &options) {
+                if normalized.reply_to_text.is_none()
+                    && let Some(reply_id) = normalized.reply_to_message_id.as_deref()
+                    && let Some(text) = known_bodies.get(reply_id)
+                {
+                    normalized.reply_to_text = Some(text.clone());
+                }
+                events.push(normalized);
+            }
+        }
+    }
+    events
+}
+
+#[async_trait]
+impl Platform for MatrixPlatform {
+    fn id(&self) -> PlatformId {
+        PlatformId::new("matrix")
+    }
+
+    fn capabilities(&self) -> PlatformCapabilities {
+        PlatformCapabilities {
+            supports_edit: true,
+            supports_reactions: true,
+            supports_typing: true,
+            supports_threads: true,
+            supports_media: true,
+            supports_draft_streaming: false,
+            max_message_length: Some(self.config.max_message_length),
+            length_unit: LengthUnit::Bytes,
+        }
+    }
+
+    async fn connect(&self) -> Result<bool> {
+        let token = self.token();
+        if !token.is_empty() {
+            match self
+                .request(
+                    reqwest::Method::GET,
+                    "/_matrix/client/v3/account/whoami",
+                    None,
+                    Duration::from_secs(30),
+                )
+                .await
+            {
+                Ok(payload) => {
+                    if let Some(user_id) = payload.get("user_id").and_then(Value::as_str)
+                        && !user_id.is_empty()
+                    {
+                        *self
+                            .user_id
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(user_id.to_owned());
+                    }
+                    if let Some(device_id) = payload.get("device_id").and_then(Value::as_str)
+                        && !device_id.is_empty()
+                    {
+                        *self
+                            .device_id
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(device_id.to_owned());
+                    }
+                    return Ok(true);
+                }
+                Err(error) if error.is_auth_failure() => {
+                    return Err(anyhow::anyhow!(
+                        "Matrix rejected the access token: {}",
+                        self.redact(&error.to_string())
+                    ));
+                }
+                Err(error) => {
+                    return Err(anyhow::Error::new(error).context("Matrix whoami failed"));
+                }
+            }
+        }
+        // Password login.
+        let mut body = json!({
+            "type": "m.login.password",
+            "identifier": {"type": "m.id.user", "user": self.config.user_id},
+            "password": self.config.password,
+            "initial_device_display_name": "Hermes Agent",
+        });
+        if !self.config.device_id.trim().is_empty() {
+            body["device_id"] = json!(self.config.device_id.trim());
+        }
+        let payload = self
+            .request(
+                reqwest::Method::POST,
+                "/_matrix/client/v3/login",
+                Some(&body),
+                Duration::from_secs(30),
+            )
+            .await
+            .context("Matrix login failed")?;
+        let access_token = payload
+            .get("access_token")
+            .and_then(Value::as_str)
+            .filter(|token| !token.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("Matrix login response had no access_token"))?;
+        *self
+            .access_token
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = access_token.to_owned();
+        if let Some(user_id) = payload.get("user_id").and_then(Value::as_str) {
+            *self
+                .user_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(user_id.to_owned());
+        }
+        if let Some(device_id) = payload.get("device_id").and_then(Value::as_str) {
+            *self
+                .device_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(device_id.to_owned());
+        }
+        Ok(true)
+    }
+
+    async fn disconnect(&self) -> Result<()> {
+        if let Some(stop) = self
+            .stop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            stop.cancel();
+        }
+        Ok(())
+    }
+
+    async fn listen(&self, inbound: InboundSender, shutdown: CancellationToken) -> Result<()> {
+        let stop = CancellationToken::new();
+        *self
+            .stop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stop.clone());
+        let mut since: Option<String> = None;
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            if shutdown.is_cancelled() || stop.is_cancelled() {
+                return Ok(());
+            }
+            let result = tokio::select! {
+                () = shutdown.cancelled() => return Ok(()),
+                () = stop.cancelled() => return Ok(()),
+                result = self.run_sync_once(since.as_deref(), &inbound) => result,
+            };
+            match result {
+                Ok(next) => {
+                    if next.is_some() {
+                        since = next;
+                    }
+                    backoff = Duration::from_secs(1);
+                }
+                Err(error) if error.is_auth_failure() => {
+                    bail!(
+                        "Matrix rejected the access token: {}",
+                        self.redact(&error.to_string())
+                    );
+                }
+                Err(error) => {
+                    eprintln!(
+                        "[matrix] sync failed: {}; retrying in {backoff:?}",
+                        self.redact(&error.to_string())
+                    );
+                    let wait = error
+                        .retry_after
+                        .map_or(backoff, |seconds| Duration::from_secs_f64(seconds.max(1.0)));
+                    tokio::select! {
+                        () = shutdown.cancelled() => return Ok(()),
+                        () = stop.cancelled() => return Ok(()),
+                        () = tokio::time::sleep(wait) => {}
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                }
+            }
+        }
+    }
+
+    async fn send(
+        &self,
+        chat_id: &str,
+        content: &str,
+        reply_to: Option<&str>,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        if content.is_empty() {
+            return SendResult::ok(None);
+        }
+        let limit = self.config.max_message_length.max(1);
+        let chunks = chunk_markdown_message_with(content, limit, |part| part.len());
+        let mut last_id = None;
+        let mut continuation = Vec::new();
+        for (index, chunk) in chunks.iter().enumerate() {
+            let mut payload = Self::build_text_content(chunk);
+            Self::apply_relations(
+                &mut payload,
+                if index == 0 { reply_to } else { None },
+                metadata,
+            );
+            match self.send_event(chat_id, "m.room.message", &payload).await {
+                Ok(response) => {
+                    let id = response
+                        .get("event_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    if let Some(id) = id
+                        && let Some(previous) = last_id.replace(id)
+                    {
+                        continuation.push(previous);
+                    }
+                }
+                Err(error) => {
+                    let mut failed = SendResult::failed(error.to_string(), error.kind());
+                    failed.retry_after_secs = error.retry_after;
+                    return failed;
+                }
+            }
+        }
+        if continuation.is_empty() {
+            SendResult::ok(last_id)
+        } else {
+            SendResult {
+                success: true,
+                message_id: last_id,
+                continuation_message_ids: continuation,
+                ..SendResult::default()
+            }
+        }
+    }
+
+    async fn edit_message(&self, chat_id: &str, message_id: &str, content: &str) -> SendResult {
+        let new_content = Self::build_text_content(content);
+        let payload = json!({
+            "msgtype": "m.text",
+            "body": format!("* {content}"),
+            "m.new_content": new_content,
+            "m.relates_to": {"rel_type": "m.replace", "event_id": message_id},
+        });
+        self.send_result(self.send_event(chat_id, "m.room.message", &payload).await)
+    }
+
+    async fn react(&self, chat_id: &str, message_id: &str, emoji: &str) -> SendResult {
+        let payload = json!({
+            "m.relates_to": {
+                "rel_type": "m.annotation",
+                "event_id": message_id,
+                "key": emoji,
+            }
+        });
+        match self.send_event(chat_id, "m.reaction", &payload).await {
+            Ok(response) => {
+                let event_id = response
+                    .get("event_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if let Some(event_id) = event_id.clone() {
+                    self.reaction_events
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(
+                            (chat_id.to_owned(), message_id.to_owned(), emoji.to_owned()),
+                            event_id,
+                        );
+                }
+                SendResult::ok(event_id)
+            }
+            Err(error) => {
+                let mut failed = SendResult::failed(error.to_string(), error.kind());
+                failed.retry_after_secs = error.retry_after;
+                failed
+            }
+        }
+    }
+
+    async fn remove_reaction(&self, chat_id: &str, message_id: &str, emoji: &str) -> SendResult {
+        let reaction_event = self
+            .reaction_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(chat_id.to_owned(), message_id.to_owned(), emoji.to_owned()));
+        let Some(reaction_event) = reaction_event else {
+            return SendResult::failed(
+                "no tracked reaction event to redact",
+                SendErrorKind::NotFound,
+            );
+        };
+        let txn = self.next_txn();
+        let path = format!(
+            "/_matrix/client/v3/rooms/{}/redact/{}/{}",
+            Self::encode_segment(chat_id),
+            Self::encode_segment(&reaction_event),
+            txn
+        );
+        self.send_result(
+            self.request(
+                reqwest::Method::PUT,
+                &path,
+                Some(&json!({"reason": "reaction removed"})),
+                Duration::from_secs(15),
+            )
+            .await,
+        )
+    }
+
+    async fn delete_message(&self, chat_id: &str, message_id: &str) -> bool {
+        let txn = self.next_txn();
+        let path = format!(
+            "/_matrix/client/v3/rooms/{}/redact/{}/{}",
+            Self::encode_segment(chat_id),
+            Self::encode_segment(message_id),
+            txn
+        );
+        self.request(
+            reqwest::Method::PUT,
+            &path,
+            Some(&json!({})),
+            Duration::from_secs(15),
+        )
+        .await
+        .is_ok()
+    }
+
+    async fn send_typing(&self, chat_id: &str) -> Result<()> {
+        let user_id = self.user_id().unwrap_or_default();
+        if user_id.is_empty() {
+            return Ok(());
+        }
+        let path = format!(
+            "/_matrix/client/v3/rooms/{}/typing/{}",
+            Self::encode_segment(chat_id),
+            Self::encode_segment(&user_id)
+        );
+        self.request(
+            reqwest::Method::PUT,
+            &path,
+            Some(&json!({"typing": true, "timeout": 30000})),
+            Duration::from_secs(10),
+        )
+        .await
+        .map(|_| ())
+        .map_err(anyhow::Error::new)
+    }
+
+    async fn send_media(
+        &self,
+        chat_id: &str,
+        attachment: &MediaAttachment,
+        caption: Option<&str>,
+    ) -> SendResult {
+        self.send_media_with(chat_id, attachment, caption, None, None)
+            .await
+    }
+
+    async fn on_processing_start(&self, event: &MessageEvent) {
+        if !self.config.reactions {
+            return;
+        }
+        let (Some(message_id), room_id) =
+            (event.message_id.as_deref(), event.source.chat_id.as_str())
+        else {
+            return;
+        };
+        let result = self.react(room_id, message_id, "👀").await;
+        if result.success
+            && let Some(reaction_event) = result.message_id
+        {
+            self.pending_reactions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert((room_id.to_owned(), message_id.to_owned()), reaction_event);
+        }
+    }
+
+    async fn on_processing_complete(&self, event: &MessageEvent, success: bool) {
+        if !self.config.reactions {
+            return;
+        }
+        let (Some(message_id), room_id) =
+            (event.message_id.as_deref(), event.source.chat_id.as_str())
+        else {
+            return;
+        };
+        let eyes = self
+            .pending_reactions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(room_id.to_owned(), message_id.to_owned()));
+        if let Some(eyes) = eyes {
+            let txn = self.next_txn();
+            let path = format!(
+                "/_matrix/client/v3/rooms/{}/redact/{}/{}",
+                Self::encode_segment(room_id),
+                Self::encode_segment(&eyes),
+                txn
+            );
+            let _ = self
+                .request(
+                    reqwest::Method::PUT,
+                    &path,
+                    Some(&json!({"reason": "processing complete"})),
+                    Duration::from_secs(10),
+                )
+                .await;
+        }
+        let emoji = if success { "✅" } else { "❌" };
+        let _ = self.react(room_id, message_id, emoji).await;
+    }
+}
+
+/// Registry entry: enabled with `MATRIX_HOMESERVER` and an access token or password login.
+pub fn entry() -> PlatformEntry {
+    PlatformEntry::new(
+        "matrix",
+        "Matrix",
+        PlatformSource::Builtin,
+        &["MATRIX_HOMESERVER", "MATRIX_ACCESS_TOKEN"],
+        |config: &PlatformConfig| {
+            let env = |name: &str| hermes_config::credentials::get(name);
+            let parsed = MatrixConfig::from_extra(&config.extra, &env);
+            if parsed.homeserver.is_empty() {
+                eprintln!("[matrix] homeserver is required");
+                return None;
+            }
+            if !parsed.authenticated() {
+                eprintln!("[matrix] an access_token or user_id + password is required");
+                return None;
+            }
+            match MatrixPlatform::new(parsed) {
+                Ok(mut platform) => {
+                    if let Some(root) = config.extra.get("profile_root").and_then(Value::as_str) {
+                        let root = PathBuf::from(root);
+                        platform = platform
+                            .with_media_policy(MediaPolicy::from_profile(&root))
+                            .with_profile(root);
+                    }
+                    let allow_private = config
+                        .extra
+                        .get("allow_private_urls")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    platform = platform.with_allow_private_urls(allow_private);
+                    platform = platform.with_extra(config.extra.clone());
+                    Some(Box::new(platform) as Box<dyn Platform>)
+                }
+                Err(error) => {
+                    eprintln!("[matrix] {error:#}");
+                    None
+                }
+            }
+        },
+    )
+    .with_authz(authz_names())
+}
+
+#[cfg(test)]
+mod tests;
