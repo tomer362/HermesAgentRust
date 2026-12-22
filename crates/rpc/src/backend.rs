@@ -6,21 +6,30 @@
 //! composes `hermes-config`, `hermes-providers`, `hermes-tools`,
 //! `hermes-sqlite` and `hermes-runtime` exactly as the CLI/gateway adapters do.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use hermes_config::model::ModelConfig;
+use hermes_config::approval::ApprovalPolicy;
+use hermes_config::model::{ModelConfig, parse_reasoning_effort_value};
 use hermes_config::profile_config::{read_config, read_soul};
 use hermes_contracts::{Message, SessionId, TokenUsage, TurnEvent};
 use hermes_providers::{ApiMode, ChatModel, FixtureModel};
 use hermes_providers::{auxiliary, custom as providers};
+use hermes_runtime::approval::{ApprovalPrompt, ApprovalRequest, PromptChoice, SessionApprovals};
 use hermes_runtime::compaction::CompactionPolicy;
-use hermes_runtime::{Session, SteerQueue, TurnError, TurnInput, TurnLimits, run_turn_steered};
-use hermes_sqlite::{SessionNotFound, SqliteSession};
+use hermes_runtime::{
+    AdapterError, ApprovalDecision, Session, SteerQueue, ToolDispatcher, ToolPreparation,
+    TurnError, TurnInput, TurnLimits, run_turn_steered,
+};
+use hermes_sqlite::{SessionNotFound, SqliteApprovalGrants, SqliteSession};
+use hermes_tools::clarify::{ClarifyPrompt, ClarifyQuestion, ClarifyReply};
 use hermes_tools::dispatcher::platform_default_toolsets;
-use hermes_tools::{PromptIdentity, Tools};
+use hermes_tools::workspace::Workspace;
+use hermes_tools::{PromptIdentity, Tools, Toolset};
+use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -34,6 +43,38 @@ pub struct RouteInfo {
     pub provider: String,
 }
 
+/// Prompt bridge supplied by the host while a turn runs. The RPC server
+/// implements this over server→client JSON-RPC requests; CLI/API adapters can
+/// supply their own surface or leave it absent (fail-closed approvals and an
+/// unavailable clarify tool).
+#[async_trait]
+pub trait PromptClient: Send + Sync {
+    async fn approval(
+        &self,
+        session: &SessionId,
+        request: &ApprovalRequest<'_>,
+        timeout: Duration,
+    ) -> PromptChoice;
+
+    async fn clarify(
+        &self,
+        questions: &[ClarifyQuestion],
+        timeout: Option<Duration>,
+    ) -> ClarifyReply;
+
+    /// One-string prompt (`sudo`, `secret`, `vault.unlock_prompt`, `vault.code`,
+    /// `vault.save_login`). `None` means unavailable/declined/timed out/cancelled;
+    /// `Some("")` is an explicit skip.
+    async fn prompt_value(
+        &self,
+        _method: &str,
+        _params: Value,
+        _timeout: Duration,
+    ) -> Option<String> {
+        None
+    }
+}
+
 pub struct TurnRunRequest {
     pub session_id: SessionId,
     pub cwd: String,
@@ -42,7 +83,9 @@ pub struct TurnRunRequest {
     pub text: String,
     pub model: Option<String>,
     pub provider: Option<String>,
+    pub reasoning_effort: Option<String>,
     pub steer: SteerQueue,
+    pub prompts: Option<Arc<dyn PromptClient>>,
 }
 
 #[derive(Default)]
@@ -171,11 +214,33 @@ impl TurnRunner for ProfileBackend {
         let Prepared {
             mut session,
             mut model,
-            tools,
+            mut tools,
             max_model_calls,
             compaction,
             route,
+            approval_timeout,
+            clarify_timeout,
         } = prepared;
+        if let Some(prompt) = request.prompts.as_ref() {
+            tools = tools.with_clarify_prompt(Arc::new(ClientClarifyPrompt {
+                prompt: Arc::clone(prompt),
+                timeout: clarify_timeout,
+            }));
+        }
+        let approvals = match SqliteApprovalGrants::open(self.profile_root.clone()).await {
+            Ok(grants) => SessionApprovals::with_shared_grants(
+                request.session_id.clone(),
+                approval_timeout,
+                Arc::new(grants),
+            ),
+            Err(_) => SessionApprovals::new(request.session_id.clone(), approval_timeout),
+        };
+        let tools = ProfileTools {
+            inner: tools,
+            approvals,
+            prompt: request.prompts.clone(),
+            timeout: approval_timeout,
+        };
         let result = run_turn_steered(
             &mut session,
             &mut model,
@@ -230,6 +295,112 @@ struct Prepared {
     max_model_calls: usize,
     compaction: CompactionPolicy,
     route: RouteInfo,
+    approval_timeout: Duration,
+    clarify_timeout: Option<Duration>,
+}
+
+struct ClientApprovalPrompt<'a> {
+    prompt: &'a Arc<dyn PromptClient>,
+    timeout: Duration,
+}
+
+#[async_trait]
+impl ApprovalPrompt for ClientApprovalPrompt<'_> {
+    async fn ask(&self, session: &SessionId, request: &ApprovalRequest<'_>) -> PromptChoice {
+        self.prompt.approval(session, request, self.timeout).await
+    }
+}
+
+struct ClientClarifyPrompt {
+    prompt: Arc<dyn PromptClient>,
+    timeout: Option<Duration>,
+}
+
+#[async_trait]
+impl ClarifyPrompt for ClientClarifyPrompt {
+    async fn ask(&self, questions: &[ClarifyQuestion]) -> ClarifyReply {
+        self.prompt.clarify(questions, self.timeout).await
+    }
+}
+
+/// The profile tool set plus approval/clarify prompt routing, mirroring the
+/// interactive CLI/gateway wrappers.
+struct ProfileTools {
+    inner: Tools,
+    approvals: SessionApprovals<'static>,
+    prompt: Option<Arc<dyn PromptClient>>,
+    timeout: Duration,
+}
+
+#[async_trait]
+impl ToolDispatcher for ProfileTools {
+    fn prepare(&self, call: &hermes_contracts::ToolCall) -> Result<ToolPreparation, AdapterError> {
+        self.inner.prepare(call)
+    }
+
+    async fn approve_external(
+        &self,
+        session: &SessionId,
+        call: &hermes_contracts::ToolCall,
+    ) -> ApprovalDecision {
+        let Some(prompt) = self.prompt.as_ref() else {
+            return self.inner.approve_external(session, call).await;
+        };
+        if self.inner.is_terminal(call) {
+            let adapter = ClientApprovalPrompt {
+                prompt,
+                timeout: self.timeout,
+            };
+            return self
+                .inner
+                .approve_terminal(
+                    session,
+                    call,
+                    Some((&self.approvals, &adapter as &dyn ApprovalPrompt)),
+                )
+                .await;
+        }
+        if self.inner.uses_native_write_policy(call) {
+            return ApprovalDecision::Approved;
+        }
+        let Some(profile) = self.inner.profile_for_approval(call) else {
+            return self.inner.approve_external(session, call).await;
+        };
+        if hermes_tools::write_file::bypasses_prompt(profile).await {
+            return ApprovalDecision::Approved;
+        }
+        let Some(request) = self.inner.external_request(call) else {
+            return self.inner.approve_external(session, call).await;
+        };
+        let adapter = ClientApprovalPrompt {
+            prompt,
+            timeout: self.timeout,
+        };
+        let question = ApprovalRequest {
+            tool_name: &request.tool,
+            description: &request.description,
+            scope: hermes_runtime::approval::ApprovalScope::Permanent(&request.rule),
+        };
+        self.approvals
+            .decide(session, &question, Some(&adapter))
+            .await
+    }
+
+    fn rebuild_system_prompt(&self) -> Option<String> {
+        self.inner.rebuild_system_prompt()
+    }
+
+    fn set_cancel(&self, cancel: CancellationToken) {
+        self.inner.set_cancel(cancel);
+    }
+
+    async fn invoke(
+        &self,
+        call: &hermes_contracts::ToolCall,
+        history: &[Message],
+    ) -> Result<String, AdapterError> {
+        self.inner.invoke(call, history).await
+    }
 }
 
 impl ProfileBackend {
@@ -312,9 +483,33 @@ impl ProfileBackend {
             let _ = session.set_title(title.to_owned()).await;
         }
 
-        let toolsets = platform_default_toolsets(&raw_config, &self.platform)
+        let mut toolsets = platform_default_toolsets(&raw_config, &self.platform)
             .context("resolve platform toolsets")?;
-        let mut tools = Tools::new(self.fixture.is_some(), &toolsets, None, &root);
+        let selected = hermes_config::toolsets::platform_toolsets(&raw_config, &self.platform)
+            .context("read platform toolsets")?;
+        let enabled = |name: &str| {
+            selected.as_ref().is_none_or(|names| {
+                names.iter().any(|candidate| {
+                    candidate == name || matches!(candidate.as_str(), "hermes" | "hermes-cli")
+                })
+            })
+        };
+        let wants_workspace = enabled("file") || enabled("terminal") || enabled("code_execution");
+        let workspace = wants_workspace
+            .then(|| Workspace::open(Path::new(&request.cwd), &root).ok())
+            .flatten();
+        if workspace.is_some() {
+            if enabled("file") && !toolsets.contains(&Toolset::FILE) {
+                toolsets.push(Toolset::FILE);
+            }
+            if enabled("terminal") && !toolsets.contains(&Toolset::TERMINAL) {
+                toolsets.push(Toolset::TERMINAL);
+            }
+            if enabled("code_execution") && !toolsets.contains(&Toolset::CODE_EXECUTION) {
+                toolsets.push(Toolset::CODE_EXECUTION);
+            }
+        }
+        let mut tools = Tools::new(self.fixture.is_some(), &toolsets, workspace, &root);
 
         let soul = read_soul(&root).context("read profile SOUL.md")?;
         let static_system_prefix = tools.static_system_prefix(soul.as_deref());
@@ -385,7 +580,13 @@ impl ProfileBackend {
                 Some(route) => route.mode,
                 None => ApiMode::resolve(None, config.api_mode.as_deref(), &base_url)?,
             };
-            let main_reasoning = config.reasoning_for_model(&model_name);
+            let main_reasoning = match request.reasoning_effort.as_deref() {
+                Some(effort) => Some(
+                    parse_reasoning_effort_value(effort)
+                        .with_context(|| format!("invalid reasoning_effort: {effort}"))?,
+                ),
+                None => config.reasoning_for_model(&model_name),
+            };
             let built = providers::build(providers::Build {
                 base_url: &base_url,
                 model: model_name.clone(),
@@ -439,6 +640,22 @@ impl ProfileBackend {
             ..defaults
         };
         compaction.archive_root = Some(self.profile_root.clone());
+        let approval_timeout = Duration::from_secs(
+            ApprovalPolicy::parse(&raw_config)
+                .map(|policy| policy.timeout)
+                .unwrap_or(300),
+        );
+        let clarify_timeout = hermes_config::document::merged_config(&raw_config)
+            .ok()
+            .and_then(|config| {
+                hermes_config::document::get_path(&config, "agent.clarify_timeout")
+                    .ok()
+                    .flatten()
+                    .cloned()
+            })
+            .and_then(|value| value.as_i64())
+            .map(|seconds| (seconds > 0).then(|| Duration::from_secs(seconds as u64)))
+            .unwrap_or(Some(Duration::from_secs(300)));
         Ok(Prepared {
             session,
             model,
@@ -449,6 +666,8 @@ impl ProfileBackend {
                 model: model_name,
                 provider: provider_name.unwrap_or_default(),
             },
+            approval_timeout,
+            clarify_timeout,
         })
     }
 }

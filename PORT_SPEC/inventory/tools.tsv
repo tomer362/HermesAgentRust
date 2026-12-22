@@ -4,17 +4,17 @@ tool:browser_cdp	tool	tools/browser_cdp_tool.py	none		toolset=browser-cdp; upstr
 tool:browser_dialog	tool	tools/browser_dialog_tool.py	none		toolset=browser-cdp; upstream tools/browser_dialog_tool.py; needs browser stack (CDP) in tools + exec crate
 tool:browser_exec	tool	tools/browser_use_cli.py	none		toolset=browser-use; upstream tools/browser_use_cli.py; needs browser stack
 tool:browser_vault	tool	tools/browser_vault_tool.py	none		toolset=browser; upstream tools/browser_vault_tool.py; needs browser stack + vault
-tool:clarify	tool	tools/clarify_tool.py	partial	crates/tools/src/clarify.rs	schema/validation/result ported; interactive CLI stdin prompt; gateway/TUI transports, authority and timeout open
+tool:clarify	tool	tools/clarify_tool.py	partial	crates/tools/src/clarify.rs	schema/validation/result JSON and interactive CLI stdin prompt; gateway/TUI transports, session authority and timeout remain open
 tool:close_terminal	tool	tools/close_terminal_tool.py	none		toolset=desktop_ui; upstream tools/close_terminal_tool.py; needs desktop client + rpc crate (tui_gateway)
 tool:computer_use	tool	tools/computer_use_tool.py	none		toolset=computer_use; upstream tools/computer_use_tool.py; needs computer-use backend (cua)
-tool:cronjob_manage	tool	tools/cronjob_tools.py	none		toolset=cronjob; upstream tools/cronjob_tools.py; needs scheduler crate
-tool:delegate_task	tool	tools/delegate_task_tool.py	none		toolset=delegation; upstream tools/delegate_task_tool.py; needs agent subagent runtime + Tool registry
+tool:cronjob_manage	tool	tools/cronjob_tools.py	partial	crates/tools/src/cronjob_manage.rs	model-facing create/list/update/pause/resume/remove/run/cancel over profile cron/jobs.json with jobs lock, prompt scan, validation, skills/monitor/no_agent fields; manual run queues for scheduler tick, non-local delivery refused, chat origin from env only; tests crates/tools/tests/cronjob_manage.rs
+tool:delegate_task	tool	tools/delegate_task_tool.py	partial	crates/tools/src/delegate_task.rs; crates/tools/src/delegation.rs; crates/runtime/src/subagent.rs	synchronous joined subagents with schema/limits (concurrency, depth, iterations, timeout, summary spill), scoped toolsets, durable child lineage, output_schema validation retry and route overrides; upstream list/steer/stop/continue actions return explicit unsupported errors; no background/roster/subagent RPC; tests cli/tests/delegation.rs, crates/runtime/tests/subagent.rs
 tool:desktop_preview	tool	tools/preview_tool.py	none		toolset=desktop_ui; upstream tools/preview_tool.py; needs desktop client + rpc crate (tui_gateway)
 tool:desktop_project	tool	tools/project_tools.py	none		toolset=project; upstream tools/project_tools.py; needs desktop client
 tool:discord	tool	tools/toolsets.py	none		toolset=? (listed in toolsets.py; dynamic registration); upstream tools/toolsets.py; needs platforms crate (Platform trait) discord adapter
 tool:discord_admin	tool	tools/toolsets.py	none		toolset=? (listed in toolsets.py; dynamic registration); upstream tools/toolsets.py; needs platforms crate (Platform trait) discord adapter
 tool:drive_preview	tool	tools/drive_preview_tool.py	none		toolset=desktop_ui; upstream tools/drive_preview_tool.py; needs desktop client + rpc crate (tui_gateway)
-tool:execute_code	tool	tools/code_execution_tool.py	none		toolset=code_execution; upstream tools/code_execution_tool.py; needs exec crate (kernel/RPC) + Tool registry
+tool:execute_code	tool	tools/code_execution_tool.py	partial	crates/tools/src/execute_code.rs; crates/exec/src/code.rs; crates/config/src/code_execution.rs	local persistent Python session kernel with reset, byte-capped stdout/spill, loopback tool RPC bridge (allowlisted tools, call budget, blocked background params), env scrub and one-shot approval; project/strict modes; remote sandbox/file-RPC backends, AST lifecycle guard, stale-module warning, interrupted-cell signalling and Windows watchdog open; tests crates/tools/tests/execute_code.rs, crates/cli/tests/execute_code.rs
 tool:focus_pane	tool	tools/focus_pane_tool.py	none		toolset=desktop_ui; upstream tools/focus_pane_tool.py; needs desktop client + rpc crate (tui_gateway)
 tool:gui_tour	tool	tools/tour_tool.py	none		toolset=desktop_ui; upstream tools/tour_tool.py; needs desktop client + rpc crate (tui_gateway)
 tool:image_generate	tool	tools/image_generation_tool.py	none		toolset=image_gen; upstream tools/image_generation_tool.py; needs providers registry (image backends) + Tool registry
@@ -34,31 +34,31 @@ tool:kanban_show	tool	tools/toolsets.py	none		toolset=? (listed in toolsets.py; 
 tool:kanban_unblock	tool	tools/toolsets.py	none		toolset=? (listed in toolsets.py; dynamic registration); upstream tools/toolsets.py; needs kanban store (sqlite) + gateway kanban watchers + Tool registry
 tool:manage_catalog	tool	tools/connectors/tool.py	none		toolset=catalog; upstream tools/connectors/tool.py; needs plugins/connectors host
 tool:manage_connections	tool	tools/connectors/tool.py	none		toolset=connections; upstream tools/connectors/tool.py; needs plugins/connectors host
-tool:memory	tool	tools/memory_tool.py	partial	crates/cli/src/memory_tool.rs	toolset=memory
+tool:memory	tool	tools/memory_tool.py	partial	crates/tools/src/memory_tool.rs	built-in MEMORY.md/USER.md add/patch/remove/batch, char limits, threat scan and frozen prompt snapshot; external memory providers open
 tool:message_agent	tool	tools/message_agent_tool.py	none		toolset=? (injected, not registered); upstream tools/message_agent_tool.py; needs gateway router + Platform trait
-tool:patch	tool	tools/file_tools.py	partial	crates/cli/src/patch.rs	toolset=file
-tool:process_manage	tool	tools/process_manage_tool.py	partial	crates/cli/src/terminal/process.rs	toolset=terminal
+tool:patch	tool	tools/file_tools.py	partial	crates/tools/src/patch.rs; crates/tools/src/patch/v4a.rs	targeted and V4A multi-file patches, whitespace/unicode/similarity strategies, gutter recovery, diagnostics, lint/LSP delta; open item list in parity.md
+tool:process_manage	tool	tools/process_manage_tool.py	partial	crates/tools/src/terminal/process.rs; crates/exec/src/registry.rs	list/poll/log/wait/kill/stdin/resize over local and Docker background processes with output caps; notifications, watch patterns, heartbeat, persist_on_release and processes.json restart recovery open
 tool:react_to_message	tool	tools/react_to_message_tool.py	none		toolset=desktop_ui; upstream tools/react_to_message_tool.py; needs desktop client + rpc crate (tui_gateway)
-tool:read_file	tool	tools/file_tools.py	partial	crates/cli/src/read_file.rs	toolset=file
+tool:read_file	tool	tools/file_tools.py	partial	crates/tools/src/read_file.rs; crates/tools/src/documents.rs	text pagination, directory listing, ipynb/docx/xlsx/sqlite extraction, redaction and read tracking; PDF/legacy Office/ODF/RTF/EPUB extraction and remaining upstream read modes open
 tool:read_terminal	tool	tools/read_terminal_tool.py	none		toolset=desktop_ui; upstream tools/read_terminal_tool.py; needs desktop client + rpc crate (tui_gateway)
 tool:read_window_below	tool	tools/read_window_tool.py	none		toolset=desktop_ui; upstream tools/read_window_tool.py; needs desktop client + rpc crate (tui_gateway)
-tool:search_files	tool	tools/file_tools.py	partial	crates/cli/src/search_files.rs	toolset=file
-tool:session_search	tool	tools/session_search_tool.py	partial	crates/tools/src/session_search.rs; crates/sqlite/src/session_search.rs	discovery/browse over a LIKE scan with hidden-source exclusion, cron demotion and snippets; scroll/read/search-in-session, FTS5 and lineage remain open
+tool:search_files	tool	tools/file_tools.py	partial	crates/tools/src/search_files.rs; crates/tools/src/documents.rs	glob/name and regex content search, context lines, redaction, repeated-search warnings and document-aware search; remaining backend-specific behavior open
+tool:session_search	tool	tools/session_search_tool.py	done	crates/tools/src/session_search.rs; crates/sqlite/src/session_search.rs	all five shapes (FTS5 discovery with adaptive hydration/bookends, scroll, read, lineage-scoped search-in-session, browse), hidden-source exclusion, cron demotion, rewound/compaction visibility and sidecar refusal; tests in both modules
 tool:set_theme	tool	tools/set_theme_tool.py	none		toolset=desktop_ui; upstream tools/set_theme_tool.py; needs desktop client + rpc crate (tui_gateway)
 tool:setup_beat	tool	tools/setup_beat_tool.py	none		toolset=onboarding; upstream tools/setup_beat_tool.py; needs desktop/TUI client
 tool:show_tip	tool	tools/tip_tool.py	none		toolset=desktop_ui; upstream tools/tip_tool.py; needs desktop client + rpc crate (tui_gateway)
-tool:skill_manage	tool	tools/skill_manager_tool.py	partial	crates/cli/src/skill_manage.rs	toolset=skills
-tool:skill_view	tool	tools/skills_tool.py	partial	crates/cli/src/skills_tool.rs	toolset=skills
-tool:skills_list	tool	tools/skills_tool.py	partial	crates/cli/src/skills_list.rs	toolset=skills
-tool:terminal	tool	tools/terminal_tool.py	partial	crates/cli/src/terminal.rs	toolset=terminal
+tool:skill_manage	tool	tools/skill_manager_tool.py	partial	crates/tools/src/skill_manage.rs	create/patch/write_file/remove_file/delete with rollback, symlink guard, frontmatter validation and write approval staging; curator ownership/pin/lock, linter and skills_guard scanner open
+tool:skill_view	tool	tools/skills_tool.py	partial	crates/tools/src/skills_tool.rs	progressive skill view with linked files; external roots/preprocessing open
+tool:skills_list	tool	tools/skills_tool.py	partial	crates/tools/src/skills_list.rs	profile-local skill discovery/index and prompt section; plugin/external roots and catalog cache open
+tool:terminal	tool	tools/terminal_tool.py	partial	crates/tools/src/terminal.rs; crates/exec/src/docker.rs; crates/exec/src/pty.rs	local foreground/background/PTY sessions with process-group kill, output cap/redaction, approval/detection guards and Docker backend; SSH/Modal/Daytona/Vercel backends, spill files, persistent shell state and notifications open
 tool:text_to_speech	tool	tools/tts_tool.py	none		toolset=tts; upstream tools/tts_tool.py; needs speech backends + providers registry
-tool:todo_list	tool	tools/todo_tool.py	partial	crates/cli/src/todo.rs	toolset=todo
+tool:todo_list	tool	tools/todo_tool.py	partial	crates/tools/src/todo.rs	native todo tool with resume snapshot; upstream parity gaps in parity.md
 tool:video_analyze	tool	tools/vision_tools.py	none		toolset=video; upstream tools/vision_tools.py; needs aux client vision
 tool:video_generate	tool	tools/video_generation_tool.py	none		toolset=video_gen; upstream tools/video_generation_tool.py; needs providers registry video backends
 tool:vision_analyze	tool	tools/vision_tools.py	none		toolset=vision; upstream tools/vision_tools.py; needs aux client (vision routing)
-tool:web_extract	tool	tools/web_tools.py	partial	crates/cli/src/web.rs	toolset=web
-tool:web_search	tool	tools/web_tools.py	partial	crates/cli/src/web.rs	toolset=web
-tool:write_file	tool	tools/file_tools.py	partial	crates/cli/src/write_file.rs	toolset=file
+tool:web_extract	tool	tools/web_tools.py	partial	crates/tools/src/web.rs; crates/tools/src/web/backends.rs	Firecrawl/Tavily/Keenable/Exa/Parallel/SearXNG extract plus keyless/Nous managed routes, SSRF/private/blocklist gates and disk cache; search-only backend refusals, extract_char_limit/timeout and DNS pinning open
+tool:web_search	tool	tools/web_tools.py	partial	crates/tools/src/web.rs; crates/tools/src/web/backends.rs	Firecrawl/Tavily/Perplexity/Exa/Parallel/Keenable/SearXNG/Brave-free/DDGS/xAI/OpenAI-native marker/keyless ring/Nous managed gateway with memo cache, tier selection and rescue ring; extract_char_limit/timeout, search subset toolset, HTTP interruption, WEB_TOOLS_DEBUG and DNS pinning open
+tool:write_file	tool	tools/file_tools.py	partial	crates/tools/src/write_file.rs; crates/tools/src/documents.rs	workspace writes through approval/effect checkpoint, encoding preservation, read-before-write gates and LSP lint diagnostics; remaining upstream write modes open
 tool:x_search	tool	tools/toolsets.py	none		toolset=? (listed in toolsets.py; dynamic registration); upstream tools/toolsets.py; needs providers registry (xai auth) + Tool registry
 tool:xai_video_edit	tool	tools/toolsets.py	none		toolset=? (listed in toolsets.py; dynamic registration); upstream tools/toolsets.py; needs providers registry (xai auth) + Tool registry
 tool:xai_video_extend	tool	tools/toolsets.py	none		toolset=? (listed in toolsets.py; dynamic registration); upstream tools/toolsets.py; needs providers registry (xai auth) + Tool registry

@@ -406,8 +406,16 @@ fn batch_runs_per_task_scripts_and_preserves_order() {
     let results = delegate_result["results"].as_array().unwrap();
     assert_eq!(results.len(), 3);
     for (index, expected) in ["alpha", "beta", "gamma"].iter().enumerate() {
-        assert_eq!(results[index]["task_index"], json!(index));
-        assert_eq!(results[index]["summary"], json!(expected));
+        assert_eq!(
+            results[index]["task_index"],
+            json!(index),
+            "{delegate_result}"
+        );
+        assert_eq!(
+            results[index]["summary"],
+            json!(expected),
+            "{delegate_result}"
+        );
     }
 }
 

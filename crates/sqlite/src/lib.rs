@@ -7,10 +7,12 @@ mod cron_history;
 mod cron_incidents;
 mod cron_notepad;
 mod delivery_ledger;
+mod hosted_rooms;
 mod insights;
 mod prompt_refresh;
 mod response_store;
 mod run_idempotency;
+mod session_resources;
 mod session_search;
 mod store_health;
 mod tool_pin;
@@ -39,6 +41,10 @@ pub use delivery_ledger::{
     STALE_AFTER_SECONDS, SqliteDeliveryLedger, flood_not_before, flood_retry_delay,
     flood_wait_seconds, is_flood_error,
 };
+pub use hosted_rooms::{
+    RoomGrantScope, peer_room_grant_is_current, reserve_peer_room, revoke_room_grant_scope,
+    room_grant_is_revoked, shared_state_path,
+};
 pub use insights::{
     InsightsActivity, InsightsModel, InsightsOverview, InsightsPlatform, InsightsReport,
     InsightsSkill, InsightsSkills, InsightsTool, InsightsTopSession, day_label,
@@ -52,6 +58,14 @@ pub use response_store::{IDENTITY_RETENTION_FACTOR, MAX_STORED_RESPONSES, Sqlite
 pub use run_idempotency::{
     ACKNOWLEDGED_RETENTION_SECONDS, FindOrClose, Lookup, MAX_STATUS_GRANT_TTL_SECONDS,
     RETENTION_SECONDS, Reservation, RunRecord, SqliteRunStore,
+};
+pub use session_resources::{
+    ApiSession, ForkSession, LockUpdate, MAX_SESSION_ID_CHARS, MAX_TITLE_LENGTH, MessagePage,
+    NewSession, SessionListQuery, SessionPage, SessionPatch, SessionResourceError,
+    clear_session_tombstone, create_session_api, delete_session_api, fork_session_api,
+    get_session_api, list_sessions_api, patch_session_api, sanitize_title, session_by_title,
+    session_history_messages, session_messages_api, session_model_config, session_tombstoned,
+    set_session_lock_api,
 };
 pub use session_search::{
     AnchoredView, AnchoredWindow, BOUNDARY_END_REASONS, DEMOTED_SOURCES, HIDDEN_SOURCES,
@@ -3224,6 +3238,101 @@ pub async fn set_session_identity(
             params![id.as_str(), source, cwd],
         )?;
         Ok(())
+    })
+    .await?
+}
+
+/// One seeded session written immediately (branch or create-time seed).
+#[derive(Clone, Debug)]
+pub struct SeedSession {
+    pub id: SessionId,
+    pub source: String,
+    pub cwd: Option<String>,
+    pub title: Option<String>,
+    pub model: Option<String>,
+    pub provider: Option<String>,
+    pub parent_session_id: Option<String>,
+    pub system_prompt: Option<String>,
+    pub messages: Vec<Message>,
+}
+
+/// Persist a seeded (branch or create-time) session immediately: metadata, lineage
+/// marker, pinned prompt, title and copied messages in one transaction. Returns the
+/// final (possibly deduplicated) title.
+pub async fn seed_session(
+    root: PathBuf,
+    seed: SeedSession,
+) -> Result<Option<String>, AdapterError> {
+    let SeedSession {
+        id,
+        source,
+        cwd,
+        title,
+        model,
+        provider,
+        parent_session_id,
+        system_prompt,
+        messages,
+    } = seed;
+    tokio::task::spawn_blocking(move || {
+        let (root, _) = prepare_profile_layout(&root)?;
+        let mut connection = connect(&root.join("sessions.sqlite3"))?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        initialize_session_schema(&transaction)?;
+        let final_title = if let Some(base) = title.filter(|title| !title.trim().is_empty()) {
+            let base = base.trim().to_owned();
+            let mut candidate = base.clone();
+            let mut suffix = 1_u32;
+            loop {
+                let exists: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session_metadata WHERE title = ?1 AND session_id != ?2)",
+                    params![candidate, id.as_str()],
+                    |row| row.get(0),
+                )?;
+                if !exists {
+                    break Some(candidate);
+                }
+                suffix += 1;
+                candidate = format!("{base} #{suffix}");
+            }
+        } else {
+            None
+        };
+        let model_config = parent_session_id
+            .as_ref()
+            .map(|parent| serde_json::json!({"_branched_from": parent}).to_string());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |elapsed| elapsed.as_secs_f64());
+        transaction.execute(
+            "INSERT INTO session_metadata(session_id, source, parent_session_id, started_at, cwd, \
+             title, model, billing_provider, model_config, system_prompt, message_count, tool_call_count) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0)",
+            params![
+                id.as_str(),
+                source,
+                parent_session_id,
+                now,
+                cwd,
+                final_title,
+                model,
+                provider,
+                model_config,
+                system_prompt,
+            ],
+        )?;
+        let appended = messages.len() as u64;
+        let calls = tool_call_total(&messages) as u64;
+        if !messages.is_empty() {
+            let mut insert = transaction
+                .prepare("INSERT INTO messages(session_id, payload) VALUES (?1, ?2)")?;
+            for message in &messages {
+                insert.execute(params![id.as_str(), serde_json::to_string(message)?])?;
+            }
+            bump_session_counters(&transaction, id.as_str(), count(appended), count(calls))?;
+        }
+        transaction.commit()?;
+        Ok(final_title)
     })
     .await?
 }

@@ -176,16 +176,18 @@ recovers a live session after a disconnect with a bounded reconnect budget.
 
 ## Protocol gaps inherited from / interacting with `hermes-rpc`
 
-- `hermes-rpc` does not emit server→client requests yet (approval/clarify/
-  sudo/secret fail closed through the runtime's unattended approval decision;
-  `client.capabilities` reports `server_requests: []`; `open_requests` is
-  always `[]`). The client implements the client half and its loopback tests
-  exercise it against a fake gateway frame stream; real approvals/clarify
-  cards only appear when a backend emits those frames.
+- `hermes-rpc` now emits real `approval`/`clarify` server requests from profile
+  turns (and exposes the sudo/secret/vault value-prompt transport), re-delivers
+  `open_requests` on resume/replay, and emits `request.cancel` on
+  timeout/interrupt/close/disconnect. It advertises only that subset in
+  `client.capabilities`; desktop window/preview/tour/theme requests remain
+  unsupported and are declined `-32601`.
 - Unported methods used by fallthrough paths (`slash.exec`, `shell.exec`,
   `complete.slash`, `complete.path`, `commands.catalog`, `session.most_recent`,
-  config/model/voice/connector/billing/etc.) answer `-32601`; the client shows
-  those errors rather than hiding them.
+  voice/connector/billing/etc.) answer `-32601`; the client shows those errors
+  rather than hiding them. `hermes-rpc` now supports a bounded `config.get`/
+  `config.set` (model/reasoning/busy) and `session.branch`/fork/mutate subset,
+  though this TUI's slash palette still routes them through `slash.exec`.
 - `session.resume` snapshots do not carry `inflight`, `queued`,
   `pending_approval`, `open_requests`, `todo_state` or auto-continue state;
   `session.create` rejects seed messages and branching; busy `prompt.submit`
@@ -196,9 +198,9 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   and no `connection.request`/hosted-room/canonical transport surface.
 - `session.status` returns the bounded text summary only; tool/skill/model
   inventories in `session.info` are empty/partial projections.
-- `request.cancel` and replay `open_requests` are parsed client-side to match
-  upstream's wire contract even though the current core server never produces
-  them.
+- `request.cancel` and replay `open_requests` are now produced by `hermes-rpc`
+  and parsed by the client; the client still sends one final clarify response
+  rather than progressive `clarify.lock` calls.
 
 ## Verification
 

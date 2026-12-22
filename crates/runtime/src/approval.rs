@@ -29,6 +29,7 @@ pub enum PromptChoice {
     Session,
     Always,
     Deny,
+    TimedOut,
     Unavailable,
 }
 
@@ -166,6 +167,7 @@ impl<'a> SessionApprovals<'a> {
                 }
             }
             Ok(PromptChoice::Deny) => ApprovalDecision::Denied,
+            Ok(PromptChoice::TimedOut) => ApprovalDecision::TimedOut,
             Ok(PromptChoice::Unavailable) => ApprovalDecision::Unavailable,
             Err(_) => ApprovalDecision::TimedOut,
         }

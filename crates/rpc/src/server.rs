@@ -5,24 +5,29 @@
 //! prompt submission with streamed events, stop/steer, and event replay. Methods
 //! outside this bounded core answer upstream's `-32601` unknown-method error.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use async_trait::async_trait;
 use futures_util::future::BoxFuture;
 use hermes_contracts::{Message, SessionId, TokenUsage, TurnEvent};
+use hermes_runtime::approval::{ApprovalRequest, ApprovalScope, PromptChoice};
 use hermes_runtime::{Session, SteerQueue};
 use hermes_sqlite::{
     SessionFilters, SessionNotFound, SessionTargetLookup, SqliteSession, list_sessions,
     lookup_session_target,
 };
+use hermes_tools::clarify::{ClarifyQuestion as ToolClarifyQuestion, ClarifyReply};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::backend::{ProfileBackend, TurnFailure, TurnOutcome, TurnRunRequest, TurnRunner};
+use crate::backend::{
+    ProfileBackend, PromptClient, TurnFailure, TurnOutcome, TurnRunRequest, TurnRunner,
+};
 use crate::protocol::{
     INVALID_CWD, METHOD_NOT_FOUND, RpcError, RpcRequest, SESSION_ACTIVE, SESSION_BUSY,
     SESSION_DELETE_FAILED, SESSION_ID_REQUIRED, SESSION_LIST_FAILED, SESSION_NOT_FOUND,
@@ -31,6 +36,10 @@ use crate::protocol::{
     validate_unknown_params,
 };
 use crate::replay::ReplayBuffer;
+use crate::server_requests::{
+    CancelNotice, LockOutcome, PromptResolution, SUPPORTED_SERVER_REQUESTS, ServerRequestRegistry,
+    is_response_frame, lock_answer_value,
+};
 use crate::transport::Peer;
 
 const IDEMPOTENCY_TTL: f64 = 600.0;
@@ -99,6 +108,12 @@ fn resolve_cwd(raw: &str) -> Result<String, RpcError> {
 }
 
 #[derive(Clone)]
+struct QueuedPrompt {
+    text: String,
+    peer_id: Option<u64>,
+}
+
+#[derive(Clone)]
 struct LiveState {
     cwd: String,
     source: String,
@@ -111,7 +126,10 @@ struct LiveState {
     steer: Option<SteerQueue>,
     model: Option<String>,
     provider: Option<String>,
+    reasoning_effort: String,
+    parent_session_id: Option<String>,
     messages: Vec<Message>,
+    queued: VecDeque<QueuedPrompt>,
     subscribers: HashSet<u64>,
 }
 
@@ -128,6 +146,7 @@ struct Inner {
     idempotency: Mutex<HashMap<String, (String, f64)>>,
     peers: Mutex<HashMap<u64, Peer>>,
     next_peer_id: AtomicU64,
+    requests: ServerRequestRegistry,
 }
 
 #[derive(Clone)]
@@ -167,6 +186,7 @@ impl RpcServer {
                 idempotency: Mutex::new(HashMap::new()),
                 peers: Mutex::new(HashMap::new()),
                 next_peer_id: AtomicU64::new(1),
+                requests: ServerRequestRegistry::default(),
             }),
         }
     }
@@ -214,6 +234,8 @@ impl RpcServer {
         if let Some(peer) = lock(&self.inner.peers).remove(&id) {
             peer.closed.cancel();
         }
+        let notices = self.inner.requests.cancel_peer(id, "shutdown");
+        self.emit_cancels(notices);
         let sessions = lock(&self.inner.sessions);
         for session in sessions.values() {
             lock(&session.state).subscribers.remove(&id);
@@ -235,6 +257,15 @@ impl RpcServer {
     }
 
     async fn dispatch_outcome(&self, frame: Value, peer: Option<&Peer>) -> DispatchOutcome {
+        // Client responses to server→client requests are peer-to-peer frames with
+        // no `method`; route them before JSON-RPC request validation and emit
+        // no reply (upstream `resolve_response`).
+        if is_response_frame(&frame) {
+            self.inner
+                .requests
+                .resolve_response(peer.map(|peer| peer.id), &frame);
+            return DispatchOutcome::silent();
+        }
         let request = match normalize_request(&frame) {
             Ok(request) => request,
             Err(response) => return DispatchOutcome::response(response),
@@ -286,18 +317,30 @@ impl RpcServer {
             "ping" => json!({ "pong": true }),
             "gateway.ping" => json!({ "ok": true }),
             "gateway.capabilities" => json!({ "per_session_exclusive_submit": true }),
-            "client.capabilities" => self.client_capabilities(params)?,
+            "client.capabilities" => self.client_capabilities(params, peer)?,
             "session.create" => self.session_create(params, peer).await?,
             "session.list" => self.session_list(params).await?,
             "session.resume" => self.session_resume(params, peer).await?,
             "session.status" => self.session_status(params).await?,
             "session.interrupt" => self.session_interrupt(params)?,
             "session.steer" => self.session_steer(params)?,
+            "session.redirect" => self.session_redirect(params)?,
             "session.close" => self.session_close(params)?,
             "session.delete" => self.session_delete(params).await?,
             "session.active_list" => self.session_active_list(params)?,
             "session.events.since" => self.session_events_since(params)?,
             "session.events.stats" => self.inner.replay.stats(),
+            "session.branch" | "session.fork" => self.session_branch(params, peer, false).await?,
+            "session.branch_whole" => self.session_branch(params, peer, true).await?,
+            "session.branch_stored" => self.session_branch_stored(params, peer).await?,
+            "session.mutate" => self.session_mutate(params, peer).await?,
+            "config.get" => self.config_get(params).await?,
+            "config.set" => self.config_set(params).await?,
+            "clarify.lock" => self.clarify_lock(params)?,
+            "request.answer" => self.request_answer(params)?,
+            "approval.pending" => self.approval_pending(params)?,
+            "approval.received" => self.approval_received(params)?,
+            "approval.respond" => self.approval_respond(params)?,
             "prompt.submit" => {
                 return self.prompt_submit(request, peer).await;
             }
@@ -311,7 +354,11 @@ impl RpcServer {
         Ok((result, None))
     }
 
-    fn client_capabilities(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+    fn client_capabilities(
+        &self,
+        params: &Map<String, Value>,
+        peer: Option<&Peer>,
+    ) -> Result<Value, RpcError> {
         if let Some(client) = params.get("client").filter(|value| !value.is_null()) {
             let Some(object) = client.as_object() else {
                 return Err(RpcError::new(4001, "client must be an object"));
@@ -328,10 +375,17 @@ impl RpcServer {
                 ));
             }
         }
+        if let Some(peer) = peer
+            && params.contains_key("server_requests")
+        {
+            self.inner
+                .requests
+                .advertise(peer.id, param_flag(params, "server_requests"));
+        }
         Ok(json!({
-            "server_requests": [],
+            "server_requests": SUPPORTED_SERVER_REQUESTS,
             "declines_not_shown": true,
-            "canonical_clarify_batch": false,
+            "canonical_clarify_batch": true,
             "client_activity": false,
         }))
     }
@@ -377,8 +431,8 @@ impl RpcServer {
         json!({
             "model": model,
             "provider": provider,
-            "reasoning_effort": "",
-            "reasoning_effort_wire": "",
+            "reasoning_effort": state.reasoning_effort,
+            "reasoning_effort_wire": state.reasoning_effort,
             "service_tier": "",
             "fast": false,
             "yolo": false,
@@ -421,7 +475,19 @@ impl RpcServer {
             projected.len()
         };
         let messages = if omit_messages { Vec::new() } else { projected };
-        let status = if state.running { "working" } else { "idle" };
+        let open_requests = self.inner.requests.open_requests(&session.id);
+        let pending_approval = self
+            .inner
+            .requests
+            .pending_approval(&session.id)
+            .unwrap_or(Value::Null);
+        let status = if !open_requests.is_empty() {
+            "waiting"
+        } else if state.running {
+            "working"
+        } else {
+            "idle"
+        };
         json!({
             "session_id": session.id,
             "resumed": resumed,
@@ -436,6 +502,8 @@ impl RpcServer {
             "stored_session_id": session.id,
             "started_at": state.created_at,
             "status": status,
+            "pending_approval": pending_approval,
+            "open_requests": open_requests,
         })
     }
 
@@ -476,6 +544,29 @@ impl RpcServer {
                 "parent_session_id branching is not supported by this port yet",
             ));
         }
+        let raw_reasoning = params
+            .get("reasoning_effort")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        if let Some(raw) = &raw_reasoning
+            && hermes_config::model::parse_reasoning_effort_value(raw).is_none()
+        {
+            return Err(RpcError::new(
+                TEXT_REQUIRED,
+                format!("unknown reasoning value: {raw}"),
+            ));
+        }
+        let reasoning_effort = raw_reasoning
+            .as_deref()
+            .map(|raw| {
+                create_reasoning_effort(&Map::from_iter([(
+                    "reasoning_effort".to_owned(),
+                    json!(raw),
+                )]))
+            })
+            .unwrap_or_default();
         let cwd = match params
             .get("cwd")
             .and_then(Value::as_str)
@@ -543,7 +634,10 @@ impl RpcServer {
                 steer: None,
                 model,
                 provider,
+                reasoning_effort,
+                parent_session_id: None,
                 messages: Vec::new(),
+                queued: VecDeque::new(),
                 subscribers: HashSet::new(),
             }),
         });
@@ -707,7 +801,12 @@ impl RpcServer {
                 provider: metadata
                     .as_ref()
                     .and_then(|metadata| metadata.provider.clone()),
+                reasoning_effort: String::new(),
+                parent_session_id: metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.parent_session_id.clone()),
                 messages,
+                queued: VecDeque::new(),
                 subscribers: HashSet::new(),
             }),
         });
@@ -776,6 +875,7 @@ impl RpcServer {
         let cancel = {
             let mut state = lock(&session.state);
             state.last_active = now_secs();
+            state.queued.clear();
             if state.running {
                 state.cancel.clone()
             } else {
@@ -785,6 +885,11 @@ impl RpcServer {
         if let Some(cancel) = cancel {
             cancel.cancel();
         }
+        let notices = self
+            .inner
+            .requests
+            .cancel_session(&session.id, "interrupted");
+        self.emit_cancels(notices);
         Ok(json!({ "status": "interrupted" }))
     }
 
@@ -809,21 +914,50 @@ impl RpcServer {
         Ok(json!({ "status": status, "text": text }))
     }
 
+    fn session_redirect(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let text = params
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| RpcError::new(TEXT_REQUIRED, "text is required"))?;
+        let session = self.resolve_live(params)?;
+        let state = lock(&session.state);
+        if !state.running {
+            return Ok(json!({ "status": "rejected", "text": text }));
+        }
+        // The port has no active-turn redirect primitive; the runtime's steer
+        // queue delivers the correction after the current atomic tool action and
+        // the wire status stays within the upstream CorrectionStatus enum.
+        let status = match &state.steer {
+            Some(steer) if steer.push(&text) => "redirected",
+            _ => "rejected",
+        };
+        Ok(json!({ "status": status, "text": text }))
+    }
+
     fn session_close(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
         let session_id = param_string(params, "session_id");
-        let removed = if session_id.is_empty() {
-            None
-        } else {
-            lock(&self.inner.sessions).remove(&session_id)
-        };
-        let Some(session) = removed else {
+        if session_id.is_empty() {
+            return Ok(json!({ "closed": false, "messages": [] }));
+        }
+        let session = lock(&self.inner.sessions).get(&session_id).cloned();
+        let Some(session) = session else {
             return Ok(json!({ "closed": false, "messages": [] }));
         };
+        let notices = self
+            .inner
+            .requests
+            .cancel_session(&session.id, "session_closed");
+        self.emit_cancels(notices);
+        lock(&self.inner.sessions).remove(&session_id);
         {
             let mut state = lock(&session.state);
             if let Some(cancel) = state.cancel.take() {
                 cancel.cancel();
             }
+            state.queued.clear();
             state.subscribers.clear();
         }
         self.inner.replay.forget_session(&session.id);
@@ -958,8 +1092,937 @@ impl RpcServer {
             "truncated": self.inner.replay.is_truncated(&session_id, last_seen),
             "count": events.len(),
             "epoch": self.inner.replay.epoch(),
-            "open_requests": [],
+            "open_requests": self.inner.requests.open_requests(&session_id),
         }))
+    }
+
+    async fn parent_metadata(
+        &self,
+        parent: &str,
+    ) -> Result<Option<hermes_sqlite::SessionExportMetadata>, RpcError> {
+        let root = self.inner.profile_root.clone();
+        let target = parent.to_owned();
+        let lookup = tokio::task::spawn_blocking(move || lookup_session_target(&root, &target))
+            .await
+            .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?
+            .map_err(|error| {
+                RpcError::new(SESSION_OPERATION_FAILED, format!("branch failed: {error}"))
+            })?;
+        let SessionTargetLookup::Resolved(id) = lookup else {
+            return Ok(None);
+        };
+        let Ok(session_id) = id.parse::<SessionId>() else {
+            return Ok(None);
+        };
+        hermes_sqlite::session_export_metadata(self.inner.profile_root.clone(), session_id)
+            .await
+            .map_err(|error| {
+                RpcError::new(SESSION_OPERATION_FAILED, format!("branch failed: {error}"))
+            })
+    }
+
+    fn branch_result(
+        &self,
+        session: &LiveSession,
+        parent: Option<String>,
+        omit_messages: bool,
+    ) -> Value {
+        let state = lock(&session.state).clone();
+        let messages = if omit_messages {
+            Vec::new()
+        } else {
+            project_messages(&state.messages)
+        };
+        let mut result = json!({
+            "session_id": session.id,
+            "stored_session_id": session.id,
+            "title": state.title.clone().unwrap_or_default(),
+            "parent": parent.or(state.parent_session_id.clone()),
+            "message_count": state.messages.len(),
+            "info": self.session_info(&session.id, &state),
+        });
+        if omit_messages {
+            result["messages_omitted"] = json!(true);
+        } else {
+            result["messages"] = json!(messages);
+        }
+        result
+    }
+
+    async fn create_branch_session(
+        &self,
+        seed: BranchSeed,
+        peer: Option<&Peer>,
+    ) -> Result<Arc<LiveSession>, RpcError> {
+        let BranchSeed {
+            parent_key,
+            history,
+            title,
+            source,
+            cwd,
+            model,
+            provider,
+            reasoning_effort,
+            idempotency_key,
+        } = seed;
+        let id = SessionId::new_interactive().to_string();
+        let session_id: SessionId = id
+            .parse()
+            .map_err(|_| RpcError::new(SESSION_OPERATION_FAILED, "invalid session id"))?;
+        let system_prompt = self
+            .parent_metadata(&parent_key)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|metadata| metadata.system_prompt);
+        let final_title = hermes_sqlite::seed_session(
+            self.inner.profile_root.clone(),
+            hermes_sqlite::SeedSession {
+                id: session_id,
+                source: source.clone(),
+                cwd: Some(cwd.clone()),
+                title: title.clone(),
+                model: model.clone(),
+                provider: provider.clone(),
+                parent_session_id: Some(parent_key.clone()),
+                system_prompt,
+                messages: history.clone(),
+            },
+        )
+        .await
+        .map_err(|error| {
+            RpcError::new(SESSION_OPERATION_FAILED, format!("branch failed: {error}"))
+        })?;
+        let now = now_secs();
+        let session = Arc::new(LiveSession {
+            id,
+            state: Mutex::new(LiveState {
+                cwd,
+                source,
+                title: final_title.or(title),
+                created_at: now,
+                last_active: now,
+                running: false,
+                turn_started_at: None,
+                cancel: None,
+                steer: None,
+                model,
+                provider,
+                reasoning_effort,
+                parent_session_id: Some(parent_key),
+                messages: history,
+                queued: VecDeque::new(),
+                subscribers: HashSet::new(),
+            }),
+        });
+        lock(&self.inner.sessions).insert(session.id.clone(), Arc::clone(&session));
+        if let Some(key) = idempotency_key {
+            lock(&self.inner.idempotency).insert(key, (session.id.clone(), now));
+        }
+        self.subscribe(peer, &session.id);
+        Ok(session)
+    }
+
+    async fn session_branch(
+        &self,
+        params: &Map<String, Value>,
+        peer: Option<&Peer>,
+        omit_messages: bool,
+    ) -> Result<Value, RpcError> {
+        let session = self.resolve_live(params)?;
+        let idempotency_key = param_string(params, "idempotency_key");
+        if !idempotency_key.is_empty() {
+            let now = now_secs();
+            let mut keys = lock(&self.inner.idempotency);
+            keys.retain(|_, (_, timestamp)| now - *timestamp <= IDEMPOTENCY_TTL);
+            if let Some((session_id, _)) = keys.get(&idempotency_key).cloned()
+                && let Some(existing) = self.live_session(&session_id)
+            {
+                keys.insert(idempotency_key, (session_id, now));
+                drop(keys);
+                return Ok(self.branch_result(&existing, None, omit_messages));
+            }
+        }
+        let parent_key = session.id.clone();
+        let (mut history, parent_title, source, cwd, model, provider, reasoning_effort) = {
+            let state = lock(&session.state);
+            (
+                visible_branch_history(&state.messages),
+                state.title.clone(),
+                state.source.clone(),
+                state.cwd.clone(),
+                state.model.clone(),
+                state.provider.clone(),
+                state.reasoning_effort.clone(),
+            )
+        };
+        if let Some(count) = params.get("count").and_then(Value::as_i64)
+            && count > 0
+        {
+            history.truncate(count as usize);
+        }
+        if history.is_empty() {
+            return Err(RpcError::new(
+                4008,
+                "nothing to branch — send a message first",
+            ));
+        }
+        let requested_name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        let title = requested_name.unwrap_or_else(|| {
+            format!(
+                "{} (branch)",
+                parent_title
+                    .filter(|title| !title.trim().is_empty())
+                    .unwrap_or_else(|| "branch".to_owned())
+            )
+        });
+        let child = self
+            .create_branch_session(
+                BranchSeed {
+                    parent_key,
+                    history,
+                    title: Some(title),
+                    source,
+                    cwd,
+                    model,
+                    provider,
+                    reasoning_effort,
+                    idempotency_key: (!idempotency_key.is_empty()).then_some(idempotency_key),
+                },
+                peer,
+            )
+            .await?;
+        Ok(self.branch_result(&child, None, omit_messages))
+    }
+
+    async fn session_branch_stored(
+        &self,
+        params: &Map<String, Value>,
+        peer: Option<&Peer>,
+    ) -> Result<Value, RpcError> {
+        let parent = param_string(params, "parent_session_id");
+        if parent.is_empty() {
+            return Err(RpcError::new(
+                4008,
+                "parent_session_id is required when copying parent history",
+            ));
+        }
+        let idempotency_key = param_string(params, "idempotency_key");
+        if !idempotency_key.is_empty() {
+            let now = now_secs();
+            let mut keys = lock(&self.inner.idempotency);
+            keys.retain(|_, (_, timestamp)| now - *timestamp <= IDEMPOTENCY_TTL);
+            if let Some((session_id, _)) = keys.get(&idempotency_key).cloned()
+                && let Some(existing) = self.live_session(&session_id)
+            {
+                keys.insert(idempotency_key, (session_id, now));
+                drop(keys);
+                return Ok(self.branch_result(&existing, None, true));
+            }
+        }
+        let root = self.inner.profile_root.clone();
+        let lookup_target = parent.clone();
+        let lookup =
+            tokio::task::spawn_blocking(move || lookup_session_target(&root, &lookup_target))
+                .await
+                .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?
+                .map_err(|error| {
+                    RpcError::new(SESSION_OPERATION_FAILED, format!("branch failed: {error}"))
+                })?;
+        let resolved = match lookup {
+            SessionTargetLookup::Resolved(id) => id,
+            SessionTargetLookup::NotFound | SessionTargetLookup::AmbiguousPrefix => {
+                return Err(RpcError::new(4008, "nothing to branch — session not found"));
+            }
+        };
+        let metadata = self
+            .parent_metadata(&resolved)
+            .await?
+            .ok_or_else(|| RpcError::new(4008, "nothing to branch — session not found"))?;
+        let history = if let Some(live) = self.live_session(&resolved) {
+            visible_branch_history(&lock(&live.state).messages)
+        } else {
+            let session_id: SessionId = resolved
+                .parse()
+                .map_err(|_| RpcError::new(4008, "nothing to branch — session not found"))?;
+            let session = SqliteSession::open(self.inner.profile_root.clone(), session_id, true)
+                .await
+                .map_err(|error| RpcError::new(4008, format!("nothing to branch — {error}")))?;
+            let messages = session
+                .load()
+                .await
+                .map_err(|error| RpcError::new(4008, format!("nothing to branch — {error}")))?;
+            visible_branch_history(&messages)
+        };
+        if history.is_empty() {
+            return Err(RpcError::new(
+                4008,
+                "nothing to branch — send a message first",
+            ));
+        }
+        let source = {
+            let explicit = param_string(params, "source");
+            if explicit.is_empty() {
+                metadata
+                    .source
+                    .clone()
+                    .filter(|source| !source.trim().is_empty())
+                    .unwrap_or_else(|| "tui".to_owned())
+            } else {
+                explicit
+            }
+        };
+        let cwd = match params
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|cwd| !cwd.is_empty())
+        {
+            Some(raw) => resolve_cwd(raw)?,
+            None => metadata
+                .cwd
+                .clone()
+                .filter(|cwd| !cwd.trim().is_empty())
+                .unwrap_or_else(default_cwd),
+        };
+        let title = format!(
+            "{} (branch)",
+            metadata
+                .title
+                .as_deref()
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or("branch")
+        );
+        let child = self
+            .create_branch_session(
+                BranchSeed {
+                    parent_key: resolved,
+                    history,
+                    title: Some(title),
+                    source,
+                    cwd,
+                    model: metadata.model.clone(),
+                    provider: metadata.provider.clone(),
+                    reasoning_effort: String::new(),
+                    idempotency_key: (!idempotency_key.is_empty()).then_some(idempotency_key),
+                },
+                peer,
+            )
+            .await?;
+        Ok(self.branch_result(&child, None, true))
+    }
+
+    async fn apply_model_change(
+        &self,
+        session: &Arc<LiveSession>,
+        model: Option<String>,
+        provider: Option<String>,
+    ) -> Result<(String, String), RpcError> {
+        let default_route = self.inner.runner.route_info();
+        let (resolved_model, resolved_provider) = {
+            let mut state = lock(&session.state);
+            match model {
+                Some(model) if !model.is_empty() => state.model = Some(model),
+                Some(_) => {
+                    state.model = None;
+                    state.provider = provider.clone();
+                }
+                None => {}
+            }
+            if provider.is_some() {
+                state.provider = provider;
+            }
+            state.last_active = now_secs();
+            let model = state
+                .model
+                .clone()
+                .filter(|model| !model.is_empty())
+                .unwrap_or_else(|| default_route.model.clone());
+            let provider = state
+                .provider
+                .clone()
+                .filter(|provider| !provider.is_empty())
+                .unwrap_or_else(|| default_route.provider.clone());
+            (model, provider)
+        };
+        let info = {
+            let state = lock(&session.state);
+            self.session_info(&session.id, &state)
+        };
+        self.emit(&session.id, "session.info", Some(info));
+        if let Ok(id) = session.id.parse::<SessionId>()
+            && hermes_sqlite::session_export_metadata(self.inner.profile_root.clone(), id.clone())
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            let _ = hermes_sqlite::set_session_route(
+                self.inner.profile_root.clone(),
+                id,
+                hermes_sqlite::SessionRoute {
+                    model: resolved_model.clone(),
+                    provider: (!resolved_provider.is_empty()).then(|| resolved_provider.clone()),
+                    base_url: None,
+                    api_mode: None,
+                },
+            )
+            .await;
+        }
+        Ok((resolved_model, resolved_provider))
+    }
+
+    async fn apply_reasoning_change(
+        &self,
+        session: &Arc<LiveSession>,
+        raw: &str,
+    ) -> Result<String, RpcError> {
+        let parsed = hermes_config::model::parse_reasoning_effort_value(raw).ok_or_else(|| {
+            RpcError::new(TEXT_REQUIRED, format!("unknown reasoning value: {raw}"))
+        })?;
+        let label = match parsed {
+            hermes_config::model::ReasoningConfig::Disabled => "none".to_owned(),
+            hermes_config::model::ReasoningConfig::Effort(effort) => effort.to_ascii_lowercase(),
+        };
+        {
+            let mut state = lock(&session.state);
+            state.reasoning_effort = label.clone();
+            state.last_active = now_secs();
+        }
+        let info = {
+            let state = lock(&session.state);
+            self.session_info(&session.id, &state)
+        };
+        self.emit(&session.id, "session.info", Some(info));
+        Ok(label)
+    }
+
+    async fn config_get(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let key = param_string(params, "key");
+        match key.as_str() {
+            "model" => {
+                let session_id = param_string(params, "session_id");
+                if !session_id.is_empty() {
+                    let session = self.resolve_live(params)?;
+                    let state = lock(&session.state);
+                    let route = self.inner.runner.route_info();
+                    return Ok(json!({
+                        "key": "model",
+                        "value": state.model.clone().filter(|m| !m.is_empty()).unwrap_or(route.model),
+                        "provider": state.provider.clone().filter(|p| !p.is_empty()).unwrap_or(route.provider),
+                    }));
+                }
+                let route = self.inner.runner.route_info();
+                Ok(json!({"key": "model", "value": route.model, "provider": route.provider}))
+            }
+            "reasoning" => {
+                let session_id = param_string(params, "session_id");
+                let value = if !session_id.is_empty() {
+                    let session = self.resolve_live(params)?;
+                    lock(&session.state).reasoning_effort.clone()
+                } else {
+                    String::new()
+                };
+                Ok(json!({"key": "reasoning", "value": value}))
+            }
+            "busy" => Ok(json!({
+                "key": "busy",
+                "value": self.busy_input_mode().await,
+            })),
+            other => Err(RpcError::new(
+                TEXT_REQUIRED,
+                format!("unknown config key: {other}"),
+            )),
+        }
+    }
+
+    async fn config_set(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let key = param_string(params, "key");
+        let value = params.get("value").cloned().unwrap_or(Value::Null);
+        match key.as_str() {
+            "model" => {
+                let session_id = param_string(params, "session_id");
+                if session_id.is_empty() {
+                    return Err(RpcError::new(
+                        SESSION_NOT_LIVE,
+                        "config.set model requires a live session",
+                    ));
+                }
+                let session = self.resolve_live(params)?;
+                let raw = value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| RpcError::new(TEXT_REQUIRED, "model value required"))?;
+                let (model, provider) = parse_model_value(raw)?;
+                let was_running = lock(&session.state).running;
+                let (model, provider) = self
+                    .apply_model_change(&session, Some(model), provider)
+                    .await?;
+                Ok(json!({
+                    "key": "model",
+                    "value": model,
+                    "provider": provider,
+                    "scope": "session",
+                    "deferred": was_running,
+                }))
+            }
+            "reasoning" => {
+                let session_id = param_string(params, "session_id");
+                if session_id.is_empty() {
+                    return Err(RpcError::new(
+                        SESSION_NOT_LIVE,
+                        "config.set reasoning requires a live session",
+                    ));
+                }
+                let session = self.resolve_live(params)?;
+                let raw = value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| RpcError::new(TEXT_REQUIRED, "reasoning value required"))?;
+                let value = self.apply_reasoning_change(&session, raw).await?;
+                Ok(json!({
+                    "key": "reasoning",
+                    "value": value,
+                    "scope": "session",
+                }))
+            }
+            "busy" => {
+                let raw = value
+                    .as_str()
+                    .map(str::trim)
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                if raw.is_empty() || raw == "status" {
+                    return Ok(json!({
+                        "key": "busy",
+                        "value": self.busy_input_mode().await,
+                    }));
+                }
+                if !matches!(raw.as_str(), "queue" | "steer" | "interrupt") {
+                    return Err(RpcError::new(
+                        TEXT_REQUIRED,
+                        format!("unknown busy mode: {}", value.as_str().unwrap_or_default()),
+                    ));
+                }
+                let root = self.inner.profile_root.clone();
+                let mode = raw.clone();
+                tokio::task::spawn_blocking(move || {
+                    hermes_config::profile_config::set_config_value(
+                        &root,
+                        "display",
+                        "busy_input_mode",
+                        &mode,
+                    )
+                })
+                .await
+                .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?
+                .map_err(|error| {
+                    RpcError::new(
+                        SESSION_OPERATION_FAILED,
+                        format!("write config failed: {error}"),
+                    )
+                })?;
+                Ok(json!({"key": "busy", "value": raw, "scope": "global"}))
+            }
+            other => Err(RpcError::new(
+                TEXT_REQUIRED,
+                format!("unknown config key: {other}"),
+            )),
+        }
+    }
+
+    async fn session_mutate(
+        &self,
+        params: &Map<String, Value>,
+        peer: Option<&Peer>,
+    ) -> Result<Value, RpcError> {
+        let operation = param_string(params, "operation");
+        if operation.is_empty() {
+            return Err(RpcError::new(TEXT_REQUIRED, "operation is required"));
+        }
+        let payload = params
+            .get("payload")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let session = self.resolve_live(params)?;
+        match operation.as_str() {
+            "model" => {
+                let model = payload
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty())
+                    .ok_or_else(|| RpcError::new(TEXT_REQUIRED, "model is required"))?
+                    .to_owned();
+                let provider = payload
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|provider| !provider.is_empty())
+                    .map(str::to_owned);
+                let (model, provider) = self
+                    .apply_model_change(&session, Some(model), provider)
+                    .await?;
+                Ok(json!({
+                    "session_id": session.id,
+                    "operation": "model",
+                    "revision": null,
+                    "model": model,
+                    "provider": provider,
+                    "value": model,
+                }))
+            }
+            "reasoning" => {
+                let raw = payload
+                    .get("effort")
+                    .or_else(|| payload.get("reasoning"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|effort| !effort.is_empty())
+                    .ok_or_else(|| RpcError::new(TEXT_REQUIRED, "effort is required"))?;
+                let value = self.apply_reasoning_change(&session, raw).await?;
+                Ok(json!({
+                    "session_id": session.id,
+                    "operation": "reasoning",
+                    "revision": null,
+                    "value": value,
+                    "reasoning_effort": value,
+                }))
+            }
+            "branch" => {
+                let mut branch_params = payload;
+                branch_params.insert("session_id".to_owned(), json!(session.id));
+                let child = self.session_branch(&branch_params, peer, false).await?;
+                Ok(json!({
+                    "session_id": session.id,
+                    "operation": "branch",
+                    "revision": null,
+                    "branched_session_id": child.get("session_id").cloned().unwrap_or(Value::Null),
+                    "title": child.get("title").cloned().unwrap_or(Value::Null),
+                    "message_count": child.get("message_count").cloned().unwrap_or(Value::Null),
+                }))
+            }
+            "rewind" => {
+                if lock(&session.state).running {
+                    return Err(RpcError::new(SESSION_BUSY, "session busy"));
+                }
+                let turns = payload
+                    .get("turns")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1)
+                    .max(1) as usize;
+                let sid: SessionId = session
+                    .id
+                    .parse()
+                    .map_err(|_| RpcError::new(SESSION_OPERATION_FAILED, "invalid session id"))?;
+                let mut sqlite = SqliteSession::open(self.inner.profile_root.clone(), sid, true)
+                    .await
+                    .map_err(|error| {
+                        RpcError::new(SESSION_OPERATION_FAILED, format!("rewind failed: {error}"))
+                    })?;
+                let rewound = sqlite.rewind_user_turns(turns).await.map_err(|error| {
+                    RpcError::new(SESSION_OPERATION_FAILED, format!("rewind failed: {error}"))
+                })?;
+                let messages = sqlite.load().await.unwrap_or_default();
+                drop(sqlite);
+                {
+                    let mut state = lock(&session.state);
+                    state.messages = messages;
+                    state.last_active = now_secs();
+                }
+                Ok(json!({
+                    "session_id": session.id,
+                    "operation": "rewind",
+                    "revision": null,
+                    "turns_undone": rewound.turns_undone,
+                    "removed": rewound.removed.len(),
+                }))
+            }
+            other => Err(RpcError::new(
+                TEXT_REQUIRED,
+                format!("unknown session.mutate operation: {other}"),
+            )),
+        }
+    }
+
+    fn emit_cancels(&self, notices: Vec<CancelNotice>) {
+        for notice in notices {
+            self.emit(
+                &notice.session_id,
+                "request.cancel",
+                Some(json!({
+                    "id": notice.id,
+                    "method": notice.method,
+                    "reason": notice.reason,
+                })),
+            );
+        }
+    }
+
+    fn cancel_pending(&self, id: &str, reason: &str) {
+        if let Some(notice) = self.inner.requests.cancel_request(id, reason) {
+            self.emit_cancels(vec![notice]);
+        }
+    }
+
+    fn prompt_client_for(
+        &self,
+        session_id: &str,
+        peer_id: Option<u64>,
+    ) -> Option<Arc<dyn PromptClient>> {
+        let peer_id = peer_id.filter(|id| self.inner.requests.is_answerable(*id))?;
+        Some(Arc::new(RpcPromptClient {
+            server: self.clone(),
+            session_id: session_id.to_owned(),
+            peer_id: Some(peer_id),
+        }))
+    }
+
+    async fn ask_request(
+        &self,
+        session_id: &str,
+        peer_id: Option<u64>,
+        method: &str,
+        params: Value,
+        qids: Option<Vec<String>>,
+        timeout: Option<Duration>,
+    ) -> PromptResolution {
+        let Some(peer_id) = peer_id else {
+            return PromptResolution::Unavailable;
+        };
+        if !self.inner.requests.is_answerable(peer_id) {
+            return PromptResolution::Unavailable;
+        }
+        let peer = lock(&self.inner.peers).get(&peer_id).cloned();
+        let Some(peer) = peer else {
+            return PromptResolution::Unavailable;
+        };
+        let Some((id, wire_params, mut receiver)) = self
+            .inner
+            .requests
+            .register(session_id, method, params, peer_id, qids)
+        else {
+            return PromptResolution::Unavailable;
+        };
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": wire_params,
+        });
+        let guard = PendingRequestGuard {
+            server: self.clone(),
+            id: id.clone(),
+        };
+        if let Err(error) = peer.tx.try_send(frame) {
+            if matches!(error, mpsc::error::TrySendError::Full(_)) {
+                peer.closed.cancel();
+            }
+            self.cancel_pending(&id, "interrupted");
+            return PromptResolution::Unavailable;
+        }
+        let resolution = match timeout {
+            Some(limit) => match tokio::time::timeout(limit, &mut receiver).await {
+                Ok(resolution) => resolution.unwrap_or(PromptResolution::Unavailable),
+                Err(_) => {
+                    self.cancel_pending(&id, "timeout");
+                    match receiver.try_recv() {
+                        Ok(resolution) => resolution,
+                        Err(_) => PromptResolution::Cancelled {
+                            reason: "timeout".to_owned(),
+                            locked: BTreeMap::new(),
+                        },
+                    }
+                }
+            },
+            None => receiver.await.unwrap_or(PromptResolution::Unavailable),
+        };
+        drop(guard);
+        resolution
+    }
+
+    async fn busy_input_mode(&self) -> String {
+        let root = self.inner.profile_root.clone();
+        tokio::task::spawn_blocking(move || {
+            let raw = hermes_config::profile_config::read_config(&root).unwrap_or_default();
+            hermes_config::document::merged_config(&raw)
+                .ok()
+                .and_then(|config| {
+                    hermes_config::document::get_path(&config, "display.busy_input_mode")
+                        .ok()
+                        .flatten()
+                        .cloned()
+                })
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .map(|mode| mode.trim().to_ascii_lowercase())
+                .filter(|mode| matches!(mode.as_str(), "queue" | "steer" | "interrupt"))
+                .unwrap_or_else(|| "interrupt".to_owned())
+        })
+        .await
+        .unwrap_or_else(|_| "interrupt".to_owned())
+    }
+
+    fn next_queued_turn(
+        &self,
+        session: &Arc<LiveSession>,
+    ) -> Option<(TurnRunRequest, CancellationToken)> {
+        let (text, peer_id, cwd, source, title, model, provider, reasoning_effort, cancel, steer) = {
+            let mut state = lock(&session.state);
+            if state.running || state.cancel.is_some() {
+                return None;
+            }
+            let queued = state.queued.pop_front()?;
+            let cancel = CancellationToken::new();
+            let steer = SteerQueue::default();
+            state.running = true;
+            state.turn_started_at = Some(now_secs());
+            state.last_active = now_secs();
+            state.cancel = Some(cancel.clone());
+            state.steer = Some(steer.clone());
+            (
+                queued.text,
+                queued.peer_id,
+                state.cwd.clone(),
+                state.source.clone(),
+                state.title.clone(),
+                state.model.clone(),
+                state.provider.clone(),
+                state.reasoning_effort.clone(),
+                cancel,
+                steer,
+            )
+        };
+        let session_id = session.id.parse::<SessionId>().ok()?;
+        let prompts = self.prompt_client_for(&session.id, peer_id);
+        Some((
+            TurnRunRequest {
+                session_id,
+                cwd,
+                source,
+                title,
+                text,
+                model,
+                provider,
+                reasoning_effort: (!reasoning_effort.is_empty()).then_some(reasoning_effort),
+                steer,
+                prompts,
+            },
+            cancel,
+        ))
+    }
+
+    fn clarify_lock(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let request_id = param_string(params, "request_id");
+        let question_id = param_string(params, "question_id");
+        if request_id.is_empty() || question_id.is_empty() {
+            return Err(RpcError::new(
+                TEXT_REQUIRED,
+                "request_id and question_id required",
+            ));
+        }
+        let answer = lock_answer_value(params.get("answer"));
+        match self
+            .inner
+            .requests
+            .lock_answer(&request_id, &question_id, answer)
+        {
+            Ok(LockOutcome::Expired) => Ok(json!({ "status": "expired" })),
+            Ok(LockOutcome::Remaining(remaining)) => {
+                Ok(json!({ "status": "ok", "remaining": remaining }))
+            }
+            Err(message) => Err(RpcError::new(TEXT_REQUIRED, message)),
+        }
+    }
+
+    fn request_answer(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let id = param_string(params, "id");
+        let result = params.get("result").filter(|value| value.is_object());
+        let (Some(id), Some(result)) = (Some(id).filter(|id| !id.is_empty()), result) else {
+            return Err(RpcError::new(
+                TEXT_REQUIRED,
+                "id and an object result required",
+            ));
+        };
+        let answered = self.inner.requests.answer_by_id(&id, result.clone());
+        Ok(json!({ "status": if answered { "ok" } else { "expired" } }))
+    }
+
+    fn approval_pending(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let session = self.resolve_live(params)?;
+        let approvals = self.inner.requests.open_params(&session.id, "approval");
+        Ok(json!({ "approvals": approvals }))
+    }
+
+    fn approval_received(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let session = self.resolve_live(params)?;
+        let request_id = param_string(params, "request_id");
+        if request_id.is_empty() {
+            return Err(RpcError::new(SESSION_ID_REQUIRED, "request_id required"));
+        }
+        let acknowledged = self
+            .inner
+            .requests
+            .open_params(&session.id, "approval")
+            .iter()
+            .any(|approval| {
+                approval.get("request_id").and_then(Value::as_str) == Some(&request_id)
+            });
+        Ok(json!({ "acknowledged": acknowledged }))
+    }
+
+    fn approval_respond(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let session = self.resolve_live(params)?;
+        let choice = params
+            .get("choice")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|choice| !choice.is_empty())
+            .unwrap_or("deny")
+            .to_ascii_lowercase();
+        if !matches!(choice.as_str(), "once" | "session" | "always" | "deny") {
+            return Err(RpcError::new(
+                TEXT_REQUIRED,
+                "invalid approval choice; expected once, session, always or deny",
+            ));
+        }
+        let request_id = param_string(params, "request_id");
+        let request_id = (!request_id.is_empty()).then_some(request_id);
+        let result = json!({ "choice": choice, "all": param_flag(params, "all") });
+        let resolved = if param_flag(params, "all") && request_id.is_none() {
+            let ids: Vec<String> = self
+                .inner
+                .requests
+                .open_params(&session.id, "approval")
+                .iter()
+                .filter_map(|approval| {
+                    approval
+                        .get("request_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .collect();
+            let mut count = 0;
+            for id in ids {
+                count +=
+                    self.inner
+                        .requests
+                        .resolve_approval(&session.id, Some(&id), result.clone());
+            }
+            count
+        } else {
+            self.inner
+                .requests
+                .resolve_approval(&session.id, request_id.as_deref(), result)
+        };
+        Ok(json!({ "resolved": resolved }))
     }
 
     async fn prompt_submit(
@@ -992,10 +2055,27 @@ impl RpcServer {
             .filter(|text| !text.trim().is_empty())
             .ok_or_else(|| RpcError::new(TEXT_REQUIRED, "text is required"))?;
         let session = self.resolve_live(params)?;
+        let busy_mode = self.busy_input_mode().await;
         let cancel = CancellationToken::new();
-        let (cwd, source, title, model, provider, steer) = {
+        let (cwd, source, title, model, provider, reasoning_effort, steer) = {
             let mut state = lock(&session.state);
             if state.running {
+                if param_flag(params, "queued") || busy_mode == "queue" {
+                    if state.queued.len() >= 16 {
+                        return Err(RpcError::new(SESSION_BUSY, "session busy"));
+                    }
+                    state.queued.push_back(QueuedPrompt {
+                        text,
+                        peer_id: peer.map(|peer| peer.id),
+                    });
+                    return Ok((json!({ "status": "queued" }), None));
+                }
+                if busy_mode == "steer"
+                    && let Some(steer) = &state.steer
+                    && steer.push(&text)
+                {
+                    return Ok((json!({ "status": "steered" }), None));
+                }
                 return Err(RpcError::new(SESSION_BUSY, "session busy"));
             }
             let steer = SteerQueue::default();
@@ -1010,6 +2090,7 @@ impl RpcServer {
                 state.title.clone(),
                 state.model.clone(),
                 state.provider.clone(),
+                state.reasoning_effort.clone(),
                 steer,
             )
         };
@@ -1018,6 +2099,7 @@ impl RpcServer {
             .id
             .parse()
             .map_err(|_| RpcError::new(SESSION_OPERATION_FAILED, "invalid session id"))?;
+        let prompts = self.prompt_client_for(&session.id, peer.map(|peer| peer.id));
         let request = TurnRunRequest {
             session_id,
             cwd,
@@ -1026,7 +2108,9 @@ impl RpcServer {
             text,
             model,
             provider,
+            reasoning_effort: (!reasoning_effort.is_empty()).then_some(reasoning_effort),
             steer,
+            prompts,
         };
         let server = self.clone();
         let session_for_task = Arc::clone(&session);
@@ -1089,6 +2173,24 @@ impl RpcServer {
     }
 
     async fn run_streaming_turn(
+        self,
+        session: Arc<LiveSession>,
+        request: TurnRunRequest,
+        cancel: CancellationToken,
+    ) {
+        let mut next = Some((request, cancel));
+        while let Some((request, cancel)) = next.take() {
+            self.clone()
+                .run_one_streaming_turn(Arc::clone(&session), request, cancel)
+                .await;
+            if self.live_session(&session.id).is_none() {
+                break;
+            }
+            next = self.next_queued_turn(&session);
+        }
+    }
+
+    async fn run_one_streaming_turn(
         self,
         session: Arc<LiveSession>,
         request: TurnRunRequest,
@@ -1237,6 +2339,272 @@ impl RpcServer {
     }
 }
 
+struct BranchSeed {
+    parent_key: String,
+    history: Vec<Message>,
+    title: Option<String>,
+    source: String,
+    cwd: String,
+    model: Option<String>,
+    provider: Option<String>,
+    reasoning_effort: String,
+    idempotency_key: Option<String>,
+}
+
+struct PendingRequestGuard {
+    server: RpcServer,
+    id: String,
+}
+
+impl Drop for PendingRequestGuard {
+    fn drop(&mut self) {
+        self.server.cancel_pending(&self.id, "interrupted");
+    }
+}
+
+/// Bridges runtime/tool prompt hooks onto pinned server→client JSON-RPC requests.
+struct RpcPromptClient {
+    server: RpcServer,
+    session_id: String,
+    peer_id: Option<u64>,
+}
+
+#[async_trait]
+impl PromptClient for RpcPromptClient {
+    async fn approval(
+        &self,
+        _session: &SessionId,
+        request: &ApprovalRequest<'_>,
+        timeout: Duration,
+    ) -> PromptChoice {
+        let (allow_session, allow_permanent) = match request.scope {
+            ApprovalScope::Once => (false, false),
+            ApprovalScope::Session(_) => (true, false),
+            ApprovalScope::Permanent(_) => (true, true),
+        };
+        let choices: Vec<&str> = if !allow_session {
+            vec!["once", "deny"]
+        } else if allow_permanent {
+            vec!["once", "session", "always", "deny"]
+        } else {
+            vec!["once", "session", "deny"]
+        };
+        let params = json!({
+            "command": request.description,
+            "description": request.description,
+            "choices": choices,
+            "allow_session": allow_session,
+            "allow_permanent": allow_permanent,
+            "smart_denied": false,
+            "tool_name": request.tool_name,
+            "gateway_session_id": _session.as_str(),
+            "kind": "command",
+        });
+        let deadline = if timeout > Duration::from_millis(10) {
+            timeout - Duration::from_millis(10)
+        } else {
+            timeout
+        };
+        match self
+            .server
+            .ask_request(
+                &self.session_id,
+                self.peer_id,
+                "approval",
+                params,
+                None,
+                Some(deadline),
+            )
+            .await
+        {
+            PromptResolution::Answered(value) => match value
+                .get("choice")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("deny")
+            {
+                "once" => PromptChoice::Once,
+                "session" if allow_session => PromptChoice::Session,
+                "always" if allow_permanent => PromptChoice::Always,
+                _ => PromptChoice::Deny,
+            },
+            PromptResolution::Cancelled { reason, .. } if reason == "timeout" => {
+                PromptChoice::TimedOut
+            }
+            PromptResolution::Declined
+            | PromptResolution::Cancelled { .. }
+            | PromptResolution::Unavailable => PromptChoice::Unavailable,
+        }
+    }
+
+    async fn clarify(
+        &self,
+        questions: &[ToolClarifyQuestion],
+        timeout: Option<Duration>,
+    ) -> ClarifyReply {
+        let qids: Vec<String> = questions
+            .iter()
+            .map(|question| question.qid.clone())
+            .collect();
+        let wire: Vec<Value> = questions
+            .iter()
+            .map(|question| {
+                json!({
+                    "qid": question.qid,
+                    "question": question.question,
+                    "choices": question.choices,
+                    "multi_select": question.multi_select,
+                })
+            })
+            .collect();
+        let resolution = self
+            .server
+            .ask_request(
+                &self.session_id,
+                self.peer_id,
+                "clarify",
+                json!({ "questions": wire }),
+                Some(qids),
+                timeout,
+            )
+            .await;
+        let mut reply = ClarifyReply {
+            answers: std::collections::HashMap::new(),
+            outcome: "cancelled".to_owned(),
+            notice: None,
+        };
+        match resolution {
+            PromptResolution::Answered(value) => {
+                if let Some(answers) = value.get("answers").and_then(Value::as_object) {
+                    for (qid, answer) in answers {
+                        match answer {
+                            Value::String(text) => {
+                                reply.answers.insert(qid.clone(), Some(text.clone()));
+                            }
+                            Value::Null => {
+                                reply.answers.insert(qid.clone(), None);
+                            }
+                            other => {
+                                reply.answers.insert(qid.clone(), Some(other.to_string()));
+                            }
+                        }
+                    }
+                }
+                if let Some(outcome) = value.get("outcome").and_then(Value::as_str) {
+                    reply.outcome = outcome.to_owned();
+                }
+            }
+            PromptResolution::Declined | PromptResolution::Unavailable => {
+                reply.outcome = "undelivered".to_owned();
+                reply.notice = Some("The clarify prompt could not be delivered.".to_owned());
+            }
+            PromptResolution::Cancelled { reason, locked } => {
+                for (qid, answer) in locked {
+                    reply.answers.insert(qid, answer);
+                }
+                reply.outcome = if reason == "timeout" {
+                    "timed_out".to_owned()
+                } else {
+                    "cancelled".to_owned()
+                };
+                if reason == "timeout" {
+                    reply.notice =
+                        Some("The user did not respond before the time limit.".to_owned());
+                }
+            }
+        }
+        reply
+    }
+
+    async fn prompt_value(&self, method: &str, params: Value, timeout: Duration) -> Option<String> {
+        let resolution = self
+            .server
+            .ask_request(
+                &self.session_id,
+                self.peer_id,
+                method,
+                params,
+                None,
+                Some(timeout),
+            )
+            .await;
+        match resolution {
+            PromptResolution::Answered(value) => value
+                .get("value")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            _ => None,
+        }
+    }
+}
+
+fn create_reasoning_effort(params: &Map<String, Value>) -> String {
+    let raw = params
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if raw.is_empty() {
+        return String::new();
+    }
+    hermes_config::model::parse_reasoning_effort_value(raw)
+        .map(|config| match config {
+            hermes_config::model::ReasoningConfig::Disabled => "none".to_owned(),
+            hermes_config::model::ReasoningConfig::Effort(level) => level.to_ascii_lowercase(),
+        })
+        .unwrap_or_default()
+}
+
+fn visible_branch_history(messages: &[Message]) -> Vec<Message> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content } if !content.trim().is_empty() => Some(message.clone()),
+            Message::Assistant { content, reasoning } if !content.trim().is_empty() => {
+                Some(Message::Assistant {
+                    content: content.clone(),
+                    reasoning: reasoning.clone(),
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn parse_model_value(raw: &str) -> Result<(String, Option<String>), RpcError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(RpcError::new(TEXT_REQUIRED, "model value required"));
+    }
+    if trimmed.eq_ignore_ascii_case("reset") {
+        return Ok((String::new(), None));
+    }
+    let mut tokens = trimmed.split_whitespace();
+    let model = tokens.next().unwrap_or_default().to_owned();
+    let mut provider = None;
+    while let Some(token) = tokens.next() {
+        match token {
+            "--provider" => {
+                let Some(value) = tokens.next() else {
+                    return Err(RpcError::new(
+                        TEXT_REQUIRED,
+                        "--provider requires a provider name",
+                    ));
+                };
+                provider = Some(value.to_owned());
+            }
+            "--session" => {}
+            other => {
+                return Err(RpcError::new(
+                    TEXT_REQUIRED,
+                    format!("unsupported model option in config.set: {other}"),
+                ));
+            }
+        }
+    }
+    Ok((model, provider))
+}
+
 fn parse_limit(value: Option<&Value>) -> u32 {
     let parsed = match value {
         Some(Value::Number(number)) => number
@@ -1380,6 +2748,51 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
             Some(&["session_id", "profile", "expected_hosted_task_id", "resume"])
         }
         "session.steer" => Some(&["session_id", "profile", "text"]),
+        "session.redirect" => Some(&["session_id", "profile", "text"]),
+        "session.branch" | "session.fork" => {
+            Some(&["session_id", "profile", "name", "count", "idempotency_key"])
+        }
+        "session.branch_whole" => {
+            Some(&["session_id", "profile", "name", "count", "idempotency_key"])
+        }
+        "session.branch_stored" => Some(&[
+            "parent_session_id",
+            "profile",
+            "cols",
+            "source",
+            "cwd",
+            "idempotency_key",
+        ]),
+        "session.mutate" => Some(&[
+            "session_id",
+            "profile",
+            "request_id",
+            "expected_revision",
+            "operation",
+            "payload",
+            "expected_generation",
+        ]),
+        "config.get" => Some(&["profile", "key", "session_id"]),
+        "config.set" => Some(&[
+            "profile",
+            "key",
+            "value",
+            "session_id",
+            "scope",
+            "confirm_expensive_model",
+        ]),
+        "clarify.lock" => Some(&["request_id", "question_id", "answer", "profile"]),
+        "request.answer" => Some(&["id", "result", "profile"]),
+        "approval.pending" => Some(&["session_id", "profile"]),
+        "approval.received" => Some(&["session_id", "profile", "request_id"]),
+        "approval.respond" => Some(&[
+            "session_id",
+            "profile",
+            "choice",
+            "all",
+            "request_id",
+            "reason",
+        ]),
         "session.close" => Some(&["session_id", "profile"]),
         "session.delete" => Some(&["session_id", "profile"]),
         "session.active_list" => Some(&["profile", "current_session_id"]),
