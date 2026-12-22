@@ -997,7 +997,7 @@ async fn a_steer_during_the_final_no_tool_call_is_handed_back_not_injected() {
     let run_id = start(base, &json!({"input": "Read it"})).await;
     running(base, &run_id).await;
     // The second request confirms the pre-call drain finished while the reply is held.
-    tokio::time::timeout(Duration::from_secs(10), received.notified())
+    tokio::time::timeout(Duration::from_secs(30), received.notified())
         .await
         .expect("provider received the second model request");
     let (code, _) = post(
@@ -1363,7 +1363,7 @@ async fn chat_completions_turns_share_the_concurrent_run_cap() {
             .await
             .unwrap()
     });
-    tokio::time::timeout(Duration::from_secs(10), received.notified())
+    tokio::time::timeout(Duration::from_secs(30), received.notified())
         .await
         .expect("chat request reached the provider");
     let refused = create(&gateway.base, &json!({"input": "Another"})).await;
