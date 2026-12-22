@@ -12,6 +12,7 @@ pub mod delivery;
 pub mod discord;
 pub mod logging;
 pub mod media;
+pub mod messaging;
 pub mod pairing;
 pub mod platform;
 pub mod registry;

@@ -58,6 +58,16 @@ pub struct TurnRequest {
 pub trait TurnRunner: Send + Sync {
     /// The turn's final reply text.
     async fn run(&self, request: TurnRequest) -> Result<String>;
+
+    /// Run a turn that arrived from a messaging platform, with the inbound event source
+    /// available for turn-scoped tool context (reactions, allowlisted agent messages).
+    async fn run_with_source(
+        &self,
+        request: TurnRequest,
+        _source: Option<SessionSource>,
+    ) -> Result<String> {
+        self.run(request).await
+    }
 }
 
 pub type SharedEnv = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -413,7 +423,7 @@ impl GatewayRouter {
         };
         platform.on_processing_start(event).await;
         let typing_metadata = thread.map(|thread| json!({"thread_id": thread}));
-        let turn = self.runner.run(request);
+        let turn = self.runner.run_with_source(request, Some(source.clone()));
         tokio::pin!(turn);
         let result = loop {
             if let Err(error) = platform

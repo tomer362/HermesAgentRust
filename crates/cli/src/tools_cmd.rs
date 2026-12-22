@@ -95,6 +95,11 @@ fn list(root: &Path, platform: &str) -> Result<()> {
 /// `--toolset` flags, and the API server offers only `todo`, `memory`, `skills`, `web` and
 /// `cronjob`.
 fn not_offered_from_config(platform: &str, name: &str) -> bool {
+    if matches!(name, "kanban" | "messaging") {
+        // Explicit workflow opt-ins: both runtimes honor `platform_toolsets.<platform>`
+        // entries for them, but the default bundles never turn them on.
+        return false;
+    }
     match platform {
         "cli" => !CLI_OFFERED.contains(&name),
         "api_server" => !API_SERVER_OFFERED.contains(&name),
@@ -146,6 +151,8 @@ fn label(toolset: Toolset) -> &'static str {
         "session_search" => "Past conversation search",
         "cronjob" => "Cron job management",
         "delegation" => "Task delegation (subagents)",
+        "kanban" => "Kanban board workflow tools",
+        "messaging" => "Agent messaging and platform reactions",
         _ => "",
     }
 }
