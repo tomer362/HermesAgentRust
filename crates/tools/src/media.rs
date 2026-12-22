@@ -806,11 +806,13 @@ mod tests {
         let secret = temporary.path().join(".env");
         std::fs::write(&secret, "OPENAI_API_KEY=sk-x\n").unwrap();
         assert!(credential_read_block(secret.to_str().unwrap(), &secret).is_some());
-        let disguised = temporary.path().join("video.mp4");
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&secret, &disguised).unwrap();
-        let block = credential_read_block(disguised.to_str().unwrap(), &disguised).unwrap();
-        assert!(block.contains("secret-bearing"), "{block}");
+        {
+            let disguised = temporary.path().join("video.mp4");
+            std::os::unix::fs::symlink(&secret, &disguised).unwrap();
+            let block = credential_read_block(disguised.to_str().unwrap(), &disguised).unwrap();
+            assert!(block.contains("secret-bearing"), "{block}");
+        }
         let ssh = temporary.path().join(".ssh/id_rsa");
         assert!(path_is_secret(&ssh));
         let normal = temporary.path().join("photo.png");
