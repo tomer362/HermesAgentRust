@@ -10,6 +10,7 @@ pub mod estop;
 pub mod gateway;
 pub mod gateway_pid;
 pub mod managed;
+pub mod media;
 pub mod memory;
 pub mod model;
 pub mod profile_clone;

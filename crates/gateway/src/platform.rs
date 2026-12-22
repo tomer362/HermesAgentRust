@@ -222,6 +222,8 @@ pub enum LengthUnit {
     Chars,
     /// UTF-16 code units (Telegram).
     Utf16,
+    /// UTF-8 bytes (Matrix event content budget).
+    Bytes,
 }
 
 impl LengthUnit {
@@ -229,6 +231,7 @@ impl LengthUnit {
         match self {
             Self::Chars => text.chars().count(),
             Self::Utf16 => text.encode_utf16().count(),
+            Self::Bytes => text.len(),
         }
     }
 }

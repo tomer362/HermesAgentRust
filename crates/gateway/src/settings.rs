@@ -16,7 +16,14 @@ use serde_json::{Map, Value};
 use crate::platform::PlatformConfig;
 
 /// Platforms whose `gateway.<name>` shorthand block is honoured.
-const SHORTHAND_PLATFORMS: &[&str] = &["telegram", "discord", "slack", "api_server"];
+const SHORTHAND_PLATFORMS: &[&str] = &[
+    "telegram",
+    "discord",
+    "slack",
+    "whatsapp_cloud",
+    "matrix",
+    "api_server",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DmBehavior {
@@ -299,5 +306,41 @@ mod tests {
         assert_eq!(telegram.extra["a"], json!(1));
         assert_eq!(telegram.extra["b"], json!(2));
         assert_eq!(telegram.extra["c"], json!(3));
+    }
+
+    #[test]
+    fn whatsapp_cloud_and_matrix_config_blocks_parse() {
+        let config = json!({
+            "gateway": {
+                "whatsapp_cloud": {"verify_token": "verify"},
+                "matrix": {"homeserver": "https://matrix.example"},
+            },
+            "platforms": {
+                "whatsapp_cloud": {
+                    "enabled": true,
+                    "phone_number_id": "123",
+                    "access_token": "tok",
+                    "app_secret": "sec",
+                    "webhook_host": "127.0.0.1",
+                    "webhook_port": 9000,
+                },
+                "matrix": {
+                    "enabled": "yes",
+                    "access_token": "mat",
+                    "user_id": "@bot:example.org",
+                    "require_mention": false,
+                },
+            },
+        });
+        let settings = GatewaySettings::from_config(&config, &no_env);
+        let whatsapp = settings.platform("whatsapp_cloud").unwrap();
+        assert!(whatsapp.enabled);
+        assert_eq!(whatsapp.extra["phone_number_id"], json!("123"));
+        assert_eq!(whatsapp.extra["verify_token"], json!("verify"));
+        assert_eq!(whatsapp.extra["webhook_port"], json!(9000));
+        let matrix = settings.platform("matrix").unwrap();
+        assert!(matrix.enabled);
+        assert_eq!(matrix.extra["homeserver"], json!("https://matrix.example"));
+        assert_eq!(matrix.extra["user_id"], json!("@bot:example.org"));
     }
 }

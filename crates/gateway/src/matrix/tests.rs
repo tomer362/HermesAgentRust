@@ -1,0 +1,880 @@
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::any;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+
+use super::*;
+
+#[derive(Clone, Debug)]
+struct Call {
+    method: String,
+    path: String,
+    query: Option<String>,
+    authorized: bool,
+    body: Value,
+    raw: Vec<u8>,
+    content_type: String,
+}
+
+#[derive(Default)]
+struct FakeMatrix {
+    calls: Mutex<Vec<Call>>,
+    syncs: Mutex<VecDeque<Value>>,
+    failures: Mutex<Vec<(String, u16, Value)>>,
+    next_id: AtomicU64,
+    next_sync: AtomicU64,
+}
+
+impl FakeMatrix {
+    fn calls(&self) -> Vec<Call> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn calls_matching(&self, method: &str, path_part: &str) -> Vec<Call> {
+        self.calls()
+            .into_iter()
+            .filter(|call| call.method == method && call.path.contains(path_part))
+            .collect()
+    }
+
+    fn fail(&self, needle: &str, status: u16, body: Value) {
+        self.failures
+            .lock()
+            .unwrap()
+            .push((needle.to_owned(), status, body));
+    }
+}
+
+async fn handler(
+    State(fake): State<Arc<FakeMatrix>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let path = uri.path().to_owned();
+    let query = uri.query().map(str::to_owned);
+    let authorized = headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        == Some("Bearer TOKEN");
+    let content_type = headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let parsed: Value = if body.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&body).unwrap_or(Value::Null)
+    };
+    fake.calls.lock().unwrap().push(Call {
+        method: method.as_str().to_owned(),
+        path: path.clone(),
+        query: query.clone(),
+        authorized,
+        body: parsed.clone(),
+        raw: body.to_vec(),
+        content_type: content_type.clone(),
+    });
+    if !path.ends_with("/login") && !authorized {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({"errcode": "M_UNKNOWN_TOKEN", "error": "Unknown access token"})),
+        )
+            .into_response();
+    }
+    let key = format!(
+        "{} {}?{}",
+        method.as_str(),
+        path,
+        query.as_deref().unwrap_or("")
+    );
+    {
+        let mut failures = fake.failures.lock().unwrap();
+        if let Some(index) = failures
+            .iter()
+            .position(|(needle, _, _)| key.contains(needle) || path.contains(needle))
+        {
+            let (_, status, body) = failures.remove(index);
+            return (StatusCode::from_u16(status).unwrap(), axum::Json(body)).into_response();
+        }
+    }
+    if method == Method::GET && path.ends_with("/account/whoami") {
+        return axum::Json(json!({"user_id": "@bot:example.org", "device_id": "DEV"}))
+            .into_response();
+    }
+    if method == Method::POST && path.ends_with("/login") {
+        if parsed["password"] == json!("pass") {
+            return axum::Json(json!({
+                "user_id": "@bot:example.org",
+                "access_token": "TOKEN",
+                "device_id": "DEV",
+            }))
+            .into_response();
+        }
+        return (
+            StatusCode::FORBIDDEN,
+            axum::Json(json!({"errcode": "M_FORBIDDEN", "error": "Invalid password"})),
+        )
+            .into_response();
+    }
+    if method == Method::GET && path.ends_with("/sync") {
+        let mut payload = fake
+            .syncs
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| json!({"rooms": {"join": {}}, "account_data": {"events": []}}));
+        if payload.get("next_batch").is_none()
+            && let Some(object) = payload.as_object_mut()
+        {
+            object.insert(
+                "next_batch".to_owned(),
+                json!(format!(
+                    "s{}",
+                    fake.next_sync.fetch_add(1, Ordering::Relaxed)
+                )),
+            );
+        }
+        if fake.syncs.lock().unwrap().is_empty() && payload["rooms"]["join"] == json!({}) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        return axum::Json(payload).into_response();
+    }
+    if method == Method::POST && path.ends_with("/upload") {
+        return axum::Json(json!({"content_uri": "mxc://example.org/up1"})).into_response();
+    }
+    if method == Method::GET && path.contains("/media/download/") {
+        return (
+            [("content-type", "image/png")],
+            b"\x89PNG\r\n\x1a\nmxc".to_vec(),
+        )
+            .into_response();
+    }
+    if method == Method::PUT && path.contains("/send/") {
+        let id = fake.next_id.fetch_add(1, Ordering::Relaxed);
+        return axum::Json(json!({"event_id": format!("$evt{id}")})).into_response();
+    }
+    if method == Method::PUT && path.contains("/redact/") {
+        return axum::Json(json!({"event_id": "$redacted"})).into_response();
+    }
+    if method == Method::PUT && path.contains("/typing/") {
+        return axum::Json(json!({})).into_response();
+    }
+    (
+        StatusCode::NOT_FOUND,
+        axum::Json(json!({"errcode": "M_NOT_FOUND", "error": "not found"})),
+    )
+        .into_response()
+}
+
+async fn matrix_server() -> (Arc<FakeMatrix>, String) {
+    let fake = Arc::new(FakeMatrix::default());
+    let app = Router::new()
+        .fallback(any(handler))
+        .with_state(fake.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (fake, format!("http://{address}"))
+}
+
+fn config(base: &str) -> MatrixConfig {
+    let mut config = MatrixConfig::new(base, "TOKEN");
+    config.user_id = "@bot:example.org".to_owned();
+    config.sync_timeout_ms = 0;
+    config
+}
+
+fn options<'a>(is_dm: bool, bot: &'a str) -> MatrixNormalizeOptions<'a> {
+    MatrixNormalizeOptions {
+        is_dm,
+        bot_user_id: bot,
+        require_mention: true,
+        thread_require_mention: false,
+        free_response: is_dm,
+        auto_thread: true,
+        session_scope: "auto",
+        process_notices: false,
+    }
+}
+
+fn message_event_json(room_id: &str, event: Value) -> Value {
+    json!({"room_id": room_id, "event": event})
+}
+
+fn sync_for_room(room_id: &str, members: &[&str], events: Vec<Value>) -> Value {
+    let state: Vec<Value> = members
+        .iter()
+        .map(|member| {
+            json!({
+                "type": "m.room.member",
+                "state_key": member,
+                "sender": member,
+                "content": {"membership": "join"},
+            })
+        })
+        .collect();
+    json!({
+        "next_batch": "s1",
+        "account_data": {"events": []},
+        "rooms": {"join": {room_id: {
+            "state": {"events": state},
+            "timeline": {"events": events},
+        }}},
+    })
+}
+
+#[test]
+fn config_parses_extra_and_env_fallback() {
+    let mut extra = BTreeMap::new();
+    extra.insert("homeserver".into(), json!("https://matrix.example/"));
+    extra.insert("user_id".into(), json!("@bot:example.org"));
+    extra.insert("require_mention".into(), json!(false));
+    extra.insert("max_message_length".into(), json!(12345));
+    extra.insert("allowed_rooms".into(), json!("!a:example,!b:example"));
+    let env = |name: &str| match name {
+        "MATRIX_ACCESS_TOKEN" => Some("TOK".to_owned()),
+        "MATRIX_PASSWORD" => Some("SECRET".to_owned()),
+        _ => None,
+    };
+    let parsed = MatrixConfig::from_extra(&extra, &env);
+    assert_eq!(parsed.homeserver, "https://matrix.example");
+    assert_eq!(parsed.access_token, "TOK");
+    assert_eq!(parsed.password, "SECRET");
+    assert_eq!(parsed.max_message_length, 12345);
+    assert!(!parsed.require_mention);
+    assert!(parsed.allowed_rooms.contains("!a:example"));
+    assert!(parsed.allowed_rooms.contains("!b:example"));
+    assert!(parsed.authenticated());
+    assert!(MatrixPlatform::new(MatrixConfig::default()).is_err());
+}
+
+#[test]
+fn inbound_text_reply_thread_mention_and_media_normalization() {
+    let dm = json!({
+        "event_id": "$m1",
+        "type": "m.room.message",
+        "sender": "@alice:example.org",
+        "origin_server_ts": 1_700_000_000_000i64,
+        "content": {"msgtype": "m.text", "body": "hello"},
+    });
+    let event = message_event("!dm:example.org", &dm, &options(true, "@bot:example.org")).unwrap();
+    assert_eq!(event.text, "hello");
+    assert_eq!(event.source.chat_id, "!dm:example.org");
+    assert_eq!(event.source.chat_type, ChatType::Dm);
+    assert_eq!(event.source.user_id.as_deref(), Some("@alice:example.org"));
+    assert_eq!(event.source.user_name.as_deref(), Some("alice"));
+    assert_eq!(event.message_id.as_deref(), Some("$m1"));
+    assert_eq!(event.timestamp, Some(1_700_000_000.0));
+
+    // Group without mention is dropped under require_mention.
+    let group_msg = json!({
+        "event_id": "$g1", "type": "m.room.message", "sender": "@alice:example.org",
+        "content": {"msgtype": "m.text", "body": "no mention"},
+    });
+    assert!(
+        message_event(
+            "!room:example.org",
+            &group_msg,
+            &options(false, "@bot:example.org")
+        )
+        .is_none()
+    );
+
+    // Mention is accepted and stripped; auto-thread uses the event id.
+    let mentioned = json!({
+        "event_id": "$g2", "type": "m.room.message", "sender": "@alice:example.org",
+        "content": {
+            "msgtype": "m.text",
+            "body": "@bot:example.org hi there",
+            "m.mentions": {"user_ids": ["@bot:example.org"]},
+        },
+    });
+    let event = message_event(
+        "!room:example.org",
+        &mentioned,
+        &options(false, "@bot:example.org"),
+    )
+    .unwrap();
+    assert_eq!(event.text, "hi there");
+    assert_eq!(event.source.thread_id.as_deref(), Some("$g2"));
+    assert_eq!(
+        event.source.parent_chat_id.as_deref(),
+        Some("!room:example.org")
+    );
+
+    // Real thread root is preserved.
+    let threaded = json!({
+        "event_id": "$g3", "type": "m.room.message", "sender": "@alice:example.org",
+        "content": {
+            "msgtype": "m.text",
+            "body": "@bot:example.org in thread",
+            "m.relates_to": {"rel_type": "m.thread", "event_id": "$root"},
+        },
+    });
+    let event = message_event(
+        "!room:example.org",
+        &threaded,
+        &options(false, "@bot:example.org"),
+    )
+    .unwrap();
+    assert_eq!(event.source.thread_id.as_deref(), Some("$root"));
+    assert_eq!(event.text, "in thread");
+
+    // Reply fallback quote block is stripped into reply_to_text, reply id is kept.
+    let reply = json!({
+        "event_id": "$m2", "type": "m.room.message", "sender": "@alice:example.org",
+        "content": {
+            "msgtype": "m.text",
+            "body": "> <@alice:example.org> earlier\n\nreply body",
+            "m.relates_to": {"m.in_reply_to": {"event_id": "$m1"}},
+        },
+    });
+    let event = message_event(
+        "!dm:example.org",
+        &reply,
+        &options(true, "@bot:example.org"),
+    )
+    .unwrap();
+    assert_eq!(event.text, "reply body");
+    assert_eq!(event.reply_to_message_id.as_deref(), Some("$m1"));
+    assert_eq!(
+        event.reply_to_text.as_deref(),
+        Some("<@alice:example.org> earlier")
+    );
+
+    // Media: mxc URL becomes an attachment; filename-like body becomes empty text.
+    let media = json!({
+        "event_id": "$m3", "type": "m.room.message", "sender": "@alice:example.org",
+        "content": {
+            "msgtype": "m.image", "body": "photo.png", "url": "mxc://example.org/pic",
+            "info": {"mimetype": "image/png", "size": 12},
+        },
+    });
+    let event = message_event(
+        "!dm:example.org",
+        &media,
+        &options(true, "@bot:example.org"),
+    )
+    .unwrap();
+    assert_eq!(event.message_type, MessageType::Photo);
+    assert_eq!(event.text, "");
+    assert_eq!(event.media[0].location, "mxc://example.org/pic");
+    assert_eq!(event.media[0].mime_type.as_deref(), Some("image/png"));
+    assert_eq!(event.media[0].file_name.as_deref(), Some("photo.png"));
+
+    // Edit, notice, own message are skipped.
+    let edited = json!({
+        "event_id": "$e1", "type": "m.room.message", "sender": "@alice:example.org",
+        "content": {"msgtype": "m.text", "body": "* new", "m.relates_to": {"rel_type": "m.replace", "event_id": "$m1"}},
+    });
+    assert!(
+        message_event(
+            "!dm:example.org",
+            &edited,
+            &options(true, "@bot:example.org")
+        )
+        .is_none()
+    );
+    let notice = json!({
+        "event_id": "$n1", "type": "m.room.message", "sender": "@alice:example.org",
+        "content": {"msgtype": "m.notice", "body": "bot notice"},
+    });
+    assert!(
+        message_event(
+            "!dm:example.org",
+            &notice,
+            &options(true, "@bot:example.org")
+        )
+        .is_none()
+    );
+    let own = json!({
+        "event_id": "$o1", "type": "m.room.message", "sender": "@bot:example.org",
+        "content": {"msgtype": "m.text", "body": "echo"},
+    });
+    assert!(message_event("!dm:example.org", &own, &options(true, "@bot:example.org")).is_none());
+
+    // Typed `!command` maps to `/command`; command bypasses group mention gating.
+    let command = json!({
+        "event_id": "$c1", "type": "m.room.message", "sender": "@alice:example.org",
+        "content": {"msgtype": "m.text", "body": "!new"},
+    });
+    let event = message_event(
+        "!room:example.org",
+        &command,
+        &options(false, "@bot:example.org"),
+    )
+    .unwrap();
+    assert_eq!(event.text, "/new");
+    assert_eq!(event.message_type, MessageType::Command);
+    let _ = message_event_json("!room:example.org", command);
+}
+
+#[test]
+fn sync_parses_rooms_dm_detection_and_reply_lookup() {
+    let sync = json!({
+        "account_data": {"events": [
+            {"type": "m.direct", "content": {"@alice:example.org": ["!dm:example.org"]}}
+        ]},
+        "rooms": {"join": {
+            "!dm:example.org": {
+                "state": {"events": [
+                    {"type": "m.room.member", "state_key": "@bot:example.org", "content": {"membership": "join"}},
+                    {"type": "m.room.member", "state_key": "@alice:example.org", "content": {"membership": "join"}},
+                ]},
+                "timeline": {"events": [
+                    {"event_id": "$m1", "type": "m.room.message", "sender": "@alice:example.org",
+                     "content": {"msgtype": "m.text", "body": "first"}},
+                    {"event_id": "$m2", "type": "m.room.message", "sender": "@alice:example.org",
+                     "content": {"msgtype": "m.text", "body": "response",
+                                 "m.relates_to": {"m.in_reply_to": {"event_id": "$m1"}}}},
+                ]},
+            },
+            "!room:example.org": {
+                "state": {"events": [
+                    {"type": "m.room.member", "state_key": "@bot:example.org", "content": {"membership": "join"}},
+                    {"type": "m.room.member", "state_key": "@alice:example.org", "content": {"membership": "join"}},
+                    {"type": "m.room.member", "state_key": "@bob:example.org", "content": {"membership": "join"}},
+                ]},
+                "timeline": {"events": [
+                    {"event_id": "$g0", "type": "m.room.message", "sender": "@alice:example.org",
+                     "content": {"msgtype": "m.text", "body": "unmentioned chatter"}},
+                    {"event_id": "$g1", "type": "m.room.message", "sender": "@alice:example.org",
+                     "content": {"msgtype": "m.text", "body": "@bot:example.org ping",
+                                 "m.mentions": {"user_ids": ["@bot:example.org"]}}},
+                ]},
+            },
+        }},
+    });
+    let events = parse_sync(
+        &sync,
+        "@bot:example.org",
+        &config("http://x"),
+        &BTreeMap::new(),
+    );
+    let find = |id: &str| {
+        events
+            .iter()
+            .find(|event| event.message_id.as_deref() == Some(id))
+            .cloned()
+    };
+    let first = find("$m1").unwrap();
+    assert_eq!(first.source.chat_type, ChatType::Dm);
+    let response = find("$m2").unwrap();
+    assert_eq!(response.reply_to_message_id.as_deref(), Some("$m1"));
+    assert_eq!(response.reply_to_text.as_deref(), Some("first"));
+    assert!(find("$g0").is_none());
+    let ping = find("$g1").unwrap();
+    assert_eq!(ping.source.chat_type, ChatType::Group);
+    assert_eq!(ping.text, "ping");
+    assert_eq!(events.len(), 3);
+}
+
+#[test]
+fn authz_names_deny_unknown_and_allow_configured_users() {
+    let mut source = SessionSource::new(PlatformId::new("matrix"), "!room:example.org");
+    source.user_id = Some("@alice:example.org".to_owned());
+    source.chat_type = ChatType::Group;
+    let names = authz_names();
+    let none = |_: &str| None;
+    assert!(!crate::authz::is_authorized(&source, &names, None, &none));
+    let allowed =
+        |name: &str| (name == "MATRIX_ALLOWED_USERS").then(|| "@bob:example.org".to_owned());
+    assert!(!crate::authz::is_authorized(
+        &source, &names, None, &allowed
+    ));
+    let allowed =
+        |name: &str| (name == "MATRIX_ALLOWED_USERS").then(|| "@alice:example.org".to_owned());
+    assert!(crate::authz::is_authorized(&source, &names, None, &allowed));
+    let allow_all = |name: &str| (name == "MATRIX_ALLOW_ALL_USERS").then(|| "yes".to_owned());
+    assert!(crate::authz::is_authorized(
+        &source, &names, None, &allow_all
+    ));
+}
+
+#[tokio::test]
+async fn connect_authenticates_with_token_or_password_and_surfaces_auth_errors() {
+    let (fake, base) = matrix_server().await;
+    let platform = MatrixPlatform::new(config(&base)).unwrap();
+    assert!(platform.connect().await.unwrap());
+    assert_eq!(platform.user_id().as_deref(), Some("@bot:example.org"));
+    assert!(fake.calls_matching("GET", "/account/whoami")[0].authorized);
+
+    let mut password_config = config(&base);
+    password_config.access_token.clear();
+    password_config.user_id = "@bot:example.org".to_owned();
+    password_config.password = "pass".to_owned();
+    let password_platform = MatrixPlatform::new(password_config).unwrap();
+    assert!(password_platform.connect().await.unwrap());
+    let login = fake.calls_matching("POST", "/login").pop().unwrap();
+    assert_eq!(login.body["identifier"]["user"], json!("@bot:example.org"));
+    assert_eq!(login.body["password"], json!("pass"));
+    assert_eq!(
+        password_platform.user_id().as_deref(),
+        Some("@bot:example.org")
+    );
+
+    let mut bad = config(&base);
+    bad.access_token = "BAD".to_owned();
+    let bad_platform = MatrixPlatform::new(bad).unwrap();
+    let error = bad_platform.connect().await.unwrap_err();
+    let text = format!("{error:#}");
+    assert!(text.contains("rejected the access token"), "{text}");
+    assert!(!text.contains("BAD"));
+}
+
+#[tokio::test]
+async fn listen_syncs_events_dedupes_and_caches_media() {
+    let (fake, base) = matrix_server().await;
+    let profile = tempfile::tempdir().unwrap();
+    let platform = Arc::new(
+        MatrixPlatform::new(config(&base))
+            .unwrap()
+            .with_profile(profile.path())
+            .with_allow_private_urls(true),
+    );
+    assert!(platform.connect().await.unwrap());
+    let sync = sync_for_room(
+        "!dm:example.org",
+        &["@bot:example.org", "@alice:example.org"],
+        vec![
+            json!({"event_id": "$m1", "type": "m.room.message", "sender": "@alice:example.org",
+                   "content": {"msgtype": "m.text", "body": "hello matrix"}}),
+            json!({"event_id": "$m2", "type": "m.room.message", "sender": "@alice:example.org",
+                   "content": {"msgtype": "m.image", "body": "pic.png", "url": "mxc://example.org/pic",
+                               "info": {"mimetype": "image/png"}}}),
+        ],
+    );
+    fake.syncs.lock().unwrap().extend([sync.clone(), sync]);
+    let (sender, mut receiver) = mpsc::channel(8);
+    let shutdown = CancellationToken::new();
+    let listener = {
+        let platform = platform.clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move { platform.listen(sender, shutdown).await })
+    };
+    let first = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.text, "hello matrix");
+    let second = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.message_type, MessageType::Photo);
+    let cached = PathBuf::from(&second.media[0].location);
+    assert!(cached.is_file(), "{}", cached.display());
+    assert!(cached.starts_with(profile.path().join("cache/images")));
+    assert_eq!(std::fs::read(&cached).unwrap(), b"\x89PNG\r\n\x1a\nmxc");
+    // Wait until the duplicate sync has been consumed; dedup must prevent another delivery.
+    for _ in 0..100 {
+        if fake.calls_matching("GET", "/sync").len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), receiver.recv())
+            .await
+            .is_err()
+    );
+    let sync_calls = fake.calls_matching("GET", "/sync");
+    assert!(sync_calls.len() >= 2);
+    assert!(
+        sync_calls[0]
+            .query
+            .as_deref()
+            .unwrap()
+            .contains("timeout=0")
+    );
+    assert!(sync_calls[1].query.as_deref().unwrap().contains("since=s1"));
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(2), listener)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn outbound_send_chunks_with_threads_edits_reactions_typing_and_errors() {
+    let (fake, base) = matrix_server().await;
+    let mut cfg = config(&base);
+    cfg.max_message_length = 500;
+    let platform = MatrixPlatform::new(cfg).unwrap();
+    assert!(platform.connect().await.unwrap());
+    let long = "x".repeat(1200);
+    let sent = platform
+        .send(
+            "!room:example.org",
+            &long,
+            Some("$reply"),
+            Some(&json!({"thread_id": "$root"})),
+        )
+        .await;
+    assert!(sent.success, "{:?}", sent.error);
+    let sends = fake.calls_matching("PUT", "/send/m.room.message/");
+    assert!(sends.len() >= 3);
+    assert!(sends.iter().all(|call| call.authorized));
+    assert!(sends[0].path.contains("%21room%3Aexample.org"));
+    for call in &sends {
+        let body = call.body["body"].as_str().unwrap();
+        assert!(body.len() <= 500, "chunk was {} bytes", body.len());
+        assert_eq!(call.body["m.relates_to"]["rel_type"], json!("m.thread"));
+        assert_eq!(call.body["m.relates_to"]["event_id"], json!("$root"));
+    }
+    assert_eq!(
+        sends[0].body["m.relates_to"]["m.in_reply_to"]["event_id"],
+        json!("$reply")
+    );
+    assert!(sends[1].body["m.relates_to"]["m.in_reply_to"]["event_id"] == json!("$root"));
+    assert_eq!(sent.continuation_message_ids.len(), sends.len() - 1);
+
+    let edited = platform
+        .edit_message("!room:example.org", "$m1", "new text")
+        .await;
+    assert!(edited.success);
+    let edit = fake
+        .calls_matching("PUT", "/send/m.room.message/")
+        .pop()
+        .unwrap();
+    assert_eq!(edit.body["msgtype"], json!("m.text"));
+    assert_eq!(edit.body["body"], json!("* new text"));
+    assert_eq!(edit.body["m.new_content"]["body"], json!("new text"));
+    assert_eq!(edit.body["m.relates_to"]["rel_type"], json!("m.replace"));
+    assert_eq!(edit.body["m.relates_to"]["event_id"], json!("$m1"));
+
+    let reaction = platform.react("!room:example.org", "$m1", "👀").await;
+    assert!(reaction.success);
+    let react_call = fake
+        .calls_matching("PUT", "/send/m.reaction/")
+        .pop()
+        .unwrap();
+    assert_eq!(
+        react_call.body["m.relates_to"]["rel_type"],
+        json!("m.annotation")
+    );
+    assert_eq!(react_call.body["m.relates_to"]["event_id"], json!("$m1"));
+    assert_eq!(react_call.body["m.relates_to"]["key"], json!("👀"));
+    assert!(
+        platform
+            .remove_reaction("!room:example.org", "$m1", "👀")
+            .await
+            .success
+    );
+    let redact = fake.calls_matching("PUT", "/redact/").pop().unwrap();
+    assert_eq!(redact.body["reason"], json!("reaction removed"));
+    assert!(platform.delete_message("!room:example.org", "$m1").await);
+    platform.send_typing("!room:example.org").await.unwrap();
+    let typing = fake.calls_matching("PUT", "/typing/").pop().unwrap();
+    assert_eq!(typing.body["typing"], json!(true));
+
+    // Lifecycle reactions: 👀 on start, redact + ✅ on success.
+    let mut event = message_event(
+        "!room:example.org",
+        &json!({"event_id": "$life", "type": "m.room.message", "sender": "@alice:example.org",
+                "content": {"msgtype": "m.text", "body": "hi"}}),
+        &options(true, "@bot:example.org"),
+    )
+    .unwrap();
+    event.message_id = Some("$life".to_owned());
+    platform.on_processing_start(&event).await;
+    assert_eq!(
+        fake.calls_matching("PUT", "/send/m.reaction/")
+            .pop()
+            .unwrap()
+            .body["m.relates_to"]["key"],
+        json!("👀")
+    );
+    platform.on_processing_complete(&event, true).await;
+    assert_eq!(
+        fake.calls_matching("PUT", "/send/m.reaction/")
+            .pop()
+            .unwrap()
+            .body["m.relates_to"]["key"],
+        json!("✅")
+    );
+    assert!(!fake.calls_matching("PUT", "/redact/").is_empty());
+
+    // Errors map from Matrix errcode/status.
+    fake.fail(
+        "/send/m.room.message/",
+        429,
+        json!({"errcode": "M_LIMIT_EXCEEDED", "error": "slow down", "retry_after_ms": 1500}),
+    );
+    let limited = platform
+        .send("!room:example.org", "retry", None, None)
+        .await;
+    assert_eq!(limited.error_kind, Some(SendErrorKind::RateLimited));
+    assert_eq!(limited.retry_after_secs, Some(1.5));
+    fake.fail(
+        "/send/m.room.message/",
+        403,
+        json!({"errcode": "M_FORBIDDEN", "error": "not allowed"}),
+    );
+    let forbidden = platform.send("!room:example.org", "x", None, None).await;
+    assert_eq!(forbidden.error_kind, Some(SendErrorKind::Forbidden));
+    fake.fail(
+        "/send/m.room.message/",
+        500,
+        json!({"errcode": "M_UNKNOWN", "error": "boom"}),
+    );
+    let transient = platform.send("!room:example.org", "x", None, None).await;
+    assert_eq!(transient.error_kind, Some(SendErrorKind::Transient));
+}
+
+#[tokio::test]
+async fn outbound_media_policy_upload_and_inbound_download() {
+    let (fake, base) = matrix_server().await;
+    let profile = tempfile::tempdir().unwrap();
+    let secret = profile.path().join(".env");
+    std::fs::write(&secret, b"SECRET=1").unwrap();
+    let platform = MatrixPlatform::new(config(&base))
+        .unwrap()
+        .with_profile(profile.path())
+        .with_media_policy(MediaPolicy::from_profile(profile.path()))
+        .with_allow_private_urls(true);
+    assert!(platform.connect().await.unwrap());
+
+    let blocked = platform
+        .send_media(
+            "!room:example.org",
+            &MediaAttachment {
+                kind: MessageType::Document,
+                location: secret.to_string_lossy().into_owned(),
+                mime_type: Some("text/plain".into()),
+                file_name: Some(".env".into()),
+            },
+            Some("secret"),
+        )
+        .await;
+    assert!(!blocked.success);
+    assert_eq!(blocked.error_kind, Some(SendErrorKind::Forbidden));
+    assert!(fake.calls_matching("POST", "/upload").is_empty());
+
+    let cache = profile.path().join("cache/images");
+    std::fs::create_dir_all(&cache).unwrap();
+    let image = cache.join("ok.png");
+    std::fs::write(&image, b"png-bytes").unwrap();
+    let uploaded = platform
+        .send_media_with(
+            "!room:example.org",
+            &MediaAttachment {
+                kind: MessageType::Photo,
+                location: image.to_string_lossy().into_owned(),
+                mime_type: Some("image/png".into()),
+                file_name: Some("ok.png".into()),
+            },
+            Some("caption"),
+            Some("$reply"),
+            Some(&json!({"thread_id": "$root"})),
+        )
+        .await;
+    assert!(uploaded.success, "{:?}", uploaded.error);
+    let upload = fake.calls_matching("POST", "/upload").pop().unwrap();
+    assert!(upload.authorized);
+    assert!(upload.query.as_deref().unwrap().contains("filename=ok.png"));
+    assert_eq!(upload.content_type, "image/png");
+    assert_eq!(upload.raw, b"png-bytes");
+    let send = fake
+        .calls_matching("PUT", "/send/m.room.message/")
+        .pop()
+        .unwrap();
+    assert_eq!(send.body["msgtype"], json!("m.image"));
+    assert_eq!(send.body["url"], json!("mxc://example.org/up1"));
+    assert_eq!(send.body["body"], json!("caption"));
+    assert_eq!(send.body["info"]["mimetype"], json!("image/png"));
+    assert_eq!(send.body["m.relates_to"]["event_id"], json!("$root"));
+
+    // Inbound mxc download caches through the authenticated media endpoint.
+    let mut event = message_event(
+        "!room:example.org",
+        &json!({"event_id": "$m1", "type": "m.room.message", "sender": "@alice:example.org",
+                "content": {"msgtype": "m.image", "body": "pic.png",
+                            "url": "mxc://example.org/pic",
+                            "info": {"mimetype": "image/png"}}}),
+        &options(true, "@bot:example.org"),
+    )
+    .unwrap();
+    platform.cache_event_media(&mut event).await;
+    let cached = PathBuf::from(&event.media[0].location);
+    assert!(cached.is_file(), "{}", cached.display());
+    assert!(cached.starts_with(profile.path().join("cache/images")));
+    assert_eq!(std::fs::read(&cached).unwrap(), b"\x89PNG\r\n\x1a\nmxc");
+    let download = fake
+        .calls_matching("GET", "/media/download/example.org/pic")
+        .pop()
+        .unwrap();
+    assert!(download.authorized);
+}
+
+#[test]
+fn registry_entry_delivery_ledger_and_target_parse() {
+    let registry = crate::registry::PlatformRegistry::with_builtin();
+    let entry = registry.get("matrix").unwrap();
+    assert_eq!(entry.authz, authz_names());
+    let mut config_block = PlatformConfig {
+        enabled: true,
+        ..PlatformConfig::default()
+    };
+    config_block
+        .extra
+        .insert("homeserver".into(), json!("https://matrix.example"));
+    config_block
+        .extra
+        .insert("access_token".into(), json!("TOK"));
+    config_block
+        .extra
+        .insert("user_id".into(), json!("@bot:example.org"));
+    let adapter = registry.create_adapter("matrix", &config_block).unwrap();
+    assert_eq!(adapter.id(), PlatformId::new("matrix"));
+    assert_eq!(adapter.capabilities().length_unit, LengthUnit::Bytes);
+
+    let known = |name: &str| matches!(name, "matrix" | "whatsapp_cloud" | "telegram");
+    let target =
+        crate::delivery::DeliveryTarget::parse("matrix:!room:example.org:$root", None, known);
+    assert_eq!(target.platform.as_str(), "matrix");
+    assert_eq!(target.chat_id.as_deref(), Some("!room:example.org"));
+    assert_eq!(target.thread_id.as_deref(), Some("$root"));
+
+    let temporary = tempfile::tempdir().unwrap();
+    let ledger = hermes_sqlite::SqliteDeliveryLedger::open(temporary.path().to_owned());
+    let router = crate::delivery::DeliveryRouter::with_ledger(ledger.clone());
+    let request = crate::delivery::CronDeliveryRequest {
+        execution_id: "exec-matrix",
+        job_id: "job-matrix",
+        session_key: "sess-matrix",
+        content: "hello",
+        adapter_profile: None,
+        targets: &[target],
+    };
+    let results = router.deliver_cron(
+        &request,
+        |target, _content| crate::delivery::DeliveryResult {
+            target: target.to_target_string(),
+            success: true,
+            message_id: Some("$evt".to_owned()),
+            error: None,
+        },
+        100.0,
+    );
+    assert!(results[0].result.success);
+    let rows = ledger.list().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].platform.as_deref(), Some("matrix"));
+    assert_eq!(rows[0].chat_id.as_deref(), Some("!room:example.org"));
+    assert_eq!(rows[0].state, hermes_sqlite::DeliveryState::Delivered);
+}
