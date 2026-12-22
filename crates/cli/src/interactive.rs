@@ -240,7 +240,9 @@ impl ApprovalPrompt for StdinPrompt {
                 PromptChoice::Once => "      \u{2713} Allowed once",
                 PromptChoice::Session => "      \u{2713} Allowed for this session",
                 PromptChoice::Always => "      \u{2713} Added to permanent allowlist",
-                _ => "      \u{2717} Denied",
+                PromptChoice::TimedOut | PromptChoice::Unavailable | PromptChoice::Deny => {
+                    "      \u{2717} Denied"
+                }
             }
         );
         choice

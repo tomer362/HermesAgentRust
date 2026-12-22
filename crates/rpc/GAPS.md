@@ -29,8 +29,33 @@ primarily `transport.py`, `ws.py`, `rpc_dispatch.py`, `server.py`,
 - Methods: `ping`, `gateway.ping`, `gateway.capabilities`,
   `client.capabilities`, `session.create`, `session.list`, `session.resume`,
   `session.status`, `session.active_list`, `session.interrupt`,
-  `session.steer`, `session.close`, `session.delete`, `session.events.since`,
-  `session.events.stats`, `prompt.submit`.
+  `session.steer`, `session.redirect`, `session.close`, `session.delete`,
+  `session.events.since`, `session.events.stats`, `session.branch`,
+  `session.branch_whole`, `session.branch_stored`, `session.fork` (port alias
+  of `session.branch`), `session.mutate` (model/reasoning/branch/rewind
+  subset), `config.get`/`config.set` (model/reasoning/busy subset),
+  `prompt.submit`, `approval.pending`,
+  `approval.received`, `approval.respond`.
+- Server→client JSON-RPC requests (`server_requests.rs`): `approval`,
+  `clarify`, `sudo`, `secret`, `vault.unlock_prompt`, `vault.save_login`,
+  `vault.code` share one `srq-<12 hex>` id space, are pinned to the answerable
+  client connection (`client.capabilities {server_requests: true}`), validate
+  their result shape/choice/map values, and resolve through ordinary response
+  frames (or `request.answer` / `approval.respond`). Timeouts, that client's
+  disconnect, `session.interrupt` and `session.close` withdraw the request
+  fail-closed and emit one `request.cancel` event (replayed by the event ring
+  with a seq); late/invalid/foreign-peer responses are dropped. Unanswered
+  requests are returned in `session.resume` (`open_requests`,
+  `pending_approval`, status `waiting`) and `session.events.since`
+  (`open_requests`). Batch clarify supports editable `clarify.lock` answers,
+  prefill snapshots, partial answers on timeout and cancel-all responses.
+- `ProfileBackend` wires the real runtime/tool prompt hooks: the clarify tool
+  emits `clarify` requests, `terminal`/`write_file`/`patch` approvals emit
+  `approval` requests after `SessionApprovals` (permanent grants in SQLite),
+  and the configured `approvals.timeout`/`agent.clarify_timeout` bound waits.
+  `PromptClient::prompt_value` exposes the sudo/secret/vault one-string prompt
+  transport to hosts and tests. The profile workspace enables the configured
+  `file`/`terminal`/`code_execution` toolsets.
 - Chat events: `gateway.ready`, `message.start`, `message.delta`,
   `tool.start`, `tool.complete` (runtime TurnEvent only exposes call
   id/name), `message.complete` (text, usage, status, error, recoverable,
@@ -44,32 +69,65 @@ primarily `transport.py`, `ws.py`, `rpc_dispatch.py`, `server.py`,
 
 - The server serves one profile root; `profile` is accepted but not used to
   route to another profile (upstream app-global multi-profile hosting).
-- No auth/tickets, WebSocket subprotocol negotiation, `client.capabilities`
-  persistence (`client_activity` is always false), or server→client requests
-  (`clarify`, `approval`, `sudo`, `request.cancel`). Tools fail closed through
-  the runtime's unattended approval decision instead of prompting a client.
+- No auth/tickets, WebSocket subprotocol negotiation or `client.capabilities`
+  persistence (`client_activity` is always false). `client.capabilities`
+  advertises only the supported server-request subset (approval/clarify/secret/
+  sudo/vault prompts), not upstream's desktop window/preview/tour/theme bridges.
+- Server requests fail closed on disconnect instead of staying open across a
+  reconnect: upstream keeps a request open and re-delivers it from
+  `open_requests`, while this port cancels it (`request.cancel` reason
+  `shutdown`) and the awaiting tool returns the unavailable/denied result.
+  Approval payloads are simplified (`command`/`description` both come from the
+  runtime description; no command-redaction helper, approval queue coalescing,
+  `/approve all` queue, `approval.cancelled` broadcast or desktop
+  `NOT_SHOWN_CODE` window decline quorum). `vault.save_login` is wire-supported
+  but the TUI client still declines it; no current tool invokes the
+  sudo/secret/vault prompt hooks (the terminal tool still reads `SUDO_PASSWORD`
+  from the profile env and vault tools are unported).
+- Clarify `owner` routing, batch answer locks in a separate authority and
+  clarify timeout config parity beyond `agent.clarify_timeout` are not ported.
 - A live session ID equals its stored ID (upstream mints a fresh runtime ID on
   resume); the SQLite session lease is opened per turn rather than held for the
   live session lifetime.
-- `session.create` rejects non-empty seed `messages` and `parent_session_id`
-  branching; `cols`, `cwd_explicit`, `reasoning_effort`, `fast`,
-  `service_tier`, `close_on_disconnect`, `hidden`, `room_plumbing` and
-  `follow_profile_config` are accepted and ignored. `idempotency_key` and
-  pending title/model/provider/cwd/source are supported.
+- `session.create` still rejects non-empty seed `messages` and
+  `parent_session_id` (use `session.branch`/`session.branch_whole`/
+  `session.branch_stored`); `cols`, `cwd_explicit`, `fast`, `service_tier`,
+  `close_on_disconnect`, `hidden`, `room_plumbing` and
+  `follow_profile_config` are accepted and ignored. `reasoning_effort` is
+  validated/consumed by the turn model, and `idempotency_key` plus pending
+  title/model/provider/cwd/source are supported. Branch/fork children persist
+  immediately with `parent_session_id` and `_branched_from`, copy visible
+  user/assistant text only (tool rows, reasoning sidecars and display metadata
+  are not copied) and derive `"<parent title> (branch)"` titles with numeric
+  dedup; `session.branch` requires a live parent, `session.branch_stored`
+  reads the stored parent, and `session.fork` is a non-upstream alias.
+- `config.get`/`config.set` cover `model` (name plus optional `--provider`/
+  `--session` tokens), `reasoning` and `busy` only; model/reasoning changes are
+  session-scoped, take effect on the next turn (deferred while running), emit
+  `session.info`, and persist `model`/`model_config` when the session row
+  exists. Other upstream config keys and slash flag semantics (`--once`,
+  `--global`, `--reasoning` on `/model`, picker/refresh) remain unported.
+  `session.mutate` accepts model/reasoning/branch/rewind but ignores
+  `request_id`/`expected_revision`/`expected_generation` fencing.
 - `session.list`: store-backed human-facing rows only; `include_hidden` is
   ignored, `started_at` uses the store's last-active timestamp, and compression
   lineage (`_lineage_root_id` is null) / `resolved_id` are not projected.
   `session.most_recent` is not implemented.
 - `session.resume`: cold/live snapshots only; `lazy`, `defer_history` and
-  `eager_build` are accepted and ignored. `inflight`, `queued`,
-  `pending_approval`, `open_requests`, `todo_state` and `auto_continue` are
-  absent/null. While a turn runs, the snapshot carries the last completed
-  transcript, not live deltas.
-- `prompt.submit`: busy sessions answer `4009 session busy` instead of
-  upstream's queue/steer/redirect admission. Truncation/rewind fields answer an
-  explicit unsupported error. `display_kind`, `surface`, voice fields,
-  attachments and images are accepted and ignored. `session.steer` queues into
-  `hermes_runtime::SteerQueue`; `session.redirect` is absent.
+  `eager_build` are accepted and ignored. `open_requests` and
+  `pending_approval` are projected and a waiting prompt makes status `waiting`;
+  `inflight`, `queued`, `todo_state` and `auto_continue` remain absent/null.
+  While a turn runs, the snapshot carries the last completed transcript, not
+  live deltas.
+- `prompt.submit`: busy admission honors `queued: true` or
+  `display.busy_input_mode` `queue` (bounded server FIFO drained after the
+  turn) and `steer` (`SteerQueue`, status `steered`); the default `interrupt`
+  mode preserves the existing `4009 session busy` refusal because the runtime
+  has no active-turn redirect primitive. `session.redirect` maps to the steer
+  queue (`redirected`) and rejects when idle rather than truly redirecting.
+  Truncation/rewind fields answer an explicit unsupported error.
+  `display_kind`, `surface`, voice fields, attachments and images are accepted
+  and ignored.
 - `tool.start`/`tool.complete` omit call arguments, result previews, durations
   and todo snapshots because the runtime `TurnEvent` carries only call id/name.
 - `session.delete` only deletes SQLite rows (no transcript/media directory
@@ -89,12 +147,12 @@ primarily `transport.py`, `ws.py`, `rpc_dispatch.py`, `server.py`,
 
 Inventory methods not registered by this crate:
 
-`approval.pending`, `approval.received`, `approval.respond`, `billing.state`,
+`billing.state`,
 `billing.step_up`, `bot_delivery.list`, `bot_relay.deliver`,
 `bot_relay.outbox.drain`, `bot_relay.reply`, `bot_relay.roster.sync`,
-`browser.manage`, `clarify.lock`, `cli.exec`, `client.activity`,
+`browser.manage`, `cli.exec`, `client.activity`,
 `clipboard.paste`, `command.dispatch`, `complete.path`, `complete.slash`,
-`config.get`, `config.set`, `connection.respond`, `connectors.accounts`,
+`connection.respond`, `connectors.accounts`,
 `connectors.accounts.remove`, `connectors.accounts.rename`,
 `connectors.catalog`, `connectors.connect`, `connectors.list`,
 `connectors.operation.status`, `connectors.operation.wake`,
@@ -112,8 +170,7 @@ Inventory methods not registered by this crate:
 `onboarding.skip`, `onboarding.start`, `onboarding.state`, `paste.collapse`,
 `pdf.attach`, `pet.cancel`, `plugins.catalog.lookup`, `preview.restart`,
 `profiles.create`, `project.facts`, `prompt.background`, `prompt.btw`,
-`request.answer`, `session.archive`, `session.branch_stored`,
-`session.compress`, `session.control`, `session.control.read`,
+`session.archive`, `session.compress`, `session.control`, `session.control.read`,
 `session.foreign.import`, `session.foreign.list`, `session.foreign.preview`,
 `session.most_recent`, `session.set_hidden`, `session.title`,
 `session.workspace.move`, `setup.runtime_check`, `setup.status`,

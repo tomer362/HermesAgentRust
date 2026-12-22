@@ -515,6 +515,18 @@ fn parse_default_headers(root: &Yaml<'_>) -> Vec<(String, String)> {
     headers
 }
 
+/// Parse one wire/CLI reasoning effort string (`none`, `minimal`, `low`,
+/// `medium`, `high`, `xhigh`, `max`, `ultra`; `false`/`off`/`disabled` disable).
+pub fn parse_reasoning_effort_value(raw: &str) -> Option<ReasoningConfig> {
+    let value = raw.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "" => None,
+        "none" | "false" | "off" | "disabled" => Some(ReasoningConfig::Disabled),
+        level if VALID_EFFORTS.contains(&level) => Some(ReasoningConfig::Effort(level.to_owned())),
+        _ => None,
+    }
+}
+
 fn parse_reasoning_effort(node: &Yaml<'_>) -> Option<ReasoningConfig> {
     if node.is_mapping() {
         if matches!(
@@ -535,11 +547,7 @@ fn parse_reasoning_effort(node: &Yaml<'_>) -> Option<ReasoningConfig> {
         Scalar::String(value) => value.trim().to_ascii_lowercase(),
         _ => return None,
     };
-    match value.as_str() {
-        "none" | "false" | "disabled" => Some(ReasoningConfig::Disabled),
-        level if VALID_EFFORTS.contains(&level) => Some(ReasoningConfig::Effort(value)),
-        _ => None,
-    }
+    parse_reasoning_effort_value(&value)
 }
 
 fn turn_limit(node: &Yaml<'_>) -> usize {
