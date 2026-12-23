@@ -53,8 +53,8 @@ little code), **partial**, **done**.
 | Area | Status |
 | --- | --- |
 | Chat Completions, Anthropic Messages, Responses wires | partial |
-| Bedrock adapter (`bedrock_adapter.py` 94k) | partial (gaps in NATIVE_PROVIDER_ADAPTERS_PARITY.md) |
-| Azure Foundry / Azure identity | partial (gaps in NATIVE_PROVIDER_ADAPTERS_PARITY.md) |
+| Bedrock adapter (`bedrock_adapter.py` 94k) | partial (gaps in docs/parity/NATIVE_PROVIDER_ADAPTERS_PARITY.md) |
+| Azure Foundry / Azure identity | partial (gaps in docs/parity/NATIVE_PROVIDER_ADAPTERS_PARITY.md) |
 | Codex runtime + OAuth (`codex_runtime`, `auth_codex*`) | partial (device-code + loopback PKCE OAuth, Responses request policy/issuer/retry ladder ported; Codex runtime remainder open) |
 | Nous portal auth (device flow, refresh), credential pools, `hermes auth` | partial (device flow, pools, auth subcommands, Anthropic/Codex OAuth; env seeding/leases/other providers open) |
 | Anon auth, OAuth grants store, PKCE plugin | partial (Anthropic/Codex PKCE; anon guest mint/handoff and grants store open) |
@@ -75,9 +75,9 @@ little code), **partial**, **done**.
 | lsp_diagnostics | partial (stdio LSP service/tool and lint tiers; managed install tiers open; generator row absent) |
 | send/react/message tools (`message_agent`, platform tools) | gap (tools ported, but no session attaches a platform messenger) |
 | vision_analyze, video_analyze | partial (opt-in toolsets) |
-| image_generate (9 backends), video_generate (4) | partial (opt-in toolsets; gaps in MEDIA_SPEECH_PARITY.md) |
+| image_generate (9 backends), video_generate (4) | partial (opt-in toolsets; gaps in docs/parity/MEDIA_SPEECH_PARITY.md) |
 | text_to_speech, transcription (`speech/`) | partial (opt-in toolsets) |
-| browser (CDP, browser-use, browserbase, firecrawl, vault, dialog) | partial (opt-in toolsets; gaps in BROWSER_COMPUTER_USE_PARITY.md) |
+| browser (CDP, browser-use, browserbase, firecrawl, vault, dialog) | partial (opt-in toolsets; gaps in docs/parity/BROWSER_COMPUTER_USE_PARITY.md) |
 | computer_use (cua) | partial (opt-in toolset) |
 | kanban tools | partial (opt-in toolset and dispatched workers; no production goal judge) |
 | MCP client (discovery, OAuth, elicitation, tool agent) | partial (stdio + Streamable HTTP + SSE, tools list/call, interactive OAuth, schema/collision/trust; offered in chat, gateway, RPC, cron, workers and subagents; no trust prompt, sampling or elicitation in sessions) |
@@ -111,10 +111,10 @@ adoption, storage limits and user copy: **none**.
 | Owner identity, approval actor, access policy | partial (session authority behind clarify/resolve-unknown open) |
 | Delivery, delivery ledger, outbound, mirror, response filters, chunking, media fetch/policy/cache | partial (ledger liveness/claims/redelivery, chunker, media policy/cache ported; live outbound senders/mirror/queue handoff open) |
 | Platforms: telegram (text core) | partial |
-| Platforms: discord, slack | partial (core + media/streaming/interactions/reactions extensions; gaps in PLATFORM_EXTENSIONS_GAPS.md) |
+| Platforms: discord, slack | partial (core + media/streaming/interactions/reactions extensions; gaps in docs/parity/PLATFORM_EXTENSIONS_GAPS.md) |
 | Platforms: whatsapp cloud, signal, matrix, mattermost, teams, email, sms | partial (tested against fakes only) |
 | Platforms: whatsapp (bridge), google_chat, irc, line, ntfy, simplex, bluebubbles, buzz, photon, raft, a2a | none |
-| Webhooks (ingress, coalesce, filters, MCP events) | partial (gaps in WEBHOOK_EMAIL_SMS_PARITY_NOTES.md) |
+| Webhooks (ingress, coalesce, filters, MCP events) | partial (gaps in docs/parity/WEBHOOK_EMAIL_SMS_PARITY_NOTES.md) |
 | MS Graph webhook | none |
 | Hosted rooms (~40 modules), kanban watchers, relay, control socket | partial (room-member grants/reservations/run scope; full hosted-room driver/log and watchers open) |
 | Bot loop guard, bot chain, peer notices | none (partial allowlist/interaction authz helpers only) |
@@ -156,7 +156,7 @@ inline images, skins, i18n/locales): **none** (plain line REPL).
 
 Bounded plugin host/manifest/external Python worker, dashboard token auth, backup/restore,
 uninstall safety plans, update verification/apply, project verify and security audit are
-partial (see `crates/tools/src/plugins/GAPS.md`, `PACKAGING_OPERATIONS_PARITY.md`, and
+partial (see `crates/tools/src/plugins/GAPS.md`, `docs/parity/PACKAGING_OPERATIONS_PARITY.md`, and
 `crates/gateway/DASHBOARD_PARITY.md`). Memory-provider/context-engine/config-backend plugins,
 bundled plugin catalog/install, skills hub/curator, optional skills/MCPs,
 installer/launchers/service management, startup watchdog, logging, docker/nix packaging, evals,
@@ -287,7 +287,7 @@ items within a tier are independent. Crate names are from the Redesign table.
 30. Inbound router, session keys, authz/pairing, busy/queue: partial (steer, other slash commands, resets, owner notices open).
 31. Delivery ledger, chunking, media fetch/cache: partial-DONE (owner liveness/claims/redelivery, chunker, media policy/cache; live senders/mirror/API media routes open).
 32. API server remainder: sessions/jobs/capabilities/responses/profile prefix/cron fire/room grants/dashboard routes are ported (58 `gateway_routes.tsv` partial rows); PTY/WS dashboard, some session/chat/Responses gaps and most web_routers remain open.
-33. Transports via the trait: Telegram, Discord and Slack are partial (core + extensions; gaps in PLATFORM_EXTENSIONS_GAPS.md); whatsapp, signal, matrix, email, sms etc remain open.
+33. Transports via the trait: Telegram, Discord and Slack are partial (core + extensions; gaps in docs/parity/PLATFORM_EXTENSIONS_GAPS.md); whatsapp, signal, matrix, email, sms etc remain open.
 34. Webhooks ingress, MS Graph, remaining platforms: open.
 
 ### `rpc`, clients, `plugins`
