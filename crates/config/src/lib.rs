@@ -8,6 +8,7 @@ pub mod credentials;
 pub mod delegation;
 pub mod document;
 pub mod estop;
+pub mod file_lock;
 pub mod gateway;
 pub mod gateway_pid;
 pub mod managed;

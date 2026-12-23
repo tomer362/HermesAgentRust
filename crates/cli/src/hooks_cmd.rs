@@ -384,7 +384,8 @@ pub fn list(root: &Path) -> Result<()> {
 
 /// Remove every allowlist entry for one exact command string.
 pub fn revoke(root: &Path, command: &str) -> Result<()> {
-    let _lock = crate::file_lock::FileLock::acquire(&root.join(format!("{ALLOWLIST}.lock")))?;
+    let _lock =
+        hermes_config::file_lock::FileLock::acquire(&root.join(format!("{ALLOWLIST}.lock")))?;
     let path = root.join(ALLOWLIST);
     let mut store = fs::read_to_string(&path)
         .ok()

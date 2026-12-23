@@ -10,6 +10,8 @@
 //!   that never includes key material, ciphertext or secret values.
 //! * `<profile>/vault/vault.lock` is a non-interactive lock marker: while it exists every
 //!   read/write/resolve fails closed until `vault unlock` verifies the key and removes it.
+//! * `<profile>/vault/.vault.lock` is an advisory lock held across every read-modify-write, so
+//!   concurrent processes cannot drop each other's items or mint competing keys.
 //! * Secret values are registered in a bounded in-memory exact-value redaction registry so
 //!   resolved values cannot be echoed by the text redactor. The registry is never persisted.
 //!
@@ -29,10 +31,15 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::file_lock::FileLock;
+
 pub const VAULT_DIR: &str = "vault";
 pub const VAULT_KEY_FILE: &str = "vault.key";
 pub const VAULT_FILE: &str = "vault.json.enc";
 pub const VAULT_LOCK_FILE: &str = "vault.lock";
+/// Advisory lock file serializing writers (upstream `.vault.lock`); unrelated to the
+/// user-visible [`VAULT_LOCK_FILE`] marker.
+const VAULT_WRITE_LOCK_FILE: &str = ".vault.lock";
 pub const REDACTED_VAULT_VALUE: &str = "«redacted-vault-secret»";
 
 const KEY_LEN: usize = 32;
@@ -209,6 +216,17 @@ impl VaultStore {
         Ok(())
     }
 
+    /// Serialize read-modify-write cycles across threads and processes (upstream `_locked`).
+    /// Not reentrant: a caller holding the guard must only use the `*_exclusive` helpers.
+    fn exclusive(&self) -> Result<FileLock, VaultError> {
+        self.ensure_dir()?;
+        let path = self.base.join(VAULT_WRITE_LOCK_FILE);
+        let guard =
+            FileLock::acquire(&path).map_err(|error| VaultError::Io(format!("{error:#}")))?;
+        set_mode(&path, 0o600);
+        Ok(guard)
+    }
+
     fn require_unlocked(&self) -> Result<(), VaultError> {
         if self.is_locked() {
             return Err(VaultError::Locked);
@@ -219,7 +237,7 @@ impl VaultStore {
     /// Create the vault directory, a fresh `0600` key and an encrypted empty payload. Never
     /// replaces an existing ciphertext or key.
     pub fn init(&self) -> Result<VaultStatus, VaultError> {
-        self.ensure_dir()?;
+        let _guard = self.exclusive()?;
         if self.is_locked() {
             return Err(VaultError::Locked);
         }
@@ -291,7 +309,7 @@ impl VaultStore {
         if !status.initialized {
             return Err(VaultError::NotInitialized);
         }
-        self.ensure_dir()?;
+        let _guard = self.exclusive()?;
         atomic_write(&self.lock_path(), b"locked\n", 0o600)?;
         Ok(())
     }
@@ -309,6 +327,7 @@ impl VaultStore {
             }
             return Err(VaultError::NotInitialized);
         }
+        let _guard = self.exclusive()?;
         let key = self.read_key()?;
         if self.has_ciphertext()? {
             self.decrypt_payload(&key)?;
@@ -360,7 +379,12 @@ impl VaultStore {
     /// never mints a new key over existing ciphertext.
     pub fn set(&self, name: &str, value: &str) -> Result<VaultEntryMeta, VaultError> {
         validate_name(name)?;
-        self.ensure_dir()?;
+        let _guard = self.exclusive()?;
+        self.set_exclusive(name, value)
+    }
+
+    /// [`Self::set`] for a caller already holding [`Self::exclusive`].
+    fn set_exclusive(&self, name: &str, value: &str) -> Result<VaultEntryMeta, VaultError> {
         self.require_unlocked()?;
         let mut payload = self.read_payload()?;
         let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
@@ -390,17 +414,21 @@ impl VaultStore {
     pub fn rotate(&self, name: &str, value: &str) -> Result<VaultEntryMeta, VaultError> {
         validate_name(name)?;
         self.require_unlocked()?;
+        if !self.has_ciphertext()? {
+            return Err(VaultError::MissingSecret(name.to_owned()));
+        }
+        let _guard = self.exclusive()?;
         let payload = self.read_payload()?;
         if !payload.items.contains_key(name) {
             return Err(VaultError::MissingSecret(name.to_owned()));
         }
-        self.set(name, value)
+        self.set_exclusive(name, value)
     }
 
     /// Remove a secret; returns whether it existed.
     pub fn remove(&self, name: &str) -> Result<bool, VaultError> {
         validate_name(name)?;
-        self.ensure_dir()?;
+        let _guard = self.exclusive()?;
         self.require_unlocked()?;
         let mut payload = self.read_payload()?;
         if payload.items.remove(name).is_none() {
@@ -936,6 +964,33 @@ mod tests {
         let error = store2.set("other", "value").unwrap_err();
         assert!(matches!(error, VaultError::MissingKey));
         assert!(!store2.key_path().exists());
+    }
+
+    #[test]
+    fn concurrent_first_writers_share_one_key_and_keep_every_item() {
+        const WRITERS: usize = 8;
+        const ITEMS: usize = 5;
+        let temp = tempfile::tempdir().unwrap();
+        let barrier = std::sync::Barrier::new(WRITERS);
+        std::thread::scope(|scope| {
+            for writer in 0..WRITERS {
+                let barrier = &barrier;
+                let root = temp.path();
+                scope.spawn(move || {
+                    let store = VaultStore::new(root);
+                    barrier.wait();
+                    for item in 0..ITEMS {
+                        store
+                            .set(&format!("w{writer}/i{item}"), "concurrent-secret-value")
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            VaultStore::new(temp.path()).names().unwrap().len(),
+            WRITERS * ITEMS
+        );
     }
 
     #[test]

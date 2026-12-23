@@ -432,7 +432,7 @@ pub fn subscribe(root: &Path, state_root: &Path, args: SubscribeArgs) -> Result<
         println!("{}", setup_hint(root));
         return Ok(1);
     }
-    let _lock = crate::file_lock::FileLock::acquire(&root.join(LOCK_FILE))?;
+    let _lock = hermes_config::file_lock::FileLock::acquire(&root.join(LOCK_FILE))?;
     let name = name.trim().to_lowercase().replace(' ', "-");
     let deliver = if deliver.is_empty() {
         "log".to_owned()
@@ -750,7 +750,7 @@ pub fn remove(root: &Path, name: &str) -> Result<i32> {
         println!("{}", setup_hint(root));
         return Ok(1);
     }
-    let _lock = crate::file_lock::FileLock::acquire(&root.join(LOCK_FILE))?;
+    let _lock = hermes_config::file_lock::FileLock::acquire(&root.join(LOCK_FILE))?;
     let name = name.trim().to_lowercase();
     let mut subscriptions = load_subscriptions(root);
     if subscriptions.remove(&name).is_none() {
