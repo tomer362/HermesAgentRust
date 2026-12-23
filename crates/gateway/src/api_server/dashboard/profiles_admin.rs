@@ -41,8 +41,6 @@ fn state_root(profile_root: &Path) -> PathBuf {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."))
-    } else if profile_root.file_name().and_then(|name| name.to_str()) == Some("profiles") {
-        profile_root.to_path_buf()
     } else {
         profile_root.to_path_buf()
     }

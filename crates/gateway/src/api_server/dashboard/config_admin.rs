@@ -266,15 +266,14 @@ fn apply_config_update(
             }
             validate_leaf("model.context_length", &Value::from(length))?;
             edits.push(("model.context_length".to_owned(), Value::from(length)));
-        } else if model_is_object {
-            if let Some(next) =
+        } else if model_is_object
+            && let Some(next) =
                 document::unset_text(&updated, "model.context_length").map_err(|error| {
                     bad_request(format!("Failed to update model context length: {error:#}"))
                 })?
-            {
-                updated = next;
-                promoted = true;
-            }
+        {
+            updated = next;
+            promoted = true;
         }
     }
 
