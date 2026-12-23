@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -11,12 +12,18 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
+use crate::arg_coercion::coerce_args_with_schema;
+use crate::arg_validation::{check_tool_args, flag_unknown_args, parameters_from_definition};
 use crate::browser::{self, Browser};
 use crate::catalog::CatalogTool;
 use crate::clarify::{Clarify, ClarifyPrompt};
 use crate::computer_use::{self, ComputerUse};
 use crate::connections::{ConnectionsTool, HostedConnectors, NoHostedConnectors};
 use crate::cronjob_manage::CronjobManage;
+use crate::deferral::{
+    self, TOOL_CALL_NAME, TOOL_DESCRIBE_NAME, TOOL_SEARCH_NAME, ToolCatalog, ToolSearchConfig,
+    ToolSpec,
+};
 use crate::delegate_task::DelegateTask;
 use crate::desktop_project::DesktopProjectTool;
 use crate::desktop_ui::{DesktopBackend, DesktopTool, NoDesktop};
@@ -34,6 +41,7 @@ use crate::skill_manage::{self, SkillManage};
 use crate::skills_tool::{self, SkillsTool};
 use crate::speech::{TextToSpeech, TranscribeAudio};
 use crate::terminal::{self, Terminal, background::Registry, process};
+use crate::tool_names::invalid_tool_name_error;
 use crate::video_generate::VideoGenerate;
 use crate::vision_analyze::VisionAnalyze;
 use crate::web::{self, Web};
@@ -367,6 +375,36 @@ fn tool_definition_name(definition: &Value) -> Option<&str> {
     }
 }
 
+struct NormalizedCall {
+    call: ToolCall,
+    canonical: String,
+    unknown: Vec<String>,
+    valid: String,
+}
+
+fn error_result(error: &str) -> String {
+    if serde_json::from_str::<Value>(error)
+        .ok()
+        .is_some_and(|value| value.is_object())
+    {
+        error.to_owned()
+    } else {
+        json!({"error": error}).to_string()
+    }
+}
+
+fn error_message(error: &str) -> String {
+    serde_json::from_str::<Value>(error)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| error.to_owned())
+}
+
 pub struct Tools {
     tools: Vec<Tool>,
     /// CLI-owned root. Session-scoped views prevent one REPL session from managing another's
@@ -393,6 +431,8 @@ pub struct Tools {
     desktop_backend: Arc<dyn DesktopBackend>,
     hosted_connectors: Arc<dyn HostedConnectors>,
     session_id: Option<String>,
+    /// Opt-in tool-search deferral config. `None` keeps the eager tool list (existing behavior).
+    tool_search: Option<ToolSearchConfig>,
 }
 
 /// What a trusted prompt shows for one external call, and its grant identity.
@@ -449,7 +489,59 @@ impl Tools {
             desktop_backend: Arc::new(NoDesktop),
             hosted_connectors: Arc::new(NoHostedConnectors),
             session_id: None,
+            tool_search: None,
         }
+    }
+
+    /// Enable Tool Search deferral (load schemas on demand through the three bridge tools).
+    pub fn with_tool_search(mut self, config: ToolSearchConfig) -> Self {
+        self.tool_search = Some(config);
+        self
+    }
+
+    /// Mutating form of [`Self::with_tool_search`].
+    pub fn set_tool_search(&mut self, config: ToolSearchConfig) {
+        self.tool_search = Some(config);
+    }
+
+    fn toolset_label(&self, tool: &Tool) -> Option<String> {
+        match tool {
+            Tool::Mcp(tool) => Some(format!("mcp-{}", tool.server_name())),
+            Tool::Plugin(tool) => {
+                let toolset = tool.toolset();
+                if toolset.starts_with("mcp-") {
+                    Some(toolset.to_owned())
+                } else {
+                    Some("plugin".to_owned())
+                }
+            }
+            _ => registry::lookup(tool.name())
+                .and_then(|entry| entry.toolset)
+                .map(|toolset| toolset.name().to_owned()),
+        }
+    }
+
+    fn tool_specs(&self) -> Result<Vec<ToolSpec>, serde_json::Error> {
+        self.tools
+            .iter()
+            .map(|tool| {
+                Ok(ToolSpec {
+                    name: tool.name().to_owned(),
+                    toolset: self.toolset_label(tool),
+                    definition: tool.definition()?,
+                })
+            })
+            .collect()
+    }
+
+    fn tool_catalog(&self) -> Option<ToolCatalog> {
+        let config = self.tool_search.clone()?;
+        let specs = self.tool_specs().ok()?;
+        Some(ToolCatalog::new(specs, config))
+    }
+
+    fn active_catalog(&self) -> Option<ToolCatalog> {
+        self.tool_catalog().filter(ToolCatalog::active)
     }
 
     /// The toolsets this tool set was assembled from.
@@ -840,12 +932,16 @@ impl Tools {
 
     /// Tools that enforce their own write policy, including staging for review.
     pub fn uses_native_write_policy(&self, call: &ToolCall) -> bool {
+        let Ok(call) = self.resolved_for_effect(call) else {
+            return false;
+        };
         self.selected(&call.name).is_some()
             && registry::lookup(&call.name).is_some_and(|entry| entry.native_write_policy)
     }
 
     /// The profile whose approval settings govern a workspace write.
     pub fn profile_for_approval(&self, call: &ToolCall) -> Option<PathBuf> {
+        let call = self.resolved_for_effect(call).ok()?;
         match self.selected(&call.name) {
             Some(Tool::WriteFile { profile, .. } | Tool::Patch { profile, .. }) => {
                 Some(profile.clone())
@@ -860,6 +956,7 @@ impl Tools {
     /// Describe an approval-gated workspace write for a prompt. Content never
     /// appears: only the path, or the digest of a multi-file patch.
     pub fn external_request(&self, call: &ToolCall) -> Option<ExternalRequest> {
+        let call = self.resolved_for_effect(call).ok()?;
         let tool = self.selected(&call.name)?;
         if let Tool::ExecuteCode(_) = tool {
             let (description, rule) = ExecuteCode::approval_request(&call.arguments)?;
@@ -926,6 +1023,9 @@ impl Tools {
 
     /// Whether the call is a `terminal` call, which resolves its own approval.
     pub fn is_terminal(&self, call: &ToolCall) -> bool {
+        let Ok(call) = self.resolved_for_effect(call) else {
+            return false;
+        };
         matches!(self.selected(&call.name), Some(Tool::Terminal(_)))
     }
 
@@ -939,9 +1039,12 @@ impl Tools {
             &dyn hermes_runtime::approval::ApprovalPrompt,
         )>,
     ) -> ApprovalDecision {
+        let Ok(call) = self.resolved_for_effect(call) else {
+            return ApprovalDecision::Unavailable;
+        };
         match self.selected(&call.name) {
             Some(Tool::Terminal(terminal)) => {
-                terminal.approve(session, call, self.context, prompt).await
+                terminal.approve(session, &call, self.context, prompt).await
             }
             _ => ApprovalDecision::Unavailable,
         }
@@ -1108,10 +1211,103 @@ impl Tools {
     }
 
     pub fn definitions(&self) -> Result<Vec<Value>, serde_json::Error> {
-        match &self.wire_definitions {
-            Some(definitions) => Ok(definitions.clone()),
-            None => self.raw_definitions(),
+        let base = match &self.wire_definitions {
+            Some(definitions) => definitions.clone(),
+            None => self.raw_definitions()?,
+        };
+        match self.active_catalog() {
+            Some(catalog) => Ok(catalog.assemble(&base, None)),
+            None => Ok(base),
         }
+    }
+
+    /// Model-visible tool names for fuzzy unknown-name suggestions.
+    fn valid_tool_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .tools
+            .iter()
+            .map(|tool| tool.name().to_owned())
+            .collect();
+        if let Some(catalog) = self.active_catalog() {
+            names.retain(|name| !catalog.is_deferred(name));
+            names.extend(
+                deferral::BRIDGE_TOOL_NAMES
+                    .iter()
+                    .map(|name| (*name).to_owned()),
+            );
+        }
+        names
+    }
+
+    fn registered_tool_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for entry in registry::ALL {
+            names.push(entry.name.to_owned());
+            names.extend(entry.aliases.iter().map(|alias| (*alias).to_owned()));
+        }
+        for name in self.tools.iter().map(|tool| tool.name().to_owned()) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    }
+
+    fn unknown_tool_message(&self, name: &str) -> String {
+        invalid_tool_name_error(
+            name,
+            &self.valid_tool_names(),
+            &self.registered_tool_names(),
+        )
+    }
+
+    fn resolved_for_effect<'a>(&self, call: &'a ToolCall) -> Result<Cow<'a, ToolCall>, String> {
+        let Some(catalog) = self.active_catalog() else {
+            return Ok(Cow::Borrowed(call));
+        };
+        if call.name == TOOL_CALL_NAME {
+            let (name, arguments) = catalog.resolve_tool_call(&call.arguments)?;
+            Ok(Cow::Owned(ToolCall {
+                id: call.id.clone(),
+                name,
+                arguments,
+            }))
+        } else {
+            Ok(Cow::Borrowed(call))
+        }
+    }
+
+    fn validate_and_coerce(&self, call: &ToolCall) -> Result<NormalizedCall, String> {
+        let Some(tool) = self.selected(&call.name) else {
+            return Err(self.unknown_tool_message(&call.name));
+        };
+        let canonical = registry::lookup(&call.name)
+            .map_or(call.name.as_str(), |entry| entry.name)
+            .to_owned();
+        let entry = if canonical == "fixture_echo" {
+            None
+        } else {
+            registry::lookup(&canonical)
+        };
+        let definition = tool.definition().map_err(|error| error.to_string())?;
+        let parameters = parameters_from_definition(&definition)
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let coerced = coerce_args_with_schema(&call.arguments, &parameters);
+        let outcome = check_tool_args(&canonical, entry, &parameters, &coerced);
+        if let Some(refusal) = outcome.refusal {
+            return Err(refusal);
+        }
+        Ok(NormalizedCall {
+            call: ToolCall {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                arguments: coerced,
+            },
+            canonical,
+            unknown: outcome.unknown,
+            valid: outcome.valid,
+        })
     }
 
     /// Fold the session's persisted `tools[]` pin onto this build, as upstream
@@ -1211,6 +1407,18 @@ impl Tools {
 
     /// Whether this tool set offers the tool `name`.
     pub fn has_tool(&self, name: &str) -> bool {
+        if deferral::is_bridge_tool(name)
+            && self
+                .active_catalog()
+                .is_some_and(|catalog| catalog.active())
+        {
+            return true;
+        }
+        if let Some(catalog) = self.active_catalog()
+            && catalog.is_deferred(name)
+        {
+            return false;
+        }
         self.selected(name).is_some()
     }
 
@@ -1236,11 +1444,37 @@ impl ToolDispatcher for Tools {
     }
 
     fn prepare(&self, call: &ToolCall) -> Result<ToolPreparation, AdapterError> {
+        let mut owned_call: Option<ToolCall> = None;
+        if let Some(catalog) = self.active_catalog() {
+            match call.name.as_str() {
+                TOOL_SEARCH_NAME | TOOL_DESCRIBE_NAME => {
+                    return Ok(ToolPreparation::Ready(ToolEffect::ReplaySafe));
+                }
+                TOOL_CALL_NAME => match catalog.resolve_tool_call(&call.arguments) {
+                    Ok((name, arguments)) => {
+                        owned_call = Some(ToolCall {
+                            id: call.id.clone(),
+                            name,
+                            arguments,
+                        });
+                    }
+                    Err(error) => {
+                        return Ok(ToolPreparation::Blocked(error_message(&error)));
+                    }
+                },
+                _ => {}
+            }
+        }
+        let raw_call = owned_call.as_ref().unwrap_or(call);
+        let normalized = match self.validate_and_coerce(raw_call) {
+            Ok(normalized) => normalized,
+            Err(refusal) => return Ok(ToolPreparation::Blocked(error_message(&refusal))),
+        };
+        let call = &normalized.call;
         let Some(tool) = self.selected(&call.name) else {
-            return Ok(ToolPreparation::Blocked(format!(
-                "'{}' is not available in this execution context. Don't retry it — state the assumption and proceed with the work.",
-                call.name
-            )));
+            return Ok(ToolPreparation::Blocked(
+                self.unknown_tool_message(&call.name),
+            ));
         };
         let path_result = match tool {
             Tool::FixtureEcho => {
@@ -1402,8 +1636,11 @@ impl ToolDispatcher for Tools {
     }
 
     async fn approve_external(&self, session: &SessionId, call: &ToolCall) -> ApprovalDecision {
+        let Ok(call) = self.resolved_for_effect(call) else {
+            return ApprovalDecision::Unavailable;
+        };
         match self.selected(&call.name) {
-            Some(Tool::Terminal(_)) => self.approve_terminal(session, call, None).await,
+            Some(Tool::Terminal(_)) => self.approve_terminal(session, &call, None).await,
             Some(Tool::WriteFile { profile, .. } | Tool::Patch { profile, .. }) => {
                 write_file::approval(profile.clone(), self.context).await
             }
@@ -1522,12 +1759,37 @@ impl Tools {
         history: &[Message],
         programmatic: bool,
     ) -> Result<String, AdapterError> {
+        if let Some(catalog) = self.active_catalog() {
+            match call.name.as_str() {
+                TOOL_SEARCH_NAME => return Ok(catalog.dispatch_search(&call.arguments)),
+                TOOL_DESCRIBE_NAME => return Ok(catalog.dispatch_describe(&call.arguments)),
+                TOOL_CALL_NAME => {
+                    let (name, arguments) = match catalog.resolve_tool_call(&call.arguments) {
+                        Ok(resolved) => resolved,
+                        Err(error) => return Ok(error_result(&error)),
+                    };
+                    let underlying = ToolCall {
+                        id: call.id.clone(),
+                        name,
+                        arguments,
+                    };
+                    return Box::pin(self.invoke_internal(&underlying, history, programmatic))
+                        .await;
+                }
+                _ => {}
+            }
+        }
         if !matches!(call.name.as_str(), "read_file" | "search_files")
             && let Some(Tool::ReadFile(workspace)) = self.selected("read_file")
         {
             workspace.reset_read_hits();
         }
-        match self.selected(&call.name) {
+        let normalized = match self.validate_and_coerce(call) {
+            Ok(normalized) => normalized,
+            Err(refusal) => return Ok(error_result(&refusal)),
+        };
+        let call = &normalized.call;
+        let result = match self.selected(&call.name) {
             Some(Tool::FixtureEcho) => echo_text(call).map(str::to_owned),
             Some(Tool::TodoList) => Ok(todo::invoke(&call.arguments, history)),
             Some(Tool::Clarify(clarify)) => Ok(clarify.invoke(&call.arguments).await),
@@ -1613,6 +1875,15 @@ impl Tools {
             Some(Tool::ManageConnections(tool)) => Ok(tool.invoke(&call.arguments)),
             Some(Tool::SetupBeat(tool)) => Ok(tool.invoke(&call.arguments)),
             None => Err(io::Error::other("cannot dispatch an unavailable tool").into()),
+        };
+        match result {
+            Ok(output) => Ok(flag_unknown_args(
+                output,
+                &normalized.canonical,
+                &normalized.unknown,
+                &normalized.valid,
+            )),
+            Err(error) => Err(error),
         }
     }
 }

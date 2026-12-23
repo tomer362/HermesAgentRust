@@ -23,6 +23,7 @@ mod response_store;
 mod run_idempotency;
 mod session_resources;
 mod session_search;
+mod state_meta;
 mod store_health;
 mod tool_pin;
 
@@ -113,6 +114,9 @@ pub use session_search::{
     MessageSearchHit, MessageSearchOptions, MessageState, MessageVisibility, SessionMessage,
     SessionMeta, SessionReader, SessionSearchHit, any_term_query, or_relaxed_query,
     sanitize_fts_query, search_sessions,
+};
+pub use state_meta::{
+    SqliteStateMeta, state_meta_get_sync, state_meta_list_prefix, state_meta_set_sync,
 };
 pub use store_health::{
     RecoveryInspection, fts_storage_compact, inspect_session_database, session_store_health,
@@ -3327,21 +3331,8 @@ pub fn state_meta_get(root: &Path, key: &str) -> Result<Option<String>, AdapterE
 
 /// Write one `state_meta` key/value row (creating the table/database when needed).
 pub async fn state_meta_set(root: PathBuf, key: String, value: String) -> Result<(), AdapterError> {
-    tokio::task::spawn_blocking(move || {
-        let (root, _) = prepare_profile_layout(&root)?;
-        let connection = connect(&root.join("sessions.sqlite3"))?;
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS state_meta (key TEXT PRIMARY KEY, value TEXT)",
-            [],
-        )?;
-        connection.execute(
-            "INSERT INTO state_meta (key, value) VALUES (?1, ?2) \
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![key, value],
-        )?;
-        Ok(())
-    })
-    .await?
+    tokio::task::spawn_blocking(move || state_meta::state_meta_set_sync(&root, &key, &value))
+        .await?
 }
 
 /// Set a session's title, creating its metadata row when the live draft has not persisted one
