@@ -90,9 +90,12 @@ intact. All API-key routes use constant-time bearer checks and fail closed.
 - **Memory / session continuity**: upstream's in-process
   `ApiServerMemorySessions` manager cache (session-keyed memory-provider
   checkout/checkin, idle/LRU eviction, mid-turn compression rotation) is not
-  ported; each turn builds its own runtime. Upstream's `api_server` HTTP route
-  table itself has no memory write endpoints, and dashboard memory-provider
-  routers remain unported.
+  ported; each turn builds its own runtime (a configured external provider is
+  built and initialized per turn, with no cross-turn manager cache). Upstream's
+  `api_server` HTTP route table itself has no memory write endpoints; the
+  dashboard memory-provider status/selection/config/reset routes are ported in
+  `crates/gateway/src/api_server/dashboard/memory.rs` (see
+  `docs/parity/MEMORY_PROVIDERS_PARITY.md`).
 - **Session chat re-run lane**: the bounded transient-failure re-run
   (`result_retry_action` -> `resume_unanswered_turn`) and live Bot Chat
   mailbox/authority handoff are not ported; session chat also lacks upstream's

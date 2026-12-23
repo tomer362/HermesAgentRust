@@ -196,6 +196,12 @@ pub fn create(profiles: &Profiles, selected: Option<&str>, args: CreateArgs) {
             "No bundled skills seeded (--no-skills). Delete .no-bundled-skills in the profile to opt back in."
         );
     }
+    if cloned
+        && !args.clone_all
+        && let Some(provider) = hermes_config::profile_memory_config::cloned_memory_provider(&path)
+    {
+        println!("Cloned memory provider config for '{provider}'.");
+    }
     if !args.no_alias {
         if let Some(collision) = profile_alias::check_alias_collision(name) {
             println!("\n\u{26a0} Cannot create alias '{name}' \u{2014} {collision}");
