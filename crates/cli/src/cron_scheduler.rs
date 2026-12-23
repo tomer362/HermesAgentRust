@@ -2335,6 +2335,15 @@ pub async fn tick(
         );
         return Ok(report);
     }
+    let ids: Vec<String> = cron_list::read_jobs(&config.root)?
+        .iter()
+        .filter_map(|job| job.get("id").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    let has_runtime_state = config.root.join("sessions.sqlite3").exists()
+        || config.root.join("cron").join("deliveries.db").exists();
+    if ids.is_empty() && !has_runtime_state {
+        return Ok(report);
+    }
     let config_source = profiles::read_config(&config.root).unwrap_or_default();
     let config_doc = hermes_config::document::parse_document(&config_source).unwrap_or(Value::Null);
     let model_config = ModelConfig::parse_for_profile(&config.root, &config_source)
@@ -2416,10 +2425,6 @@ pub async fn tick(
         }
     }
 
-    let ids: Vec<String> = cron_list::read_jobs(&ctx.root)?
-        .iter()
-        .filter_map(|job| job.get("id").and_then(Value::as_str).map(str::to_owned))
-        .collect();
     let mut ran = 0_usize;
     if max_parallel != Some(1) && ids.len() > 1 {
         let parallelism = max_parallel
