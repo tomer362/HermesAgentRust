@@ -121,8 +121,13 @@ pub struct MessagingContext {
 
 impl MessagingContext {
     pub fn from_env(profile: &Path) -> Self {
-        let agent_name = std::env::var("HERMES_PROFILE")
-            .ok()
+        Self::from_lookup(profile, &|name| std::env::var(name).ok())
+    }
+
+    /// Build the turn context from an explicit environment lookup (the gateway resolves the
+    /// active profile's layered `.env` instead of mutating the process environment).
+    pub fn from_lookup(profile: &Path, lookup: &dyn Fn(&str) -> Option<String>) -> Self {
+        let agent_name = lookup("HERMES_PROFILE")
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
             .or_else(|| {
@@ -137,7 +142,7 @@ impl MessagingContext {
             "HERMES_AGENT_MESSAGE_ALLOWLIST",
             "HERMES_MESSAGE_AGENT_ALLOWED_TARGETS",
         ] {
-            if let Ok(raw) = std::env::var(variable) {
+            if let Some(raw) = lookup(variable) {
                 for item in raw.split(',') {
                     let item = item.trim();
                     if !item.is_empty() && !allowed_targets.iter().any(|existing| existing == item)
@@ -573,5 +578,27 @@ mod tests {
         assert!(!context.target_allowed("telegram:2"));
         context.allowed_targets = vec!["*".to_owned()];
         assert!(context.target_allowed("discord:9"));
+    }
+
+    #[test]
+    fn profile_lookup_builds_allowlist_and_agent_name() {
+        let lookup = |name: &str| match name {
+            "HERMES_PROFILE" => Some("  coder  ".to_owned()),
+            "HERMES_AGENT_MESSAGE_ALLOWLIST" => Some("telegram:1, discord:2".to_owned()),
+            "HERMES_MESSAGE_AGENT_ALLOWED_TARGETS" => Some("discord:2, slack:3".to_owned()),
+            _ => None,
+        };
+        let context = MessagingContext::from_lookup(Path::new("/profiles/ignored"), &lookup);
+        assert_eq!(context.agent_name, "coder");
+        assert_eq!(
+            context.allowed_targets,
+            vec![
+                "telegram:1".to_owned(),
+                "discord:2".to_owned(),
+                "slack:3".to_owned()
+            ]
+        );
+        assert!(context.target_allowed("telegram:1"));
+        assert!(!context.target_allowed("slack:9"));
     }
 }

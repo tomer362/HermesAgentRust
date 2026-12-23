@@ -1,22 +1,155 @@
 //! Output capture shared by every backend: the bounded head/tail collector of foreground
 //! runs, incremental UTF-8 decoding, and ANSI stripping.
 
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 const HEAD_BYTES: usize = 80_000;
 const TAIL_BYTES: usize = 120_000;
+/// Hard ceiling on a foreground spill file (upstream `_SPILL_CAP_CHARS`).
+pub const SPILL_CAP_CHARS: usize = 5_000_000;
+/// Spill files older than this are pruned opportunistically (`_SPILL_MAX_AGE_S`).
+pub const SPILL_MAX_AGE_SECONDS: u64 = 7 * 86400;
 
-/// Keeps the first `HEAD_BYTES` and last `TAIL_BYTES` of a stream.
+struct Spill {
+    path: PathBuf,
+    file: Option<File>,
+    chars: usize,
+    capped: bool,
+    failed: bool,
+}
+
+impl Spill {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            file: None,
+            chars: 0,
+            capped: false,
+            failed: false,
+        }
+    }
+
+    fn ensure_open(&mut self, backlog: &[u8]) -> bool {
+        if self.file.is_some() {
+            return true;
+        }
+        if self.failed {
+            return false;
+        }
+        let Some(parent) = self.path.parent() else {
+            self.failed = true;
+            return false;
+        };
+        if let Err(error) = fs::create_dir_all(parent) {
+            let _ = error;
+            self.failed = true;
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&self.path)
+        {
+            Ok(mut file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+                }
+                let text = String::from_utf8_lossy(backlog);
+                if let Err(error) = file.write_all(text.as_bytes()) {
+                    let _ = error;
+                    self.failed = true;
+                    return false;
+                }
+                self.chars = text.chars().count();
+                self.file = Some(file);
+                true
+            }
+            Err(_) => {
+                self.failed = true;
+                false
+            }
+        }
+    }
+
+    fn write(&mut self, text: &str) {
+        if self.capped || self.failed {
+            return;
+        }
+        let Some(file) = self.file.as_mut() else {
+            return;
+        };
+        let count = text.chars().count();
+        let budget = SPILL_CAP_CHARS.saturating_sub(self.chars);
+        if budget == 0 || count > budget {
+            let slice: String = text.chars().take(budget).collect();
+            let _ = file.write_all(slice.as_bytes());
+            let _ = file.write_all(b"\n... [spill capped at 5,000,000 chars] ...\n");
+            self.capped = true;
+        } else {
+            if file.write_all(text.as_bytes()).is_err() {
+                self.failed = true;
+                return;
+            }
+            self.chars += count;
+        }
+    }
+
+    fn close(&mut self) -> Option<PathBuf> {
+        let file = self.file.take()?;
+        let _ = file.sync_all();
+        Some(self.path.clone())
+    }
+}
+
+/// Keeps the first `HEAD_BYTES` and last `TAIL_BYTES` of a stream; when a spill path is set,
+/// the full stream is teed there on first overflow (up to `SPILL_CAP_CHARS`).
 #[derive(Default)]
 pub struct Collector {
     head: Vec<u8>,
     tail: Vec<u8>,
     total: usize,
+    chars: usize,
+    spill: Option<Spill>,
 }
 
 impl Collector {
+    pub fn with_spill(path: Option<PathBuf>) -> Self {
+        Self {
+            spill: path.map(Spill::new),
+            ..Self::default()
+        }
+    }
+
     pub fn push(&mut self, chunk: &[u8]) {
+        if let Some(spill) = self.spill.as_mut()
+            && !spill.capped
+            && !spill.failed
+        {
+            if spill.file.is_none() && self.total + chunk.len() > HEAD_BYTES + TAIL_BYTES {
+                let mut backlog = Vec::with_capacity(self.head.len() + self.tail.len());
+                backlog.extend_from_slice(&self.head);
+                backlog.extend_from_slice(&self.tail);
+                if spill.ensure_open(&backlog) {
+                    let new_text = String::from_utf8_lossy(chunk).into_owned();
+                    spill.write(&new_text);
+                }
+            } else if spill.file.is_some() {
+                let new_text = String::from_utf8_lossy(chunk).into_owned();
+                spill.write(&new_text);
+            }
+        }
         self.total += chunk.len();
+        self.chars += String::from_utf8_lossy(chunk).chars().count();
         let room = HEAD_BYTES.saturating_sub(self.head.len());
         let (head, rest) = chunk.split_at(room.min(chunk.len()));
         self.head.extend_from_slice(head);
@@ -25,6 +158,16 @@ impl Collector {
             let excess = self.tail.len() - TAIL_BYTES;
             self.tail.drain(..excess);
         }
+    }
+
+    /// Total characters seen, even those dropped from the bounded window.
+    pub fn total_chars(&self) -> usize {
+        self.chars
+    }
+
+    /// Close and return the spill file if one was created.
+    pub fn take_spill(&mut self) -> Option<PathBuf> {
+        self.spill.as_mut().and_then(Spill::close)
     }
 
     /// The captured text plus `suffix`, and the characters dropped between head and tail.
@@ -36,6 +179,32 @@ impl Collector {
         text.push_str(&String::from_utf8_lossy(&self.tail));
         text.push_str(suffix);
         (text, dropped_chars)
+    }
+}
+
+/// Remove spill files older than `SPILL_MAX_AGE_SECONDS` under `dir` (`out-*.log`).
+pub fn prune_spills(dir: &Path, now: std::time::SystemTime) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("out-") || !name.ends_with(".log") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        if now
+            .duration_since(modified)
+            .is_ok_and(|age| age.as_secs() > SPILL_MAX_AGE_SECONDS)
+        {
+            let _ = fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -76,4 +245,67 @@ pub fn strip_ansi(text: &str) -> String {
         .expect("ansi pattern")
     });
     ANSI.replace_all(text, "").into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spill_is_lazy_and_keeps_full_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out-test.log");
+        let mut collector = Collector::with_spill(Some(path.clone()));
+        collector.push(b"small");
+        assert!(!path.exists());
+        assert_eq!(collector.take_spill(), None);
+        let payload = "a".repeat(150_000);
+        collector.push(payload.as_bytes());
+        collector.push(b"MIDDLE");
+        collector.push("z".repeat(150_000).as_bytes());
+        let spill = collector.take_spill().unwrap();
+        let text = std::fs::read_to_string(spill).unwrap();
+        assert!(text.contains("MIDDLE"));
+        assert!(text.starts_with("small"));
+        assert!(text.ends_with("zzzz"));
+        assert!(collector.total_chars() > 300_000);
+    }
+
+    #[test]
+    fn spill_caps_runaway_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out-cap.log");
+        let mut collector = Collector::with_spill(Some(path.clone()));
+        let chunk = "x".repeat(200_000);
+        for _ in 0..30 {
+            collector.push(chunk.as_bytes());
+        }
+        let spill = collector.take_spill().unwrap();
+        let text = std::fs::read_to_string(spill).unwrap();
+        assert!(text.contains("spill capped at 5,000,000 chars"));
+        assert!(text.len() < 5_100_000);
+    }
+
+    #[test]
+    fn prune_spills_removes_only_old_out_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join("out-1-2-dead.log");
+        let fresh = dir.path().join("out-1-2-fresh.log");
+        let other = dir.path().join("keep.txt");
+        std::fs::write(&stale, "old").unwrap();
+        std::fs::write(&fresh, "new").unwrap();
+        std::fs::write(&other, "other").unwrap();
+        let now = std::time::SystemTime::now();
+        let old = now - std::time::Duration::from_secs(SPILL_MAX_AGE_SECONDS + 60);
+        std::fs::File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        prune_spills(dir.path(), now);
+        assert!(!stale.exists());
+        assert!(fresh.exists());
+        assert!(other.exists());
+    }
 }

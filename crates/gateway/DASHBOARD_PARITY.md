@@ -247,9 +247,13 @@ with `include_str!`; CI needs no Node toolchain.
   list and active `dashboard.theme` value are returned. No `/ds-assets/`,
   `/fonts/`, `/dashboard-plugins/` routes.
 - **Other web routers**: analytics, cron UI, MCP OAuth, files/uploads, audio,
-  ops/diagnostics, profiles, git, memory providers, messaging, transfer,
-  webapp/relay, logs, portal/cloud, curator, learning graph and SSH ownership
-  routes are not ported. `/api/cron/fire` is allowlisted as public on the
+  ops/diagnostics, profiles, git, messaging, transfer, webapp/relay, logs,
+  portal/cloud, curator, learning graph and SSH ownership routes are not ported.
+  Memory-provider status/selection/config/reset routes are ported
+  (`GET /api/memory`, `PUT /api/memory/provider`, `POST /api/memory/reset`,
+  `GET/PUT /api/memory/providers/{name}/config`); the provider dependency
+  setup POST and OAuth routes remain gaps (see `docs/parity/MEMORY_PROVIDERS_PARITY.md`).
+  `/api/cron/fire` is allowlisted as public on the
   dashboard surface; the gateway API server owns the real NAS-JWT-authenticated
   handler (see `API_SERVER_PARITY.md`), and dashboard cron UI/forwarders are
   not ported.

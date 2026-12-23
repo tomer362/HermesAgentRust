@@ -124,6 +124,18 @@ pub enum ModelReply {
         #[serde(default)]
         reasoning: Vec<Value>,
     },
+    /// Explicit output-cap truncation (`finish_reason == "length"` / Anthropic
+    /// `max_tokens` / Responses `incomplete`) surfaced to the runtime so the shared
+    /// continuation ladder can decide whether to continue, retry a truncated tool call,
+    /// or end the turn without executing incomplete arguments.
+    Truncated {
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        tool_calls: Vec<ToolCall>,
+        #[serde(default)]
+        reasoning: Vec<Value>,
+    },
 }
 
 #[derive(Debug, Serialize)]

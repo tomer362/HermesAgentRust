@@ -97,6 +97,7 @@ pub struct TelegramPlatform {
     approval_prompts: Mutex<HashMap<String, PromptState>>,
     slash_confirms: Mutex<HashMap<String, PromptState>>,
     clarify_prompts: Mutex<HashMap<String, PromptState>>,
+    clarify_registry: Mutex<Option<std::sync::Arc<crate::clarify::ClarifyRegistry>>>,
     interaction_decisions: Mutex<Vec<Value>>,
     next_prompt_id: AtomicU64,
 }
@@ -566,6 +567,7 @@ impl TelegramPlatform {
             approval_prompts: Mutex::default(),
             slash_confirms: Mutex::default(),
             clarify_prompts: Mutex::default(),
+            clarify_registry: Mutex::default(),
             interaction_decisions: Mutex::default(),
             next_prompt_id: AtomicU64::new(1),
         })
@@ -1297,6 +1299,20 @@ impl TelegramPlatform {
                 clarify_id,
                 selection,
             } => {
+                let registry = self
+                    .clarify_registry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                if let Some(registry) = registry.as_ref()
+                    && let Some(pending) = registry.get_pending(&clarify_id)
+                    && let Some(refusal) =
+                        pending.refusal(query.user_id.as_deref().unwrap_or_default(), &[], true)
+                {
+                    self.answer_callback_query(&query.id, Some(&refusal.text()), true)
+                        .await;
+                    return true;
+                }
                 let locked = {
                     let mut prompts = self
                         .clarify_prompts
@@ -1330,6 +1346,13 @@ impl TelegramPlatform {
                         return true;
                     }
                 };
+                if let Some(registry) = registry.as_ref() {
+                    if selection == "other" {
+                        registry.mark_awaiting_text(&clarify_id);
+                    } else {
+                        registry.resolve_gateway_clarify(&clarify_id, &choice);
+                    }
+                }
                 decision_text = if selection == "other" {
                     "Other (type answer)".to_owned()
                 } else {
@@ -1563,6 +1586,39 @@ impl TelegramPlatform {
 impl Platform for TelegramPlatform {
     fn id(&self) -> PlatformId {
         PlatformId::new("telegram")
+    }
+
+    fn attach_clarify_registry(&self, registry: std::sync::Arc<crate::clarify::ClarifyRegistry>) {
+        *self
+            .clarify_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(registry);
+    }
+
+    fn renders_clarify_buttons(&self) -> bool {
+        true
+    }
+
+    async fn send_clarify(
+        &self,
+        chat_id: &str,
+        question: &str,
+        choices: &[String],
+        _multi_select: bool,
+        clarify_id: &str,
+        session_key: &str,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        TelegramPlatform::send_clarify(
+            self,
+            chat_id,
+            question,
+            choices,
+            clarify_id,
+            session_key,
+            metadata,
+        )
+        .await
     }
 
     fn capabilities(&self) -> PlatformCapabilities {

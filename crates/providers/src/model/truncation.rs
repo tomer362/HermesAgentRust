@@ -7,23 +7,21 @@
 //! refusal becomes a reply instead of an error.
 
 use std::borrow::Cow;
-use std::sync::LazyLock;
 
 use hermes_contracts::{Message, ModelReply};
+use hermes_runtime::reliability::empty::MAX_THINKING_NUDGES;
+use hermes_runtime::reliability::prompts::{CEILING_NO_TEXT, THINKING_EXHAUSTED, TRUNCATED_FINAL};
+use hermes_runtime::reliability::truncation::{
+    DEFAULT_MAX_CONTINUATIONS, DEFAULT_MAX_TOOL_CALL_RETRIES,
+};
 use hermes_runtime::{AdapterError, TextOutput};
-use regex::Regex;
 
 use super::repetition::{STOP_PATH_MIN_CHARS, is_repetition_dominated, is_runaway_repetition};
 
-/// `_LENGTH_CONTINUATION_OUTPUT_LIMIT`.
-const OUTPUT_LIMIT_NUDGE: &str = "[System: Your previous response was truncated by the output length limit. Continue exactly where you left off. Do not restart or repeat prior text. Finish the answer directly.]";
-
-/// `_CODEX_INCOMPLETE_NUDGE`: the completion reminder for a reasoning-only reply.
-pub(super) const INCOMPLETE_NUDGE: &str = "[System: Your previous response contained only internal reasoning and never produced a visible answer or tool call. Do not keep thinking. Produce your final answer as plain text now (or make the tool call you were planning).]";
-/// `_EMPTY_TOOL_RESPONSE_NUDGE`: an empty reply right after tool results.
-pub(super) const EMPTY_TOOL_NUDGE: &str = "You just executed tool calls but returned an empty response. Please process the tool results above and continue with the task.";
-/// `_thinking_prefill_retries < 2`.
-const MAX_THINKING_NUDGES: usize = 2;
+pub(super) use hermes_runtime::reliability::prompts::{
+    EMPTY_TOOL_NUDGE, INCOMPLETE_NUDGE, OUTPUT_LIMIT_NUDGE, repetition_stream_cut,
+    repetition_truncated,
+};
 
 /// Upstream's empty-response ladder (`turn_empty_response.py::recover_empty_response`):
 /// one post-tool nudge, then up to two thinking-only completion reminders. Each nudge is a
@@ -56,44 +54,14 @@ impl EmptyLadder {
 }
 
 /// Truncated responses allowed per turn: the fourth one hits the ceiling (`n < 4`).
-const CONTINUE_CEILING: usize = 4;
+const CONTINUE_CEILING: usize = DEFAULT_MAX_CONTINUATIONS;
 /// `truncated_tool_call_retries < 4`.
-const MAX_TOOL_RETRIES: usize = 4;
-
-/// `site_copy("truncated")`: a cut-off tool call is never executed.
-const TRUNCATED_FINAL: &str = "The model's reply was cut off before it finished (it hit its output length limit), so Hermes didn't run the incomplete action. Nothing was changed. Send `continue`, ask for the work in smaller steps, or raise max_tokens for this model.";
-
-/// `_CEILING_NO_TEXT`.
-const CEILING_NO_TEXT: &str = "\u{26a0}\u{fe0f} **No visible answer was produced.** The model hit its output-token limit on every continuation attempt \u{2014} its reasoning consumed the entire budget each time.\n\nTo fix this:\n\u{2192} Lower reasoning effort: `/reasoning low` or `/reasoning none`\n\u{2192} Or raise max_tokens for this model";
-
-/// `repetition_copy` user copy: `outcome` names where the turn stopped.
-fn repetition_notice(outcome: &str) -> String {
-    format!(
-        "\u{26a0}\u{fe0f} **Response Stopped \u{2014} Repetition Detected**\n\nThe model fell into a repetition loop while writing this response, {outcome}\n\n\u{2192} Switch to a different model with `/model`\n\u{2192} Or resend your message (your conversation history is preserved)"
-    )
-}
-
-/// `_REPETITION_DOMINATED`: a length-truncated fragment that is mostly repeats.
-pub(super) fn repetition_truncated() -> String {
-    repetition_notice(
-        "so continuing would only produce more repeated text. The partial response was discarded.",
-    )
-}
-
-/// `_REPETITION_STREAM_CUT`: the stream was cut while the loop was live.
-pub(super) fn repetition_stream_cut() -> String {
-    repetition_notice(
-        "so the stream was stopped instead of running on. The partial response was discarded.",
-    )
-}
+const MAX_TOOL_RETRIES: usize = DEFAULT_MAX_TOOL_CALL_RETRIES;
 
 /// `_REPETITION_STOPPED`: a completed (`stop`) answer at runaway scale.
 fn repetition_stopped() -> String {
-    repetition_notice("so the repeated output was discarded.")
+    hermes_runtime::reliability::prompts::repetition_stopped()
 }
-
-/// `_THINKING_EXHAUSTED` user copy.
-const THINKING_EXHAUSTED: &str = "\u{26a0}\u{fe0f} **Thinking Budget Exhausted**\n\nThe model used all its output tokens on reasoning and had none left for the actual response.\n\nTo fix this:\n\u{2192} Lower reasoning effort: `/reasoning low` or `/reasoning minimal`\n\u{2192} Or switch to a larger/non-reasoning model with `/model`";
 
 /// One adapter request's outcome.
 pub(super) enum Attempt {
@@ -205,6 +173,7 @@ impl Recovery {
                     reasoning,
                 }
             }
+            other @ ModelReply::Truncated { .. } => other,
         }
     }
 
@@ -367,58 +336,28 @@ pub(super) fn runaway_stop_copy(reply: &ModelReply) -> Option<String> {
 /// `_join_truncated_parts` without stream stubs: a seam between two non-whitespace edges
 /// gets a newline.
 fn join_parts(parts: &[String]) -> String {
-    let mut joined = String::new();
-    for part in parts {
-        if joined
-            .chars()
-            .next_back()
-            .is_some_and(|c| !c.is_whitespace())
-            && part.chars().next().is_some_and(|c| !c.is_whitespace())
-        {
-            joined.push('\n');
-        }
-        joined.push_str(part);
-    }
-    joined
+    hermes_runtime::reliability::truncation::join_parts(parts)
 }
 
 /// `boosted_output_cap`: `base * 2^n`, never below the failed cap, at most
 /// `max(32768, 2 * cap)` and never above the model's output limit.
 fn boosted_output_cap(requested: Option<u32>, n: usize, limit: Option<u32>) -> u32 {
-    let base = u64::from(requested.unwrap_or(4096));
-    let anchor = base;
-    if let Some(limit) = limit
-        && anchor >= u64::from(limit)
-    {
-        return u32::try_from(anchor).unwrap_or(u32::MAX);
-    }
-    let doubled = base.saturating_mul(1u64 << n.min(32));
-    let mut boost = doubled
-        .max(u64::from(requested.unwrap_or(0)))
-        .min(32768u64.max(anchor.saturating_mul(2)));
-    if let Some(limit) = limit {
-        boost = boost.min(u64::from(limit));
-    }
+    let boost = hermes_runtime::reliability::truncation::boosted_output_cap(
+        requested.map(u64::from),
+        limit.map(u64::from),
+        n,
+    );
     u32::try_from(boost).unwrap_or(u32::MAX)
 }
 
-static THINK_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?is)<(?:think|thinking|reasoning|REASONING_SCRATCHPAD)\b[^>]*>.*?(?:</(?:think|thinking|reasoning|REASONING_SCRATCHPAD)>|\z)")
-        .expect("static pattern")
-});
-static THINK_OPEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)<(?:think|thinking|reasoning|REASONING_SCRATCHPAD)[^>]*>")
-        .expect("static pattern")
-});
-
 pub(super) fn strip_think_blocks(text: &str) -> Cow<'_, str> {
-    THINK_BLOCK.replace_all(text, "")
+    hermes_runtime::reliability::truncation::strip_think_blocks(text)
 }
 
 /// `_abort_reason`: reasoning blocks with no visible text after them mean the thinking
 /// budget ate the output cap, and continuing would burn it again.
 fn thinking_exhausted(text: &str) -> bool {
-    THINK_OPEN.is_match(text) && strip_think_blocks(text).trim().is_empty()
+    hermes_runtime::reliability::truncation::thinking_exhausted(text)
 }
 
 /// `content_policy_copy` with the generic provider label.

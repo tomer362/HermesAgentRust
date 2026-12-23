@@ -83,6 +83,55 @@ impl AuxiliaryRoute {
     }
 }
 
+/// `agent.empty_response_guard` (`resolve_guard_settings`): deterministic-empty and
+/// cost-aware retry budget settings; malformed values keep the upstream defaults.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EmptyResponseGuardConfig {
+    pub enabled: bool,
+    pub cost_threshold_usd: f64,
+}
+
+impl Default for EmptyResponseGuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cost_threshold_usd: 0.25,
+        }
+    }
+}
+
+/// Parse `agent.empty_response_guard`, accepting YAML string booleans and numeric strings
+/// like upstream's tolerant `resolve_guard_settings`.
+fn parse_empty_response_guard(root: &Yaml<'_>) -> EmptyResponseGuardConfig {
+    let mut config = EmptyResponseGuardConfig::default();
+    let Some(section) = field(root, "agent").and_then(|agent| field(agent, "empty_response_guard"))
+    else {
+        return config;
+    };
+    if let Some(enabled) = field(section, "enabled") {
+        match scalar(enabled) {
+            Some(Scalar::Boolean(value)) => config.enabled = value,
+            Some(Scalar::String(value)) => {
+                let value = value.trim().to_ascii_lowercase();
+                config.enabled = !matches!(value.as_str(), "0" | "false" | "no" | "off");
+            }
+            _ => {}
+        }
+    }
+    if let Some(threshold) = field(section, "cost_threshold_usd") {
+        let value = match scalar(threshold) {
+            Some(Scalar::FloatingPoint(value)) => Some(f64::from(value)),
+            Some(Scalar::Integer(value)) => Some(value as f64),
+            Some(Scalar::String(value)) => value.trim().parse::<f64>().ok(),
+            _ => None,
+        };
+        if value.is_some_and(|value| value.is_finite() && value > 0.0) {
+            config.cost_threshold_usd = value.unwrap();
+        }
+    }
+    config
+}
+
 /// `prompt_caching.cache_ttl` (`agent_init._init_prompt_cache_config`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum CacheTtl {
@@ -103,6 +152,8 @@ pub type CacheTtlCeilings = BTreeMap<String, Option<CacheTtl>>;
 
 #[derive(Clone, Default)]
 pub struct ModelConfig {
+    /// `agent.empty_response_guard`: deterministic-empty and cost-aware retry budget settings.
+    pub empty_response_guard: EmptyResponseGuardConfig,
     /// `prompt_caching.cache_ttl`.
     pub cache_ttl: CacheTtl,
     /// `prompt_caching.route_ttl_ceilings`, keyed by provider name or route hostname.
@@ -407,6 +458,7 @@ impl ModelConfig {
             .or_else(|| field(&root, "api_base").and_then(text))
             .or_else(|| model_setting("api_base"));
         Ok(Self {
+            empty_response_guard: parse_empty_response_guard(&root),
             cache_ttl: parse_cache_ttl(&root),
             route_ttl_ceilings: parse_route_ttl_ceilings(&root),
             model: model_name,
@@ -857,7 +909,7 @@ fn text(node: &Yaml<'_>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CacheTtl, ModelConfig};
+    use super::{CacheTtl, EmptyResponseGuardConfig, ModelConfig};
 
     #[test]
     fn keeps_canonical_model_and_endpoint_fields_ahead_of_legacy_aliases() {
@@ -976,6 +1028,28 @@ mod tests {
         assert_eq!(config.compression.protect_last_n, Some(5));
         let defaults = ModelConfig::parse("model: m").unwrap();
         assert!(defaults.compression.enabled.is_none() && defaults.context_length.is_none());
+    }
+
+    #[test]
+    fn parses_empty_response_guard_with_upstream_tolerance() {
+        assert_eq!(
+            ModelConfig::parse("model: m").unwrap().empty_response_guard,
+            EmptyResponseGuardConfig::default()
+        );
+        let disabled = ModelConfig::parse(
+            "agent: {empty_response_guard: {enabled: 'false', cost_threshold_usd: '1.50'}}",
+        )
+        .unwrap()
+        .empty_response_guard;
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.cost_threshold_usd, 1.5);
+        let malformed = ModelConfig::parse(
+            "agent: {empty_response_guard: {enabled: maybe, cost_threshold_usd: -1}}",
+        )
+        .unwrap()
+        .empty_response_guard;
+        assert!(malformed.enabled);
+        assert_eq!(malformed.cost_threshold_usd, 0.25);
     }
 
     #[test]

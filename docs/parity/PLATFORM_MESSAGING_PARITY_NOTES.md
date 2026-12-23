@@ -85,7 +85,8 @@ Rust gateway while preserving the existing Discord/Slack/Telegram text behavior 
 - Telegram: MarkdownV2/rich-message rendering (replies remain plain text), albums/media groups,
   webhook receive mode, proxies/fallback IPs, polling stall watchdog, DM topic lanes, inbound
   edit/reaction event triggers, document-text inlining, and full live binding of callback
-  decisions to gateway approval/clarify waiters (decisions are recorded locally like Discord/Slack).
+  decisions to gateway approval/clarify waiters (clarify taps now resolve the live gateway clarify
+  queue; approval/slash-confirm decisions remain recorded locally like Discord/Slack).
   Callback authorization does not consult the pairing store (only allowlists/config/env).
 - WhatsApp Cloud: group chats (Meta DM-shaped payloads only), templates, document-text inlining,
   voice-note transcoding, full approval/clarify prompt state for interactive button taps (inbound
@@ -97,8 +98,9 @@ Rust gateway while preserving the existing Discord/Slack/Telegram text behavior 
   DM conflict rules.
 - Shared media: DNS-pinning against rebinding at connect time, magic-byte validation/transcoding,
   Docker path translation, remote sandbox fetches, and connector download roots.
-- Interactivity is still recorded/finalized locally; wiring decisions into live gateway approval,
-  clarify and slash-confirm waiters remains a follow-up.
+- Approval and slash-confirm decisions are still recorded/finalized locally; clarify button taps
+  resolve the live gateway clarify queue (see the gateway clarify slice below). Wiring approval and
+  slash-confirm decisions into live gateway waiters remains a follow-up.
 
 ---
 
@@ -369,3 +371,71 @@ home-channel/target recognition, webhook delivery-target lists and the config en
   dedup normalization, authorized attachment download/cache, service-account JWT assertion
   exchange, outbound chunking/threads/retry/cards/edit/delete/media fallback/errors, plus
   registry/settings/delivery/CLI wiring.
+
+---
+
+# Gateway clarify transport and live messaging bridge slice
+
+This bounded extension wires the gateway-side clarify queue and the live platform messaging tools
+without changing the CLI/TUI/RPC clarify contracts.
+
+## Implemented
+- `crates/gateway/src/clarify.rs` — in-memory pending clarify registry keyed by clarify id and
+  session key (FIFO per session, first-writer-wins resolution, `get_pending`,
+  `get_pending_for_session(include_choice_prompts)`, `mark_awaiting_text`, `clear_session`,
+  `clear_all`). Waits are async, bounded by `agent.clarify_timeout` / legacy `clarify.timeout`
+  (default 90s, `<= 0` unlimited), cancellation-token aware, and a dropped waiter withdraws its
+  entry fail-closed.
+- Authority checks modelled on `gateway/approval_actor.py`: requester, `approvals.approvers`
+  (`["*"]` default), explicit approvers and admin ids; refusal carries the requester name used by
+  UI surfaces.
+- Text-intercept parser matching upstream `approval/clarify_gateway.py`: case-insensitive labels
+  ignoring `(Recommended)`, 1-based numeric picks, `skip`/SKIPPED, open-ended/Other free text,
+  comma/space multi-select returning a JSON array, invalid selection retention (armed for retry)
+  versus free-prose rejection (withdraws the prompt and routes the message), plus CANCELLED.
+- Adapter delivery seam on `Platform` (`renders_clarify_buttons`, `send_clarify` numbered-text
+  default, `retire_clarify_card`, `attach_clarify_registry`). Telegram, Discord and Slack override
+  the seam with their button cards and resolve live pending entries (and authority-check the
+  clicker) from their callback handlers; other adapters use the text fallback. Multi-select
+  questions use the numbered text fallback on every adapter so comma/space replies work
+  cross-platform.
+- Router integration: pending clarify prompts own the turn; typed replies intercept before busy
+  admission (`resolved` consumed, invalid selection retained, prose withdrawn and rerouted), `/stop`
+  and `/new`/`/reset` cancel pending prompts, `/steer` withdraws the prompt before queuing guidance,
+  shutdown clears all pending entries, and every messaging turn builds a `MessagingClarifyPrompt`
+  with source authority and profile timeout.
+- Media/gateway turn wiring: `AgentTurnRunner` exposes the `clarify` tool with the messaging prompt
+  surface and attaches `GatewayMessenger`/`MessagingContext` (profile-layered `.env` allowlist plus
+  current platform/chat/thread/message id) before tool definitions are built, so `message_agent`
+  and `react_to_message` are reachable in default messaging turns; both still fail closed without
+  an allowlist/current message. API-only turns keep the explicit toolset opt-in.
+- API server streamed clarify: streaming turns emit `clarify.request` events and expose the
+  `clarify` tool when `platform_toolsets` explicitly opts in (so existing API tool lists stay
+  unchanged); `POST /v1/runs/{run_id}/clarify` resolves a pending streamed prompt (empty answer =
+  skip) and keeps `409 not_found` when none is pending. WS/TUI continue through the existing RPC
+  `clarify` server-request and `clarify.lock` paths.
+
+## Tests
+- Deterministic fake-clock/fake-registry/fake-platform/fake-authority tests in
+  `crates/gateway/src/clarify.rs` (lifecycle, first-writer-wins, clear preserving answers,
+  timeout with paused tokio clock, cancellation, text parser, authority, prompt delivery/fallback/
+  refusal, multi-select).
+- Router tests for text-intercept while busy, invalid selection/retry/skip, prose withdrawal and
+  reroute, `/stop`, `/new`, `/steer` release, and turn prompt wiring.
+- Adapter callback tests resolving live registries and refusing unauthorized clicks for Telegram,
+  Discord and Slack.
+- API clarify route/Sse prompt tests and gateway tool-surface tests for clarify/messaging opt-in.
+
+## Remaining gaps
+- Pending clarify entries are process-local (no cross-process migration/replay); durable session
+  authority generations and ownership epochs are still not ported.
+- Approval and slash-confirm button/reaction callbacks remain local decisions; only clarify taps
+  and clarify text replies are bound to live waiters.
+- API streamed clarify requires explicit `platform_toolsets.<platform>: [clarify]` opt-in and has
+  no `execution_generation` epoch check; `/v1/runs/{id}/resolve-unknown` remains the authorityless
+  `409 not_found` refusal. `/v1/responses` streams events but has no clarify answer route.
+- Native multi-select toggle buttons (Telegram `t0`/`go` style), card retirement network edits and
+  `approval_actor` slash-policy admin rules are not ported; multi-select uses the text fallback.
+- `message_agent` remains explicit-allowlist only (no Bot Mode roster/peer routing, delivery
+  cancellation or background reply wake); `react_to_message` reacts through the platform bridge
+  rather than the desktop reaction store.

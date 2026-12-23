@@ -176,10 +176,12 @@ new test relies on wall-clock sleeps for correctness.
   where ported, but host memory-pressure/previous-exit gauges are absent.
 - **Completion notices**: model-not-found delegation notices, auto-resume notices, live transcript
   attribution registry, durable delegation delivery claim/ack ledger and host notification park
-  backoff are not ported. The process registry and renderer/lifecycle are ready, but CLI/gateway
-  turn admission/drain loops and terminal `notify_on_complete` support are still unsupported
-  (existing explicit "async unsupported" result is preserved; `notify`-capable spawn is available
-  via `SpawnOptions` for consumers). Watch-pattern monitoring itself is not ported.
+  backoff are not ported. The process registry and renderer/lifecycle are ready, and watch
+  patterns, heartbeats, persist_on_release and `processes.json` recovery are now ported in the
+  registry (see `docs/parity/TERMINAL_PROCESS_BACKENDS_PARITY.md`), but CLI/gateway turn
+  admission/drain loops are still not wired so terminal `notify_on_complete` results keep the
+  existing explicit "async unsupported" envelope while consumers can drain queued notices via
+  `SpawnOptions`/`Registry::drain_notifications`.
 - **Prompt-cache host**: real hosts wire clock/route recording, SQLite persistence and timer
   scheduling, but no replay transport is injected yet, so a live keep-alive timer fails open with
   `cache warming replay transport unavailable in this host` rather than sending a capped replay.

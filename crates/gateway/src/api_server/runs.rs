@@ -857,7 +857,7 @@ impl RunRegistry {
         Steer::Queued
     }
 
-    fn owns(&self, run_id: &str, owner: &str) -> bool {
+    pub(super) fn owns(&self, run_id: &str, owner: &str) -> bool {
         self.lock()
             .runs
             .get(run_id)
@@ -986,28 +986,6 @@ pub(super) async fn steer(
 /// `resolve_unknown_run` raise when no session authority owns the run.
 fn authority_not_found() -> Response {
     openai_error(StatusCode::CONFLICT, "not_found", Some("not_found"))
-}
-
-/// `POST /v1/runs/{run_id}/clarify`. Clarify prompts belong to upstream's session
-/// authority, which this port lacks, so an owned run answers `not_found` (409).
-pub(super) async fn clarify(
-    State(state): State<GatewayState>,
-    Path(run_id): Path<String>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let owner = match super::rooms::authorize_run(&state, &headers, Some("approve")) {
-        Ok(owner) => owner,
-        Err(response) => return response,
-    };
-    state.runs.hydrate(&run_id, &owner).await;
-    if !state.runs.owns(&run_id, &owner) {
-        return run_not_found(&run_id);
-    }
-    match json_object(&body) {
-        Ok(_) => authority_not_found(),
-        Err(response) => response,
-    }
 }
 
 /// `POST /v1/runs/{run_id}/resolve-unknown`. Runs here are never durably `unknown`;
@@ -1459,6 +1437,7 @@ async fn execute(
     let (prompts, mut approval_events) = mpsc::unbounded_channel();
     let setup = StreamSetup {
         registry: Arc::clone(&state.approvals),
+        clarify: Arc::clone(&state.clarify),
         run_id: run_id.clone(),
         events: prompts,
     };
@@ -1515,7 +1494,22 @@ async fn execute(
         let received = tokio::select! {
             event = receiver.recv() => event,
             Some(prompt) = approval_events.recv() => {
-                runs.waiting_for_approval(&run_id, prompt);
+                let name = prompt
+                    .get("event")
+                    .and_then(Value::as_str)
+                    .unwrap_or("approval.request");
+                if name == "clarify.request" {
+                    runs.emit(
+                        &run_id,
+                        run_event(
+                            &run_id,
+                            "clarify.request",
+                            fields([("clarify", prompt)]),
+                        ),
+                    );
+                } else {
+                    runs.waiting_for_approval(&run_id, prompt);
+                }
                 continue;
             }
         };

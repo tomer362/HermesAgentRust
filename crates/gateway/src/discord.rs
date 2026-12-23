@@ -376,6 +376,7 @@ pub struct DiscordPlatform {
     clarify_resolved: Mutex<HashMap<String, bool>>,
     pending_confirm: Mutex<HashMap<String, (String, String)>>,
     pending_clarify: Mutex<HashMap<String, String>>,
+    clarify_registry: Mutex<Option<std::sync::Arc<crate::clarify::ClarifyRegistry>>>,
     approval_sessions: Mutex<HashMap<String, String>>,
 }
 
@@ -888,6 +889,7 @@ impl DiscordPlatform {
             clarify_resolved: Mutex::default(),
             pending_confirm: Mutex::default(),
             pending_clarify: Mutex::default(),
+            clarify_registry: Mutex::default(),
             approval_sessions: Mutex::default(),
         })
     }
@@ -2222,6 +2224,37 @@ impl DiscordPlatform {
             return true;
         }
         if custom_id == "hermes_clarify_other" || custom_id.starts_with("hermes_clarify_choice_") {
+            let registry = self
+                .clarify_registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let clarify_pending = self
+                .pending_clarify
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(message_id)
+                .cloned()
+                .unwrap_or_default();
+            let (clarify_id, session_key) = clarify_pending
+                .split_once('|')
+                .unwrap_or((clarify_pending.as_str(), ""));
+            if let Some(registry) = registry.as_ref()
+                && let Some(pending) = registry.get_pending(clarify_id)
+                && let Some(refusal) = pending.refusal(&user_id, &[], true)
+            {
+                let _ = self
+                    .interaction_callback(
+                        id,
+                        token,
+                        &json!({
+                            "type": 4,
+                            "data": {"content": refusal.text(), "flags": 64}
+                        }),
+                    )
+                    .await;
+                return true;
+            }
             let already = {
                 let mut resolved = self
                     .clarify_resolved
@@ -2242,16 +2275,6 @@ impl DiscordPlatform {
             if already {
                 return true;
             }
-            let clarify_pending = self
-                .pending_clarify
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(message_id)
-                .cloned()
-                .unwrap_or_default();
-            let (clarify_id, session_key) = clarify_pending
-                .split_once('|')
-                .unwrap_or((clarify_pending.as_str(), ""));
             let choice = if custom_id == "hermes_clarify_other" {
                 "other".to_owned()
             } else {
@@ -2259,6 +2282,23 @@ impl DiscordPlatform {
                     .trim_start_matches("hermes_clarify_choice_")
                     .to_owned()
             };
+            if let Some(registry) = registry.as_ref() {
+                if choice == "other" {
+                    registry.mark_awaiting_text(clarify_id);
+                } else if let Ok(index) = choice.parse::<usize>() {
+                    let label = registry
+                        .get_pending(clarify_id)
+                        .and_then(|pending| {
+                            pending
+                                .choices
+                                .and_then(|choices| choices.get(index).cloned())
+                        })
+                        .unwrap_or_else(|| choice.clone());
+                    registry.resolve_gateway_clarify(clarify_id, &label);
+                } else {
+                    registry.mark_awaiting_text(clarify_id);
+                }
+            }
             let decision_text = format!("Selected option {choice} by {user_name}");
             let _ = self
                 .interaction_callback(
@@ -2729,6 +2769,39 @@ where
 impl Platform for DiscordPlatform {
     fn id(&self) -> PlatformId {
         PlatformId::new("discord")
+    }
+
+    fn attach_clarify_registry(&self, registry: std::sync::Arc<crate::clarify::ClarifyRegistry>) {
+        *self
+            .clarify_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(registry);
+    }
+
+    fn renders_clarify_buttons(&self) -> bool {
+        true
+    }
+
+    async fn send_clarify(
+        &self,
+        chat_id: &str,
+        question: &str,
+        choices: &[String],
+        _multi_select: bool,
+        clarify_id: &str,
+        session_key: &str,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        DiscordPlatform::send_clarify(
+            self,
+            chat_id,
+            question,
+            choices,
+            clarify_id,
+            session_key,
+            metadata,
+        )
+        .await
     }
 
     fn capabilities(&self) -> PlatformCapabilities {

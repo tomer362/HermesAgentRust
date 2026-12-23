@@ -107,6 +107,9 @@ mod unix {
 
     fn command(spec: &CommandSpec) -> Command {
         let mut command = Command::new(shell());
+        if spec.login {
+            command.arg("-l");
+        }
         command
             .arg("-c")
             .arg(&spec.command)
@@ -173,7 +176,7 @@ mod unix {
         let timeout = spec.timeout;
         let mut child = command(spec).spawn()?;
         let group = GroupKill(child.id());
-        let collector = Arc::new(Mutex::new(Collector::default()));
+        let collector = Arc::new(Mutex::new(Collector::with_spill(spec.spill_path.clone())));
         let mut readers = Vec::new();
         if let Some(stdout) = child.stdout.take() {
             readers.push(tokio::spawn(read(stdout, Arc::clone(&collector))));
@@ -204,10 +207,13 @@ mod unix {
                 reader.abort();
             }
         }
-        let (output, dropped_chars) = collector
+        let mut collector = collector
             .lock()
-            .map_err(|_| io::Error::other("output collector poisoned"))?
-            .render(&suffix);
+            .map_err(|_| io::Error::other("output collector poisoned"))?;
+        let (output, dropped_chars) = collector.render(&suffix);
+        let output_total_chars = collector.total_chars();
+        let full_output_path = collector.take_spill();
+        drop(collector);
         // Leave a clean group behind only when pipes closed normally: the group id may be reused.
         let mut group = group;
         if drained.is_ok() {
@@ -217,6 +223,8 @@ mod unix {
             output,
             exit_code: exit,
             dropped_chars,
+            full_output_path,
+            output_total_chars,
         })
     }
 

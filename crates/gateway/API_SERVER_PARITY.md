@@ -72,12 +72,13 @@ intact. All API-key routes use constant-time bearer checks and fail closed.
 
 ## Remaining parity gaps (not in this slice)
 
-- **Clarify / resolve-unknown session authority**: the port has no upstream
-  `session_authority` FIFO/admission store. `POST /v1/runs/{id}/clarify` and
-  `/resolve-unknown` still answer `409 not_found`; `run_unknown_resolution` is
-  advertised `false` and omitted from `/v1/capabilities.endpoints`. Pending
-  approval/clarify generations, durable admission projections, forced owner
-  epoch recovery, and authority-integrated steer/stop are not ported.
+- **Clarify / resolve-unknown session authority**: `POST /v1/runs/{id}/clarify` now resolves a
+  pending streamed clarify (and emits `clarify.request` events), but full upstream
+  `session_authority` FIFO/admission ownership, `execution_generation` checks, durable pending
+  approval/clarify projections, forced owner epoch recovery, and authority-integrated
+  steer/stop are not ported. `/resolve-unknown` still answers `409 not_found`;
+  `run_unknown_resolution` remains advertised `false` and omitted from
+  `/v1/capabilities.endpoints`.
 - **Startup gate / live adapters**: the listener binds only after profile state
   and stores are initialized, and this standalone listener has no gateway
   runner/adapters map. There is no cold-boot wait-for-adapters gate, no
@@ -89,9 +90,12 @@ intact. All API-key routes use constant-time bearer checks and fail closed.
 - **Memory / session continuity**: upstream's in-process
   `ApiServerMemorySessions` manager cache (session-keyed memory-provider
   checkout/checkin, idle/LRU eviction, mid-turn compression rotation) is not
-  ported; each turn builds its own runtime. Upstream's `api_server` HTTP route
-  table itself has no memory write endpoints, and dashboard memory-provider
-  routers remain unported.
+  ported; each turn builds its own runtime (a configured external provider is
+  built and initialized per turn, with no cross-turn manager cache). Upstream's
+  `api_server` HTTP route table itself has no memory write endpoints; the
+  dashboard memory-provider status/selection/config/reset routes are ported in
+  `crates/gateway/src/api_server/dashboard/memory.rs` (see
+  `docs/parity/MEMORY_PROVIDERS_PARITY.md`).
 - **Session chat re-run lane**: the bounded transient-failure re-run
   (`result_retry_action` -> `resume_unanswered_turn`) and live Bot Chat
   mailbox/authority handoff are not ported; session chat also lacks upstream's

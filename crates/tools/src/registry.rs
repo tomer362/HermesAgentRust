@@ -557,7 +557,7 @@ pub static ALL: &[ToolEntry] = &[
                 let terminal =
                     Terminal::new(env.workspace().root_path().to_owned(), env.profile.clone());
                 env.process_registry = Some(terminal.registry());
-                Tool::Terminal(terminal)
+                Tool::Terminal(Box::new(terminal))
             },
         )
     },
