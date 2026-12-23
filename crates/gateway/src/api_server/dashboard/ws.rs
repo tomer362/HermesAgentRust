@@ -140,14 +140,11 @@ async fn serve_rpc_socket(rpc: Arc<hermes_rpc::RpcServer>, socket: WebSocket) {
         let mut line = String::new();
         loop {
             line.clear();
-            let read = match reader.read_line(&mut line).await {
-                Ok(read) => read,
-                Err(_) => 0,
-            };
+            let read = reader.read_line(&mut line).await.unwrap_or_default();
             if read == 0 {
                 break;
             }
-            let text = line.trim_end_matches(|ch| ch == '\r' || ch == '\n');
+            let text = line.trim_end_matches(['\r', '\n']);
             if text.is_empty() {
                 continue;
             }
