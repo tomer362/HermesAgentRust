@@ -6,7 +6,7 @@
 //! quotes, attachments fetched through `getAttachment` and cached in the profile media cache), and
 //! handed to the router. Outbound text is converted to Signal plain text + `textStyle`/`textStyles`
 //! ranges, UTF-16 chunked at 8000 units, and sent over JSON-RPC `send` with attachments, quotes,
-//! reactions and typing. Remaining gaps are recorded in `PLATFORM_MESSAGING_PARITY_NOTES.md`.
+//! reactions and typing. Remaining gaps are recorded in `docs/parity/PLATFORM_MESSAGING_PARITY_NOTES.md`.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
