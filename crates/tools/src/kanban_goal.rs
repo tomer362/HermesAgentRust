@@ -1,16 +1,15 @@
 //! Goal-mode handoff judge gate for Kanban lifecycle tools.
 //!
-//! Upstream (`hermes_cli/kanban.py`, `tools/kanban_tools.py`) fails OPEN when the
-//! auxiliary goal judge is missing or unreachable. This bounded port instead fails
-//! CLOSED: a `goal_mode` task may only complete or request review after an explicitly
-//! injected judge returns `done`. The judge is a trait so tests inject a deterministic
-//! fake and the runtime can later plug an auxiliary model client without changing the
-//! lifecycle gates.
+//! As upstream (`hermes_cli/kanban.py`, `tools/kanban_tools.py` `_goal_gate`), the gate is
+//! enforced only when a judge is reachable: a missing or failing judge is logged and allows
+//! the handoff, because rejecting it would wedge every goal-mode task permanently. Any
+//! verdict other than `done` still rejects. The judge is a trait so tests inject a
+//! deterministic fake and the runtime can later plug an auxiliary model client without
+//! changing the lifecycle gates.
 
 use hermes_sqlite::Task;
 
-pub const NO_GOAL_JUDGE_ERROR: &str =
-    "no goal judge is configured; goal_mode handoffs fail closed until a judge is injected";
+pub const NO_GOAL_JUDGE_ERROR: &str = "no goal judge is configured";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GoalVerdict {
@@ -53,7 +52,7 @@ pub trait GoalJudge: Send + Sync {
     fn judge(&self, goal: &str, evidence: &str) -> Result<GoalJudgement, String>;
 }
 
-/// Default judge: unavailable, so every goal-mode handoff is rejected (fail closed).
+/// Default judge: unavailable, so goal-mode handoffs are allowed ungated with a warning.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct UnavailableGoalJudge;
 
@@ -85,8 +84,8 @@ pub fn goal_text(task: &Task) -> String {
 }
 
 /// Enforce the goal-mode gate for `complete` / `request_review`. Non-goal tasks pass
-/// through untouched; goal-mode tasks require an explicit `done` verdict, and judge
-/// errors/unavailability reject fail-closed.
+/// through untouched; a reachable judge must return `done` for goal-mode tasks,
+/// and judge errors/unavailability are logged and allow the handoff.
 pub fn enforce_goal_gate(
     task: &Task,
     judge: &dyn GoalJudge,
@@ -97,11 +96,16 @@ pub fn enforce_goal_gate(
         return Ok(());
     }
     let goal = goal_text(task);
-    let judgement = judge.judge(&goal, evidence.trim()).map_err(|error| {
-        format!(
-            "Goal {handoff} rejected (fail-closed): goal judge unavailable: {error}. The task was not changed."
-        )
-    })?;
+    let judgement = match judge.judge(&goal, evidence.trim()) {
+        Ok(judgement) => judgement,
+        Err(error) => {
+            eprintln!(
+                "warning: goal judge unavailable ({error}); allowing {handoff} of goal_mode task {}",
+                task.id
+            );
+            return Ok(());
+        }
+    };
     match judgement.verdict {
         GoalVerdict::Done => Ok(()),
         GoalVerdict::Blocked => Err(format!(
