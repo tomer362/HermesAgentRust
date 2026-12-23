@@ -34,6 +34,10 @@ use tokio_util::task::TaskTracker;
 
 use crate::authz::{AuthzNames, is_authorized_with_config, unauthorized_dm_behavior};
 use crate::chunking::chunk_markdown_message_with;
+use crate::clarify::{
+    CANCELLED, ClarifyRegistry, MessagingClarifyPrompt, TextOutcome, authority_for_source,
+    clarify_timeout_for_profile,
+};
 use crate::continuity::{LifecycleTracker, drain_requested};
 use crate::pairing::{self, PairingStore};
 use crate::platform::{ChatType, MessageEvent, MessageType, Platform, PlatformId, SessionSource};
@@ -68,6 +72,9 @@ pub struct TurnRequest {
     pub cancel: CancellationToken,
     /// Guidance queued for delivery into this running turn's tool boundaries.
     pub steer: SteerQueue,
+    /// Messaging clarify prompt surface for this turn (the clarify tool is only exposed when
+    /// this is present).
+    pub clarify: Option<Arc<dyn hermes_tools::clarify::ClarifyPrompt>>,
 }
 
 /// Runs agent turns; the production runner is [`crate::api_server::AgentTurnRunner`].
@@ -126,6 +133,7 @@ pub struct GatewayRouter {
     runner: Arc<dyn TurnRunner>,
     env: SharedEnv,
     sessions: Mutex<HashMap<String, Busy>>,
+    clarify: Arc<ClarifyRegistry>,
     tasks: TaskTracker,
     shutdown: CancellationToken,
     lifecycle: Arc<LifecycleTracker>,
@@ -213,6 +221,7 @@ impl GatewayRouter {
             runner,
             env,
             sessions: Mutex::default(),
+            clarify: Arc::new(ClarifyRegistry::new()),
             tasks: TaskTracker::new(),
             shutdown: CancellationToken::new(),
             lifecycle,
@@ -221,8 +230,14 @@ impl GatewayRouter {
 
     /// Serve `platform`, authorizing its senders with `authz`.
     pub fn add_platform(&mut self, platform: Arc<dyn Platform>, authz: AuthzNames) {
+        platform.attach_clarify_registry(Arc::clone(&self.clarify));
         self.platforms
             .insert(platform.id(), Route { platform, authz });
+    }
+
+    /// Shared gateway clarify queue (for tests and host surfaces).
+    pub fn clarify_registry(&self) -> Arc<ClarifyRegistry> {
+        Arc::clone(&self.clarify)
     }
 
     pub fn platform_ids(&self) -> Vec<PlatformId> {
@@ -349,6 +364,7 @@ impl GatewayRouter {
         }
         self.lifecycle.mark_draining("shutdown");
         self.shutdown.cancel();
+        self.clarify.clear_all();
         let sessions: Vec<CancellationToken> = self
             .lock_sessions()
             .values()
@@ -423,6 +439,14 @@ impl GatewayRouter {
             .await;
             return;
         }
+        // A typed reply to a pending clarify intercepts before commands/busy admission so a
+        // numeric choice or free-text answer unblocks the waiting tool instead of queueing as a
+        // follow-up turn. Slash commands are never clarify answers.
+        if !event.text.trim().starts_with('/')
+            && self.intercept_clarify(&key, &platform, &event).await
+        {
+            return;
+        }
         if let Some((command, args)) = parse_command(&event.text) {
             if self
                 .settings
@@ -458,6 +482,8 @@ impl GatewayRouter {
                     self.send_reply(&platform, &event, STEER_USAGE_REPLY).await;
                     return;
                 }
+                // A pending clarify owns the turn and cannot drain steer text until it returns.
+                self.release_pending_clarify(&key);
                 let mut turn_event = event.clone();
                 turn_event.text = payload;
                 if turn_event.media.is_empty() {
@@ -605,6 +631,7 @@ impl GatewayRouter {
     }
 
     async fn stop(&self, key: &str, platform: &Arc<dyn Platform>, event: &MessageEvent) {
+        self.clarify.clear_session(key);
         {
             let mut sessions = self.lock_sessions();
             if let Some(busy) = sessions.get_mut(key) {
@@ -616,6 +643,69 @@ impl GatewayRouter {
         }
         let _ = self.routes.clear_pending(key);
         self.send_reply(platform, event, STOP_REPLY).await;
+    }
+
+    /// Withdraw a pending clarify so a command that needs the turn (steer) can land.
+    fn release_pending_clarify(&self, key: &str) {
+        if let Some(pending) = self.clarify.get_pending_for_session(key, true) {
+            let _ = self
+                .clarify
+                .resolve_gateway_clarify(&pending.clarify_id, CANCELLED);
+        }
+    }
+
+    /// Feed a typed gateway reply to the session's pending clarify. Returns true when the
+    /// message was consumed (resolved, or a retryable bad selection); free prose withdraws the
+    /// prompt and falls through so the message takes over the turn.
+    async fn intercept_clarify(
+        &self,
+        key: &str,
+        platform: &Arc<dyn Platform>,
+        event: &MessageEvent,
+    ) -> bool {
+        let Some(pending) = self.clarify.get_pending_for_session(key, true) else {
+            return false;
+        };
+        let actor = event.source.user_id.as_deref().unwrap_or_default();
+        // The sender was already authorized by the router; another admitted chat member is not
+        // the requester unless the prompt's approver policy allows them.
+        if pending.refusal(actor, &[], true).is_some() {
+            return false;
+        }
+        match self
+            .clarify
+            .attempt_text_response(&pending.clarify_id, &event.text)
+        {
+            TextOutcome::Resolved => {
+                platform
+                    .retire_clarify_card(&pending.clarify_id, "[clarify answered]")
+                    .await;
+                true
+            }
+            TextOutcome::RejectedSelection => {
+                eprintln!(
+                    "[gateway] retained pending clarify after invalid selection (session={key}, id={})",
+                    pending.clarify_id
+                );
+                true
+            }
+            TextOutcome::RejectedProse => {
+                if self
+                    .clarify
+                    .resolve_gateway_clarify(&pending.clarify_id, CANCELLED)
+                {
+                    eprintln!(
+                        "[gateway] withdrew pending clarify for free prose (session={key}, id={})",
+                        pending.clarify_id
+                    );
+                }
+                platform
+                    .retire_clarify_card(&pending.clarify_id, "[clarify cancelled]")
+                    .await;
+                false
+            }
+            TextOutcome::NoPending => false,
+        }
     }
 
     /// Run the session's turns one after another until its queue is empty.
@@ -735,12 +825,23 @@ impl GatewayRouter {
         }
         self.lifecycle
             .turn_started(key, session_id.as_str(), source, queued_for_turn);
+        let clarify: Option<Arc<dyn hermes_tools::clarify::ClarifyPrompt>> =
+            Some(Arc::new(MessagingClarifyPrompt {
+                registry: Arc::clone(&self.clarify),
+                platform: Arc::clone(platform),
+                session_key: key.to_owned(),
+                source: (*source).clone(),
+                authority: authority_for_source(&self.profile_root, source),
+                timeout: clarify_timeout_for_profile(&self.profile_root),
+                cancel: cancel.clone(),
+            }));
         let request = TurnRequest {
             platform: source.platform.clone(),
             session_id,
             text: event.text.clone(),
             cancel: cancel.clone(),
             steer,
+            clarify,
         };
         platform.on_processing_start(event).await;
         let typing_metadata = thread.map(|thread| json!({"thread_id": thread}));
@@ -789,6 +890,7 @@ impl GatewayRouter {
     }
 
     async fn reset(&self, key: &str, platform: &Arc<dyn Platform>, event: &MessageEvent) {
+        self.clarify.clear_session(key);
         {
             let mut sessions = self.lock_sessions();
             if let Some(busy) = sessions.get_mut(key) {

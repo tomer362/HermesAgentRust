@@ -16,7 +16,9 @@ struct Sent {
 #[derive(Default)]
 struct StubPlatform {
     sent: StdMutex<Vec<Sent>>,
+    sent_notify: Notify,
     limit: Option<usize>,
+    buttons: bool,
 }
 
 impl StubPlatform {
@@ -41,6 +43,9 @@ impl Platform for StubPlatform {
             ..PlatformCapabilities::default()
         }
     }
+    fn renders_clarify_buttons(&self) -> bool {
+        self.buttons
+    }
     async fn connect(&self) -> Result<bool> {
         Ok(true)
     }
@@ -59,6 +64,7 @@ impl Platform for StubPlatform {
             text: content.to_owned(),
             reply_to: reply_to.map(str::to_owned),
         });
+        self.sent_notify.notify_one();
         SendResult::ok(Some("1".into()))
     }
 }
@@ -539,4 +545,261 @@ async fn run_stops_on_shutdown() {
     let task = tokio::spawn(h.router.clone().run(shutdown.clone()));
     shutdown.cancel();
     task.await.unwrap().unwrap();
+}
+
+struct ClarifyRunner {
+    turns: StdMutex<usize>,
+    question: Value,
+}
+
+impl ClarifyRunner {
+    fn new(question: Value) -> Self {
+        Self {
+            turns: StdMutex::new(0),
+            question,
+        }
+    }
+
+    async fn handle(&self, request: TurnRequest) -> Result<String> {
+        let turn = {
+            let mut turns = self.turns.lock().unwrap();
+            *turns += 1;
+            *turns
+        };
+        if request.text == "ask" || request.text == "steer ask" {
+            let prompt = request.clarify.clone().expect("clarify prompt surface");
+            let questions =
+                hermes_tools::clarify::normalize_questions(Some(&self.question)).unwrap();
+            let reply = prompt.ask(&questions).await;
+            let answer = reply
+                .answers
+                .get("q0")
+                .cloned()
+                .flatten()
+                .unwrap_or_default();
+            if request.text == "steer ask" {
+                let steer = request.steer.wait_drained().await;
+                return Ok(format!(
+                    "steered:{steer}:clarify:{}:{answer}",
+                    reply.outcome
+                ));
+            }
+            return Ok(format!("clarify:{}:{answer}", reply.outcome));
+        }
+        Ok(format!("echo: {} (turn {turn})", request.text))
+    }
+}
+
+#[async_trait]
+impl TurnRunner for ClarifyRunner {
+    async fn run(&self, request: TurnRequest) -> Result<String> {
+        self.handle(request).await
+    }
+
+    async fn run_with_source(
+        &self,
+        request: TurnRequest,
+        _source: Option<SessionSource>,
+    ) -> Result<String> {
+        self.handle(request).await
+    }
+}
+
+fn clarify_harness(
+    question: Value,
+    settings: GatewaySettings,
+) -> (
+    tempfile::TempDir,
+    Arc<GatewayRouter>,
+    Arc<StubPlatform>,
+    Arc<ClarifyRunner>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let pairing = PairingStore::open(dir.path(), None).unwrap();
+    let routes = RouteIndex::open(dir.path()).unwrap();
+    let runner = Arc::new(ClarifyRunner::new(question));
+    let platform = Arc::new(StubPlatform {
+        buttons: true,
+        ..StubPlatform::default()
+    });
+    let vars: HashMap<String, String> =
+        HashMap::from([("TELEGRAM_ALLOWED_USERS".to_owned(), "1".to_owned())]);
+    let mut router = GatewayRouter::new(
+        settings,
+        None,
+        Some(pairing),
+        routes,
+        runner.clone(),
+        Arc::new(move |name| vars.get(name).cloned()),
+    );
+    router.add_platform(
+        platform.clone(),
+        AuthzNames {
+            allowlist_suppresses_pairing: true,
+            ..AuthzNames::for_platform("telegram")
+        },
+    );
+    (dir, Arc::new(router), platform, runner)
+}
+
+fn clarify_question() -> Value {
+    json!([{"question": "Which?", "choices": ["first", "second"]}])
+}
+
+#[tokio::test]
+async fn clarify_text_reply_resolves_pending_prompt_while_turn_is_busy() {
+    let (_dir, router, platform, runner) =
+        clarify_harness(clarify_question(), GatewaySettings::default());
+    let event = dm("1", "ask");
+    let key = router.session_key(&event.source);
+    router.handle(event).await;
+    platform.sent_notify.notified().await;
+    let pending = router.clarify_registry().pending_for_session(&key);
+    assert_eq!(pending.len(), 1);
+    assert!(
+        platform
+            .texts()
+            .iter()
+            .any(|text| text.contains("1. first") && text.contains("2. second"))
+    );
+
+    router.handle(dm("1", "2")).await;
+    router.wait_idle().await;
+    let texts = platform.texts();
+    assert!(
+        texts.iter().any(|text| text == "clarify:submitted:second"),
+        "{texts:?}"
+    );
+    assert_eq!(*runner.turns.lock().unwrap(), 1);
+    assert!(
+        router
+            .clarify_registry()
+            .pending_for_session(&key)
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn clarify_invalid_selection_is_retained_and_skip_resolves() {
+    let (_dir, router, platform, runner) =
+        clarify_harness(clarify_question(), GatewaySettings::default());
+    let event = dm("1", "ask");
+    let key = router.session_key(&event.source);
+    router.handle(event).await;
+    platform.sent_notify.notified().await;
+    router.handle(dm("1", "9")).await;
+    assert_eq!(router.clarify_registry().pending_for_session(&key).len(), 1);
+    assert_eq!(*runner.turns.lock().unwrap(), 1);
+    router.handle(dm("1", "skip")).await;
+    router.wait_idle().await;
+    let texts = platform.texts();
+    assert!(
+        texts.iter().any(|text| text == "clarify:submitted:"),
+        "{texts:?}"
+    );
+    assert!(
+        router
+            .clarify_registry()
+            .pending_for_session(&key)
+            .is_empty()
+    );
+    assert_eq!(*runner.turns.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn clarify_free_prose_withdraws_prompt_and_routes_the_message() {
+    let (_dir, router, platform, runner) =
+        clarify_harness(clarify_question(), GatewaySettings::default());
+    let event = dm("1", "ask");
+    let key = router.session_key(&event.source);
+    router.handle(event).await;
+    platform.sent_notify.notified().await;
+    router.handle(dm("1", "actually do this")).await;
+    router.wait_idle().await;
+    let texts = platform.texts();
+    assert!(
+        texts.iter().any(|text| text == "clarify:cancelled:"),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "echo: actually do this (turn 2)"),
+        "{texts:?}"
+    );
+    assert_eq!(*runner.turns.lock().unwrap(), 2);
+    assert!(
+        router
+            .clarify_registry()
+            .pending_for_session(&key)
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn stop_cancels_pending_clarify() {
+    let (_dir, router, platform, _runner) =
+        clarify_harness(clarify_question(), GatewaySettings::default());
+    let event = dm("1", "ask");
+    let key = router.session_key(&event.source);
+    router.handle(event).await;
+    platform.sent_notify.notified().await;
+    router.handle(dm("1", "/stop")).await;
+    router.wait_idle().await;
+    assert!(platform.texts().contains(&STOP_REPLY.to_owned()));
+    assert!(
+        router
+            .clarify_registry()
+            .pending_for_session(&key)
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn reset_cancels_pending_clarify() {
+    let (_dir, router, platform, runner) =
+        clarify_harness(clarify_question(), GatewaySettings::default());
+    let event = dm("1", "ask");
+    let key = router.session_key(&event.source);
+    router.handle(event).await;
+    platform.sent_notify.notified().await;
+    router.handle(dm("1", "/new")).await;
+    router.wait_idle().await;
+    assert!(platform.texts().contains(&RESET_EXISTING_REPLY.to_owned()));
+    assert!(
+        router
+            .clarify_registry()
+            .pending_for_session(&key)
+            .is_empty()
+    );
+    assert_eq!(*runner.turns.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn steer_releases_pending_clarify_so_it_can_drain() {
+    let settings = GatewaySettings {
+        busy_input_mode: BusyMode::Steer,
+        ..GatewaySettings::default()
+    };
+    let (_dir, router, platform, runner) = clarify_harness(clarify_question(), settings);
+    let event = dm("1", "steer ask");
+    let key = router.session_key(&event.source);
+    router.handle(event).await;
+    platform.sent_notify.notified().await;
+    router.handle(dm("1", "/steer do it")).await;
+    router.wait_idle().await;
+    let texts = platform.texts();
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "steered:do it:clarify:cancelled:"),
+        "{texts:?}"
+    );
+    assert_eq!(*runner.turns.lock().unwrap(), 1);
+    assert!(
+        router
+            .clarify_registry()
+            .pending_for_session(&key)
+            .is_empty()
+    );
 }

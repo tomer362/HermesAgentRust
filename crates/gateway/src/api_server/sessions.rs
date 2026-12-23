@@ -1455,6 +1455,7 @@ pub(super) async fn chat_stream(
     let frame_for_task = frame.clone();
     let setup = super::StreamSetup {
         registry: Arc::clone(&state.approvals),
+        clarify: Arc::clone(&state.clarify),
         run_id: run_id.clone(),
         events: approval_tx,
     };
@@ -1582,7 +1583,12 @@ pub(super) async fn chat_stream(
                         }
                     }
                     Some(prompt) = approval_rx.recv() => {
-                        send("approval.request", prompt);
+                        let name = prompt
+                            .get("event")
+                            .and_then(Value::as_str)
+                            .unwrap_or("approval.request")
+                            .to_owned();
+                        send(&name, prompt);
                     }
                     result = &mut run, if outcome.is_none() => {
                         outcome = Some(result);

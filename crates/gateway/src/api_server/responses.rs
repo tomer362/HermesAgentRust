@@ -1076,6 +1076,7 @@ pub(super) async fn create(
         let (events, approval_events) = mpsc::unbounded_channel();
         let stream = StreamSetup {
             registry: Arc::clone(&state.approvals),
+            clarify: Arc::clone(&state.clarify),
             run_id: response_id.clone(),
             events,
         };
@@ -1871,7 +1872,12 @@ impl ResponseSse {
             };
             match step {
                 Step::Approval(payload) => {
-                    self.emit_frame("approval.request", payload);
+                    let name = payload
+                        .get("event")
+                        .and_then(Value::as_str)
+                        .unwrap_or("approval.request")
+                        .to_owned();
+                    self.emit_frame(&name, payload);
                 }
                 Step::Event(Some(TurnEvent::Text { delta })) if !delta.is_empty() => {
                     self.on_text(delta).await;
