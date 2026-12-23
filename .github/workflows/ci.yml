@@ -11,6 +11,8 @@ permissions:
 jobs:
   rust:
     strategy:
+      # One platform's failure must not cancel the others' results.
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
@@ -23,9 +25,10 @@ jobs:
             64) echo "GIT_DEFAULT_HASH=sha256" >> "$GITHUB_ENV" ;;
             *) echo "Unsupported Git object ID length" >&2; exit 1 ;;
           esac
+      # No explicit `ref`: checkout then fetches the event's exact commit. Passing a branch
+      # tests whatever its tip has become, and v4 mistakes a SHA-256 commit ID for a branch.
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref }}
           persist-credentials: false
       - name: Verify checkout revision
         shell: bash
