@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 use hermes_config::credentials::ProfileEnv;
 use hermes_config::document as doc;
 use hermes_tools::mcp::{
-    ListedTool, McpClient, ServerConfig, TokenStorage, parse_servers_with, sanitize_error,
+    ListedTool, McpClient, ServerConfig, TokenStorage, parse_servers_with_profile, sanitize_error,
 };
 use serde_json::{Value, json};
 
@@ -197,11 +197,12 @@ fn probe_config(
         serde_json::to_string(name).map_err(|error| error.to_string())?,
         serde_json::to_string(&rendered_entry).map_err(|error| error.to_string())?
     );
-    let mut parsed = parse_servers_with(
+    let mut parsed = parse_servers_with_profile(
+        Some(root),
         &source,
         &|key| env.resolve(key, |var| std::env::var(var).ok()),
         None,
-    );
+    )?;
     let mut config = parsed
         .remove(name)
         .ok_or_else(|| format!("MCP server '{name}' has an invalid config entry"))?;

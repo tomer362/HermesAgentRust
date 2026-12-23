@@ -68,7 +68,7 @@ fn save(root: &Path, store: &Value) -> Result<()> {
 }
 
 fn local_now(root: &Path) -> Result<(DateTime<FixedOffset>, Tz)> {
-    let config = ModelConfig::parse(&crate::profiles::read_config(root)?)
+    let config = ModelConfig::parse_for_profile(root, &crate::profiles::read_config(root)?)
         .context("read profile model settings")?;
     let zone = config
         .timezone
@@ -581,7 +581,7 @@ fn validate_mode(
 /// `_main_model_pin`, `jobs_model_pin.py:12`); `(None, None)` when no model is configured, in
 /// which case the job stays unpinned rather than failing.
 fn main_model_pin(root: &Path) -> Result<(Option<String>, Option<String>)> {
-    let config = ModelConfig::parse(&crate::profiles::read_config(root)?)
+    let config = ModelConfig::parse_for_profile(root, &crate::profiles::read_config(root)?)
         .context("read profile model settings")?;
     let model = clean(config.model.as_deref());
     Ok(match model {

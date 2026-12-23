@@ -343,6 +343,295 @@ pub fn secret_ref_for(env_name: &str, value: &Value) -> Value {
     Value::String(format!("${{{env_name}}}"))
 }
 
+// ---------------------------------------------------------------------------
+// Secret reference resolution (`${VAR}`, `${env:VAR}`, `${vault:NAME}`, `${secret:NAME}`)
+// ---------------------------------------------------------------------------
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use crate::credentials::{self, ProfileEnv};
+use crate::vault::{VaultError, VaultStore, register_secret_value};
+
+/// Failure resolving a vault-backed secret reference. Messages never include secret values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretError {
+    Vault(VaultError),
+    NoProfile,
+    InvalidReference(String),
+}
+
+impl fmt::Display for SecretError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Vault(error) => error.fmt(f),
+            Self::NoProfile => write!(
+                f,
+                "vault secret reference requires an active profile (run with a profile selected)"
+            ),
+            Self::InvalidReference(detail) => write!(f, "invalid secret reference: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for SecretError {}
+
+impl From<VaultError> for SecretError {
+    fn from(error: VaultError) -> Self {
+        Self::Vault(error)
+    }
+}
+
+/// Parse the body of one `${...}` reference.
+///
+/// * `env:NAME` and bare `NAME` are environment references (existing behavior).
+/// * `vault:NAME` and its `secret:NAME` alias are local profile-vault references.
+/// * any other lowercase `source:NAME` prefix is left to the external source machinery and is
+///   preserved verbatim, matching upstream.
+pub fn reference_source(inner: &str) -> Result<Option<ReferenceSource>, SecretError> {
+    let inner = inner.trim();
+    if inner.is_empty() {
+        return Ok(None);
+    }
+    if let Some(name) = inner.strip_prefix("env:") {
+        let name = name.trim();
+        return Ok((!name.is_empty()).then(|| ReferenceSource::Env(name.to_owned())));
+    }
+    for prefix in ["vault:", "secret:"] {
+        if let Some(name) = inner.strip_prefix(prefix) {
+            let name = name.trim();
+            if name.is_empty() {
+                return Err(SecretError::InvalidReference(
+                    "empty vault secret name".to_owned(),
+                ));
+            }
+            validate_vault_ref_name(name)?;
+            return Ok(Some(ReferenceSource::Vault(name.to_owned())));
+        }
+    }
+    if let Some((prefix, _)) = inner.split_once(':')
+        && !prefix.is_empty()
+        && prefix
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_lowercase())
+        && prefix
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '_' | '-'))
+    {
+        return Ok(None);
+    }
+    Ok(Some(ReferenceSource::Env(inner.to_owned())))
+}
+
+fn validate_vault_ref_name(name: &str) -> Result<(), SecretError> {
+    if name.len() > 256
+        || !name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '/'))
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.contains("//")
+        || name.contains("..")
+    {
+        return Err(SecretError::InvalidReference(
+            "invalid vault secret name (use letters, digits, '.', '_', '-' or '/')".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReferenceSource {
+    Env(String),
+    Vault(String),
+}
+
+/// Resolve `${VAR}` / `${env:VAR}` and `${vault:NAME}` / `${secret:NAME}` references.
+///
+/// Environment references keep the existing behavior: unresolved placeholders stay verbatim.
+/// Vault references fail closed on a locked vault, missing key, decryption failure or absent
+/// secret, and resolved values are registered for exact-value redaction.
+#[derive(Clone)]
+pub struct SecretResolver {
+    root: Option<PathBuf>,
+    env: Option<ProfileEnv>,
+}
+
+impl SecretResolver {
+    pub fn for_profile(root: &Path) -> Self {
+        Self {
+            root: Some(root.to_path_buf()),
+            env: Some(ProfileEnv::load(root)),
+        }
+    }
+
+    pub fn from_active() -> Self {
+        match credentials::active_root() {
+            Some(root) => Self::for_profile(&root),
+            None => Self {
+                root: None,
+                env: None,
+            },
+        }
+    }
+
+    pub fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
+
+    fn env_lookup(&self, name: &str) -> Option<String> {
+        match &self.env {
+            Some(env) => env.resolve(name, |var| std::env::var(var).ok()),
+            None => credentials::get(name),
+        }
+    }
+
+    fn vault_lookup(&self, name: &str) -> Result<String, SecretError> {
+        let root = self
+            .root
+            .clone()
+            .or_else(credentials::active_root)
+            .ok_or(SecretError::NoProfile)?;
+        let store = VaultStore::new(&root);
+        let value = store.require(name)?;
+        register_secret_value(&value);
+        Ok(value)
+    }
+
+    /// Resolve all secret references in `text`.
+    pub fn resolve_text(&self, text: &str) -> Result<String, SecretError> {
+        if !text.contains("${") {
+            return Ok(text.to_owned());
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(start) = rest.find("${") {
+            out.push_str(&rest[..start]);
+            let after = &rest[start + 2..];
+            let Some(end) = after.find('}') else {
+                out.push_str(&rest[start..]);
+                return Ok(out);
+            };
+            let raw = &rest[start..start + 2 + end + 1];
+            let inner = after[..end].trim();
+            match reference_source(inner)? {
+                None => out.push_str(raw),
+                Some(ReferenceSource::Env(name)) => {
+                    match self.env_lookup(&name).filter(|value| !value.is_empty()) {
+                        Some(value) => out.push_str(&value),
+                        None => out.push_str(raw),
+                    }
+                }
+                Some(ReferenceSource::Vault(name)) => {
+                    let value = self.vault_lookup(&name)?;
+                    out.push_str(&value);
+                }
+            }
+            rest = &after[end + 1..];
+        }
+        out.push_str(rest);
+        Ok(out)
+    }
+
+    /// Resolve vault selections in `text`, leaving env and external placeholders verbatim.
+    pub fn resolve_vault_text(&self, text: &str) -> Result<String, SecretError> {
+        if !text.contains("${") {
+            return Ok(text.to_owned());
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(start) = rest.find("${") {
+            out.push_str(&rest[..start]);
+            let after = &rest[start + 2..];
+            let Some(end) = after.find('}') else {
+                out.push_str(&rest[start..]);
+                return Ok(out);
+            };
+            let raw = &rest[start..start + 2 + end + 1];
+            let inner = after[..end].trim();
+            match reference_source(inner)? {
+                Some(ReferenceSource::Vault(name)) => {
+                    out.push_str(&self.vault_lookup(&name)?);
+                }
+                _ => out.push_str(raw),
+            }
+            rest = &after[end + 1..];
+        }
+        out.push_str(rest);
+        Ok(out)
+    }
+
+    /// Recursively resolve secret references in every string leaf of `value` (object keys are
+    /// untouched), failing closed on the first vault error.
+    pub fn resolve_value(&self, value: &mut serde_json::Value) -> Result<(), SecretError> {
+        match value {
+            serde_json::Value::String(text) => {
+                *text = self.resolve_text(text)?;
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    self.resolve_value(item)?;
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for item in map.values_mut() {
+                    self.resolve_value(item)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Resolve one optional value (None stays None).
+    pub fn resolve_optional(&self, value: &mut Option<String>) -> Result<(), SecretError> {
+        if let Some(text) = value {
+            *text = self.resolve_text(text)?;
+        }
+        Ok(())
+    }
+}
+
+/// Resolve all secret references in a JSON value using the profile root (or the active profile
+/// when `root` is `None`).
+pub fn resolve_value_for_profile(
+    root: Option<&Path>,
+    value: &mut serde_json::Value,
+) -> Result<(), SecretError> {
+    match root {
+        Some(root) => SecretResolver::for_profile(root).resolve_value(value),
+        None => SecretResolver::from_active().resolve_value(value),
+    }
+}
+
+/// Resolve references in a single string.
+pub fn resolve_text_for_profile(root: Option<&Path>, text: &str) -> Result<String, SecretError> {
+    match root {
+        Some(root) => SecretResolver::for_profile(root).resolve_text(text),
+        None => SecretResolver::from_active().resolve_text(text),
+    }
+}
+
+/// Check every embedded vault reference in a JSON document, returning safe diagnostics without
+/// aborting at the first failure. Used by `config check` / `doctor`.
+pub fn check_vault_references(
+    root: Option<&Path>,
+    value: &serde_json::Value,
+) -> Vec<(String, String, String)> {
+    let resolver = match root {
+        Some(root) => SecretResolver::for_profile(root),
+        None => SecretResolver::from_active(),
+    };
+    let mut diagnostics = Vec::new();
+    for (path, raw) in crate::vault::embedded_vault_references(value) {
+        if let Err(error) = resolver.resolve_text(&raw) {
+            diagnostics.push((path, raw, error.to_string()));
+        }
+    }
+    diagnostics
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,6 +706,113 @@ mod tests {
             config_path_api_key_env(&parts, &raw),
             Some("HERMES_MODEL_API_KEY".to_owned())
         );
+    }
+
+    #[test]
+    fn secret_reference_syntax_classifies_sources() {
+        assert_eq!(
+            reference_source("env:FOO").unwrap(),
+            Some(ReferenceSource::Env("FOO".to_owned()))
+        );
+        assert_eq!(
+            reference_source("FOO").unwrap(),
+            Some(ReferenceSource::Env("FOO".to_owned()))
+        );
+        assert_eq!(
+            reference_source("vault:api/key").unwrap(),
+            Some(ReferenceSource::Vault("api/key".to_owned()))
+        );
+        assert_eq!(
+            reference_source("secret:api-key").unwrap(),
+            Some(ReferenceSource::Vault("api-key".to_owned()))
+        );
+        assert_eq!(reference_source("bitwarden:ITEM").unwrap(), None);
+        assert!(matches!(
+            reference_source("vault:"),
+            Err(SecretError::InvalidReference(_))
+        ));
+        assert!(matches!(
+            reference_source("vault:bad name"),
+            Err(SecretError::InvalidReference(_))
+        ));
+    }
+
+    #[test]
+    fn vault_refs_resolve_fail_closed_and_env_placeholders_stay_verbatim() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path();
+        std::fs::write(profile.join(".env"), "BASE=from-file\n").unwrap();
+        crate::vault::VaultStore::new(profile)
+            .set("provider/api_key", "vault-secret-value-1")
+            .unwrap();
+        let resolver = SecretResolver::for_profile(profile);
+        assert_eq!(
+            resolver
+                .resolve_text("Bearer ${vault:provider/api_key} / ${env:MISSING} / ${BASE}")
+                .unwrap(),
+            "Bearer vault-secret-value-1 / ${env:MISSING} / from-file"
+        );
+        assert_eq!(
+            resolver.resolve_text("${secret:provider/api_key}").unwrap(),
+            "vault-secret-value-1"
+        );
+        let missing = resolver.resolve_text("${vault:absent}").unwrap_err();
+        assert!(missing.to_string().contains("missing"));
+        assert!(!missing.to_string().contains("vault-secret-value-1"));
+
+        crate::vault::VaultStore::new(profile).lock().unwrap();
+        let locked = resolver
+            .resolve_text("${vault:provider/api_key}")
+            .unwrap_err();
+        assert!(matches!(locked, SecretError::Vault(VaultError::Locked)));
+        assert!(locked.to_string().contains("locked"));
+        crate::vault::VaultStore::new(profile).unlock().unwrap();
+
+        let mut value = json!({
+            "model": {"api_key": "${vault:provider/api_key}"},
+            "headers": {"Authorization": "Bearer ${env:BASE}"},
+            "untouched": 3,
+        });
+        resolve_value_for_profile(Some(profile), &mut value).unwrap();
+        assert_eq!(value["model"]["api_key"], "vault-secret-value-1");
+        assert_eq!(value["headers"]["Authorization"], "Bearer from-file");
+        assert_eq!(value["untouched"], 3);
+
+        let diagnostics = check_vault_references(
+            Some(profile),
+            &json!({"a": "${vault:absent}", "b": "${vault:provider/api_key}"}),
+        );
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].0, "a");
+        assert!(!diagnostics[0].2.contains("vault-secret-value-1"));
+    }
+
+    #[test]
+    fn model_provider_mcp_and_config_fields_resolve_secret_refs() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path();
+        let store = crate::vault::VaultStore::new(profile);
+        store.set("model_key", "model-secret-value").unwrap();
+        store.set("mcp_token", "mcp-secret-value").unwrap();
+        let raw = "model:\n  default: test-model\n  provider: custom\n  base_url: https://example.invalid/v1\n  api_key: ${vault:model_key}\ncustom_providers:\n  - name: box\n    base_url: https://box.invalid/v1\n    api_key: ${vault:model_key}\nmcp_servers:\n  demo:\n    command: npx\n    env:\n      TOKEN: ${vault:mcp_token}\n";
+        let merged = crate::document::merged_config_for_profile(profile, raw).unwrap();
+        assert_eq!(merged["model"]["api_key"], "model-secret-value");
+        assert_eq!(
+            merged["mcp_servers"]["demo"]["env"]["TOKEN"],
+            "mcp-secret-value"
+        );
+        let model = crate::model::ModelConfig::parse_for_profile(profile, raw).unwrap();
+        assert_eq!(model.native.api_key.as_deref(), Some("model-secret-value"));
+        assert_eq!(
+            model.custom_providers.entries[0].api_key.as_deref(),
+            Some("model-secret-value")
+        );
+        // Tampered/missing vault fails closed on all config surfaces.
+        store.remove("model_key").unwrap();
+        let error = crate::document::merged_config_for_profile(profile, raw).unwrap_err();
+        assert!(error.to_string().contains("missing"));
+        assert!(!error.to_string().contains("model-secret-value"));
+        assert!(crate::model::ModelConfig::parse_for_profile(profile, raw).is_err());
     }
 
     #[test]

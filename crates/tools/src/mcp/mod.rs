@@ -28,7 +28,7 @@ pub use client::{
 pub use config::{
     DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_TOOL_TIMEOUT_SECS, LifecycleConfig, OAuthConfig,
     ServerConfig, ToolFilter, TrustTier, load_servers, parse_servers, parse_servers_with,
-    render_text,
+    parse_servers_with_profile, render_text, try_load_servers,
 };
 pub use content::{CallToolResult, sanitize_error, tool_error_json};
 pub use oauth::{

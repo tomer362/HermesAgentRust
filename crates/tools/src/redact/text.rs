@@ -3,19 +3,21 @@
 //! tokens, ENV / JSON / CLI-flag assignments with upstream's keyword and opaque-value gates,
 //! bearer headers, database and URL userinfo passwords.
 //!
-//! Ported passes: private-key blocks, vendor prefixes, ENV / JSON / CLI-flag assignments,
+//! Bounded slice ported: private-key blocks, vendor prefixes, ENV / JSON / CLI-flag assignments,
 //! Authorization / secret-header / cookie headers, Telegram, Zhipu and Discord tokens, database
 //! URL, DB query-password, webhook and bare-token URL credentials, userinfo passwords,
-//! keyword/value connection strings (ADO.NET / ODBC / libpq), JWTs and the force-only
-//! `NAME=user:pass` and `//user:pass@host` shapes.
+//! keyword/value connection strings (ADO.NET / ODBC / libpq), JWTs, the force-only
+//! `NAME=user:pass` and `//user:pass@host` shapes, and the exact-value redaction registry for
+//! vault/secret-source values resolved in this process (`hermes_config::vault`).
 //!
-//! Not ported (no caller needs them for command-text display): the vault and secret-source
-//! registries, the YAML / spaced-config / dotted-config / Python-repr / credential-store /
-//! labelled-field / cookie-assignment assignment passes, PGP / PuTTY / base64-PEM key formats,
-//! control-character-split token masking, the Webapp sign-in link and Signal phone passes, the
-//! `redact_url_credentials` strict URL pass and form-body pass, `file_read` / `code_file` /
-//! `secret_file` modes, Telegram's escape-spelling boundaries, Azure `AccountKey` keys, and the
-//! `$(secret-reader ...)` / Helm-template reference forms in `is_reference_value`.
+//! Not ported (no caller needs them for command-text display): the YAML / spaced-config /
+//! dotted-config / Python-repr / credential-store / labelled-field / cookie-assignment
+//! assignment passes, PGP / PuTTY / base64-PEM key formats, control-character-split token
+//! masking, the Webapp sign-in link and Signal phone passes, the `redact_url_credentials` strict
+//! URL pass and form-body pass, `file_read` / `code_file` / `secret_file` modes, Telegram's
+//! escape-spelling boundaries, Azure `AccountKey` keys, and the `$(secret-reader ...)` /
+//! Helm-template reference forms in `is_reference_value`. The exact-value registry is
+//! process-scoped rather than per-profile-keyed and does not split PEM fragments per line.
 
 use std::sync::LazyLock;
 
@@ -1932,7 +1934,11 @@ fn redact_impl(
         text = redact_zhipu(&text, masker);
         text = redact_discord(&text, masker);
     }
-    text
+    // Exact-value scrub of secrets resolved from the profile vault (and other registered
+    // secret-source values), mirroring upstream `redact_registered_vault_values` /
+    // `redact_secret_source_values`. Runs last so arbitrary opaque values are caught even when
+    // no shape pattern matches.
+    hermes_config::vault::redact_registered_values(&text)
 }
 
 #[cfg(test)]
@@ -2341,5 +2347,18 @@ mod tests {
             project,
             "a project config is source, not a secret-bearing file"
         );
+    }
+
+    #[test]
+    fn masks_registered_vault_values_exactly() {
+        let secret = "vault-opaque-value-9f8e7d6c5b4a";
+        hermes_config::vault::register_secret_value_for("redact-test-scope", secret);
+        // register under active/default scope via direct global scope too
+        hermes_config::vault::register_secret_value(secret);
+        let out = redact(&format!("tool output echoed {secret} raw"), true);
+        assert!(!out.contains(secret), "{out}");
+        assert!(out.contains("«redacted-vault-secret»"), "{out}");
+        assert_eq!(redact("ordinary output", true), "ordinary output");
+        hermes_config::vault::clear_all_secret_values();
     }
 }

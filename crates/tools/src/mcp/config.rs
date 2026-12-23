@@ -224,18 +224,33 @@ pub fn parse_servers(source: &str) -> BTreeMap<String, ServerConfig> {
 
 /// Load `mcp_servers` from a profile's `config.yaml`, resolving references through the
 /// profile `.env` (with process-environment fallback) without mutating the environment.
+/// Vault-reference failures are reported and the affected config is omitted (fail closed);
+/// use [`try_load_servers`] for an explicit error.
 pub fn load_servers(profile: &Path) -> BTreeMap<String, ServerConfig> {
+    match try_load_servers(profile) {
+        Ok(servers) => servers,
+        Err(error) => {
+            eprintln!("Warning: mcp_servers: {error}");
+            BTreeMap::new()
+        }
+    }
+}
+
+/// Fail-closed `load_servers`: returns the safe error when a `${vault:NAME}` / `${secret:NAME}`
+/// reference is missing, locked or undecryptable.
+pub fn try_load_servers(profile: &Path) -> Result<BTreeMap<String, ServerConfig>, String> {
     let source = profile_config::read_config(profile).unwrap_or_default();
     let profile_env = ProfileEnv::load(profile);
-    let mut servers = parse_servers_with(
+    let mut servers = parse_servers_with_profile(
+        Some(profile),
         &source,
         &|name| profile_env.resolve(name, |var| std::env::var(var).ok()),
         None,
-    );
+    )?;
     for server in servers.values_mut() {
         server.hermes_home = Some(profile.to_path_buf());
     }
-    servers
+    Ok(servers)
 }
 
 /// Parse `mcp_servers` with an explicit environment resolver and optional workspace folder.
@@ -244,9 +259,31 @@ pub fn parse_servers_with(
     env: &dyn Fn(&str) -> Option<String>,
     workspace_folder: Option<&Path>,
 ) -> BTreeMap<String, ServerConfig> {
-    let Ok(config) = Config::parse(source) else {
-        return BTreeMap::new();
+    match parse_servers_with_profile(None, source, env, workspace_folder) {
+        Ok(servers) => servers,
+        Err(error) => {
+            eprintln!("Warning: mcp_servers: {error}");
+            BTreeMap::new()
+        }
+    }
+}
+
+/// Fail-closed MCP config parser: resolves `${vault:NAME}` / `${secret:NAME}` in every string
+/// field from `profile` (or the active profile when `None`), then parses env/context placeholders.
+pub fn parse_servers_with_profile(
+    profile: Option<&Path>,
+    source: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+    workspace_folder: Option<&Path>,
+) -> Result<BTreeMap<String, ServerConfig>, String> {
+    let Ok(mut config) = Config::parse(source) else {
+        return Ok(BTreeMap::new());
     };
+    let resolver = match profile {
+        Some(profile) => hermes_config::secret_refs::SecretResolver::for_profile(profile),
+        None => hermes_config::secret_refs::SecretResolver::from_active(),
+    };
+    resolve_vault_refs(&mut config.mcp_servers, &resolver).map_err(|error| error.to_string())?;
     let workspace = workspace_folder
         .map(Path::to_path_buf)
         .or_else(|| std::env::current_dir().ok())
@@ -257,7 +294,7 @@ pub fn parse_servers_with(
         .and_then(|mcp| mcp.get("tool_call"))
         .and_then(numeric_positive);
     let Some(entries) = config.mcp_servers.as_map() else {
-        return BTreeMap::new();
+        return Ok(BTreeMap::new());
     };
     let mut servers = BTreeMap::new();
     for (name, value) in entries {
@@ -265,7 +302,30 @@ pub fn parse_servers_with(
             servers.insert(name.clone(), server);
         }
     }
-    servers
+    Ok(servers)
+}
+
+fn resolve_vault_refs(
+    value: &mut SchemaValue,
+    resolver: &hermes_config::secret_refs::SecretResolver,
+) -> Result<(), hermes_config::secret_refs::SecretError> {
+    match value {
+        SchemaValue::Str(text) => {
+            *text = resolver.resolve_vault_text(text)?;
+        }
+        SchemaValue::Seq(items) => {
+            for item in items {
+                resolve_vault_refs(item, resolver)?;
+            }
+        }
+        SchemaValue::Map(map) => {
+            for item in map.values_mut() {
+                resolve_vault_refs(item, resolver)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn parse_server(

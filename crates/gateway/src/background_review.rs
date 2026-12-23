@@ -812,7 +812,7 @@ impl Reviewer {
     fn config(&self) -> ReviewConfig {
         profiles::read_config(&self.setup.root)
             .ok()
-            .and_then(|source| ReviewConfig::parse(&source).ok())
+            .and_then(|source| ReviewConfig::parse_for_profile(&self.setup.root, &source).ok())
             .unwrap_or_default()
     }
 

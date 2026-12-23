@@ -94,8 +94,8 @@ fn has_account_usage(provider: &str) -> bool {
 
 /// Fetch and print the account view. Returns the process exit code (0 success, 1 unavailable).
 pub async fn run(root: &Path, requested: Option<&str>, json_output: bool) -> Result<i32> {
-    let config =
-        ModelConfig::parse(&profiles::read_config(root)?).context("read profile model settings")?;
+    let config = ModelConfig::parse_for_profile(root, &profiles::read_config(root)?)
+        .context("read profile model settings")?;
     let provider = resolve_requested_provider(requested, &config);
     let fetched = match provider.as_str() {
         "openai-codex" => fetch_codex(root).await,

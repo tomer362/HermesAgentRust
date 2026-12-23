@@ -1651,9 +1651,11 @@ async fn model_options(State(state): State<GatewayState>, uri: Uri) -> Json<Valu
     let include_unconfigured = query_bool(query, "include_unconfigured", false);
     let explicit_only = query_bool(query, "explicit_only", false);
     let raw = read_config(&state.profile_root).unwrap_or_default();
-    let config = document::merged_config(&raw).unwrap_or_else(|_| json!({}));
+    let config = document::merged_config_for_profile(&state.profile_root, &raw)
+        .unwrap_or_else(|_| json!({}));
     let (current_model, current_provider, current_base_url, _) = model_fields(&config);
-    let model_config = ModelConfig::parse(&raw).unwrap_or_default();
+    let model_config =
+        ModelConfig::parse_for_profile(&state.profile_root, &raw).unwrap_or_default();
     let mut rows: Vec<Value> = Vec::new();
     let effective_provider = if !current_provider.is_empty() {
         current_provider.clone()

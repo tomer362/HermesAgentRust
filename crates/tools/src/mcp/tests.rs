@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 use super::client::{InitializeResult, ListedTool};
 use super::config::{
     DEFAULT_TOOL_TIMEOUT_SECS, ToolFilter, boolish, hidden_whitespace_paths, parse_servers_with,
+    parse_servers_with_profile,
 };
 use super::content::{CallToolResult, sanitize_error, tool_error_json, truncate_head_tail};
 use super::schema::{
@@ -863,4 +864,32 @@ fn listed_tool_parses_wire_fields_and_read_only_hint() {
     assert!(tool.read_only_hint);
     assert!(ListedTool::from_json(&json!({"description": "missing name"})).is_none());
     let _ = listed("ignored", None);
+}
+
+#[test]
+fn vault_references_resolve_fail_closed_in_mcp_fields() {
+    let profile = tempfile::tempdir().unwrap();
+    let store = hermes_config::vault::VaultStore::new(profile.path());
+    store.set("mcp_token", "mcp-vault-secret-value").unwrap();
+    let source = "mcp_servers:\n  demo:\n    command: npx\n    args: [\"-y\", \"${vault:mcp_token}\"]\n    env:\n      TOKEN: Bearer ${vault:mcp_token}\n";
+    let servers =
+        parse_servers_with_profile(Some(profile.path()), source, &|_| None, None).unwrap();
+    assert_eq!(servers["demo"].args[1], "mcp-vault-secret-value");
+    assert_eq!(
+        servers["demo"].env["TOKEN"],
+        "Bearer mcp-vault-secret-value"
+    );
+
+    store.lock().unwrap();
+    let locked =
+        parse_servers_with_profile(Some(profile.path()), source, &|_| None, None).unwrap_err();
+    assert!(locked.contains("locked"), "{locked}");
+    assert!(!locked.contains("mcp-vault-secret-value"), "{locked}");
+    store.unlock().unwrap();
+
+    store.remove("mcp_token").unwrap();
+    let missing =
+        parse_servers_with_profile(Some(profile.path()), source, &|_| None, None).unwrap_err();
+    assert!(missing.contains("missing"), "{missing}");
+    assert!(!missing.contains("mcp-vault-secret-value"), "{missing}");
 }

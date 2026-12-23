@@ -118,6 +118,21 @@ fn float_setting(node: &Yaml<'_>) -> Option<f64> {
 }
 
 impl DelegationConfig {
+    /// Parse `delegation` and resolve secret references in the route fields, failing closed.
+    pub fn parse_for_profile(root: &std::path::Path, document: &str) -> io::Result<Self> {
+        let mut config = Self::parse(document)?;
+        let resolver = crate::secret_refs::SecretResolver::for_profile(root);
+        let mut fail = |error: crate::secret_refs::SecretError| io::Error::other(error);
+        for slot in [
+            &mut config.route.provider,
+            &mut config.route.base_url,
+            &mut config.route.api_key,
+        ] {
+            resolver.resolve_optional(slot).map_err(&mut fail)?;
+        }
+        Ok(config)
+    }
+
     /// Parse the `delegation` section. Missing values and malformed scalars fall back
     /// to upstream's defaults instead of failing the whole profile.
     pub fn parse(document: &str) -> io::Result<Self> {

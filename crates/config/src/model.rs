@@ -389,6 +389,84 @@ impl ModelConfig {
     pub fn reasoning_for_model(&self, model: &str) -> Option<ReasoningConfig> {
         resolve_model_override(model, &self.reasoning_overrides).or_else(|| self.reasoning.clone())
     }
+
+    /// Parse `config.yaml` and resolve secret references in every model/provider field
+    /// (`${VAR}`, `${env:VAR}`, `${vault:NAME}`, `${secret:NAME}`), failing closed on vault
+    /// errors.
+    pub fn parse_for_profile(root: &std::path::Path, source: &str) -> io::Result<Self> {
+        let mut config = Self::parse(source)?;
+        config
+            .resolve_secret_refs_for_profile(root)
+            .map_err(io::Error::other)?;
+        Ok(config)
+    }
+
+    /// Resolve secret references in model/provider fields in place.
+    pub fn resolve_secret_refs_for_profile(
+        &mut self,
+        root: &std::path::Path,
+    ) -> Result<(), String> {
+        let resolver = crate::secret_refs::SecretResolver::for_profile(root);
+        let resolve_opt = |slot: &mut Option<String>| -> Result<(), String> {
+            resolver
+                .resolve_optional(slot)
+                .map_err(|error| error.to_string())
+        };
+        resolve_opt(&mut self.model)?;
+        resolve_opt(&mut self.base_url)?;
+        resolve_opt(&mut self.provider)?;
+        resolve_opt(&mut self.api_mode)?;
+        resolve_opt(&mut self.timezone)?;
+        for (_, value) in &mut self.default_headers {
+            *value = resolver
+                .resolve_text(value)
+                .map_err(|error| error.to_string())?;
+        }
+        for entry in &mut self.custom_providers.entries {
+            entry.base_url = resolver
+                .resolve_text(&entry.base_url)
+                .map_err(|error| error.to_string())?;
+            resolve_opt(&mut entry.api_key)?;
+            resolve_opt(&mut entry.key_env)?;
+            resolve_opt(&mut entry.api_mode)?;
+            resolve_opt(&mut entry.model)?;
+            resolve_opt(&mut entry.key_cmd)?;
+            resolve_opt(&mut entry.session_affinity_header)?;
+            resolve_opt(&mut entry.ssl_ca_cert)?;
+            for (_, value) in &mut entry.extra_headers {
+                *value = resolver
+                    .resolve_text(value)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        for slot in [
+            &mut self.native.region,
+            &mut self.native.deployment,
+            &mut self.native.api_version,
+            &mut self.native.auth_mode,
+            &mut self.native.credentials,
+            &mut self.native.profile,
+            &mut self.native.api_key,
+            &mut self.native.key_env,
+            &mut self.native.project_id,
+            &mut self.native.guardrail_identifier,
+            &mut self.native.guardrail_version,
+            &mut self.native.guardrail_stream_processing_mode,
+            &mut self.native.guardrail_trace,
+        ] {
+            resolve_opt(slot)?;
+        }
+        if let Some(route) = self.compression.auxiliary.as_mut() {
+            resolve_opt(&mut route.provider)?;
+            resolve_opt(&mut route.model)?;
+            resolve_opt(&mut route.base_url)?;
+            resolve_opt(&mut route.api_key)?;
+            resolve_opt(&mut route.key_env)?;
+            resolve_opt(&mut route.api_mode)?;
+        }
+        resolve_opt(&mut self.compression.summary_model)?;
+        Ok(())
+    }
 }
 
 fn resolve_model_override(
