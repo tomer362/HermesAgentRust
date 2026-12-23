@@ -1,25 +1,25 @@
 id	kind	upstream_source	status	port_ref	notes
 gateway-platform:api_server	gateway_platform	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs; crates/gateway/src/api_server/platform.rs	OpenAI-compatible API server plus sessions/jobs/capabilities/rooms/responses/dashboard surfaces; Platform trait impl refuses outbound send; hosted room driver, full PTY/websocket dashboard and some run authority remain open
 gateway-platform:msgraph_webhook	gateway_platform	gateway/platforms/msgraph_webhook.py	none		
-gateway-platform:webhook	gateway_platform	gateway/platforms/webhook.py	none		
+gateway-platform:webhook	gateway_platform	gateway/platforms/webhook.py	partial	crates/gateway/src/webhook.rs	reachable from: `hermes gateway` when the platform is enabled (registered in registry.rs); tested against fakes only; gaps in WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
 platform:a2a	platform_plugin	plugins/platforms/a2a	none		
 platform:bluebubbles	platform_plugin	plugins/platforms/bluebubbles	none		
 platform:buzz	platform_plugin	plugins/platforms/buzz	none		
 platform:discord	platform_plugin	plugins/platforms/discord	partial	crates/gateway/src/discord.rs; crates/gateway/src/discord/interactions.rs; crates/gateway/src/media.rs	Gateway v10 WebSocket/REST text core plus media upload/download cache, edits/streaming drafts, reactions/processing lifecycle, components/slash envelopes, thread mention gating; gaps: auto-threading/history backfill/forum/voice/allow_bots/command registry/proxies/liveness/recovery ledger in PLATFORM_EXTENSIONS_GAPS.md
-platform:email	platform_plugin	plugins/platforms/email	none		
+platform:email	platform_plugin	plugins/platforms/email	partial	crates/gateway/src/email.rs	reachable from: `hermes gateway` when the platform is enabled (registered in registry.rs); tested against fakes only; gaps in WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
 platform:google_chat	platform_plugin	plugins/platforms/google_chat	none		
 platform:irc	platform_plugin	plugins/platforms/irc	none		
 platform:line	platform_plugin	plugins/platforms/line	none		
-platform:matrix	platform_plugin	plugins/platforms/matrix	none		
-platform:mattermost	platform_plugin	plugins/platforms/mattermost	none		
+platform:matrix	platform_plugin	plugins/platforms/matrix	partial	crates/gateway/src/matrix.rs	reachable from: `hermes gateway` when the platform is enabled (registered in registry.rs); tested against fakes only; gaps in PLATFORM_MESSAGING_PARITY_NOTES.md
+platform:mattermost	platform_plugin	plugins/platforms/mattermost	partial	crates/gateway/src/mattermost.rs	reachable from: `hermes gateway` when the platform is enabled (registered in registry.rs); tested against fakes only; gaps in PLATFORM_MESSAGING_PARITY_NOTES.md
 platform:ntfy	platform_plugin	plugins/platforms/ntfy	none		
 platform:photon	platform_plugin	plugins/platforms/photon	none		
 platform:raft	platform_plugin	plugins/platforms/raft	none		
-platform:signal	platform_plugin	plugins/platforms/signal	none		
+platform:signal	platform_plugin	plugins/platforms/signal	partial	crates/gateway/src/signal.rs	reachable from: `hermes gateway` when the platform is enabled (registered in registry.rs); tested against fakes only; gaps in PLATFORM_MESSAGING_PARITY_NOTES.md
 platform:simplex	platform_plugin	plugins/platforms/simplex	none		
 platform:slack	platform_plugin	plugins/platforms/slack	partial	crates/gateway/src/slack.rs; crates/gateway/src/slack/block_kit.rs; crates/gateway/src/slack/interactions.rs; crates/gateway/src/media.rs	Socket Mode text core plus Block Kit renderer/sanitizer, approval/clarify/slash cards, streaming drafts, reactions, inbound/outbound media, forwarded messages and reaction triggers; gaps: model picker/vault actions, thread hydration, multi-workspace, proxies, app-token lock in PLATFORM_EXTENSIONS_GAPS.md
-platform:sms	platform_plugin	plugins/platforms/sms	none		
-platform:teams	platform_plugin	plugins/platforms/teams	none		
+platform:sms	platform_plugin	plugins/platforms/sms	partial	crates/gateway/src/sms.rs	reachable from: `hermes gateway` when the platform is enabled (registered in registry.rs); tested against fakes only; gaps in WEBHOOK_EMAIL_SMS_PARITY_NOTES.md
+platform:teams	platform_plugin	plugins/platforms/teams	partial	crates/gateway/src/teams.rs	reachable from: `hermes gateway` when the platform is enabled (registered in registry.rs); tested against fakes only; gaps in PLATFORM_MESSAGING_PARITY_NOTES.md
 platform:telegram	platform_plugin	plugins/platforms/telegram	partial	crates/gateway/src/telegram.rs; crates/gateway/src/router.rs	getUpdates polling, text/caption messages, plain-text sendMessage (4096 UTF-16 chunks, reply and topic), typing, allowlists and pairing; no MarkdownV2/rich formatting, media, edits/streaming, keyboards, require_mention, webhooks or proxies
 platform:whatsapp	platform_plugin	plugins/platforms/whatsapp	none		
-platform:whatsapp_cloud	platform_plugin	plugins/platforms/whatsapp_cloud	none		
+platform:whatsapp_cloud	platform_plugin	plugins/platforms/whatsapp_cloud	partial	crates/gateway/src/whatsapp_cloud.rs	reachable from: `hermes gateway` when the platform is enabled (registered in registry.rs); tested against fakes only; gaps in PLATFORM_MESSAGING_PARITY_NOTES.md

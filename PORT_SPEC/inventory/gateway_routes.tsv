@@ -173,7 +173,7 @@ route:GET /assets/{filename}.css	http_route	hermes_cli/web_server_dashboard.py	p
 route:GET /dashboard-plugins/@{profile}/{plugin_name}/{file_path:path}	http_route	hermes_cli/web_routers/dashboard_ui.py	none		
 route:GET /dashboard-plugins/{plugin_name}/{file_path:path}	http_route	hermes_cli/web_routers/dashboard_ui.py	none		
 route:GET /health	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs	shared gateway health endpoint; gateway tests
-route:GET /health/detailed	http_route	gateway/platforms/api_server.py	none		
+route:GET /health/detailed	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs	reachable from: `hermes gateway`
 route:GET /v1/capabilities	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs	auth-required machine-readable endpoint/auth/runtime capability descriptor; surface_tests::capabilities_requires_auth_and_advertises_surface
 route:GET /v1/health	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs	aliases /health; gateway tests
 route:GET /v1/models	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs	authenticated profile model listing; gateway_cli_serves_health_and_authenticated_profile_models_then_shuts_down; live catalog/probes open
@@ -181,8 +181,8 @@ route:GET /v1/responses/{response_id}	http_route	gateway/platforms/api_server.py
 route:GET /v1/room-members/capabilities	http_route	gateway/platforms/api_server_room_grants.py	partial	crates/gateway/src/api_server/rooms.rs; crates/sqlite/src/hosted_rooms.rs	grant-authenticated capability probe with expiry/revocation/authority checks; tests room_grants_* and room_dispatch_*
 route:GET /v1/runs/{run_id}	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/runs.rs; crates/sqlite/src/run_idempotency.rs	durable run status with room/owner authorization and retention/ack horizons; tests gateway_runs.rs and surface_tests::room_dispatch_*
 route:GET /v1/runs/{run_id}/events	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/runs.rs; crates/sqlite/src/run_idempotency.rs	streamed run events with replay from the durable run event log; tests durable_run_events_replay_after_a_restart
-route:GET /v1/skills	http_route	gateway/platforms/api_server.py	none		
-route:GET /v1/toolsets	http_route	gateway/platforms/api_server.py	none		
+route:GET /v1/skills	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs	reachable from: `hermes gateway`
+route:GET /v1/toolsets	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/mod.rs	reachable from: `hermes gateway`
 route:GET /webapp/launch	http_route	hermes_cli/web_routers/webapp.py	none		
 route:GET /webapp/window	http_route	hermes_cli/web_routers/webapp.py	none		
 route:GET /{full_path:path}	http_route	hermes_cli/web_server_dashboard.py	none		
@@ -343,7 +343,7 @@ route:POST /v1/runs/{run_id}/resolve-unknown	http_route	gateway/platforms/api_se
 route:POST /v1/runs/{run_id}/steer	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/runs.rs	queues steer text delivered after the next tool batch or on terminal event; refusal shapes tested in gateway_runs.rs
 route:POST /v1/runs/{run_id}/stop	http_route	gateway/platforms/api_server.py	partial	crates/gateway/src/api_server/runs.rs	cancels a run with owned/room stop authorization; tests gateway_runs.rs
 route:POST /webapp/window-session	http_route	hermes_cli/web_routers/webapp.py	none		
-route:POST /webhooks/{route_name}	http_route	gateway/platforms/webhook.py	none		
+route:POST /webhooks/{route_name}	http_route	gateway/platforms/webhook.py	partial	crates/gateway/src/webhook.rs	reachable from: `hermes gateway`
 route:PUT /api/config	http_route	hermes_cli/web_routers/config_env.py	none		
 route:PUT /api/config/raw	http_route	hermes_cli/web_routers/analytics.py	none		
 route:PUT /api/cron/jobs/{job_id}	http_route	hermes_cli/web_routers/cron.py	none		
@@ -378,10 +378,10 @@ route:PUT /api/tools/toolsets/{name}/provider	http_route	hermes_cli/web_routers/
 route:PUT /api/webhooks/{name}/enabled	http_route	hermes_cli/web_routers/ops.py	none		
 route:WEBSOCKET /api/audio/speak-stream	http_route	hermes_cli/web_routers/audio.py	none		
 route:WEBSOCKET /api/audio/transcribe-stream	http_route	hermes_cli/web_routers/audio.py	none		
-route:WEBSOCKET /api/console	http_route	hermes_cli/web_routers/chat_ws.py	none		
-route:WEBSOCKET /api/display/ws	http_route	hermes_cli/web_routers/display.py	none		
+route:WEBSOCKET /api/console	http_route	hermes_cli/web_routers/chat_ws.py	partial	crates/gateway/src/api_server/dashboard/mod.rs	reachable from: the dashboard; gaps in crates/gateway/DASHBOARD_PARITY.md
+route:WEBSOCKET /api/display/ws	http_route	hermes_cli/web_routers/display.py	partial	crates/gateway/src/api_server/dashboard/mod.rs	reachable from: the dashboard; gaps in crates/gateway/DASHBOARD_PARITY.md
 route:WEBSOCKET /api/events	http_route	hermes_cli/web_routers/chat_ws.py	none		
 route:WEBSOCKET /api/host-terminal	http_route	hermes_cli/web_routers/webapp.py	none		
-route:WEBSOCKET /api/pty	http_route	hermes_cli/web_routers/chat_ws.py	none		
+route:WEBSOCKET /api/pty	http_route	hermes_cli/web_routers/chat_ws.py	partial	crates/gateway/src/api_server/dashboard/mod.rs	reachable from: the dashboard; gaps in crates/gateway/DASHBOARD_PARITY.md
 route:WEBSOCKET /api/pub	http_route	hermes_cli/web_routers/chat_ws.py	none		
-route:WEBSOCKET /api/ws	http_route	hermes_cli/web_routers/chat_ws.py	none		
+route:WEBSOCKET /api/ws	http_route	hermes_cli/web_routers/chat_ws.py	partial	crates/gateway/src/api_server/dashboard/mod.rs	reachable from: the dashboard; gaps in crates/gateway/DASHBOARD_PARITY.md

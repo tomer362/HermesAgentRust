@@ -1,7 +1,7 @@
 # Upstream inventory and coverage audit
 
 Reconciled audit of the pinned upstream (`403e21026342e4fb5856fee10926213e10b9e678`)
-against `dev/port` at `6acfe13`. The checklist in [TODO.md](TODO.md) was grown
+against `dev/port` at `a2ea32d` plus the MCP session and toolset changes that follow it. The checklist in [TODO.md](TODO.md) was grown
 feature by feature from the turn loop outward, and the merged post-#196 work is
 now reflected in the ledger and the TSVs below. Every row still has to reach
 "done" (or an explicit human scope decision) with parity evidence before the
@@ -53,12 +53,12 @@ little code), **partial**, **done**.
 | Area | Status |
 | --- | --- |
 | Chat Completions, Anthropic Messages, Responses wires | partial |
-| Bedrock adapter (`bedrock_adapter.py` 94k) | none |
-| Azure Foundry / Azure identity | none |
+| Bedrock adapter (`bedrock_adapter.py` 94k) | partial (gaps in NATIVE_PROVIDER_ADAPTERS_PARITY.md) |
+| Azure Foundry / Azure identity | partial (gaps in NATIVE_PROVIDER_ADAPTERS_PARITY.md) |
 | Codex runtime + OAuth (`codex_runtime`, `auth_codex*`) | partial (device-code + loopback PKCE OAuth, Responses request policy/issuer/retry ladder ported; Codex runtime remainder open) |
 | Nous portal auth (device flow, refresh), credential pools, `hermes auth` | partial (device flow, pools, auth subcommands, Anthropic/Codex OAuth; env seeding/leases/other providers open) |
 | Anon auth, OAuth grants store, PKCE plugin | partial (Anthropic/Codex PKCE; anon guest mint/handoff and grants store open) |
-| xAI, Qwen OAuth, MiniMax, Z.ai/Kimi, OpenRouter auth flows | none (profiles/catalogs exist; OAuth flows open) |
+| xAI, Qwen OAuth, MiniMax, Z.ai/Kimi, OpenRouter auth flows | partial (xAI, Qwen, MiniMax and OpenRouter in `hermes auth`; Z.ai/Kimi open) |
 | 37 provider plugins (deepseek, fireworks, google/vertex, huggingface, lmstudio, ollama-cloud, nvidia, together-style hosts, router, …) and their model catalogs, quirks and capability flags | partial (profile data, catalogs, capability/context tables, DeepSeek/LM Studio/TokenHub/profile quirks; native Vertex/Bedrock/Azure and dynamic plugins open) |
 | Model picker, model catalogs, capability/context-length tables | partial (offline catalogs/tables ported; interactive picker and live catalogs open) |
 
@@ -73,14 +73,14 @@ little code), **partial**, **done**.
 | session_search | done (FTS5 discovery/hydration, scroll/read/search-in-session/browse/lineage) |
 | cronjob_manage | partial (full tool surface over jobs.json; manual run queues; delivery sender gap) |
 | lsp_diagnostics | partial (stdio LSP service/tool and lint tiers; managed install tiers open; generator row absent) |
-| send/react/message tools (`message_agent`, platform tools) | none |
-| vision_analyze, video_analyze | none |
-| image_generate (9 backends), video_generate (4) | none |
-| text_to_speech, transcription (`speech/`) | none |
-| browser (CDP, browser-use, browserbase, firecrawl, vault, dialog) | none |
-| computer_use (cua) | none |
-| kanban tools | none |
-| MCP client (discovery, OAuth, elicitation, tool agent) | partial (stdio + Streamable HTTP + SSE, tools list/call, token refresh, schema/collision/trust; interactive OAuth/sampling/elicitation/supervision open) |
+| send/react/message tools (`message_agent`, platform tools) | gap (tools ported, but no session attaches a platform messenger) |
+| vision_analyze, video_analyze | partial (opt-in toolsets) |
+| image_generate (9 backends), video_generate (4) | partial (opt-in toolsets; gaps in MEDIA_SPEECH_PARITY.md) |
+| text_to_speech, transcription (`speech/`) | partial (opt-in toolsets) |
+| browser (CDP, browser-use, browserbase, firecrawl, vault, dialog) | partial (opt-in toolsets; gaps in BROWSER_COMPUTER_USE_PARITY.md) |
+| computer_use (cua) | partial (opt-in toolset) |
+| kanban tools | partial (opt-in toolset and dispatched workers; no production goal judge) |
+| MCP client (discovery, OAuth, elicitation, tool agent) | partial (stdio + Streamable HTTP + SSE, tools list/call, interactive OAuth, schema/collision/trust; offered in chat, gateway, RPC, cron, workers and subagents; no trust prompt, sampling or elicitation in sessions) |
 | deferral, arg coercion/validation, fuzzy match, file read tracking, write guards | partial (approval shell parser/guards expanded) |
 | Tool registry, toolsets, toolset distributions, capability checks | partial (registry/Tool trait + 11 toolsets; platform distributions/includes partial) |
 
@@ -112,8 +112,10 @@ adoption, storage limits and user copy: **none**.
 | Delivery, delivery ledger, outbound, mirror, response filters, chunking, media fetch/policy/cache | partial (ledger liveness/claims/redelivery, chunker, media policy/cache ported; live outbound senders/mirror/queue handoff open) |
 | Platforms: telegram (text core) | partial |
 | Platforms: discord, slack | partial (core + media/streaming/interactions/reactions extensions; gaps in PLATFORM_EXTENSIONS_GAPS.md) |
-| Platforms: whatsapp(+cloud), signal, matrix, mattermost, teams, google_chat, email, sms, irc, line, ntfy, simplex, bluebubbles, buzz, photon, raft, a2a | none |
-| Webhooks (ingress, coalesce, filters, MCP events), MS Graph | none |
+| Platforms: whatsapp cloud, signal, matrix, mattermost, teams, email, sms | partial (tested against fakes only) |
+| Platforms: whatsapp (bridge), google_chat, irc, line, ntfy, simplex, bluebubbles, buzz, photon, raft, a2a | none |
+| Webhooks (ingress, coalesce, filters, MCP events) | partial (gaps in WEBHOOK_EMAIL_SMS_PARITY_NOTES.md) |
+| MS Graph webhook | none |
 | Hosted rooms (~40 modules), kanban watchers, relay, control socket | partial (room-member grants/reservations/run scope; full hosted-room driver/log and watchers open) |
 | Bot loop guard, bot chain, peer notices | none (partial allowlist/interaction authz helpers only) |
 
@@ -170,7 +172,9 @@ parses with `ast`/text and never executes upstream code). Columns:
 TODO item and must be set for `done`. Statuses are reconciled by hand against the merged code and tests: `done` means the bounded
 Rust contract is tested (currently a small set: `session_search`, `ping`,
 `session.events.{since,stats}`, and several exact CLI subcommands), `partial` means tested code
-exists with explicit gaps in the notes/ledger, and `none` means no behavior yet. Pure
+exists with explicit gaps in the notes/ledger, `gap` includes code that no session can use yet,
+and `none` means no behavior yet. A tool counts as `partial` or `done` only with a
+"reachable from: ..." note naming the sessions that offer it; the inventory test enforces this. Pure
 name-matched env/config rows were demoted to `none` where unread; read/wired rows stay
 `partial` with concrete notes. `none` rows in tools, slash commands, CLI subcommands and
 providers carry the upstream module and dependency hints. Nothing is `out_of_scope`; scope
@@ -196,19 +200,23 @@ checkout. Counts at generation:
 
 | File | Rows | done | partial | gap | none | out_of_scope |
 | --- | --- | --- | --- | --- | --- | --- |
-| `cli_subcommands.tsv` | 325 | 48 | 149 | 0 | 128 | 0 |
+| `cli_subcommands.tsv` | 325 | 48 | 157 | 0 | 120 | 0 |
 | `config_keys.tsv` | 227 | 0 | 224 | 0 | 3 | 0 |
 | `env_vars.tsv` | 626 | 0 | 45 | 0 | 581 | 0 |
-| `gateway_routes.tsv` | 386 | 0 | 58 | 0 | 328 | 0 |
-| `platforms.tsv` | 24 | 0 | 4 | 0 | 20 | 0 |
+| `gateway_routes.tsv` | 386 | 0 | 66 | 0 | 320 | 0 |
+| `platforms.tsv` | 24 | 0 | 12 | 0 | 12 | 0 |
 | `plugins.tsv` | 102 | 0 | 0 | 0 | 102 | 0 |
-| `providers.tsv` | 103 | 0 | 59 | 0 | 44 | 0 |
-| `rpc_methods.tsv` | 148 | 3 | 10 | 0 | 135 | 0 |
+| `providers.tsv` | 103 | 0 | 71 | 0 | 32 | 0 |
+| `rpc_methods.tsv` | 148 | 3 | 29 | 0 | 116 | 0 |
 | `slash_commands.tsv` | 106 | 0 | 21 | 0 | 85 | 0 |
-| `tools.tsv` | 63 | 1 | 17 | 0 | 45 | 0 |
-| `toolsets.tsv` | 674 | 1 | 28 | 0 | 645 | 0 |
+| `tools.tsv` | 63 | 1 | 46 | 10 | 6 | 0 |
+| `toolsets.tsv` | 674 | 1 | 41 | 1 | 631 | 0 |
 
-Counts reconciled at `6acfe13`; re-run the inventory test after editing any TSV.
+Refreshed after `6acfe13` for tools, toolsets, platforms, RPC methods, providers, and the CLI
+subcommands and gateway routes that gained code. Slash commands, config keys, env vars and
+plugins were **not** re-audited and may understate the port. Rows added in this refresh record
+that code exists and what reaches it, not a fresh line-by-line comparison with upstream.
+Re-run the inventory test after editing any TSV; the counts before this refresh were taken at `6acfe13`.
 
 Row kinds: `tools.tsv` registry registrations, schema dicts and tools named by
 toolsets (kanban and `message_agent` register dynamically); `toolsets.tsv`
