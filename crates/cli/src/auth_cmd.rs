@@ -164,7 +164,7 @@ fn pool_key(root: &Path, provider: &str, listed: bool) -> Result<String> {
         bail!("Provider is required.");
     }
     let text = hermes_config::profile_config::read_config(root)?;
-    let config = ModelConfig::parse(&text)?;
+    let config = ModelConfig::parse_for_profile(root, &text)?;
     if let Some(entry) = hermes_providers::custom::find(&config.custom_providers, raw) {
         return Ok(pool::custom_pool_key(
             &entry.name,

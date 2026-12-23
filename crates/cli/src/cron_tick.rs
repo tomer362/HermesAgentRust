@@ -228,7 +228,7 @@ pub async fn tick(
     fixture: Option<PathBuf>,
     ttl: i64,
 ) -> Result<Vec<String>> {
-    let config = ModelConfig::parse(&profiles::read_config(&root)?)
+    let config = ModelConfig::parse_for_profile(&root, &profiles::read_config(&root)?)
         .context("read profile model settings")?;
     let profile_zone = config
         .timezone
@@ -710,7 +710,7 @@ pub async fn run_manual(
     ttl: i64,
     reference: &str,
 ) -> Result<ManualRun> {
-    let config = ModelConfig::parse(&profiles::read_config(&root)?)
+    let config = ModelConfig::parse_for_profile(&root, &profiles::read_config(&root)?)
         .context("read profile model settings")?;
     let profile_zone = config
         .timezone

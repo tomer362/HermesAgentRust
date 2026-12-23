@@ -54,6 +54,7 @@ mod prompt_size;
 mod qmd_export;
 mod refresh_prompts;
 mod save_transcript;
+mod secrets_cmd;
 mod security_cmd;
 mod sessions_cmd;
 mod sessions_export;
@@ -73,6 +74,7 @@ mod trace_export;
 mod uninstall_cmd;
 mod update_cmd;
 mod usage_cmd;
+mod vault_cmd;
 mod verify_cmd;
 mod webhook_cmd;
 
@@ -346,6 +348,16 @@ enum Action {
     Security {
         #[command(subcommand)]
         action: Option<SecurityAction>,
+    },
+    /// Manage profile-vault secrets and resolve secret references.
+    Secrets {
+        #[command(subcommand)]
+        action: secrets_cmd::SecretsAction,
+    },
+    /// Manage the local encrypted profile vault.
+    Vault {
+        #[command(subcommand)]
+        action: Option<vault_cmd::VaultAction>,
     },
     /// View and edit configuration.
     Config {
@@ -1875,8 +1887,9 @@ async fn run() -> Result<()> {
             };
             let is_resume = resume.is_some();
             let id = resume.unwrap_or_else(SessionId::new_interactive);
-            let profile_config = ModelConfig::parse(&profiles::read_config(&root)?)
-                .context("read selected profile model settings")?;
+            let profile_config =
+                ModelConfig::parse_for_profile(&root, &profiles::read_config(&root)?)
+                    .context("read selected profile model settings")?;
             let mut compaction = Some(compaction::policy(&profile_config));
             if let Some(policy) = compaction.as_mut() {
                 policy.archive_root = Some(root.clone());
@@ -3397,6 +3410,14 @@ async fn run() -> Result<()> {
         Action::Config { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
             config_cmd::run(&root, action)?;
+        }
+        Action::Secrets { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            secrets_cmd::run(&root, action)?;
+        }
+        Action::Vault { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            vault_cmd::run(&root, action)?;
         }
         Action::Tools { summary, action } => {
             let root = profiles.select(cli.profile.as_deref())?;

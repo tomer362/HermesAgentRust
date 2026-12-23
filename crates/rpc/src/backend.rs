@@ -163,7 +163,8 @@ impl ProfileBackend {
 
     fn parse_config(&self) -> Result<ModelConfig, String> {
         let raw = read_config(&self.profile_root).map_err(|error| format!("{error:#}"))?;
-        ModelConfig::parse(&raw).map_err(|error| format!("{error:#}"))
+        ModelConfig::parse_for_profile(&self.profile_root, &raw)
+            .map_err(|error| format!("{error:#}"))
     }
 
     fn route_info_for_config(&self, config: &ModelConfig) -> RouteInfo {
@@ -421,7 +422,8 @@ impl ProfileBackend {
             };
 
         let raw_config = read_config(&root).context("read selected profile config")?;
-        let mut config = ModelConfig::parse(&raw_config).context("parse profile model settings")?;
+        let mut config = ModelConfig::parse_for_profile(&root, &raw_config)
+            .context("parse profile model settings")?;
         let explicit_provider = request
             .provider
             .as_deref()

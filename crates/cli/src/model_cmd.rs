@@ -432,7 +432,8 @@ fn save_selection(root: &Path, selection: &Selection) -> Result<()> {
 
 pub async fn run(root: &Path, options: ModelOptions) -> Result<()> {
     let source = read_config(root)?;
-    let config_value = doc::merged_config(&source).context("parse profile config")?;
+    let config_value =
+        doc::merged_config_for_profile(root, &source).context("parse profile config")?;
     let model = doc::get_path(&config_value, "model.default")
         .ok()
         .flatten()
@@ -453,7 +454,7 @@ pub async fn run(root: &Path, options: ModelOptions) -> Result<()> {
         .filter(|provider| !provider.trim().is_empty())
         .unwrap_or("(auto)")
         .to_owned();
-    let parsed = ModelConfig::parse(&source).unwrap_or_default();
+    let parsed = ModelConfig::parse_for_profile(root, &source).unwrap_or_default();
     if options.refresh {
         live_catalog::clear_provider_models_cache(root, None);
         let _ = std::fs::remove_file(live_catalog::manifest_cache_path(root));
