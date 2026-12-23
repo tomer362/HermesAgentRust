@@ -413,6 +413,21 @@ fn expand_word(word: &str, cwd: &str, env: &BTreeMap<String, String>) -> Vec<Pat
     glob_expand(&normalized)
 }
 
+fn windows_backslash_literal(next: char, quoted: bool) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    if quoted {
+        !matches!(next, '"' | '\\')
+    } else {
+        !(next.is_whitespace()
+            || matches!(
+                next,
+                '\'' | '"' | ';' | '(' | ')' | '|' | '&' | '<' | '>' | '#' | '$' | '\\'
+            ))
+    }
+}
+
 fn tokenize(command: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -430,8 +445,13 @@ fn tokenize(command: &str) -> Vec<String> {
             if ch == mark {
                 quote = None;
             } else if ch == '\\' && mark == '"' && index + 1 < chars.len() {
-                index += 1;
-                current.push(chars[index]);
+                let next = chars[index + 1];
+                if windows_backslash_literal(next, true) {
+                    current.push('\\');
+                } else {
+                    index += 1;
+                    current.push(next);
+                }
             } else {
                 current.push(ch);
             }
@@ -441,8 +461,13 @@ fn tokenize(command: &str) -> Vec<String> {
         match ch {
             '\'' | '"' => quote = Some(ch),
             '\\' if index + 1 < chars.len() => {
-                index += 1;
-                current.push(chars[index]);
+                let next = chars[index + 1];
+                if windows_backslash_literal(next, false) {
+                    current.push('\\');
+                } else {
+                    index += 1;
+                    current.push(next);
+                }
             }
             '#' if current.is_empty() => {
                 while index < chars.len() && chars[index] != '\n' {

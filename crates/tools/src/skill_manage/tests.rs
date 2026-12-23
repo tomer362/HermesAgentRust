@@ -661,6 +661,7 @@ fn create_dir_routes_new_skills_and_keeps_them_visible_and_patchable() {
         viewed["skill_dir"]
             .as_str()
             .unwrap()
+            .replace('\\', "/")
             .ends_with("ops/routed")
     );
     let patched = call(
@@ -702,6 +703,7 @@ fn external_dirs_are_discoverable_and_mutated_in_place() {
         viewed["path"]
             .as_str()
             .unwrap()
+            .replace('\\', "/")
             .contains("ext-skill/SKILL.md")
     );
     let manage = SkillManage::new(profile);
