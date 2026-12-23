@@ -1,0 +1,166 @@
+# Kanban dispatcher, notifier, goal gate, artifacts and scratch workspace — parity notes
+
+Branch: `feat/kanban-dispatcher-judge`. Upstream pinned at
+`403e21026342e4fb5856fee10926213e10b9e678` (read-only checkout at
+`/Users/rachelbernadsky/tmp/hermes-agent-upstream`).
+
+## Upstream inspected
+
+- `hermes_cli/kanban_db_dispatch.py` (`DispatchResult`, `dispatch_once`,
+  `_dispatch_lane_task`, `release_stale_claims` callers, `detect_stale_running`,
+  `reconcile_orphaned_running`, `_record_task_failure`, `_default_spawn`, `run_daemon`)
+- `hermes_cli/kanban_db_notify.py` (`add_notify_sub`, `list_notify_subs`,
+  `unseen_events_for_sub`, `claim_unseen_events_for_sub`, CAS cursor advance/rewind,
+  `record_notify_ping`, stale done-sub purge)
+- `gateway/kanban_watchers.py`, `gateway/kanban_watchers_notifier.py`,
+  `gateway/kanban_watchers_common.py`, `gateway/kanban_watchers_dispatcher.py`
+- `hermes_cli/goals.py` (`judge_goal`, `run_kanban_goal_loop`) and
+  `hermes_cli/kanban.py` / `tools/kanban_tools.py` goal handoff gates
+- `hermes_cli/kanban_db_workspace.py` (scratch/dir/worktree resolution, managed
+  scratch containment, shared workspace deferral, cleanup) and completion artifact
+  staging in `hermes_cli/kanban_db.py`
+- `hermes_cli/kanban_worker_preflight.py`, `kanban_worker_env.py`,
+  `kanban_worker_log.py`, `kanban_owner_recovery.py`
+- Tests: `tests/hermes_cli/test_kanban_goal_mode.py`,
+  `test_kanban_review_lifecycle.py`, `test_kanban_reclaim_claim_lock_guard.py`,
+  `test_kanban_dispatch_lock.py`, `test_kanban_db.py`, `test_kanban_notify.py`,
+  `tests/gateway/test_kanban_notifier.py`, `tests/tools/test_kanban_tools.py`
+
+## Implemented in this bounded port
+
+### Durable store (`crates/sqlite`)
+
+- `kanban_notify_subs` schema and `KanbanStore` subscription API:
+  idempotent `add_notify_sub` (metadata merge, delivery-mode last-write-wins,
+  owner backfill, cursor starts caught up at current max event), `list_notify_subs`,
+  `remove_notify_sub`, `notify_cursor`, `unseen_events_for_sub`,
+  atomic `claim_unseen_events_for_sub` under `BEGIN IMMEDIATE`, CAS
+  `advance_notify_cursor`/`rewind_notify_cursor`, `record_notify_ping`, and
+  `purge_stale_done_notify_subs` retention GC.
+- Dispatcher primitives: `claim_task_at` / `claim_next_task_at` (priority DESC,
+  created_at ASC; ready/review lanes), `list_dispatch_candidates`,
+  `recover_stale_claims_at` (expired claim TTL, retry lane restoration, failure
+  accounting and `gave_up` auto-block at the limit), `detect_stale_running_at`
+  (no-heartbeat stale timeout), `reconcile_orphaned_running_at` (broken claim
+  bookkeeping), `assign_default_assignee`, `record_worker_spawned`,
+  `record_spawn_failure` (restore lane / release claim / `spawn_failed` event /
+  circuit breaker), and `set_workspace_path`.
+- Scratch workspace/artifact lifecycle: managed root computation
+  (`HERMES_KANBAN_WORKSPACES_ROOT`, `<db-parent>/kanban/workspaces`,
+  named-board root), strict-descendant lexical + resolved containment guard,
+  `resolve_task_workspace` for `scratch`/`dir` (absolute path validation,
+  creation), completion/review artifact validation and capped copy from managed
+  scratch workspaces into `<db-parent>/kanban/attachments/<board>/<task>/`,
+  metadata/payload rewrite, rollback cleanup of staged copies,
+  `workspace_cleanup_deferred_shared` when another live task shares the path,
+  and post-completion cleanup plus deferred parent cleanup.
+- `complete_task` / `request_review` now emit promoted `artifacts` in their event
+  payloads and clean up managed scratch workspaces after commit (best effort).
+  Existing store/tool behavior is preserved for non-scratch artifacts and tasks.
+
+### Gateway runtime (`crates/gateway`)
+
+- `kanban_dispatch`: durable tick under a board-scoped file lock
+  (`.kanban.db.dispatch.lock`), stale/orphan/stale-timeout recovery, `todo -> ready`
+  promotion, concurrency / per-profile caps, dry-run planning, worker prompt
+  assembly from `build_worker_context`, `HERMES_KANBAN_*` / `TERMINAL_CWD` env
+  pins, goal-mode env flags, and an injectable async `KanbanWorkerRunner`.
+  `LocalCommandWorkerRunner` launches the current Hermes binary (or configured
+  `kanban.worker_command`) as `chat -q <prompt> --toolset kanban` with stdin/out/err
+  detached and the task workspace as cwd; `UnavailableWorkerRunner` fails closed.
+- `kanban_notify`: notifier tick claiming terminal events per subscription, formatting
+  event pings, delivering through `PlatformMessenger::send_notification`, uploading
+  completed/review artifacts through `PlatformMessenger::upload_artifact`, ping
+  checkpoints, failure retry with cursor rewind, dead-subscription drop after
+  consecutive failures, and archived-task unsubscribe.
+- `PlatformMessenger` gained defaulted notification/artifact hooks (existing fakes
+  keep compiling; artifact upload defaults to fail-closed unsupported).
+  `GatewayMessenger` implements both against connected `Platform` adapters, merging
+  delivery metadata/thread ids and using `Platform::send_media` for uploads.
+- `GatewaySettings.kanban` parses the `kanban.*` runtime keys. Both gateway watcher
+  loops are **explicit opt-in** (`kanban.dispatch_in_gateway` /
+  `kanban.notify_in_gateway`, or `HERMES_KANBAN_DISPATCH_IN_GATEWAY` /
+  `HERMES_KANBAN_NOTIFY_IN_GATEWAY`) and are spawned from `serve.rs` only when enabled;
+  they never block shutdown and a failed tick is logged without killing the loop.
+
+### Goal-mode judge gate (`crates/tools`)
+
+- New `kanban_goal` module: `GoalJudge` trait, `GoalVerdict` / `GoalJudgement`,
+  `UnavailableGoalJudge`, `FnGoalJudge` closure adapter, goal/evidence rendering and
+  `enforce_goal_gate`.
+- `kanban_complete` and `kanban_request_review` gate `goal_mode` cards before any
+  store mutation. `Tools::with_kanban_goal_judge` / `set_kanban_goal_judge` inject a
+  judge (also carried through context refresh). **Policy is fail-closed**: no judge,
+  judge error/transport failure, `continue`, `wait`, or `blocked` all reject with
+  guidance and leave the task untouched; only `done` allows the handoff. Non-goal
+  cards skip the judge unchanged.
+- Existing goal-mode block/schedule restrictions are preserved.
+
+### CLI (`crates/cli`)
+
+- New `hermes kanban tick --enable-dispatcher-tick` (plus `--dry-run`, `--now`,
+  caps, failure limit, claim TTL, stale timeout, default assignee, review toggle,
+  worker program, `--json`) and bounded
+  `hermes kanban daemon --enable-dispatcher-daemon --max-iterations N` with fake
+  clock stepping (`--now` + `--interval-seconds`) or real sleeps. Both honor ESTOP
+  and use the shared gateway tick. Explicit opt-in flags are required by clap.
+
+## Deterministic tests added
+
+- `crates/sqlite/tests/kanban_lifecycle.rs`: fake-clock claims/expiry/recovery,
+  review-lane restoration, orphan reconciliation, no-heartbeat stale detection,
+  notify subscription/cursor CAS/rewind/purge, scratch artifact staging before
+  cleanup, review handoff staging, outside-scratch preservation, missing-artifact
+  fail-closed rollback, shared workspace deferral, path/worktree policy.
+- `crates/tools/tests/kanban_goal_gate.rs`: no-judge fail-closed completion/review,
+  continue/wait/blocked/error verdicts, injected fake judge goal/evidence capture
+  and `done` allow, non-goal bypass.
+- `crates/gateway/tests/kanban_runtime.rs`: fake worker runner prompt/env/pid
+  handoff, concurrency cap, stale reclaim respawn with new run, spawn-failure
+  accounting/auto-block, tick lock contention, dry-run/review planning, fake
+  platform messenger notification + artifact upload/cursor, failure rewind/drop,
+  archived unsubscribe, and `GatewayMessenger` platform-level send/upload.
+- `crates/cli/tests/kanban_cli.rs`: explicit opt-in refusal, fake-clock tick
+  claim/spawn/reclaim, bounded fake-clock daemon passes and iteration validation.
+
+## Known gaps / intentional deviations
+
+- **Goal gate fails closed** where upstream logs and fails open when the auxiliary
+  judge is unavailable or transport-failed. No real auxiliary `goal_judge` client is
+  wired in Rust yet; only the injectable trait exists. The full Ralph-style
+  `run_kanban_goal_loop` continuation/finalize/budget/quality-gate loop and session
+  `GoalManager` are not ported; only the handoff gate is present.
+- **Notifier wake paths** (`notify+wake`/`wake`, synthetic self-post, session-key
+  replay, active delegations), multiplex/profile routing authorization, multi-board
+  enumeration/route dedupe, locale catalog formatting, review-reason redaction/path
+  scrubbing, warning-notification splitting, and media-policy prefiltering are not
+  ported. `GatewayMessenger::upload_artifact` uses `Platform::send_media` (no
+  thread metadata or image batch path); notification sends chunk via markdown
+  chunking and merge thread metadata. Notifier event formatting is a deterministic
+  subset (not the upstream i18n catalog), and task title lookup uses the configured
+  board.
+- **Dispatcher supervision gaps**: no PID fingerprint/liveness checks, crash
+  detection from worker exit trailers, live-worker claim extension, `max_runtime`
+  enforcement, zombie reaping, tmux teardown, worker log rotation, lifecycle hook
+  firing, protocol-violation streak, respawn guard, memory-pressure concurrency
+  caps, profile allowlist/existence preflight, auto-decompose loop, review-lane
+  forced `sdlc-review` skill, or per-board corrupt-DB quarantine. The gateway
+  dispatcher runs one tick for the default board per interval; CLI tick runs one
+  explicitly named board. `max_in_progress` is used as a `max_spawn` fallback.
+- **Worktree workspaces** are rejected with an actionable error; only `scratch`
+  (managed) and `dir` are resolved. Shared-workspace scans only inspect the same
+  board DB (no sibling-board scan), and cleanup relies on canonical+lexical
+  containment without a full TOCTOU-hardened directory handle walk. Prose-discovered
+  artifacts (`_merge_completion_prose_artifacts`) are not extracted; only declared
+  `metadata["artifacts"]` paths are staged. Staged artifact copies use capped
+  chunked copies; symlink targets resolving outside scratch are treated as
+  non-scratch paths (not copied).
+- **Worker runner** launches a detached subprocess (`chat -q`) and records its pid;
+  it does not speak the upstream worker admission/handshake protocol, goal
+  continuation loop, remote profile env overlay, secret scrubbing, or restart-safe
+  cgroup scope. Tests inject `KanbanWorkerRunner` directly.
+- **Gateway opt-in defaults**: upstream config defaults `dispatch_in_gateway` and
+  `notify_in_gateway` to true; this bounded port leaves the new watcher loops off
+  unless explicitly enabled via config or env to avoid changing existing gateway
+  behavior. The schema/defaults files still carry upstream keys, and `kanban.tick`
+  reads CLI flags rather than profile config.

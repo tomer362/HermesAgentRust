@@ -17,6 +17,7 @@ use crate::delegate_task::DelegateTask;
 use crate::execute_code::ExecuteCode;
 use crate::image_generate::ImageGenerate;
 use crate::kanban::{KanbanContext, KanbanKind, KanbanTool};
+use crate::kanban_goal::GoalJudge;
 use crate::lsp::LspService;
 use crate::memory_tool::{self, MemoryStore, Target};
 use crate::messaging::{MessageAgentTool, MessagingContext, PlatformMessenger, ReactToMessageTool};
@@ -318,6 +319,7 @@ pub struct Tools {
     /// Live turn cancellation token, attached by `run_turn`.
     cancel: Arc<Mutex<CancellationToken>>,
     kanban_context: KanbanContext,
+    kanban_goal_judge: Option<Arc<dyn GoalJudge>>,
     messaging_context: MessagingContext,
     platform_messenger: Option<Arc<dyn PlatformMessenger>>,
 }
@@ -352,6 +354,7 @@ impl Tools {
             toolsets.to_vec()
         };
         let kanban_context = env.kanban.clone();
+        let kanban_goal_judge = env.kanban_goal_judge.take();
         let messaging_context = env.messaging.clone();
         let tools = registry::resolve(fixture_echo, &selected_toolsets, &mut env);
         let process_registry_root = env.process_registry.take();
@@ -369,6 +372,7 @@ impl Tools {
             delegation_host: None,
             cancel: Arc::new(Mutex::new(CancellationToken::new())),
             kanban_context,
+            kanban_goal_judge,
             messaging_context,
             platform_messenger: None,
         }
@@ -400,6 +404,20 @@ impl Tools {
         self.sync_context_visibility();
         self.refresh_context_tools();
         self
+    }
+
+    /// Attach an injectable goal-mode judge used by `kanban_complete` and
+    /// `kanban_request_review` (fail-closed when absent or erroring).
+    pub fn with_kanban_goal_judge(mut self, judge: Arc<dyn GoalJudge>) -> Self {
+        self.kanban_goal_judge = Some(judge);
+        self.refresh_context_tools();
+        self
+    }
+
+    /// Mutating form of [`Self::with_kanban_goal_judge`].
+    pub fn set_kanban_goal_judge(&mut self, judge: Arc<dyn GoalJudge>) {
+        self.kanban_goal_judge = Some(judge);
+        self.refresh_context_tools();
     }
 
     /// Hide orchestrator-only Kanban tools from workers and hide both Kanban and messaging
@@ -446,11 +464,12 @@ impl Tools {
                     .iter()
                     .any(|tool| matches!(tool, Tool::Kanban(existing) if existing.kind == kind))
                 {
-                    self.tools.push(Tool::Kanban(Arc::new(KanbanTool::new(
-                        kind,
-                        self.profile.clone(),
-                        self.kanban_context.clone(),
-                    ))));
+                    let mut tool =
+                        KanbanTool::new(kind, self.profile.clone(), self.kanban_context.clone());
+                    if let Some(judge) = self.kanban_goal_judge.clone() {
+                        tool.goal_judge = judge;
+                    }
+                    self.tools.push(Tool::Kanban(Arc::new(tool)));
                 }
             }
         }
@@ -518,6 +537,9 @@ impl Tools {
                 Tool::Kanban(current) => {
                     let mut next = (**current).clone();
                     next.context = self.kanban_context.clone();
+                    if let Some(judge) = self.kanban_goal_judge.clone() {
+                        next.goal_judge = judge;
+                    }
                     *current = Arc::new(next);
                 }
                 Tool::MessageAgent(current) => {
