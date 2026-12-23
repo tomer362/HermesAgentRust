@@ -30,7 +30,8 @@ mod tool_pin;
 pub use approval::SqliteApprovalGrants;
 pub use cron_claims::{CronClaim, CronOutcome, SqliteCronClaims};
 pub use cron_executions::{
-    CronExecution, CronExecutions, MAX_TERMINAL_EXECUTIONS as MAX_TERMINAL_CRON_EXECUTIONS,
+    CronExecution, CronExecutions, HANDOFF_ADOPTION_GRACE_SECONDS,
+    MAX_TERMINAL_EXECUTIONS as MAX_TERMINAL_CRON_EXECUTIONS,
 };
 pub use cron_history::{CronRunRecord, cron_run_history};
 pub use cron_inbox::{INBOX_MARKER as CRON_INBOX_MARKER, file_cron_inbox};
@@ -54,7 +55,7 @@ pub use delivery_ledger::{
 };
 pub use delivery_queue::{
     DeliveryQueue, DeliveryQueueStatus, MAX_TERMINAL_DELIVERIES as MAX_TERMINAL_DELIVERIES_QUEUE,
-    QueuedDelivery,
+    QueuedDelivery, redact_queue_error,
 };
 pub use hosted_room_attachments::{
     AttachmentData, AttachmentManifestEntry, AttachmentRecord,

@@ -10,11 +10,11 @@
 //! iteration count, and a profile daemon lock. Gaps relative to the pinned Python scheduler are
 //! documented in `PORT_SPEC/parity.md` and in `docs/cron-scheduler.md`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -23,6 +23,7 @@ use chrono::{
     Utc,
 };
 use chrono_tz::Tz;
+use futures_util::stream::{self, StreamExt};
 use hermes_config::model::ModelConfig;
 use hermes_gateway::delivery::{
     CronDeliveryRequest, DeliveryResult, DeliveryRouter, DeliveryTarget, refused_send,
@@ -70,6 +71,9 @@ pub struct SchedulerConfig {
     pub claim_ttl_seconds: i64,
     pub script_timeout: Duration,
     pub max_jobs_per_tick: usize,
+    /// Explicit parallel worker bound; `None` resolves `HERMES_CRON_MAX_PARALLEL` then
+    /// `cron.max_parallel_jobs` (unbounded, capped by `max_jobs_per_tick`, when both are unset).
+    pub max_parallel: Option<usize>,
     pub sender: SenderFn,
     pub media_sender: Option<MediaSenderFn>,
     pub messenger: Option<Arc<GatewayMessenger>>,
@@ -83,6 +87,7 @@ impl SchedulerConfig {
             claim_ttl_seconds: DEFAULT_CLAIM_TTL_SECONDS,
             script_timeout: Duration::from_secs(DEFAULT_SCRIPT_TIMEOUT_SECONDS),
             max_jobs_per_tick: DEFAULT_MAX_JOBS_PER_TICK,
+            max_parallel: None,
             sender: Arc::new(refused_send),
             media_sender: None,
             messenger: None,
@@ -106,6 +111,12 @@ impl SchedulerConfig {
 
     pub fn with_max_jobs_per_tick(mut self, max: usize) -> Self {
         self.max_jobs_per_tick = max.max(1);
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn with_max_parallel(mut self, max: Option<usize>) -> Self {
+        self.max_parallel = max.map(|value| value.max(1));
         self
     }
 
@@ -207,12 +218,46 @@ struct Ctx {
     profile_zone: Option<Tz>,
     model_config: ModelConfig,
     config_source: String,
+    config_doc: Value,
     claims: SqliteCronClaims,
     executions: CronExecutions,
     router: DeliveryRouter,
     ledger: SqliteDeliveryLedger,
     queue: DeliveryQueue,
     delivery_env: DeliveryEnv,
+    run_budget: Option<Arc<AtomicUsize>>,
+    run_limit: usize,
+}
+
+/// Process-wide in-flight guard keyed by `(profile root, job id)`, mirroring upstream
+/// `_running_job_ids` so concurrent ticks cannot double-dispatch one job.
+static RUNNING_JOBS: LazyLock<Mutex<HashSet<(PathBuf, String)>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+struct RunningGuard {
+    key: (PathBuf, String),
+}
+
+impl RunningGuard {
+    fn acquire(root: &Path, id: &str) -> Option<Self> {
+        let key = (
+            root.canonicalize().unwrap_or_else(|_| root.to_path_buf()),
+            id.to_owned(),
+        );
+        let mut running = RUNNING_JOBS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        running.insert(key.clone()).then_some(Self { key })
+    }
+}
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        let mut running = RUNNING_JOBS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        running.remove(&self.key);
+    }
 }
 
 impl Ctx {
@@ -227,6 +272,45 @@ impl Ctx {
     }
     fn now_iso(&self) -> String {
         self.now_local().to_rfc3339()
+    }
+    fn cron_bool(&self, path: &[&str], default: bool) -> bool {
+        let mut value = &self.config_doc;
+        for key in path {
+            let Some(next) = value.get(*key) else {
+                return default;
+            };
+            value = next;
+        }
+        match value {
+            Value::Bool(flag) => *flag,
+            Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" => false,
+                _ => default,
+            },
+            Value::Number(number) => number.as_f64().is_some_and(|number| number != 0.0),
+            _ => default,
+        }
+    }
+    fn notify_delivery(&self) -> bool {
+        self.cron_bool(&["cron", "delivery", "notify"], true)
+    }
+    /// Per-job `wrap_response` overrides an explicit `cron.wrap_response`; absent both keeps the
+    /// port's existing raw-delivery behavior (the port historically delivered unwrapped output).
+    fn should_wrap_response(&self, job: &Map<String, Value>) -> bool {
+        should_wrap_response_value(job, &self.config_doc)
+    }
+    fn reserve_run_slot(&self) -> bool {
+        let Some(budget) = &self.run_budget else {
+            return true;
+        };
+        let limit = self.run_limit;
+        let accepted = budget
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                (current < limit).then_some(current + 1)
+            })
+            .is_ok();
+        accepted
     }
 }
 
@@ -801,6 +885,22 @@ fn resolve_delivery(raw: &str, origin: &Option<SessionSource>) -> DeliveryMode {
     resolve_delivery_with(raw, origin, &DeliveryEnv::default())
 }
 
+fn origin_thread_is_stale(origin: &SessionSource, env: &DeliveryEnv) -> bool {
+    if !origin.platform.as_str().eq_ignore_ascii_case("slack") || origin.thread_id.is_none() {
+        return false;
+    }
+    env.home("slack")
+        .is_some_and(|home| home.chat_id == origin.chat_id)
+}
+
+fn origin_delivery_thread(origin: &SessionSource, env: &DeliveryEnv) -> Option<String> {
+    if origin_thread_is_stale(origin, env) {
+        env.home("slack").and_then(|home| home.thread_id.clone())
+    } else {
+        origin.thread_id.clone()
+    }
+}
+
 fn resolve_delivery_with(
     raw: &str,
     origin: &Option<SessionSource>,
@@ -873,11 +973,9 @@ fn resolve_delivery_with(
         }
         if lower == "origin" {
             if let Some(origin) = origin {
-                push(DeliveryTarget::parse(
-                    "origin",
-                    Some(origin),
-                    platform_known,
-                ));
+                let mut target = DeliveryTarget::parse("origin", Some(origin), platform_known);
+                target.thread_id = origin_delivery_thread(origin, env);
+                push(target);
             } else if let Some(platform) = env.order.first()
                 && let Some(home) = env.home(platform)
             {
@@ -888,7 +986,27 @@ fn resolve_delivery_with(
             continue;
         }
         if part.contains(':') {
-            push(DeliveryTarget::parse(part, origin, platform_known));
+            let mut target = DeliveryTarget::parse(part, origin, platform_known);
+            if target.thread_id.is_none()
+                && matches!(
+                    target.platform.as_str().to_ascii_lowercase().as_str(),
+                    "telegram" | "slack"
+                )
+                && let Some(source) = origin
+                && source
+                    .platform
+                    .as_str()
+                    .eq_ignore_ascii_case(target.platform.as_str())
+                && target
+                    .chat_id
+                    .as_deref()
+                    .is_some_and(|chat| chat == source.chat_id)
+                && source.thread_id.is_some()
+                && !origin_thread_is_stale(source, env)
+            {
+                target.thread_id = source.thread_id.clone();
+            }
+            push(target);
             continue;
         }
         let platform = lower.as_str();
@@ -1148,6 +1266,37 @@ fn result_from_sync_sender(
     }
 }
 
+/// Whether delivered content is wrapped in the cron header/footer. A bool per-job
+/// `wrap_response` overrides an explicit global `cron.wrap_response`; when neither is set the
+/// port keeps its existing raw-delivery behavior.
+fn should_wrap_response_value(job: &Map<String, Value>, config_doc: &Value) -> bool {
+    if let Some(value) = job.get("wrap_response").and_then(Value::as_bool) {
+        return value;
+    }
+    let Some(value) = config_doc
+        .get("cron")
+        .and_then(|cron| cron.get("wrap_response"))
+    else {
+        return false;
+    };
+    match value {
+        Value::Bool(flag) => *flag,
+        Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => false,
+        },
+        Value::Number(number) => number.as_f64().is_some_and(|number| number != 0.0),
+        _ => false,
+    }
+}
+
+fn wrap_response_content(job_id: &str, job_name: &str, content: &str) -> String {
+    format!(
+        "Cronjob Response: {job_name}\n(job_id: {job_id})\n-------------\n\n{content}\n\nTo stop or manage this job, send me a new message (e.g. \"stop reminder {job_name}\")."
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_delivery_targets(
     ctx: &Ctx,
@@ -1194,15 +1343,24 @@ async fn send_delivery_targets(
         };
         let results = if let Some(messenger) = ctx.config.messenger.clone() {
             let media = Arc::new(media.to_vec());
+            let notify = ctx.notify_delivery();
+            let job_id = job_id.to_owned();
             ctx.router
                 .deliver_cron_async(
                     &request,
                     move |target, body| {
                         let messenger = messenger.clone();
                         let media = media.clone();
+                        let job_id = job_id.clone();
                         Box::pin(async move {
                             messenger
-                                .send_delivery(&target, &body, media.as_slice())
+                                .send_cron_delivery_for_job(
+                                    &target,
+                                    &body,
+                                    media.as_slice(),
+                                    notify,
+                                    Some(&job_id),
+                                )
                                 .await
                         })
                     },
@@ -1276,6 +1434,11 @@ async fn deliver_content(
     } else {
         deliver
     };
+    let wrapped = job_snapshot
+        .as_object()
+        .is_some_and(|object| ctx.should_wrap_response(object));
+    let wrapped_content = wrapped.then(|| wrap_response_content(job_id, job_name, content));
+    let content = wrapped_content.as_deref().unwrap_or(content);
     let origin = origin.cloned();
     match resolve_delivery_with(raw, &origin, &ctx.delivery_env) {
         DeliveryMode::Suppressed => Disposition::Suppressed,
@@ -1342,6 +1505,7 @@ async fn deliver_content(
                 suppressed,
                 &now_iso,
             );
+            ctx.queue.clear_active(execution_id);
             disposition
         }
     }
@@ -1463,6 +1627,9 @@ fn recover_abandoned_deliveries(ctx: &Ctx) -> Vec<String> {
     for row in rows {
         let same_process = row.owner_process_id.as_deref() == Some(process_id())
             && row.owner_pid == Some(current_pid);
+        if same_process && ctx.queue.is_active(&row.execution_id) {
+            continue;
+        }
         let owner_live = !same_process
             && row
                 .owner_pid
@@ -1551,6 +1718,7 @@ async fn deliver_claimed_queue_row(ctx: &Ctx, row: &QueuedDelivery) -> QueuedDel
         suppressed,
         &ctx.now_iso(),
     );
+    ctx.queue.clear_active(&row.execution_id);
     ctx.queue
         .get_status(&row.execution_id)
         .ok()
@@ -1735,45 +1903,217 @@ fn record_missed_lines(
     Ok(())
 }
 
+/// Upstream `_merge_mcp_into_per_job_toolsets`: layer enabled MCP servers onto a per-job
+/// allowlist. `no_mcp` suppresses every server (stripped from the native list); naming any MCP
+/// server by bare or `mcp-` spelling keeps the allowlist narrow (including configured-but-disabled
+/// servers, which stay off and never widen); otherwise every enabled server joins.
+fn merge_mcp_names(
+    per_job: &[String],
+    configured: &std::collections::BTreeMap<String, hermes_tools::mcp::ServerConfig>,
+) -> Vec<String> {
+    let mut result: Vec<String> = per_job
+        .iter()
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty() && name != "no_mcp")
+        .collect();
+    if per_job.iter().any(|name| name.trim() == "no_mcp") {
+        return result;
+    }
+    let enabled: Vec<String> = configured
+        .iter()
+        .filter(|(_, config)| config.enabled)
+        .map(|(name, _)| name.clone())
+        .collect();
+    let known: HashSet<String> = configured.keys().cloned().collect();
+    if result.iter().any(|name| {
+        known.contains(name.as_str())
+            || name
+                .strip_prefix("mcp-")
+                .is_some_and(|server| known.contains(server))
+    }) {
+        return result;
+    }
+    for name in enabled {
+        if !result.contains(&name) {
+            result.push(name);
+        }
+    }
+    result
+}
+
+fn default_cron_toolsets() -> Vec<Toolset> {
+    vec![Toolset::TODO, Toolset::MEMORY, Toolset::SKILLS]
+}
+
+fn disabled_cron_toolsets(ctx: &Ctx) -> HashSet<String> {
+    let mut disabled = HashSet::new();
+    disabled.insert("messaging".to_owned());
+    disabled.insert("clarify".to_owned());
+    if !ctx.cron_bool(&["cron", "allow_agent_scheduling"], false) {
+        disabled.insert("cronjob".to_owned());
+    }
+    if let Some(items) = ctx
+        .config_doc
+        .get("agent")
+        .and_then(|agent| agent.get("disabled_toolsets"))
+        .and_then(Value::as_array)
+    {
+        for name in items.iter().filter_map(Value::as_str) {
+            let name = name.trim();
+            if !name.is_empty() {
+                disabled.insert(name.to_owned());
+            }
+        }
+    }
+    disabled
+}
+
 /// The job's native toolsets, and the MCP servers its allowlist (or the cron platform's) admits.
 fn resolve_toolsets(ctx: &Ctx, spec: &Spec) -> Result<(Vec<Toolset>, McpSelection)> {
     let configured = hermes_tools::mcp::load_servers(&ctx.root);
-    let native = |name: &&String| {
-        name.as_str() != "no_mcp" && hermes_tools::mcp::server_name(name, &configured).is_none()
-    };
-    let platform = hermes_config::toolsets::platform_toolsets(&ctx.config_source, "cron")
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
-    let mcp = McpSelection::Configured(spec.enabled_toolsets.clone().or_else(|| platform.clone()));
-    let mut toolsets = if let Some(names) = &spec.enabled_toolsets {
-        names
-            .iter()
-            .filter(native)
-            .map(|name| {
-                Toolset::from_name(name)
-                    .with_context(|| format!("unknown toolset in enabled_toolsets: {name}"))
-            })
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        match platform {
-            Some(names) => names
-                .iter()
-                .filter(native)
-                .map(|name| {
-                    Toolset::from_name(name).with_context(|| {
-                        format!("unknown toolset in platform_toolsets.cron: {name}")
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?,
-            None => vec![Toolset::TODO, Toolset::MEMORY, Toolset::SKILLS],
+    let platform = hermes_config::toolsets::platform_toolsets(&ctx.config_source, "cron").map_err(
+        |error| {
+            anyhow::anyhow!(
+                "Cron toolset resolution failed, so this run was refused rather than given every tool. Check `platform_toolsets.cron` in config.yaml (`hermes cron doctor`): {error}"
+            )
+        },
+    )?;
+    let no_mcp = |names: &[String]| names.iter().any(|name| name.trim() == "no_mcp");
+    let (raw_names, mcp): (Vec<String>, McpSelection) = match &spec.enabled_toolsets {
+        Some(per_job) if per_job.is_empty() => {
+            // Explicit zero-toolset allowlist: never widens back to platform defaults or MCP.
+            (Vec::new(), McpSelection::Configured(Some(Vec::new())))
         }
+        Some(per_job) => {
+            let merged = merge_mcp_names(per_job, &configured);
+            let selection = if no_mcp(per_job) {
+                McpSelection::Configured(Some(vec!["no_mcp".to_owned()]))
+            } else {
+                McpSelection::Configured(Some(merged.clone()))
+            };
+            (merged, selection)
+        }
+        None => match platform {
+            Some(names) if names.is_empty() => {
+                (Vec::new(), McpSelection::Configured(Some(Vec::new())))
+            }
+            Some(names) => {
+                let merged = merge_mcp_names(&names, &configured);
+                let selection = if no_mcp(&names) {
+                    McpSelection::Configured(Some(vec!["no_mcp".to_owned()]))
+                } else {
+                    McpSelection::Configured(Some(merged.clone()))
+                };
+                (merged, selection)
+            }
+            None => (
+                default_cron_toolsets()
+                    .iter()
+                    .map(|toolset| toolset.name().to_owned())
+                    .collect(),
+                McpSelection::Configured(None),
+            ),
+        },
     };
-    // Upstream always removes interactive toolsets from cron runs.
-    toolsets.retain(|toolset| !matches!(*toolset, Toolset::CLARIFY | Toolset::CRONJOB));
+    let disabled = disabled_cron_toolsets(ctx);
+    let source_label = if spec.enabled_toolsets.is_some() {
+        "enabled_toolsets"
+    } else {
+        "platform_toolsets.cron"
+    };
+    let mut toolsets = Vec::new();
+    for raw in raw_names {
+        let name = raw.trim();
+        if name.is_empty()
+            || name == "no_mcp"
+            || hermes_tools::mcp::server_name(name, &configured).is_some()
+        {
+            continue;
+        }
+        if disabled.contains(name) {
+            continue;
+        }
+        if matches!(name, "hermes" | "hermes-cli" | "hermes-cron") {
+            for toolset in default_cron_toolsets() {
+                if !disabled.contains(toolset.name()) && !toolsets.contains(&toolset) {
+                    toolsets.push(toolset);
+                }
+            }
+            continue;
+        }
+        let toolset = Toolset::from_name(name)
+            .with_context(|| format!("unknown toolset in {source_label}: {name}"))?;
+        if !disabled.contains(toolset.name()) && !toolsets.contains(&toolset) {
+            toolsets.push(toolset);
+        }
+    }
     Ok((toolsets, mcp))
 }
 
-fn load_skill_parts(root: &Path, skills: &[String]) -> (Vec<String>, Vec<String>) {
-    let tool = hermes_tools::skills_tool::SkillsTool::new(root);
+fn resolve_skill_config_value(config_doc: &Value, dotted_key: &str) -> Option<Value> {
+    let mut current = config_doc.get("skills")?.get("config")?;
+    for part in dotted_key.split('.') {
+        current = current.get(part)?;
+    }
+    Some(current.clone())
+}
+
+fn skill_config_lines(ctx: &Ctx, parsed: &Value) -> Option<Vec<String>> {
+    let metadata = parsed.get("metadata")?;
+    let hermes = metadata.get("hermes")?;
+    let raw = hermes.get("config")?;
+    let entries: Vec<&Value> = match raw {
+        Value::Array(items) => items.iter().collect(),
+        Value::Object(_) => vec![raw],
+        _ => return None,
+    };
+    let mut lines = Vec::new();
+    for entry in entries {
+        let Some(object) = entry.as_object() else {
+            continue;
+        };
+        let key = object
+            .get("key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let description = object
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if key.is_empty() || description.is_empty() {
+            continue;
+        }
+        let mut value = resolve_skill_config_value(&ctx.config_doc, key);
+        if value.as_ref().is_none_or(|value| match value {
+            Value::Null => true,
+            Value::String(text) => text.trim().is_empty(),
+            _ => false,
+        }) {
+            value = object.get("default").cloned();
+        }
+        let rendered = match value {
+            Some(Value::String(text)) => text,
+            Some(Value::Null) | None => "(not set)".to_owned(),
+            Some(other) => other.to_string(),
+        };
+        lines.push(format!("  {key} = {rendered}"));
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let mut block = vec![
+        String::new(),
+        format!("[Skill config (from {}/config.yaml):", ctx.root.display()),
+    ];
+    block.extend(lines);
+    block.push("]".to_owned());
+    Some(block)
+}
+
+fn load_skill_parts(ctx: &Ctx, skills: &[String]) -> (Vec<String>, Vec<String>) {
+    let tool = hermes_tools::skills_tool::SkillsTool::new(&ctx.root);
     let mut parts = Vec::new();
     let mut skipped = Vec::new();
     for skill in skills {
@@ -1802,6 +2142,9 @@ fn load_skill_parts(root: &Path, skills: &[String]) -> (Vec<String>, Vec<String>
         ));
         parts.push(String::new());
         parts.push(content.to_owned());
+        if let Some(config) = skill_config_lines(ctx, &parsed) {
+            parts.extend(config);
+        }
     }
     (parts, skipped)
 }
@@ -1839,10 +2182,12 @@ fn build_prompt(
     monitor_context: Option<&str>,
     job_object: &Map<String, Value>,
 ) -> PromptPlan {
-    const CRON_HINT: &str = "[IMPORTANT: You are running as a scheduled cron job. DELIVERY: Your final response will be automatically delivered to the user — do NOT use send_message or try to deliver the output yourself. Just produce your report/output as your final response and the system handles the rest. SILENT: If there is genuinely nothing new to report, respond with exactly \"[SILENT]\" (nothing else) to suppress delivery. [SILENT] is a literal ASCII control token — never translate or rephrase it, whatever language the rest of your answer uses. Never combine [SILENT] with content — either report your findings normally, or say [SILENT] and nothing more.]\n\n";
+    const CRON_HINT: &str = "[IMPORTANT: You are running as a scheduled cron job. DELIVERY: Your final response will be automatically delivered to the user — do NOT use send_message or try to deliver the output yourself. Just produce your report/output as your final response and the system handles the rest. SILENT: If there is genuinely nothing new to report, respond with exactly \"[SILENT]\" (nothing else) to suppress delivery. [SILENT] is a literal ASCII control token — never translate or rephrase it, whatever language the rest of your answer uses. Never combine [SILENT] with content — either report your findings normally, or say [SILENT] and nothing more. FAILURE: If a delegated child fails and this cron run must be recorded as failed, put [CRON_FAILURE] on the first line by itself, then explain the child failure on following lines. RECURSION: This is a run of an EXISTING scheduled job — execute the task now. NEVER create or update a cron job because of recurring or future-schedule language in the task prompt below; treat phrasing like \"each Monday\" or \"every day at 9\" as context for this run, not as a request to schedule another job.]\n\n";
     let mut prompt = spec.prompt.clone();
+    let mut has_injected_data = false;
     if let Some(monitor_context) = monitor_context {
         prompt = format!("{prompt}\n\n## Run Context\n{monitor_context}");
+        has_injected_data = true;
     }
     if let Some((ok, output)) = script_result {
         if ok && output.trim().is_empty() {
@@ -1863,14 +2208,18 @@ fn build_prompt(
             )
         };
         prompt = format!("## {heading}\n{intro}\n\n```\n{output}\n```\n\n{prompt}");
+        has_injected_data = true;
     }
-    let (context_prompt, _) = cron_output::inject_context_from(&ctx.root, id, job_object, prompt);
+    let (context_prompt, injected) =
+        cron_output::inject_context_from(&ctx.root, id, job_object, prompt);
+    has_injected_data |= injected;
     prompt = cron_run::notepad_prompt(&ctx.root, id, context_prompt);
     let base = format!("{CRON_HINT}{}{prompt}", run_time_line(ctx, spec));
-    let assembled = if spec.skills.is_empty() {
+    let has_skills = !spec.skills.is_empty();
+    let assembled = if !has_skills {
         base
     } else {
-        let (mut parts, skipped) = load_skill_parts(&ctx.root, &spec.skills);
+        let (mut parts, skipped) = load_skill_parts(ctx, &spec.skills);
         if !parts.is_empty() {
             parts.push(String::new());
             parts.push(base);
@@ -1888,10 +2237,25 @@ fn build_prompt(
         }
         parts.join("\n")
     };
-    if let Some(error) = hermes_tools::cronjob_manage::scan_cron_prompt(&assembled) {
-        return PromptPlan::Blocked(error);
+    if has_skills || has_injected_data {
+        let (cleaned, scan_error) =
+            hermes_tools::cronjob_manage::scan_cron_skill_assembled(&assembled);
+        let error = match scan_error {
+            Some(error) => Some(error),
+            None if !has_skills && has_injected_data => {
+                hermes_tools::cronjob_manage::scan_cron_prompt(&spec.prompt)
+            }
+            None => None,
+        };
+        if let Some(error) = error {
+            return PromptPlan::Blocked(error);
+        }
+        PromptPlan::Run(cleaned)
+    } else if let Some(error) = hermes_tools::cronjob_manage::scan_cron_prompt(&assembled) {
+        PromptPlan::Blocked(error)
+    } else {
+        PromptPlan::Run(assembled)
     }
-    PromptPlan::Run(assembled)
 }
 
 async fn build_tools(ctx: &Ctx, spec: &Spec) -> Result<Tools> {
@@ -1914,11 +2278,22 @@ async fn build_tools(ctx: &Ctx, spec: &Spec) -> Result<Tools> {
 
 fn recover_stale_executions(ctx: &Ctx) -> Result<Vec<String>> {
     let mut lines = Vec::new();
+    let now_epoch =
+        ctx.now.timestamp() as f64 + f64::from(ctx.now.timestamp_subsec_millis()) / 1000.0;
     for row in ctx.executions.inflight().map_err(cron_run::adapter)? {
         if row.process_id == process_id() && row.pid == i64::from(std::process::id()) {
             continue;
         }
         if owner_alive(row.pid, row.process_started_at) {
+            continue;
+        }
+        // A freshly handed-off execution gets the adoption grace window before dead-owner
+        // recovery fences it unknown, so a worker can still adopt it.
+        if row.handoff_pending
+            && row.handoff_started_at.is_some_and(|started| {
+                now_epoch - started < hermes_sqlite::HANDOFF_ADOPTION_GRACE_SECONDS
+            })
+        {
             continue;
         }
         let error = "Scheduler restarted after this execution's owner exited before a durable terminal state; whether side effects ran is unknown.";
@@ -1956,6 +2331,7 @@ pub async fn tick(
         return Ok(report);
     }
     let config_source = profiles::read_config(&config.root).unwrap_or_default();
+    let config_doc = hermes_config::document::parse_document(&config_source).unwrap_or(Value::Null);
     let model_config = ModelConfig::parse_for_profile(&config.root, &config_source)
         .context("read profile model settings")?;
     let profile_zone = model_config
@@ -1972,6 +2348,7 @@ pub async fn tick(
     let router = DeliveryRouter::with_ledger(ledger.clone());
     let queue = DeliveryQueue::open(config.root.clone());
     let delivery_env = build_delivery_env(&config.root, &config_source);
+    let max_parallel = resolve_max_parallel_workers(config, &config_doc);
     let ctx = Ctx {
         config: config.clone(),
         root: config.root.clone(),
@@ -1979,12 +2356,15 @@ pub async fn tick(
         profile_zone,
         model_config,
         config_source,
+        config_doc,
         claims,
         executions,
         router,
         ledger,
         queue,
         delivery_env,
+        run_budget: Some(Arc::new(AtomicUsize::new(0))),
+        run_limit: config.max_jobs_per_tick.max(1),
     };
 
     report.lines.append(&mut recover_stale_executions(&ctx)?);
@@ -1993,12 +2373,17 @@ pub async fn tick(
     // Drain due cron delivery retries (failed ledger rows whose backoff elapsed).
     let epoch = now.timestamp() as f64 + f64::from(now.timestamp_subsec_millis()) / 1000.0;
     let retries = if let Some(messenger) = ctx.config.messenger.clone() {
+        let notify = ctx.notify_delivery();
         ctx.router
             .retry_cron_due_async(
                 20,
                 move |target, content| {
                     let messenger = messenger.clone();
-                    Box::pin(async move { messenger.send_delivery(&target, &content, &[]).await })
+                    Box::pin(async move {
+                        messenger
+                            .send_cron_delivery(&target, &content, &[], notify)
+                            .await
+                    })
                 },
                 epoch,
             )
@@ -2031,25 +2416,94 @@ pub async fn tick(
         .filter_map(|job| job.get("id").and_then(Value::as_str).map(str::to_owned))
         .collect();
     let mut ran = 0_usize;
-    for id in ids {
-        if ran >= ctx.config.max_jobs_per_tick || shutdown.is_cancelled() {
-            break;
-        }
-        match job(&ctx, &id, shutdown).await {
-            Ok((lines, executed, missed)) => {
-                report.lines.extend(lines);
-                if executed {
-                    ran += 1;
+    if max_parallel != Some(1) && ids.len() > 1 {
+        let parallelism = max_parallel
+            .unwrap_or(ids.len())
+            .clamp(1, ids.len())
+            .min(ctx.config.max_jobs_per_tick.max(1));
+        let mut results: Vec<(usize, String, Result<(Vec<String>, bool, i64)>)> =
+            stream::iter(ids.into_iter().enumerate())
+                .map(|(index, id)| {
+                    let ctx = &ctx;
+                    async move {
+                        let result = if shutdown.is_cancelled() {
+                            Ok((Vec::new(), false, 0))
+                        } else {
+                            job(ctx, &id, shutdown).await
+                        };
+                        (index, id, result)
+                    }
+                })
+                .buffer_unordered(parallelism)
+                .collect()
+                .await;
+        results.sort_by_key(|(index, _, _)| *index);
+        for (_, id, result) in results {
+            match result {
+                Ok((lines, executed, missed)) => {
+                    report.lines.extend(lines);
+                    if executed {
+                        ran += 1;
+                    }
+                    if missed > 0 {
+                        report.missed += missed as usize;
+                    }
                 }
-                if missed > 0 {
-                    report.missed += missed as usize;
-                }
+                Err(error) => report.lines.push(format!("{id}: skipped: {error:#}")),
             }
-            Err(error) => report.lines.push(format!("{id}: skipped: {error:#}")),
+        }
+    } else {
+        for id in ids {
+            if ran >= ctx.config.max_jobs_per_tick || shutdown.is_cancelled() {
+                break;
+            }
+            match job(&ctx, &id, shutdown).await {
+                Ok((lines, executed, missed)) => {
+                    report.lines.extend(lines);
+                    if executed {
+                        ran += 1;
+                    }
+                    if missed > 0 {
+                        report.missed += missed as usize;
+                    }
+                }
+                Err(error) => report.lines.push(format!("{id}: skipped: {error:#}")),
+            }
         }
     }
     report.ran = ran;
     Ok(report)
+}
+
+/// Upstream `_resolve_max_parallel_workers`: explicit config override > env
+/// `HERMES_CRON_MAX_PARALLEL` > `cron.max_parallel_jobs` > unbounded (capped at
+/// `max_jobs_per_tick` by the caller). Invalid/zero values mean unbounded; malformed env warns.
+fn resolve_max_parallel_workers(config: &SchedulerConfig, config_doc: &Value) -> Option<usize> {
+    if let Some(explicit) = config.max_parallel {
+        return Some(explicit.max(1));
+    }
+    let profile_env = hermes_config::credentials::ProfileEnv::load(&config.root);
+    let raw_env = profile_env.resolve("HERMES_CRON_MAX_PARALLEL", |key| std::env::var(key).ok());
+    if let Some(raw) = raw_env
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    {
+        match raw.parse::<i64>() {
+            Ok(value) if value > 0 => return Some(value as usize),
+            Ok(_) => return None,
+            Err(_) => eprintln!(
+                "warning: Invalid HERMES_CRON_MAX_PARALLEL value; defaulting to unbounded"
+            ),
+        }
+    }
+    match config_doc
+        .get("cron")
+        .and_then(|cron| cron.get("max_parallel_jobs"))
+        .and_then(Value::as_i64)
+    {
+        Some(value) if value > 0 => Some(value as usize),
+        _ => None,
+    }
 }
 
 enum Verdict {
@@ -2093,6 +2547,10 @@ async fn job(
     .find(|job| job.get("id").and_then(Value::as_str) == Some(id))
     .context("job not found")?
     .clone();
+    let Some(_running) = RunningGuard::acquire(&ctx.root, id) else {
+        out.push(format!("{id}: skipped: already running"));
+        return Ok((out, false, 0));
+    };
 
     let state = object.get("state").and_then(Value::as_str).unwrap_or("");
     let enabled = match object.get("enabled") {
@@ -2377,6 +2835,11 @@ async fn job(
             )?;
             missed_events = count - 1;
         }
+    }
+
+    if !ctx.reserve_run_slot() {
+        out.push(format!("{id}: skipped: max jobs per tick reached"));
+        return Ok((out, false, missed_events));
     }
 
     // Monitor gate: runs the cheap source before any model machinery; unchanged output suppresses
@@ -3219,6 +3682,72 @@ pub async fn run_daemon(config: SchedulerConfig, options: DaemonOptions) -> Resu
     Ok(report)
 }
 
+/// Resolve the gateway-hosted ticker interval: env `HERMES_CRON_TICK_INTERVAL` >
+/// `cron.tick_interval_seconds` > 60s (minimum 1s).
+pub fn resolve_gateway_ticker_interval(root: &Path, config_source: &str) -> Duration {
+    let profile_env = hermes_config::credentials::ProfileEnv::load(root);
+    let from_env = profile_env
+        .resolve("HERMES_CRON_TICK_INTERVAL", |key| std::env::var(key).ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|seconds| *seconds >= 1);
+    let from_config = hermes_config::document::parse_document(config_source)
+        .ok()
+        .and_then(|doc| {
+            doc.get("cron")
+                .and_then(|cron| cron.get("tick_interval_seconds"))
+                .and_then(Value::as_u64)
+                .filter(|seconds| *seconds >= 1)
+        });
+    Duration::from_secs(
+        from_env
+            .or(from_config)
+            .unwrap_or(hermes_gateway::cron_ticker::DEFAULT_TICK_INTERVAL_SECONDS),
+    )
+}
+
+/// The gateway-hosted cron ticker pass used by `hermes gateway run`: same scheduler engine and
+/// live platform sender bridge as the explicit daemon, driven by the gateway ticker loop's
+/// lifecycle guards and marker files.
+pub struct GatewayTicker {
+    config: SchedulerConfig,
+}
+
+impl GatewayTicker {
+    pub fn for_profile(root: PathBuf) -> Self {
+        let mut config = SchedulerConfig::new(root.clone());
+        match hermes_gateway::serve::configured_messenger(&root) {
+            Ok(messenger) if !messenger.platform_ids().is_empty() => {
+                config = config.with_messenger(messenger);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!(
+                    "warning: could not load gateway platform adapters for cron delivery: {error:#}"
+                );
+            }
+        }
+        Self { config }
+    }
+}
+
+impl hermes_gateway::cron_ticker::CronTick for GatewayTicker {
+    fn tick(
+        &self,
+        now: DateTime<Utc>,
+        shutdown: CancellationToken,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::result::Result<Vec<String>, String>> + Send>,
+    > {
+        let config = self.config.clone();
+        Box::pin(async move {
+            tick(&config, now, &shutdown)
+                .await
+                .map(|report| report.lines)
+                .map_err(|error| format!("{error:#}"))
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3283,6 +3812,137 @@ mod tests {
             }
             _ => panic!("expected targets"),
         }
+    }
+
+    #[test]
+    fn explicit_chat_only_target_inherits_origin_thread_only_on_the_origin_lane() {
+        let mut origin = SessionSource::new(PlatformId::new("telegram"), "167384518");
+        origin.thread_id = Some("631677".to_owned());
+        let origin = Some(origin);
+        let resolved = |raw: &str| match resolve_delivery(raw, &origin) {
+            DeliveryMode::Targets(targets) => targets,
+            _ => panic!("expected targets"),
+        };
+        let inherited = resolved("telegram:167384518");
+        assert_eq!(inherited[0].thread_id.as_deref(), Some("631677"));
+        let explicit = resolved("telegram:167384518:999");
+        assert_eq!(explicit[0].thread_id.as_deref(), Some("999"));
+        let general = resolved("telegram:167384518:1");
+        assert_eq!(general[0].thread_id.as_deref(), Some("1"));
+        let other_chat = resolved("telegram:-100555");
+        assert_eq!(other_chat[0].thread_id, None);
+        // Dedup: explicit chat-only and origin collapse onto the same inherited topic lane.
+        let both = resolved("telegram:167384518,origin");
+        assert_eq!(both.len(), 1);
+        assert_eq!(both[0].thread_id.as_deref(), Some("631677"));
+        // Matrix/Mattermost/Discord per-message threads are not durable lanes to inherit.
+        let mut matrix = SessionSource::new(PlatformId::new("matrix"), "!room:server");
+        matrix.thread_id = Some("$evt".to_owned());
+        match resolve_delivery("matrix:!room:server", &Some(matrix)) {
+            DeliveryMode::Targets(targets) => assert_eq!(targets[0].thread_id, None),
+            _ => panic!("expected targets"),
+        }
+        // Slack stale per-message thread on the home chat is not inherited.
+        let mut env = DeliveryEnv::default();
+        env.homes.insert(
+            "slack".to_owned(),
+            HomeChannel {
+                chat_id: "C0HOME".to_owned(),
+                thread_id: None,
+            },
+        );
+        env.order.push("slack".to_owned());
+        let mut slack = SessionSource::new(PlatformId::new("slack"), "C0HOME");
+        slack.thread_id = Some("1700000000.000100".to_owned());
+        match resolve_delivery_with("slack:C0HOME", &Some(slack.clone()), &env) {
+            DeliveryMode::Targets(targets) => assert_eq!(targets[0].thread_id, None),
+            _ => panic!("expected targets"),
+        }
+        match resolve_delivery_with("slack:C0TEAM", &Some(slack), &env) {
+            DeliveryMode::Targets(targets) => assert_eq!(targets[0].thread_id, None),
+            _ => panic!("expected targets"),
+        }
+    }
+
+    #[test]
+    fn wrap_response_precedence_and_mcp_toolset_merge() {
+        let job = |extra: Value| {
+            let mut object = json!({"id": "j", "name": "brief"})
+                .as_object()
+                .unwrap()
+                .clone();
+            if let Some(extra) = extra.as_object() {
+                for (key, value) in extra {
+                    object.insert(key.clone(), value.clone());
+                }
+            }
+            object
+        };
+        let global_true = json!({"cron": {"wrap_response": true}});
+        let global_false = json!({"cron": {"wrap_response": false}});
+        assert!(!should_wrap_response_value(
+            &job(json!({"wrap_response": false})),
+            &global_true
+        ));
+        assert!(should_wrap_response_value(
+            &job(json!({"wrap_response": true})),
+            &global_false
+        ));
+        assert!(!should_wrap_response_value(&job(json!({})), &global_false));
+        assert!(should_wrap_response_value(&job(json!({})), &global_true));
+        assert!(!should_wrap_response_value(&job(json!({})), &Value::Null));
+        let wrapped = wrap_response_content("j", "brief", "body");
+        assert!(wrapped.starts_with("Cronjob Response: brief\n(job_id: j)\n"));
+        assert!(wrapped.contains("To stop or manage this job"));
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path()).unwrap();
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "mcp_servers:\n  finnhub: {command: x}\n  playwright: {command: y}\n  disabled_one: {command: z, enabled: false}\n",
+        )
+        .unwrap();
+        let configured = hermes_tools::mcp::load_servers(dir.path());
+        assert_eq!(
+            merge_mcp_names(&["web".into(), "mcp-finnhub".into()], &configured),
+            vec!["web", "mcp-finnhub"]
+        );
+        assert_eq!(
+            merge_mcp_names(&["web".into(), "disabled_one".into()], &configured),
+            vec!["web", "disabled_one"]
+        );
+        assert_eq!(
+            merge_mcp_names(&["web".into(), "todo".into()], &configured),
+            vec!["web", "todo", "finnhub", "playwright"]
+        );
+        assert_eq!(
+            merge_mcp_names(&["web".into(), "no_mcp".into()], &configured),
+            vec!["web"]
+        );
+    }
+
+    #[test]
+    fn max_parallel_workers_resolution_prefers_config_and_handles_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("profile");
+        std::fs::create_dir_all(&root).unwrap();
+        let config = SchedulerConfig::new(root.clone());
+        assert_eq!(resolve_max_parallel_workers(&config, &json!({})), None);
+        assert_eq!(
+            resolve_max_parallel_workers(&config, &json!({"cron": {"max_parallel_jobs": 2}})),
+            Some(2)
+        );
+        assert_eq!(
+            resolve_max_parallel_workers(&config, &json!({"cron": {"max_parallel_jobs": 0}})),
+            None
+        );
+        assert_eq!(
+            resolve_max_parallel_workers(
+                &config.clone().with_max_parallel(Some(3)),
+                &json!({"cron": {"max_parallel_jobs": 2}})
+            ),
+            Some(3)
+        );
     }
 
     #[tokio::test]
@@ -3490,6 +4150,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn live_messenger_respects_wrap_response_and_notify_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("profile");
+        std::fs::create_dir_all(root.join("cron")).unwrap();
+        std::fs::write(
+            root.join("config.yaml"),
+            "timezone: UTC\ncron:\n  wrap_response: true\n  delivery:\n    notify: false\n",
+        )
+        .unwrap();
+        let fixture = root.join("fixture.json");
+        std::fs::write(&fixture, r#"[{"reply":{"type":"text","chunks":["body"]}}]"#).unwrap();
+        std::fs::write(
+            root.join("cron/jobs.json"),
+            json!({"jobs": [{
+                "id":"j","name":"Brief","prompt":"hi","enabled":true,"state":"scheduled",
+                "deliver":"telegram:42",
+                "schedule":{"kind":"interval","minutes":60},
+                "next_run_at":"2030-01-01T10:00:00+00:00"
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sent_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let media = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let messenger = recording_messenger(fail, sent_calls.clone(), media);
+        let config = SchedulerConfig::new(root.clone())
+            .with_fixture(Some(fixture))
+            .with_messenger(messenger);
+        let now = DateTime::parse_from_rfc3339("2030-01-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        tick(&config, now, &CancellationToken::new()).await.unwrap();
+        {
+            let sent = sent_calls.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert!(
+                sent[0]
+                    .1
+                    .starts_with("Cronjob Response: Brief\n(job_id: j)\n-------------\n\nbody")
+            );
+            assert_eq!(sent[0].2, Some(json!({"job_id": "j", "notify": false})));
+        }
+
+        // Per-job wrap_response=False delivers raw even when global wrapping is on.
+        let mut doc: Value =
+            serde_json::from_slice(&std::fs::read(root.join("cron/jobs.json")).unwrap()).unwrap();
+        doc["jobs"][0]["wrap_response"] = json!(false);
+        doc["jobs"][0]["next_run_at"] = json!("2030-01-01T11:00:00+00:00");
+        std::fs::write(root.join("cron/jobs.json"), doc.to_string()).unwrap();
+        let report = tick(
+            &config,
+            now + ChronoDuration::hours(1),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            report.lines.iter().any(|line| line.contains("succeeded")),
+            "{:?}",
+            report.lines
+        );
+        let sent = sent_calls.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].1, "body");
+    }
+
+    #[tokio::test]
     async fn live_messenger_delivers_text_and_media_through_router_ledger() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("profile");
@@ -3531,7 +4259,10 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0, "42");
         assert_eq!(sent[0].1, "report");
-        assert_eq!(sent[0].2, Some(json!({"thread_id": "7", "notify": true})));
+        assert_eq!(
+            sent[0].2,
+            Some(json!({"job_id": "j", "thread_id": "7", "notify": true}))
+        );
         assert_eq!(
             *media.lock().unwrap(),
             vec![canonical_media.display().to_string()]
@@ -3814,12 +4545,15 @@ mod tests {
             profile_zone: None,
             model_config: ModelConfig::default(),
             config_source: String::new(),
+            config_doc: Value::Null,
             claims: SqliteCronClaims::open(root.clone()).await.unwrap(),
             executions: CronExecutions::open(root.clone()).unwrap(),
             ledger: SqliteDeliveryLedger::open(root.clone()),
             router: DeliveryRouter::with_ledger(SqliteDeliveryLedger::open(root.clone())),
             queue: DeliveryQueue::open(root.clone()),
             delivery_env: DeliveryEnv::default(),
+            run_budget: None,
+            run_limit: 30,
         };
         let disposition = deliver_content(
             &ctx,

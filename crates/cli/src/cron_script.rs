@@ -14,8 +14,10 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 /// Provider / messaging credentials stripped from cron script children (upstream
-/// `_STATIC_PROVIDER_ENV_BLOCKLIST`, reduced to the stable identifiers relevant to this port).
+/// `_STATIC_PROVIDER_ENV_BLOCKLIST` plus the adapter/config key families).
 const BLOCKED_ENV: &[&str] = &[
+    "GATEWAY_STATUS_REPORT_URL",
+    "GATEWAY_RELAY_SLEEP_URL",
     "OPENAI_BASE_URL",
     "OPENAI_API_KEY",
     "OPENAI_API_BASE",
@@ -29,6 +31,8 @@ const BLOCKED_ENV: &[&str] = &[
     "GOOGLE_API_KEY",
     "GEMINI_API_KEY",
     "GEMINI_BASE_URL",
+    "VERTEX_CREDENTIALS_PATH",
+    "GOOGLE_APPLICATION_CREDENTIALS",
     "DEEPSEEK_API_KEY",
     "MISTRAL_API_KEY",
     "GROQ_API_KEY",
@@ -40,29 +44,79 @@ const BLOCKED_ENV: &[&str] = &[
     "HELICONE_API_KEY",
     "PARALLEL_API_KEY",
     "FIRECRAWL_API_KEY",
+    "FIRECRAWL_API_URL",
     "TELEGRAM_HOME_CHANNEL",
+    "TELEGRAM_HOME_CHANNEL_NAME",
     "TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_ALLOWED_USERS",
     "DISCORD_HOME_CHANNEL",
+    "DISCORD_HOME_CHANNEL_NAME",
     "DISCORD_BOT_TOKEN",
+    "DISCORD_REQUIRE_MENTION",
+    "DISCORD_FREE_RESPONSE_CHANNELS",
+    "DISCORD_AUTO_THREAD",
     "SLACK_HOME_CHANNEL",
+    "SLACK_HOME_CHANNEL_NAME",
+    "SLACK_ALLOWED_USERS",
     "SLACK_BOT_TOKEN",
+    "WHATSAPP_ENABLED",
+    "WHATSAPP_MODE",
+    "WHATSAPP_ALLOWED_USERS",
+    "SIGNAL_HTTP_URL",
+    "SIGNAL_ACCOUNT",
+    "SIGNAL_ALLOWED_USERS",
+    "SIGNAL_GROUP_ALLOWED_USERS",
+    "SIGNAL_HOME_CHANNEL",
+    "SIGNAL_HOME_CHANNEL_NAME",
+    "SIGNAL_IGNORE_STORIES",
+    "EMAIL_ADDRESS",
     "EMAIL_PASSWORD",
+    "EMAIL_IMAP_HOST",
+    "EMAIL_SMTP_HOST",
+    "EMAIL_HOME_ADDRESS",
+    "EMAIL_HOME_ADDRESS_NAME",
+    "HERMES_DASHBOARD_SESSION_TOKEN",
+    "HERMES_TUI_SIDECAR_URL",
+    "HERMES_TUI_GATEWAY_URL",
+    "OSC7577_TOKEN",
+    "GATEWAY_ALLOWED_USERS",
     "GH_TOKEN",
     "GITHUB_TOKEN",
+    "GITHUB_APP_ID",
     "GITHUB_APP_PRIVATE_KEY_PATH",
+    "GITHUB_APP_INSTALLATION_ID",
     "MODAL_TOKEN_ID",
     "MODAL_TOKEN_SECRET",
     "DAYTONA_API_KEY",
+    "GATEWAY_RELAY_ID",
+    "GATEWAY_RELAY_SECRET",
+    "GATEWAY_RELAY_DELIVERY_KEY",
+    "VERCEL_OIDC_TOKEN",
     "VERCEL_TOKEN",
+    "VERCEL_PROJECT_ID",
+    "VERCEL_TEAM_ID",
     "NOUS_API_KEY",
     "QWEN_API_KEY",
     "HERMES_ANON_API_SECRET",
-    "HERMES_DASHBOARD_SESSION_TOKEN",
     "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD",
     "HERMES_DASHBOARD_BASIC_AUTH_SECRET",
     "HERMES_DASHBOARD_DRAIN_SECRET",
+    "HERMES_DASHBOARD_OIDC_CLIENT_SECRET",
     "HERMES_MEET_REALTIME_KEY",
     "HERMES_RUST_API_KEY",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "BRV_API_KEY",
+    "RETAINDB_API_KEY",
+    "RETAINDB_BASE_URL",
+    "MSGRAPH_CLIENT_SECRET",
+    "MSGRAPH_WEBHOOK_CLIENT_STATE",
+    "QQ_STT_API_KEY",
+    "QQ_CLIENT_SECRET",
+    "FEISHU_ENCRYPT_KEY",
+    "FEISHU_VERIFICATION_TOKEN",
+    "YUANBAO_APP_KEY",
+    "BWS_ACCESS_TOKEN",
+    "OP_SERVICE_ACCOUNT_TOKEN",
 ];
 
 fn blocked_env(name: &str) -> bool {
@@ -152,16 +206,37 @@ fn validate_python_interpreter(raw: &str) -> std::result::Result<String, String>
             expanded.display()
         ));
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Err(format!(
+                "Interpreter is not executable: {}",
+                expanded.display()
+            ));
+        }
+    }
     let raw_name = expanded
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let name = raw_name.strip_suffix(".exe").unwrap_or(&raw_name);
-    let not_python = !(name == "python"
-        || name == "python3"
-        || (name.starts_with("python3.") && name[8..].chars().all(|c| c.is_ascii_digit())));
-    if not_python || name.starts_with("pythonw") {
+    let resolved_name = std::fs::canonicalize(&expanded)
+        .ok()
+        .and_then(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let looks_python = |name: &str| {
+        let name = name.strip_suffix(".exe").unwrap_or(name);
+        !name.starts_with("pythonw")
+            && (name == "python"
+                || name == "python3"
+                || (name.starts_with("python3.") && name[8..].chars().all(|c| c.is_ascii_digit())))
+    };
+    if !looks_python(&raw_name) || !resolved_name.is_empty() && !looks_python(&resolved_name) {
         return Err(format!(
             "Interpreter must be a Python executable (python, python3, python3.12, ...): {}",
             expanded.display()
@@ -269,24 +344,230 @@ fn passthrough_names(root: &Path) -> Vec<String> {
     let Ok(document) = hermes_config::document::parse_document(&source) else {
         return Vec::new();
     };
-    document
+    let items: Vec<String> = match document
         .get("terminal")
         .and_then(|terminal| terminal.get("env_passthrough"))
-        .and_then(|value| value.as_array())
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.as_str())
-                .map(str::trim)
-                .filter(|name| {
-                    !name.is_empty()
-                        && !name.starts_with("HERMES_")
-                        && !BLOCKED_ENV.contains(&name.to_ascii_uppercase().as_str())
-                })
-                .map(str::to_owned)
-                .collect()
+    {
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        Some(serde_json::Value::String(text)) => text
+            .split([',', ' '])
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    };
+    items
+        .into_iter()
+        .filter(|name| {
+            valid_env_name(name)
+                && !name.to_ascii_uppercase().starts_with("HERMES_")
+                && !blocked_env(name)
         })
-        .unwrap_or_default()
+        .collect()
+}
+
+fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// Upstream `_windows_cron_python_invocation`: `pythonw.exe` discards captured output and uv venv
+/// shims re-exec the base interpreter; return the real interpreter plus the venv env overlay.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_python_invocation(
+    python_exe: &str,
+    existing_pythonpath: Option<&str>,
+) -> (String, Vec<(String, String)>) {
+    let mut interpreter = PathBuf::from(python_exe);
+    let venv_dir = interpreter
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let mut overlay = Vec::new();
+    if interpreter
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("pythonw.exe"))
+    {
+        let sibling = interpreter.with_file_name("python.exe");
+        if sibling.exists() {
+            interpreter = sibling;
+        }
+    }
+    let cfg = read_pyvenv_cfg(&venv_dir);
+    let home = cfg.get("home").map(String::as_str).unwrap_or("");
+    let site_packages = venv_dir.join("Lib").join("site-packages");
+    if cfg.contains_key("uv") && !home.is_empty() {
+        let base_python = Path::new(home).join("python.exe");
+        if base_python.exists() && site_packages.exists() {
+            interpreter = base_python;
+            overlay.push((
+                "VIRTUAL_ENV".to_owned(),
+                venv_dir.to_string_lossy().into_owned(),
+            ));
+            let mut entries = vec![site_packages.to_string_lossy().into_owned()];
+            if let Some(existing) = existing_pythonpath.filter(|value| !value.is_empty()) {
+                entries.push(existing.to_owned());
+            }
+            overlay.push((
+                "PYTHONPATH".to_owned(),
+                std::env::join_paths(entries)
+                    .map(|value| value.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            ));
+        }
+    }
+    (interpreter.to_string_lossy().into_owned(), overlay)
+}
+
+fn read_pyvenv_cfg(venv_dir: &Path) -> std::collections::BTreeMap<String, String> {
+    let Ok(text) = std::fs::read_to_string(venv_dir.join("pyvenv.cfg")) else {
+        return std::collections::BTreeMap::new();
+    };
+    let text = text.trim_start_matches('\u{feff}');
+    text.lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, value)| (key.trim().to_ascii_lowercase(), value.trim().to_owned()))
+        .collect()
+}
+
+/// Upstream `_windows_cron_bootstrap_argv`: process venv `.pth` files through `site.addsitedir`
+/// while preserving `python script.py`'s `sys.path[0]` and `runpy.run_path` semantics.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_cron_bootstrap_argv(
+    python_exe: &str,
+    overlay: &[(String, String)],
+    script_path: &str,
+) -> Vec<String> {
+    let site_packages = overlay
+        .iter()
+        .find(|(key, _)| key == "PYTHONPATH")
+        .and_then(|(_, value)| {
+            std::env::split_paths(value)
+                .find(|path| path.file_name().is_some_and(|name| name == "site-packages"))
+        })
+        .or_else(|| {
+            overlay
+                .iter()
+                .find(|(key, _)| key == "VIRTUAL_ENV")
+                .map(|(_, value)| Path::new(value).join("Lib").join("site-packages"))
+        });
+    let Some(site_packages) = site_packages.filter(|path| path.is_dir()) else {
+        return vec![python_exe.to_owned(), script_path.to_owned()];
+    };
+    let site = site_packages
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('\'', "\\'");
+    let bootstrap = format!(
+        "import os, runpy, site, sys;site.addsitedir('{site}');script = sys.argv[1];sys.argv = [script] + sys.argv[2:];sys.path.insert(0, os.path.dirname(os.path.abspath(script)));runpy.run_path(script, run_name='__main__')"
+    );
+    vec![
+        python_exe.to_owned(),
+        "-c".to_owned(),
+        bootstrap,
+        script_path.to_owned(),
+    ]
+}
+
+fn collect_json_string_values(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(text) => out.push(text.trim().to_owned()),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_json_string_values(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for item in map.values() {
+                collect_json_string_values(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Env names the profile's `config.yaml` points a credential at (`key_env` / `api_key_env`
+/// pointers and `${VAR}` refs in credential fields, excluding `mcp_servers`). Upstream
+/// `_home_declared_key_env`: a custom endpoint's key can use an operator-chosen name that no
+/// static provider registry knows, so scrub it by name from child processes.
+fn config_declared_key_envs(root: &Path) -> Vec<String> {
+    let Ok(source) = hermes_config::profile_config::read_config(root) else {
+        return Vec::new();
+    };
+    let Ok(mut document) = hermes_config::document::parse_document(&source) else {
+        return Vec::new();
+    };
+    if let Some(map) = document.as_object_mut() {
+        map.remove("mcp_servers");
+    }
+    let mut names = Vec::new();
+    fn env_refs_from_text(text: &str, names: &mut Vec<String>) {
+        let mut rest = text;
+        while let Some(start) = rest.find("${") {
+            let after = &rest[start + 2..];
+            let Some(end) = after.find('}') else {
+                break;
+            };
+            let name = after[..end]
+                .trim()
+                .strip_prefix("env:")
+                .unwrap_or(after[..end].trim());
+            if valid_env_name(name) {
+                names.push(name.to_ascii_uppercase());
+            }
+            rest = &after[end + 1..];
+        }
+    }
+    fn walk(value: &serde_json::Value, names: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, item) in map {
+                    if matches!(key.as_str(), "key_env" | "api_key_env") {
+                        let mut values = Vec::new();
+                        collect_json_string_values(item, &mut values);
+                        for value in values {
+                            if valid_env_name(&value) {
+                                names.push(value.to_ascii_uppercase());
+                            }
+                        }
+                    }
+                    let lower = key.to_ascii_lowercase();
+                    if lower.contains("key")
+                        || lower.contains("token")
+                        || lower.contains("secret")
+                        || lower.contains("password")
+                        || lower.contains("credential")
+                        || lower.contains("auth")
+                    {
+                        let mut values = Vec::new();
+                        collect_json_string_values(item, &mut values);
+                        for value in values {
+                            env_refs_from_text(&value, names);
+                        }
+                    }
+                    walk(item, names);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    walk(item, names);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(&document, &mut names);
+    names
 }
 
 fn script_command(
@@ -294,6 +575,7 @@ fn script_command(
     path: &Path,
     interpreter: Option<&str>,
 ) -> std::result::Result<Command, String> {
+    let declared_keys = config_declared_key_envs(root);
     let ext = path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -319,8 +601,28 @@ fn script_command(
         command
     } else {
         let python = python_executable(root, interpreter)?;
-        let mut command = Command::new(python);
-        command.arg(path);
+        let existing_pythonpath = std::env::var("PYTHONPATH").ok();
+        let (python, overlay) = if cfg!(windows) {
+            let (python, overlay) =
+                windows_python_invocation(&python, existing_pythonpath.as_deref());
+            (python, overlay)
+        } else {
+            (python, Vec::new())
+        };
+        let mut command = if cfg!(windows) && !overlay.is_empty() {
+            let mut argv = windows_cron_bootstrap_argv(&python, &overlay, &path.to_string_lossy());
+            let executable = argv.remove(0);
+            let mut command = Command::new(executable);
+            command.args(argv);
+            command
+        } else {
+            let mut command = Command::new(python);
+            command.arg(path);
+            command
+        };
+        for (key, value) in &overlay {
+            command.env(key, value);
+        }
         command
     };
     command.current_dir(script_working_dir(path));
@@ -333,7 +635,7 @@ fn script_command(
     command.process_group(0);
     command.env_clear();
     for (key, value) in std::env::vars() {
-        if !blocked_env(&key) {
+        if !blocked_env(&key) && !declared_keys.contains(&key.to_ascii_uppercase()) {
             command.env(key, value);
         }
     }
@@ -342,6 +644,9 @@ fn script_command(
     command.env("HERMES_HOME", root);
     let profile_env = hermes_config::credentials::ProfileEnv::load(root);
     for name in passthrough_names(root) {
+        if declared_keys.contains(&name.to_ascii_uppercase()) || blocked_env(&name) {
+            continue;
+        }
         if let Some(value) = profile_env
             .resolve(&name, |key| std::env::var(key).ok())
             .or_else(|| std::env::var(&name).ok())
@@ -352,16 +657,30 @@ fn script_command(
     Ok(command)
 }
 
-/// Kill the direct child and, on Unix, its whole process group so backgrounded grandchildren
-/// cannot keep pipes open or keep running after a cancel/timeout.
+/// Kill the direct child and, on Unix, its whole process tree so backgrounded setsid
+/// grandchildren cannot keep pipes open or keep running after a cancel/timeout.
 async fn kill_script_group(child: &mut tokio::process::Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
+        let descendants = descendant_pids(pid).await;
         let _ = Command::new("kill")
             .arg("-KILL")
             .arg(format!("-{pid}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status()
             .await;
+        for descendant in descendants.into_iter().rev() {
+            let _ = Command::new("kill")
+                .arg("-KILL")
+                .arg(descendant.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
     }
     #[cfg(windows)]
     if let Some(pid) = child.id() {
@@ -377,6 +696,45 @@ async fn kill_script_group(child: &mut tokio::process::Child) {
             .await;
     }
     let _ = child.kill().await;
+}
+
+/// Snapshot descendant pids via `ps` (POSIX); best-effort and bounded to the process tree.
+#[cfg(unix)]
+async fn descendant_pids(root: u32) -> Vec<u32> {
+    let Ok(output) = Command::new("ps")
+        .args(["-ax", "-o", "pid=,ppid="])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+    else {
+        return Vec::new();
+    };
+    let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(pid), Some(ppid)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let (Ok(pid), Ok(ppid)) = (pid.parse::<u32>(), ppid.parse::<u32>()) else {
+            continue;
+        };
+        if pid != root && pid > 1 {
+            children.entry(ppid).or_default().push(pid);
+        }
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(parent) = stack.pop() {
+        if let Some(next) = children.get(&parent) {
+            for pid in next {
+                out.push(*pid);
+                stack.push(*pid);
+            }
+        }
+    }
+    out
 }
 
 /// Wake gate: false only if the last non-empty stdout line is JSON `{"wakeAgent": false}`.
@@ -657,6 +1015,142 @@ mod tests {
             candidate.display().to_string()
         );
         assert!(python_executable(root, Some("python3")).is_err());
+    }
+
+    #[test]
+    fn configured_interpreter_validation_rejects_non_python_and_non_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let plain = root.join("not_executable");
+        std::fs::write(&plain, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            let error = validate_python_interpreter(plain.to_str().unwrap()).unwrap_err();
+            assert!(error.contains("not executable"), "{error}");
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&plain).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&plain, permissions).unwrap();
+        }
+        let error = validate_python_interpreter(plain.to_str().unwrap()).unwrap_err();
+        assert!(error.contains("must be a Python executable"), "{error}");
+
+        let python = root.join(if cfg!(windows) {
+            "python.exe"
+        } else {
+            "python"
+        });
+        std::fs::write(&python, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&python).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&python, permissions).unwrap();
+        }
+        assert!(validate_python_interpreter(python.to_str().unwrap()).is_ok());
+
+        let pythonw = root.join(if cfg!(windows) {
+            "pythonw.exe"
+        } else {
+            "pythonw"
+        });
+        std::fs::write(&pythonw, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&pythonw).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&pythonw, permissions).unwrap();
+        }
+        let error = validate_python_interpreter(pythonw.to_str().unwrap()).unwrap_err();
+        assert!(error.contains("must be a Python executable"), "{error}");
+        #[cfg(unix)]
+        {
+            let bash_link = root.join("python3");
+            std::os::unix::fs::symlink("/bin/sh", &bash_link).unwrap();
+            let error = validate_python_interpreter(bash_link.to_str().unwrap()).unwrap_err();
+            assert!(error.contains("must be a Python executable"), "{error}");
+        }
+    }
+
+    #[test]
+    fn windows_uv_venv_disables_launcher_and_builds_site_packages_bootstrap() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let venv = root.join("venv");
+        let scripts_dir = venv.join("Scripts");
+        let site_packages = venv.join("Lib").join("site-packages");
+        let base = root.join("base");
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+        std::fs::create_dir_all(&site_packages).unwrap();
+        std::fs::create_dir_all(&base).unwrap();
+        let venv_python = scripts_dir.join("python.exe");
+        let base_python = base.join("python.exe");
+        std::fs::write(&venv_python, b"").unwrap();
+        std::fs::write(&base_python, b"").unwrap();
+        std::fs::write(
+            venv.join("pyvenv.cfg"),
+            format!("home = {}\nuv = true\n", base.display()),
+        )
+        .unwrap();
+        let (interpreter, overlay) =
+            windows_python_invocation(venv_python.to_str().unwrap(), Some("/existing/pythonpath"));
+        assert_eq!(interpreter, base_python.to_string_lossy());
+        assert!(
+            overlay
+                .iter()
+                .any(|(key, value)| key == "VIRTUAL_ENV" && value == &venv.to_string_lossy())
+        );
+        let pythonpath = overlay
+            .iter()
+            .find(|(key, _)| key == "PYTHONPATH")
+            .map(|(_, value)| value.as_str())
+            .unwrap();
+        assert!(pythonpath.contains(&site_packages.to_string_lossy().to_string()));
+        assert!(pythonpath.contains("/existing/pythonpath"));
+        let argv = windows_cron_bootstrap_argv(&interpreter, &overlay, "/scripts/probe.py");
+        assert_eq!(argv[0], interpreter);
+        assert_eq!(argv[1], "-c");
+        assert!(argv[2].contains("site.addsitedir"));
+        assert!(argv[2].contains("runpy.run_path"));
+        assert_eq!(argv[3], "/scripts/probe.py");
+        // Missing site-packages falls back to a plain invocation.
+        let plain = windows_cron_bootstrap_argv("python.exe", &[], "/scripts/probe.py");
+        assert_eq!(plain, vec!["python.exe", "/scripts/probe.py"]);
+    }
+
+    #[tokio::test]
+    async fn provider_blocklist_and_profile_dotenv_values_are_enforced() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::write(
+            root.join("config.yaml"),
+            "terminal:\n  env_passthrough: [CUSTOM_PROFILE_ONLY]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".env"),
+            "CUSTOM_PROFILE_ONLY=from-profile\nOPENAI_API_KEY=sk-leak\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("scripts/probe.sh"),
+            "echo \"${CUSTOM_PROFILE_ONLY:-unset}:${OPENAI_API_KEY:-unset}:${HERMES_TUI_GATEWAY_URL:-unset}\"\n",
+        )
+        .unwrap();
+        let (ok, output) = run_script(
+            root,
+            "probe.sh",
+            None,
+            None,
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(ok, "{output}");
+        assert_eq!(output, "from-profile:unset:unset");
     }
 
     #[tokio::test]

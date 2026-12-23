@@ -1395,6 +1395,17 @@ fn forget_rule_hit(prompt: &str) -> bool {
     })
 }
 
+/// Upstream `_scan_cron_skill_assembled`: loose scan of the assembled prompt (skills and injected
+/// runtime data included). Invisible unicode is sanitized instead of blocked (the raw user prompt
+/// keeps the hard block), and only unambiguous injection directives are checked so prose in
+/// security runbooks does not false-positive. Returns `(cleaned_prompt, error)`.
+pub fn scan_cron_skill_assembled(assembled: &str) -> (String, Option<String>) {
+    let (cleaned, _removed) = strip_invisible_unicode(assembled);
+    let (threats, _) = cron_patterns();
+    let error = first_pattern_error(&cleaned, &threats[..4.min(threats.len())]);
+    (cleaned, error)
+}
+
 /// Upstream `_scan_cron_prompt`: strict scan of the user-supplied prompt.
 /// Returns an error string when blocked, else `None`.
 pub fn scan_cron_prompt(prompt: &str) -> Option<String> {
@@ -1524,8 +1535,27 @@ fn validate_mode(
     Ok(())
 }
 
-fn contains_lifecycle_command(text: &str) -> bool {
+fn current_profile_name(root: &Path) -> String {
+    let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let under_profiles = canonical
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        == Some("profiles");
+    if under_profiles {
+        canonical
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| "default".to_owned())
+    } else {
+        "default".to_owned()
+    }
+}
+
+fn contains_lifecycle_command(text: &str, current_profile: &str) -> bool {
     static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
+    static PROFILE_FLAG: OnceLock<Regex> = OnceLock::new();
     let patterns = PATTERNS.get_or_init(|| {
         [
             r"(?i)(?:^|[^/\w.\-])hermes(?:\.(?:exe|cmd|bat|com|ps1))?\s+gateway\s+(?:restart|stop|uninstall)\b",
@@ -1533,7 +1563,6 @@ fn contains_lifecycle_command(text: &str) -> bool {
             r"(?i)systemctl\s+(?:-\S+\s+)*(?:restart|stop|start)\b[^\n]*\bhermes[.\-]?gateway",
             r"(?i)\b(?:p?kill|taskkill|stop-process)\b[^\n]*\bhermes\b[^\n]*\bgateway",
             r"(?i)\b(?:p?kill|taskkill|stop-process)\b[^\n]*\bgateway\b[^\n]*\bhermes",
-            r"(?i)(?:hermes\s+)(?:-\S+\s+)*(?:(?:-p|--profile)[=\s]+([^\s]+)\s+)?gateway\s+(?:restart|stop)\b",
             r"(?i)\b(?:pkill|killall)\b[^\n]*\bpythonw?(?:\d+(?:\.\d+)*)?(?:\.exe)?\b",
             r"(?i)taskkill\b[^\n]*(?:/im|/fi)\b[^\n]*\bpythonw?(?:\d+(?:\.\d+)*)?(?:\.exe)?\b",
         ]
@@ -1541,7 +1570,173 @@ fn contains_lifecycle_command(text: &str) -> bool {
         .map(|pattern| Regex::new(pattern).expect("lifecycle pattern"))
         .collect()
     });
-    patterns.iter().any(|pattern| pattern.is_match(text))
+    if patterns.iter().any(|pattern| pattern.is_match(text)) {
+        return true;
+    }
+    // `hermes -p <profile> gateway restart|stop` is blocked only when the named profile is the
+    // one running the guard; sibling-profile fleet operations stay allowed.
+    let profile_pattern = PROFILE_FLAG.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?:^|[^/\w.\-])hermes(?:\.(?:exe|cmd|bat|com|ps1))?(?:\s+-\S+)*?\s+(?:--profile=([^\s]+)|(?:-p|--profile)\s+([^\s]+))\s+gateway\s+(?:restart|stop)\b"#,
+        )
+        .expect("profile lifecycle pattern")
+    });
+    for captures in profile_pattern.captures_iter(text) {
+        let named = captures
+            .get(1)
+            .or_else(|| captures.get(2))
+            .map(|value| value.as_str().trim().trim_matches(['"', '\'']));
+        if named.is_some_and(|name| name.eq_ignore_ascii_case(current_profile)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn quote_delimiter(token: &str) -> bool {
+    let token = token.trim();
+    token.contains('\'') || token.contains('"') || token.contains('\\')
+}
+
+fn executable_consumer(line_before_heredoc: &str) -> bool {
+    let lower = line_before_heredoc.to_ascii_lowercase();
+    let has_shell = regex::Regex::new(r"(?i)\b(?:sh|bash|dash|zsh|ksh)\b")
+        .expect("shell regex")
+        .is_match(line_before_heredoc);
+    let has_code = regex::Regex::new(r"(?i)\b(?:python[0-9.]*|osascript|node|ruby|perl)\b")
+        .expect("code regex")
+        .is_match(line_before_heredoc);
+    // `cat <<'EOF' | bash` or `... | sh` executes through a shell downstream of the pipe.
+    let piped_shell = lower.contains("| sh")
+        || lower.contains("| bash")
+        || lower.contains("| zsh")
+        || lower.contains("| dash")
+        || lower.contains("| eval");
+    has_shell || has_code || piped_shell
+}
+
+/// Blank provably-inert quoted heredoc bodies (documentation/data consumed by cat/tee or data
+/// filters) before the direct lifecycle scan. Unquoted delimiters, shell/script consumers and
+/// code consumers stay visible so executable payloads are still scanned.
+fn strip_inert_heredoc_bodies(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let lines: Vec<&str> = text.lines().collect();
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        let stripped_line = line.to_owned();
+        if let Some(start) = line.find("<<")
+            && let Some(delimiter) = heredoc_delimiter(&line[start + 2..])
+        {
+            let raw_delim = line[start + 2..]
+                .trim_start_matches(['-'])
+                .split_whitespace()
+                .next()
+                .unwrap_or("");
+            let quoted = quote_delimiter(raw_delim);
+            let _before = &line[..start];
+            if quoted && !executable_consumer(line) {
+                // Find terminator; if absent fail open and keep the text.
+                let mut cursor = index + 1;
+                while cursor < lines.len() && lines[cursor].trim() != delimiter {
+                    cursor += 1;
+                }
+                if cursor < lines.len() {
+                    out.push_str(&stripped_line);
+                    out.push('\n');
+                    for _ in index + 1..=cursor {
+                        out.push('\n');
+                    }
+                    index = cursor + 1;
+                    continue;
+                }
+            }
+        }
+        out.push_str(&stripped_line);
+        out.push('\n');
+        index += 1;
+    }
+    out
+}
+
+fn heredoc_written_lifecycle(command: &str, current_profile: &str) -> bool {
+    let lines: Vec<&str> = command.lines().collect();
+    let path_regex =
+        Regex::new(r#"(?:>>?|tee\s+)\s*["']?([^\s"'|&;]+\.(?:sh|bash|py))"#).expect("heredoc path");
+    let exec_regex = Regex::new(r"(?i)\b(?:bash|sh|zsh|dash|ksh|python[0-9.]*|nohup|systemd-run|su|runuser|env|source)\b|(?m)^\s*(?:\./|\S*/)\S+").expect("heredoc exec");
+    let mut index = 0;
+    let mut written: std::collections::BTreeMap<String, Vec<(usize, String)>> =
+        std::collections::BTreeMap::new();
+    while index < lines.len() {
+        let line = lines[index];
+        if let Some(start) = line.find("<<")
+            && let Some(target) = path_regex
+                .captures(line)
+                .and_then(|captures| captures.get(1))
+                .map(|value| value.as_str().to_owned())
+        {
+            if let Some(delimiter) = heredoc_delimiter(&line[start + 2..]) {
+                let mut body = String::new();
+                let mut cursor = index + 1;
+                while cursor < lines.len() && lines[cursor].trim() != delimiter {
+                    body.push_str(lines[cursor]);
+                    body.push('\n');
+                    cursor += 1;
+                }
+                if cursor < lines.len() {
+                    written.entry(target).or_default().push((cursor + 1, body));
+                    index = cursor;
+                }
+            }
+        }
+        index += 1;
+    }
+    for (target, versions) in written {
+        let base = Path::new(&target)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&target);
+        let mentions_target = |line: &str| {
+            line.contains(&target)
+                || line.split_whitespace().any(|token| {
+                    token.trim_matches(['\'', '"', ';', '&']) == target
+                        || token
+                            .trim_matches(['\'', '"', ';', '&'])
+                            .ends_with(&format!("/{base}"))
+                        || token.trim_matches(['\'', '"', ';', '&']) == base
+                })
+        };
+        let executed_after = |after_line: usize| {
+            let tail = lines[after_line.min(lines.len())..].join("\n");
+            // Only a line that actually launches the written script counts; reading it as data does not.
+            tail.lines().any(|line| {
+                mentions_target(line)
+                    && (exec_regex.is_match(line) || line.trim_start().starts_with("./"))
+            })
+        };
+        let joined: String = versions.iter().map(|(_, body)| body.as_str()).collect();
+        let any_lifecycle = versions
+            .iter()
+            .any(|(_, body)| contains_lifecycle_command(body, current_profile))
+            || contains_lifecycle_command(&joined, current_profile);
+        if any_lifecycle
+            && versions
+                .iter()
+                .any(|(after_line, _)| executed_after(*after_line))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn heredoc_delimiter(rest: &str) -> Option<String> {
+    let token = rest
+        .trim_start_matches(['-'])
+        .split_whitespace()
+        .next()?
+        .trim_matches(['\'', '"']);
+    (!token.is_empty()).then(|| token.to_owned())
 }
 
 /// Runtime guard for a cron job's prompt and pre-run script, including referenced scripts.
@@ -1550,23 +1745,94 @@ pub fn check_cron_lifecycle(root: &Path, prompt: &str, script: Option<&str>) -> 
 }
 
 fn check_gateway_lifecycle(root: &Path, prompt: &str, script: Option<&str>) -> Result<(), String> {
+    const MAX_SCRIPT_BYTES: u64 = 1024 * 1024;
+    let current_profile = current_profile_name(root);
     let mut combined = prompt.to_owned();
+    let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(script) = script {
         let path = if Path::new(script).is_absolute() {
             PathBuf::from(script)
         } else {
             root.join("scripts").join(script)
         };
-        if let Ok(metadata) = fs::metadata(&path)
-            && metadata.is_file()
-            && metadata.len() <= 1024 * 1024
-            && let Ok(text) = fs::read_to_string(&path)
-        {
+        candidates.push(path);
+    }
+    // Referenced scripts named in the prompt (relative to the profile's scripts dir or absolute).
+    if let Ok(reference) = Regex::new(r#"["'`]?(~?/?[A-Za-z0-9_.\-/]+\.(?:sh|bash|py))["'`]?"#) {
+        for captures in reference.captures_iter(prompt) {
+            let raw = captures.get(1).map(|m| m.as_str()).unwrap_or_default();
+            if raw.is_empty() || candidates.len() >= 8 {
+                continue;
+            }
+            let path = if let Some(rest) = raw.strip_prefix("~/") {
+                std::env::var_os("HOME")
+                    .map(|home| PathBuf::from(home).join(rest))
+                    .unwrap_or_else(|| PathBuf::from(raw))
+            } else if Path::new(raw).is_absolute() {
+                PathBuf::from(raw)
+            } else {
+                root.join("scripts").join(raw)
+            };
+            if path.is_file() && !candidates.contains(&path) {
+                candidates.push(path);
+            }
+        }
+    }
+    for path in &candidates {
+        let text_lower = path.to_string_lossy().to_ascii_lowercase();
+        if text_lower.contains("mobile documents") || text_lower.contains("cloudstorage") {
+            // Cloud placeholder: leave unreadable files to the platform (do not spin on a stub).
+            continue;
+        }
+        let Ok(metadata) = fs::metadata(path) else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let is_own_script = script.is_some_and(|value| {
+            if Path::new(value).is_absolute() {
+                Path::new(value) == path
+            } else {
+                root.join("scripts").join(value) == *path
+            }
+        });
+        if metadata.len() > MAX_SCRIPT_BYTES {
+            if is_own_script {
+                return Err(format!(
+                    "Blocked: cron job script could not scan: `{}` is larger than the scan cap ({MAX_SCRIPT_BYTES} bytes)",
+                    path.display()
+                ));
+            }
+            continue;
+        }
+        let Ok(bytes) = fs::read(path) else {
+            if is_own_script {
+                return Err(format!(
+                    "Blocked: cron job script could not scan: `{}` could not be read",
+                    path.display()
+                ));
+            }
+            continue;
+        };
+        if bytes.starts_with(b"SQLite format 3\0") {
+            if is_own_script {
+                return Err(format!(
+                    "Blocked: cron job script could not scan: `{}` is a SQLite database",
+                    path.display()
+                ));
+            }
+            continue;
+        }
+        if let Ok(text) = String::from_utf8(bytes) {
             combined.push('\n');
             combined.push_str(&text);
         }
     }
-    if contains_lifecycle_command(&combined) {
+    let direct = strip_inert_heredoc_bodies(&combined);
+    if contains_lifecycle_command(&direct, &current_profile)
+        || heredoc_written_lifecycle(&combined, &current_profile)
+    {
         return Err(
             "Blocked: cron job contains a gateway lifecycle command or persistent launchctl submit operation. This is blocked to prevent agent-driven SIGTERM-respawn loops under launchd/systemd supervision (#30719). Run `hermes gateway restart` from a shell outside the running gateway instead."
                 .to_owned(),
@@ -3984,4 +4250,73 @@ pub fn check_cronjob_requirements() -> bool {
         || truthy_env("HERMES_GATEWAY_SESSION")
         || truthy_env("HERMES_EXEC_ASK")
         || truthy_env("HERMES_CRON_SESSION")
+}
+
+#[cfg(test)]
+mod lifecycle_guard_tests {
+    use super::check_cron_lifecycle;
+    use std::fs;
+
+    fn profile(name: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("profiles").join(name);
+        fs::create_dir_all(root.join("scripts")).unwrap();
+        (dir, root)
+    }
+
+    #[test]
+    fn profile_flag_blocks_self_and_allows_siblings() {
+        let (_dir, root) = profile("ops");
+        assert!(check_cron_lifecycle(&root, "hermes -p ops gateway restart", None).is_err());
+        assert!(check_cron_lifecycle(&root, "hermes --profile=ops gateway stop", None).is_err());
+        assert!(check_cron_lifecycle(&root, "hermes -p other gateway restart", None).is_ok());
+        assert!(check_cron_lifecycle(&root, "hermes gateway restart", None).is_err());
+    }
+
+    #[test]
+    fn inert_heredoc_runbook_allowed_but_written_then_run_and_code_consumers_block() {
+        let (dir, root) = profile("default");
+        let runbook = format!(
+            "cat > {}/runbook.txt <<'EOF'\na human can run: hermes gateway restart\nEOF\ncat {}/runbook.txt",
+            dir.path().display(),
+            dir.path().display()
+        );
+        assert!(check_cron_lifecycle(&root, &runbook, None).is_ok());
+
+        let script = dir.path().join("gw.sh");
+        let written = format!(
+            "cat > {} <<'EOF'\n#!/bin/sh\nhermes gateway restart\nEOF\nbash {}",
+            script.display(),
+            script.display()
+        );
+        assert!(check_cron_lifecycle(&root, &written, None).is_err());
+
+        let code_consumer = "python3 - <<'PY'\nimport os\nos.system('hermes gateway restart')\nPY";
+        assert!(check_cron_lifecycle(&root, code_consumer, None).is_err());
+        let unquoted = format!(
+            "cat > {}/x.sh <<EOF\nhermes gateway restart\nEOF\nbash {}/x.sh",
+            dir.path().display(),
+            dir.path().display()
+        );
+        assert!(check_cron_lifecycle(&root, &unquoted, None).is_err());
+    }
+
+    #[test]
+    fn referenced_and_unscannable_own_scripts_fail_closed() {
+        let (dir, root) = profile("default");
+        let referenced = root.join("scripts/helper.sh");
+        fs::write(&referenced, "hermes gateway restart\n").unwrap();
+        assert!(check_cron_lifecycle(&root, "run helper.sh now", None).is_err());
+
+        let oversized = root.join("scripts/big.sh");
+        fs::write(&oversized, vec![b'a'; 1024 * 1024 + 10]).unwrap();
+        let error = check_cron_lifecycle(&root, "run", Some("big.sh")).unwrap_err();
+        assert!(error.contains("could not scan"), "{error}");
+
+        let database = root.join("scripts/state.py");
+        fs::write(&database, b"SQLite format 3\0rest").unwrap();
+        let error = check_cron_lifecycle(&root, "run", Some("state.py")).unwrap_err();
+        assert!(error.contains("SQLite"), "{error}");
+        let _ = dir;
+    }
 }
