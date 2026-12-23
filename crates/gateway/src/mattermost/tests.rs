@@ -618,12 +618,14 @@ async fn outbound_media_policy_upload_and_ssrf_fallback() {
         .with_env(allow_all_env());
     assert!(platform.connect().await.unwrap());
 
+    let blocked = profile.path().join(".env");
+    std::fs::write(&blocked, "SECRET=1\n").unwrap();
     let denied = platform
         .send_media(
             "chan1",
             &MediaAttachment {
                 kind: MessageType::Document,
-                location: "/etc/hosts".to_owned(),
+                location: profile.path().join(".env").to_string_lossy().into_owned(),
                 mime_type: Some("text/plain".to_owned()),
                 file_name: Some("hosts".to_owned()),
             },

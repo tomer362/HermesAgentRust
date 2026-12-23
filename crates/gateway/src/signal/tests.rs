@@ -366,7 +366,10 @@ async fn connect_checks_daemon_health_and_polling_normalizes_and_dedupes() {
     assert_eq!(event.message_id.as_deref(), Some("1700000000000"));
     assert_eq!(event.media.len(), 1);
     assert!(std::path::Path::new(&event.media[0].location).is_file());
-    assert!(event.media[0].location.contains("/cache/documents/"));
+    assert!(
+        std::path::Path::new(&event.media[0].location)
+            .starts_with(profile.path().join("cache/documents"))
+    );
 
     // Duplicate, unmentioned group message and stories are dropped; only one event arrives.
     tokio::time::sleep(Duration::from_millis(80)).await;
@@ -506,12 +509,14 @@ async fn outbound_chunking_quotes_errors_reactions_and_media_policy() {
     assert!(limited.retryable);
 
     // Local media policy denial for a credential/system path.
+    let blocked = profile.path().join(".env");
+    std::fs::write(&blocked, "SECRET=1\n").unwrap();
     let denied = platform
         .send_media(
             "+15551234567",
             &MediaAttachment {
                 kind: MessageType::Document,
-                location: "/etc/hosts".to_owned(),
+                location: profile.path().join(".env").to_string_lossy().into_owned(),
                 mime_type: Some("text/plain".to_owned()),
                 file_name: Some("hosts".to_owned()),
             },

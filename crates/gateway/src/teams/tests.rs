@@ -434,12 +434,9 @@ async fn activity_normalization_mentions_threads_attachments_and_conversation_ty
             .iter()
             .all(|item| std::path::Path::new(&item.location).is_file())
     );
-    assert!(
-        event
-            .media
-            .iter()
-            .any(|item| item.location.contains("/cache/documents/"))
-    );
+    assert!(event.media.iter().any(|item| {
+        std::path::Path::new(&item.location).starts_with(profile.path().join("cache/documents"))
+    }));
     assert!(
         event
             .media
@@ -590,12 +587,14 @@ async fn outbound_media_policy_data_uri_reference_and_ssrf_rejection() {
         .with_profile(profile.path())
         .with_media_policy(MediaPolicy::from_profile(profile.path()));
 
+    let blocked = profile.path().join(".env");
+    std::fs::write(&blocked, "SECRET=1\n").unwrap();
     let denied = platform
         .send_media(
             "conv1",
             &MediaAttachment {
                 kind: MessageType::Document,
-                location: "/etc/hosts".to_owned(),
+                location: profile.path().join(".env").to_string_lossy().into_owned(),
                 mime_type: Some("text/plain".to_owned()),
                 file_name: Some("hosts".to_owned()),
             },
