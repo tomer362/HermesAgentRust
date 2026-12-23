@@ -1374,7 +1374,25 @@ async fn interaction_envelopes_authorize_slash_and_components_record_decisions()
     );
     assert_eq!(platform.interaction_decisions().len(), 1);
 
-    // Clarify card and choice click.
+    // Clarify card and choice click resolves a live gateway clarify entry.
+    let clarify_registry = Arc::new(crate::clarify::ClarifyRegistry::new());
+    clarify_registry.register(
+        "cid1",
+        "sess-2",
+        "Which environment?",
+        Some(vec!["staging".to_owned(), "production".to_owned()]),
+        false,
+        None,
+    );
+    platform.attach_clarify_registry(clarify_registry.clone());
+    let clarify_waiter = {
+        let registry = clarify_registry.clone();
+        tokio::spawn(async move {
+            registry
+                .wait_for_response("cid1", Some(Duration::from_secs(2)), None)
+                .await
+        })
+    };
     let clarify = platform
         .send_clarify(
             "500",
@@ -1401,6 +1419,15 @@ async fn interaction_envelopes_authorize_slash_and_components_record_decisions()
         "message": {"id": clarify_msg},
     });
     assert!(platform.handle_interaction(&clarify_click, &sender).await);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), clarify_waiter)
+            .await
+            .unwrap()
+            .unwrap()
+            .as_deref(),
+        Some("staging")
+    );
+    assert!(clarify_registry.get_pending("cid1").is_none());
     let callback = fake.calls("POST", "/callback").pop().unwrap();
     assert_eq!(callback.body["type"], json!(7));
     let decisions = platform.interaction_decisions();

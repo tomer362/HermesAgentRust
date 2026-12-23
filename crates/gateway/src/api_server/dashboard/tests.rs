@@ -64,6 +64,7 @@ pub(super) fn test_state(
         profile_name: Some("tester".to_owned()),
         idempotency_scope: Arc::from(super::super::idempotency::scope(Some("tester"), TOKEN)),
         approvals: Arc::new(ApprovalRegistry::default()),
+        clarify: Arc::new(crate::clarify::ClarifyRegistry::new()),
         runs: Arc::new(super::super::runs::RunRegistry::durable(0, root.to_path_buf()).unwrap()),
         idempotency: Arc::new(IdempotencyCache::new()),
         session_chat_idempotency: Arc::new(IdempotencyCache::new()),

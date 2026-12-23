@@ -100,7 +100,7 @@ impl ApprovalRegistry {
         }
     }
 
-    fn owns(&self, run_id: &str, owner: &str) -> bool {
+    pub(super) fn owns(&self, run_id: &str, owner: &str) -> bool {
         self.lock()
             .runs
             .get(run_id)

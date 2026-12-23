@@ -40,6 +40,7 @@ fn test_state() -> (TempDir, GatewayState) {
         profile_name: Some("tester".to_owned()),
         idempotency_scope: Arc::from(super::idempotency::scope(Some("tester"), KEY)),
         approvals: Arc::new(ApprovalRegistry::default()),
+        clarify: Arc::new(crate::clarify::ClarifyRegistry::new()),
         runs: Arc::new(super::runs::RunRegistry::durable(0, root.clone()).unwrap()),
         idempotency: Arc::new(IdempotencyCache::new()),
         session_chat_idempotency: Arc::new(IdempotencyCache::new()),
@@ -127,6 +128,67 @@ async fn request_headers(
     let value = serde_json::from_slice::<Value>(&bytes)
         .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes).to_string()}));
     (status, value, headers)
+}
+
+#[tokio::test]
+async fn clarify_route_resolves_a_pending_prompt_and_fails_closed_without_one() {
+    let (_directory, state) = test_state();
+    let owner = Arc::clone(&state.idempotency_scope);
+    state.approvals.register("run_live", &owner);
+    state.clarify.register(
+        "clr1",
+        "run_live",
+        "Which?",
+        Some(vec!["first".into(), "second".into()]),
+        false,
+        None,
+    );
+    let app = app(state.clone());
+
+    let (status, body, _) = request(
+        &app,
+        Method::POST,
+        "/v1/runs/run_live/clarify",
+        Some(KEY),
+        Some(json!({"request_id": "clr1", "execution_generation": 1, "answer": "second"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "resolved");
+    assert_eq!(body["prompt_id"], "clr1");
+    assert!(state.clarify.get_pending("clr1").is_none());
+
+    // A second answer has nothing pending and keeps the authorityless refusal.
+    let (status, body, _) = request(
+        &app,
+        Method::POST,
+        "/v1/runs/run_live/clarify",
+        Some(KEY),
+        Some(json!({"request_id": "clr1", "execution_generation": 1, "answer": "second"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "not_found");
+
+    // Missing answer is a validation error while a prompt is pending.
+    state.clarify.register(
+        "clr2",
+        "run_live",
+        "Which?",
+        Some(vec!["first".into()]),
+        false,
+        None,
+    );
+    let (status, body, _) = request(
+        &app,
+        Method::POST,
+        "/v1/runs/run_live/clarify",
+        Some(KEY),
+        Some(json!({"request_id": "clr2", "execution_generation": 1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "invalid_params");
 }
 
 #[tokio::test]
