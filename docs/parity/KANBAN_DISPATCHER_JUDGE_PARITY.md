@@ -134,8 +134,10 @@ Branch: `feat/kanban-dispatcher-judge`. Upstream pinned at
 - **Goal gate has no production judge**: no real auxiliary `goal_judge` client is wired
   in Rust yet, only the injectable trait, so production goal-mode handoffs are currently
   allowed with a warning (upstream's behavior when no judge is configured). The full Ralph-style
-  `run_kanban_goal_loop` continuation/finalize/budget/quality-gate loop and session
-  `GoalManager` are not ported; only the handoff gate is present.
+  `run_kanban_goal_loop` continuation/finalize/budget/quality-gate loop is not ported; the session
+  `GoalManager` controller now lives in `crates/runtime/src/goal.rs` (see
+  `docs/parity/GOALS_TOOL_COERCION_PARITY.md`), with CLI/RPC persisted goal gates/wait/contract
+  state but no production judge wired into their auto-continuation yet.
 - **Notifier wake paths** (`notify+wake`/`wake`, synthetic self-post, session-key
   replay, active delegations), multiplex/profile routing authorization, multi-board
   enumeration/route dedupe, locale catalog formatting, review-reason redaction/path

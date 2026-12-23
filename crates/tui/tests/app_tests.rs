@@ -1265,3 +1265,371 @@ fn slash_compress_and_backend_errors_surface_clear_output() {
         Some("/branch not available on this backend")
     );
 }
+
+#[test]
+fn rich_markdown_code_highlighting_and_theme_commands_render() {
+    let mut app = boot_app();
+    app.transcript.push(hermes_tui::TranscriptEntry {
+        role: hermes_tui::Role::Assistant,
+        text: "# Heading\n- bullet with **bold** and `code` and [link](https://example.com)\n```rust\nfn main() { let x = 42; // note\n}\n```\n> quoted line".to_owned(),
+        tools: Vec::new(),
+    });
+    let rendered = render_app_to_string(&app, 90, 32);
+    assert!(rendered.contains("Heading"), "{rendered}");
+    assert!(rendered.contains("• bullet"), "{rendered}");
+    assert!(rendered.contains("bold"), "{rendered}");
+    assert!(rendered.contains("code"), "{rendered}");
+    assert!(
+        rendered.contains("link (https://example.com)"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("┌─ rust"), "{rendered}");
+    assert!(rendered.contains("fn main"), "{rendered}");
+    assert!(rendered.contains("42"), "{rendered}");
+    assert!(rendered.contains("│ quoted line"), "{rendered}");
+    assert!(!rendered.contains("```"), "{rendered}");
+
+    // Keyword/string/number/comment token styles are exposed for code fences.
+    let palette = hermes_tui::theme::DARK_PALETTE;
+    let base = ratatui::style::Style::default();
+    let spans = hermes_tui::markdown::highlight_code_line(
+        "fn main() { let x = 42; }",
+        "rust",
+        &palette,
+        base,
+    );
+    let keyword = spans
+        .iter()
+        .find(|span| span.content.as_ref() == "fn")
+        .unwrap();
+    assert_eq!(keyword.style.fg, Some(palette.syntax_keyword));
+    let number = spans
+        .iter()
+        .find(|span| span.content.as_ref() == "42")
+        .unwrap();
+    assert_eq!(number.style.fg, Some(palette.syntax_number));
+    let comment_spans =
+        hermes_tui::markdown::highlight_code_line("// comment", "rust", &palette, base);
+    assert_eq!(comment_spans[0].style.fg, Some(palette.syntax_comment));
+
+    let dark_user = app.theme.palette.user;
+    app.set_input("/theme light");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(effects.is_empty());
+    assert_eq!(app.theme.name, hermes_tui::ThemeName::Light);
+    assert_ne!(app.theme.palette.user, dark_user);
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("Theme set to light"))
+    );
+    app.set_input("/theme");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("Theme: light"))
+    );
+    app.set_input("/theme neon");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("/theme [dark|light|auto]"))
+    );
+
+    // Pure auto-detection respects explicit overrides and COLORFGBG.
+    assert!(hermes_tui::theme::detect_light_mode(|name| {
+        (name == "HERMES_TUI_THEME").then(|| "light".to_owned())
+    }));
+    assert!(!hermes_tui::theme::detect_light_mode(|name| {
+        (name == "COLORFGBG").then(|| "15;0".to_owned())
+    }));
+    assert!(hermes_tui::theme::detect_light_mode(|name| {
+        (name == "COLORFGBG").then(|| "0;15".to_owned())
+    }));
+}
+
+#[test]
+fn queue_editing_steer_and_status_commands() {
+    let mut app = boot_app();
+    let sid = "sess-1234567890abcdef";
+    app.set_input("hello");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let (tag, _) = submit_effect(&effects);
+    app.on_response(tag, Ok(json!({"status": "streaming"})));
+    app.on_event_params(&event("message.start", sid, 1, json!({})));
+    assert!(app.running);
+
+    type_text(&mut app, "first queued");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    type_text(&mut app, "second queued");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.queued.len(), 2);
+    assert!(render_app_to_string(&app, 80, 20).contains("2 queued"));
+
+    app.set_input("/queue");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let rendered = render_app_to_string(&app, 90, 30);
+    assert!(rendered.contains("Queued messages (2)"), "{rendered}");
+    assert!(rendered.contains("first queued"), "{rendered}");
+
+    app.set_input("/queue edit 1 edited first");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.queued[0], "edited first");
+    app.set_input("/queue move 1 2");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.queued[0], "second queued");
+    assert_eq!(app.queued[1], "edited first");
+    app.set_input("/queue remove 2");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.queued.len(), 1);
+    app.set_input("/queue add third");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.queued.len(), 2);
+
+    // Steer a queued item through session.steer, then a direct /steer.
+    app.set_input("/queue steer 2");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let (steer_tag, steer_params) = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::Steer { .. },
+                method,
+                params,
+            } if method == "session.steer" => Some((tag.clone(), params.clone())),
+            _ => None,
+        })
+        .expect("queue steer effect");
+    assert_eq!(steer_params["text"], "third");
+    assert_eq!(app.queued.len(), 1);
+    app.on_response(steer_tag, Ok(json!({"status": "queued", "text": "third"})));
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("Steer queued"))
+    );
+
+    app.set_input("/steer focus on tests");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let steer_tag = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::Steer { .. },
+                method,
+                params,
+            } if method == "session.steer" => {
+                assert_eq!(params["text"], "focus on tests");
+                Some(tag.clone())
+            }
+            _ => None,
+        })
+        .expect("direct steer effect");
+    // A rejected steer requeues the words so they are not lost.
+    app.on_response(steer_tag, Ok(json!({"status": "rejected"})));
+    assert!(app.queued.iter().any(|item| item == "focus on tests"));
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("queued"))
+    );
+
+    app.set_input("/queue clear");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.queued.is_empty());
+    app.set_input("/queue list");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("Queue is empty"))
+    );
+}
+
+#[test]
+fn copy_export_and_slash_palette_enhancements() {
+    let mut app = boot_app();
+    let dir = tempfile::tempdir().unwrap();
+    app.append_system("hello there");
+    app.transcript.push(hermes_tui::TranscriptEntry {
+        role: hermes_tui::Role::User,
+        text: "question".to_owned(),
+        tools: Vec::new(),
+    });
+    app.transcript.push(hermes_tui::TranscriptEntry {
+        role: hermes_tui::Role::Assistant,
+        text: "first reply".to_owned(),
+        tools: Vec::new(),
+    });
+    app.transcript.push(hermes_tui::TranscriptEntry {
+        role: hermes_tui::Role::Assistant,
+        text: "## second reply".to_owned(),
+        tools: Vec::new(),
+    });
+
+    app.set_input("/copy");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Local {
+            action: hermes_tui::LocalAction::CopyText { text }
+        }] if text == "## second reply"
+    ));
+    app.set_input("/copy 1");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Local {
+            action: hermes_tui::LocalAction::CopyText { text }
+        }] if text == "first reply"
+    ));
+    app.set_input("/copy all");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let Effect::Local {
+        action: hermes_tui::LocalAction::CopyText { text },
+    } = &effects[0]
+    else {
+        panic!("expected copy effect: {effects:?}");
+    };
+    assert!(text.contains("# Test Chat"));
+    assert!(text.contains("first reply"));
+
+    let export_path = dir.path().join("transcript.md");
+    app.set_input(format!("/export {}", export_path.display()));
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let Effect::Local {
+        action: hermes_tui::LocalAction::WriteFile { path, content },
+    } = &effects[0]
+    else {
+        panic!("expected write effect: {effects:?}");
+    };
+    assert_eq!(path, &export_path.to_string_lossy());
+    assert!(content.contains("# Test Chat"));
+    assert!(content.contains("## User"));
+    assert!(content.contains("hello there"));
+    assert!(content.contains("## Hermes"));
+    assert!(content.contains("first reply"));
+
+    // Palette matches aliases, name substrings and descriptions.
+    app.set_input("/q");
+    assert!(
+        app.palette_matches()
+            .iter()
+            .any(|command| command.name == "queue")
+    );
+    app.set_input("/save");
+    assert!(
+        app.palette_matches()
+            .iter()
+            .any(|command| command.name == "export")
+    );
+    app.set_input("/clipboard");
+    assert!(
+        app.palette_matches()
+            .iter()
+            .any(|command| command.name == "copy")
+    );
+    app.set_input("/expo");
+    let rendered = render_app_to_string(&app, 96, 26);
+    assert!(rendered.contains("/export"), "{rendered}");
+    assert!(rendered.contains("/save"), "{rendered}");
+
+    // Clipboard command ladders are platform-specific and ordered.
+    let mac = hermes_tui::clipboard::candidates("macos", false, false);
+    assert_eq!(mac[0].program, "pbcopy");
+    let linux = hermes_tui::clipboard::candidates("linux", true, false);
+    assert_eq!(linux[0].program, "wl-copy");
+    assert_eq!(linux[1].program, "xclip");
+    let wsl = hermes_tui::clipboard::candidates("linux", true, true);
+    assert_eq!(wsl[0].program, "powershell.exe");
+}
+
+#[test]
+fn model_picker_panel_uses_model_options_and_config_set() {
+    let mut app = boot_app();
+    app.set_input("/models");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let options_tag = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::ModelOptions,
+                method,
+                ..
+            } if method == "model.options" => Some(tag.clone()),
+            _ => None,
+        })
+        .expect("model.options effect");
+    app.on_response(
+        options_tag,
+        Ok(json!({
+            "model": "m1",
+            "provider": "acme",
+            "providers": [
+                {"slug": "acme", "label": "Acme", "models": ["m1", "m2"], "is_current": true, "authenticated": true},
+                {"slug": "other", "label": "Other", "models": ["o1"], "is_current": false, "authenticated": false}
+            ]
+        })),
+    );
+    assert!(app.panel.is_some());
+    let rendered = render_app_to_string(&app, 90, 24);
+    assert!(rendered.contains("Models"), "{rendered}");
+    assert!(rendered.contains("current: m1 (acme)"), "{rendered}");
+    assert!(rendered.contains("m1"), "{rendered}");
+    assert!(rendered.contains("m2"), "{rendered}");
+    assert!(rendered.contains("needs key"), "{rendered}");
+
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let set_tag = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::SetModel { .. },
+                method,
+                params,
+            } if method == "config.set" => {
+                assert_eq!(params["key"], "model");
+                assert_eq!(params["value"], "m2 --provider acme");
+                Some(tag.clone())
+            }
+            _ => None,
+        })
+        .expect("config.set model effect");
+    assert!(app.panel.is_none());
+    app.on_response(
+        set_tag,
+        Ok(json!({"key": "model", "value": "m2", "provider": "acme"})),
+    );
+    assert_eq!(app.session_info.model, "m2");
+    assert_eq!(app.session_info.provider, "acme");
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("Model set to m2 (acme)"))
+    );
+    let rendered = render_app_to_string(&app, 90, 24);
+    assert!(rendered.contains("m2 (acme)"), "{rendered}");
+
+    // Bare /model also opens the picker; Esc cancels it.
+    app.set_input("/model");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Request { method, .. } if method == "model.options"
+    )));
+    app.on_response(
+        RequestTag::ModelOptions,
+        Ok(json!({"model": "m2", "provider": "acme", "providers": []})),
+    );
+    assert!(app.panel.is_none());
+    // Existing /model <arg> still falls through to slash.exec.
+    app.set_input("/model gpt");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Request { method, .. } if method == "slash.exec"
+    )));
+}

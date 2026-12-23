@@ -456,10 +456,13 @@ where
         processes.kill_all();
     };
     let app = middleware::from_fn_with_state(state.clone(), profile_prefix).layer(router(state));
-    axum::serve(listener, app.into_make_service())
-        .with_graceful_shutdown(shutdown)
-        .await
-        .context("serve API gateway")
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
+    .context("serve API gateway")
 }
 
 fn router(state: GatewayState) -> Router {
@@ -475,14 +478,14 @@ fn router(state: GatewayState) -> Router {
         .route(
             "/api/sessions",
             get(dashboard::compat_sessions_list)
-                .post(sessions::create)
+                .post(dashboard::compat_session_create)
                 .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
         )
         .route(
             "/api/sessions/{session_id}",
             get(dashboard::compat_session_get)
-                .patch(sessions::patch)
-                .delete(sessions::delete)
+                .patch(dashboard::compat_session_patch)
+                .delete(dashboard::compat_session_delete)
                 .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
         )
         .route(
@@ -491,7 +494,7 @@ fn router(state: GatewayState) -> Router {
         )
         .route(
             "/api/sessions/{session_id}/fork",
-            post(sessions::fork).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+            post(dashboard::compat_session_fork).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
         )
         .route(
             "/api/sessions/{session_id}/chat",
@@ -504,7 +507,7 @@ fn router(state: GatewayState) -> Router {
         )
         .route(
             "/api/sessions/{session_id}/model",
-            post(sessions::model_lock).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+            post(dashboard::compat_session_model).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
         )
         .route(
             "/api/jobs",

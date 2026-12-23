@@ -3,6 +3,8 @@
 //!
 //! Command execution lives in the `hermes-exec` crate; [`terminal`] holds the tool policy.
 
+pub mod arg_coercion;
+pub mod arg_validation;
 pub mod binary_extensions;
 pub mod browser;
 pub mod catalog;
@@ -10,6 +12,7 @@ pub mod clarify;
 pub mod computer_use;
 pub mod connections;
 pub mod cronjob_manage;
+pub mod deferral;
 pub mod delegate_task;
 pub mod delegation;
 pub mod desktop_project;
@@ -47,6 +50,7 @@ pub mod speech;
 pub mod terminal;
 pub mod threat_scan;
 pub mod todo;
+pub mod tool_names;
 pub mod video_generate;
 pub mod vision_analyze;
 pub mod web;
