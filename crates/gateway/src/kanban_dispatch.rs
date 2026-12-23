@@ -4,7 +4,7 @@
 //! Upstream reference: `hermes_cli/kanban_db_dispatch.py` (`dispatch_once`,
 //! `_dispatch_lane_task`, `_default_spawn`, `run_daemon`). Full process supervision,
 //! memory-pressure caps, respawn guards and worktree creation remain gaps documented in
-//! `KANBAN_DISPATCHER_JUDGE_PARITY.md`.
+//! `docs/parity/KANBAN_DISPATCHER_JUDGE_PARITY.md`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
