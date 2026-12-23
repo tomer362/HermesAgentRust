@@ -268,7 +268,12 @@ impl Process {
         })
     }
 
-    fn global_watch_event(&self, kind: &str, message: impl Into<String>, suppressed: Option<u32>) -> Value {
+    fn global_watch_event(
+        &self,
+        kind: &str,
+        message: impl Into<String>,
+        suppressed: Option<u32>,
+    ) -> Value {
         let mut event = json!({
             "session_id": "",
             "session_key": "",
@@ -458,7 +463,9 @@ impl Process {
                 return false;
             }
             state.heartbeat_last = now;
-            let delta = state.total_chars.saturating_sub(state.heartbeat_total_at_last);
+            let delta = state
+                .total_chars
+                .saturating_sub(state.heartbeat_total_at_last);
             let output = if delta > 0 {
                 last_chars(&state.buffer.text, delta).to_owned()
             } else {
@@ -1034,7 +1041,11 @@ impl Registry {
         self.heartbeat_tick();
     }
 
-    fn detached_fate(probe: &dyn ProcessProbe, pid: u32, expected_start: Option<i64>) -> &'static str {
+    fn detached_fate(
+        probe: &dyn ProcessProbe,
+        pid: u32,
+        expected_start: Option<i64>,
+    ) -> &'static str {
         if !probe.is_alive(pid) {
             return "gone";
         }
@@ -1054,7 +1065,8 @@ impl Registry {
             if process.exited() || !process.detached {
                 continue;
             }
-            let fate = Self::detached_fate(process.probe.as_ref(), process.pid, process.host_start_time);
+            let fate =
+                Self::detached_fate(process.probe.as_ref(), process.pid, process.host_start_time);
             match fate {
                 "running" => {}
                 "gone" => {
@@ -1089,7 +1101,8 @@ impl Registry {
         let Ok(text) = fs::read_to_string(&path) else {
             return 0;
         };
-        let Ok(Value::Array(entries)) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
+        let Ok(Value::Array(entries)) =
+            serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
         else {
             return 0;
         };
@@ -1101,7 +1114,10 @@ impl Registry {
             let Some(session_id) = obj.get("session_id").and_then(Value::as_str) else {
                 continue;
             };
-            let Some(pid) = obj.get("pid").and_then(Value::as_u64).and_then(|pid| u32::try_from(pid).ok())
+            let Some(pid) = obj
+                .get("pid")
+                .and_then(Value::as_u64)
+                .and_then(|pid| u32::try_from(pid).ok())
             else {
                 continue;
             };
@@ -1114,7 +1130,11 @@ impl Registry {
             }
             {
                 let inner = lock(&self.shared.inner);
-                if inner.processes.iter().any(|process| process.id == session_id) {
+                if inner
+                    .processes
+                    .iter()
+                    .any(|process| process.id == session_id)
+                {
                     continue;
                 }
             }
@@ -1714,11 +1734,8 @@ async fn kill_process(process: &Arc<Process>, source: &'static str) -> Value {
     }
     process.backend.signal(process.pid, Signal::Term);
     if process.detached {
-        let fate = Registry::detached_fate(
-            process.probe.as_ref(),
-            process.pid,
-            process.host_start_time,
-        );
+        let fate =
+            Registry::detached_fate(process.probe.as_ref(), process.pid, process.host_start_time);
         if fate != "running" {
             process.mark_exited(-15);
             let mut result = json!({
@@ -2337,7 +2354,6 @@ mod notification_tests {
     }
 }
 
-
 #[cfg(test)]
 mod depth_tests {
     use super::*;
@@ -2433,7 +2449,9 @@ mod depth_tests {
         }
 
         fn start_time(&self, pid: u32) -> Option<i64> {
-            lock(&self.processes).get(&pid).and_then(|(_, start)| *start)
+            lock(&self.processes)
+                .get(&pid)
+                .and_then(|(_, start)| *start)
         }
     }
 
@@ -2724,7 +2742,11 @@ mod depth_tests {
             "pid": 4245,
             "pid_scope": "sandbox"
         }));
-        fs::write(&checkpoint, serde_json::to_string(&recovered_entries).unwrap()).unwrap();
+        fs::write(
+            &checkpoint,
+            serde_json::to_string(&recovered_entries).unwrap(),
+        )
+        .unwrap();
 
         let restarted = Registry::with_redactor(|text| text.replace("secret-token", "[redacted]"))
             .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)

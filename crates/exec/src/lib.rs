@@ -39,8 +39,8 @@ pub use local::LocalBackend;
 #[cfg(unix)]
 pub use pty::PtyQueryResponder;
 pub use registry::{
-    Clock, MAX_OUTPUT_CHARS, MAX_PROCESSES, Process, ProcessProbe, Redactor, Registry, SpawnOptions,
-    SystemClock,
+    Clock, MAX_OUTPUT_CHARS, MAX_PROCESSES, Process, ProcessProbe, Redactor, Registry,
+    SpawnOptions, SystemClock,
 };
 pub use remote::daytona::{DaytonaConfig, DaytonaConfig as DaytonaBackendConfig};
 pub use remote::modal::ModalConfig;
@@ -49,7 +49,6 @@ pub use remote::ssh::{SshBackend, SshConfig, coerce_ssh_remote_cwd, ssh_command_
 pub use remote::vercel::{VercelConfig, create_kwargs as vercel_create_kwargs};
 pub use remote::{RemoteOutput, RemoteRequest, SandboxBackend, SandboxRunner, UnavailableRunner};
 pub use requirements::{
-    HostProbe, ModalBackendState, RequirementProbe, coerce_modal_mode,
-    resolve_modal_backend_state,
+    HostProbe, ModalBackendState, RequirementProbe, coerce_modal_mode, resolve_modal_backend_state,
 };
 pub use shell_state::{ParsedOutput, ShellState, shell_quote};

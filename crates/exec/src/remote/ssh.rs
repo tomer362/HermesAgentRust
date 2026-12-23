@@ -87,7 +87,11 @@ pub fn control_socket_path(config: &SshConfig, send_env: &[String]) -> PathBuf {
 }
 
 /// The OpenSSH argument vector (`ssh` executable excluded), mirroring upstream `_build_ssh_command`.
-pub fn ssh_command_args(config: &SshConfig, send_env: &[String], extra_args: &[String]) -> Vec<String> {
+pub fn ssh_command_args(
+    config: &SshConfig,
+    send_env: &[String],
+    extra_args: &[String],
+) -> Vec<String> {
     let mut send_env: Vec<String> = send_env.to_vec();
     send_env.sort();
     send_env.dedup();
@@ -217,7 +221,11 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
-fn resolve_binary(override_path: Option<&PathBuf>, env_override: Option<String>, name: &str) -> Option<PathBuf> {
+fn resolve_binary(
+    override_path: Option<&PathBuf>,
+    env_override: Option<String>,
+    name: &str,
+) -> Option<PathBuf> {
     if let Some(path) = override_path {
         return is_executable(path).then(|| path.clone());
     }
@@ -378,18 +386,27 @@ pub async fn probe_connection(config: &SshConfig) -> Result<(), ExecError> {
 }
 
 /// Optional `scp` upload step (`_scp_upload` CLI shape).
-pub fn scp_upload_args(config: &SshConfig, host_path: &str, remote_path: &str) -> Result<Vec<String>, ExecError> {
-    let _ = config.scp_binary().map_err(|error| match error.downcast::<ExecError>() {
-        Ok(error) => error,
-        Err(error) => ExecError::Unavailable {
-            reason: error.to_string(),
-            hint: String::new(),
-        },
-    })?;
+pub fn scp_upload_args(
+    config: &SshConfig,
+    host_path: &str,
+    remote_path: &str,
+) -> Result<Vec<String>, ExecError> {
+    let _ = config
+        .scp_binary()
+        .map_err(|error| match error.downcast::<ExecError>() {
+            Ok(error) => error,
+            Err(error) => ExecError::Unavailable {
+                reason: error.to_string(),
+                hint: String::new(),
+            },
+        })?;
     let control = control_socket_path(config, &[]);
     let mut args = Vec::new();
     #[cfg(not(windows))]
-    args.extend(["-o".to_owned(), format!("ControlPath={}", control.display())]);
+    args.extend([
+        "-o".to_owned(),
+        format!("ControlPath={}", control.display()),
+    ]);
     if config.port != 22 {
         args.extend(["-P".to_owned(), config.port.to_string()]);
     }
@@ -423,7 +440,10 @@ impl SshBackend {
 }
 
 fn requirement_error(error: io::Error) -> ExecError {
-    if let Some(inner) = error.get_ref().and_then(|inner| inner.downcast_ref::<ExecError>()) {
+    if let Some(inner) = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<ExecError>())
+    {
         return inner.clone();
     }
     ExecError::Unavailable {
@@ -483,7 +503,10 @@ impl ExecBackend for SshBackend {
             Err(_) => {
                 group.kill();
                 let _ = child.wait().await;
-                (124, format!("\n[Command timed out after {}s]", spec.timeout))
+                (
+                    124,
+                    format!("\n[Command timed out after {}s]", spec.timeout),
+                )
             }
         };
         let drained = tokio::time::timeout(Duration::from_millis(500), async {
@@ -586,7 +609,10 @@ mod tests {
         assert!(joined.contains("-o ControlMaster=auto"), "{joined}");
         assert!(joined.contains("-o ControlPersist=300"), "{joined}");
         assert!(joined.contains("-o BatchMode=yes"), "{joined}");
-        assert!(joined.contains("-o StrictHostKeyChecking=accept-new"), "{joined}");
+        assert!(
+            joined.contains("-o StrictHostKeyChecking=accept-new"),
+            "{joined}"
+        );
         assert!(joined.contains("-o SendEnv=A -o SendEnv=TOKEN"), "{joined}");
         assert!(joined.contains("-p 2222"), "{joined}");
         assert!(joined.contains("-i /keys/id"), "{joined}");
@@ -643,7 +669,11 @@ mod tests {
         let mut broken = config();
         broken.host.clear();
         let error = broken.validate().unwrap_err();
-        assert!(error.to_string().contains("SSH host and user are not configured"));
+        assert!(
+            error
+                .to_string()
+                .contains("SSH host and user are not configured")
+        );
     }
 
     #[tokio::test]
@@ -679,7 +709,10 @@ mod tests {
         let logged = std::fs::read_to_string(log).unwrap();
         assert!(logged.contains("dev@box.example"), "{logged}");
         assert!(logged.contains("SendEnv=FROM_SSH"), "{logged}");
-        assert!(logged.contains("StrictHostKeyChecking=accept-new"), "{logged}");
+        assert!(
+            logged.contains("StrictHostKeyChecking=accept-new"),
+            "{logged}"
+        );
     }
 
     #[tokio::test]
@@ -696,7 +729,12 @@ mod tests {
             })
             .await
             .unwrap_err();
-        let inner = error.get_ref().and_then(|inner| inner.downcast_ref::<ExecError>());
-        assert!(matches!(inner, Some(ExecError::Unavailable { .. })), "{error}");
+        let inner = error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<ExecError>());
+        assert!(
+            matches!(inner, Some(ExecError::Unavailable { .. })),
+            "{error}"
+        );
     }
 }

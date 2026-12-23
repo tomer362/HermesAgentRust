@@ -28,7 +28,10 @@ fn missing_command_hint(missing: &str) -> String {
     }
 }
 
-fn output_hint(pattern: &'static str, message: &(dyn Fn(&[&str]) -> String + Send + Sync)) -> impl Fn(&str) -> Option<String> {
+fn output_hint(
+    pattern: &'static str,
+    message: &(dyn Fn(&[&str]) -> String + Send + Sync),
+) -> impl Fn(&str) -> Option<String> {
     let regex = LazyLock::new(move || Regex::new(pattern).expect("hint regex"));
     move |output: &str| {
         let captures = regex.captures(output)?;
@@ -43,13 +46,17 @@ type HintFn = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 static OUTPUT_HINTS: LazyLock<Vec<HintFn>> = LazyLock::new(|| {
     vec![
-        Box::new(output_hint(
-            r#"Unknown JSON field: "?(\w+)"#,
-            &|groups| format!("The installed gh does not support the JSON field '{}'. The valid field list is printed in the output above — retry using only fields from that list.", groups.first().copied().unwrap_or("")),
-        )),
+        Box::new(output_hint(r#"Unknown JSON field: "?(\w+)"#, &|groups| {
+            format!(
+                "The installed gh does not support the JSON field '{}'. The valid field list is printed in the output above — retry using only fields from that list.",
+                groups.first().copied().unwrap_or("")
+            )
+        })),
         Box::new(output_hint(
             r"(?m)^CONFLICT |Automatic merge failed|needs merge",
-            &|_| "Git merge conflict. Do not retry this command. Resolve the conflicted files listed above (edit, then `git add`), then continue (`git rebase --continue` / commit the merge) — or abort with `--abort`.".to_owned(),
+            &|_| {
+                "Git merge conflict. Do not retry this command. Resolve the conflicted files listed above (edit, then `git add`), then continue (`git rebase --continue` / commit the merge) — or abort with `--abort`.".to_owned()
+            },
         )),
         Box::new(output_hint(
             r"(?:bash: line \d+: |bash: |sh: \d*:? ?)([\w.+-]+): command not found",
@@ -57,20 +64,31 @@ static OUTPUT_HINTS: LazyLock<Vec<HintFn>> = LazyLock::new(|| {
         )),
         Box::new(output_hint(
             r"(?:ModuleNotFoundError|ImportError): No module named '?([\w.]+)",
-            &|groups| format!("Python cannot import '{}'. Most often the wrong interpreter is running: activate the project venv (e.g. `source .venv/bin/activate`) or invoke its python directly. Only pip install if the package is genuinely absent from that venv.", groups.first().copied().unwrap_or("")),
+            &|groups| {
+                format!(
+                    "Python cannot import '{}'. Most often the wrong interpreter is running: activate the project venv (e.g. `source .venv/bin/activate`) or invoke its python directly. Only pip install if the package is genuinely absent from that venv.",
+                    groups.first().copied().unwrap_or("")
+                )
+            },
         )),
         Box::new(output_hint(
             r"(?:fatal|error):.*?'([^']+)' already exists",
-            &|groups| format!("'{}' already exists — retrying unchanged will keep failing. Reuse it, choose another name, or delete it first if it is genuinely stale.", groups.first().copied().unwrap_or("")),
+            &|groups| {
+                format!(
+                    "'{}' already exists — retrying unchanged will keep failing. Reuse it, choose another name, or delete it first if it is genuinely stale.",
+                    groups.first().copied().unwrap_or("")
+                )
+            },
         )),
         Box::new(output_hint(
             r"API rate limit|was submitted too quickly",
-            &|_| "GitHub API rate limit hit — immediate retries will keep failing. Continue with other work and retry this operation later.".to_owned(),
+            &|_| {
+                "GitHub API rate limit hit — immediate retries will keep failing. Continue with other work and retry this operation later.".to_owned()
+            },
         )),
-        Box::new(output_hint(
-            r"Permission denied|EACCES",
-            &|_| "Permission denied. Check ownership/mode of the target path (`ls -la`); prefer a user-writable location. Only escalate to sudo if the task genuinely requires it.".to_owned(),
-        )),
+        Box::new(output_hint(r"Permission denied|EACCES", &|_| {
+            "Permission denied. Check ownership/mode of the target path (`ls -la`); prefer a user-writable location. Only escalate to sudo if the task genuinely requires it.".to_owned()
+        })),
     ]
 });
 
@@ -153,7 +171,9 @@ fn pipeline_masking_note(command: &str) -> Option<&'static str> {
     if !PASSTHROUGH_CONSUMERS.contains(&first) {
         return None;
     }
-    Some("exit_code 0 here is the status of the last pipeline command (tail/head/cat/...), NOT of the command before the pipe — and the output contains failure indicators. Treat this run as FAILED until proven otherwise: re-run the command WITHOUT the pipe (output is auto-truncated and the full text is saved to a file, so piping through tail/head is never needed) to get the real exit code.")
+    Some(
+        "exit_code 0 here is the status of the last pipeline command (tail/head/cat/...), NOT of the command before the pipe — and the output contains failure indicators. Treat this run as FAILED until proven otherwise: re-run the command WITHOUT the pipe (output is auto-truncated and the full text is saved to a file, so piping through tail/head is never needed) to get the real exit code.",
+    )
 }
 
 static OR_FALLBACK: LazyLock<Regex> = LazyLock::new(|| {
@@ -167,8 +187,22 @@ fn fallback_masking_note(command: &str) -> Option<&'static str> {
 }
 
 const READONLY_HEADS: [&str; 16] = [
-    "grep", "rg", "ag", "find", "ls", "cat", "head", "tail", "jq", "awk", "sed", "strings",
-    "zcat", "journalctl", "dmesg", "echo",
+    "grep",
+    "rg",
+    "ag",
+    "find",
+    "ls",
+    "cat",
+    "head",
+    "tail",
+    "jq",
+    "awk",
+    "sed",
+    "strings",
+    "zcat",
+    "journalctl",
+    "dmesg",
+    "echo",
 ];
 
 static FAILURE_SHAPES: LazyLock<Regex> = LazyLock::new(|| {
@@ -180,7 +214,11 @@ static FAILURE_SHAPES: LazyLock<Regex> = LazyLock::new(|| {
 
 fn first_token(command: &str) -> String {
     for token in command.split_whitespace() {
-        if !token.contains('=') || token.starts_with('=') || token.starts_with("./") || token.starts_with('/') {
+        if !token.contains('=')
+            || token.starts_with('=')
+            || token.starts_with("./")
+            || token.starts_with('/')
+        {
             return token.rsplit('/').next().unwrap_or(token).to_owned();
         }
     }
@@ -208,9 +246,20 @@ mod tests {
 
     #[test]
     fn success_never_annotated_and_empty_uses_exit_tier() {
-        assert_eq!(annotate_failure("python x.py", 0, "python: command not found"), None);
-        assert!(annotate_failure("./run.sh", 126, "").unwrap().contains("chmod +x"));
-        assert!(annotate_failure("sleep 999", 124, "").unwrap().contains("timeout"));
+        assert_eq!(
+            annotate_failure("python x.py", 0, "python: command not found"),
+            None
+        );
+        assert!(
+            annotate_failure("./run.sh", 126, "")
+                .unwrap()
+                .contains("chmod +x")
+        );
+        assert!(
+            annotate_failure("sleep 999", 124, "")
+                .unwrap()
+                .contains("timeout")
+        );
         assert_eq!(annotate_failure("./x", 1, "some unrecognized error"), None);
     }
 
@@ -231,11 +280,21 @@ mod tests {
         )
         .unwrap();
         assert!(hint.contains("authorAssociation"));
-        let hint = annotate_failure("python x.py", 1, "/usr/bin/bash: line 1: python: command not found").unwrap();
+        let hint = annotate_failure(
+            "python x.py",
+            1,
+            "/usr/bin/bash: line 1: python: command not found",
+        )
+        .unwrap();
         assert!(hint.contains("python3"));
         let hint = annotate_failure("pip install x", 1, "bash: pip: command not found").unwrap();
         assert!(hint.contains("pip3") || hint.contains("-m pip"));
-        let hint = annotate_failure("shellcheck s.sh", 127, "bash: line 3: shellcheck: command not found").unwrap();
+        let hint = annotate_failure(
+            "shellcheck s.sh",
+            127,
+            "bash: line 3: shellcheck: command not found",
+        )
+        .unwrap();
         assert!(hint.contains("shellcheck"));
         let hint = annotate_failure(
             "python3 x.py",
@@ -244,11 +303,26 @@ mod tests {
         )
         .unwrap();
         assert!(hint.contains("requests"));
-        let hint = annotate_failure("git checkout -b fix/x", 128, "fatal: a branch named 'fix/x' already exists").unwrap();
+        let hint = annotate_failure(
+            "git checkout -b fix/x",
+            128,
+            "fatal: a branch named 'fix/x' already exists",
+        )
+        .unwrap();
         assert!(hint.contains("fix/x"));
-        let hint = annotate_failure("gh pr list", 1, "GraphQL: API rate limit already exceeded for user ID 1.").unwrap();
+        let hint = annotate_failure(
+            "gh pr list",
+            1,
+            "GraphQL: API rate limit already exceeded for user ID 1.",
+        )
+        .unwrap();
         assert!(hint.to_lowercase().contains("rate limit"));
-        let hint = annotate_failure("touch /etc/x", 1, "touch: cannot touch '/etc/x': Permission denied").unwrap();
+        let hint = annotate_failure(
+            "touch /etc/x",
+            1,
+            "touch: cannot touch '/etc/x': Permission denied",
+        )
+        .unwrap();
         assert!(hint.contains("Permission denied"));
     }
 
@@ -260,9 +334,19 @@ mod tests {
 
     #[test]
     fn wrapper_cd_failure_is_named_not_chmod() {
-        let hint = annotate_failure("pwd", 126, "bash: line 4: cd: /srv/gone: No such file or directory").unwrap();
+        let hint = annotate_failure(
+            "pwd",
+            126,
+            "bash: line 4: cd: /srv/gone: No such file or directory",
+        )
+        .unwrap();
         assert!(hint.contains("/srv/gone") && hint.contains("workdir") && !hint.contains("chmod"));
-        let localized = annotate_failure("pwd", 126, "bash: Zeile 4: cd: /srv/app: No such file or directory").unwrap();
+        let localized = annotate_failure(
+            "pwd",
+            126,
+            "bash: Zeile 4: cd: /srv/app: No such file or directory",
+        )
+        .unwrap();
         assert!(localized.contains("/srv/app") && !localized.contains("chmod"));
         for out in [
             "",
@@ -270,16 +354,33 @@ mod tests {
             "bash: cd: build: No such file or directory\nbash: ./run.sh: Permission denied",
         ] {
             let hint = annotate_failure("./run.sh", 126, out).unwrap();
-            assert!(hint.contains("chmod") || hint.contains("Permission denied"), "{hint}");
+            assert!(
+                hint.contains("chmod") || hint.contains("Permission denied"),
+                "{hint}"
+            );
         }
     }
 
     #[test]
     fn masked_success_detection_matches_upstream_shapes() {
         let fail_out = "error[E0308]: mismatched types\nerror: could not compile `llama_manager` due to 11 previous errors\n";
-        assert!(annotate_masked_success("cargo build --release 2>&1 | tail -20", fail_out).is_some());
-        assert!(annotate_masked_success("cargo build || echo \"BUILD FAILED\"", "error: could not compile `x`\nBUILD FAILED\n").is_some());
-        assert!(annotate_masked_success("pytest tests/ || true", "FAILED tests/test_x.py::test_y - AssertionError\n= 3 failed in 1.2s\n").is_some());
+        assert!(
+            annotate_masked_success("cargo build --release 2>&1 | tail -20", fail_out).is_some()
+        );
+        assert!(
+            annotate_masked_success(
+                "cargo build || echo \"BUILD FAILED\"",
+                "error: could not compile `x`\nBUILD FAILED\n"
+            )
+            .is_some()
+        );
+        assert!(
+            annotate_masked_success(
+                "pytest tests/ || true",
+                "FAILED tests/test_x.py::test_y - AssertionError\n= 3 failed in 1.2s\n"
+            )
+            .is_some()
+        );
         assert_eq!(annotate_masked_success("cargo build", fail_out), None);
         assert_eq!(
             annotate_masked_success(
@@ -289,11 +390,17 @@ mod tests {
             None
         );
         assert_eq!(
-            annotate_masked_success("grep -rn 'error\\[E' build.log | head -20", "build.log:12:error[E0308]: mismatched types\n"),
+            annotate_masked_success(
+                "grep -rn 'error\\[E' build.log | head -20",
+                "build.log:12:error[E0308]: mismatched types\n"
+            ),
             None
         );
         assert_eq!(
-            annotate_masked_success("cargo build 2>&1 | grep -c error", "error[E0308]: mismatched types\n"),
+            annotate_masked_success(
+                "cargo build 2>&1 | grep -c error",
+                "error[E0308]: mismatched types\n"
+            ),
             None
         );
     }

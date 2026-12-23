@@ -214,7 +214,10 @@ pub fn requirement_io_error(error: ExecError) -> io::Error {
 }
 
 /// Build a default unavailable runner for a backend with a requirement reason.
-pub fn unavailable_runner(reason: impl Into<String>, hint: impl Into<String>) -> Arc<dyn SandboxRunner> {
+pub fn unavailable_runner(
+    reason: impl Into<String>,
+    hint: impl Into<String>,
+) -> Arc<dyn SandboxRunner> {
     Arc::new(UnavailableRunner::new(reason, hint))
 }
 
@@ -269,7 +272,10 @@ mod tests {
             SnapshotStyle::Vercel,
         );
         assert_eq!(backend.name(), "vercel_sandbox");
-        assert_eq!(backend.map_cwd(std::path::Path::new("/host/ws")), PathBuf::from("/vercel/sandbox"));
+        assert_eq!(
+            backend.map_cwd(std::path::Path::new("/host/ws")),
+            PathBuf::from("/vercel/sandbox")
+        );
         let outcome = backend
             .run(&CommandSpec {
                 command: "echo hi".into(),
@@ -315,7 +321,9 @@ mod tests {
             })
             .await
             .unwrap_err();
-        let inner = error.get_ref().and_then(|inner| inner.downcast_ref::<ExecError>());
+        let inner = error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<ExecError>());
         assert!(matches!(
             inner,
             Some(ExecError::Unavailable { reason, hint }) if reason == "missing SDK" && hint == "install it"

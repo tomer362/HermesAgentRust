@@ -54,7 +54,11 @@ pub struct ParsedOutput {
 }
 
 impl ShellState {
-    pub fn new(session_id: impl Into<String>, snapshot_path: impl Into<String>, persist_env: bool) -> Self {
+    pub fn new(
+        session_id: impl Into<String>,
+        snapshot_path: impl Into<String>,
+        persist_env: bool,
+    ) -> Self {
         Self {
             session_id: session_id.into(),
             snapshot_path: snapshot_path.into(),
@@ -180,9 +184,7 @@ impl ShellState {
                 "printf '\\n{pipe_marker}%s{pipe_marker}\\n' \"${{__hermes_ps[*]-}}\""
             ));
         }
-        parts.push(format!(
-            "printf '\\n{marker}%s{marker}\\n' \"$(pwd -P)\""
-        ));
+        parts.push(format!("printf '\\n{marker}%s{marker}\\n' \"$(pwd -P)\""));
         parts.push("exit $__hermes_ec".to_owned());
         parts.join("\n")
     }
@@ -235,7 +237,9 @@ impl ShellState {
 pub fn split_marker(output: &str, marker: &str) -> Option<(Option<String>, String)> {
     let last = output.rfind(marker)?;
     let search_start = last.saturating_sub(4096);
-    let first = output[..last].rfind(marker).filter(|first| *first >= search_start)?;
+    let first = output[..last]
+        .rfind(marker)
+        .filter(|first| *first >= search_start)?;
     let value = &output[first + marker.len()..last];
     let value = (!value.is_empty()).then(|| value.to_owned());
     let line_start = output[..first].rfind('\n').unwrap_or(first);
@@ -287,24 +291,43 @@ mod tests {
             .args(["-c", &bootstrap])
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let parsed = state.parse_output(&String::from_utf8_lossy(&out.stdout));
-        assert_eq!(parsed.cwd.as_deref(), Some(work.canonicalize().unwrap().to_str().unwrap()));
+        assert_eq!(
+            parsed.cwd.as_deref(),
+            Some(work.canonicalize().unwrap().to_str().unwrap())
+        );
         assert!(snap.exists());
         state.mark_ready();
         let sub = work.join("sub");
         std::fs::create_dir(&sub).unwrap();
-        let wrapped = state.wrap_command(&format!("cd {} && export SNAP_VAR=kept && echo hi", sub.display()), &work.to_string_lossy(), false);
+        let wrapped = state.wrap_command(
+            &format!("cd {} && export SNAP_VAR=kept && echo hi", sub.display()),
+            &work.to_string_lossy(),
+            false,
+        );
         let out = std::process::Command::new("bash")
             .args(["-c", &wrapped])
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let parsed = state.parse_output(&String::from_utf8_lossy(&out.stdout));
         assert!(parsed.output.contains("hi"), "{:?}", parsed.output);
-        assert_eq!(parsed.cwd.as_deref(), Some(sub.canonicalize().unwrap().to_str().unwrap()));
+        assert_eq!(
+            parsed.cwd.as_deref(),
+            Some(sub.canonicalize().unwrap().to_str().unwrap())
+        );
         // Next command sees the exported variable from the snapshot.
-        let wrapped = state.wrap_command("printf '%s' \"$SNAP_VAR\"", &sub.to_string_lossy(), false);
+        let wrapped =
+            state.wrap_command("printf '%s' \"$SNAP_VAR\"", &sub.to_string_lossy(), false);
         let out = std::process::Command::new("bash")
             .args(["-c", &wrapped])
             .output()

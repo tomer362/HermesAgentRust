@@ -113,7 +113,9 @@ fn invalid_config_and_unported_backend_are_issues() {
         .unwrap_or(1);
     std::fs::write(
         profile.join("config.yaml"),
-        format!("model:\n  default: safe-model\nterminal:\n  backend: ssh\n_config_version: {latest}\n"),
+        format!(
+            "model:\n  default: safe-model\nterminal:\n  backend: ssh\n_config_version: {latest}\n"
+        ),
     )
     .unwrap();
     let ssh = cli(&state, &["doctor"]);

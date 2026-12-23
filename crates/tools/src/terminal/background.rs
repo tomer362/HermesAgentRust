@@ -28,7 +28,10 @@ impl Default for Registry {
 impl Registry {
     /// A redacting registry that mirrors running processes to `path` (`processes.json`).
     pub fn with_checkpoint(path: impl AsRef<Path>) -> Self {
-        Self(hermes_exec::Registry::with_redactor(redact).with_checkpoint(path.as_ref().to_path_buf()))
+        Self(
+            hermes_exec::Registry::with_redactor(redact)
+                .with_checkpoint(path.as_ref().to_path_buf()),
+        )
     }
 
     /// A registry bound to a profile's `processes.json` with live host processes recovered

@@ -56,11 +56,9 @@ impl TerminalScope {
     pub fn get(&self, name: &str) -> Result<Option<String>, TerminalPolicyUnavailable> {
         match self {
             Self::Policy(mapping) => Ok(mapping.get(name).cloned()),
-            Self::Refusal(reason) => {
-                Err(TerminalPolicyUnavailable(format!(
-                    "terminal policy unavailable for this profile: {reason}"
-                )))
-            }
+            Self::Refusal(reason) => Err(TerminalPolicyUnavailable(format!(
+                "terminal policy unavailable for this profile: {reason}"
+            ))),
         }
     }
 }
@@ -157,7 +155,10 @@ fn default_policy() -> BTreeMap<String, String> {
     scope.insert("TERMINAL_SSH_USER".to_owned(), String::new());
     scope.insert("TERMINAL_SSH_KEY".to_owned(), String::new());
     scope.insert("TERMINAL_SSH_PERSISTENT".to_owned(), "True".to_owned());
-    scope.insert("TERMINAL_VERCEL_IMAGE".to_owned(), DEFAULT_VERCEL_IMAGE.to_owned());
+    scope.insert(
+        "TERMINAL_VERCEL_IMAGE".to_owned(),
+        DEFAULT_VERCEL_IMAGE.to_owned(),
+    );
     scope.insert("TERMINAL_DOCKER_IMAGE_PINNED".to_owned(), "0".to_owned());
     scope
 }
@@ -287,10 +288,7 @@ pub fn build_profile_terminal_scope(
             ))
         })?;
         let document = parse_document(&text).map_err(|error| {
-            TerminalPolicyUnavailable(format!(
-                "cannot parse {}: {error}",
-                config_path.display()
-            ))
+            TerminalPolicyUnavailable(format!("cannot parse {}: {error}", config_path.display()))
         })?;
         if let Some(terminal) = document.get("terminal").and_then(Value::as_object) {
             if terminal.contains_key("docker_image") {
@@ -370,8 +368,13 @@ mod tests {
     #[test]
     fn refusal_scope_fails_closed() {
         let token = set_terminal_scope(Some(TerminalScope::refusal("broken config")));
-        let error = terminal_env_with("TERMINAL_ENV", "local", |_| Some("local".into())).unwrap_err();
-        assert!(error.to_string().contains("terminal policy unavailable for this profile"));
+        let error =
+            terminal_env_with("TERMINAL_ENV", "local", |_| Some("local".into())).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("terminal policy unavailable for this profile")
+        );
         assert!(error.to_string().contains("broken config"));
         assert!(enforce_no_refusal().is_err());
         reset_terminal_scope(token);
@@ -381,7 +384,10 @@ mod tests {
     #[test]
     fn profile_scope_is_total_and_profile_isolated() {
         let home = profile(&[
-            (".env", "TERMINAL_ENV=docker\nTERMINAL_DOCKER_VOLUMES=[\"/host/a:/data\"]\n"),
+            (
+                ".env",
+                "TERMINAL_ENV=docker\nTERMINAL_DOCKER_VOLUMES=[\"/host/a:/data\"]\n",
+            ),
             (
                 "config.yaml",
                 "terminal:\n  backend: ssh\n  ssh_host: box\n  ssh_user: dev\n  docker_forward_env: [TOKEN, HOME]\n  docker_env:\n    FOO: bar\n  docker_image: pinned/img:1\n",
@@ -419,16 +425,16 @@ mod tests {
     #[test]
     fn overlay_wins_over_dotenv_but_yaml_wins_over_overlay() {
         let home = profile(&[
-            (".env", "TERMINAL_TIMEOUT=20\nTERMINAL_SSH_HOST=dotenv-box\n"),
+            (
+                ".env",
+                "TERMINAL_TIMEOUT=20\nTERMINAL_SSH_HOST=dotenv-box\n",
+            ),
             ("config.yaml", "terminal:\n  timeout: 90\n"),
         ]);
         let mut overlay = BTreeMap::new();
         overlay.insert("TERMINAL_TIMEOUT".to_owned(), "30".to_owned());
         overlay.insert("TERMINAL_SSH_HOST".to_owned(), "launch-box".to_owned());
-        overlay.insert(
-            "TERMINAL_DOCKER_IMAGE_PINNED".to_owned(),
-            "1".to_owned(),
-        );
+        overlay.insert("TERMINAL_DOCKER_IMAGE_PINNED".to_owned(), "1".to_owned());
         let scope = build_profile_terminal_scope(home.path(), Some(&overlay)).unwrap();
         assert_eq!(scope["TERMINAL_TIMEOUT"], "90");
         assert_eq!(scope["TERMINAL_SSH_HOST"], "launch-box");
@@ -449,7 +455,10 @@ mod tests {
 
     #[test]
     fn install_and_reset_is_nested() {
-        let a = profile(&[("config.yaml", "terminal:\n  backend: local\n  timeout: 11\n")]);
+        let a = profile(&[(
+            "config.yaml",
+            "terminal:\n  backend: local\n  timeout: 11\n",
+        )]);
         let b = profile(&[("config.yaml", "terminal:\n  backend: ssh\n  ssh_host: h\n")]);
         let t1 = install_profile_terminal_scope(a.path(), None);
         assert_eq!(terminal_env("TERMINAL_TIMEOUT", "").unwrap(), "11");

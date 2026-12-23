@@ -208,7 +208,6 @@ pub fn prune_spills(dir: &Path, now: std::time::SystemTime) {
     }
 }
 
-
 /// Incremental UTF-8 decode: a multibyte character split across reads is held until complete.
 pub fn decode(pending: &mut Vec<u8>, chunk: &[u8]) -> String {
     pending.extend_from_slice(chunk);

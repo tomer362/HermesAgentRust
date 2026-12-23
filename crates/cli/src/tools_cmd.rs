@@ -305,8 +305,22 @@ fn terminal_summary(root: &Path) -> Result<String> {
         format!("  Cwd: {}", config.cwd),
     ];
     if backend == "ssh" {
-        lines.push(format!("  SSH host: {}", if config.ssh_host.is_empty() { "(not set)" } else { &config.ssh_host }));
-        lines.push(format!("  SSH user: {}", if config.ssh_user.is_empty() { "(not set)" } else { &config.ssh_user }));
+        lines.push(format!(
+            "  SSH host: {}",
+            if config.ssh_host.is_empty() {
+                "(not set)"
+            } else {
+                &config.ssh_host
+            }
+        ));
+        lines.push(format!(
+            "  SSH user: {}",
+            if config.ssh_user.is_empty() {
+                "(not set)"
+            } else {
+                &config.ssh_user
+            }
+        ));
         lines.push(format!("  SSH port: {}", config.ssh_port));
     }
     if backend == "docker" {
@@ -427,7 +441,10 @@ mod tests {
         assert!(text.contains("Backend: ssh"), "{text}");
         assert!(text.contains("Timeout: 45s"), "{text}");
         assert!(text.contains("SSH host: (not set)"), "{text}");
-        assert!(text.contains("SSH host and user are not configured"), "{text}");
+        assert!(
+            text.contains("SSH host and user are not configured"),
+            "{text}"
+        );
         std::fs::write(
             dir.path().join("config.yaml"),
             "terminal:\n  backend: local\n  local_persistent: false\n",

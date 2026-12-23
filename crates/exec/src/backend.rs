@@ -250,10 +250,7 @@ pub fn check_requirements_with(
     requirements::check_requirements_with(name, config, probe)
 }
 
-pub fn check_requirements_configured(
-    name: &str,
-    config: &TerminalConfig,
-) -> Result<(), ExecError> {
+pub fn check_requirements_configured(name: &str, config: &TerminalConfig) -> Result<(), ExecError> {
     check_requirements_with(name, config, &HostProbe)
 }
 
@@ -429,7 +426,11 @@ mod tests {
     #[test]
     fn requirement_errors_are_actionable() {
         let error = check_requirements("ssh").unwrap_err();
-        assert!(error.to_string().contains("SSH host and user are not configured"));
+        assert!(
+            error
+                .to_string()
+                .contains("SSH host and user are not configured")
+        );
         let config = TerminalConfig {
             ssh_host: "box".into(),
             ssh_user: "dev".into(),

@@ -12,7 +12,9 @@ use std::sync::{Mutex, MutexGuard};
 use serde_json::Value;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 pub struct SnapshotStore {
@@ -36,7 +38,8 @@ impl SnapshotStore {
         let Ok(text) = fs::read_to_string(&self.path) else {
             return BTreeMap::new();
         };
-        let Ok(Value::Object(map)) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
+        let Ok(Value::Object(map)) =
+            serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
         else {
             return BTreeMap::new();
         };
@@ -62,9 +65,7 @@ impl SnapshotStore {
         )?;
         let body = serde_json::to_vec(&snapshots).map_err(io::Error::other)?;
         temporary.write_all(&body)?;
-        temporary
-            .persist(&self.path)
-            .map_err(|error| error.error)?;
+        temporary.persist(&self.path).map_err(|error| error.error)?;
         Ok(())
     }
 
@@ -137,11 +138,7 @@ mod tests {
     fn modal_namespaced_key_wins_and_legacy_key_is_migrated_or_deleted() {
         let dir = tempfile::tempdir().unwrap();
         let store = SnapshotStore::new(dir.path().join("modal_snapshots.json"));
-        fs::write(
-            store.path(),
-            r#"{"task-1":"sn_legacy","other":"sn_other"}"#,
-        )
-        .unwrap();
+        fs::write(store.path(), r#"{"task-1":"sn_legacy","other":"sn_other"}"#).unwrap();
         assert_eq!(
             store.modal_restore_candidate("task-1"),
             (Some("sn_legacy".into()), true)
@@ -151,7 +148,10 @@ mod tests {
             store.modal_restore_candidate("task-1"),
             (Some("sn_new".into()), false)
         );
-        assert_eq!(store.modal_restore_candidate("other"), (Some("sn_other".into()), true));
+        assert_eq!(
+            store.modal_restore_candidate("other"),
+            (Some("sn_other".into()), true)
+        );
         store.modal_delete("task-1", Some("sn_old")).unwrap();
         assert_eq!(
             store.modal_restore_candidate("task-1").0.as_deref(),

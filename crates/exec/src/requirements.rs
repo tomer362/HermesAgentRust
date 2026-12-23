@@ -198,7 +198,11 @@ pub fn modal_unavailable_reason(
         return (
             format!(
                 "Modal backend selected with TERMINAL_MODAL_MODE=direct, but {missing}. Configure Modal or choose TERMINAL_MODAL_MODE={}.",
-                if managed_enabled { "managed/auto" } else { "auto" }
+                if managed_enabled {
+                    "managed/auto"
+                } else {
+                    "auto"
+                }
             ),
             format!("Modal backend is configured for direct mode, but {missing}."),
         );
@@ -240,7 +244,9 @@ fn check_modal(config: &TerminalConfig, probe: &dyn RequirementProbe) -> Result<
         return Ok(());
     }
     if state.selected_backend.as_deref() != Some("direct") {
-        return Err(unavailable(modal_unavailable_reason(&state, managed_enabled).0));
+        return Err(unavailable(
+            modal_unavailable_reason(&state, managed_enabled).0,
+        ));
     }
     if !probe.has_module("modal") && !probe.has_runner("modal") {
         return Err(unavailable(
@@ -423,7 +429,11 @@ mod tests {
         let probe = FakeProbe::default();
         let config = TerminalConfig::default();
         let error = check_requirements_with("ssh", &config, &probe).unwrap_err();
-        assert!(error.to_string().contains("SSH host and user are not configured"));
+        assert!(
+            error
+                .to_string()
+                .contains("SSH host and user are not configured")
+        );
         let config = TerminalConfig {
             ssh_host: "box".into(),
             ssh_user: "dev".into(),
@@ -439,9 +449,9 @@ mod tests {
         // auto, no credentials or gateway.
         let error = check_requirements_with("modal", &config, &probe).unwrap_err();
         assert!(
-            error
-                .to_string()
-                .contains("Modal backend selected but no direct Modal credentials/config was found"),
+            error.to_string().contains(
+                "Modal backend selected but no direct Modal credentials/config was found"
+            ),
             "{error}"
         );
         // managed without gateway access says why.
@@ -544,7 +554,10 @@ mod tests {
         partial.modules.push("vercel".into());
         partial.env.insert("VERCEL_TOKEN".into(), "t".into());
         let error = check_requirements_with("vercel_sandbox", &config, &partial).unwrap_err();
-        assert!(error.to_string().contains("must all be set together"), "{error}");
+        assert!(
+            error.to_string().contains("must all be set together"),
+            "{error}"
+        );
         partial.env.insert("VERCEL_PROJECT_ID".into(), "p".into());
         partial.env.insert("VERCEL_TEAM_ID".into(), "team".into());
         assert!(check_requirements_with("vercel_sandbox", &config, &partial).is_ok());
@@ -574,8 +587,9 @@ mod tests {
 
     #[test]
     fn unknown_backend_is_rejected() {
-        let error = check_requirements_with("bogus", &TerminalConfig::default(), &FakeProbe::default())
-            .unwrap_err();
+        let error =
+            check_requirements_with("bogus", &TerminalConfig::default(), &FakeProbe::default())
+                .unwrap_err();
         assert!(matches!(error, ExecError::Unknown(_)));
     }
 }

@@ -113,7 +113,9 @@ pub async fn invoke(registry: &Registry, arguments: &Value) -> String {
         let result = match action.as_str() {
             "poll" => registry.poll_acknowledge(
                 &session_id,
-                args.get("acknowledge").and_then(Value::as_bool).unwrap_or(false),
+                args.get("acknowledge")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             ),
             "log" => {
                 let limit = match args.get("limit") {

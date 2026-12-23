@@ -755,11 +755,13 @@ impl Terminal {
             runner_names.join(","),
             source
         );
-        if let Some((cached_key, backend, cached_config)) = self.backend.lock().ok().and_then(|guard| {
-            guard.as_ref().map(|(key, backend, config)| {
-                (key.clone(), Arc::clone(backend), config.clone())
+        if let Some((cached_key, backend, cached_config)) =
+            self.backend.lock().ok().and_then(|guard| {
+                guard.as_ref().map(|(key, backend, config)| {
+                    (key.clone(), Arc::clone(backend), config.clone())
+                })
             })
-        }) && cached_key == key
+            && cached_key == key
         {
             return Ok(ResolvedBackend {
                 backend,
@@ -985,8 +987,8 @@ impl Terminal {
                         && !explicit_workdir
                         && backend.name() == "local"
                     {
-                        let before = std::fs::canonicalize(&host_cwd)
-                            .unwrap_or_else(|_| host_cwd.clone());
+                        let before =
+                            std::fs::canonicalize(&host_cwd).unwrap_or_else(|_| host_cwd.clone());
                         let after = std::fs::canonicalize(&observed)
                             .unwrap_or_else(|_| PathBuf::from(&observed));
                         if after != before {
@@ -1010,7 +1012,12 @@ impl Terminal {
         }
     }
 
-    fn shell_state(&self, key: &str, backend_name: &str, config: &TerminalConfig) -> Arc<ShellState> {
+    fn shell_state(
+        &self,
+        key: &str,
+        backend_name: &str,
+        config: &TerminalConfig,
+    ) -> Arc<ShellState> {
         if let Ok(mut guard) = self.shell.lock() {
             if let Some((cached_key, shell)) = guard.as_ref()
                 && cached_key == key
@@ -1055,10 +1062,7 @@ impl Terminal {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs());
         let seq = SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
-        Some(directory.join(format!(
-            "out-{stamp}-{}-{seq:x}.log",
-            std::process::id()
-        )))
+        Some(directory.join(format!("out-{stamp}-{}-{seq:x}.log", std::process::id())))
     }
 }
 
@@ -1170,10 +1174,13 @@ impl Terminal {
             heartbeat_seconds: options.heartbeat,
             persist_on_release: options.persist,
         };
-        let process = match self
-            .registry
-            .spawn_with_options(backend, command, cwd, effective_pty, spawn_options)
-        {
+        let process = match self.registry.spawn_with_options(
+            backend,
+            command,
+            cwd,
+            effective_pty,
+            spawn_options,
+        ) {
             Ok(process) => process,
             Err(error) => {
                 return json!({

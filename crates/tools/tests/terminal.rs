@@ -2,8 +2,8 @@
 #![cfg(unix)]
 
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use hermes_config::terminal_scope::{TerminalScope, reset_terminal_scope, set_terminal_scope};
 use hermes_contracts::{SessionId, ToolCall};
@@ -18,7 +18,10 @@ fn terminal(workspace: &std::path::Path, profile: &std::path::Path) -> Terminal 
 }
 
 async fn run(terminal: &Terminal, session: &SessionId, id: &str, arguments: Value) -> Value {
-    assert!(request(&arguments, &terminal.cwd).is_ok(), "request rejected: {arguments}");
+    assert!(
+        request(&arguments, &terminal.cwd).is_ok(),
+        "request rejected: {arguments}"
+    );
     let call = ToolCall {
         id: id.to_owned(),
         name: "terminal".to_owned(),
@@ -43,7 +46,13 @@ async fn persistent_shell_keeps_cwd_and_exports_and_echoes_only_changes() {
     let terminal = terminal(&workspace, &profile);
     let session = SessionId::try_from("sess-shell".to_owned()).unwrap();
 
-    let changed = run(&terminal, &session, "c1", json!({"command": format!("cd {}", sub.display())})).await;
+    let changed = run(
+        &terminal,
+        &session,
+        "c1",
+        json!({"command": format!("cd {}", sub.display())}),
+    )
+    .await;
     assert_eq!(changed["exit_code"], 0, "{changed}");
     assert_eq!(
         std::fs::canonicalize(changed["cwd"].as_str().unwrap()).unwrap(),
@@ -96,7 +105,13 @@ async fn persistent_shell_keeps_cwd_and_exports_and_echoes_only_changes() {
     );
 
     // Failed cd keeps the old cwd and emits no cwd echo.
-    let failed = run(&terminal, &session, "c7", json!({"command": "cd /nonexistent_dir_zzz_42"})).await;
+    let failed = run(
+        &terminal,
+        &session,
+        "c7",
+        json!({"command": "cd /nonexistent_dir_zzz_42"}),
+    )
+    .await;
     assert_ne!(failed["exit_code"], 0);
     assert!(failed.get("cwd").is_none(), "{failed}");
 }
@@ -116,9 +131,21 @@ async fn persistent_shell_can_disable_env_carry_over_while_keeping_cwd() {
     .unwrap();
     let terminal = terminal(&workspace, &profile);
     let session = SessionId::try_from("sess-nopersist".to_owned()).unwrap();
-    let changed = run(&terminal, &session, "n1", json!({"command": format!("cd {}", sub.display())})).await;
+    let changed = run(
+        &terminal,
+        &session,
+        "n1",
+        json!({"command": format!("cd {}", sub.display())}),
+    )
+    .await;
     assert_eq!(changed["exit_code"], 0, "{changed}");
-    let exported = run(&terminal, &session, "n2", json!({"command": "export EPHEMERAL_ONLY=1"})).await;
+    let exported = run(
+        &terminal,
+        &session,
+        "n2",
+        json!({"command": "export EPHEMERAL_ONLY=1"}),
+    )
+    .await;
     assert_eq!(exported["exit_code"], 0);
     let seen = run(
         &terminal,
@@ -154,16 +181,31 @@ async fn large_foreground_output_spills_redacted_file_and_attaches_metadata() {
     )
     .await;
     assert_eq!(result["exit_code"], 0, "{result}");
-    assert!(result["output"].as_str().unwrap().contains("OUTPUT TRUNCATED"));
-    let total = result["output_total_chars"].as_u64().expect("output_total_chars");
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap()
+            .contains("OUTPUT TRUNCATED")
+    );
+    let total = result["output_total_chars"]
+        .as_u64()
+        .expect("output_total_chars");
     assert!(total > 200_000, "{result}");
     let path = PathBuf::from(result["full_output_path"].as_str().expect("spill path"));
     assert!(path.exists(), "{}", path.display());
     assert!(path.starts_with(profile.join("cache").join("terminal-output")));
-    assert!(result["truncation_note"].as_str().unwrap().contains("search_files"));
+    assert!(
+        result["truncation_note"]
+            .as_str()
+            .unwrap()
+            .contains("search_files")
+    );
     let spilled = std::fs::read_to_string(&path).unwrap();
     assert!(spilled.contains("xxxx"));
-    assert!(!spilled.contains("abcdef0123456789abcdef"), "spill leaked credential");
+    assert!(
+        !spilled.contains("abcdef0123456789abcdef"),
+        "spill leaked credential"
+    );
 
     let small = run(&terminal, &session, "s2", json!({"command": "echo tiny"})).await;
     assert!(small.get("full_output_path").is_none(), "{small}");
@@ -180,7 +222,13 @@ async fn refusal_scope_fails_closed_before_running() {
     let terminal = terminal(&workspace, &profile);
     let session = SessionId::try_from("sess-refusal".to_owned()).unwrap();
     let token = set_terminal_scope(Some(TerminalScope::refusal("broken config")));
-    let result = run(&terminal, &session, "r1", json!({"command": "echo should-not-run"})).await;
+    let result = run(
+        &terminal,
+        &session,
+        "r1",
+        json!({"command": "echo should-not-run"}),
+    )
+    .await;
     reset_terminal_scope(token);
     assert!(
         result["error"]
@@ -189,7 +237,12 @@ async fn refusal_scope_fails_closed_before_running() {
             .contains("terminal policy unavailable"),
         "{result}"
     );
-    assert!(!result["output"].as_str().unwrap_or("").contains("should-not-run"));
+    assert!(
+        !result["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("should-not-run")
+    );
 }
 
 struct RecordingRunner {
@@ -233,8 +286,16 @@ async fn cloud_backend_uses_injected_runner_from_terminal_config() {
     assert_eq!(result["output"], "remote-output", "{result}");
     let requests = runner.requests.lock().unwrap();
     assert_eq!(requests.len(), 2, "bootstrap + command requests");
-    assert!(requests[0].command.contains("mktemp"), "{}", requests[0].command);
-    assert!(requests[1].command.contains("echo hi"), "{}", requests[1].command);
+    assert!(
+        requests[0].command.contains("mktemp"),
+        "{}",
+        requests[0].command
+    );
+    assert!(
+        requests[1].command.contains("echo hi"),
+        "{}",
+        requests[1].command
+    );
     assert_eq!(requests[1].cwd, "/root");
 }
 

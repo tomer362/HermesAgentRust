@@ -336,9 +336,9 @@ impl GatewayState {
             .ok()
             .and_then(|source| hermes_config::gateway::max_concurrent_runs(&source).ok())
             .unwrap_or(hermes_config::gateway::DEFAULT_MAX_CONCURRENT_RUNS);
-        let processes = Arc::new(
-            hermes_tools::terminal::background::Registry::for_profile(&profile_root),
-        );
+        let processes = Arc::new(hermes_tools::terminal::background::Registry::for_profile(
+            &profile_root,
+        ));
         Ok(Self {
             api_key: Arc::from(api_key.trim()),
             model_name: Arc::from(model_name),
@@ -1883,8 +1883,7 @@ pub struct AgentTurnRunner {
 
 impl AgentTurnRunner {
     pub fn new(profile_root: PathBuf) -> Self {
-        let processes =
-            hermes_tools::terminal::background::Registry::for_profile(&profile_root);
+        let processes = hermes_tools::terminal::background::Registry::for_profile(&profile_root);
         Self {
             profile_root,
             processes: Arc::new(processes),
