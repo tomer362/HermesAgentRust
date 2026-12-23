@@ -1180,18 +1180,11 @@ fn gateway_tools(profile_root: &Path, source: &str, platform: &str) -> Result<To
     if explicitly("messaging") {
         toolsets.push(Toolset::MESSAGING);
     }
-    for (name, toolset) in [
-        ("x_search", Toolset::X_SEARCH),
-        ("desktop_ui", Toolset::DESKTOP_UI),
-        ("project", Toolset::PROJECT),
-        ("catalog", Toolset::CATALOG),
-        ("connections", Toolset::CONNECTIONS),
-        ("onboarding", Toolset::ONBOARDING),
-    ] {
-        if explicitly(name) {
-            toolsets.push(toolset);
-        }
-    }
+    toolsets.extend(
+        hermes_tools::OPT_IN_TOOLSETS
+            .iter()
+            .filter(|toolset| explicitly(toolset.name())),
+    );
     // An explicit `web` entry always offers the tools; the default set follows upstream's
     // `check_fn`, which lights up on any available backend including the keyless tier.
     let explicit_web = selected
@@ -1227,7 +1220,59 @@ fn gateway_tools(profile_root: &Path, source: &str, platform: &str) -> Result<To
             toolsets.push(Toolset::CODE_EXECUTION);
         }
     }
+    if let Some(names) = &selected {
+        warn_ignored_toolsets(platform, &ignored_toolsets(names, &toolsets, source));
+    }
     Ok(Tools::new(false, &toolsets, workspace, profile_root).on_unattended_platform())
+}
+
+/// Configured names that add nothing to a gateway turn, each with the reason.
+fn ignored_toolsets(names: &[String], active: &[Toolset], source: &str) -> Vec<(String, String)> {
+    let config = hermes_config::schema::Config::parse(source).ok();
+    let is_mcp = |name: &str| {
+        config
+            .as_ref()
+            .and_then(|config| config.mcp_servers.as_map())
+            .is_some_and(|servers| {
+                servers.iter().any(|(server, _)| {
+                    let server = server.to_string();
+                    name == server || name.strip_prefix("mcp-") == Some(server.as_str())
+                })
+            })
+    };
+    names
+        .iter()
+        .filter(|name| {
+            let bundle = *name == "hermes" || name.starts_with("hermes-");
+            !bundle && *name != "no_mcp" && !is_mcp(name)
+        })
+        .filter_map(|name| {
+            let reason = match Toolset::from_name(name) {
+                Some(toolset) if active.contains(&toolset) => return None,
+                Some(Toolset::CLARIFY) => "nobody can answer a prompt during a gateway turn",
+                Some(Toolset::FILE | Toolset::TERMINAL | Toolset::CODE_EXECUTION) => {
+                    "the gateway's working directory cannot be a workspace"
+                }
+                Some(_) => "it is not available in the gateway",
+                None => "no such toolset or MCP server",
+            };
+            Some((name.clone(), reason.to_owned()))
+        })
+        .collect()
+}
+
+/// Tools are rebuilt every turn, so each ignored name is reported once per process.
+fn warn_ignored_toolsets(platform: &str, ignored: &[(String, String)]) {
+    static WARNED: Mutex<std::collections::BTreeSet<(String, String)>> =
+        Mutex::new(std::collections::BTreeSet::new());
+    let mut warned = WARNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (name, reason) in ignored {
+        if warned.insert((platform.to_owned(), name.clone())) {
+            eprintln!("warning: platform_toolsets.{platform}: ignoring '{name}': {reason}");
+        }
+    }
 }
 
 /// Records each prepared call so the SSE writer can label progress events.
@@ -2749,6 +2794,64 @@ mod tests {
         );
         assert_eq!(resolve_model_name(Some("coder"), None), "coder");
         assert_eq!(resolve_model_name(Some("default"), None), "hermes-agent");
+    }
+
+    #[test]
+    fn explicitly_configured_toolsets_are_offered() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = "platform_toolsets:\n  telegram: [session_search, vision, video, image_gen, video_gen, tts, stt, browser, browser-cdp, browser-use, computer_use]\n";
+        let tools = super::gateway_tools(temporary.path(), source, "telegram").unwrap();
+        assert_eq!(
+            tools
+                .selected_toolsets()
+                .iter()
+                .map(|toolset| toolset.name())
+                .collect::<Vec<_>>(),
+            [
+                "session_search",
+                "vision",
+                "video",
+                "image_gen",
+                "video_gen",
+                "tts",
+                "stt",
+                "browser",
+                "browser-cdp",
+                "browser-use",
+                "computer_use"
+            ]
+        );
+        assert!(tools.has_tool("session_search"));
+
+        // Defaults and bundles do not turn them on.
+        for source in ["", "platform_toolsets:\n  telegram: [hermes-telegram]\n"] {
+            let tools = super::gateway_tools(temporary.path(), source, "telegram").unwrap();
+            assert!(!tools.has_tool("session_search"));
+        }
+    }
+
+    #[test]
+    fn ignored_toolsets_are_named_with_a_reason() {
+        let source = "mcp_servers:\n  docs:\n    command: docs\n";
+        let names = [
+            "todo",
+            "clarify",
+            "file",
+            "spotify",
+            "docs",
+            "mcp-docs",
+            "no_mcp",
+            "hermes-cli",
+        ]
+        .map(str::to_owned);
+        let ignored = super::ignored_toolsets(&names, &[hermes_tools::Toolset::TODO], source);
+        assert_eq!(
+            ignored
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            ["clarify", "file", "spotify"]
+        );
     }
 
     #[test]

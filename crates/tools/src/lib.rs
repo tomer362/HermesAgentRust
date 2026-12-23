@@ -55,7 +55,7 @@ pub mod write_file;
 pub mod x_search;
 
 pub use dispatcher::{
-    ExternalRequest, PromptIdentity, TOOL_PIN_VERSION, ToolPinOutcome, Tools, cli_default_toolsets,
-    join_prompt,
+    ExternalRequest, OPT_IN_TOOLSETS, PromptIdentity, TOOL_PIN_VERSION, ToolPinOutcome, Tools,
+    cli_default_toolsets, join_prompt,
 };
 pub use registry::{ApprovalPolicy, EffectClass, ToolMetadata, Toolset};
