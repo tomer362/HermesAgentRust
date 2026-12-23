@@ -316,7 +316,7 @@ upstream tool, command, route and key with its port status.
     with config.yaml, .env, sessions.sqlite3 and cron/jobs.json, a size manifest, atomic
     staging, label collisions and pruning beyond the quick retention limit.
   - [x] Port full backup/restore, uninstall, update verification/repair, project verify and
-    supply-chain security audit (`PACKAGING_OPERATIONS_PARITY.md`): `hermes backup` full ZIP with
+    supply-chain security audit (`docs/parity/PACKAGING_OPERATIONS_PARITY.md`): `hermes backup` full ZIP with
     manifest/hash/SQLite snapshot/exclusions/pruning, `hermes import`/`restore` validated atomic
     rollback restore (`backup_archive.rs`, `backup_cmd.rs`; `backup_cli.rs`); `hermes uninstall`
     guarded data/full/dry-run/typed-confirm plans (`uninstall_cmd.rs`; `uninstall_cli.rs`);
@@ -326,7 +326,7 @@ upstream tool, command, route and key with its port status.
     requirements (`security_cmd.rs`; `security_cli.rs`). Remaining gaps (manifestless upstream
     zips/ZIP64/live restore coordination, OS wrapper/service/GUI uninstall cleanup, git/fleet
     update and signatures, detect_project_facts/evidence ledger, venv scan and parallel OSV) are
-    listed in `PACKAGING_OPERATIONS_PARITY.md`.
+    listed in `docs/parity/PACKAGING_OPERATIONS_PARITY.md`.
   - [x] Port `hermes status`: the one-screen summary (model, provider, authenticated providers,
     gateway, platforms, jobs) and the environment, terminal, API-key, platform, cron and session
     sections; `--full`/`--deep` print every ported section. The Nous tool gateway, platform
@@ -637,7 +637,7 @@ upstream tool, command, route and key with its port status.
     drafts, reactions/lifecycle, approval/slash/clarify components and interaction envelopes
     (`discord/tests.rs`, `gateway_telegram.rs` patterns). Open gaps: auto-threading/history
     backfill/forum/voice/allow_bots/command registry/proxies/liveness/recovery ledger and live
-    approval waiter binding (PLATFORM_EXTENSIONS_GAPS.md).
+    approval waiter binding (docs/parity/PLATFORM_EXTENSIONS_GAPS.md).
   - [x] Port the Slack platform core and extensions (`crates/gateway/src/slack.rs`,
     `slack/block_kit.rs`, `slack/interactions.rs`, `media.rs`): Socket Mode transport, mrkdwn
     conversion/chunking, Block Kit renderer/sanitizer and fallback, approval/clarify/slash-confirm
@@ -645,7 +645,7 @@ upstream tool, command, route and key with its port status.
     download/upload policy/CDN allowlist, forwarded messages and reaction triggers
     (`slack/tests.rs`). Open gaps: model-picker/vault actions, thread hydration, multi-workspace,
     proxies, app-token lock, stream-finalize edge case and live approval waiter binding
-    (PLATFORM_EXTENSIONS_GAPS.md).
+    (docs/parity/PLATFORM_EXTENSIONS_GAPS.md).
 - [ ] **Plugins, skills, and integrations.** Port bundled tools and plugins,
   media, execution backends, MCP, skills, and discovery catalogs. Verify
   permission and lifecycle behavior and the opt-in external Python bridge.

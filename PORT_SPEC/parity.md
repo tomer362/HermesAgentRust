@@ -2694,7 +2694,7 @@ a_failed_snapshot_leaves_no_staging_and_hidden_dirs_are_not_snapshots}` and CLI
 sidecars_and_the_unported_full_backup_fail_with_actionable_text}`.
 
 Full ZIP backup/restore, `--output`, manifest validation, atomic rollback and default-name
-pruning are now ported in #237 (see PACKAGING_OPERATIONS_PARITY.md and the backup section below).
+pruning are now ported in #237 (see docs/parity/PACKAGING_OPERATIONS_PARITY.md and the backup section below).
 Open gaps remain manifestless upstream zips/common-prefix layouts, memory-provider paths,
 ZIP64/archive memory bounds, cross-process `.backup.lock`, symlinks/empty dirs, mode-bit storage,
 SQLite live-holder coordination/`--keep-host`, and quick-snapshot CLI restore.
@@ -3688,7 +3688,7 @@ writes; no dashboard plugins/themes/assets/hub and many other web routers/SPA fe
 
 ### Discord and Slack platform adapters and extensions
 
-See `PLATFORM_EXTENSIONS_GAPS.md` and module headers. Sources: `plugins/platforms/{discord,slack}/`,
+See `docs/parity/PLATFORM_EXTENSIONS_GAPS.md` and module headers. Sources: `plugins/platforms/{discord,slack}/`,
 `gateway/platforms/media.py`/media policy. Rust: `crates/gateway/src/{discord,slack}.rs`,
 `discord/{interactions,tests}.rs`, `slack/{block_kit,interactions,tests}.rs`, `media.rs`,
 `platform.rs`, `registry.rs`, `router.rs`, `serve.rs`, `settings.rs`.
@@ -3803,7 +3803,7 @@ are not ported; plugin delegation backends are not loaded.
 
 ### Packaging operations: backup/restore, uninstall, update, verify and security audit
 
-See `PACKAGING_OPERATIONS_PARITY.md` for the authoritative contract. Sources:
+See `docs/parity/PACKAGING_OPERATIONS_PARITY.md` for the authoritative contract. Sources:
 `hermes_cli/{backup,backup_restore,backup_atomic,backup_integrity,backup_archive,archive_safe}.py`,
 `hermes_cli/subcommands/{backup,import_cmd,uninstall,update,verify,security}.py`,
 `hermes_cli/{uninstall,data_cleanup,update_cmd,steward,_install_repair,_update_takeover,verify_cmd,security_audit}.py`,
@@ -3834,7 +3834,7 @@ Ported:
 - Security audit (`security_cmd.rs`): pinned plugin requirements/MCP npx-uvx discovery, OSV batch/
   detail queries (loopback override env), severity failure threshold, JSON/human report and skip
   flags. Evidence: `cli/tests/security_cli.rs` (2 loopback tests).
-- Gaps (PACKAGING_OPERATIONS_PARITY.md): manifestless/common-prefix upstream ZIPs, memory-provider
+- Gaps (docs/parity/PACKAGING_OPERATIONS_PARITY.md): manifestless/common-prefix upstream ZIPs, memory-provider
   paths, ZIP64/in-memory archive bounds, `.backup.lock`, empty dirs/symlinks/mode bits, live
   gateway/OAuth-grant/SQLite-holder restore and `--keep-host`; OS wrapper/PATH/service/GUI/legacy
   uninstall cleanup and `--mode`; upstream release/git/fleet update protocol, signatures, config

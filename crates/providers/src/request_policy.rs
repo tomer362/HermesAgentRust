@@ -17,7 +17,7 @@
 //! `default_max_tokens`/`fixed_temperature` application, and user `model.default_headers` on
 //! auxiliary routes. Native Gemini/Vertex/Bedrock/Azure wire adapters are implemented in
 //! [`crate::model`]; their partial policy coverage (Gemini thinkingConfig, Bedrock guardrails)
-//! is noted in `NATIVE_PROVIDER_ADAPTERS_PARITY.md`. Built-in Anthropic, Responses and
+//! is noted in `docs/parity/NATIVE_PROVIDER_ADAPTERS_PARITY.md`. Built-in Anthropic, Responses and
 //! prompt-cache behavior is otherwise unchanged.
 
 use std::collections::BTreeMap;
