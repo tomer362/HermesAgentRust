@@ -923,6 +923,9 @@ pub(super) async fn create(
     if !authorized(&headers, &state.api_key) {
         return auth_error();
     }
+    if let Some(response) = super::drain_refusal(&state.profile_root) {
+        return response;
+    }
     let session_key = match session_key_header(&headers) {
         Ok(key) => key,
         Err(message) => {
