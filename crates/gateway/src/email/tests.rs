@@ -729,13 +729,8 @@ async fn loopback_imap_smtp_inbound_outbound_media_and_ledger() {
     assert_eq!(first.message_type, MessageType::Photo);
     assert_eq!(first.media.len(), 1);
     assert!(
-        first.media[0].location.starts_with(
-            &profile
-                .path()
-                .join("cache/images")
-                .to_string_lossy()
-                .into_owned()
-        )
+        std::path::Path::new(&first.media[0].location)
+            .starts_with(profile.path().join("cache/images"))
     );
     assert_eq!(first.message_id.as_deref(), Some("<msg-alice@example.com>"));
     assert_eq!(second.source.chat_id, "bob@example.org");
