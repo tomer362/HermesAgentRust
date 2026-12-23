@@ -31,9 +31,13 @@ serde_json.workspace = true
 saphyr = { version = "0.4.1", default-features = false }
 saphyr-parser = "0.4.1"
 sha2.workspace = true
+sha1 = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = "0.26"
+webpki-roots = "1"
 subtle = "2.6"
 tempfile.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 tokio-util.workspace = true
 tower = { version = "0.5", features = ["util"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }

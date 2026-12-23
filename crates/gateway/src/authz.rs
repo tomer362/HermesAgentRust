@@ -102,6 +102,11 @@ pub fn is_authorized_with_config(
     env: Env<'_>,
     config: Option<&PlatformConfig>,
 ) -> bool {
+    // Webhook senders are authenticated at the HTTP edge by the route HMAC secret; the
+    // adapter's opaque per-delivery source is trusted here (upstream webhook adapter).
+    if source.platform.as_str() == "webhook" {
+        return true;
+    }
     if source.is_bot {
         if let Some(env_name) = names.allow_bots_env.as_deref() {
             let configured = env(env_name).filter(|value| !value.trim().is_empty());

@@ -589,6 +589,8 @@ fn platform_known(name: &str) -> bool {
             | "whatsapp_cloud"
             | "matrix"
             | "email"
+            | "sms"
+            | "webhook"
             | "api_server"
             | "local"
     )

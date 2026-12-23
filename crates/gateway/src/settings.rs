@@ -22,6 +22,9 @@ const SHORTHAND_PLATFORMS: &[&str] = &[
     "slack",
     "whatsapp_cloud",
     "matrix",
+    "webhook",
+    "email",
+    "sms",
     "api_server",
 ];
 
