@@ -86,6 +86,24 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
         description: "back up user turns for editing",
     },
     SlashCommandDef {
+        name: "rewind",
+        aliases: &[],
+        args_hint: "[N | fork N]",
+        description: "rewind to an earlier prompt or fork from there",
+    },
+    SlashCommandDef {
+        name: "branch",
+        aliases: &["fork"],
+        args_hint: "[--here] [name]",
+        description: "branch the current session into a new copy",
+    },
+    SlashCommandDef {
+        name: "compress",
+        aliases: &["compact"],
+        args_hint: "[here [N] | focus topic | --preview|--dry-run]",
+        description: "compress conversation context",
+    },
+    SlashCommandDef {
         name: "model",
         aliases: &[],
         args_hint: "[model] [--provider name]",
@@ -102,6 +120,12 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
         aliases: &[],
         args_hint: "[queue|steer|interrupt|status]",
         description: "set busy-turn input behavior",
+    },
+    SlashCommandDef {
+        name: "approvals",
+        aliases: &[],
+        args_hint: "[manual|smart|off]",
+        description: "show or set the persistent approval mode",
     },
     SlashCommandDef {
         name: "tools",
@@ -132,6 +156,12 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
         aliases: &[],
         args_hint: "[text|status|pause|resume|clear|add|remove|subgoals]",
         description: "manage the standing session goal",
+    },
+    SlashCommandDef {
+        name: "cron",
+        aliases: &[],
+        args_hint: "[subcommand]",
+        description: "list scheduled tasks",
     },
     SlashCommandDef {
         name: "config",
@@ -1064,64 +1094,77 @@ impl App {
                     return Vec::new();
                 }
                 match result {
-                    Ok(value) => match value.get("type").and_then(Value::as_str) {
-                        Some("prefill") => {
-                            if let Some(message) = value
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .filter(|text| !text.trim().is_empty())
-                            {
-                                self.set_input(message.to_owned());
-                            }
-                            let notice = value
-                                .get("notice")
-                                .and_then(Value::as_str)
-                                .filter(|text| !text.trim().is_empty())
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| {
-                                    "↶ Undid one turn — edit and resubmit, or send a new message."
-                                        .to_owned()
-                                });
-                            self.append_system(notice.clone());
-                            self.set_notice(notice);
-                            Vec::new()
-                        }
-                        Some("send") => {
-                            let notice = value
-                                .get("notice")
-                                .and_then(Value::as_str)
-                                .filter(|text| !text.trim().is_empty())
-                                .map(str::to_owned);
-                            if let Some(notice) = notice.clone() {
+                    Ok(value) => {
+                        let branch_session = value
+                            .get("branched_session_id")
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.trim().is_empty())
+                            .map(str::to_owned);
+                        let mut effects = match value.get("type").and_then(Value::as_str) {
+                            Some("prefill") => {
+                                if let Some(message) = value
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .filter(|text| !text.trim().is_empty())
+                                {
+                                    self.set_input(message.to_owned());
+                                }
+                                let notice = value
+                                    .get("notice")
+                                    .and_then(Value::as_str)
+                                    .filter(|text| !text.trim().is_empty())
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| {
+                                        "↶ Undid one turn — edit and resubmit, or send a new message."
+                                            .to_owned()
+                                    });
                                 self.append_system(notice.clone());
                                 self.set_notice(notice);
+                                Vec::new()
                             }
-                            if let Some(message) = value
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .filter(|text| !text.trim().is_empty())
-                            {
-                                return self.submit_prompt(message.to_owned());
+                            Some("send") => {
+                                let notice = value
+                                    .get("notice")
+                                    .and_then(Value::as_str)
+                                    .filter(|text| !text.trim().is_empty())
+                                    .map(str::to_owned);
+                                if let Some(notice) = notice.clone() {
+                                    self.append_system(notice.clone());
+                                    self.set_notice(notice);
+                                }
+                                if let Some(message) = value
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .filter(|text| !text.trim().is_empty())
+                                {
+                                    self.submit_prompt(message.to_owned())
+                                } else {
+                                    Vec::new()
+                                }
                             }
-                            Vec::new()
+                            _ => {
+                                let output = value
+                                    .get("output")
+                                    .and_then(Value::as_str)
+                                    .filter(|text| !text.trim().is_empty())
+                                    .unwrap_or("(no output)");
+                                self.append_system(output.to_owned());
+                                if let Some(warning) = value
+                                    .get("warning")
+                                    .and_then(Value::as_str)
+                                    .filter(|text| !text.trim().is_empty())
+                                {
+                                    self.append_system(format!("Warning: {warning}"));
+                                }
+                                Vec::new()
+                            }
+                        };
+                        if let Some(child) = branch_session {
+                            self.set_notice("Switching to branch…");
+                            effects.push(self.resume_effect(child, false, true));
                         }
-                        _ => {
-                            let output = value
-                                .get("output")
-                                .and_then(Value::as_str)
-                                .filter(|text| !text.trim().is_empty())
-                                .unwrap_or("(no output)");
-                            self.append_system(output.to_owned());
-                            if let Some(warning) = value
-                                .get("warning")
-                                .and_then(Value::as_str)
-                                .filter(|text| !text.trim().is_empty())
-                            {
-                                self.append_system(format!("Warning: {warning}"));
-                            }
-                            Vec::new()
-                        }
-                    },
+                        effects
+                    }
                     Err(error) => {
                         self.append_error(format!("/{command} failed: {error}"));
                         self.set_notice(format!("/{command} not available on this backend"));
@@ -2234,7 +2277,23 @@ fn help_text() -> String {
         } else {
             format!(" {}", command.args_hint)
         };
-        lines.push(format!("/{}{args} — {}", command.name, command.description));
+        let aliases = if command.aliases.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " (aliases: {})",
+                command
+                    .aliases
+                    .iter()
+                    .map(|alias| format!("/{alias}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        lines.push(format!(
+            "/{}{args} — {}{aliases}",
+            command.name, command.description
+        ));
     }
     lines.push(
         "Keys: Enter send · Shift+Enter/Alt+Enter/Ctrl+J newline · \\+Enter continue line · Tab complete · Up/Down palette or history · PgUp/PgDn scroll · Ctrl+C interrupt/clear/exit · Ctrl+D exit · Ctrl+L new session".to_owned(),

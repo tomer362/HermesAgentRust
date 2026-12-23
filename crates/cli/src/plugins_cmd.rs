@@ -341,6 +341,17 @@ pub(crate) fn list(
     Ok(())
 }
 
+/// `hermes plugins check-updates|check` — read-only update probe.
+///
+/// The curated catalog, git `ls-remote` provenance feeds and PyPI entry-point probes are not
+/// ported yet, so this fails explicitly instead of reporting a misleading "up to date".
+pub(crate) fn check_updates(root: &Path, json: bool) -> Result<()> {
+    let _ = (root, json);
+    bail!(
+        "hermes plugins check-updates is not ported yet: it needs the plugin catalog and remote update feeds; use `hermes plugins list` to inspect installed plugins."
+    )
+}
+
 /// Print `message` and exit 1, as upstream's `_fail` (rich markup is plain without a terminal).
 fn fail(message: &str) -> ! {
     println!("{message}");

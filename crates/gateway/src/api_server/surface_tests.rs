@@ -1356,6 +1356,45 @@ async fn drain_marker_refuses_new_agent_work_but_keeps_health_and_stale_markers_
 }
 
 #[tokio::test]
+async fn health_detailed_exposes_runtime_session_and_run_ownership() {
+    let (_directory, state) = test_state();
+    let root = state.profile_root.clone();
+    crate::continuity::write_runtime_status(
+        &root,
+        &json!({
+            "object": "hermes.gateway.runtime",
+            "owner_pid": std::process::id(),
+            "state": "running",
+            "active_turns": 1,
+            "sessions": [{
+                "session_key": "agent:tester:telegram:dm:42",
+                "session_id": "20260101_000000_abcdef12",
+                "platform": "telegram",
+                "chat_id": "42",
+                "owner_pid": std::process::id(),
+                "active": true,
+                "queued": 1,
+            }],
+        }),
+    )
+    .unwrap();
+    let app = app(state);
+    let (status, body, _) = request(&app, Method::GET, "/health/detailed", Some(KEY), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ownership"]["owner_pid"], json!(std::process::id()));
+    assert_eq!(
+        body["ownership"]["runtime"]["sessions"][0]["session_key"],
+        json!("agent:tester:telegram:dm:42")
+    );
+    assert_eq!(
+        body["ownership"]["runtime"]["sessions"][0]["queued"],
+        json!(1)
+    );
+    assert_eq!(body["ownership"]["runs"]["durable"], json!(true));
+    assert_eq!(body["ownership"]["runs"]["active"], json!(0));
+}
+
+#[tokio::test]
 async fn cron_fire_verifies_es256_via_jwks_caches_and_refreshes_rotated_kid() {
     let (directory, state) = test_state();
     let app = app(state);

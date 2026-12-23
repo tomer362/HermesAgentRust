@@ -17,8 +17,8 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use hermes_sqlite::{
-    FindOrClose, RoomGrantScope, SqliteRunStore, peer_room_grant_is_current, reserve_peer_room,
-    revoke_room_grant_scope, room_grant_is_revoked,
+    FindOrClose, RoomGrantScope, SqliteRunStore, hosted_room_authority_permits,
+    peer_room_grant_is_current, reserve_peer_room, revoke_room_grant_scope, room_grant_is_revoked,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Map, Value, json};
@@ -26,6 +26,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use super::{GatewayState, auth_error, authorized};
+use crate::hosted_room::{link_modes_json, validate_room_link_url};
 
 const PROTOCOL_VERSION: i64 = 2;
 const MAX_TOKEN_BYTES: usize = 16 * 1024;
@@ -456,55 +457,6 @@ fn execution_policy(state: &GatewayState, target_profile: &str) -> Result<Value,
     Ok(Value::Object(policy))
 }
 
-fn validate_room_link_url(raw: &str) -> Option<(String, String)> {
-    let raw = raw.trim().trim_end_matches('/').to_owned();
-    let (scheme, rest) = raw.split_once("://")?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return None;
-    }
-    if rest.contains('?') || rest.contains('#') {
-        return None;
-    }
-    let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
-        let (host, tail) = stripped.split_once(']')?;
-        let port = match tail.strip_prefix(':') {
-            Some(port) if !port.is_empty() => Some(port),
-            Some(_) => return None,
-            None if tail.is_empty() => None,
-            None => return None,
-        };
-        (host, port)
-    } else {
-        match authority.split_once(':') {
-            Some((host, port)) => (host, (!port.is_empty()).then_some(port)),
-            None => (authority, None),
-        }
-    };
-    if let Some(port) = port
-        && port.parse::<u16>().is_err()
-    {
-        return None;
-    }
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() {
-        return None;
-    }
-    match scheme.to_ascii_lowercase().as_str() {
-        "https" => Some((raw, "tls".to_owned())),
-        "http" => {
-            let loopback = host == "localhost"
-                || host.ends_with(".localhost")
-                || host == "::1"
-                || host
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|address| address.is_loopback());
-            loopback.then(|| (raw, "loopback".to_owned()))
-        }
-        _ => None,
-    }
-}
-
 fn endpoint_mapping(state: &GatewayState, target_profile: &str) -> Value {
     let env_override = std::env::var("HERMES_ROOM_LINK_URL").ok();
     let own = config_document(&state.profile_root)
@@ -559,7 +511,7 @@ fn local_room_catalog(
     let mut catalog = Map::new();
     catalog.insert("installation_id".to_owned(), json!(installation_id));
     catalog.insert("protocol_versions".to_owned(), json!([PROTOCOL_VERSION]));
-    catalog.insert("link_modes".to_owned(), json!(["direct"]));
+    catalog.insert("link_modes".to_owned(), link_modes_json());
     catalog.insert("persistent_process".to_owned(), json!(persistent_process));
     catalog.insert("text".to_owned(), json!(true));
     catalog.insert("attachments".to_owned(), json!(false));
@@ -919,6 +871,25 @@ fn verify_claims(
             "room grant is no longer current".to_owned(),
         ));
     }
+    let room_id = claims.text("room_id").map_err(GrantError::Invalid)?;
+    let authority_gateway_id = claims
+        .text("authority_gateway_id")
+        .map_err(GrantError::Invalid)?;
+    let authority_epoch = claims
+        .payload
+        .get("authority_epoch")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| GrantError::Invalid("authority_epoch is invalid".to_owned()))?;
+    if !hosted_room_authority_permits(
+        &state.profile_root,
+        &room_id,
+        &authority_gateway_id,
+        authority_epoch,
+    )
+    .map_err(GrantError::Store)?
+    {
+        return Err(GrantError::Reauth("room authority changed".to_owned()));
+    }
     Ok(claims)
 }
 
@@ -1015,6 +986,14 @@ pub(super) async fn issue_invitation(
     };
     let result = (|| -> Result<Value, String> {
         let identity = identity_from_body(&map)?;
+        if !hosted_room_authority_permits(
+            &state.profile_root,
+            &identity.room_id,
+            &identity.authority_gateway_id,
+            identity.authority_epoch,
+        )? {
+            return Err("room authority changed".to_owned());
+        }
         let ttl = float_field(map.get("ttl_seconds"))?.unwrap_or(3600.0);
         if !(60.0..=MAX_DISPATCH_GRANT_TTL_SECONDS).contains(&ttl) {
             return Err("ttl_seconds must be between 60 and 86400".to_owned());
@@ -1467,6 +1446,11 @@ pub(super) async fn normalize_run_dispatch(
         .into_iter()
         .collect();
         let keys: std::collections::HashSet<&str> = dispatch.keys().map(String::as_str).collect();
+        if let Some(mode) = dispatch.get("link_mode").and_then(Value::as_str)
+            && let Err(error) = crate::hosted_room::require_dispatch_link_mode(mode)
+        {
+            return Err(error);
+        }
         if keys != required {
             let missing: Vec<&str> = required.difference(&keys).copied().collect();
             let unknown: Vec<&str> = keys.difference(&required).copied().collect();

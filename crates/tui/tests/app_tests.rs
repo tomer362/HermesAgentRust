@@ -1043,3 +1043,225 @@ fn session_history_and_usage_protocol_parsers_track_gateway_shapes() {
     assert_eq!(usage.reasoning, 1);
     assert_eq!(usage.cost_usd, Some(0.5));
 }
+
+#[test]
+fn slash_palette_aliases_and_help_cover_new_commands() {
+    let mut app = boot_app();
+    for (prefix, canonical) in [
+        ("/comp", "compress"),
+        ("/compact", "compress"),
+        ("/rew", "rewind"),
+        ("/bran", "branch"),
+        ("/fork", "branch"),
+        ("/cro", "cron"),
+        ("/appr", "approvals"),
+    ] {
+        app.set_input(prefix);
+        let matches = app.palette_matches();
+        assert!(
+            matches.iter().any(|command| command.name == canonical),
+            "{prefix} matched {matches:?}"
+        );
+    }
+    app.set_input("/help");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(effects.is_empty());
+    let rendered = render_app_to_string(&app, 200, 60);
+    assert!(rendered.contains("/rewind"), "{rendered}");
+    assert!(rendered.contains("/branch"), "{rendered}");
+    assert!(rendered.contains("/compress"), "{rendered}");
+    assert!(rendered.contains("aliases: /compact"), "{rendered}");
+    assert!(rendered.contains("aliases: /fork"), "{rendered}");
+    assert!(rendered.contains("/cron"), "{rendered}");
+}
+
+#[test]
+fn slash_branch_response_switches_to_the_child_session() {
+    let mut app = boot_app();
+    let parent = app.session_id.clone().unwrap();
+    app.set_input("/branch Copy");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let slash_tag = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::SlashExec { command, .. },
+                method,
+                ..
+            } if method == "slash.exec" && command == "branch Copy" => Some(tag.clone()),
+            _ => None,
+        })
+        .expect("slash.exec effect for branch");
+    let child = "child-session-123456";
+    let effects = app.on_response(
+        slash_tag,
+        Ok(json!({
+            "output": "⑂ Branched to Copy (1 message copied)\nOriginal: parent\nBranch: child-session-123456",
+            "branched_session_id": child,
+            "branched_from": parent
+        })),
+    );
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("Branched to Copy"))
+    );
+    let resume_tag = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::ResumeSession { target, .. },
+                method,
+                params,
+            } if method == "session.resume" => {
+                assert_eq!(target, child);
+                assert_eq!(params["session_id"], child);
+                Some(tag.clone())
+            }
+            _ => None,
+        })
+        .expect("branch switches with session.resume");
+    assert_eq!(app.notice.as_deref(), Some("Switching to branch…"));
+    app.on_response(
+        resume_tag,
+        Ok(json!({
+            "session_id": child,
+            "message_count": 1,
+            "messages": [{"role": "user", "text": "hello"}],
+            "info": {"model": "fake-model", "provider": "fixture", "title": "Copy"},
+            "running": false,
+            "status": "idle",
+            "open_requests": []
+        })),
+    );
+    assert_eq!(app.session_id.as_deref(), Some(child));
+    assert!(app.transcript.iter().any(|entry| entry.text == "hello"));
+    assert!(
+        app.notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("Session resumed"))
+    );
+}
+
+#[test]
+fn slash_rewind_fork_prefills_and_switches_while_preserving_input() {
+    let mut app = boot_app();
+    app.set_input("/rewind fork 2");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let slash_tag = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::SlashExec { command, .. },
+                method,
+                ..
+            } if method == "slash.exec" && command == "rewind fork 2" => Some(tag.clone()),
+            _ => None,
+        })
+        .expect("slash.exec effect for rewind fork");
+    let child = "fork-session-123456";
+    let effects = app.on_response(
+        slash_tag,
+        Ok(json!({
+            "type": "prefill",
+            "message": "second prompt",
+            "notice": "⑂ Forked before prompt 2; the original session is unchanged.",
+            "branched_session_id": child
+        })),
+    );
+    assert_eq!(app.input, "second prompt");
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("Forked before prompt 2"))
+    );
+    let resume_tag = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::ResumeSession { target, .. },
+                method,
+                ..
+            } if method == "session.resume" => {
+                assert_eq!(target, child);
+                Some(tag.clone())
+            }
+            _ => None,
+        })
+        .expect("fork switches to child");
+    app.on_response(
+        resume_tag,
+        Ok(json!({
+            "session_id": child,
+            "message_count": 2,
+            "messages": [
+                {"role": "user", "text": "first"},
+                {"role": "assistant", "text": "one"}
+            ],
+            "info": {"title": "branch"},
+            "running": false,
+            "status": "idle",
+            "open_requests": []
+        })),
+    );
+    assert_eq!(app.session_id.as_deref(), Some(child));
+    assert_eq!(app.input, "second prompt");
+}
+
+#[test]
+fn slash_compress_and_backend_errors_surface_clear_output() {
+    let mut app = boot_app();
+    app.set_input("/compress");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let slash_tag = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::SlashExec { command, .. },
+                method,
+                ..
+            } if method == "slash.exec" && command == "compress" => Some(tag.clone()),
+            _ => None,
+        })
+        .expect("slash.exec effect for compress");
+    let effects = app.on_response(
+        slash_tag,
+        Ok(json!({
+            "output": "Compression is not supported by this backend yet: use the classic CLI."
+        })),
+    );
+    assert!(effects.is_empty());
+    assert!(
+        app.transcript
+            .iter()
+            .any(|entry| entry.text.contains("not supported by this backend yet"))
+    );
+
+    app.set_input("/branch");
+    let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let slash_tag = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Request {
+                tag: tag @ RequestTag::SlashExec { command, .. },
+                method,
+                ..
+            } if method == "slash.exec" && command == "branch" => Some(tag.clone()),
+            _ => None,
+        })
+        .expect("slash.exec effect for branch");
+    let effects = app.on_response(slash_tag, Err(RpcError::new(4008, "nothing to branch")));
+    assert!(effects.is_empty());
+    assert!(
+        app.transcript.iter().any(|entry| {
+            entry.role == hermes_tui::Role::Error
+                && entry.text.contains("/branch failed: nothing to branch")
+        }),
+        "{:?}",
+        app.transcript
+    );
+    assert_eq!(
+        app.notice.as_deref(),
+        Some("/branch not available on this backend")
+    );
+}

@@ -64,15 +64,18 @@ pub enum BusyMode {
     /// Cancel the running turn; the new message runs next (upstream default).
     #[default]
     Interrupt,
-    /// Leave the running turn alone; the new message runs after it. Upstream's `steer` (inject
-    /// into the running turn) is served as `queue` here.
+    /// Leave the running turn alone; the new message runs after it.
     Queue,
+    /// Inject text into the running turn at its next tool boundary; non-text input and turns that
+    /// never reach a boundary fall back to the queue.
+    Steer,
 }
 
 impl BusyMode {
     pub fn parse(value: &str) -> Self {
         match value.trim().to_ascii_lowercase().as_str() {
-            "queue" | "steer" => Self::Queue,
+            "queue" => Self::Queue,
+            "steer" => Self::Steer,
             _ => Self::Interrupt,
         }
     }
@@ -151,6 +154,8 @@ pub struct GatewaySettings {
     pub thread_sessions_per_user: bool,
     pub reset_triggers: Vec<String>,
     pub busy_input_mode: BusyMode,
+    /// `gateway.unmanaged_idle_exit_seconds`; zero disables the idle-exit hook.
+    pub idle_exit_seconds: u64,
     pub platforms: BTreeMap<String, PlatformConfig>,
     pub kanban: KanbanRuntimeSettings,
 }
@@ -164,6 +169,7 @@ impl Default for GatewaySettings {
             thread_sessions_per_user: false,
             reset_triggers: vec!["/new".to_owned(), "/reset".to_owned()],
             busy_input_mode: BusyMode::Interrupt,
+            idle_exit_seconds: 600,
             platforms: BTreeMap::new(),
             kanban: KanbanRuntimeSettings::default(),
         }
@@ -295,6 +301,9 @@ impl GatewaySettings {
                 .collect(),
             _ => defaults.reset_triggers,
         };
+        let idle_exit_seconds = pick("unmanaged_idle_exit_seconds")
+            .and_then(Value::as_u64)
+            .unwrap_or(defaults.idle_exit_seconds);
         let busy = env("HERMES_GATEWAY_BUSY_INPUT_MODE")
             .filter(|value| !value.trim().is_empty())
             .or_else(|| {
@@ -319,6 +328,7 @@ impl GatewaySettings {
             thread_sessions_per_user: coerce_bool(pick("thread_sessions_per_user"), false),
             reset_triggers,
             busy_input_mode: BusyMode::parse(&busy),
+            idle_exit_seconds,
             platforms: merge_platforms(config, gateway),
             kanban: kanban_runtime_settings(config, env),
         }
@@ -469,7 +479,15 @@ mod tests {
         assert!(!settings.thread_sessions_per_user);
         assert_eq!(settings.reset_triggers, vec!["/new", "/reset"]);
         assert_eq!(settings.busy_input_mode, BusyMode::Interrupt);
+        assert_eq!(settings.idle_exit_seconds, 600);
         assert_eq!(settings.decline_message(), DEFAULT_DECLINE_MESSAGE);
+        assert_eq!(BusyMode::parse("steer"), BusyMode::Steer);
+        assert_eq!(BusyMode::parse("queue"), BusyMode::Queue);
+        let configured = GatewaySettings::from_config(
+            &json!({"gateway": {"unmanaged_idle_exit_seconds": 0}}),
+            &no_env,
+        );
+        assert_eq!(configured.idle_exit_seconds, 0);
     }
 
     #[test]
