@@ -945,6 +945,19 @@ fn local_fs_path(target: &str) -> Option<std::path::PathBuf> {
         if decoded.is_empty() {
             return None;
         }
+        #[cfg(windows)]
+        let decoded = {
+            let bytes = decoded.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0] == b'/'
+                && bytes[1].is_ascii_alphabetic()
+                && bytes[2] == b':'
+            {
+                decoded[1..].to_owned()
+            } else {
+                decoded
+            }
+        };
         return Some(std::path::PathBuf::from(decoded));
     }
     if let Some(rest) = raw.strip_prefix('~') {
@@ -1132,7 +1145,12 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let raw = folder.to_string_lossy().into_owned();
         assert!(is_existing_directory(&raw));
-        let uri = format!("file://{}", raw.replace(' ', "%20"));
+        let path_text = raw.replace('\\', "/").replace(' ', "%20");
+        let uri = if path_text.starts_with('/') {
+            format!("file://{path_text}")
+        } else {
+            format!("file:///{path_text}")
+        };
         assert!(is_existing_directory(&uri));
         assert!(!is_existing_directory("https://example.com/docs"));
         assert!(!is_existing_directory(

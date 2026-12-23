@@ -548,6 +548,12 @@ mod tests {
         assert_eq!(slugify("My Project!"), "my-project");
         assert_eq!(slugify("***"), "project");
         assert_eq!(slugify("a".repeat(100).as_str()).len(), 64);
-        assert_eq!(normalize_path("/tmp//a/./b/../c/"), "/tmp/a/c");
+        let normalized = normalize_path("/tmp//a/./b/../c/");
+        let expected_tail = if cfg!(windows) {
+            r"\tmp\a\c"
+        } else {
+            "/tmp/a/c"
+        };
+        assert!(normalized.ends_with(expected_tail), "{normalized}");
     }
 }
