@@ -637,7 +637,15 @@ async fn desktop_preview_open_close_read_and_directory_guard() {
             .contains("directories are not previewable")
     );
     assert_eq!(fake.events.lock().unwrap().len(), before);
-    let file_uri = format!("file://{}", directory.to_string_lossy());
+    let path_text = directory
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace(' ', "%20");
+    let file_uri = if path_text.starts_with('/') {
+        format!("file://{path_text}")
+    } else {
+        format!("file:///{path_text}")
+    };
     let refused = invoke(
         &tools,
         "desktop_preview",
@@ -1139,6 +1147,8 @@ async fn manage_catalog_searches_and_installs_over_local_stores_with_a_card() {
     let fixture = Fixture::new();
     seed_plugin(&fixture.profile, "blender", "[darwin, linux, windows]");
     seed_plugin(&fixture.profile, "winonly", "[windows]");
+    seed_plugin(&fixture.profile, "maconly", "[darwin]");
+    let unsupported = if cfg!(windows) { "maconly" } else { "winonly" };
     let skill_dir = fixture.profile.join("skills/demo");
     std::fs::create_dir_all(&skill_dir).unwrap();
     std::fs::write(
@@ -1200,7 +1210,7 @@ async fn manage_catalog_searches_and_installs_over_local_stores_with_a_card() {
         "manage_catalog",
         json!({"action": "install", "items": [
             {"kind": "plugin", "id": "blender"},
-            {"kind": "plugin", "id": "winonly"},
+            {"kind": "plugin", "id": unsupported},
             {"kind": "plugin", "id": "nope"}
         ]}),
     )
