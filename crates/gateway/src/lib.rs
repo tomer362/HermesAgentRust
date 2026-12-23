@@ -10,6 +10,8 @@ pub mod chunking;
 pub mod compaction;
 pub mod delivery;
 pub mod discord;
+pub mod kanban_dispatch;
+pub mod kanban_notify;
 pub mod logging;
 pub mod matrix;
 pub mod media;

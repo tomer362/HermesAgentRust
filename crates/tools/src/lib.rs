@@ -14,6 +14,7 @@ pub mod documents;
 pub mod execute_code;
 pub mod image_generate;
 pub mod kanban;
+pub mod kanban_goal;
 pub mod lint;
 pub mod lsp;
 pub mod lsp_diagnostics;

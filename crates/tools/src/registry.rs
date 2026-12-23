@@ -17,6 +17,7 @@ use crate::dispatcher::Tool;
 use crate::execute_code::{self, ExecuteCode};
 use crate::image_generate::ImageGenerate;
 use crate::kanban::{KanbanContext, KanbanKind, KanbanTool};
+use crate::kanban_goal::GoalJudge;
 use crate::lsp::LspService;
 use crate::lsp_diagnostics;
 use crate::memory_tool::MemoryStore;
@@ -153,6 +154,7 @@ pub struct BuildEnv {
     pub(crate) lsp: Arc<LspService>,
     pub(crate) process_registry: Option<Arc<Registry>>,
     pub kanban: KanbanContext,
+    pub kanban_goal_judge: Option<Arc<dyn GoalJudge>>,
     pub messaging: MessagingContext,
     pub platform_messenger: Option<Arc<dyn PlatformMessenger>>,
 }
@@ -172,6 +174,7 @@ impl BuildEnv {
             lsp: LspService::for_profile(Some(profile)),
             process_registry: None,
             kanban: KanbanContext::from_env(profile),
+            kanban_goal_judge: None,
             messaging: MessagingContext::from_env(profile),
             platform_messenger: None,
         }
@@ -260,11 +263,12 @@ fn messaging_visible(env: &BuildEnv) -> bool {
 }
 
 fn build_kanban(env: &mut BuildEnv, kind: KanbanKind) -> Tool {
-    Tool::Kanban(Arc::new(KanbanTool::new(
-        kind,
-        env.profile.clone(),
-        env.kanban.clone(),
-    )))
+    let tool = KanbanTool::new(kind, env.profile.clone(), env.kanban.clone());
+    let tool = match env.kanban_goal_judge.clone() {
+        Some(judge) => tool.with_goal_judge(judge),
+        None => tool,
+    };
+    Tool::Kanban(Arc::new(tool))
 }
 
 fn build_message_agent(env: &mut BuildEnv) -> Tool {
