@@ -130,8 +130,9 @@ pub fn resolve_child_model(
             api_key,
             key_env: None,
             api_mode: route.api_mode.clone(),
+            ..Default::default()
         };
-        let (chat, label) = auxiliary::resolve_for(
+        let (chat, label) = auxiliary::resolve_for_native(
             profile_root,
             session_id,
             &auxiliary_route,
@@ -139,6 +140,7 @@ pub fn resolve_child_model(
             &config.custom_providers,
             definitions,
             system_prompt,
+            &config.native,
         )
         .ok_or_else(|| match provider {
             Some(provider) => format!(

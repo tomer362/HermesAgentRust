@@ -2111,13 +2111,14 @@ async fn run() -> Result<()> {
                         session_scope: Some(id.as_str().to_owned()),
                         native: config.native.clone(),
                     });
-                    auxiliary::apply_for(
+                    auxiliary::apply_for_native(
                         &root,
                         Some(id.as_str()),
                         built,
                         &main_model_name,
                         compression,
                         &custom_providers,
+                        &config.native,
                     )
                 }
             };

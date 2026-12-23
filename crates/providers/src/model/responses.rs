@@ -262,12 +262,18 @@ impl Responses {
         key: Option<String>,
     ) -> Result<reqwest::RequestBuilder, AdapterError> {
         if azure::is_azure_foundry(self.provider.as_deref(), &self.base_url) {
-            let key = key.ok_or_else(|| {
-                io::Error::other("Azure Foundry requires an API key or Entra bearer token")
-            })?;
             if azure::uses_bearer_auth(&self.native) {
-                Ok(request.bearer_auth(key))
+                let explicit = key.as_deref().map(str::trim).filter(|key| !key.is_empty());
+                let token = match explicit {
+                    Some(token) => token.to_owned(),
+                    None => crate::native::resolve_azure_bearer_token(&self.native, None)
+                        .map_err(io::Error::other)?,
+                };
+                Ok(request.bearer_auth(token))
             } else {
+                let key = key.filter(|key| !key.trim().is_empty()).ok_or_else(|| {
+                    io::Error::other("Azure Foundry requires an API key or Entra bearer token")
+                })?;
                 Ok(request.header("api-key", key))
             }
         } else if let Some(key) = key {

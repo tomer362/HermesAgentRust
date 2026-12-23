@@ -1,46 +1,155 @@
 //! Shared credential and endpoint resolution for the native cloud adapters.
 //!
-//! * AWS Bedrock: `AWS_BEARER_TOKEN_BEDROCK` API-key bearer, or SigV4 credentials from the
-//!   process environment / `~/.aws/credentials` + `~/.aws/config` profile selection.
-//! * Google Gemini/Vertex: API-key (`GOOGLE_API_KEY` / `GEMINI_API_KEY`) or bearer
-//!   (`VERTEX_ACCESS_TOKEN` / `GOOGLE_OAUTH_ACCESS_TOKEN` / inline credential) plus Gemini URL
-//!   normalization (AI Studio `/v1beta`, Vertex express `/v1beta1/publishers/google`).
+//! * AWS Bedrock: Bedrock API-key bearer, environment keys, shared config/credentials profiles
+//!   (`credential_process`, `role_arn`/`source_profile` assume-role), ECS task-role endpoint, and
+//!   EC2 IMDSv2. Helper HTTP calls are bounded, loopback-injectable through the standard AWS
+//!   endpoint override variables, and errors never include credential material.
+//! * Google Gemini/Vertex: API key or bearer token, `VERTEX_CREDENTIALS_PATH` /
+//!   `GOOGLE_APPLICATION_CREDENTIALS` / well-known ADC files (service-account RS256 JWT exchange,
+//!   authorized-user refresh, or a static `access_token`), and the GCE metadata token endpoint.
+//! * Microsoft Azure Foundry: explicit bearer/API key, then an injectable Entra chain
+//!   (client-secret service principal, workload identity, App Service/legacy/IMDS managed
+//!   identity, Azure CLI) with scoped token caching.
 //!
-//! Nothing in this module logs credentials or writes them to disk.
+//! Nothing in this module logs credentials or writes them to disk. Resolution is synchronous
+//! because it runs while building provider requests; HTTP calls run on a short-lived helper
+//! thread with an explicit timeout so they are safe from inside a Tokio runtime.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use hermes_config::credentials;
-use hermes_config::model::NativeConfig;
 
-#[derive(Clone, Debug)]
-pub enum AwsAuth {
-    Bearer(String),
-    SigV4 {
-        access_key: String,
-        secret_key: String,
-        session_token: Option<String>,
-        region: String,
-    },
+mod aws;
+mod azure;
+mod google;
+
+pub use aws::{
+    AwsAuth, bedrock_region_from_url, resolve_aws_auth, resolve_aws_region,
+    resolve_bedrock_base_url,
+};
+pub use azure::{SCOPE_AI_AZURE_DEFAULT, azure_uses_bearer_auth, resolve_azure_bearer_token};
+pub use google::{
+    GOOGLE_ADC_KEY, GeminiAuth, bare_gemini_model_id, gemini_route_key, normalize_gemini_base_url,
+    resolve_gemini_auth, resolve_gemini_project_id, resolve_gemini_route_base_url,
+};
+
+const MAX_CREDENTIAL_BODY: usize = 1024 * 1024;
+
+/// Process/profile credential environment. Tests inject a map-backed implementation instead of
+/// mutating the process environment.
+pub(crate) trait EnvSource: Sync {
+    fn get(&self, name: &str) -> Option<String>;
+    fn home(&self) -> Option<PathBuf>;
 }
 
-impl AwsAuth {
-    pub fn region(&self) -> &str {
-        match self {
-            Self::Bearer(_) => "",
-            Self::SigV4 { region, .. } => region,
-        }
+pub(crate) struct ProcessEnv;
+
+impl EnvSource for ProcessEnv {
+    fn get(&self, name: &str) -> Option<String> {
+        credentials::secret(name)
+    }
+
+    fn home(&self) -> Option<PathBuf> {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
     }
 }
 
-fn clean(value: Option<String>) -> Option<String> {
+pub(crate) struct HttpResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+/// Injectable HTTP transport for credential exchanges. `RealHttp` makes a bounded blocking
+/// request on a helper thread; tests can provide a scripted implementation.
+pub(crate) trait CredentialHttp: Sync {
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Result<HttpResponse, String>;
+}
+
+pub(crate) struct RealHttp;
+
+impl CredentialHttp for RealHttp {
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Result<HttpResponse, String> {
+        let method = method.to_owned();
+        let url = url.to_owned();
+        let headers = headers.to_vec();
+        let body = body.map(<[u8]>::to_vec);
+        std::thread::spawn(move || {
+            let client = reqwest::blocking::Client::builder()
+                .timeout(timeout)
+                .build()
+                .map_err(|_| "credential request client could not be created".to_owned())?;
+            let parsed = reqwest::Method::from_bytes(method.as_bytes())
+                .map_err(|_| "invalid credential request method".to_owned())?;
+            let mut request = client.request(parsed, &url);
+            for (name, value) in &headers {
+                request = request.header(name.as_str(), value.as_str());
+            }
+            if let Some(body) = body {
+                request = request.body(body);
+            }
+            let response = request.send().map_err(|error| {
+                if error.is_timeout() {
+                    "credential request timed out".to_owned()
+                } else if error.is_connect() {
+                    "credential endpoint could not be reached".to_owned()
+                } else {
+                    "credential request failed".to_owned()
+                }
+            })?;
+            let status = response.status().as_u16();
+            let mut reader = response.take((MAX_CREDENTIAL_BODY + 1) as u64);
+            let mut bytes = Vec::new();
+            reader
+                .read_to_end(&mut bytes)
+                .map_err(|_| "credential response could not be read".to_owned())?;
+            if bytes.len() > MAX_CREDENTIAL_BODY {
+                return Err("credential response exceeded the size limit".to_owned());
+            }
+            Ok(HttpResponse {
+                status,
+                body: bytes,
+            })
+        })
+        .join()
+        .map_err(|_| "credential request thread failed".to_owned())?
+    }
+}
+
+pub(crate) fn clean(value: Option<String>) -> Option<String> {
     value
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
 }
 
-fn parse_ini(text: &str) -> BTreeMap<String, BTreeMap<String, String>> {
+pub(crate) fn expand_home_with(env: &dyn EnvSource, path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = env.home()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(path)
+}
+
+pub(crate) fn parse_ini(text: &str) -> BTreeMap<String, BTreeMap<String, String>> {
     let mut sections: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut current: Option<String> = None;
     for raw in text.lines() {
@@ -59,7 +168,16 @@ fn parse_ini(text: &str) -> BTreeMap<String, BTreeMap<String, String>> {
             continue;
         };
         let key = key.trim().to_ascii_lowercase();
-        let value = value.trim().trim_matches('"').trim_matches('\'').to_owned();
+        let value = value.trim();
+        let value = if value.len() >= 2
+            && ((value.starts_with('"') && value.ends_with('"'))
+                || (value.starts_with('\'') && value.ends_with('\'')))
+        {
+            &value[1..value.len() - 1]
+        } else {
+            value
+        }
+        .to_owned();
         sections
             .entry(section.clone())
             .or_default()
@@ -68,387 +186,230 @@ fn parse_ini(text: &str) -> BTreeMap<String, BTreeMap<String, String>> {
     sections
 }
 
-fn read_ini(path: &Path) -> BTreeMap<String, BTreeMap<String, String>> {
+pub(crate) fn read_ini(path: &Path) -> BTreeMap<String, BTreeMap<String, String>> {
     std::fs::read_to_string(path)
         .map(|text| parse_ini(&text))
         .unwrap_or_default()
 }
 
-fn expand_home(path: &str) -> std::path::PathBuf {
-    if let Some(rest) = path.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
-    {
-        return std::path::PathBuf::from(home).join(rest);
-    }
-    std::path::PathBuf::from(path)
-}
-
-fn aws_profile_name(native: &NativeConfig) -> String {
-    clean(native.profile.clone())
-        .or_else(|| credentials::secret("AWS_PROFILE"))
-        .unwrap_or_else(|| "default".to_owned())
-}
-
-fn aws_config_region(
-    file: &BTreeMap<String, BTreeMap<String, String>>,
-    profile: &str,
-) -> Option<String> {
-    let key = if profile == "default" {
-        "default".to_owned()
-    } else {
-        format!("profile {profile}")
-    };
-    file.get(&key)
-        .or_else(|| file.get(profile))
-        .and_then(|section| section.get("region"))
-        .cloned()
-}
-
-/// Extract a region from a `bedrock-runtime.<region>.amazonaws.com` endpoint.
-pub fn bedrock_region_from_url(base_url: &str) -> Option<String> {
-    let host = crate::registry::base_url_hostname(base_url)?;
-    let rest = host.strip_prefix("bedrock-runtime.")?;
-    let region = rest.strip_suffix(".amazonaws.com")?;
-    (!region.is_empty()).then(|| region.to_owned())
-}
-
-pub fn resolve_aws_region(native: &NativeConfig, base_url: &str) -> String {
-    let profile = aws_profile_name(native);
-    let config_path = clean(credentials::secret("AWS_CONFIG_FILE"))
-        .map(|path| expand_home(&path))
-        .unwrap_or_else(|| expand_home("~/.aws/config"));
-    clean(native.region.clone())
-        .or_else(|| credentials::secret("AWS_REGION"))
-        .or_else(|| credentials::secret("AWS_DEFAULT_REGION"))
-        .or_else(|| aws_config_region(&read_ini(&config_path), &profile))
-        .or_else(|| bedrock_region_from_url(base_url))
-        .unwrap_or_else(|| "us-east-1".to_owned())
-}
-
-/// The runtime base URL for a Bedrock route: an explicit override (used verbatim), else the
-/// profile default adjusted to the resolved region.
-pub fn resolve_bedrock_base_url(explicit: Option<&str>, native: &NativeConfig) -> String {
-    if let Some(url) = explicit.map(str::trim).filter(|url| !url.is_empty()) {
-        return url.trim_end_matches('/').to_owned();
-    }
-    if let Some(url) = clean(credentials::secret("BEDROCK_BASE_URL")) {
-        return url.trim_end_matches('/').to_owned();
-    }
-    let region = resolve_aws_region(native, "");
-    format!("https://bedrock-runtime.{region}.amazonaws.com")
-}
-
-fn aws_file_credentials(native: &NativeConfig) -> Option<(String, String, Option<String>)> {
-    let profile = aws_profile_name(native);
-    let explicit_path = clean(native.credentials.clone()).map(|path| expand_home(&path));
-    let credentials_path = explicit_path.or_else(|| {
-        clean(credentials::secret("AWS_SHARED_CREDENTIALS_FILE")).map(|path| expand_home(&path))
-    });
-    let credentials_path = credentials_path.unwrap_or_else(|| expand_home("~/.aws/credentials"));
-    let file = read_ini(&credentials_path);
-    let section = file
-        .get(&profile)
-        .or_else(|| file.get(&format!("profile {profile}")))?;
-    let access = section.get("aws_access_key_id")?.trim().to_owned();
-    let secret = section.get("aws_secret_access_key")?.trim().to_owned();
-    if access.is_empty() || secret.is_empty() {
+pub(crate) fn read_bounded_file(path: &Path) -> Option<String> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_CREDENTIAL_BODY as u64 {
         return None;
     }
-    let token = section
-        .get("aws_session_token")
-        .or_else(|| section.get("aws_security_token"))
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty());
-    Some((access, secret, token))
+    std::fs::read_to_string(path).ok()
 }
 
-/// Resolve Bedrock auth. `inline_key` is a route credential (usually the Bedrock API key).
-pub fn resolve_aws_auth(
-    native: &NativeConfig,
-    inline_key: Option<&str>,
-    base_url: &str,
-) -> Result<AwsAuth, String> {
-    let bearer = clean(inline_key.map(str::to_owned))
-        .or_else(|| clean(native.api_key.clone()))
-        .or_else(|| {
-            native
-                .key_env
-                .as_deref()
-                .and_then(credentials::secret)
-                .and_then(|value| clean(Some(value)))
-        })
-        .or_else(|| credentials::secret("AWS_BEARER_TOKEN_BEDROCK"));
-    if let Some(token) = bearer
-        && token != "aws-sdk"
-        && token != "no-key-required"
-    {
-        return Ok(AwsAuth::Bearer(token));
-    }
-    if let (Some(access), Some(secret)) = (
-        clean(credentials::secret("AWS_ACCESS_KEY_ID")),
-        clean(credentials::secret("AWS_SECRET_ACCESS_KEY")),
-    ) {
-        let session_token = credentials::secret("AWS_SESSION_TOKEN");
-        return Ok(AwsAuth::SigV4 {
-            access_key: access,
-            secret_key: secret,
-            session_token,
-            region: resolve_aws_region(native, base_url),
-        });
-    }
-    if let Some((access_key, secret_key, session_token)) = aws_file_credentials(native) {
-        return Ok(AwsAuth::SigV4 {
-            access_key,
-            secret_key,
-            session_token,
-            region: resolve_aws_region(native, base_url),
-        });
-    }
-    Err(
-        "No AWS credentials available for Bedrock. Set AWS_BEARER_TOKEN_BEDROCK, AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY, or AWS_PROFILE (with ~/.aws/credentials), or configure model.api_key / model.credentials / model.profile."
-            .to_owned(),
-    )
+pub(crate) fn now_unix() -> i64 {
+    chrono::Utc::now().timestamp()
 }
 
-#[derive(Clone, Debug)]
-pub enum GeminiAuth {
-    ApiKey(String),
-    Bearer(String),
-}
-
-impl GeminiAuth {
-    pub fn expose(&self) -> &str {
-        match self {
-            Self::ApiKey(value) | Self::Bearer(value) => value,
-        }
+pub(crate) fn parse_rfc3339(value: &str) -> Option<i64> {
+    let text = value.trim();
+    if text.is_empty() {
+        return None;
     }
-}
-
-pub fn bare_gemini_model_id(model: &str) -> String {
-    let trimmed = model.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    for prefix in ["google/", "gemini/"] {
-        if lower.starts_with(prefix) {
-            return trimmed[prefix.len()..].trim().to_owned();
-        }
-    }
-    trimmed.to_owned()
-}
-
-fn is_version_segment(segment: &str) -> bool {
-    let lower = segment.to_ascii_lowercase();
-    let Some(rest) = lower.strip_prefix('v') else {
-        return false;
+    let normalized = if text.ends_with('Z') {
+        format!("{}+00:00", text.trim_end_matches('Z'))
+    } else {
+        text.to_owned()
     };
-    let Some(first) = rest.chars().next() else {
-        return false;
-    };
-    first.is_ascii_digit() && rest.chars().all(|c| c.is_ascii_alphanumeric())
+    chrono::DateTime::parse_from_rfc3339(&normalized)
+        .ok()
+        .map(|value| value.timestamp())
 }
 
-fn is_aiplatform_host(host: &str) -> bool {
-    host == "aiplatform.googleapis.com"
-        || host.ends_with(".aiplatform.googleapis.com")
-        || host.ends_with("-aiplatform.googleapis.com")
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(data);
+    hex_bytes(&digest)
 }
 
-/// Normalize a Gemini/Vertex base URL the way upstream `normalize_gemini_base_url` does:
-/// AI Studio gets `/v1beta`, Vertex express gets `/v1beta1/publishers/google`, `/openai`
-/// suffixes are removed, and an existing version segment is kept.
-pub fn normalize_gemini_base_url(
-    provider: Option<&str>,
-    base_url: &str,
-    native: &NativeConfig,
-) -> String {
-    let mut trimmed = base_url.trim().trim_end_matches('/').to_owned();
-    if trimmed.to_ascii_lowercase().ends_with("/openai") {
-        trimmed.truncate(trimmed.len() - "/openai".len());
-        trimmed = trimmed.trim_end_matches('/').to_owned();
-    }
-    let provider_is_vertex = provider
-        .map(|provider| {
-            let normalized = hermes_config::providers::normalize_name(provider);
-            matches!(normalized.as_str(), "vertex" | "google-vertex")
-        })
-        .unwrap_or(false);
-    if trimmed.is_empty() {
-        if provider_is_vertex {
-            let region = clean(native.region.clone()).unwrap_or_else(|| "global".to_owned());
-            if let Some(project) = clean(native.project_id.clone()) {
-                let host = if region == "global" {
-                    "aiplatform.googleapis.com".to_owned()
-                } else {
-                    format!("{region}-aiplatform.googleapis.com")
-                };
-                trimmed = format!("https://{host}/v1beta1/projects/{project}/locations/{region}");
-            } else {
-                trimmed = "https://aiplatform.googleapis.com".to_owned();
-            }
+/// Drop cached cloud credentials (tests, profile switches).
+#[doc(hidden)]
+pub fn reset_native_credential_cache() {
+    aws::clear_cache();
+    google::clear_cache();
+    azure::clear_cache();
+}
+
+// ── AWS SigV4 helpers (shared with the Bedrock adapter and STS calls) ────────
+
+pub(crate) fn collapse_whitespace(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub(crate) fn uri_encode(value: &str, encode_slash: bool) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if unreserved || (!encode_slash && byte == b'/') {
+            out.push(char::from(byte));
         } else {
-            trimmed = "https://generativelanguage.googleapis.com/v1beta".to_owned();
+            out.push_str(&format!("%{byte:02X}"));
         }
     }
-    let Ok(mut url) = reqwest::Url::parse(&trimmed) else {
-        return trimmed;
-    };
-    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-    let mut path = url.path().trim_end_matches('/').to_owned();
-    if path.to_ascii_lowercase().ends_with("/endpoints/openapi") {
-        path.truncate(path.len() - "/endpoints/openapi".len());
-    }
-    if path.to_ascii_lowercase().ends_with("/publishers/google") {
-        url.set_path(&path);
-        return url.as_str().trim_end_matches('/').to_owned();
-    }
-    if is_aiplatform_host(&host) || (path.contains("/projects/") && path.contains("/locations/")) {
-        let has_version = path
-            .split('/')
-            .any(|segment| !segment.is_empty() && is_version_segment(segment));
-        if !has_version {
-            if path.contains("/projects/") {
-                path = format!("/v1beta1{path}");
-            } else if path.is_empty() || path == "/" {
-                path = "/v1beta1".to_owned();
-            } else {
-                path = format!("{}/v1beta1", path.trim_end_matches('/'));
-            }
-        }
-        let combined = format!("{}/publishers/google", path.trim_end_matches('/'));
-        url.set_path(&combined);
-        return url.as_str().trim_end_matches('/').to_owned();
-    }
-    let last = url
-        .path()
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or("");
-    if is_version_segment(last) {
-        return url.as_str().trim_end_matches('/').to_owned();
-    }
-    let path = format!("{}/v1beta", url.path().trim_end_matches('/'));
-    url.set_path(&path);
-    url.as_str().trim_end_matches('/').to_owned()
+    out
 }
 
-fn gemini_credential_from_file(native: &NativeConfig) -> Option<String> {
-    let path = clean(native.credentials.clone())?;
-    let path = expand_home(&path);
-    let text = std::fs::read_to_string(path).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    value
-        .get("access_token")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .map(str::to_owned)
+pub(crate) fn canonical_uri(url: &reqwest::Url) -> String {
+    let path = url.path();
+    let path = if path.is_empty() { "/" } else { path };
+    uri_encode(path, false)
 }
 
-fn gather_gemini_key(
-    provider: Option<&str>,
-    native: &NativeConfig,
-    inline_key: Option<&str>,
-) -> Option<String> {
-    let provider = provider.unwrap_or("").to_ascii_lowercase();
-    let is_vertex = matches!(
-        hermes_config::providers::normalize_name(provider.as_str()).as_str(),
-        "vertex"
-    );
-    clean(inline_key.map(str::to_owned))
-        .or_else(|| clean(native.api_key.clone()))
-        .or_else(|| {
-            native
-                .key_env
-                .as_deref()
-                .and_then(credentials::secret)
-                .and_then(|value| clean(Some(value)))
-        })
-        .or_else(|| {
-            if is_vertex {
-                credentials::secret("VERTEX_ACCESS_TOKEN")
-                    .or_else(|| credentials::secret("GOOGLE_OAUTH_ACCESS_TOKEN"))
-                    .or_else(|| credentials::secret("GOOGLE_API_KEY"))
-                    .or_else(|| credentials::secret("GEMINI_API_KEY"))
-            } else {
-                credentials::secret("GOOGLE_API_KEY")
-                    .or_else(|| credentials::secret("GEMINI_API_KEY"))
-            }
-        })
-        .or_else(|| gemini_credential_from_file(native))
+pub(crate) fn canonical_query(url: &reqwest::Url) -> String {
+    let mut pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .map(|(key, value)| (uri_encode(&key, true), uri_encode(&value, true)))
+        .collect();
+    pairs.sort();
+    pairs
+        .into_iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
-/// Resolve Gemini/Vertex auth. Explicit `auth_mode` (`api_key` or `bearer`/`oauth`) wins;
-/// otherwise AI Studio uses an API key and Vertex selects bearer OAuth tokens or express API keys.
-pub fn resolve_gemini_auth(
-    provider: Option<&str>,
-    base_url: &str,
-    native: &NativeConfig,
-    inline_key: Option<&str>,
-) -> Result<GeminiAuth, String> {
-    let key = gather_gemini_key(provider, native, inline_key).ok_or_else(|| {
-        "Gemini native client requires an API key or bearer token. Set GOOGLE_API_KEY / GEMINI_API_KEY (AI Studio), or VERTEX_ACCESS_TOKEN / model.api_key (Vertex), or configure model.key_env."
-            .to_owned()
-    })?;
-    let provider_is_vertex = provider
-        .map(|provider| hermes_config::providers::normalize_name(provider) == "vertex")
-        .unwrap_or(false);
-    let mode = native
-        .auth_mode
-        .as_deref()
-        .map(str::trim)
-        .filter(|mode| !mode.is_empty())
-        .map(str::to_ascii_lowercase);
-    let bearer = match mode.as_deref() {
-        Some("bearer" | "oauth" | "oauth2" | "access_token" | "entra_id" | "entra") => true,
-        Some("api_key" | "api-key" | "key") => false,
-        _ => {
-            if provider_is_vertex {
-                let host = reqwest::Url::parse(base_url)
-                    .ok()
-                    .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
-                    .unwrap_or_default();
-                let express = host.contains("aiplatform.googleapis.com")
-                    && base_url.to_ascii_lowercase().contains("publishers/google");
-                let key_looks_express = key.starts_with("AIza") || key.starts_with("AQ.");
-                let key_looks_oauth = key.starts_with("ya29.") || key.starts_with("eyJ");
-                if express && key_looks_express {
-                    false
-                } else if key_looks_oauth {
-                    true
-                } else {
-                    !key_looks_express
-                }
-            } else {
-                false
-            }
-        }
-    };
-    Ok(if bearer {
-        GeminiAuth::Bearer(key)
+pub(crate) fn hex_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+pub(crate) fn hex_sha256(data: &[u8]) -> String {
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(data);
+    hex_bytes(&digest)
+}
+
+pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+    const BLOCK: usize = 64;
+    let mut key_block = [0_u8; BLOCK];
+    if key.len() > BLOCK {
+        let digest = <sha2::Sha256 as sha2::Digest>::digest(key);
+        key_block[..digest.len()].copy_from_slice(&digest);
     } else {
-        GeminiAuth::ApiKey(key)
-    })
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner_pad = Vec::with_capacity(BLOCK + data.len());
+    let mut outer_pad = Vec::with_capacity(BLOCK + 32);
+    for byte in key_block {
+        inner_pad.push(byte ^ 0x36);
+        outer_pad.push(byte ^ 0x5c);
+    }
+    inner_pad.extend_from_slice(data);
+    let inner = <sha2::Sha256 as sha2::Digest>::digest(&inner_pad);
+    outer_pad.extend_from_slice(&inner);
+    <sha2::Sha256 as sha2::Digest>::digest(&outer_pad).to_vec()
 }
 
-/// Resolve the Vertex/Google base URL for routes built from profile settings.
-pub fn resolve_gemini_route_base_url(
-    provider: Option<&str>,
-    explicit: Option<&str>,
-    native: &NativeConfig,
-) -> String {
-    let provider_is_vertex = provider
-        .map(|provider| hermes_config::providers::normalize_name(provider) == "vertex")
-        .unwrap_or(false);
-    let env_base = if provider_is_vertex {
-        credentials::secret("VERTEX_BASE_URL")
-    } else {
-        credentials::secret("GEMINI_BASE_URL")
-    };
-    let base = explicit
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-        .map(str::to_owned)
-        .or(clean(env_base))
-        .unwrap_or_default();
-    normalize_gemini_base_url(provider, &base, native)
+pub(crate) fn signing_key(secret: &str, date: &str, region: &str, service: &str) -> Vec<u8> {
+    let k_date = hmac_sha256(format!("AWS4{secret}").as_bytes(), date.as_bytes());
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, service.as_bytes());
+    hmac_sha256(&k_service, b"aws4_request")
+}
+
+/// Test support: map-backed environment and scripted HTTP responses. Kept in the crate so
+/// native credential tests exercise the same resolution code as production.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    pub struct MapEnv {
+        values: BTreeMap<String, String>,
+        home: Option<PathBuf>,
+    }
+
+    impl MapEnv {
+        pub fn new(values: &[(&str, &str)]) -> Self {
+            Self {
+                values: values
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                    .collect(),
+                home: None,
+            }
+        }
+    }
+
+    impl EnvSource for MapEnv {
+        fn get(&self, name: &str) -> Option<String> {
+            self.values
+                .get(name)
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        }
+
+        fn home(&self) -> Option<PathBuf> {
+            self.home.clone()
+        }
+    }
+
+    pub type RequestRecord = (String, String, Vec<(String, String)>, Option<Vec<u8>>);
+
+    pub struct ScriptedHttp {
+        replies: Mutex<VecDeque<Result<HttpResponse, String>>>,
+        requests: Mutex<Vec<RequestRecord>>,
+    }
+
+    impl ScriptedHttp {
+        pub fn new(replies: Vec<Result<HttpResponse, String>>) -> Self {
+            Self {
+                replies: Mutex::new(replies.into()),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+
+        pub fn requests(&self) -> Vec<RequestRecord> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl CredentialHttp for ScriptedHttp {
+        fn request(
+            &self,
+            method: &str,
+            url: &str,
+            headers: &[(String, String)],
+            body: Option<&[u8]>,
+            _timeout: Duration,
+        ) -> Result<HttpResponse, String> {
+            self.requests.lock().unwrap().push((
+                method.to_owned(),
+                url.to_owned(),
+                headers.to_vec(),
+                body.map(<[u8]>::to_vec),
+            ));
+            self.replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err("no scripted credential response".to_owned()))
+        }
+    }
+
+    pub fn ok_json(body: serde_json::Value) -> Result<HttpResponse, String> {
+        Ok(HttpResponse {
+            status: 200,
+            body: body.to_string().into_bytes(),
+        })
+    }
+
+    pub fn ok_xml(body: &str) -> Result<HttpResponse, String> {
+        Ok(HttpResponse {
+            status: 200,
+            body: body.as_bytes().to_vec(),
+        })
+    }
+
+    pub fn status(code: u16) -> Result<HttpResponse, String> {
+        Ok(HttpResponse {
+            status: code,
+            body: b"{\"secret\":\"super-secret-should-not-leak\"}".to_vec(),
+        })
+    }
 }

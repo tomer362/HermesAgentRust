@@ -2327,13 +2327,14 @@ impl Repl {
                 ))
             })
             .map_err(|e| format!("Could not switch to {target}: {e:#}"))?;
-            let built = crate::auxiliary::apply_for(
+            let built = crate::auxiliary::apply_for_native(
                 &self.root,
                 Some(&session_id),
                 built,
                 &target,
                 &config.compression,
                 &config.custom_providers,
+                &config.native,
             );
             new_main = Some(crate::background_review::MainRoute {
                 base_url: base.clone(),

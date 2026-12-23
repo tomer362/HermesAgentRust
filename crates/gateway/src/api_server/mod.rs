@@ -1633,13 +1633,14 @@ async fn prepare_gateway_turn(
         session_scope: Some(session_id.clone()),
         native: config.native.clone(),
     };
-    let model = auxiliary::apply_for(
+    let model = auxiliary::apply_for_native(
         profile_root,
         Some(&session_id),
         model,
         &main_model_name,
         &config.compression,
         &config.custom_providers,
+        &config.native,
     );
     if let Some(stream) = stream {
         let grants = hermes_sqlite::SqliteApprovalGrants::open(profile_root.to_path_buf())

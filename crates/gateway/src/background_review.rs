@@ -991,7 +991,7 @@ fn build_model(
     session_id: Option<&str>,
 ) -> anyhow::Result<(ChatModel, bool)> {
     if let Some(route) = &config.route {
-        match auxiliary::resolve_for(
+        match auxiliary::resolve_for_native(
             &setup.root,
             session_id,
             route,
@@ -999,6 +999,7 @@ fn build_model(
             &setup.custom_providers,
             definitions.clone(),
             system_prompt.clone(),
+            &main.native,
         ) {
             Some((model, _label)) => return Ok((model, true)),
             None => eprintln!(
