@@ -180,7 +180,14 @@ fn script_command(path: &Path, interpreter: Option<&str>) -> std::result::Result
         let script_arg = if cfg!(windows) {
             let text = path.to_string_lossy();
             let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
-            text.replace('\\', "/")
+            let normalized = text.replace('\\', "/");
+            let bytes = normalized.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                let drive = (bytes[0] as char).to_ascii_lowercase();
+                format!("/{drive}{}", &normalized[2..])
+            } else {
+                normalized
+            }
         } else {
             path.to_string_lossy().into_owned()
         };

@@ -11,7 +11,8 @@ use std::path::Path;
 use anyhow::{Result, bail};
 use clap::{Subcommand, ValueEnum};
 use hermes_config::model::ModelConfig;
-use hermes_providers::oauth::{self, anthropic, codex};
+use hermes_providers::oauth::store::ActiveMode;
+use hermes_providers::oauth::{self, anthropic, codex, minimax, openrouter, qwen, store, xai};
 use hermes_providers::pool::{
     self, AUTH_TYPE_OAUTH, Credential, Pool, STATUS_DEAD, STATUS_EXHAUSTED, Strategy,
 };
@@ -48,6 +49,15 @@ pub enum AuthAction {
         /// Prefer the browser PKCE login for OpenAI Codex (falls back to device code).
         #[arg(long)]
         browser: bool,
+        /// MiniMax OAuth region (`global` or `cn`).
+        #[arg(long)]
+        region: Option<String>,
+        /// OAuth client id override (Nous login).
+        #[arg(long)]
+        client_id: Option<String>,
+        /// OAuth scope override (Nous login).
+        #[arg(long)]
+        scope: Option<String>,
         /// OAuth/network timeout in seconds.
         #[arg(long)]
         timeout: Option<f64>,
@@ -577,20 +587,41 @@ fn clear_shared_nous_state(state_root: &Path) {
 
 /// `hermes auth status <provider>`: `auth_status_command` over the port's `get_auth_status`
 /// (Nous from the auth store or pool; every direct-key provider from its env variables or pool).
-fn status(root: &Path, out: &mut dyn Write, provider: &str) -> Result<()> {
+async fn status(root: &Path, out: &mut dyn Write, provider: &str) -> Result<()> {
     let pool = Pool::load(root, provider, Strategy::for_profile(root, provider))?;
+    let state = provider_state(root, provider);
+    let oauth_entry = pool
+        .entries()
+        .iter()
+        .find(|entry| entry.auth_type == AUTH_TYPE_OAUTH);
+    let oauth_state_token = |keys: &[&str], nested: bool| -> bool {
+        if nested {
+            keys.iter().any(|key| {
+                state["tokens"][*key]
+                    .as_str()
+                    .is_some_and(|token| !token.trim().is_empty())
+            })
+        } else {
+            keys.iter().any(|key| {
+                state[*key]
+                    .as_str()
+                    .is_some_and(|token| !token.trim().is_empty())
+            })
+        }
+    };
+    let qwen_status = if provider == "qwen-oauth" && oauth_entry.is_none() {
+        let (logged_in, credentials, error) = qwen::auth_status().await;
+        Some((logged_in, credentials, error))
+    } else {
+        None
+    };
     let (logged_in, free_tier) = if provider == "nous" {
-        let state = provider_state(root, "nous");
         let free = is_guest_state(&state);
-        let account = !free
-            && (state["access_token"]
-                .as_str()
-                .is_some_and(|t| !t.is_empty())
-                || pool
-                    .entries()
-                    .iter()
-                    .any(|entry| entry.auth_type == AUTH_TYPE_OAUTH));
+        let account =
+            !free && (oauth_state_token(&["access_token"], false) || oauth_entry.is_some());
         (account, free)
+    } else if let Some((logged_in, _, _)) = &qwen_status {
+        (*logged_in, false)
     } else if let Some(profile) = hermes_providers::registry::route_profile(provider) {
         let mut variables = vec![profile.key_env];
         variables.extend(hermes_providers::registry::credential_envs(profile));
@@ -598,9 +629,13 @@ fn status(root: &Path, out: &mut dyn Write, provider: &str) -> Result<()> {
             .iter()
             .any(|variable| hermes_config::credentials::secret(variable).is_some());
         let no_auth = !hermes_providers::registry::requires_credential(profile);
-        (from_env || !pool.is_empty() || no_auth, false)
+        let from_state = oauth_state_token(&["access_token", "agent_key"], false)
+            || oauth_state_token(&["access_token"], true);
+        (from_env || !pool.is_empty() || no_auth || from_state, false)
     } else {
-        (!pool.is_empty(), false)
+        let from_state = oauth_state_token(&["access_token", "agent_key"], false)
+            || oauth_state_token(&["access_token"], true);
+        (!pool.is_empty() || from_state, false)
     };
     if free_tier {
         writeln!(out, "{provider}: {FREE_TIER_LABEL} \u{b7} {GUEST_MODEL}")?;
@@ -609,25 +644,34 @@ fn status(root: &Path, out: &mut dyn Write, provider: &str) -> Result<()> {
     }
     if !logged_in {
         // The status dict's `error`: why every pooled credential is unusable, when one says.
-        let reason = pool
-            .entries()
-            .iter()
-            .filter(|entry| entry.last_status.as_deref() == Some(STATUS_DEAD))
-            .find_map(|entry| {
-                entry
-                    .last_error_message
-                    .as_deref()
-                    .or(entry.last_error_reason.as_deref())
+        let reason = qwen_status
+            .as_ref()
+            .and_then(|(_, _, error)| error.clone())
+            .or_else(|| {
+                pool.entries()
+                    .iter()
+                    .filter(|entry| entry.last_status.as_deref() == Some(STATUS_DEAD))
+                    .find_map(|entry| {
+                        entry
+                            .last_error_message
+                            .as_deref()
+                            .or(entry.last_error_reason.as_deref())
+                    })
+                    .map(str::to_owned)
             })
-            .map(str::trim)
+            .map(|reason| reason.trim().to_owned())
             .filter(|reason| !reason.is_empty());
         match reason {
             Some(reason)
-                if pool
-                    .entries()
-                    .iter()
-                    .all(|e| e.last_status.as_deref() == Some(STATUS_DEAD)) =>
+                if !pool.is_empty()
+                    && pool
+                        .entries()
+                        .iter()
+                        .all(|e| e.last_status.as_deref() == Some(STATUS_DEAD)) =>
             {
+                writeln!(out, "{provider}: logged out ({reason})")?;
+            }
+            Some(reason) if provider == "qwen-oauth" => {
                 writeln!(out, "{provider}: logged out ({reason})")?;
             }
             _ => writeln!(out, "{provider}: logged out")?,
@@ -636,11 +680,7 @@ fn status(root: &Path, out: &mut dyn Write, provider: &str) -> Result<()> {
     }
     writeln!(out, "{provider}: logged in")?;
     // `auth_type`, `client_id`, `redirect_uri`, `scope`, `expires_at`, `api_base_url`.
-    if let Some(entry) = pool
-        .entries()
-        .iter()
-        .find(|entry| entry.auth_type == AUTH_TYPE_OAUTH)
-    {
+    if let Some(entry) = oauth_entry {
         let pkce = anthropic::is_pkce_credential(entry);
         let extra = |key: &str| {
             entry
@@ -677,6 +717,62 @@ fn status(root: &Path, out: &mut dyn Write, provider: &str) -> Result<()> {
                 writeln!(out, "  {key}: {value}")?;
             }
         }
+    } else if state.is_object() {
+        let text = |key: &str| {
+            state
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_owned)
+        };
+        let tokens = &state["tokens"];
+        let token_text = |key: &str| {
+            tokens
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_owned)
+        };
+        let fields = [
+            ("auth_type", Some("oauth".to_owned())),
+            (
+                "client_id",
+                text("client_id")
+                    .or_else(|| (provider == "xai-oauth").then(|| xai::CLIENT_ID.to_owned()))
+                    .or_else(|| {
+                        (provider == "minimax-oauth").then(|| minimax::CLIENT_ID.to_owned())
+                    }),
+            ),
+            (
+                "scope",
+                text("scope")
+                    .or_else(|| (provider == "xai-oauth").then(|| xai::SCOPE.to_owned()))
+                    .or_else(|| (provider == "minimax-oauth").then(|| minimax::SCOPE.to_owned())),
+            ),
+            ("expires_at", text("expires_at")),
+            (
+                "api_base_url",
+                text("inference_base_url")
+                    .or_else(|| text("base_url"))
+                    .or_else(|| token_text("base_url")),
+            ),
+        ];
+        for (key, value) in fields {
+            if let Some(value) = value.filter(|value| !value.is_empty()) {
+                writeln!(out, "  {key}: {value}")?;
+            }
+        }
+    } else if let Some((_, Some(credentials), _)) = qwen_status {
+        writeln!(out, "  auth_type: oauth")?;
+        writeln!(out, "  client_id: {}", qwen::CLIENT_ID)?;
+        if let Some(expires_at) = credentials
+            .expires_at_ms
+            .and_then(chrono::DateTime::from_timestamp_millis)
+            .map(|at| at.to_rfc3339())
+        {
+            writeln!(out, "  expires_at: {expires_at}")?;
+        }
+        writeln!(out, "  api_base_url: {}", credentials.base_url)?;
     }
     Ok(())
 }
@@ -755,6 +851,9 @@ pub async fn run(root: &Path, state_root: &Path, action: AuthAction) -> Result<(
             priority,
             no_browser,
             browser,
+            region,
+            client_id: _,
+            scope: _,
             timeout,
             portal_url,
             inference_url,
@@ -767,6 +866,7 @@ pub async fn run(root: &Path, state_root: &Path, action: AuthAction) -> Result<(
                 AuthType::Oauth
             });
             let mut pool = load(root, &key)?;
+            let was_empty = pool.is_empty();
             if !key.starts_with(pool::CUSTOM_POOL_PREFIX) {
                 // `_unsuppress_provider_sources`: re-adding a credential re-enables every source.
                 for source in pool::suppressed_sources(root, &key)? {
@@ -891,6 +991,108 @@ pub async fn run(root: &Path, state_root: &Path, action: AuthAction) -> Result<(
                         saved.label
                     )?;
                 }
+                AuthType::Oauth if key == "xai-oauth" => {
+                    let login = xai::device_code_login(timeout.unwrap_or(20.0), &mut out)
+                        .await
+                        .map_err(|error| anyhow::anyhow!("Login failed: {error}"))?;
+                    let label = label
+                        .map(|label| label.trim().to_owned())
+                        .filter(|label| !label.is_empty())
+                        .unwrap_or_else(|| {
+                            pool::label_from_token(
+                                &login.access_token,
+                                &format!("xai-oauth-oauth-{}", pool.entries().len() + 1),
+                            )
+                        });
+                    xai::save_provider_state(
+                        root,
+                        &login,
+                        if was_empty {
+                            ActiveMode::IfUnset
+                        } else {
+                            ActiveMode::Keep
+                        },
+                    )?;
+                    let saved = pool.add(xai::pool_credential(&login, label))?;
+                    added_id = saved.id.clone();
+                    writeln!(
+                        out,
+                        "Added {key} OAuth credential #{}: \"{}\"",
+                        pool.entries().len(),
+                        saved.label
+                    )?;
+                }
+                AuthType::Oauth if key == "minimax-oauth" => {
+                    let login =
+                        minimax::login(region.as_deref(), timeout.unwrap_or(15.0), &mut out)
+                            .await
+                            .map_err(|error| anyhow::anyhow!("Login failed: {error}"))?;
+                    let label = label
+                        .map(|label| label.trim().to_owned())
+                        .filter(|label| !label.is_empty())
+                        .unwrap_or_else(|| {
+                            pool::label_from_token(
+                                &login.access_token,
+                                &format!("minimax-oauth-oauth-{}", pool.entries().len() + 1),
+                            )
+                        });
+                    minimax::save_provider_state(root, &login, ActiveMode::Set)?;
+                    let saved = pool.add(minimax::pool_credential(&login, label))?;
+                    added_id = saved.id.clone();
+                    writeln!(
+                        out,
+                        "Added {key} OAuth credential #{}: \"{}\"",
+                        pool.entries().len(),
+                        saved.label
+                    )?;
+                }
+                AuthType::Oauth if key == "openrouter" => {
+                    let browser = !no_browser && io::stdout().is_terminal();
+                    let api_key = openrouter::login(browser, timeout.unwrap_or(300.0), &mut out)
+                        .await
+                        .map_err(|error| anyhow::anyhow!("Login failed: {error}"))?;
+                    let label = label
+                        .map(|label| label.trim().to_owned())
+                        .filter(|label| !label.is_empty())
+                        .unwrap_or_else(|| {
+                            pool::label_from_token(
+                                &api_key,
+                                &format!("openrouter-oauth-{}", pool.entries().len() + 1),
+                            )
+                        });
+                    let saved = pool.add(openrouter::pool_credential(&api_key, label))?;
+                    added_id = saved.id.clone();
+                    writeln!(
+                        out,
+                        "Added {key} OAuth credential #{}: \"{}\"",
+                        pool.entries().len(),
+                        saved.label
+                    )?;
+                }
+                AuthType::Oauth if key == "qwen-oauth" => {
+                    let credentials = qwen::resolve_credentials(false, false)
+                        .await
+                        .map_err(|error| anyhow::anyhow!("Login failed: {error}"))?;
+                    let label = label
+                        .map(|label| label.trim().to_owned())
+                        .filter(|label| !label.is_empty())
+                        .unwrap_or_else(|| {
+                            pool::label_from_token(
+                                &credentials.access_token,
+                                &format!("qwen-oauth-oauth-{}", pool.entries().len() + 1),
+                            )
+                        });
+                    let state = serde_json::json!({"base_url": credentials.base_url});
+                    store::save_provider_state(root, "qwen-oauth", &state, ActiveMode::Set)?;
+                    let saved = pool.add(qwen::pool_credential(&credentials, label))?;
+                    added_id = saved.id.clone();
+                    writeln!(
+                        out,
+                        "Added {key} OAuth credential #{}: \"{}\"",
+                        pool.entries().len(),
+                        saved.label
+                    )?;
+                }
                 AuthType::Oauth => bail!(
                     "OAuth login for {key} is not available in this port; add an API key with `hermes auth add {key} --type api-key`."
                 ),
@@ -950,7 +1152,7 @@ pub async fn run(root: &Path, state_root: &Path, action: AuthAction) -> Result<(
         }
         AuthAction::Status { provider } => {
             let key = pool_key(root, &provider, true)?;
-            status(root, &mut out, &key)?;
+            status(root, &mut out, &key).await?;
         }
         AuthAction::Upgrade {
             timeout,

@@ -18,8 +18,10 @@ use crate::cronjob_manage::CronjobManage;
 use crate::delegate_task::DelegateTask;
 use crate::execute_code::ExecuteCode;
 use crate::image_generate::ImageGenerate;
+use crate::kanban::{KanbanContext, KanbanKind, KanbanTool};
 use crate::lsp::LspService;
 use crate::memory_tool::{self, MemoryStore, Target};
+use crate::messaging::{MessageAgentTool, MessagingContext, PlatformMessenger, ReactToMessageTool};
 use crate::registry::{self, BuildEnv, Toolset};
 use crate::session_search::SessionSearch;
 use crate::skill_manage::{self, SkillManage};
@@ -54,7 +56,7 @@ pub fn platform_default_toolsets(source: &str, platform: &str) -> io::Result<Vec
             })
         })
     };
-    Ok([
+    let mut toolsets: Vec<Toolset> = [
         ("todo", Toolset::TODO),
         ("clarify", Toolset::CLARIFY),
         ("memory", Toolset::MEMORY),
@@ -65,7 +67,21 @@ pub fn platform_default_toolsets(source: &str, platform: &str) -> io::Result<Vec
     .into_iter()
     .filter(|(name, _)| enabled(name))
     .map(|(_, toolset)| toolset)
-    .collect())
+    .collect();
+    // Kanban and the gateway messaging bridge are explicit workflow opt-ins, matching
+    // upstream's `scoped_kanban_toolset_selection` (a default/bundle selection is not one).
+    let explicitly = |name: &str| {
+        selected
+            .as_ref()
+            .is_some_and(|names| names.iter().any(|candidate| candidate == name))
+    };
+    if explicitly("kanban") && !toolsets.contains(&Toolset::KANBAN) {
+        toolsets.push(Toolset::KANBAN);
+    }
+    if explicitly("messaging") && !toolsets.contains(&Toolset::MESSAGING) {
+        toolsets.push(Toolset::MESSAGING);
+    }
+    Ok(toolsets)
 }
 
 pub enum Tool {
@@ -113,6 +129,9 @@ pub enum Tool {
     ComputerUse(Arc<ComputerUse>),
     Mcp(Arc<crate::mcp::McpTool>),
     Plugin(Arc<crate::plugins::PluginTool>),
+    Kanban(Arc<KanbanTool>),
+    MessageAgent(Arc<MessageAgentTool>),
+    ReactToMessage(Arc<ReactToMessageTool>),
 }
 
 impl Tool {
@@ -151,6 +170,9 @@ impl Tool {
             Self::ComputerUse(_) => computer_use::TOOL,
             Self::Mcp(tool) => tool.name(),
             Self::Plugin(tool) => tool.name(),
+            Self::Kanban(tool) => tool.kind.name(),
+            Self::MessageAgent(_) => crate::messaging::MESSAGE_AGENT_TOOL,
+            Self::ReactToMessage(_) => crate::messaging::REACT_TO_MESSAGE_TOOL,
         }
     }
 
@@ -198,6 +220,9 @@ impl Tool {
             Self::Patch { .. } => patch::definition(),
             Self::Mcp(tool) => tool.schema(),
             Self::Plugin(tool) => tool.schema(),
+            Self::Kanban(tool) => tool.definition(),
+            Self::MessageAgent(_) => crate::messaging::message_agent_definition(),
+            Self::ReactToMessage(_) => crate::messaging::react_to_message_definition(),
         };
         Ok(json!({"type": "function", "function": function}))
     }
@@ -309,6 +334,9 @@ pub struct Tools {
     delegation_host: Option<Arc<dyn SubagentHost>>,
     /// Live turn cancellation token, attached by `run_turn`.
     cancel: Arc<Mutex<CancellationToken>>,
+    kanban_context: KanbanContext,
+    messaging_context: MessagingContext,
+    platform_messenger: Option<Arc<dyn PlatformMessenger>>,
 }
 
 /// What a trusted prompt shows for one external call, and its grant identity.
@@ -330,7 +358,19 @@ impl Tools {
             .as_ref()
             .map(|workspace| workspace.root_path().to_path_buf());
         let mut env = BuildEnv::new(profile, workspace.map(Arc::new), memory.clone());
-        let tools = registry::resolve(fixture_echo, toolsets, &mut env);
+        let selected_toolsets = if env.kanban.actor.worker_task.is_some()
+            && !env.kanban.actor.delegated_child
+            && !toolsets.contains(&Toolset::KANBAN)
+        {
+            let mut selected = toolsets.to_vec();
+            selected.push(Toolset::KANBAN);
+            selected
+        } else {
+            toolsets.to_vec()
+        };
+        let kanban_context = env.kanban.clone();
+        let messaging_context = env.messaging.clone();
+        let tools = registry::resolve(fixture_echo, &selected_toolsets, &mut env);
         let process_registry_root = env.process_registry.take();
         Self {
             tools,
@@ -341,16 +381,177 @@ impl Tools {
             profile: profile.to_owned(),
             identity: PromptIdentity::default(),
             wire_definitions: None,
-            toolsets: toolsets.to_vec(),
+            toolsets: selected_toolsets,
             workspace_root,
             delegation_host: None,
             cancel: Arc::new(Mutex::new(CancellationToken::new())),
+            kanban_context,
+            messaging_context,
+            platform_messenger: None,
         }
     }
 
     /// The toolsets this tool set was assembled from.
     pub fn selected_toolsets(&self) -> Vec<Toolset> {
         self.toolsets.clone()
+    }
+
+    /// Replace the Kanban actor/board/worker scope and rebuild the context-bearing tools.
+    pub fn with_kanban_context(mut self, context: KanbanContext) -> Self {
+        if context.actor.worker_task.is_some()
+            && !context.actor.delegated_child
+            && !self.toolsets.contains(&Toolset::KANBAN)
+        {
+            self.toolsets.push(Toolset::KANBAN);
+        }
+        self.kanban_context = context;
+        self.sync_context_visibility();
+        self.refresh_context_tools();
+        self
+    }
+
+    /// Mark this tool set as a delegated child's (Kanban mutations refuse, matching
+    /// upstream's delegate-child fence).
+    pub fn as_delegated_child(mut self) -> Self {
+        self.kanban_context.actor.delegated_child = true;
+        self.sync_context_visibility();
+        self.refresh_context_tools();
+        self
+    }
+
+    /// Hide orchestrator-only Kanban tools from workers and hide both Kanban and messaging
+    /// tools from delegate children, adding the worker surface when a context first makes
+    /// this tool set a dispatcher worker.
+    fn sync_context_visibility(&mut self) {
+        let delegated = self.kanban_context.actor.delegated_child;
+        let worker = self.kanban_context.actor.worker_task.is_some();
+        let wants_kanban = self.toolsets.contains(&Toolset::KANBAN) && !delegated;
+        let wants_messaging = self.toolsets.contains(&Toolset::MESSAGING) && !delegated;
+        self.tools.retain(|tool| match tool {
+            Tool::Kanban(tool) => wants_kanban && !(worker && tool.kind.is_orchestrator_only()),
+            Tool::MessageAgent(_) | Tool::ReactToMessage(_) => wants_messaging,
+            _ => true,
+        });
+        if delegated {
+            self.toolsets
+                .retain(|toolset| !matches!(*toolset, Toolset::KANBAN | Toolset::MESSAGING));
+            return;
+        }
+        if wants_kanban {
+            for kind in [
+                KanbanKind::Show,
+                KanbanKind::List,
+                KanbanKind::Complete,
+                KanbanKind::Block,
+                KanbanKind::Schedule,
+                KanbanKind::RequestReview,
+                KanbanKind::RequestChanges,
+                KanbanKind::Heartbeat,
+                KanbanKind::Comment,
+                KanbanKind::Attach,
+                KanbanKind::AttachUrl,
+                KanbanKind::Attachments,
+                KanbanKind::Create,
+                KanbanKind::Unblock,
+                KanbanKind::Link,
+            ] {
+                if worker && kind.is_orchestrator_only() {
+                    continue;
+                }
+                if !self
+                    .tools
+                    .iter()
+                    .any(|tool| matches!(tool, Tool::Kanban(existing) if existing.kind == kind))
+                {
+                    self.tools.push(Tool::Kanban(Arc::new(KanbanTool::new(
+                        kind,
+                        self.profile.clone(),
+                        self.kanban_context.clone(),
+                    ))));
+                }
+            }
+        }
+        if wants_messaging {
+            if !self
+                .tools
+                .iter()
+                .any(|tool| matches!(tool, Tool::MessageAgent(_)))
+            {
+                let mut tool = MessageAgentTool::new(self.messaging_context.clone());
+                tool.messenger = self.platform_messenger.clone();
+                self.tools.push(Tool::MessageAgent(Arc::new(tool)));
+            }
+            if !self
+                .tools
+                .iter()
+                .any(|tool| matches!(tool, Tool::ReactToMessage(_)))
+            {
+                let mut tool = ReactToMessageTool::new(self.messaging_context.clone());
+                tool.messenger = self.platform_messenger.clone();
+                self.tools.push(Tool::ReactToMessage(Arc::new(tool)));
+            }
+        }
+    }
+
+    /// Attach the gateway platform bridge and turn-scoped messaging context.
+    pub fn with_platform_messaging(
+        mut self,
+        messenger: Arc<dyn PlatformMessenger>,
+        context: MessagingContext,
+    ) -> Self {
+        self.platform_messenger = Some(messenger);
+        self.messaging_context = context;
+        self.refresh_context_tools();
+        self
+    }
+
+    /// Replace only the turn-scoped messaging context (bridge unchanged).
+    pub fn with_messaging_context(mut self, context: MessagingContext) -> Self {
+        self.messaging_context = context;
+        self.refresh_context_tools();
+        self
+    }
+
+    /// Mutating form of [`Self::with_platform_messaging`] for an already-prepared turn.
+    pub fn set_platform_messaging(
+        &mut self,
+        messenger: Arc<dyn PlatformMessenger>,
+        context: MessagingContext,
+    ) {
+        self.platform_messenger = Some(messenger);
+        self.messaging_context = context;
+        self.refresh_context_tools();
+    }
+
+    /// Mutating form of [`Self::with_messaging_context`].
+    pub fn set_messaging_context(&mut self, context: MessagingContext) {
+        self.messaging_context = context;
+        self.refresh_context_tools();
+    }
+
+    fn refresh_context_tools(&mut self) {
+        for tool in &mut self.tools {
+            match tool {
+                Tool::Kanban(current) => {
+                    let mut next = (**current).clone();
+                    next.context = self.kanban_context.clone();
+                    *current = Arc::new(next);
+                }
+                Tool::MessageAgent(current) => {
+                    let mut next = (**current).clone();
+                    next.context = self.messaging_context.clone();
+                    next.messenger = self.platform_messenger.clone();
+                    *current = Arc::new(next);
+                }
+                Tool::ReactToMessage(current) => {
+                    let mut next = (**current).clone();
+                    next.context = self.messaging_context.clone();
+                    next.messenger = self.platform_messenger.clone();
+                    *current = Arc::new(next);
+                }
+                _ => {}
+            }
+        }
     }
 
     /// The workspace root the file/terminal tools are scoped to, when built with one.
@@ -988,6 +1189,16 @@ impl ToolDispatcher for Tools {
             | Tool::BrowserVault(_) => {
                 return Ok(ToolPreparation::Ready(ToolEffect::External));
             }
+            Tool::Kanban(tool) => {
+                return Ok(ToolPreparation::Ready(if tool.kind.is_read_only() {
+                    ToolEffect::ReplaySafe
+                } else {
+                    ToolEffect::External
+                }));
+            }
+            Tool::MessageAgent(_) | Tool::ReactToMessage(_) => {
+                return Ok(ToolPreparation::Ready(ToolEffect::External));
+            }
         };
         if let Err(error) = path_result {
             return Ok(ToolPreparation::Blocked(error.to_string()));
@@ -1058,6 +1269,17 @@ impl ToolDispatcher for Tools {
                     write_file::approval(tool.profile().to_path_buf(), self.context).await
                 } else {
                     ApprovalDecision::Approved
+                }
+            }
+            // Kanban writes enforce their own board/tenant/worker/run authorization in the
+            // store and fail closed; they do not need a human prompt.
+            Some(Tool::Kanban(_)) => ApprovalDecision::Approved,
+            // Messaging tools fail closed until a platform bridge is attached.
+            Some(Tool::MessageAgent(_) | Tool::ReactToMessage(_)) => {
+                if self.platform_messenger.is_some() {
+                    ApprovalDecision::Approved
+                } else {
+                    ApprovalDecision::Unavailable
                 }
             }
             _ => ApprovalDecision::Unavailable,
@@ -1177,6 +1399,9 @@ impl Tools {
             Some(Tool::ComputerUse(tool)) => Ok(tool.invoke(&call.arguments)),
             Some(Tool::Mcp(tool)) => Ok(tool.call_for_model(&call.arguments).await),
             Some(Tool::Plugin(tool)) => Ok(tool.call_for_model(&call.arguments).await),
+            Some(Tool::Kanban(tool)) => Ok(tool.invoke(&call.arguments).await),
+            Some(Tool::MessageAgent(tool)) => Ok(tool.invoke(&call.arguments).await),
+            Some(Tool::ReactToMessage(tool)) => Ok(tool.invoke(&call.arguments).await),
             None => Err(io::Error::other("cannot dispatch an unavailable tool").into()),
         }
     }

@@ -13,6 +13,7 @@ pub mod discord;
 pub mod logging;
 pub mod matrix;
 pub mod media;
+pub mod messaging;
 pub mod pairing;
 pub mod platform;
 pub mod registry;

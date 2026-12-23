@@ -18,9 +18,13 @@ use crate::delegate_task;
 use crate::dispatcher::Tool;
 use crate::execute_code::{self, ExecuteCode};
 use crate::image_generate::ImageGenerate;
+use crate::kanban::{KanbanContext, KanbanKind, KanbanTool};
 use crate::lsp::LspService;
 use crate::lsp_diagnostics;
 use crate::memory_tool::MemoryStore;
+use crate::messaging::{
+    self, MessageAgentTool, MessagingContext, PlatformMessenger, ReactToMessageTool,
+};
 use crate::session_search::{self, SessionSearch};
 use crate::skill_manage::{self, SkillManage};
 use crate::skills_tool::{self, SkillsTool};
@@ -57,6 +61,8 @@ impl Toolset {
     pub const BROWSER_CDP: Self = Self("browser-cdp");
     pub const BROWSER_USE: Self = Self("browser-use");
     pub const COMPUTER_USE: Self = Self("computer_use");
+    pub const KANBAN: Self = Self("kanban");
+    pub const MESSAGING: Self = Self("messaging");
 
     pub fn name(self) -> &'static str {
         self.0
@@ -91,6 +97,8 @@ pub const TOOLSETS: &[Toolset] = &[
     Toolset::BROWSER_CDP,
     Toolset::BROWSER_USE,
     Toolset::COMPUTER_USE,
+    Toolset::KANBAN,
+    Toolset::MESSAGING,
 ];
 
 /// The names of [`TOOLSETS`].
@@ -116,6 +124,33 @@ impl EffectClass {
             Self::WorkspaceWrite | Self::External => ToolEffect::External,
         }
     }
+
+    pub fn is_read_only(self) -> bool {
+        self == Self::ReadOnly
+    }
+}
+
+/// How a call's approval is decided (model-facing tool metadata).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalPolicy {
+    /// No human approval prompt; read-only or an ordinary registered tool.
+    Auto,
+    /// The tool enforces its own authorization/scope checks and fails closed.
+    SelfChecked,
+    /// The runtime prompts through the trusted approval channel.
+    Prompt,
+    /// Unavailable without a trusted prompt surface; fail closed.
+    FailClosed,
+}
+
+/// Metadata surfaced for a registered tool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToolMetadata {
+    pub name: &'static str,
+    pub toolset: Option<&'static str>,
+    pub effect: EffectClass,
+    pub approval: ApprovalPolicy,
+    pub read_only: bool,
 }
 
 /// What a tool's availability check and constructor read while a tool set is assembled.
@@ -128,6 +163,9 @@ pub struct BuildEnv {
     browser: Option<Arc<Browser>>,
     pub(crate) lsp: Arc<LspService>,
     pub(crate) process_registry: Option<Arc<Registry>>,
+    pub kanban: KanbanContext,
+    pub messaging: MessagingContext,
+    pub platform_messenger: Option<Arc<dyn PlatformMessenger>>,
 }
 
 impl BuildEnv {
@@ -145,6 +183,9 @@ impl BuildEnv {
             browser: None,
             lsp: LspService::for_profile(Some(profile)),
             process_registry: None,
+            kanban: KanbanContext::from_env(profile),
+            messaging: MessagingContext::from_env(profile),
+            platform_messenger: None,
         }
     }
 
@@ -188,6 +229,8 @@ pub struct ToolEntry {
     pub effect: EffectClass,
     /// The tool enforces its own write policy (staging, gates) instead of the shared approval.
     pub native_write_policy: bool,
+    /// How approval is resolved for this tool (metadata for the model/runtime).
+    pub approval: ApprovalPolicy,
     /// Availability (upstream `check_fn`).
     pub check: fn(&BuildEnv) -> bool,
     pub build: fn(&mut BuildEnv) -> Tool,
@@ -218,9 +261,42 @@ const fn entry(
         toolset,
         effect,
         native_write_policy: false,
+        approval: ApprovalPolicy::Auto,
         check,
         build,
     }
+}
+
+fn kanban_visible(env: &BuildEnv) -> bool {
+    !env.kanban.actor.delegated_child
+}
+
+fn kanban_orchestrator(env: &BuildEnv) -> bool {
+    !env.kanban.actor.delegated_child && env.kanban.actor.worker_task.is_none()
+}
+
+fn messaging_visible(env: &BuildEnv) -> bool {
+    !env.kanban.actor.delegated_child
+}
+
+fn build_kanban(env: &mut BuildEnv, kind: KanbanKind) -> Tool {
+    Tool::Kanban(Arc::new(KanbanTool::new(
+        kind,
+        env.profile.clone(),
+        env.kanban.clone(),
+    )))
+}
+
+fn build_message_agent(env: &mut BuildEnv) -> Tool {
+    let mut tool = MessageAgentTool::new(env.messaging.clone());
+    tool.messenger = env.platform_messenger.clone();
+    Tool::MessageAgent(Arc::new(tool))
+}
+
+fn build_react_to_message(env: &mut BuildEnv) -> Tool {
+    let mut tool = ReactToMessageTool::new(env.messaging.clone());
+    tool.messenger = env.platform_messenger.clone();
+    Tool::ReactToMessage(Arc::new(tool))
 }
 
 /// Every tool, in the order a request offers them.
@@ -489,6 +565,176 @@ pub static ALL: &[ToolEntry] = &[
         always,
         |_| Tool::DelegateTask(Arc::new(delegate_task::DelegateTask::new())),
     ),
+    ToolEntry {
+        approval: ApprovalPolicy::Auto,
+        ..entry(
+            "kanban_show",
+            Some(Toolset::KANBAN),
+            EffectClass::ReadOnly,
+            kanban_visible,
+            |env| build_kanban(env, KanbanKind::Show),
+        )
+    },
+    ToolEntry {
+        approval: ApprovalPolicy::Auto,
+        ..entry(
+            "kanban_list",
+            Some(Toolset::KANBAN),
+            EffectClass::ReadOnly,
+            kanban_orchestrator,
+            |env| build_kanban(env, KanbanKind::List),
+        )
+    },
+    ToolEntry {
+        approval: ApprovalPolicy::SelfChecked,
+        ..entry(
+            "kanban_complete",
+            Some(Toolset::KANBAN),
+            EffectClass::External,
+            kanban_visible,
+            |env| build_kanban(env, KanbanKind::Complete),
+        )
+    },
+    ToolEntry {
+        approval: ApprovalPolicy::SelfChecked,
+        ..entry(
+            "kanban_block",
+            Some(Toolset::KANBAN),
+            EffectClass::External,
+            kanban_visible,
+            |env| build_kanban(env, KanbanKind::Block),
+        )
+    },
+    ToolEntry {
+        approval: ApprovalPolicy::SelfChecked,
+        ..entry(
+            "kanban_schedule",
+            Some(Toolset::KANBAN),
+            EffectClass::External,
+            kanban_visible,
+            |env| build_kanban(env, KanbanKind::Schedule),
+        )
+    },
+    ToolEntry {
+        approval: ApprovalPolicy::SelfChecked,
+        ..entry(
+            "kanban_request_review",
+            Some(Toolset::KANBAN),
+            EffectClass::External,
+            kanban_visible,
+            |env| build_kanban(env, KanbanKind::RequestReview),
+        )
+    },
+    ToolEntry {
+        approval: ApprovalPolicy::SelfChecked,
+        ..entry(
+            "kanban_request_changes",
+            Some(Toolset::KANBAN),
+            EffectClass::External,
+            kanban_visible,
+            |env| build_kanban(env, KanbanKind::RequestChanges),
+        )
+    },
+    ToolEntry {
+        approval: ApprovalPolicy::SelfChecked,
+        ..entry(
+            "kanban_heartbeat",
+            Some(Toolset::KANBAN),
+            EffectClass::External,
+            kanban_visible,
+            |env| build_kanban(env, KanbanKind::Heartbeat),
+        )
+    },
+    ToolEntry {
+        approval: ApprovalPolicy::SelfChecked,
+        ..entry(
+            "kanban_comment",
+            Some(Toolset::KANBAN),
+            EffectClass::External,
+            kanban_visible,
+            |env| build_kanban(env, KanbanKind::Comment),
+        )
+    },
+    ToolEntry {
+        approval: ApprovalPolicy::SelfChecked,
+        ..entry(
+            "kanban_attach",
+            Some(Toolset::KANBAN),
+            EffectClass::External,
+            kanban_visible,
+            |env| build_kanban(env, KanbanKind::Attach),
+        )
+    },
+    ToolEntry {
+        approval: ApprovalPolicy::SelfChecked,
+        ..entry(
+            "kanban_attach_url",
+            Some(Toolset::KANBAN),
+            EffectClass::External,
+            kanban_visible,
+            |env| build_kanban(env, KanbanKind::AttachUrl),
+        )
+    },
+    ToolEntry {
+        approval: ApprovalPolicy::Auto,
+        ..entry(
+            "kanban_attachments",
+            Some(Toolset::KANBAN),
+            EffectClass::ReadOnly,
+            kanban_visible,
+            |env| build_kanban(env, KanbanKind::Attachments),
+        )
+    },
+    ToolEntry {
+        approval: ApprovalPolicy::SelfChecked,
+        ..entry(
+            "kanban_create",
+            Some(Toolset::KANBAN),
+            EffectClass::External,
+            kanban_visible,
+            |env| build_kanban(env, KanbanKind::Create),
+        )
+    },
+    ToolEntry {
+        approval: ApprovalPolicy::SelfChecked,
+        ..entry(
+            "kanban_unblock",
+            Some(Toolset::KANBAN),
+            EffectClass::External,
+            kanban_orchestrator,
+            |env| build_kanban(env, KanbanKind::Unblock),
+        )
+    },
+    ToolEntry {
+        approval: ApprovalPolicy::SelfChecked,
+        ..entry(
+            "kanban_link",
+            Some(Toolset::KANBAN),
+            EffectClass::External,
+            kanban_visible,
+            |env| build_kanban(env, KanbanKind::Link),
+        )
+    },
+    ToolEntry {
+        approval: ApprovalPolicy::SelfChecked,
+        ..entry(
+            messaging::MESSAGE_AGENT_TOOL,
+            Some(Toolset::MESSAGING),
+            EffectClass::External,
+            messaging_visible,
+            build_message_agent,
+        )
+    },
+    ToolEntry {
+        approval: ApprovalPolicy::SelfChecked,
+        ..entry(
+            messaging::REACT_TO_MESSAGE_TOOL,
+            Some(Toolset::MESSAGING),
+            EffectClass::External,
+            messaging_visible,
+            build_react_to_message,
+        )
+    },
 ];
 
 /// The tools `toolsets` offer in `env`, in registry order. `fixture_echo` adds the test tool.
@@ -521,6 +767,19 @@ pub fn lookup(name: &str) -> Option<&'static ToolEntry> {
 /// The toolset a native tool belongs to, for `fallback_for_toolsets` / `requires_toolsets`.
 pub fn toolset_of(name: &str) -> Option<&'static str> {
     lookup(name)?.toolset.map(Toolset::name)
+}
+
+/// Model-facing metadata for a registered tool: toolset, effect class, approval policy and
+/// whether it is read-only.
+pub fn metadata(name: &str) -> Option<ToolMetadata> {
+    let entry = lookup(name)?;
+    Some(ToolMetadata {
+        name: entry.name,
+        toolset: entry.toolset.map(Toolset::name),
+        effect: entry.effect,
+        approval: entry.approval,
+        read_only: entry.effect.is_read_only(),
+    })
 }
 
 #[cfg(test)]

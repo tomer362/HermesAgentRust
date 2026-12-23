@@ -571,13 +571,40 @@ enum Action {
         #[command(subcommand)]
         action: Option<CheckpointsAction>,
     },
-    /// Show the selected default model and registered providers.
+    /// Select the default model and provider.
     Model {
-        /// Also note that live catalog refresh is not ported.
+        /// Wipe the model picker disk cache and re-fetch every provider's live /v1/models list.
         #[arg(long)]
         refresh: bool,
+        /// Print the provider/model option rows as JSON instead of opening the picker.
+        #[arg(long)]
+        json: bool,
+        /// Portal base URL for Nous login.
+        #[arg(long)]
+        portal_url: Option<String>,
+        /// Inference API base URL for Nous login.
+        #[arg(long)]
+        inference_url: Option<String>,
+        /// OAuth client id to use for Nous login.
+        #[arg(long)]
+        client_id: Option<String>,
+        /// OAuth scope to request for Nous login.
+        #[arg(long)]
+        scope: Option<String>,
+        /// Do not attempt to open the browser automatically during Nous login.
+        #[arg(long)]
+        no_browser: bool,
+        /// HTTP request timeout in seconds for Nous login.
+        #[arg(long)]
+        timeout: Option<f64>,
+        /// Path to CA bundle PEM file for Nous TLS verification.
+        #[arg(long)]
+        ca_bundle: Option<String>,
+        /// Disable TLS verification for Nous login (testing only).
+        #[arg(long)]
+        insecure: bool,
     },
-    /// Inspect the fallback provider chain.
+    /// Manage fallback providers (tried when the primary model fails).
     Fallback {
         #[command(subcommand)]
         action: Option<FallbackAction>,
@@ -1416,6 +1443,12 @@ enum FallbackAction {
     /// Show the current fallback chain.
     #[command(visible_alias = "ls")]
     List,
+    /// Pick a provider + model and append it to the chain.
+    Add {
+        /// Wipe the model picker disk cache while choosing.
+        #[arg(long)]
+        refresh: bool,
+    },
     /// Check each entry's provider and credential without starting a session.
     Check {
         /// Also send one live inference request per entry.
@@ -1461,6 +1494,15 @@ enum ApiModeArg {
     AnthropicMessages,
     #[value(name = "codex_responses")]
     CodexResponses,
+    #[value(name = "bedrock_converse", alias = "bedrock", alias = "converse")]
+    BedrockConverse,
+    #[value(
+        name = "gemini_native",
+        alias = "gemini",
+        alias = "generate_content",
+        alias = "vertex_native"
+    )]
+    GeminiNative,
 }
 
 impl From<ApiModeArg> for ApiMode {
@@ -1469,6 +1511,8 @@ impl From<ApiModeArg> for ApiMode {
             ApiModeArg::ChatCompletions => Self::ChatCompletions,
             ApiModeArg::AnthropicMessages => Self::AnthropicMessages,
             ApiModeArg::CodexResponses => Self::CodexResponses,
+            ApiModeArg::BedrockConverse => Self::BedrockConverse,
+            ApiModeArg::GeminiNative => Self::GeminiNative,
         }
     }
 }
@@ -1725,8 +1769,14 @@ async fn run() -> Result<()> {
                 .is_some()
             {
                 let base_url = profile_config.base_url.clone().unwrap_or_default();
-                let mode = ApiMode::resolve(None, profile_config.api_mode.as_deref(), &base_url)
-                    .unwrap_or(ApiMode::ChatCompletions);
+                let mode = ApiMode::resolve_for(
+                    profile_config.provider.as_deref(),
+                    None,
+                    profile_config.api_mode.as_deref(),
+                    &base_url,
+                    profile_config.model.as_deref(),
+                )
+                .unwrap_or(ApiMode::ChatCompletions);
                 (
                     profile_config
                         .model
@@ -1761,8 +1811,17 @@ async fn run() -> Result<()> {
                     .unwrap_or_default();
                 let mode = match &custom {
                     Some(route) => route.mode,
-                    None => ApiMode::resolve(api_mode_arg, config.api_mode.as_deref(), &base_url)
-                        .unwrap_or(ApiMode::ChatCompletions),
+                    None => ApiMode::resolve_for(
+                        custom
+                            .as_ref()
+                            .map(|route| route.provider.as_str())
+                            .or(config.provider.as_deref()),
+                        api_mode_arg,
+                        config.api_mode.as_deref(),
+                        &base_url,
+                        Some(model_name.as_str()),
+                    )
+                    .unwrap_or(ApiMode::ChatCompletions),
                 };
                 let provider = custom
                     .as_ref()
@@ -1872,7 +1931,13 @@ async fn run() -> Result<()> {
                         .context("set --model or model.default in the selected profile")?;
                     let api_mode = match &custom {
                         Some(route) => route.mode,
-                        None => ApiMode::resolve(api_mode, config.api_mode.as_deref(), &base_url)?,
+                        None => ApiMode::resolve_for(
+                            provider_name.as_deref(),
+                            api_mode,
+                            config.api_mode.as_deref(),
+                            &base_url,
+                            Some(&model),
+                        )?,
                     };
                     provider_name =
                         custom
@@ -1904,6 +1969,7 @@ async fn run() -> Result<()> {
                         route_ttl_ceilings: &route_ttl_ceilings,
                         reasoning: profile_config.reasoning_for_model(&main_model_name),
                     })?
+                    .with_native_options(&config.native)
                     .with_default_headers(&config.default_headers)?
                     .with_session_scope(Some(id.as_str()));
                     let built = match &custom {
@@ -1927,6 +1993,7 @@ async fn run() -> Result<()> {
                         custom: custom.map(std::sync::Arc::new),
                         default_headers: config.default_headers.clone(),
                         session_scope: Some(id.as_str().to_owned()),
+                        native: config.native.clone(),
                     });
                     auxiliary::apply_for(
                         &root,
@@ -3018,13 +3085,42 @@ async fn run() -> Result<()> {
                 std::process::exit(code);
             }
         }
-        Action::Model { refresh } => {
+        Action::Model {
+            refresh,
+            json,
+            portal_url,
+            inference_url,
+            client_id,
+            scope,
+            no_browser,
+            timeout,
+            ca_bundle,
+            insecure,
+        } => {
             let root = profiles.select(cli.profile.as_deref())?;
-            model_cmd::run(&root, refresh)?;
+            model_cmd::run(
+                &root,
+                model_cmd::ModelOptions {
+                    refresh,
+                    json,
+                    portal_url,
+                    inference_url,
+                    client_id,
+                    scope,
+                    no_browser,
+                    timeout,
+                    ca_bundle,
+                    insecure,
+                },
+            )
+            .await?;
         }
         Action::Fallback { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
             match action {
+                Some(FallbackAction::Add { refresh }) => {
+                    fallback_cmd::add(&root, refresh).await?;
+                }
                 Some(FallbackAction::Remove) => fallback_cmd::remove(&root)?,
                 Some(FallbackAction::Clear { yes }) => fallback_cmd::clear(&root, yes)?,
                 Some(FallbackAction::Check { live, json }) => {

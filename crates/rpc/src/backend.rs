@@ -578,7 +578,13 @@ impl ProfileBackend {
                 .context("set model.base_url in the selected profile")?;
             let mode = match route.as_ref() {
                 Some(route) => route.mode,
-                None => ApiMode::resolve(None, config.api_mode.as_deref(), &base_url)?,
+                None => ApiMode::resolve_for(
+                    config.provider.as_deref(),
+                    None,
+                    config.api_mode.as_deref(),
+                    &base_url,
+                    Some(&model_name),
+                )?,
             };
             let main_reasoning = match request.reasoning_effort.as_deref() {
                 Some(effort) => Some(
@@ -602,7 +608,8 @@ impl ProfileBackend {
                 cache_ttl: config.cache_ttl,
                 route_ttl_ceilings: &config.route_ttl_ceilings,
                 reasoning: main_reasoning,
-            })?;
+            })?
+            .with_native_options(&config.native);
             let built = match &route {
                 Some(route) => providers::finish(built, route)?,
                 None => built,

@@ -7,6 +7,7 @@ use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use eventsource_stream::{Event, EventStreamError, Eventsource};
 use futures_util::{Stream, StreamExt, stream};
+use hermes_config::model::NativeConfig;
 use hermes_contracts::{Message, ModelReply, TokenUsage, ToolCall};
 use hermes_runtime::compaction::{FailureKind, ModelFailure};
 use hermes_runtime::{AdapterError, Model, SummaryRoute, TextOutput};
@@ -20,12 +21,17 @@ use crate::tls::TlsConfig;
 use truncation::{Attempt, Recovery, Step};
 
 mod anthropic;
+mod azure;
+mod bedrock;
+mod gemini;
 mod reasoning_replay;
 mod repetition;
 mod responses;
 mod truncation;
 
 pub use anthropic::Messages;
+pub use bedrock::Bedrock;
+pub use gemini::Gemini;
 pub use responses::Responses;
 
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -43,6 +49,8 @@ impl ChatModel {
             Self::Completions(inner) => Self::Completions(inner.with_summary_model(model)),
             Self::Messages(inner) => Self::Messages(inner.with_summary_model(model)),
             Self::Responses(inner) => Self::Responses(inner.with_summary_model(model)),
+            Self::Bedrock(inner) => Self::Bedrock(inner.with_summary_model(model)),
+            Self::Gemini(inner) => Self::Gemini(inner.with_summary_model(model)),
         }
     }
 }
@@ -67,6 +75,8 @@ impl ChatModel {
             Self::Completions(inner) => &mut inner.auxiliary,
             Self::Messages(inner) => &mut inner.auxiliary,
             Self::Responses(inner) => &mut inner.auxiliary,
+            Self::Bedrock(inner) => &mut inner.auxiliary,
+            Self::Gemini(inner) => &mut inner.auxiliary,
         };
         *slot = Some(Box::new(Auxiliary { model, provider }));
         self
@@ -78,6 +88,8 @@ impl ChatModel {
             Self::Completions(model) => model.auxiliary.as_deref(),
             Self::Messages(model) => model.auxiliary.as_deref(),
             Self::Responses(model) => model.auxiliary.as_deref(),
+            Self::Bedrock(model) => model.auxiliary.as_deref(),
+            Self::Gemini(model) => model.auxiliary.as_deref(),
         }
     }
 
@@ -87,6 +99,8 @@ impl ChatModel {
             Self::Completions(model) => model.auxiliary.as_deref_mut(),
             Self::Messages(model) => model.auxiliary.as_deref_mut(),
             Self::Responses(model) => model.auxiliary.as_deref_mut(),
+            Self::Bedrock(model) => model.auxiliary.as_deref_mut(),
+            Self::Gemini(model) => model.auxiliary.as_deref_mut(),
         }
     }
 }
@@ -117,6 +131,8 @@ impl ChatModel {
             Self::Completions(model) => model.key_source = Some(source),
             Self::Messages(model) => model.key_source = Some(source),
             Self::Responses(model) => model.key_source = Some(source),
+            Self::Bedrock(model) => model.key_source = Some(source),
+            Self::Gemini(model) => model.key_source = Some(source),
         }
         self
     }
@@ -128,6 +144,8 @@ impl ChatModel {
             Self::Completions(model) => model.apply_tls(tls)?,
             Self::Messages(model) => model.apply_tls(tls)?,
             Self::Responses(model) => model.apply_tls(tls)?,
+            Self::Bedrock(model) => model.apply_tls(tls)?,
+            Self::Gemini(model) => model.apply_tls(tls)?,
         }
         Ok(self)
     }
@@ -142,6 +160,8 @@ impl ChatModel {
             Self::Completions(model) => model.extra_body = extra_body,
             Self::Messages(model) => model.extra_body = extra_body,
             Self::Responses(model) => model.extra_body = extra_body,
+            Self::Bedrock(model) => model.extra_body = extra_body,
+            Self::Gemini(model) => model.extra_body = extra_body,
         }
         self
     }
@@ -159,6 +179,8 @@ impl ChatModel {
             Self::Responses(model) => {
                 model.provider = provider.map(|name| name.to_ascii_lowercase());
             }
+            Self::Bedrock(model) => model.provider = provider,
+            Self::Gemini(model) => model.provider = provider,
         }
         self
     }
@@ -182,6 +204,7 @@ impl ChatModel {
                         .map(str::to_owned);
                 }
             }
+            Self::Bedrock(_) | Self::Gemini(_) => {}
         }
         self
     }
@@ -196,6 +219,8 @@ impl ChatModel {
             Self::Completions(model) => Self::Completions(model.with_default_headers(headers)?),
             Self::Messages(model) => Self::Messages(model.with_default_headers(headers)?),
             Self::Responses(model) => Self::Responses(model.with_default_headers(headers)?),
+            Self::Bedrock(model) => Self::Bedrock(model.with_default_headers(headers)?),
+            Self::Gemini(model) => Self::Gemini(model.with_default_headers(headers)?),
         })
     }
 
@@ -207,6 +232,23 @@ impl ChatModel {
             Self::Completions(model) => model.request_trace = Some(trace),
             Self::Messages(model) => model.request_trace = Some(trace),
             Self::Responses(model) => model.request_trace = Some(trace),
+            Self::Bedrock(model) => model.request_trace = Some(trace),
+            Self::Gemini(model) => model.request_trace = Some(trace),
+        }
+        self
+    }
+
+    /// Apply native provider settings (region, deployment, api_version, auth_mode, credentials,
+    /// guardrail, ...) parsed from the profile config.
+    #[must_use]
+    pub fn with_native_options(mut self, native: &NativeConfig) -> Self {
+        match &mut self {
+            Self::Fixture(_) => {}
+            Self::Completions(model) => model.native = native.clone(),
+            Self::Messages(model) => model.native = native.clone(),
+            Self::Responses(model) => model.native = native.clone(),
+            Self::Bedrock(model) => model.native = native.clone(),
+            Self::Gemini(model) => model.native = native.clone(),
         }
         self
     }
@@ -251,6 +293,8 @@ impl ChatModel {
             Self::Completions(model) => model.pool.as_deref(),
             Self::Messages(model) => model.pool.as_deref(),
             Self::Responses(model) => model.pool.as_deref(),
+            Self::Bedrock(model) => model.pool.as_deref(),
+            Self::Gemini(model) => model.pool.as_deref(),
         }
     }
 
@@ -260,6 +304,8 @@ impl ChatModel {
             Self::Completions(model) => Some(&mut model.pool),
             Self::Messages(model) => Some(&mut model.pool),
             Self::Responses(model) => Some(&mut model.pool),
+            Self::Bedrock(model) => Some(&mut model.pool),
+            Self::Gemini(model) => Some(&mut model.pool),
         }
     }
 
@@ -278,6 +324,8 @@ impl ChatModel {
                 .set_api_key(key)
                 .map_err(|error| io::Error::other(error.to_string()))?,
             Self::Responses(model) => model.set_api_key(key),
+            Self::Bedrock(model) => model.set_api_key(key),
+            Self::Gemini(model) => model.set_api_key(key),
         }
         Ok(())
     }
@@ -292,6 +340,8 @@ impl ChatModel {
             Self::Completions(model) => model.complete(messages, output).await,
             Self::Messages(model) => model.complete(messages, output).await,
             Self::Responses(model) => model.complete(messages, output).await,
+            Self::Bedrock(model) => model.complete(messages, output).await,
+            Self::Gemini(model) => model.complete(messages, output).await,
         }
     }
 
@@ -335,6 +385,8 @@ pub enum ChatModel {
     Completions(Completions),
     Messages(Messages),
     Responses(Responses),
+    Bedrock(Bedrock),
+    Gemini(Gemini),
 }
 
 pub struct Completions {
@@ -360,6 +412,7 @@ pub struct Completions {
     pub(super) auxiliary: Option<Box<Auxiliary>>,
     pub(super) pool: Option<Box<crate::pool::Binding>>,
     pub(super) api_note: Option<String>,
+    pub(super) native: NativeConfig,
 }
 
 impl Completions {
@@ -412,6 +465,7 @@ impl Completions {
             api_note: None,
             auxiliary: None,
             pool: None,
+            native: NativeConfig::default(),
         })
     }
 
@@ -536,6 +590,51 @@ impl Completions {
         Ok(())
     }
 
+    fn request_endpoint(&self) -> Result<Url, AdapterError> {
+        if azure::is_azure_foundry(self.provider.as_deref(), &self.base_url) {
+            return azure::endpoint(
+                &self.base_url,
+                "chat/completions",
+                crate::api_mode::ApiMode::ChatCompletions,
+                &self.native,
+                None,
+            )
+            .map_err(|error| io::Error::other(error.to_string()).into());
+        }
+        Ok(self.endpoint.clone())
+    }
+
+    fn request_model(&self, model: &str) -> String {
+        azure::wire_model(
+            self.provider.as_deref(),
+            &self.base_url,
+            model,
+            &self.native,
+            &self.model,
+        )
+    }
+
+    fn authorize_request(
+        &self,
+        request: reqwest::RequestBuilder,
+        key: Option<String>,
+    ) -> Result<reqwest::RequestBuilder, AdapterError> {
+        if azure::is_azure_foundry(self.provider.as_deref(), &self.base_url) {
+            let key = key.ok_or_else(|| {
+                io::Error::other("Azure Foundry requires an API key or Entra bearer token")
+            })?;
+            if azure::uses_bearer_auth(&self.native) {
+                Ok(request.bearer_auth(key))
+            } else {
+                Ok(request.header("api-key", key))
+            }
+        } else if let Some(key) = key {
+            Ok(request.bearer_auth(key))
+        } else {
+            Ok(request)
+        }
+    }
+
     fn request_key(&self) -> Result<Option<String>, AdapterError> {
         if let Some(source) = &self.key_source {
             return source
@@ -577,7 +676,8 @@ impl Completions {
         route: SummaryRoute,
         messages: &[Value],
     ) -> Result<(String, Option<TokenUsage>), AdapterError> {
-        let mut body = json!({"model": self.summary_model_name(route), "messages": messages});
+        let summary_model = self.request_model(self.summary_model_name(route));
+        let mut body = json!({"model": summary_model, "messages": messages});
         apply_extra_body(&mut body, &self.extra_body);
         record_request_trace(
             &self.request_trace,
@@ -587,10 +687,9 @@ impl Completions {
             &self.base_url,
             &body,
         );
-        let mut request = self.client.post(self.endpoint.clone()).json(&body);
-        if let Some(key) = self.request_key()? {
-            request = request.bearer_auth(key);
-        }
+        let endpoint = self.request_endpoint()?;
+        let mut request = self.client.post(endpoint).json(&body);
+        request = self.authorize_request(request, self.request_key()?)?;
         let response = request.send().await.map_err(transport_failure)?;
         if !response.status().is_success() {
             return Err(http_failure(response.status()));
@@ -719,7 +818,8 @@ impl Completions {
             ..Default::default()
         };
         let policy = crate::request_policy::build_request_plan(&policy_context);
-        let mut body = json!({"model": self.model, "messages": messages, "stream": self.stream});
+        let request_model = self.request_model(&self.model);
+        let mut body = json!({"model": request_model, "messages": messages, "stream": self.stream});
         if tools_enabled {
             body["tools"] = json!(self.tools);
         }
@@ -743,7 +843,8 @@ impl Completions {
                 &body,
             );
         }
-        let mut request = self.client.post(self.endpoint.clone()).json(&body);
+        let endpoint = self.request_endpoint()?;
+        let mut request = self.client.post(endpoint).json(&body);
         if !policy.headers.is_empty() {
             let mut headers = reqwest::header::HeaderMap::new();
             for (name, value) in &policy.headers {
@@ -756,9 +857,7 @@ impl Completions {
             }
             request = request.headers(headers);
         }
-        if let Some(key) = self.request_key()? {
-            request = request.bearer_auth(key);
-        }
+        request = self.authorize_request(request, self.request_key()?)?;
         let response = request.send().await.map_err(reqwest::Error::without_url)?;
         if !response.status().is_success() {
             return Err(http_failure(response.status()));
@@ -843,7 +942,18 @@ fn is_content_filter(reason: &str) -> bool {
 
 fn model_endpoint(base_url: &str) -> Result<(Client, Url)> {
     let endpoint = Url::parse(base_url).context("invalid model base URL")?;
-    let client = build_client(&endpoint, &[], &TlsConfig::default())?;
+    let validation_endpoint = if endpoint.query().is_some()
+        && endpoint
+            .query_pairs()
+            .all(|(key, _)| key.eq_ignore_ascii_case("api-version"))
+    {
+        let mut stripped = endpoint.clone();
+        stripped.set_query(None);
+        stripped
+    } else {
+        endpoint.clone()
+    };
+    let client = build_client(&validation_endpoint, &[], &TlsConfig::default())?;
     Ok((client, endpoint))
 }
 
@@ -922,12 +1032,16 @@ pub(super) fn build_client(
         value.set_sensitive(true);
         headers.insert(name, value);
     }
+    let api_version_query = endpoint.query().is_some()
+        && endpoint
+            .query_pairs()
+            .all(|(key, _)| key.eq_ignore_ascii_case("api-version"));
     ensure!(
         endpoint.host().is_some()
             && (endpoint.scheme() == "https" || (endpoint.scheme() == "http" && loopback))
             && endpoint.username().is_empty()
             && endpoint.password().is_none()
-            && endpoint.query().is_none()
+            && (endpoint.query().is_none() || api_version_query)
             && endpoint.fragment().is_none(),
         "use an HTTPS base URL or loopback HTTP, without embedded credentials, query, or fragment"
     );
@@ -1239,6 +1353,8 @@ impl ChatModel {
             Self::Completions(model) => model.system_prompt.as_deref(),
             Self::Messages(model) => model.system_prompt.as_deref(),
             Self::Responses(model) => model.system_prompt.as_deref(),
+            Self::Bedrock(model) => model.system_prompt.as_deref(),
+            Self::Gemini(model) => model.system_prompt.as_deref(),
         }
     }
 }
@@ -1275,6 +1391,14 @@ impl ChatModel {
                 model.reasoning = config.reasoning_for_model(name);
                 &mut model.model
             }
+            Self::Bedrock(model) => {
+                model.reasoning = config.reasoning_for_model(name);
+                &mut model.model
+            }
+            Self::Gemini(model) => {
+                model.reasoning = config.reasoning_for_model(name);
+                &mut model.model
+            }
         };
         name.clone_into(slot);
         true
@@ -1287,6 +1411,8 @@ impl ChatModel {
             Self::Completions(model) => model.reasoning.as_ref(),
             Self::Messages(model) => model.reasoning.as_ref(),
             Self::Responses(model) => model.reasoning.as_ref(),
+            Self::Bedrock(model) => model.reasoning.as_ref(),
+            Self::Gemini(model) => model.reasoning.as_ref(),
         }
     }
 
@@ -1297,6 +1423,8 @@ impl ChatModel {
             Self::Completions(model) => model.reasoning = reasoning,
             Self::Messages(model) => model.reasoning = reasoning,
             Self::Responses(model) => model.reasoning = reasoning,
+            Self::Bedrock(model) => model.reasoning = reasoning,
+            Self::Gemini(model) => model.reasoning = reasoning,
         }
     }
 
@@ -1343,6 +1471,8 @@ impl ChatModel {
             Self::Completions(model) => &mut model.system_prompt,
             Self::Messages(model) => &mut model.system_prompt,
             Self::Responses(model) => &mut model.system_prompt,
+            Self::Bedrock(model) => &mut model.system_prompt,
+            Self::Gemini(model) => &mut model.system_prompt,
         };
         *slot = prompt;
     }
@@ -1354,6 +1484,8 @@ impl ChatModel {
             Self::Completions(model) => model.tools = definitions,
             Self::Messages(model) => model.tools = definitions,
             Self::Responses(model) => model.tools = definitions,
+            Self::Bedrock(model) => model.tools = definitions,
+            Self::Gemini(model) => model.tools = definitions,
         }
     }
 
@@ -1365,6 +1497,8 @@ impl ChatModel {
             Self::Completions(model) => model.api_note = note,
             Self::Messages(model) => model.api_note = note,
             Self::Responses(model) => model.api_note = note,
+            Self::Bedrock(model) => model.api_note = note,
+            Self::Gemini(model) => model.api_note = note,
         }
     }
 
@@ -1374,6 +1508,8 @@ impl ChatModel {
             Self::Completions(model) => model.api_note.as_deref(),
             Self::Messages(model) => model.api_note.as_deref(),
             Self::Responses(model) => model.api_note.as_deref(),
+            Self::Bedrock(model) => model.api_note.as_deref(),
+            Self::Gemini(model) => model.api_note.as_deref(),
         }
     }
 
@@ -1384,6 +1520,8 @@ impl ChatModel {
             Self::Completions(model) => Some(&model.model),
             Self::Messages(model) => Some(&model.model),
             Self::Responses(model) => Some(&model.model),
+            Self::Bedrock(model) => Some(&model.model),
+            Self::Gemini(model) => Some(&model.model),
         }
     }
 }
@@ -1396,6 +1534,8 @@ impl Model for ChatModel {
             Self::Completions(model) => &mut model.system_prompt,
             Self::Messages(model) => &mut model.system_prompt,
             Self::Responses(model) => &mut model.system_prompt,
+            Self::Bedrock(model) => &mut model.system_prompt,
+            Self::Gemini(model) => &mut model.system_prompt,
         };
         swap_stored_prompt(slot, previous, rebuilt);
     }
@@ -1452,6 +1592,8 @@ impl Model for ChatModel {
             Self::Completions(model) => model.summary_model.is_some(),
             Self::Messages(model) => model.summary_model.is_some(),
             Self::Responses(model) => model.summary_model.is_some(),
+            Self::Bedrock(model) => model.summary_model.is_some(),
+            Self::Gemini(model) => model.summary_model.is_some(),
         }
     }
 
@@ -1473,6 +1615,8 @@ impl Model for ChatModel {
             Self::Completions(model) => model.summarize(route, messages).await,
             Self::Messages(model) => model.summarize(route, messages).await,
             Self::Responses(model) => model.summarize(route, messages).await,
+            Self::Bedrock(model) => model.summarize(route, messages).await,
+            Self::Gemini(model) => model.summarize(route, messages).await,
         }
     }
 
@@ -1492,6 +1636,8 @@ impl Model for ChatModel {
             Self::Completions(model) => Some(model.summary_billing_route(route)),
             Self::Messages(model) => Some(model.summary_billing_route(route)),
             Self::Responses(model) => Some(model.summary_billing_route(route)),
+            Self::Bedrock(model) => Some(model.summary_billing_route(route)),
+            Self::Gemini(model) => Some(model.summary_billing_route(route)),
         }
     }
 
@@ -1501,6 +1647,8 @@ impl Model for ChatModel {
             Self::Completions(model) => Some(model.billing_route()),
             Self::Messages(model) => Some(model.billing_route()),
             Self::Responses(model) => Some(model.billing_route()),
+            Self::Bedrock(model) => Some(model.billing_route()),
+            Self::Gemini(model) => Some(model.billing_route()),
         }
     }
 }
@@ -1518,6 +1666,18 @@ pub fn summary_wire_body(mode: &str, model: &str, request: &[Value]) -> Result<V
         "codex_responses" => {
             Ok(
                 Responses::with_system_prompt(base, model.to_owned(), false, Vec::new(), None)?
+                    .summary_body(request)?,
+            )
+        }
+        "bedrock_converse" => {
+            Ok(
+                Bedrock::with_system_prompt(base, model.to_owned(), false, Vec::new(), None)?
+                    .summary_body(request)?,
+            )
+        }
+        "gemini_native" => {
+            Ok(
+                Gemini::with_system_prompt(base, model.to_owned(), false, Vec::new(), None)?
                     .summary_body(request)?,
             )
         }
@@ -1791,7 +1951,7 @@ struct PartialCall {
     arguments: String,
 }
 
-fn parse_call(id: String, name: String, raw: &str) -> Result<ToolCall, io::Error> {
+pub(super) fn parse_call(id: String, name: String, raw: &str) -> Result<ToolCall, io::Error> {
     let arguments: serde_json::Value = serde_json::from_str(raw)
         .map_err(|_| io::Error::other("model returned invalid tool arguments"))?;
     if id.is_empty() || name.is_empty() || !arguments.is_object() {

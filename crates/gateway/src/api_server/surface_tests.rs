@@ -41,13 +41,14 @@ fn test_state() -> (TempDir, GatewayState) {
         runs: Arc::new(super::runs::RunRegistry::durable(0, root.clone()).unwrap()),
         idempotency: Arc::new(IdempotencyCache::new()),
         session_chat_idempotency: Arc::new(IdempotencyCache::new()),
-        responses: Arc::new(SqliteResponseStore::open(root).unwrap()),
+        responses: Arc::new(SqliteResponseStore::open(root.clone()).unwrap()),
         response_locks: Arc::new(ResponseLocks::default()),
         processes: Arc::default(),
         reviews: Arc::default(),
         dashboard: Arc::new(
             super::dashboard::DashboardState::from_environment().expect("test dashboard state"),
         ),
+        ws_chat: Arc::new(hermes_rpc::RpcServer::with_profile_backend(root.clone())),
     };
     (directory, state)
 }

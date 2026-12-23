@@ -99,6 +99,111 @@ pub struct ModelConfig {
     pub persist_switch_by_default: bool,
     /// `providers:` / `custom_providers:` entries a provider name may select.
     pub custom_providers: crate::providers::CustomProviders,
+    /// Native provider settings (Bedrock/Vertex/Gemini/Azure).
+    pub native: NativeConfig,
+}
+
+/// Native cloud-provider settings shared by the Bedrock, Vertex/Gemini and Azure adapters.
+///
+/// Parsed from `model.{region,deployment,api_version,auth_mode,credentials,profile,api_key,key_env}`
+/// plus the upstream `bedrock.*` / `vertex.*` sections. Empty values are unset; credentials and
+/// key values are never logged.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct NativeConfig {
+    /// `model.region`, else `bedrock.region` / `vertex.region`.
+    pub region: Option<String>,
+    /// `model.deployment` / `model.deployment_name` (Azure Foundry deployment name).
+    pub deployment: Option<String>,
+    /// `model.api_version` / `model.azure_api_version` (Azure `api-version`).
+    pub api_version: Option<String>,
+    /// `model.auth_mode` (`api_key`, `entra_id`, `bearer`, ...).
+    pub auth_mode: Option<String>,
+    /// `model.credentials` / `model.credentials_path` (e.g. AWS credentials or Vertex SA path).
+    pub credentials: Option<String>,
+    /// `model.profile` / `model.aws_profile` (AWS shared-config profile name).
+    pub profile: Option<String>,
+    /// `model.api_key`: an inline credential for providers that do not use a key pool.
+    pub api_key: Option<String>,
+    /// `model.key_env` / `model.api_key_env`: env variable holding the inline credential.
+    pub key_env: Option<String>,
+    /// `vertex.project_id` / `model.project_id`.
+    pub project_id: Option<String>,
+    /// `bedrock.guardrail.*`.
+    pub guardrail_identifier: Option<String>,
+    pub guardrail_version: Option<String>,
+    pub guardrail_stream_processing_mode: Option<String>,
+    pub guardrail_trace: Option<String>,
+}
+
+impl NativeConfig {
+    pub fn has_guardrail(&self) -> bool {
+        self.guardrail_identifier.is_some() && self.guardrail_version.is_some()
+    }
+}
+
+fn parse_native_config(root: &Yaml<'_>) -> NativeConfig {
+    let model = field(root, "model");
+    let bedrock = field(root, "bedrock");
+    let guardrail = bedrock.and_then(|section| field(section, "guardrail"));
+    let vertex = field(root, "vertex");
+    let first = |candidates: &[Option<String>]| candidates.iter().flatten().next().cloned();
+    let region = first(&[
+        model.and_then(|m| field(m, "region")).and_then(text),
+        bedrock.and_then(|b| field(b, "region")).and_then(text),
+        vertex.and_then(|v| field(v, "region")).and_then(text),
+    ]);
+    let auth_mode = model
+        .and_then(|m| field(m, "auth_mode"))
+        .and_then(text)
+        .map(|value| value.to_ascii_lowercase());
+    NativeConfig {
+        region,
+        deployment: first(&[
+            model.and_then(|m| field(m, "deployment")).and_then(text),
+            model
+                .and_then(|m| field(m, "deployment_name"))
+                .and_then(text),
+        ]),
+        api_version: first(&[
+            model.and_then(|m| field(m, "api_version")).and_then(text),
+            model
+                .and_then(|m| field(m, "azure_api_version"))
+                .and_then(text),
+        ]),
+        auth_mode,
+        credentials: first(&[
+            model.and_then(|m| field(m, "credentials")).and_then(text),
+            model
+                .and_then(|m| field(m, "credentials_path"))
+                .and_then(text),
+            model
+                .and_then(|m| field(m, "credentials_file"))
+                .and_then(text),
+        ]),
+        profile: first(&[
+            model.and_then(|m| field(m, "profile")).and_then(text),
+            model.and_then(|m| field(m, "aws_profile")).and_then(text),
+        ]),
+        api_key: model.and_then(|m| field(m, "api_key")).and_then(text),
+        key_env: first(&[
+            model.and_then(|m| field(m, "key_env")).and_then(text),
+            model.and_then(|m| field(m, "api_key_env")).and_then(text),
+        ]),
+        project_id: first(&[
+            model.and_then(|m| field(m, "project_id")).and_then(text),
+            vertex.and_then(|v| field(v, "project_id")).and_then(text),
+        ]),
+        guardrail_identifier: guardrail
+            .and_then(|g| field(g, "guardrail_identifier"))
+            .and_then(text),
+        guardrail_version: guardrail
+            .and_then(|g| field(g, "guardrail_version"))
+            .and_then(text),
+        guardrail_stream_processing_mode: guardrail
+            .and_then(|g| field(g, "stream_processing_mode"))
+            .and_then(text),
+        guardrail_trace: guardrail.and_then(|g| field(g, "trace")).and_then(text),
+    }
 }
 
 fn positive(node: &Yaml<'_>) -> Option<u64> {
@@ -275,6 +380,7 @@ impl ModelConfig {
                 .and_then(scalar)
                 .is_some_and(|value| matches!(value, Scalar::Boolean(true))),
             custom_providers: crate::providers::parse(&root),
+            native: parse_native_config(&root),
         })
     }
 
@@ -866,6 +972,50 @@ mod tests {
 #[cfg(test)]
 mod header_tests {
     use super::ModelConfig;
+
+    #[test]
+    fn parses_native_provider_settings_and_sections() {
+        let config = ModelConfig::parse(
+            "model:\n  provider: bedrock\n  region: eu-west-1\n  deployment: my-deploy\n  api_version: 2025-04-01-preview\n  auth_mode: Entra_ID\n  credentials: ~/.aws/credentials\n  profile: work\n  api_key: inline-key\n  key_env: MY_KEY_ENV\n  project_id: gcp-project\n  extra_headers:\n    X-Team: blue\nbedrock:\n  region: us-east-2\n  guardrail:\n    guardrail_identifier: guard-1\n    guardrail_version: '2'\n    stream_processing_mode: sync\n    trace: enabled\nvertex:\n  project_id: vertex-project\n  region: us-central1\n",
+        )
+        .unwrap();
+        let native = &config.native;
+        assert_eq!(native.region.as_deref(), Some("eu-west-1"));
+        assert_eq!(native.deployment.as_deref(), Some("my-deploy"));
+        assert_eq!(native.api_version.as_deref(), Some("2025-04-01-preview"));
+        assert_eq!(native.auth_mode.as_deref(), Some("entra_id"));
+        assert_eq!(native.credentials.as_deref(), Some("~/.aws/credentials"));
+        assert_eq!(native.profile.as_deref(), Some("work"));
+        assert_eq!(native.api_key.as_deref(), Some("inline-key"));
+        assert_eq!(native.key_env.as_deref(), Some("MY_KEY_ENV"));
+        assert_eq!(native.project_id.as_deref(), Some("gcp-project"));
+        assert!(native.has_guardrail());
+        assert_eq!(native.guardrail_identifier.as_deref(), Some("guard-1"));
+        assert_eq!(native.guardrail_version.as_deref(), Some("2"));
+        assert_eq!(
+            native.guardrail_stream_processing_mode.as_deref(),
+            Some("sync")
+        );
+        assert_eq!(native.guardrail_trace.as_deref(), Some("enabled"));
+        assert_eq!(
+            config.default_headers,
+            [("X-Team".to_owned(), "blue".to_owned())]
+        );
+
+        let bedrock_only = ModelConfig::parse(
+            "model: {provider: bedrock}\nbedrock:\n  region: eu-central-1\nvertex:\n  project_id: p\n  region: global\n",
+        )
+        .unwrap();
+        assert_eq!(bedrock_only.native.region.as_deref(), Some("eu-central-1"));
+        assert_eq!(bedrock_only.native.project_id.as_deref(), Some("p"));
+
+        let vertex_only = ModelConfig::parse(
+            "model: {provider: vertex}\nvertex:\n  project_id: p\n  region: global\n",
+        )
+        .unwrap();
+        assert_eq!(vertex_only.native.region.as_deref(), Some("global"));
+        assert_eq!(vertex_only.native.project_id.as_deref(), Some("p"));
+    }
 
     #[test]
     fn parses_model_default_headers_with_extra_headers_alias_winning() {
