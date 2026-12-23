@@ -111,7 +111,12 @@ pub async fn invoke(registry: &Registry, arguments: &Value) -> String {
             return tool_error(&format!("session_id is required for {action}"));
         }
         let result = match action.as_str() {
-            "poll" => registry.poll(&session_id),
+            "poll" => registry.poll_acknowledge(
+                &session_id,
+                args.get("acknowledge")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            ),
             "log" => {
                 let limit = match args.get("limit") {
                     None | Some(Value::Null) => 200,
