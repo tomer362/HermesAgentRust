@@ -36,6 +36,8 @@ pub struct DelegationHostOptions {
     pub workspace_root: Option<PathBuf>,
     pub workspace_state: PathBuf,
     pub toolsets: Vec<Toolset>,
+    /// The parent's connected MCP tools; children share the same servers.
+    pub mcp_tools: Vec<crate::mcp::McpTool>,
     pub depth: u32,
     pub parent_session_id: Option<String>,
     pub parent_model: String,
@@ -53,6 +55,7 @@ pub struct DelegationHost {
     workspace_root: Option<PathBuf>,
     workspace_state: PathBuf,
     toolsets: Vec<Toolset>,
+    mcp_tools: Vec<crate::mcp::McpTool>,
     depth: u32,
     parent_session_id: Mutex<Option<String>>,
     parent_model: String,
@@ -72,6 +75,7 @@ impl DelegationHost {
             workspace_root: options.workspace_root,
             workspace_state: options.workspace_state,
             toolsets: options.toolsets,
+            mcp_tools: options.mcp_tools,
             depth: options.depth,
             parent_session_id: Mutex::new(options.parent_session_id),
             parent_model: options.parent_model,
@@ -193,8 +197,9 @@ impl SubagentHost for DelegationHost {
             .workspace_root
             .as_ref()
             .and_then(|root| Workspace::open(root, &self.workspace_state).ok());
-        let child_tools =
-            Tools::new(false, &selected, workspace, &self.profile).as_delegated_child();
+        let child_tools = Tools::new(false, &selected, workspace, &self.profile)
+            .with_mcp_tools(self.mcp_tools.iter().cloned())
+            .as_delegated_child();
 
         let child_session_id = SessionId::new_interactive();
         let model_config = read_config(&self.profile)
@@ -284,6 +289,7 @@ impl SubagentHost for DelegationHost {
             workspace_root: self.workspace_root.clone(),
             workspace_state: self.workspace_state.clone(),
             toolsets: selected,
+            mcp_tools: self.mcp_tools.clone(),
             depth: request.depth,
             parent_session_id: Some(child_session_id.to_string()),
             parent_model: resolved.model.clone(),

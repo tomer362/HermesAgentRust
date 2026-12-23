@@ -58,6 +58,18 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   semaphore concurrency cap, per-server retry policy, notification watcher with atomic
   generation/snapshot refresh + cache write-through, explicit `reconnect` and one automatic
   reconnect retry on transient/closed tool calls, shutdown of all servers.
+- **Session wiring** (`session.rs`): CLI chat, gateway turns, RPC turns, scheduled cron jobs,
+  dispatched Kanban workers and delegated children offer the tools of configured servers.
+  - Selection follows upstream `_merge_mcp_servers`: every enabled server by default, only the
+    named ones when the toolset list names any (`<server>` or `mcp-<server>`), none for
+    `no_mcp` or an empty list; `agent.disabled_toolsets` overrides. `hermes chat --toolset` is an
+    allowlist and accepts `mcp-<server>`.
+  - Connections are shared by all turns of a profile in one process and replaced when the
+    server's configuration changes or its transport closes.
+  - A new connection is awaited for `mcp_single_query_discovery_timeout` (15s), later turns for
+    `mcp_discovery_timeout` (1.5s). A slow or failed server is reported once on stderr and never
+    fails the turn; a failed one is retried after 60s.
+  - Write tools of `trust: untrusted` servers stay blocked: no approval prompt is ported.
 - **Security**: existing `mcp_security.rs` validation remains unchanged and still gates CLI
   add/save/doctor; no `unsafe`; tokens/client secrets never echoed in errors.
 
@@ -75,7 +87,15 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   removal and unknown-server failure.
 - Unit tests in `oauth.rs`/`cache.rs`/`interactive.rs`.
 
+- `crates/tools/tests/mcp_sessions.rs`, `crates/cli/tests/mcp_sessions.rs`,
+  `crates/rpc/tests/server_requests.rs` and `crates/cli/tests/kanban_cli.rs` — session wiring
+  through the real binary and RPC server, connection reuse, allowlists and bounded waits.
+
 ## Remaining gaps
+
+- **Session wiring**: a running session does not pick up `tools/list_changed`; interactive chat
+  builds its tools once, so a server still connecting at startup is missing until restart. The
+  one-off `hermes cron tick` / `cron run` commands offer no tools at all, MCP included.
 
 - **OAuth**: CIMD client metadata documents, provider-specific defaults (Figma allowlist /
   Google offline access / monday / Entra issuer templates), proxy/dashboard/TUI-gateway

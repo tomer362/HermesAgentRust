@@ -14,6 +14,7 @@ use async_trait::async_trait;
 use hermes_config::profiles::Profiles;
 use hermes_sqlite::{KanbanActor, KanbanStore, Task, TaskQuery};
 use hermes_tools::Toolset;
+use hermes_tools::mcp::McpSelection;
 
 pub const DEFAULT_CLAIM_TTL_SECONDS: i64 = 1800;
 pub const DEFAULT_FAILURE_LIMIT: i64 = 2;
@@ -152,6 +153,12 @@ impl KanbanWorkerRunner for LocalCommandWorkerRunner {
         let config = hermes_config::profiles::read_config(&profile.path)
             .map_err(|error| format!("read assignee config: {error:#}"))?;
         let toolsets = worker_toolsets(&config)?;
+        let selected = hermes_config::toolsets::platform_toolsets(&config, "cli")
+            .map_err(|error| format!("read assignee toolsets: {error}"))?;
+        let mcp_servers = McpSelection::Configured(selected).servers(
+            &hermes_tools::mcp::try_load_servers(&profile.path)
+                .map_err(|error| format!("read assignee mcp_servers: {error}"))?,
+        );
         let log = open_worker_log(&request)?;
         let errors = log
             .try_clone()
@@ -168,6 +175,10 @@ impl KanbanWorkerRunner for LocalCommandWorkerRunner {
             .arg(&request.prompt);
         for toolset in &toolsets {
             command.arg("--toolset").arg(toolset.name());
+        }
+        // Explicit toolsets are an allowlist, so the assignee's MCP servers are named too.
+        for server in &mcp_servers {
+            command.arg("--toolset").arg(format!("mcp-{server}"));
         }
         // The CLI accepts a workspace only together with a toolset that uses it.
         if toolsets

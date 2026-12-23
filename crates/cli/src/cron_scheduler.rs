@@ -34,6 +34,7 @@ use hermes_runtime::cron_planning::{
     recover_missing_next_run,
 };
 use hermes_sqlite::{CronExecutions, CronOutcome, SqliteCronClaims, SqliteDeliveryLedger};
+use hermes_tools::mcp::McpSelection;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
@@ -855,21 +856,29 @@ fn record_missed_lines(
     Ok(())
 }
 
-fn resolve_toolsets(ctx: &Ctx, spec: &Spec) -> Result<Vec<Toolset>> {
+/// The job's native toolsets, and the MCP servers its allowlist (or the cron platform's) admits.
+fn resolve_toolsets(ctx: &Ctx, spec: &Spec) -> Result<(Vec<Toolset>, McpSelection)> {
+    let configured = hermes_tools::mcp::load_servers(&ctx.root);
+    let native = |name: &&String| {
+        name.as_str() != "no_mcp" && hermes_tools::mcp::server_name(name, &configured).is_none()
+    };
+    let platform = hermes_config::toolsets::platform_toolsets(&ctx.config_source, "cron")
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let mcp = McpSelection::Configured(spec.enabled_toolsets.clone().or_else(|| platform.clone()));
     let mut toolsets = if let Some(names) = &spec.enabled_toolsets {
         names
             .iter()
+            .filter(native)
             .map(|name| {
                 Toolset::from_name(name)
                     .with_context(|| format!("unknown toolset in enabled_toolsets: {name}"))
             })
             .collect::<Result<Vec<_>>>()?
     } else {
-        match hermes_config::toolsets::platform_toolsets(&ctx.config_source, "cron")
-            .map_err(|error| anyhow::anyhow!("{error}"))?
-        {
+        match platform {
             Some(names) => names
                 .iter()
+                .filter(native)
                 .map(|name| {
                     Toolset::from_name(name).with_context(|| {
                         format!("unknown toolset in platform_toolsets.cron: {name}")
@@ -881,7 +890,7 @@ fn resolve_toolsets(ctx: &Ctx, spec: &Spec) -> Result<Vec<Toolset>> {
     };
     // Upstream always removes interactive toolsets from cron runs.
     toolsets.retain(|toolset| !matches!(*toolset, Toolset::CLARIFY | Toolset::CRONJOB));
-    Ok(toolsets)
+    Ok((toolsets, mcp))
 }
 
 fn load_skill_parts(root: &Path, skills: &[String]) -> (Vec<String>, Vec<String>) {
@@ -1000,8 +1009,8 @@ fn build_prompt(
     PromptPlan::Run(assembled)
 }
 
-fn build_tools(ctx: &Ctx, spec: &Spec) -> Result<Tools> {
-    let toolsets = resolve_toolsets(ctx, spec)?;
+async fn build_tools(ctx: &Ctx, spec: &Spec) -> Result<Tools> {
+    let (toolsets, mcp) = resolve_toolsets(ctx, spec)?;
     let workspace = match cron_script::validate_workdir(spec.workdir.as_deref()) {
         Ok(Some(path)) => {
             hermes_tools::workspace::Workspace::open(&path, &ctx.root.join(".cron-workspace-state"))
@@ -1009,7 +1018,13 @@ fn build_tools(ctx: &Ctx, spec: &Spec) -> Result<Tools> {
         }
         _ => None,
     };
-    Ok(Tools::new(false, &toolsets, workspace, &ctx.root).in_cron())
+    let mcp = hermes_tools::mcp::session_tools(&ctx.root, &mcp).await;
+    for problem in &mcp.problems {
+        eprintln!("warning: {problem}");
+    }
+    Ok(Tools::new(false, &toolsets, workspace, &ctx.root)
+        .with_mcp_tools(mcp.tools)
+        .in_cron())
 }
 
 fn recover_stale_executions(ctx: &Ctx) -> Result<Vec<String>> {
@@ -1458,7 +1473,7 @@ async fn job(
     let mut tools = if spec.no_agent {
         Tools::new(false, &[], None, &ctx.root).in_cron()
     } else {
-        build_tools(ctx, &spec)?
+        build_tools(ctx, &spec).await?
     };
     let mut model = if spec.no_agent {
         None

@@ -511,7 +511,17 @@ impl ProfileBackend {
                 toolsets.push(Toolset::CODE_EXECUTION);
             }
         }
-        let mut tools = Tools::new(self.fixture.is_some(), &toolsets, workspace, &root);
+        let mcp = hermes_tools::mcp::session_tools(
+            &root,
+            &hermes_tools::mcp::McpSelection::Configured(selected.clone()),
+        )
+        .await;
+        for problem in &mcp.problems {
+            // stdout carries protocol frames on the stdio transport.
+            eprintln!("warning: {problem}");
+        }
+        let mut tools = Tools::new(self.fixture.is_some(), &toolsets, workspace, &root)
+            .with_mcp_tools(mcp.tools);
 
         let soul = read_soul(&root).context("read profile SOUL.md")?;
         let static_system_prefix = tools.static_system_prefix(soul.as_deref());

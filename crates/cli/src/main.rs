@@ -178,8 +178,10 @@ enum Action {
         #[arg(long, value_name = "N", allow_hyphen_values = true)]
         max_turns: Option<i64>,
         /// Enable a native toolset (replaces the `platform_toolsets.cli` default).
-        #[arg(long = "toolset", value_parser = toolset_parser())]
-        toolsets: Vec<Toolset>,
+        ///
+        /// `mcp-<server>` adds the tools of a server from `mcp_servers`.
+        #[arg(long = "toolset", value_parser = ToolsetParser)]
+        toolsets: Vec<ToolsetChoice>,
         /// Directory the native file toolset is allowed to read.
         #[arg(long, requires = "toolsets")]
         workspace: Option<PathBuf>,
@@ -1790,7 +1792,12 @@ fn main() -> Result<()> {
                 .enable_all()
                 .build()
                 .context("build the tokio runtime")?
-                .block_on(run())
+                .block_on(async {
+                    let result = run().await;
+                    // Stop shared MCP servers; statics are never dropped at exit.
+                    hermes_tools::mcp::shutdown_sessions();
+                    result
+                })
         })
         .context("spawn the main thread")?
         .join()
@@ -1838,6 +1845,18 @@ async fn run() -> Result<()> {
             json,
         } => {
             let root = profiles.select(cli.profile.as_deref())?;
+            let explicit_toolsets = !toolsets.is_empty();
+            let mut mcp_servers = Vec::new();
+            let toolsets: Vec<Toolset> = toolsets
+                .into_iter()
+                .filter_map(|choice| match choice {
+                    ToolsetChoice::Native(toolset) => Some(toolset),
+                    ToolsetChoice::Mcp(server) => {
+                        mcp_servers.push(server);
+                        None
+                    }
+                })
+                .collect();
             anyhow::ensure!(
                 (toolsets.contains(&Toolset::FILE)
                     || toolsets.contains(&Toolset::TERMINAL)
@@ -1851,7 +1870,7 @@ async fn run() -> Result<()> {
                 .context("open tool workspace")?;
             let interactive_chat = query.is_none() && !retry;
             // Interactive chat uses the profile's toolsets. One-shot chat retains explicit tool selection.
-            let toolsets = if toolsets.is_empty() && interactive_chat && !fixture_tools {
+            let toolsets = if !explicit_toolsets && interactive_chat && !fixture_tools {
                 hermes_tools::cli_default_toolsets(&profiles::read_config(&root)?)
                     .context("read selected profile toolsets")?
             } else {
@@ -1867,6 +1886,35 @@ async fn run() -> Result<()> {
                 workspace,
                 &root,
             );
+            // Explicit toolsets are an allowlist, so only named MCP servers join them; otherwise
+            // the profile's CLI selection applies, for one-shot queries too.
+            let mcp_selection = if explicit_toolsets {
+                hermes_tools::mcp::McpSelection::Only(mcp_servers.clone())
+            } else {
+                hermes_tools::mcp::McpSelection::Configured(
+                    hermes_config::toolsets::platform_toolsets(
+                        &profiles::read_config(&root)?,
+                        "cli",
+                    )
+                    .context("read selected profile toolsets")?,
+                )
+            };
+            if !mcp_servers.is_empty() {
+                let configured = hermes_tools::mcp::try_load_servers(&root)
+                    .map_err(anyhow::Error::msg)
+                    .context("read mcp_servers")?;
+                for server in &mcp_servers {
+                    anyhow::ensure!(
+                        hermes_tools::mcp::server_name(server, &configured).is_some(),
+                        "--toolset {server}: no such server in mcp_servers"
+                    );
+                }
+            }
+            let mcp = hermes_tools::mcp::session_tools(&root, &mcp_selection).await;
+            for problem in &mcp.problems {
+                eprintln!("warning: {problem}");
+            }
+            tools = tools.with_mcp_tools(mcp.tools);
             // Only `plugins.isolation: host` starts the external Python worker; the default
             // in-process runtime remains Python-free and profiles with no enabled plugins
             // spawn nothing. Hook dispatch is exposed by the host runtime but not yet wired
@@ -1970,6 +2018,7 @@ async fn run() -> Result<()> {
                     workspace_root: tools.workspace_root().map(PathBuf::from),
                     workspace_state: profiles.state_root().to_path_buf(),
                     toolsets: tools.selected_toolsets(),
+                    mcp_tools: tools.mcp_tools(),
                     depth: 0,
                     parent_session_id: Some(id.to_string()),
                     parent_model: host_model,
@@ -3720,9 +3769,43 @@ fn write_event(event: TurnEvent, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// `--toolset` accepts exactly the toolsets the tool registry defines.
-fn toolset_parser() -> impl clap::builder::TypedValueParser<Value = Toolset> {
-    use clap::builder::TypedValueParser as _;
+/// One `--toolset` value: a registry toolset, or `mcp-<server>` for a configured MCP server.
+#[derive(Clone, Debug)]
+enum ToolsetChoice {
+    Native(Toolset),
+    Mcp(String),
+}
+
+#[derive(Clone)]
+struct ToolsetParser;
+
+impl clap::builder::TypedValueParser for ToolsetParser {
+    type Value = ToolsetChoice;
+
+    fn parse_ref(
+        &self,
+        command: &clap::Command,
+        argument: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> std::result::Result<Self::Value, clap::Error> {
+        if let Some(server) = value.to_str().filter(|name| name.starts_with("mcp-")) {
+            return Ok(ToolsetChoice::Mcp(server.to_owned()));
+        }
+        let name = native_toolset_names().parse_ref(command, argument, value)?;
+        Ok(ToolsetChoice::Native(
+            Toolset::from_name(&name).expect("possible values are registry toolsets"),
+        ))
+    }
+
+    fn possible_values(
+        &self,
+    ) -> Option<Box<dyn Iterator<Item = clap::builder::PossibleValue> + '_>> {
+        Some(Box::new(
+            hermes_tools::registry::toolset_names().map(clap::builder::PossibleValue::new),
+        ))
+    }
+}
+
+fn native_toolset_names() -> clap::builder::PossibleValuesParser {
     clap::builder::PossibleValuesParser::new(hermes_tools::registry::toolset_names())
-        .map(|name| Toolset::from_name(&name).expect("possible values are registry toolsets"))
 }

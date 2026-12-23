@@ -245,10 +245,25 @@ fn dispatched_worker_runs_as_its_assignee_edits_a_file_and_completes_the_card() 
         json!({"choices": [{"finish_reason": "stop",
             "message": {"role": "assistant", "content": "worker finished"}}]}),
     ]);
+    let python = ["python3", "python"].into_iter().find_map(|name| {
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|dir| dir.join(name))
+            .find(|candidate| candidate.is_file())
+    });
+    // The assignee's MCP servers belong to the worker too (skipped where Python is missing).
+    let mcp = python.as_ref().map_or_else(String::new, |python| {
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools/tests/fake_mcp_server.py");
+        format!(
+            "mcp_servers:\n  fake:\n    command: {}\n    args: [{}]\n",
+            json!(python),
+            json!(script)
+        )
+    });
     seed_worker(
         &state,
         &format!(
-            "model:\n  default: assignee-model\n  base_url: http://{address}/v1\napprovals:\n  single_query_mode: approve\n"
+            "model:\n  default: assignee-model\n  base_url: http://{address}/v1\napprovals:\n  single_query_mode: approve\n{mcp}"
         ),
     );
 
@@ -277,6 +292,11 @@ fn dispatched_worker_runs_as_its_assignee_edits_a_file_and_completes_the_card() 
         assert!(offered.contains(&name), "{name} missing from {offered:?}");
     }
     assert!(!offered.contains(&"clarify"), "{offered:?}");
+    assert_eq!(
+        offered.contains(&"mcp__fake__echo"),
+        python.is_some(),
+        "{offered:?}"
+    );
     let written = next("request after write_file");
     let result = written["messages"].as_array().unwrap().last().unwrap();
     assert!(
