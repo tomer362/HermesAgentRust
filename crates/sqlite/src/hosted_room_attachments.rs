@@ -429,6 +429,7 @@ pub fn put_attachment(
     Ok(record)
 }
 
+#[allow(clippy::type_complexity)]
 pub fn commit_attachment_message(
     profile_root: &Path,
     room_id: &str,
@@ -557,6 +558,7 @@ pub fn commit_attachment_message(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::type_complexity)]
 pub fn read_attachment(
     profile_root: &Path,
     room_id: &str,

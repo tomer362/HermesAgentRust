@@ -134,6 +134,7 @@ fn now_lease_ttl(ttl_seconds: f64, now: f64) -> Result<(f64, f64), String> {
     Ok((now, ttl_seconds))
 }
 
+#[allow(clippy::type_complexity)]
 fn lease_row(
     connection: &Connection,
     room_id: &str,
@@ -511,6 +512,7 @@ fn require_room_authority_any(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn start_driver_task(
     profile_root: &Path,
     lease: &DriverLease,
@@ -626,6 +628,7 @@ pub fn start_driver_task(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn settle_driver_task(
     profile_root: &Path,
     attempt: &DriverTaskAttempt,
@@ -710,6 +713,7 @@ pub fn settle_driver_task(
     Ok(view)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn cancel_driver_task(
     profile_root: &Path,
     room_id: &str,

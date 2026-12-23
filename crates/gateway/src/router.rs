@@ -668,7 +668,7 @@ impl GatewayRouter {
             let _ = self.routes.remove_pending(&key, &event);
             let next_event = {
                 let mut sessions = self.lock_sessions();
-                let next = match sessions
+                match sessions
                     .get_mut(&key)
                     .and_then(|busy| busy.queue.pop_front())
                 {
@@ -677,8 +677,7 @@ impl GatewayRouter {
                         sessions.remove(&key);
                         None
                     }
-                };
-                next
+                }
             };
             match next_event {
                 Some(next_event) => {
