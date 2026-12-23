@@ -647,3 +647,199 @@ fn cron_cancel_stops_a_running_script_and_books_cancelled() {
     let execution = executions.latest("cancel").unwrap().unwrap();
     assert_eq!(execution.status, "cancelled");
 }
+
+#[test]
+fn monitor_jobs_gate_agent_runs_on_output_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("scripts")).unwrap();
+    fs::write(root.join("scripts/mon.sh"), "echo stable\n").unwrap();
+    let mut job = interval("mon", 60, "2030-01-01T10:00:00+00:00");
+    job["prompt"] = json!("React to the monitored change");
+    job["monitor_script"] = json!("mon.sh");
+    let fixture = prepare(root, vec![job]);
+    fs::write(
+        &fixture,
+        r#"[{"reply":{"type":"text","chunks":["agent saw change"]}}]"#,
+    )
+    .unwrap();
+    let first = assert_ok(&daemon(root, Some(&fixture), "2030-01-01T10:00:00Z", &[]));
+    assert!(
+        first.contains("mon: ran") && first.contains("agent saw change"),
+        "{first}"
+    );
+    let stored = &jobs(root)[0];
+    assert_eq!(stored["last_status"], "ok");
+    assert_eq!(stored["last_run_silent"], false);
+    let first_hash = stored["monitor_state"]["last_output_hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(first_hash.len(), 64);
+
+    // Unchanged monitor output suppresses the agent: no new session/model reply, silent success.
+    let second = assert_ok(&daemon(root, Some(&fixture), "2030-01-01T11:00:00Z", &[]));
+    assert!(
+        second.contains("monitor unchanged") && !second.contains("response:"),
+        "{second}"
+    );
+    let stored = &jobs(root)[0];
+    assert_eq!(stored["last_status"], "ok");
+    assert_eq!(stored["last_run_silent"], true);
+    assert_eq!(
+        stored["monitor_state"]["last_output_hash"].as_str(),
+        Some(first_hash.as_str())
+    );
+    let executions = CronExecutions::open(root.into()).unwrap();
+    let execution = executions.latest("mon").unwrap().unwrap();
+    assert_eq!(execution.delivery_outcome.as_deref(), Some("suppressed"));
+
+    // Changed output injects the diff block and runs the agent.
+    fs::write(root.join("scripts/mon.sh"), "echo stable; echo new-line\n").unwrap();
+    let third = assert_ok(&daemon(root, Some(&fixture), "2030-01-01T12:00:00Z", &[]));
+    assert!(
+        third.contains("mon: ran") && third.contains("agent saw change"),
+        "{third}"
+    );
+    let stored = &jobs(root)[0];
+    assert_eq!(stored["last_status"], "ok");
+    assert_eq!(stored["last_run_silent"], false);
+    let third_hash = stored["monitor_state"]["last_output_hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(third_hash, first_hash);
+    let connection = rusqlite::Connection::open(root.join("sessions.sqlite3")).unwrap();
+    let payloads: Vec<String> = {
+        let mut statement = connection
+            .prepare("SELECT payload FROM messages WHERE session_id LIKE 'cron-%'")
+            .unwrap();
+        let rows = statement.query_map([], |row| row.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    let joined = payloads.join("\n");
+    assert!(joined.contains("MONITOR CHANGE DETECTED"), "{joined}");
+    assert!(joined.contains("+new-line"), "{joined}");
+}
+
+#[test]
+fn context_from_jobs_inject_previous_output_and_archive_responses() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source_dir = root.join("cron/output/source");
+    fs::create_dir_all(&source_dir).unwrap();
+    fs::write(
+        source_dir.join("2030-01-01_09-00-00.md"),
+        "# Cron Job: source\n\n**Job ID:** source\n\n## Prompt\n\ncollect\n\n## Response\n\nPREVIOUS_FINDING\n",
+    )
+    .unwrap();
+    let self_dir = root.join("cron/output/chained");
+    fs::create_dir_all(&self_dir).unwrap();
+    fs::write(
+        self_dir.join("2030-01-01_08-00-00.md"),
+        "# Cron Job: chained\n\n**Prompt Characters:** 4\n## Prompt\n\nself\n\n**Response Characters:** 14\n## Response\n\nOLDER_SELF_RUN\n",
+    )
+    .unwrap();
+    let mut job = interval("chained", 60, "2030-01-01T10:00:00+00:00");
+    job["prompt"] = json!("Combine the reports");
+    job["context_from"] = json!(["source", "self"]);
+    let fixture = prepare(root, vec![job]);
+    fs::write(
+        &fixture,
+        r#"[{"reply":{"type":"text","chunks":["combined report"]}}]"#,
+    )
+    .unwrap();
+    let out = assert_ok(&daemon(root, Some(&fixture), "2030-01-01T10:00:00Z", &[]));
+    assert!(out.contains("combined report"), "{out}");
+    let connection = rusqlite::Connection::open(root.join("sessions.sqlite3")).unwrap();
+    let payloads: Vec<String> = {
+        let mut statement = connection
+            .prepare("SELECT payload FROM messages WHERE session_id LIKE 'cron-%'")
+            .unwrap();
+        let rows = statement.query_map([], |row| row.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    let joined = payloads.join("\n");
+    assert!(joined.contains("Output from job 'source'"), "{joined}");
+    assert!(joined.contains("PREVIOUS_FINDING"), "{joined}");
+    assert!(
+        joined.contains("Your previous run's output") && joined.contains("OLDER_SELF_RUN"),
+        "{joined}"
+    );
+    // This run's archive carries the response frame for the next chained run.
+    let archive_dir = root.join("cron/output/chained");
+    let archive = fs::read_dir(&archive_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("2030-01-01_10-00-00"))
+        })
+        .expect("current run archive");
+    let document = fs::read_to_string(archive).unwrap();
+    assert!(document.contains("**Response Characters:**"), "{document}");
+    assert!(document.contains("combined report"), "{document}");
+}
+
+#[test]
+fn pinned_model_fields_and_inbox_delivery_run_and_file_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut job = interval("pinned", 60, "2030-01-01T10:00:00+00:00");
+    job["model"] = json!("pinned-model");
+    job["provider"] = json!("openrouter");
+    job["base_url"] = json!("https://openrouter.ai/api/v1");
+    job["reasoning_effort"] = json!("high");
+    job["deliver"] = json!("inbox");
+    let mut bot_chat = interval("botchat", 60, "2030-01-01T10:00:00+00:00");
+    bot_chat["deliver"] = json!("bot-chat:other");
+    let fixture = prepare(root, vec![job, bot_chat]);
+    fs::write(
+        &fixture,
+        r#"[{"reply":{"type":"text","chunks":["inbox payload"]}}]"#,
+    )
+    .unwrap();
+    let out = assert_ok(&daemon(root, Some(&fixture), "2030-01-01T10:00:00Z", &[]));
+    assert!(
+        out.contains("pinned: ran") && out.contains("succeeded (delivered)"),
+        "{out}"
+    );
+    let stored = jobs(root);
+    let pinned = stored.iter().find(|job| job["id"] == "pinned").unwrap();
+    assert_eq!(pinned["last_status"], "ok");
+    assert_eq!(pinned["base_url"], "https://openrouter.ai/api/v1");
+    let bot = stored.iter().find(|job| job["id"] == "botchat").unwrap();
+    assert_eq!(bot["last_status"], "delivery_failed");
+    assert!(
+        bot["last_delivery_error"]
+            .as_str()
+            .unwrap()
+            .contains("unsupported_target: bot-chat"),
+        "{bot}"
+    );
+    let connection = rusqlite::Connection::open(root.join("sessions.sqlite3")).unwrap();
+    let (model_config, last_read_at): (String, Option<f64>) = connection
+        .query_row(
+            "SELECT model_config, last_read_at FROM session_metadata
+             WHERE model_config LIKE '%cron_inbox%' ORDER BY rowid DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let config: Value = serde_json::from_str(&model_config).unwrap();
+    assert_eq!(config["cron_inbox"]["job_id"], "pinned");
+    assert!(
+        config["cron_inbox"]["preview"]
+            .as_str()
+            .unwrap()
+            .contains("inbox payload")
+    );
+    assert!(last_read_at.is_none(), "filed inbox session must be unread");
+    let executions = CronExecutions::open(root.into()).unwrap();
+    let pinned_exec = executions.latest("pinned").unwrap().unwrap();
+    assert_eq!(pinned_exec.delivery_outcome.as_deref(), Some("delivered"));
+    let bot_exec = executions.latest("botchat").unwrap().unwrap();
+    assert_eq!(bot_exec.delivery_outcome.as_deref(), Some("failed"));
+}
