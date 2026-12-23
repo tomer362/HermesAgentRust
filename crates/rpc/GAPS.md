@@ -28,14 +28,22 @@ primarily `transport.py`, `ws.py`, `rpc_dispatch.py`, `server.py`,
   `session.events.since` and `session.events.stats`.
 - Methods: `ping`, `gateway.ping`, `gateway.capabilities`,
   `client.capabilities`, `session.create`, `session.list`, `session.resume`,
-  `session.status`, `session.active_list`, `session.interrupt`,
-  `session.steer`, `session.redirect`, `session.close`, `session.delete`,
+  `session.activate`, `session.status`, `session.active_list`,
+  `session.title`, `session.set_hidden`, `session.archive`,
+  `session.most_recent`, `session.history`, `session.usage`,
+  `session.stats`, `session.undo`, `session.cwd.set`,
+  `session.interrupt`, `session.steer`,
+  `session.redirect`, `session.close`, `session.delete`,
   `session.events.since`, `session.events.stats`, `session.branch`,
   `session.branch_whole`, `session.branch_stored`, `session.fork` (port alias
-  of `session.branch`), `session.mutate` (model/reasoning/branch/rewind
-  subset), `config.get`/`config.set` (model/reasoning/busy subset),
-  `prompt.submit`, `approval.pending`,
-  `approval.received`, `approval.respond`.
+  of `session.branch`), `session.mutate` (model/reasoning/branch/rewind/
+  rename/archive/workspace subset), `session.control.read`/`session.control`
+  (goal/subgoal subset), `config.get`/`config.set` (model/reasoning/busy
+  subset), `config.show`, `profiles.list`, `model.options`, `tools.list`,
+  `toolsets.list`, `skills.manage` (list/inspect), `skills.reload`,
+  `commands.catalog`, `command.resolve`, `command.dispatch` (ported subset),
+  `complete.slash`, `slash.exec` (ported subset), `prompt.submit`,
+  `approval.pending`, `approval.received`, `approval.respond`.
 - Server→client JSON-RPC requests (`server_requests.rs`): `approval`,
   `clarify`, `sudo`, `secret`, `vault.unlock_prompt`, `vault.save_login`,
   `vault.code` share one `srq-<12 hex>` id space, are pinned to the answerable
@@ -109,10 +117,29 @@ primarily `transport.py`, `ws.py`, `rpc_dispatch.py`, `server.py`,
   `--global`, `--reasoning` on `/model`, picker/refresh) remain unported.
   `session.mutate` accepts model/reasoning/branch/rewind but ignores
   `request_id`/`expected_revision`/`expected_generation` fencing.
-- `session.list`: store-backed human-facing rows only; `include_hidden` is
-  ignored, `started_at` uses the store's last-active timestamp, and compression
-  lineage (`_lineage_root_id` is null) / `resolved_id` are not projected.
-  `session.most_recent` is not implemented.
+- `session.list`: store-backed human-facing rows only; `include_hidden` now
+  filters the store's hidden flag (archived rows stay out by default), but
+  `started_at` uses the store's last-active timestamp, compression lineage
+  (`_lineage_root_id` is null) / `resolved_id` are not projected, and the
+  canonical `session.list` stored query/cursor/workspace/picker page is not
+  exposed. `session.most_recent` folds store errors into `session_id: null`
+  and skips `source=unknown` guards like upstream.
+- `session.title`, `session.set_hidden`, `session.archive` and
+  `session.workspace.move` persist the addressed SQLite row (and create a
+  metadata row for a live draft); archive/hidden flags are not cascaded across
+  a compression lineage, and there is no legacy pin RPC (`pinned` is read from
+  imported/CLI state only). `session.cwd.set` rejects while a turn is running.
+- `session.history` projects the live transcript (falling back to stored active
+  rows), without upstream's durable `row_id`/display metadata fields.
+  `session.usage`/`session.stats` read `session_metadata` counters and model
+  config; cost/rate-limit/plan gauges, context breakdown, per-route usage
+  rows, compressions and live subagent counts remain absent. `session.undo`
+  maps to the SQLite soft-delete rewind (one turn, or `/undo N` via
+  `slash.exec`), with no checkpoint `undo_hint` or composer prefill on the
+  direct RPC. `session.activate` only attaches to a live session.
+- `session.compress` remains unported, so `/compress` is absent from the
+  slash catalog and `prompt.submit` truncation/rewind fields still fail closed
+  with an explicit unsupported error.
 - `session.resume`: cold/live snapshots only; `lazy`, `defer_history` and
   `eager_build` are accepted and ignored. `open_requests` and
   `pending_approval` are projected and a waiting prompt makes status `waiting`;
@@ -136,7 +163,30 @@ primarily `transport.py`, `ws.py`, `rpc_dispatch.py`, `server.py`,
   `{closed: bool, messages: []}` shape but omits plugin finalize messages.
 - `session.status` returns a bounded text summary (session/title/model/provider/
   cwd/message count/status/token totals); upstream's full rendered `/status`
-  (context, billing, egress, goals, MCP, etc.) is not ported.
+  (context, billing, egress, goals, MCP, etc.) is not ported. `config.show`
+  renders the model/agent/environment sections from the profile config with a
+  masked API key; `profiles.list` lists the launch state root only (no
+  cross-profile previews/install id/avatar/ui_meta); `model.options` reports a
+  static provider catalog with env-credential auth flags and does not probe
+  live model catalogs or pricing.
+- `tools.list`/`toolsets.list` report the port's registry toolsets and
+  `platform_toolsets` enable state, not deferred `tool_search` or MCP/plugin
+  tools. `skills.manage` supports `list` and `inspect` from the profile skills
+  dir; hub `search`/`browse`/`install` answer `4017`, and `skills.reload` is a
+  rescan summary with no persistent diff cache. `commands.catalog` advertises a
+  bounded subset of commands this backend actually executes (no quick/plugin/
+  bundle commands), `command.resolve`/`complete.slash` cover that subset, and
+  `command.dispatch`/`slash.exec` handle the ported built-ins
+  (status/usage/history/title/undo/model/reasoning/busy/config/profile/tools/
+  toolsets/help/memory/skills/goal) without spawning upstream's slash worker or
+  plugin/skill command processes.
+- Goal support is a bounded persisted subset: `slash.exec /goal` and
+  `session.control`/`session.control.read` persist and mutate the `goal:<id>`
+  `state_meta` JSON (create/show/status/pause/resume/clear, subgoals and the
+  goal control snapshot/update event). The auxiliary-judge loop, automatic
+  turn continuation, completion contracts, quality gates, wait barriers,
+  loop and heartbeat state/actions remain unported (`loop.*`/`heartbeat.*`
+  control actions answer `4004`).
 - System prompt refresh epochs and full prompt identity/rebuild semantics are
   simplified; stored prompts are reused and first-turn prompts pinned.
 - `gateway.ready` advertises an empty skin and `change_events: false`; there is
@@ -151,8 +201,7 @@ Inventory methods not registered by this crate:
 `billing.step_up`, `bot_delivery.list`, `bot_relay.deliver`,
 `bot_relay.outbox.drain`, `bot_relay.reply`, `bot_relay.roster.sync`,
 `browser.manage`, `cli.exec`, `client.activity`,
-`clipboard.paste`, `command.dispatch`, `complete.path`, `complete.slash`,
-`connection.respond`, `connectors.accounts`,
+`clipboard.paste`, `complete.path`, `connection.respond`, `connectors.accounts`,
 `connectors.accounts.remove`, `connectors.accounts.rename`,
 `connectors.catalog`, `connectors.connect`, `connectors.list`,
 `connectors.operation.status`, `connectors.operation.wake`,
@@ -166,15 +215,13 @@ Inventory methods not registered by this crate:
 `handoff.fail`, `handoff.state`, `i18n.catalog`, `i18n.languages`,
 `image.attach`, `image.attach_bytes`, `image.detach`, `image.generate`,
 `image.render`, `input.detect_drop`, `llm.oneshot`, `machine.facts`,
-`model.disconnect`, `model.options`, `model.save_key`, `onboarding.set_run`,
+`model.disconnect`, `model.save_key`, `onboarding.set_run`,
 `onboarding.skip`, `onboarding.start`, `onboarding.state`, `paste.collapse`,
 `pdf.attach`, `pet.cancel`, `plugins.catalog.lookup`, `preview.restart`,
 `profiles.create`, `project.facts`, `prompt.background`, `prompt.btw`,
-`session.archive`, `session.compress`, `session.control`, `session.control.read`,
-`session.foreign.import`, `session.foreign.list`, `session.foreign.preview`,
-`session.most_recent`, `session.set_hidden`, `session.title`,
-`session.workspace.move`, `setup.runtime_check`, `setup.status`,
-`shared_metrics.*`, `shell.exec`, `slash.exec`, `spawn_tree.list`,
+`session.compress`, `session.foreign.import`, `session.foreign.list`,
+`session.foreign.preview`, `setup.runtime_check`, `setup.status`,
+`shared_metrics.*`, `shell.exec`, `spawn_tree.list`,
 `spawn_tree.load`, `spawn_tree.save`, `subagent.interrupt`, `subagent.list`,
 `subagent.roster`, `subagent.steer`, `subagent.tail`, `subscription.preview`,
 `system.battery`, `vault.add`, `vault.list`, `vault.lock`,

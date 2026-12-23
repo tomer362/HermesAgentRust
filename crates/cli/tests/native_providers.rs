@@ -957,3 +957,348 @@ fn azure_foundry_anthropic_route_uses_bearer_auth_and_anthropic_api_version() {
     assert_eq!(seen[0].json()["model"], "claude-sonnet-4-6");
     assert_eq!(committed(&output).as_deref(), Some("claude ok"));
 }
+
+// ── Native credential-chain loopback tests ──────────────────────────────────
+
+const GOOGLE_TEST_PRIVATE_KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIIEuwIBADANBgkqhkiG9w0BAQEFAASCBKUwggShAgEAAoIBAQDnbhU/fY6YEv7A\n8723iUJhONygQh6rk3RJ7z5354MJtdgr9hUKYnOYaAcHw6wNuXV1YMMQLELjpWRV\nHZPCS7c03pGiB8joye+mn7ZYHNOfectXO7u6zLzr4RruXESrGGY7UOKO+0g1hWL2\nMqCDvlTXeocgMsKZrgdv8IxY42KefxgGVzEvtaKAAortWc9TQfqGJMUr6AltVLKL\nKuGrKUYOi9HQNYeaTmNhzfb4KUdo2VAncfGyb9ktjSbf2HCyki0tgeS44yHchBDO\nKlHF7X/17iLjyOaKuQz9i0AUSn7MeaO5LJPlyhAUjHllL/Cw0RozZZonKnUNhzBq\npxphQidBAgMBAAECgf86pcr8q/TW1Pl6LEqHmGEaAi7m7dqX4GY31kkeWaz7aPm/\nKj1qxEhG9xXRAeU4FSeO91Z3YsAQsHkcmMI5GrbyzvRY+2AOnh39O7wZ2DRI1bSS\nBrEsRXYa0JDilr9QHH7LyVOgqE1EQukxOuMyf6lAceyMXFC0YUXBOFRYskbrow4e\n7O+1CsPTJCJfXlhS8ESD6eZ7KXDZ5p9ySkF83bbfh9JC/stLrhecaqdpPr1NwNNm\nBCG682bchziSydxFQlZeazD1CdfYVhdKVrazGjsYx87jfJC09QO/B0zg9Ao25/VD\nWjrBmCv5UAyNO+sfwO7aTdj7nxnEkMeWWw4zdwkCgYEA/NUTEAxa+ryvj0InWG9k\nXglcfu4HMhCEfJdoQG5PHT6BB8iC9MwQ+VreUBvS/rO+C3ZLz7Bh7tK6yXw2YIbd\nhIj2WYGcWfcL3VG65k/p0+417+m7hIn/ebcOuP+zIEOplpzsK7A0U9jKi0DvbWhv\nClBu92tsLPrfUVilTPmTnVkCgYEA6lRdD1mykJy6PDs3hmhrTrwwrzouGOoEGu6t\nm7O9Pw053hY7enmAckAec7+iJQAcPLHF1BZyBL68VhUq9M7+tu9++bOoPzsU0NQE\n3EPvOsgLcPP05ul0I32PlMOu35lNpNvjtDwy3/i8af2lv4bXO13VyJFx/Yjf6k4k\nwNmLFCkCgYAPQAbrU+N09kacnH/lDKsAJQ5oNZFHismC/lryb/Tjra54urZzb4+i\nisGYEWWTqWHQLS17dIcjsaBEoPJith/Ma7p4QaIdpxIXImPkmnNfLiIgu3dtEinP\nvKPtsraqPoqPJB32sKUnXY8yAROwBLmV5K4czGT0/ZjUvkUSNIeb2QKBgQCJSFGY\n26kElf15qgu2n9g2MYSoNAKrr/YlvS1SqfO2S85aMVY5Q5Of27a7g0rAOJdSa6gF\nv/yekQwPtqkK8XZCwH74VWu9V6SzT3NlhBtUqbwiOZqB6cWTwUzsD9SUxOC7M+Ps\nRNRdaQEha2u+kIXqDuhfb+6DZbwhLhTUMt8LOQKBgBVzJfHLvWARpmiMWSVx+52Z\n2kwtX2IjQNvyZADXvYEmgOsGaRwTvXhUB5LwmzpRYxxWghZudp/wS9qBg+jwJ2BG\nmKPjXqduwkr7ZhgdR0D6qPL3Ern1mHy/9syMyp9Iwl3OuqxjEUjfle+o5QQRczUs\nX6q1EvdjcteWF3Wx5yIN\n-----END PRIVATE KEY-----\n";
+
+fn text_reply(content_type: &'static str, body: impl Into<Vec<u8>>) -> Reply {
+    Reply::Stream {
+        content_type,
+        chunks: vec![body.into()],
+    }
+}
+
+#[test]
+fn bedrock_ecs_credentials_feed_sigv4_request() {
+    let (cred_address, cred_task) = serve(vec![json_reply(json!({
+        "AccessKeyId": "ECSKEY",
+        "SecretAccessKey": "ecssecret",
+        "Token": "ecstoken",
+        "Expiration": "2099-01-01T00:00:00Z"
+    }))]);
+    let (address, task) = serve(vec![json_reply(json!({
+        "output": {"message": {"role": "assistant", "content": [{"text": "ecs ok"}]}},
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 3, "outputTokens": 1}
+    }))]);
+    let state = tempdir().unwrap();
+    write_config(
+        state.path(),
+        &format!(
+            "model:\n  provider: bedrock\n  default: us.amazon.nova-pro-v1:0\n  base_url: http://{address}\n  region: eu-west-1\n"
+        ),
+    );
+    let output = hermes(state.path())
+        .env(
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+            format!("http://{cred_address}/creds"),
+        )
+        .env("AWS_CONTAINER_AUTHORIZATION_TOKEN", "ecs-auth-token")
+        .args(["chat", "-q", "Hi", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cred = cred_task.join().unwrap();
+    assert_eq!(cred.len(), 1);
+    assert_eq!(cred[0].path, "/creds");
+    assert_eq!(cred[0].header("authorization"), Some("ecs-auth-token"));
+    let seen = task.join().unwrap();
+    assert!(
+        seen[0]
+            .header("authorization")
+            .unwrap()
+            .contains("Credential=ECSKEY/")
+    );
+    assert_eq!(seen[0].header("x-amz-security-token"), Some("ecstoken"));
+    verify_sigv4(&seen[0], "ecssecret", "eu-west-1");
+    assert_eq!(committed(&output).as_deref(), Some("ecs ok"));
+}
+
+#[test]
+fn bedrock_imds_v2_chain_signs_with_role_credentials() {
+    let (cred_address, cred_task) = serve(vec![
+        text_reply("text/plain", "imds-token"),
+        text_reply("text/plain", "hermes-role\n"),
+        json_reply(json!({
+            "Code": "Success",
+            "AccessKeyId": "IMDSKEY",
+            "SecretAccessKey": "imdssecret",
+            "Token": "imdstoken",
+            "Expiration": "2099-01-01T00:00:00Z"
+        })),
+    ]);
+    let (address, task) = serve(vec![json_reply(json!({
+        "output": {"message": {"role": "assistant", "content": [{"text": "imds ok"}]}},
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 2, "outputTokens": 1}
+    }))]);
+    let state = tempdir().unwrap();
+    write_config(
+        state.path(),
+        &format!(
+            "model:\n  provider: bedrock\n  default: amazon.nova-lite-v1:0\n  base_url: http://{address}\n  region: ap-southeast-2\n"
+        ),
+    );
+    let output = hermes(state.path())
+        .env(
+            "AWS_EC2_METADATA_SERVICE_ENDPOINT",
+            format!("http://{cred_address}"),
+        )
+        .args(["chat", "-q", "Hi", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cred = cred_task.join().unwrap();
+    assert_eq!(cred.len(), 3);
+    assert_eq!(cred[0].method, "PUT");
+    assert_eq!(cred[0].path, "/latest/api/token");
+    assert_eq!(cred[1].path, "/latest/meta-data/iam/security-credentials/");
+    assert_eq!(
+        cred[1].header("x-aws-ec2-metadata-token"),
+        Some("imds-token")
+    );
+    assert_eq!(
+        cred[2].path,
+        "/latest/meta-data/iam/security-credentials/hermes-role"
+    );
+    let seen = task.join().unwrap();
+    assert!(
+        seen[0]
+            .header("authorization")
+            .unwrap()
+            .contains("Credential=IMDSKEY/")
+    );
+    assert_eq!(seen[0].header("x-amz-security-token"), Some("imdstoken"));
+    verify_sigv4(&seen[0], "imdssecret", "ap-southeast-2");
+    assert_eq!(committed(&output).as_deref(), Some("imds ok"));
+}
+
+#[test]
+fn bedrock_assume_role_sts_credentials_are_cached_and_signed() {
+    let (sts_address, sts_task) = serve(vec![text_reply(
+        "text/xml",
+        "<AssumeRoleResponse><AssumeRoleResult><Credentials><AccessKeyId>ROLEKEY</AccessKeyId><SecretAccessKey>rolesecret</SecretAccessKey><SessionToken>roletoken</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleResult></AssumeRoleResponse>",
+    )]);
+    let (address, task) = serve(vec![json_reply(json!({
+        "output": {"message": {"role": "assistant", "content": [{"text": "role ok"}]}},
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 2, "outputTokens": 1}
+    }))]);
+    let state = tempdir().unwrap();
+    let credentials = state.path().join("aws-credentials");
+    std::fs::write(
+        &credentials,
+        "[base]\naws_access_key_id = BASEKEY\naws_secret_access_key = basesecret\n\n[work]\nrole_arn = arn:aws:iam::123456789012:role/demo\nsource_profile = base\nrole_session_name = hermes-cli-test\n",
+    )
+    .unwrap();
+    write_config(
+        state.path(),
+        &format!(
+            "model:\n  provider: bedrock\n  default: amazon.nova-lite-v1:0\n  base_url: http://{address}\n  credentials: {}\n  profile: work\n  region: us-east-1\n",
+            credentials.display()
+        ),
+    );
+    // The credential is resolved once at route construction and reused from cache by the
+    // request; a second STS call would exhaust the scripted STS server.
+    let output = hermes(state.path())
+        .env("AWS_ENDPOINT_URL_STS", format!("http://{sts_address}/sts"))
+        .args(["chat", "-q", "Hi", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let sts = sts_task.join().unwrap();
+    assert_eq!(sts.len(), 1);
+    assert_eq!(sts[0].method, "POST");
+    assert_eq!(sts[0].path, "/sts");
+    assert!(
+        sts[0]
+            .header("authorization")
+            .unwrap()
+            .starts_with("AWS4-HMAC-SHA256 Credential=BASEKEY/")
+    );
+    let body = String::from_utf8(sts[0].body.clone()).unwrap();
+    assert!(body.contains("Action=AssumeRole"));
+    assert!(body.contains("RoleArn=arn%3Aaws%3Aiam%3A%3A123456789012%3Arole%2Fdemo"));
+    let seen = task.join().unwrap();
+    assert!(
+        seen[0]
+            .header("authorization")
+            .unwrap()
+            .contains("Credential=ROLEKEY/")
+    );
+    assert_eq!(seen[0].header("x-amz-security-token"), Some("roletoken"));
+    verify_sigv4(&seen[0], "rolesecret", "us-east-1");
+    assert_eq!(committed(&output).as_deref(), Some("role ok"));
+}
+
+#[test]
+fn vertex_service_account_jwt_exchange_uses_loopback_token_endpoint() {
+    let (token_address, token_task) = serve(vec![json_reply(json!({
+        "access_token": "vertex-sa-jwt",
+        "expires_in": 3600
+    }))]);
+    let (address, task) = serve(vec![json_reply(json!({
+        "candidates": [{
+            "content": {"role": "model", "parts": [{"text": "vertex sa ok"}]},
+            "finishReason": "STOP"
+        }],
+        "usageMetadata": {"promptTokenCount": 4, "candidatesTokenCount": 2}
+    }))]);
+    let state = tempdir().unwrap();
+    let sa = state.path().join("sa.json");
+    std::fs::write(
+        &sa,
+        json!({
+            "type": "service_account",
+            "client_email": "hermes@proj.iam.gserviceaccount.com",
+            "private_key": GOOGLE_TEST_PRIVATE_KEY,
+            "private_key_id": "kid-1",
+            "token_uri": format!("http://{token_address}/token"),
+            "project_id": "proj"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    write_config(
+        state.path(),
+        &format!(
+            "model:\n  provider: vertex\n  default: google/gemini-4-neon\n  base_url: http://{address}/v1beta1/projects/p/locations/global\n"
+        ),
+    );
+    let output = hermes(state.path())
+        .env("VERTEX_CREDENTIALS_PATH", sa.to_str().unwrap())
+        .args(["chat", "-q", "Hi", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let token_seen = token_task.join().unwrap();
+    assert_eq!(token_seen.len(), 1);
+    assert_eq!(token_seen[0].method, "POST");
+    assert_eq!(token_seen[0].path, "/token");
+    let body = String::from_utf8(token_seen[0].body.clone()).unwrap();
+    assert!(body.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer"));
+    assert!(body.contains("assertion="));
+    let seen = task.join().unwrap();
+    assert_eq!(
+        seen[0].path,
+        "/v1beta1/projects/p/locations/global/publishers/google/models/gemini-4-neon:generateContent"
+    );
+    assert_eq!(
+        seen[0].header("authorization"),
+        Some("Bearer vertex-sa-jwt")
+    );
+    assert!(seen[0].header("x-goog-api-key").is_none());
+    assert_eq!(committed(&output).as_deref(), Some("vertex sa ok"));
+}
+
+#[test]
+fn vertex_metadata_token_fallback_uses_gce_metadata_host() {
+    let (metadata_address, metadata_task) = serve(vec![json_reply(json!({
+        "access_token": "metadata-jwt",
+        "expires_in": 3600
+    }))]);
+    let (address, task) = serve(vec![json_reply(json!({
+        "candidates": [{
+            "content": {"role": "model", "parts": [{"text": "metadata ok"}]},
+            "finishReason": "STOP"
+        }],
+        "usageMetadata": {"promptTokenCount": 2, "candidatesTokenCount": 2}
+    }))]);
+    let state = tempdir().unwrap();
+    write_config(
+        state.path(),
+        &format!(
+            "model:\n  provider: vertex\n  default: google/gemini-4-neon\n  base_url: http://{address}/v1beta1/projects/p/locations/global\n"
+        ),
+    );
+    let output = hermes(state.path())
+        .env("GCE_METADATA_HOST", metadata_address.to_string())
+        .args(["chat", "-q", "Hi", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata_seen = metadata_task.join().unwrap();
+    assert_eq!(metadata_seen.len(), 1);
+    assert_eq!(
+        metadata_seen[0].path,
+        "/computeMetadata/v1/instance/service-accounts/default/token"
+    );
+    assert_eq!(metadata_seen[0].header("metadata-flavor"), Some("Google"));
+    let seen = task.join().unwrap();
+    assert_eq!(seen[0].header("authorization"), Some("Bearer metadata-jwt"));
+    assert_eq!(committed(&output).as_deref(), Some("metadata ok"));
+}
+
+#[test]
+fn azure_client_secret_chain_mints_bearer_for_foundry_request() {
+    let (authority_address, authority_task) = serve(vec![json_reply(json!({
+        "access_token": "azure-chain-jwt",
+        "expires_in": 3600
+    }))]);
+    let (address, task) = serve(vec![json_reply(json!({
+        "status": "completed",
+        "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "azure chain ok"}]}]
+    }))]);
+    let state = tempdir().unwrap();
+    write_config(
+        state.path(),
+        &format!(
+            "model:\n  provider: azure-foundry\n  default: gpt-5.4\n  base_url: http://{address}/openai/v1\n  api_version: 2025-04-01-preview\n  auth_mode: entra_id\n"
+        ),
+    );
+    let output = hermes(state.path())
+        .env("AZURE_TENANT_ID", "tenant-1")
+        .env("AZURE_CLIENT_ID", "client-1")
+        .env("AZURE_CLIENT_SECRET", "client-secret-value")
+        .env(
+            "AZURE_AUTHORITY_HOST",
+            format!("http://{authority_address}"),
+        )
+        .args(["chat", "-q", "Hi", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let authority = authority_task.join().unwrap();
+    assert_eq!(authority.len(), 1);
+    assert_eq!(authority[0].method, "POST");
+    assert_eq!(authority[0].path, "/tenant-1/oauth2/v2.0/token");
+    let body = String::from_utf8(authority[0].body.clone()).unwrap();
+    assert!(body.contains("grant_type=client_credentials"));
+    assert!(body.contains("scope=https%3A%2F%2Fai.azure.com%2F.default"));
+    let seen = task.join().unwrap();
+    assert_eq!(
+        seen[0].path,
+        "/openai/v1/responses?api-version=2025-04-01-preview"
+    );
+    assert_eq!(
+        seen[0].header("authorization"),
+        Some("Bearer azure-chain-jwt")
+    );
+    assert!(seen[0].header("api-key").is_none());
+    assert_eq!(committed(&output).as_deref(), Some("azure chain ok"));
+}

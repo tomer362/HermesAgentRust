@@ -169,6 +169,13 @@ def emit(path, obj):
             ty, df = leaf(full, v); keys.append(full)
         fields.append((name, ty, df))
     have = {n for n, _, _ in fields}
+    if path.startswith('auxiliary.') and 'provider' in obj:
+        for n in ('region', 'deployment', 'deployment_name', 'api_version', 'azure_api_version',
+                  'auth_mode', 'credentials', 'credentials_path', 'credentials_file',
+                  'profile', 'aws_profile', 'project_id', 'entra_scope'):
+            if n not in have:
+                fields.append((n, 'Option<String>', 'None'))
+                keys.append(f'{path}.{n}')
     for n, ty, df in EXTRA.get(path, []):
         if n in have: continue
         fields.append((n, ty, df)); keys.append(f'{path}.{n}' if path else n)
@@ -176,7 +183,7 @@ def emit(path, obj):
     out.append(f'section! {{\n    {camel(path)} {{\n{body}    }}\n}}\n')
 
 emit('', d)
-keys += ['model.'+m for m in 'default provider base_url api_key context_length default_headers extra_headers ollama_num_ctx session_affinity_header streaming max_tokens persist_switch_by_default providers entra'.split()]
+keys += ['model.'+m for m in 'default provider base_url api_key context_length default_headers extra_headers ollama_num_ctx session_affinity_header streaming max_tokens persist_switch_by_default providers entra region deployment deployment_name api_version azure_api_version auth_mode credentials credentials_path credentials_file profile aws_profile key_env api_key_env project_id entra_scope'.split()]
 # the root struct must be emitted last in the file but is referenced first; order is irrelevant in Rust.
 hdr = ('//! GENERATED from upstream `DEFAULT_CONFIG` (hermes_cli/config_defaults.py) plus the\n'
        '//! example-file-only keys; see `docs` in `schema.rs`. Do not edit by hand.\n\n'

@@ -277,7 +277,7 @@ fn get(root: &Path, key: Option<String>, as_json: bool, raw: bool) -> Result<()>
     let key = key.ok_or_else(usage_get)?;
     let env = ProfileEnv::load(root);
     let raw_config = read_config(root)?;
-    let merged = doc::merged_config(&raw_config)?;
+    let merged = doc::merged_config_for_profile(root, &raw_config)?;
     let redact = !raw && redaction_enabled(&merged);
     let value = if is_env_setting_key(&key) {
         let env_name = key.to_ascii_uppercase();
@@ -762,7 +762,7 @@ pub(crate) fn env_file_value(root: &Path, key: &str) -> Option<String> {
 
 fn show(root: &Path) -> Result<()> {
     let raw = read_config(root)?;
-    let merged = doc::merged_config(&raw)?;
+    let merged = doc::merged_config_for_profile(root, &raw)?;
     let value = |key: &str| doc::get_path(&merged, key).ok().flatten();
     let text = |key: &str| {
         value(key)
@@ -811,6 +811,15 @@ fn show(root: &Path) -> Result<()> {
         .ok()
         .unwrap_or_else(|| root.to_path_buf());
     println!("  Install:      {}", install.display());
+    match hermes_config::vault::VaultStore::new(root).status() {
+        Ok(status) if !status.initialized => println!("  Vault:        not initialized"),
+        Ok(status) if status.locked => println!("  Vault:        locked"),
+        Ok(status) => println!(
+            "  Vault:        initialized ({} item(s))",
+            status.item_count.unwrap_or(0)
+        ),
+        Err(_) => println!("  Vault:        unreadable"),
+    }
 
     println!();
     println!("\u{25c6} API Keys");
@@ -1132,6 +1141,40 @@ fn check(root: &Path) -> Result<()> {
     let mut diagnostics = platform_toolset_warnings(&user);
     diagnostics.extend(voice_diagnostics(&user));
     diagnostics.extend(disabled_platform_plugin_diagnostics(root, &user, &env));
+    let vault_status = hermes_config::vault::VaultStore::new(root).status();
+    for (path, reference, error) in secret_refs::check_vault_references(Some(root), &user) {
+        diagnostics.push(format!(
+            "secret reference at {} ({reference}) cannot be resolved: {error}",
+            if path.is_empty() {
+                "(root)"
+            } else {
+                path.as_str()
+            }
+        ));
+    }
+    match vault_status {
+        Ok(status) if status.initialized => {
+            if status.locked {
+                diagnostics.push(
+                    "profile vault is locked; run `hermes vault unlock` before resolving vault secrets"
+                        .to_owned(),
+                );
+            }
+            if let Some(error) = &status.error {
+                diagnostics.push(format!("profile vault is unhealthy: {error}"));
+            }
+            if let Some(mode) = status.key_mode
+                && mode != 0o600
+            {
+                diagnostics.push(format!(
+                    "vault.key permissions are {:04o}, expected 0600; run `hermes vault init` or `hermes doctor --fix`",
+                    mode
+                ));
+            }
+        }
+        Ok(_) => {}
+        Err(error) => diagnostics.push(format!("profile vault status failed: {error}")),
+    }
     if !diagnostics.is_empty() {
         println!();
         println!("  Saved configuration:");

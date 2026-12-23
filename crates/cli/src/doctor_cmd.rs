@@ -178,6 +178,9 @@ pub async fn run(root: &Path, fix: bool, live: bool, ack: Option<&str>) -> Resul
     let config_path = root.join("config.yaml");
     let config_missing = !config_path.is_file();
     let source = read_config(root).unwrap_or_default();
+    // Snapshot vault status before resolving config references, so loose key permissions are
+    // reported/fixed even though reading the key repairs it to 0600 as a precaution.
+    let vault_status = hermes_config::vault::VaultStore::new(root).status();
 
     println!();
     println!("◆ Security Advisories");
@@ -201,7 +204,7 @@ pub async fn run(root: &Path, fix: bool, live: bool, ack: Option<&str>) -> Resul
             );
         }
     }
-    match doc::merged_config(&source) {
+    match doc::merged_config_for_profile(root, &source) {
         Ok(_) => {
             findings.ok("config.yaml parses");
             if let Ok(raw) = doc::parse_document(&source) {
@@ -264,6 +267,73 @@ pub async fn run(root: &Path, fix: bool, live: bool, ack: Option<&str>) -> Resul
                     "{path}: {model:?} \u{2192} use {replacement:?} (xAI retires it on May 15, 2026; migration guide: https://docs.x.ai/developers/migration/may-15-retirement)"
                 ),
             );
+        }
+    }
+
+    println!();
+    println!("◆ Secrets & Vault");
+    {
+        let store = hermes_config::vault::VaultStore::new(root);
+        match vault_status {
+            Ok(status) if !status.initialized => findings.info("no profile vault initialized"),
+            Ok(status) => {
+                if status.locked {
+                    findings.warn("profile vault is locked");
+                } else if let Some(error) = &status.error {
+                    findings.fail(
+                        "profile vault is unhealthy",
+                        &format!(
+                            "profile vault: {error}; restore the key or reinitialize the vault"
+                        ),
+                    );
+                } else {
+                    findings.ok(&format!(
+                        "profile vault readable ({} item(s))",
+                        status.item_count.unwrap_or(0)
+                    ));
+                }
+                if let Some(mode) = status.key_mode
+                    && mode != 0o600
+                {
+                    if fix {
+                        if store.harden_permissions().is_ok() {
+                            findings.repaired(&format!(
+                                "Repaired vault.key permissions ({:04o} -> 0600)",
+                                mode
+                            ));
+                        } else {
+                            findings.warn("Could not repair vault.key permissions");
+                        }
+                    } else {
+                        findings.fail(
+                            "vault.key permissions are too broad",
+                            &format!(
+                                "vault.key mode is {:04o}; run `hermes doctor --fix` to set 0600",
+                                mode
+                            ),
+                        );
+                    }
+                }
+            }
+            Err(error) => findings.fail(
+                "profile vault status failed",
+                &format!("profile vault: {error}"),
+            ),
+        }
+        let user_value = doc::parse_document(&source).unwrap_or_else(|_| serde_json::json!({}));
+        let refs = hermes_config::secret_refs::check_vault_references(Some(root), &user_value);
+        if refs.is_empty() {
+            findings.ok("No unresolved vault secret references");
+        } else {
+            for (path, reference, error) in refs {
+                findings.fail(
+                    "unresolved vault secret reference",
+                    &format!(
+                        "{} ({reference}): {error}; run `hermes vault set` or `hermes vault unlock`",
+                        if path.is_empty() { "(root)" } else { path.as_str() }
+                    ),
+                );
+            }
         }
     }
 

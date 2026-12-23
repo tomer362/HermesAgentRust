@@ -82,7 +82,19 @@ fn messaging_platforms_for_profile(
             continue;
         };
         let config = settings.platform(&name);
-        if !platform_enabled(config, &entry.required_env, env) {
+        let enabled = if PlatformId::new(&name) == PlatformId::new("webhook")
+            && config.is_none_or(|block| !block.enabled_explicit)
+        {
+            env("WEBHOOK_ENABLED").is_some_and(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+        } else {
+            platform_enabled(config, &entry.required_env, env)
+        };
+        if !enabled {
             continue;
         }
         let mut config = config.cloned().unwrap_or_default();
@@ -178,6 +190,7 @@ async fn run_serving(profile_name: Option<&str>, profile_root: PathBuf) -> Resul
         env,
     );
     for (platform, authz) in platforms {
+        platform.attach_messenger(messenger.clone());
         messenger.register(Arc::clone(&platform));
         router.add_platform(platform, authz);
     }

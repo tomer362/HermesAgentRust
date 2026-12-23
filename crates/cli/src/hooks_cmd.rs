@@ -1254,44 +1254,101 @@ pub async fn test(
     if let Some(tool) = for_tool {
         specs.retain(|hook| !is_tool_event(&hook.event) || matcher_matches(hook, Some(tool)));
     }
+    let profile_env = hermes_config::credentials::ProfileEnv::load(root);
+    let env = |name: &str| profile_env.resolve(name, |key| std::env::var(key).ok());
+    let outbound_targets = hermes_gateway::webhook::iter_configured_targets(&config, &env)
+        .into_iter()
+        .filter(|target| target.events.iter().any(|name| name == event))
+        .collect::<Vec<_>>();
     if specs.is_empty() {
         println!("No shell hooks configured for event: {event}");
         if let Some(tool) = for_tool {
             println!("(with matcher filter --for-tool={tool})");
         }
-        return Ok(());
+        if outbound_targets.is_empty() {
+            return Ok(());
+        }
     }
-    let payload = wire_payload(event, &kwargs, root);
-    println!("Firing {} hook(s) for event '{event}':\n", specs.len());
-    for hook in specs {
-        println!("  \u{2192} {}", hook.command);
-        let result = run_once(&hook, &payload).await;
-        if let Some(error) = &result.error {
-            println!("      \u{2717} error: {error}");
-        } else if result.timed_out {
-            println!(
-                "      \u{2717} timed out after {}s",
-                py_seconds(result.elapsed)
-            );
-        } else {
-            println!(
-                "      exit={}  elapsed={}s",
-                result
-                    .returncode
-                    .map_or("None".to_owned(), |code| code.to_string()),
-                py_seconds(result.elapsed)
-            );
-            for (stream, text) in [("stdout", &result.stdout), ("stderr", &result.stderr)] {
-                let text = text.trim();
-                if !text.is_empty() {
-                    println!("      {stream}: {}", truncate(text, 400));
+    if !specs.is_empty() {
+        let payload = wire_payload(event, &kwargs, root);
+        println!("Firing {} hook(s) for event '{event}':\n", specs.len());
+        for hook in specs {
+            println!("  \u{2192} {}", hook.command);
+            let result = run_once(&hook, &payload).await;
+            if let Some(error) = &result.error {
+                println!("      \u{2717} error: {error}");
+            } else if result.timed_out {
+                println!(
+                    "      \u{2717} timed out after {}s",
+                    py_seconds(result.elapsed)
+                );
+            } else {
+                println!(
+                    "      exit={}  elapsed={}s",
+                    result
+                        .returncode
+                        .map_or("None".to_owned(), |code| code.to_string()),
+                    py_seconds(result.elapsed)
+                );
+                for (stream, text) in [("stdout", &result.stdout), ("stderr", &result.stderr)] {
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        println!("      {stream}: {}", truncate(text, 400));
+                    }
                 }
             }
+            match &result.parsed {
+                Some(parsed) => println!("      parsed (Hermes wire shape): {parsed}"),
+                None => {
+                    println!(
+                        "      parsed: <none \u{2014} hook contributed nothing to the dispatcher>"
+                    )
+                }
+            }
+            println!();
         }
-        match &result.parsed {
-            Some(parsed) => println!("      parsed (Hermes wire shape): {parsed}"),
-            None => {
-                println!("      parsed: <none \u{2014} hook contributed nothing to the dispatcher>")
+    }
+    if !outbound_targets.is_empty() {
+        let profile = root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|_| {
+                root.parent()
+                    .and_then(|parent| parent.file_name())
+                    .and_then(|name| name.to_str())
+                    == Some("profiles")
+            })
+            .unwrap_or("default")
+            .to_owned();
+        let safe_mode = hermes_gateway::webhook::safe_mode_enabled(&env);
+        let dispatcher = hermes_gateway::webhook::OutboundWebhookDispatcher::new(
+            outbound_targets.clone(),
+            profile,
+            safe_mode,
+        );
+        println!(
+            "Firing outbound webhook(s) for event '{event}':\n  targets: {}",
+            outbound_targets.len()
+        );
+        let map = kwargs.as_object().cloned().unwrap_or_default();
+        let outcomes = dispatcher.dispatch_now(event, &map).await;
+        if outcomes.is_empty() {
+            println!("  (no outbound webhook matched this event/matcher)");
+        }
+        for outcome in outcomes {
+            if outcome.success {
+                println!(
+                    "  \u{2713} {} ({}) HTTP {:?}",
+                    outcome.label, outcome.event, outcome.status
+                );
+            } else {
+                println!(
+                    "  \u{2717} {} ({}) failed after {} attempt(s): {}",
+                    outcome.label,
+                    outcome.event,
+                    outcome.attempts,
+                    outcome.error.as_deref().unwrap_or("delivery failed")
+                );
             }
         }
         println!();

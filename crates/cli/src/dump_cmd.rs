@@ -465,7 +465,7 @@ pub fn run(root: &Path, show_keys: bool) -> Result<()> {
 pub(crate) fn report(root: &Path, show_keys: bool) -> Result<String> {
     let raw = read_config(root)?;
     let user = doc::parse_document(&raw)?;
-    let merged = doc::merged_config(&raw)?;
+    let merged = doc::merged_config_for_profile(root, &raw)?;
     let env = ProfileEnv::load(root);
     let profile = profile_name(root);
     let model = doc::get_path(&merged, "model.default")?
@@ -609,7 +609,9 @@ pub(crate) fn report(root: &Path, show_keys: bool) -> Result<String> {
         }
     }
     lines.push("--- end dump ---".to_owned());
-    Ok(lines.join("\n"))
+    Ok(hermes_config::vault::redact_registered_values(
+        &lines.join("\n"),
+    ))
 }
 
 fn mcp_server_count(config: &Value) -> Result<usize> {

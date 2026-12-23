@@ -165,7 +165,7 @@ fn active_profile_name(root: &Path) -> String {
 /// `hermes fallback list`: the primary model and the chain (upstream `cmd_fallback_list`).
 pub fn list(root: &Path) -> Result<()> {
     let source = read_config(root)?;
-    let config = doc::merged_config(&source).context("parse profile config")?;
+    let config = doc::merged_config_for_profile(root, &source).context("parse profile config")?;
     let entries = entries(&config);
     if entries.is_empty() {
         println!("\n  No fallback providers configured.\n");
@@ -232,8 +232,8 @@ fn route_identity(provider: &str, model: &str, base_url: Option<&str>) -> (Strin
 /// `hermes fallback add`: launch the model picker and append its selection to the chain.
 pub async fn add(root: &Path, refresh: bool) -> Result<()> {
     let source = read_config(root)?;
-    let config = doc::merged_config(&source).context("parse profile config")?;
-    let model_config = ModelConfig::parse(&source).unwrap_or_default();
+    let config = doc::merged_config_for_profile(root, &source).context("parse profile config")?;
+    let model_config = ModelConfig::parse_for_profile(root, &source).unwrap_or_default();
     let current_model = doc::get_path(&config, "model.default")
         .ok()
         .flatten()
@@ -353,9 +353,9 @@ fn describe_primary(config: &Value) -> Option<String> {
 /// `hermes fallback check`: static readiness of every entry; false when any entry is not ready.
 pub async fn run(root: &Path, json: bool, live: bool) -> Result<bool> {
     let source = read_config(root)?;
-    let config = doc::merged_config(&source).context("parse profile config")?;
+    let config = doc::merged_config_for_profile(root, &source).context("parse profile config")?;
     let env = ProfileEnv::load(root);
-    let model_config = ModelConfig::parse(&source).unwrap_or_default();
+    let model_config = ModelConfig::parse_for_profile(root, &source).unwrap_or_default();
     let mut results = Vec::new();
     let mut probes: Vec<(usize, String, String, String, String)> = Vec::new();
     let mut ok = true;
@@ -615,7 +615,7 @@ fn write_chain(root: &Path, source: &str, remaining: &[Value]) -> Result<()> {
 /// Remove all fallback entries after confirmation (upstream `cmd_fallback_clear`).
 pub fn clear(root: &Path, yes: bool) -> Result<()> {
     let source = read_config(root)?;
-    let config = doc::merged_config(&source).context("parse profile config")?;
+    let config = doc::merged_config_for_profile(root, &source).context("parse profile config")?;
     let chain = entries(&config);
     if chain.is_empty() {
         println!("\n  No fallback providers configured \u{2014} nothing to clear.\n");
@@ -655,7 +655,7 @@ pub fn remove(root: &Path) -> Result<()> {
     use std::io::Write;
 
     let source = read_config(root)?;
-    let config = doc::merged_config(&source).context("parse profile config")?;
+    let config = doc::merged_config_for_profile(root, &source).context("parse profile config")?;
     let mut chain = chain(&config);
     if chain.is_empty() {
         println!("  No fallback providers configured \u{2014} nothing to remove.");

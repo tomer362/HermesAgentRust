@@ -101,7 +101,7 @@ pub fn limits_from_config(config: &DelegationConfig) -> DelegationLimits {
 fn load_config(profile: &Path) -> DelegationConfig {
     read_config(profile)
         .ok()
-        .and_then(|source| DelegationConfig::parse(&source).ok())
+        .and_then(|source| DelegationConfig::parse_for_profile(profile, &source).ok())
         .unwrap_or_default()
 }
 
@@ -199,7 +199,7 @@ impl SubagentHost for DelegationHost {
         let child_session_id = SessionId::new_interactive();
         let model_config = read_config(&self.profile)
             .ok()
-            .and_then(|source| ModelConfig::parse(&source).ok())
+            .and_then(|source| ModelConfig::parse_for_profile(&self.profile, &source).ok())
             .unwrap_or_default();
         let definitions = child_tools
             .definitions()

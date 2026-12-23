@@ -158,6 +158,16 @@ pub fn merged_config(raw: &str) -> Result<Value> {
     Ok(expanded)
 }
 
+/// Like [`merged_config`], then resolve profile vault secret references (`${vault:NAME}` /
+/// `${secret:NAME}`) fail-closed. Used by runtime and diagnostic readers; editing paths still
+/// use [`merged_config`] so templates survive a save.
+pub fn merged_config_for_profile(root: &std::path::Path, raw: &str) -> Result<Value> {
+    let mut expanded = merged_config(raw)?;
+    crate::secret_refs::resolve_value_for_profile(Some(root), &mut expanded)
+        .map_err(anyhow::Error::new)?;
+    Ok(expanded)
+}
+
 fn is_truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,

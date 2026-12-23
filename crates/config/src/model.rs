@@ -44,6 +44,43 @@ pub struct AuxiliaryRoute {
     /// Name of the environment variable that holds the key (`key_env` / `api_key_env`).
     pub key_env: Option<String>,
     pub api_mode: Option<String>,
+    /// Native cloud overrides from `auxiliary.<task>.*` (fall back to the main `NativeConfig`).
+    pub region: Option<String>,
+    pub deployment: Option<String>,
+    pub api_version: Option<String>,
+    pub auth_mode: Option<String>,
+    pub credentials: Option<String>,
+    pub profile: Option<String>,
+    pub project_id: Option<String>,
+    pub entra_scope: Option<String>,
+}
+
+impl AuxiliaryRoute {
+    /// Merge this task's native overrides over the profile's main [`NativeConfig`].
+    pub fn merged_native(&self, base: &NativeConfig) -> NativeConfig {
+        let pick =
+            |over: &Option<String>, main: &Option<String>| over.clone().or_else(|| main.clone());
+        NativeConfig {
+            region: pick(&self.region, &base.region),
+            deployment: pick(&self.deployment, &base.deployment),
+            api_version: pick(&self.api_version, &base.api_version),
+            auth_mode: self
+                .auth_mode
+                .as_ref()
+                .map(|value| value.to_ascii_lowercase())
+                .or_else(|| base.auth_mode.clone()),
+            credentials: pick(&self.credentials, &base.credentials),
+            profile: pick(&self.profile, &base.profile),
+            api_key: base.api_key.clone(),
+            key_env: base.key_env.clone(),
+            project_id: pick(&self.project_id, &base.project_id),
+            entra_scope: pick(&self.entra_scope, &base.entra_scope),
+            guardrail_identifier: base.guardrail_identifier.clone(),
+            guardrail_version: base.guardrail_version.clone(),
+            guardrail_stream_processing_mode: base.guardrail_stream_processing_mode.clone(),
+            guardrail_trace: base.guardrail_trace.clone(),
+        }
+    }
 }
 
 /// `prompt_caching.cache_ttl` (`agent_init._init_prompt_cache_config`).
@@ -128,6 +165,8 @@ pub struct NativeConfig {
     pub key_env: Option<String>,
     /// `vertex.project_id` / `model.project_id`.
     pub project_id: Option<String>,
+    /// `model.entra.scope` / `model.entra_scope` (Azure Entra token scope).
+    pub entra_scope: Option<String>,
     /// `bedrock.guardrail.*`.
     pub guardrail_identifier: Option<String>,
     pub guardrail_version: Option<String>,
@@ -146,6 +185,7 @@ fn parse_native_config(root: &Yaml<'_>) -> NativeConfig {
     let bedrock = field(root, "bedrock");
     let guardrail = bedrock.and_then(|section| field(section, "guardrail"));
     let vertex = field(root, "vertex");
+    let entra = model.and_then(|m| field(m, "entra"));
     let first = |candidates: &[Option<String>]| candidates.iter().flatten().next().cloned();
     let region = first(&[
         model.and_then(|m| field(m, "region")).and_then(text),
@@ -192,6 +232,10 @@ fn parse_native_config(root: &Yaml<'_>) -> NativeConfig {
         project_id: first(&[
             model.and_then(|m| field(m, "project_id")).and_then(text),
             vertex.and_then(|v| field(v, "project_id")).and_then(text),
+        ]),
+        entra_scope: first(&[
+            model.and_then(|m| field(m, "entra_scope")).and_then(text),
+            entra.and_then(|e| field(e, "scope")).and_then(text),
         ]),
         guardrail_identifier: guardrail
             .and_then(|g| field(g, "guardrail_identifier"))
@@ -260,6 +304,22 @@ pub(crate) fn parse_task_route(root: &Yaml<'_>, task: &str) -> Option<AuxiliaryR
         api_key,
         key_env: setting("key_env").or_else(|| setting("api_key_env")),
         api_mode: setting("api_mode"),
+        region: setting("region"),
+        deployment: setting("deployment").or_else(|| setting("deployment_name")),
+        api_version: setting("api_version").or_else(|| setting("azure_api_version")),
+        auth_mode: setting("auth_mode").map(|value| value.to_ascii_lowercase()),
+        credentials: setting("credentials")
+            .or_else(|| setting("credentials_path"))
+            .or_else(|| setting("credentials_file")),
+        profile: setting("profile").or_else(|| setting("aws_profile")),
+        project_id: setting("project_id"),
+        entra_scope: setting("entra_scope").or_else(|| {
+            field(route, "entra")
+                .and_then(|entra| field(entra, "scope"))
+                .and_then(text)
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        }),
     })
 }
 
@@ -388,6 +448,84 @@ impl ModelConfig {
     /// `hermes_constants.resolve_reasoning_config` from the pinned Python tree.
     pub fn reasoning_for_model(&self, model: &str) -> Option<ReasoningConfig> {
         resolve_model_override(model, &self.reasoning_overrides).or_else(|| self.reasoning.clone())
+    }
+
+    /// Parse `config.yaml` and resolve secret references in every model/provider field
+    /// (`${VAR}`, `${env:VAR}`, `${vault:NAME}`, `${secret:NAME}`), failing closed on vault
+    /// errors.
+    pub fn parse_for_profile(root: &std::path::Path, source: &str) -> io::Result<Self> {
+        let mut config = Self::parse(source)?;
+        config
+            .resolve_secret_refs_for_profile(root)
+            .map_err(io::Error::other)?;
+        Ok(config)
+    }
+
+    /// Resolve secret references in model/provider fields in place.
+    pub fn resolve_secret_refs_for_profile(
+        &mut self,
+        root: &std::path::Path,
+    ) -> Result<(), String> {
+        let resolver = crate::secret_refs::SecretResolver::for_profile(root);
+        let resolve_opt = |slot: &mut Option<String>| -> Result<(), String> {
+            resolver
+                .resolve_optional(slot)
+                .map_err(|error| error.to_string())
+        };
+        resolve_opt(&mut self.model)?;
+        resolve_opt(&mut self.base_url)?;
+        resolve_opt(&mut self.provider)?;
+        resolve_opt(&mut self.api_mode)?;
+        resolve_opt(&mut self.timezone)?;
+        for (_, value) in &mut self.default_headers {
+            *value = resolver
+                .resolve_text(value)
+                .map_err(|error| error.to_string())?;
+        }
+        for entry in &mut self.custom_providers.entries {
+            entry.base_url = resolver
+                .resolve_text(&entry.base_url)
+                .map_err(|error| error.to_string())?;
+            resolve_opt(&mut entry.api_key)?;
+            resolve_opt(&mut entry.key_env)?;
+            resolve_opt(&mut entry.api_mode)?;
+            resolve_opt(&mut entry.model)?;
+            resolve_opt(&mut entry.key_cmd)?;
+            resolve_opt(&mut entry.session_affinity_header)?;
+            resolve_opt(&mut entry.ssl_ca_cert)?;
+            for (_, value) in &mut entry.extra_headers {
+                *value = resolver
+                    .resolve_text(value)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        for slot in [
+            &mut self.native.region,
+            &mut self.native.deployment,
+            &mut self.native.api_version,
+            &mut self.native.auth_mode,
+            &mut self.native.credentials,
+            &mut self.native.profile,
+            &mut self.native.api_key,
+            &mut self.native.key_env,
+            &mut self.native.project_id,
+            &mut self.native.guardrail_identifier,
+            &mut self.native.guardrail_version,
+            &mut self.native.guardrail_stream_processing_mode,
+            &mut self.native.guardrail_trace,
+        ] {
+            resolve_opt(slot)?;
+        }
+        if let Some(route) = self.compression.auxiliary.as_mut() {
+            resolve_opt(&mut route.provider)?;
+            resolve_opt(&mut route.model)?;
+            resolve_opt(&mut route.base_url)?;
+            resolve_opt(&mut route.api_key)?;
+            resolve_opt(&mut route.key_env)?;
+            resolve_opt(&mut route.api_mode)?;
+        }
+        resolve_opt(&mut self.compression.summary_model)?;
+        Ok(())
     }
 }
 
@@ -1015,6 +1153,47 @@ mod header_tests {
         .unwrap();
         assert_eq!(vertex_only.native.region.as_deref(), Some("global"));
         assert_eq!(vertex_only.native.project_id.as_deref(), Some("p"));
+
+        let azure = ModelConfig::parse(
+            "model:\n  provider: azure-foundry\n  auth_mode: entra_id\n  entra:\n    scope: https://custom.example/.default\n",
+        )
+        .unwrap();
+        assert_eq!(
+            azure.native.entra_scope.as_deref(),
+            Some("https://custom.example/.default")
+        );
+    }
+
+    #[test]
+    fn auxiliary_routes_parse_native_overrides_and_merge_over_main_config() {
+        let config = ModelConfig::parse(
+            "model:\n  provider: bedrock\n  region: us-east-1\n  profile: main\nbedrock:\n  region: eu-west-1\nauxiliary:\n  compression:\n    provider: bedrock\n    model: cheap\n    region: ap-southeast-2\n    profile: aux\n    credentials: /tmp/aux-creds\n    deployment: deploy\n    api_version: 2025-04-01-preview\n    auth_mode: Entra_ID\n    project_id: proj\n    entra:\n      scope: https://custom.example/.default\n",
+        )
+        .unwrap();
+        let route = config.compression.auxiliary.as_ref().expect("route");
+        let merged = route.merged_native(&config.native);
+        assert_eq!(merged.region.as_deref(), Some("ap-southeast-2"));
+        assert_eq!(merged.profile.as_deref(), Some("aux"));
+        assert_eq!(merged.credentials.as_deref(), Some("/tmp/aux-creds"));
+        assert_eq!(merged.deployment.as_deref(), Some("deploy"));
+        assert_eq!(merged.api_version.as_deref(), Some("2025-04-01-preview"));
+        assert_eq!(merged.auth_mode.as_deref(), Some("entra_id"));
+        assert_eq!(merged.project_id.as_deref(), Some("proj"));
+        assert_eq!(
+            merged.entra_scope.as_deref(),
+            Some("https://custom.example/.default")
+        );
+        let plain = ModelConfig::parse(
+            "model: {provider: bedrock, region: us-east-1}\nauxiliary: {compression: {provider: bedrock, model: cheap}}\n",
+        )
+        .unwrap();
+        let merged = plain
+            .compression
+            .auxiliary
+            .as_ref()
+            .unwrap()
+            .merged_native(&plain.native);
+        assert_eq!(merged.region.as_deref(), Some("us-east-1"));
     }
 
     #[test]
