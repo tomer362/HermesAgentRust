@@ -1084,7 +1084,7 @@ impl App {
                                 });
                             self.append_system(notice.clone());
                             self.set_notice(notice);
-                            return Vec::new();
+                            Vec::new()
                         }
                         Some("send") => {
                             let notice = value
@@ -1103,7 +1103,7 @@ impl App {
                             {
                                 return self.submit_prompt(message.to_owned());
                             }
-                            return Vec::new();
+                            Vec::new()
                         }
                         _ => {
                             let output = value

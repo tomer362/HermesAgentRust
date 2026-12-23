@@ -1140,7 +1140,7 @@ impl RpcServer {
         let Some(row) = entries.into_iter().find(|row| {
             row.source
                 .as_deref()
-                .map(|source| source.trim().to_ascii_lowercase() != "unknown")
+                .map(|source| !source.trim().eq_ignore_ascii_case("unknown"))
                 .unwrap_or(true)
         }) else {
             return Ok(json!({"session_id": null}));
@@ -1939,23 +1939,19 @@ impl RpcServer {
                     .filter(|line| line.to_ascii_lowercase().contains(&filter))
                     .map(str::to_owned)
                     .collect();
-                return exec(if lines.is_empty() {
+                exec(if lines.is_empty() {
                     "No matching commands.".to_owned()
                 } else {
                     lines.join("\n")
-                });
+                })
             }
             "clear" => {
-                return exec(
-                    "Screen clear is terminal-only; desktop/TUI chat left unchanged.".to_owned(),
-                );
+                exec("Screen clear is terminal-only; desktop/TUI chat left unchanged.".to_owned())
             }
-            "new" | "resume" => {
-                return exec(format!(
-                    "Use /{} in the TUI to manage sessions.",
-                    command.name
-                ));
-            }
+            "new" | "resume" => exec(format!(
+                "Use /{} in the TUI to manage sessions.",
+                command.name
+            )),
             "stop" => {
                 let session = require_live()?;
                 let mut scoped = Map::new();
@@ -1965,50 +1961,50 @@ impl RpcServer {
                     .get("status")
                     .and_then(Value::as_str)
                     .unwrap_or("not_interrupted");
-                return exec(if status == "interrupted" {
+                exec(if status == "interrupted" {
                     "Interrupted the running turn.".to_owned()
                 } else {
                     "No active turn to interrupt.".to_owned()
-                });
+                })
             }
             "status" => {
                 let session = require_live()?;
                 let mut scoped = Map::new();
                 scoped.insert("session_id".to_owned(), json!(session.id));
                 let result = self.session_status(&scoped).await?;
-                return exec(
+                exec(
                     result
                         .get("output")
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_owned(),
-                );
+                )
             }
             "usage" => {
                 let session = require_live()?;
                 let mut scoped = Map::new();
                 scoped.insert("session_id".to_owned(), json!(session.id));
                 let usage = self.session_usage(&scoped).await?;
-                return exec(format_usage_text(&usage));
+                exec(format_usage_text(&usage))
             }
             "history" => {
                 let session = require_live()?;
                 let mut scoped = Map::new();
                 scoped.insert("session_id".to_owned(), json!(session.id));
                 let history = self.session_history(&scoped).await?;
-                return exec(format_history_text(&history));
+                exec(format_history_text(&history))
             }
             "tools" => {
                 let result = self.tools_list(params, true).await?;
-                return exec(format_toolsets_text(&result));
+                exec(format_toolsets_text(&result))
             }
             "toolsets" => {
                 let result = self.tools_list(params, false).await?;
-                return exec(format_toolsets_text(&result));
+                exec(format_toolsets_text(&result))
             }
             "config" => {
                 let show = self.config_show(params).await?;
-                return exec(format_config_show_text(&show));
+                exec(format_config_show_text(&show))
             }
             "profile" => {
                 let root = &self.inner.profile_root;
@@ -2016,7 +2012,7 @@ impl RpcServer {
                     .file_name()
                     .and_then(|name| name.to_str())
                     .unwrap_or("default");
-                return exec(format!("Profile: {name}\nPath: {}", root.to_string_lossy()));
+                exec(format!("Profile: {name}\nPath: {}", root.to_string_lossy()))
             }
             "busy" => {
                 let trimmed = arg.trim().to_ascii_lowercase();
@@ -2032,7 +2028,7 @@ impl RpcServer {
                     .get("value")
                     .and_then(Value::as_str)
                     .unwrap_or(&trimmed);
-                return exec(format!("Busy input mode set to {value}"));
+                exec(format!("Busy input mode set to {value}"))
             }
             "model" => {
                 if arg.trim().is_empty() {
@@ -2065,11 +2061,11 @@ impl RpcServer {
                 let (model, provider) = self
                     .apply_model_change(&session, Some(model), provider)
                     .await?;
-                return exec(if provider.is_empty() {
+                exec(if provider.is_empty() {
                     format!("Model set to {model}")
                 } else {
                     format!("Model set to {model} ({provider})")
-                });
+                })
             }
             "reasoning" => {
                 let trimmed = arg.trim();
@@ -2084,7 +2080,7 @@ impl RpcServer {
                 }
                 let session = require_live()?;
                 let value = self.apply_reasoning_change(&session, trimmed).await?;
-                return exec(format!("Reasoning effort set to {value}"));
+                exec(format!("Reasoning effort set to {value}"))
             }
             "title" => {
                 let session = require_live()?;
@@ -2104,21 +2100,20 @@ impl RpcServer {
                 }
                 scoped.insert("title".to_owned(), json!(arg.trim()));
                 let result = self.session_title(&scoped).await?;
-                return exec(format!(
+                exec(format!(
                     "Session title set to {}",
                     result
                         .get("title")
                         .and_then(Value::as_str)
                         .unwrap_or(arg.trim())
-                ));
+                ))
             }
             "undo" => {
                 let session = require_live()?;
                 let turns = if arg.trim().is_empty() {
                     1usize
                 } else {
-                    arg.trim()
-                        .split_whitespace()
+                    arg.split_whitespace()
                         .next()
                         .unwrap_or("1")
                         .parse::<usize>()
@@ -2136,13 +2131,13 @@ impl RpcServer {
                 };
                 let (removed, prefill) = self.undo_turns(&session, turns).await?;
                 let turn_word = if turns == 1 { "turn" } else { "turns" };
-                return Ok(json!({
+                Ok(json!({
                     "type": "prefill",
                     "message": prefill.unwrap_or_default(),
                     "notice": format!(
                         "↶ Undid {turns} {turn_word} ({removed} message(s)). Edit and resubmit, or send a new message."
                     ),
-                }));
+                }))
             }
             "memory" => {
                 let root = self.inner.profile_root.clone();
@@ -2163,7 +2158,7 @@ impl RpcServer {
                 })
                 .await
                 .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?;
-                return exec(output);
+                exec(output)
             }
             "skills" => {
                 let words: Vec<String> = arg.split_whitespace().map(str::to_owned).collect();
@@ -2183,17 +2178,13 @@ impl RpcServer {
                     return exec(output);
                 }
                 let rows = self.profile_skill_rows().await?;
-                return exec(format_skills_list_text(&rows));
+                exec(format_skills_list_text(&rows))
             }
-            "goal" => {
-                return self.slash_goal(arg, &live).await;
-            }
-            other => {
-                return Err(RpcError::new(
-                    4018,
-                    format!("not a quick/plugin/bundle/skill command: {other}"),
-                ));
-            }
+            "goal" => self.slash_goal(arg, &live).await,
+            other => Err(RpcError::new(
+                4018,
+                format!("not a quick/plugin/bundle/skill command: {other}"),
+            )),
         }
     }
 
@@ -2369,7 +2360,7 @@ impl RpcServer {
                 if let Some(state) = loaded.as_ref() {
                     return exec(Self::goal_status_line(state));
                 }
-                return exec("No active goal. Set one with /goal <text>.".to_owned());
+                exec("No active goal. Set one with /goal <text>.".to_owned())
             }
             "show" => {
                 if has_goal(&loaded) {
@@ -2391,7 +2382,7 @@ impl RpcServer {
                         .unwrap_or_else(|| "(no subgoals)".to_owned());
                     return exec(format!("{}\n{subgoals}", Self::goal_status_line(state)));
                 }
-                return exec("No active goal. Set one with /goal <text>.".to_owned());
+                exec("No active goal. Set one with /goal <text>.".to_owned())
             }
             "pause" => {
                 let Some(mut state) = loaded.filter(|value| {
@@ -2405,10 +2396,10 @@ impl RpcServer {
                 state["status"] = json!("paused");
                 state["paused_reason"] = json!("user-paused");
                 self.save_goal_state(&key, &state).await?;
-                return exec(format!(
+                exec(format!(
                     "⏸ Goal paused: {}",
                     state.get("goal").and_then(Value::as_str).unwrap_or("")
-                ));
+                ))
             }
             "resume" | "continue" | "unpause" => {
                 let Some(mut state) = loaded.filter(|value| {
@@ -2423,10 +2414,10 @@ impl RpcServer {
                 state["paused_reason"] = Value::Null;
                 state["turns_used"] = json!(0);
                 self.save_goal_state(&key, &state).await?;
-                return exec(format!(
+                exec(format!(
                     "▶ Goal resumed: {}",
                     state.get("goal").and_then(Value::as_str).unwrap_or("")
-                ));
+                ))
             }
             "clear" | "stop" | "done" => {
                 if !has_goal(&loaded) {
@@ -2439,7 +2430,7 @@ impl RpcServer {
                 let mut state = loaded.unwrap();
                 state["status"] = json!("cleared");
                 self.save_goal_state(&key, &state).await?;
-                return exec("✓ Goal cleared.".to_owned());
+                exec("✓ Goal cleared.".to_owned())
             }
             "add" => {
                 if !has_goal(&loaded) {
@@ -2465,7 +2456,7 @@ impl RpcServer {
                     1
                 };
                 self.save_goal_state(&key, &state).await?;
-                return exec(format!("✓ Added subgoal {length}: {text}"));
+                exec(format!("✓ Added subgoal {length}: {text}"))
             }
             "remove" => {
                 if !has_goal(&loaded) {
@@ -2506,10 +2497,10 @@ impl RpcServer {
                 let removed = subgoals.remove(index - 1);
                 state["subgoals"] = Value::Array(subgoals);
                 self.save_goal_state(&key, &state).await?;
-                return exec(format!(
+                exec(format!(
                     "✓ Removed subgoal {index}: {}",
                     removed.as_str().unwrap_or("")
-                ));
+                ))
             }
             "subgoals" => {
                 if !has_goal(&loaded) {
@@ -2534,7 +2525,7 @@ impl RpcServer {
                         }
                     })
                     .unwrap_or_else(|| "(no subgoals)".to_owned());
-                return exec(format!("{}\n{subgoals}", Self::goal_status_line(&state)));
+                exec(format!("{}\n{subgoals}", Self::goal_status_line(&state)))
             }
             other => {
                 if other == "--" {
