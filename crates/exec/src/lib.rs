@@ -15,12 +15,16 @@ pub mod local;
 #[cfg(unix)]
 pub mod pty;
 pub mod registry;
+pub mod remote;
+pub mod requirements;
+pub mod shell_state;
 
 pub use backend::{
     BACKEND_NAMES, BackendRegistry, CommandSpec, ExecBackend, ExecError, PtyControl, RawOutcome,
-    Signal, Spawned, check_requirements, resolve, resolve_docker,
+    Signal, Spawned, build_configured_backend, check_requirements, check_requirements_configured,
+    check_requirements_with, resolve, resolve_docker, sandbox_backend,
 };
-pub use capture::strip_ansi;
+pub use capture::{Collector, SPILL_CAP_CHARS, SPILL_MAX_AGE_SECONDS, prune_spills, strip_ansi};
 pub use code::{
     CellOutcome, CellStatus, CodeExecutionBackend, CodeRequest, KernelMetadata, LocalPythonBackend,
     MAX_STDERR_BYTES, MAX_STDOUT_BYTES, SANDBOX_ALLOWED_TOOLS, ToolBridge, ToolError,
@@ -34,4 +38,17 @@ pub use docker::{
 pub use local::LocalBackend;
 #[cfg(unix)]
 pub use pty::PtyQueryResponder;
-pub use registry::{MAX_OUTPUT_CHARS, MAX_PROCESSES, Process, Redactor, Registry, SpawnOptions};
+pub use registry::{
+    Clock, MAX_OUTPUT_CHARS, MAX_PROCESSES, Process, ProcessProbe, Redactor, Registry,
+    SpawnOptions, SystemClock,
+};
+pub use remote::daytona::{DaytonaConfig, DaytonaConfig as DaytonaBackendConfig};
+pub use remote::modal::ModalConfig;
+pub use remote::snapshots::SnapshotStore;
+pub use remote::ssh::{SshBackend, SshConfig, coerce_ssh_remote_cwd, ssh_command_args};
+pub use remote::vercel::{VercelConfig, create_kwargs as vercel_create_kwargs};
+pub use remote::{RemoteOutput, RemoteRequest, SandboxBackend, SandboxRunner, UnavailableRunner};
+pub use requirements::{
+    HostProbe, ModalBackendState, RequirementProbe, coerce_modal_mode, resolve_modal_backend_state,
+};
+pub use shell_state::{ParsedOutput, ShellState, shell_quote};
