@@ -692,7 +692,25 @@ async fn inline_prompts_authorize_callbacks_and_record_decisions() {
         json!("slash_confirm")
     );
 
-    // Clarify choice tap.
+    // Clarify choice tap resolves a live gateway clarify entry as well as the local decision.
+    let clarify_registry = Arc::new(crate::clarify::ClarifyRegistry::new());
+    clarify_registry.register(
+        "cl1",
+        "sess-3",
+        "Which environment?",
+        Some(vec!["staging".to_owned(), "production".to_owned()]),
+        false,
+        None,
+    );
+    telegram.attach_clarify_registry(clarify_registry.clone());
+    let clarify_waiter = {
+        let registry = clarify_registry.clone();
+        tokio::spawn(async move {
+            registry
+                .wait_for_response("cl1", Some(Duration::from_secs(2)), None)
+                .await
+        })
+    };
     let clarify = telegram
         .send_clarify(
             "42",
@@ -715,6 +733,15 @@ async fn inline_prompts_authorize_callbacks_and_record_decisions() {
             .handle_callback_query(&click("q5", "42", &data))
             .await
     );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), clarify_waiter)
+            .await
+            .unwrap()
+            .unwrap()
+            .as_deref(),
+        Some("production")
+    );
+    assert!(clarify_registry.get_pending("cl1").is_none());
     let decisions = telegram.interaction_decisions();
     assert_eq!(decisions.len(), 3);
     assert_eq!(decisions[2]["kind"], json!("clarify"));
