@@ -181,6 +181,8 @@ struct GatewayState {
     reviews: Arc<GatewayReviews>,
     /// Dashboard authentication state, session cookies, WS tickets and bound-host guard.
     dashboard: Arc<dashboard::DashboardState>,
+    /// JSON-RPC chat server shared by authenticated dashboard `/api/ws` connections.
+    ws_chat: Arc<hermes_rpc::RpcServer>,
 }
 
 impl GatewayState {
@@ -227,6 +229,7 @@ impl GatewayState {
                 dashboard::DashboardState::from_environment()
                     .context("initialize dashboard authentication")?,
             ),
+            ws_chat: Arc::new(hermes_rpc::RpcServer::with_profile_backend(profile_root)),
         })
     }
 }

@@ -44,6 +44,8 @@ use crate::transport::Peer;
 
 const IDEMPOTENCY_TTL: f64 = 600.0;
 const DESKTOP_BACKEND_CONTRACT: u32 = 8;
+/// Concurrent in-memory live sessions kept by one gateway before idle ones are evicted.
+pub const MAX_LIVE_SESSIONS: usize = 64;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -407,6 +409,33 @@ impl RpcServer {
         lock(&self.inner.sessions).get(session_id).cloned()
     }
 
+    /// Insert a live session while bounding the in-memory session table. Idle, unsubscribed
+    /// sessions are evicted oldest-first; when every slot is busy the caller gets `SESSION_BUSY`.
+    fn insert_live_session(&self, id: String, session: Arc<LiveSession>) -> Result<(), RpcError> {
+        let mut sessions = lock(&self.inner.sessions);
+        if !sessions.contains_key(&id) && sessions.len() >= MAX_LIVE_SESSIONS {
+            let victim = sessions
+                .values()
+                .filter_map(|candidate| {
+                    let state = lock(&candidate.state);
+                    (!state.running && state.subscribers.is_empty())
+                        .then_some((candidate.id.clone(), state.last_active))
+                })
+                .min_by(|left, right| left.1.total_cmp(&right.1))
+                .map(|(id, _)| id);
+            let Some(victim) = victim else {
+                return Err(RpcError::new(
+                    SESSION_BUSY,
+                    format!("too many live sessions (max {MAX_LIVE_SESSIONS})"),
+                ));
+            };
+            sessions.remove(&victim);
+            self.inner.replay.forget_session(&victim);
+        }
+        sessions.insert(id, session);
+        Ok(())
+    }
+
     fn resolve_live(&self, params: &Map<String, Value>) -> Result<Arc<LiveSession>, RpcError> {
         let session_id = param_string(params, "session_id");
         if session_id.is_empty() {
@@ -641,7 +670,7 @@ impl RpcServer {
                 subscribers: HashSet::new(),
             }),
         });
-        lock(&self.inner.sessions).insert(id.clone(), Arc::clone(&session));
+        self.insert_live_session(id.clone(), Arc::clone(&session))?;
         if !idempotency_key.is_empty() {
             lock(&self.inner.idempotency).insert(idempotency_key, (id.clone(), now));
         }
@@ -810,7 +839,7 @@ impl RpcServer {
                 subscribers: HashSet::new(),
             }),
         });
-        lock(&self.inner.sessions).insert(stored_id.clone(), Arc::clone(&session));
+        self.insert_live_session(stored_id.clone(), Arc::clone(&session))?;
         self.subscribe(peer, &stored_id);
         Ok(self.session_snapshot(&session, Some(&target), omit_messages))
     }
@@ -1215,7 +1244,7 @@ impl RpcServer {
                 subscribers: HashSet::new(),
             }),
         });
-        lock(&self.inner.sessions).insert(session.id.clone(), Arc::clone(&session));
+        self.insert_live_session(session.id.clone(), Arc::clone(&session))?;
         if let Some(key) = idempotency_key {
             lock(&self.inner.idempotency).insert(key, (session.id.clone(), now));
         }

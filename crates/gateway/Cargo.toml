@@ -11,11 +11,13 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 chrono.workspace = true
 chrono-tz.workspace = true
 futures-util = "0.3"
 hermes-config.workspace = true
+hermes-exec.workspace = true
+hermes-rpc.workspace = true
 hermes-contracts.workspace = true
 hermes-providers.workspace = true
 hermes-runtime.workspace = true

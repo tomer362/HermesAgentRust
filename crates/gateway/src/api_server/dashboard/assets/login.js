@@ -6,6 +6,19 @@
   if (!form || !input || !error) return;
   const params = new URLSearchParams(window.location.search);
   const next = params.get("next") || "/";
+  const oidcLink = document.getElementById("oidc-login");
+  if (oidcLink) {
+    fetch("/api/auth/providers", { credentials: "same-origin" })
+      .then((response) => (response.ok ? response.json() : { providers: [] }))
+      .then((body) => {
+        const providers = Array.isArray(body.providers) ? body.providers : [];
+        if (providers.some((provider) => provider.name === "self-hosted")) {
+          oidcLink.href = "/auth/login?provider=self-hosted" + (next ? "&next=" + encodeURIComponent(next) : "");
+          oidcLink.classList.remove("hidden");
+        }
+      })
+      .catch(() => {});
+  }
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     error.classList.add("hidden");
