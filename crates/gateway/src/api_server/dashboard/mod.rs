@@ -9,13 +9,14 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use axum::body::Bytes;
-use axum::extract::{Extension, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, Extension, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -30,8 +31,8 @@ use hermes_contracts::{TokenUsage, TurnEvent};
 use hermes_providers::catalog;
 use hermes_runtime::{TurnError, TurnInput, TurnLimits, run_turn};
 use hermes_sqlite::{
-    SessionFilters, SessionTargetLookup, list_sessions, lookup_session_target,
-    session_export_messages, session_export_metadata, session_stats,
+    SessionFilters, SessionTargetLookup, get_session_api, list_sessions, lookup_session_target,
+    session_export_messages, session_export_metadata, session_messages_api, session_stats,
 };
 use hermes_tools::registry::{self, TOOLSETS};
 use hermes_tools::skills_tool::SkillsTool;
@@ -49,6 +50,7 @@ use super::{
     TURN_TIMEOUT, chat_usage_payload, gateway_turn_error, merge_usage, runs, validate_session_id,
 };
 
+mod audit;
 mod oidc;
 mod ws;
 
@@ -58,6 +60,13 @@ const VERSION: &str = match option_env!("HERMES_VERSION") {
 };
 const SESSION_COOKIE: &str = "hermes_session_at";
 const SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+/// Expired OIDC session records stay refreshable for this long before eviction.
+const SESSION_REFRESH_GRACE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+const PW_RATE_MAX_ATTEMPTS: usize = 10;
+const PW_RATE_WINDOW: Duration = Duration::from_secs(60);
+const PW_RATE_MAX_BUCKETS: usize = 4096;
+const MAX_EVENT_CHANNELS: usize = 256;
+const MAX_EVENT_SUBSCRIBERS: usize = 64;
 const TICKET_TTL_SECONDS: u64 = 30;
 const MAX_SESSIONS: usize = 128;
 const MAX_TICKETS: usize = 256;
@@ -128,6 +137,9 @@ struct TicketRecord {
     claims: TicketClaims,
 }
 
+#[derive(Clone, Debug, Default)]
+pub(super) struct ClientAddr(pub(super) String);
+
 pub(super) struct DashboardState {
     token: Arc<str>,
     explicit_token: bool,
@@ -139,6 +151,8 @@ pub(super) struct DashboardState {
     ws_slots: Arc<tokio::sync::Semaphore>,
     pty_slots: Arc<tokio::sync::Semaphore>,
     console_slots: Arc<tokio::sync::Semaphore>,
+    login_attempts: Mutex<HashMap<String, VecDeque<Instant>>>,
+    event_channels: Mutex<HashMap<String, tokio::sync::broadcast::Sender<String>>>,
 }
 
 impl DashboardState {
@@ -173,6 +187,8 @@ impl DashboardState {
             ws_slots: Arc::new(tokio::sync::Semaphore::new(MAX_WS_CONNECTIONS)),
             pty_slots: Arc::new(tokio::sync::Semaphore::new(MAX_TERMINAL_CONNECTIONS)),
             console_slots: Arc::new(tokio::sync::Semaphore::new(MAX_TERMINAL_CONNECTIONS)),
+            login_attempts: Mutex::default(),
+            event_channels: Mutex::default(),
         }
     }
 
@@ -226,7 +242,7 @@ impl DashboardState {
             .sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        sessions.retain(|_, record| record.expires_at > now);
+        sessions.retain(|_, record| record.expires_at + SESSION_REFRESH_GRACE > now);
         if sessions.len() >= MAX_SESSIONS
             && let Some(oldest) = sessions
                 .iter()
@@ -254,8 +270,48 @@ impl DashboardState {
             .sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        sessions.retain(|_, record| record.expires_at > now);
-        sessions.get(id).cloned()
+        sessions.retain(|_, record| record.expires_at + SESSION_REFRESH_GRACE > now);
+        sessions
+            .get(id)
+            .filter(|record| record.expires_at > now)
+            .cloned()
+    }
+
+    /// An expired cookie session that still carries an OIDC refresh token.
+    fn refreshable_session(&self, id: &str) -> Option<SessionRecord> {
+        let now = Instant::now();
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sessions.retain(|_, record| record.expires_at + SESSION_REFRESH_GRACE > now);
+        sessions
+            .get(id)
+            .filter(|record| record.expires_at <= now && record.refresh_token.is_some())
+            .cloned()
+    }
+
+    fn update_refreshed_session(
+        &self,
+        id: &str,
+        identity: Identity,
+        refresh_token: Option<String>,
+        expires_in: u64,
+    ) {
+        let now = Instant::now();
+        let ttl = SESSION_TTL.min(Duration::from_secs(expires_in.max(1)));
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(record) = sessions.get_mut(id) {
+            record.identity = identity;
+            if let Some(refresh_token) = refresh_token {
+                record.refresh_token = Some(refresh_token);
+            }
+            record.expires_at = now + ttl;
+            record.created_at = now;
+        }
     }
 
     fn revoke_session(&self, id: &str) -> Option<SessionRecord> {
@@ -264,8 +320,101 @@ impl DashboardState {
             .sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        sessions.retain(|_, record| record.expires_at > now);
+        sessions.retain(|_, record| record.expires_at + SESSION_REFRESH_GRACE > now);
         sessions.remove(id)
+    }
+
+    fn login_rate_limited(&self, ip: &str) -> bool {
+        let now = Instant::now();
+        let cutoff = now.checked_sub(PW_RATE_WINDOW).unwrap_or(now);
+        let mut buckets = self
+            .login_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        buckets.retain(|_, bucket| {
+            while bucket.front().is_some_and(|stamp| *stamp < cutoff) {
+                bucket.pop_front();
+            }
+            !bucket.is_empty()
+        });
+        if buckets.len() >= PW_RATE_MAX_BUCKETS
+            && !buckets.contains_key(ip)
+            && let Some(oldest) = buckets
+                .iter()
+                .min_by_key(|(_, bucket)| bucket.front().copied())
+                .map(|(key, _)| key.clone())
+        {
+            buckets.remove(&oldest);
+        }
+        let bucket = buckets.entry(ip.to_owned()).or_default();
+        if bucket.len() >= PW_RATE_MAX_ATTEMPTS {
+            return true;
+        }
+        bucket.push_back(now);
+        false
+    }
+
+    pub(super) fn broadcast_event(
+        &self,
+        channel: &str,
+        payload: String,
+    ) -> Result<usize, &'static str> {
+        let mut channels = self
+            .event_channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !channels.contains_key(channel) && channels.len() >= MAX_EVENT_CHANNELS {
+            return Err("too many event channels");
+        }
+        let sender = channels
+            .entry(channel.to_owned())
+            .or_insert_with(|| tokio::sync::broadcast::channel(64).0);
+        let count = sender.send(payload).unwrap_or(0);
+        Ok(count)
+    }
+
+    pub(super) fn subscribe_channel(
+        &self,
+        channel: &str,
+    ) -> Result<tokio::sync::broadcast::Receiver<String>, &'static str> {
+        let mut channels = self
+            .event_channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !channels.contains_key(channel) && channels.len() >= MAX_EVENT_CHANNELS {
+            return Err("too many event channels");
+        }
+        let sender = channels
+            .entry(channel.to_owned())
+            .or_insert_with(|| tokio::sync::broadcast::channel(64).0);
+        if sender.receiver_count() >= MAX_EVENT_SUBSCRIBERS {
+            return Err("too many event subscribers");
+        }
+        Ok(sender.subscribe())
+    }
+
+    pub(super) fn cleanup_channel(&self, channel: &str) {
+        let mut channels = self
+            .event_channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if channels
+            .get(channel)
+            .is_some_and(|sender| sender.receiver_count() == 0)
+        {
+            channels.remove(channel);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn expire_session_for_test(&self, id: &str) {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(record) = sessions.get_mut(id) {
+            record.expires_at = Instant::now() - Duration::from_secs(1);
+        }
     }
 
     fn mint_ticket(&self, principal: &Principal) -> String {
@@ -641,12 +790,109 @@ fn security_headers(mut response: Response, path: &str) -> Response {
     response
 }
 
+enum RefreshOutcome {
+    NotAttempted,
+    Refreshed {
+        principal: Principal,
+        session_id: String,
+    },
+    Rejected,
+    Unreachable,
+}
+
+/// Transparently rotate an expired cookie session through the configured OIDC provider.
+async fn refresh_cookie_session(state: &GatewayState, headers: &HeaderMap) -> RefreshOutcome {
+    if extract_bearer(headers).is_some() {
+        return RefreshOutcome::NotAttempted;
+    }
+    let Some(client) = state.dashboard.oidc() else {
+        return RefreshOutcome::NotAttempted;
+    };
+    let mut candidate = None;
+    for id in session_cookie_candidates(headers) {
+        if let Some(record) = state.dashboard.refreshable_session(&id) {
+            candidate = Some((id, record));
+            break;
+        }
+    }
+    let Some((session_id, record)) = candidate else {
+        return RefreshOutcome::NotAttempted;
+    };
+    let Some(refresh_token) = record.refresh_token.clone() else {
+        return RefreshOutcome::NotAttempted;
+    };
+    match client
+        .refresh_session(&refresh_token, &record.identity)
+        .await
+    {
+        Ok(session) => {
+            let identity = session.identity;
+            state.dashboard.update_refreshed_session(
+                &session_id,
+                identity.clone(),
+                session.refresh_token,
+                session.expires_in,
+            );
+            audit::log(
+                &state.profile_root,
+                "refresh_success",
+                &[
+                    ("provider", json!(record.provider)),
+                    ("user_id", json!(identity.user_id)),
+                ],
+            );
+            RefreshOutcome::Refreshed {
+                principal: Principal {
+                    provider: record.provider,
+                    via_cookie: true,
+                    identity,
+                },
+                session_id,
+            }
+        }
+        Err(oidc::OidcError::Invalid(reason)) => {
+            audit::log(
+                &state.profile_root,
+                "refresh_failure",
+                &[
+                    ("provider", json!(record.provider)),
+                    ("reason", json!("refresh_expired")),
+                    ("detail", json!(reason)),
+                ],
+            );
+            state.dashboard.revoke_session(&session_id);
+            RefreshOutcome::Rejected
+        }
+        Err(oidc::OidcError::Unreachable(reason)) => {
+            audit::log(
+                &state.profile_root,
+                "refresh_failure",
+                &[
+                    ("provider", json!(record.provider)),
+                    ("reason", json!("provider_unreachable")),
+                    ("detail", json!(reason)),
+                ],
+            );
+            RefreshOutcome::Unreachable
+        }
+    }
+}
+
 pub(super) async fn gate(
     State(state): State<GatewayState>,
     mut request: Request,
     next: Next,
 ) -> Response {
     let path = request.uri().path().to_owned();
+    let headers_snapshot = request.headers().clone();
+    let client_ip = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(address)| address.ip().to_string())
+        .unwrap_or_default();
+    request
+        .extensions_mut()
+        .insert(ClientAddr(client_ip.clone()));
     if !host_allowed(&state.dashboard, request.headers()) {
         let response = (
             StatusCode::BAD_REQUEST,
@@ -678,6 +924,44 @@ pub(super) async fn gate(
             security_headers(next.run(request).await, &path)
         }
         AuthOutcome::Unauthenticated(reason) => {
+            if reason == "invalid_or_expired_session" {
+                match refresh_cookie_session(&state, &headers_snapshot).await {
+                    RefreshOutcome::Refreshed {
+                        principal,
+                        session_id,
+                    } => {
+                        if is_unsafe(request.method()) && !cookie_write_allowed(request.headers()) {
+                            let response = (
+                                StatusCode::FORBIDDEN,
+                                Json(json!({"detail": "Cookie-authenticated writes must come from this dashboard's own page.", "error": "cross_origin_write"})),
+                            )
+                                .into_response();
+                            return security_headers(response, &path);
+                        }
+                        request.extensions_mut().insert(principal);
+                        let mut response = next.run(request).await;
+                        attach_cookie(&mut response, &headers_snapshot, &session_id);
+                        return security_headers(response, &path);
+                    }
+                    RefreshOutcome::Unreachable => {
+                        let response = json_error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "Auth provider unreachable; try again shortly.",
+                        );
+                        return security_headers(response, &path);
+                    }
+                    RefreshOutcome::Rejected | RefreshOutcome::NotAttempted => {}
+                }
+            }
+            audit::log(
+                &state.profile_root,
+                "session_rejected",
+                &[
+                    ("reason", json!(reason)),
+                    ("path", json!(path)),
+                    ("ip", json!(client_ip)),
+                ],
+            );
             security_headers(unauthorized_response(&request, reason), &path)
         }
     }
@@ -801,8 +1085,9 @@ fn use_gateway_session_handler(state: &GatewayState, headers: &HeaderMap) -> boo
     if bearer_matches_api_key(state, headers) {
         return true;
     }
-    let has_dashboard_credential =
-        headers.contains_key(header::COOKIE) || headers.contains_key("x-hermes-session-token");
+    let has_dashboard_credential = headers.contains_key(header::COOKIE)
+        || headers.contains_key("x-hermes-session-token")
+        || headers.contains_key(header::AUTHORIZATION);
     !state.dashboard.explicit_token && !has_dashboard_credential
 }
 
@@ -911,6 +1196,371 @@ pub(super) async fn compat_session_chat_stream(
     finish_dashboard_response(response, uri.path())
 }
 
+fn internal_auth_headers(state: &GatewayState) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    if let Ok(value) = HeaderValue::from_str(&format!("Bearer {}", state.api_key)) {
+        headers.insert(header::AUTHORIZATION, value);
+    }
+    headers
+}
+
+async fn dashboard_target(state: &GatewayState, session_id: &str) -> Result<String, Response> {
+    let start = validate_session_id(session_id)
+        .map_err(|message| json_error(StatusCode::BAD_REQUEST, message))?;
+    resolve_profile(&state.profile_root, start.as_str())
+}
+
+pub(super) async fn compat_session_create(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    if use_gateway_session_handler(&state, &headers) {
+        return super::sessions::create(State(state), headers, body).await;
+    }
+    if let Err(response) = gate_check(&state, &Method::POST, uri.path(), uri.query(), &headers) {
+        return finish_dashboard_response(response, uri.path());
+    }
+    let auth = internal_auth_headers(&state);
+    let response = super::sessions::create(State(state), auth, body).await;
+    finish_dashboard_response(response, uri.path())
+}
+
+pub(super) async fn compat_session_patch(
+    State(state): State<GatewayState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    if use_gateway_session_handler(&state, &headers) {
+        return super::sessions::patch(State(state), Path(session_id), headers, body).await;
+    }
+    if let Err(response) = gate_check(&state, &Method::PATCH, uri.path(), uri.query(), &headers) {
+        return finish_dashboard_response(response, uri.path());
+    }
+    let resolved = match dashboard_target(&state, &session_id).await {
+        Ok(id) => id,
+        Err(response) => return finish_dashboard_response(response, uri.path()),
+    };
+    let auth = internal_auth_headers(&state);
+    let response = super::sessions::patch(State(state), Path(resolved), auth, body).await;
+    finish_dashboard_response(response, uri.path())
+}
+
+pub(super) async fn compat_session_delete(
+    State(state): State<GatewayState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if use_gateway_session_handler(&state, &headers) {
+        return super::sessions::delete(State(state), Path(session_id), headers).await;
+    }
+    if let Err(response) = gate_check(&state, &Method::DELETE, uri.path(), uri.query(), &headers) {
+        return finish_dashboard_response(response, uri.path());
+    }
+    let resolved = match dashboard_target(&state, &session_id).await {
+        Ok(id) => id,
+        Err(response) => return finish_dashboard_response(response, uri.path()),
+    };
+    let auth = internal_auth_headers(&state);
+    let response = super::sessions::delete(State(state), Path(resolved), auth).await;
+    finish_dashboard_response(response, uri.path())
+}
+
+pub(super) async fn compat_session_fork(
+    State(state): State<GatewayState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    if use_gateway_session_handler(&state, &headers) {
+        return super::sessions::fork(State(state), Path(session_id), headers, body).await;
+    }
+    if let Err(response) = gate_check(&state, &Method::POST, uri.path(), uri.query(), &headers) {
+        return finish_dashboard_response(response, uri.path());
+    }
+    let resolved = match dashboard_target(&state, &session_id).await {
+        Ok(id) => id,
+        Err(response) => return finish_dashboard_response(response, uri.path()),
+    };
+    let auth = internal_auth_headers(&state);
+    let response = super::sessions::fork(State(state), Path(resolved), auth, body).await;
+    finish_dashboard_response(response, uri.path())
+}
+
+pub(super) async fn compat_session_model(
+    State(state): State<GatewayState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    if use_gateway_session_handler(&state, &headers) {
+        return super::sessions::model_lock(State(state), Path(session_id), headers, body).await;
+    }
+    if let Err(response) = gate_check(&state, &Method::POST, uri.path(), uri.query(), &headers) {
+        return finish_dashboard_response(response, uri.path());
+    }
+    let resolved = match dashboard_target(&state, &session_id).await {
+        Ok(id) => id,
+        Err(response) => return finish_dashboard_response(response, uri.path()),
+    };
+    let auth = internal_auth_headers(&state);
+    let response = super::sessions::model_lock(State(state), Path(resolved), auth, body).await;
+    finish_dashboard_response(response, uri.path())
+}
+
+async fn session_export(
+    State(state): State<GatewayState>,
+    Path(session_id): Path<String>,
+) -> Response {
+    let resolved = match dashboard_target(&state, &session_id).await {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    let Ok(id) = resolved.parse::<hermes_contracts::SessionId>() else {
+        return json_error(StatusCode::NOT_FOUND, "Session not found");
+    };
+    let root = state.profile_root.clone();
+    let result =
+        tokio::task::spawn_blocking(move || -> Result<Option<(Value, Vec<Value>)>, String> {
+            let Some(session) =
+                get_session_api(&root, id.as_str()).map_err(|error| error.to_string())?
+            else {
+                return Ok(None);
+            };
+            let page =
+                session_messages_api(&root, id.as_str(), 100_000, 0, Some("oldest"), true, false)
+                    .map_err(|error| error.to_string())?;
+            Ok(Some((session.to_json(), page.messages)))
+        })
+        .await;
+    let (session, messages) = match result {
+        Ok(Ok(Some(value))) => value,
+        Ok(Ok(None)) => return json_error(StatusCode::NOT_FOUND, "Session not found"),
+        Ok(Err(message)) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to export session: {message}"),
+            );
+        }
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to export session",
+            );
+        }
+    };
+    let mut object = match session {
+        Value::Object(mut object) => {
+            object.remove("_lineage_root_id");
+            object
+        }
+        _ => Map::new(),
+    };
+    let profile = state
+        .profile_name
+        .clone()
+        .unwrap_or_else(|| "default".to_owned());
+    object.insert("profile".to_owned(), json!(profile));
+    object.insert("is_default_profile".to_owned(), json!(profile == "default"));
+    object.insert("exported_at".to_owned(), json!(unix_now()));
+    object.insert("messages".to_owned(), Value::Array(messages));
+    Json(Value::Object(object)).into_response()
+}
+
+async fn session_status(
+    State(state): State<GatewayState>,
+    Path(session_id): Path<String>,
+) -> Response {
+    let resolved = match dashboard_target(&state, &session_id).await {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    let Ok(id) = resolved.parse::<hermes_contracts::SessionId>() else {
+        return json_error(StatusCode::NOT_FOUND, "Session not found");
+    };
+    let root = state.profile_root.clone();
+    let result = tokio::task::spawn_blocking(move || get_session_api(&root, id.as_str())).await;
+    let session = match result {
+        Ok(Ok(Some(session))) => session,
+        Ok(Ok(None)) => return json_error(StatusCode::NOT_FOUND, "Session not found"),
+        _ => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to read session"),
+    };
+    let now = unix_now();
+    let active = session.ended_at.is_none() && now - session.last_active < 300.0;
+    let status = if session.archived {
+        "archived"
+    } else if active {
+        "running"
+    } else if session.ended_at.is_some() {
+        "ended"
+    } else {
+        "idle"
+    };
+    Json(json!({
+        "object": "hermes.session.status",
+        "session_id": resolved,
+        "id": resolved,
+        "exists": true,
+        "status": status,
+        "is_active": active,
+        "archived": session.archived,
+        "pinned": session.pinned,
+        "hidden": session.hidden,
+        "title": session.title,
+        "source": session.source,
+        "model": session.model,
+        "message_count": session.message_count,
+        "last_active": session.last_active,
+        "started_at": session.started_at,
+        "ended_at": session.ended_at,
+        "parent_session_id": session.parent_session_id,
+        "has_system_prompt": session.has_system_prompt(),
+        "has_model_config": session.has_model_config(),
+    }))
+    .into_response()
+}
+
+fn write_profile_config(root: &std::path::Path, text: &str) -> Result<(), String> {
+    std::fs::create_dir_all(root).map_err(|error| error.to_string())?;
+    let mut staged = tempfile::NamedTempFile::new_in(root).map_err(|error| error.to_string())?;
+    std::io::Write::write_all(&mut staged, text.as_bytes()).map_err(|error| error.to_string())?;
+    staged
+        .persist(root.join("config.yaml"))
+        .map_err(|error| error.error.to_string())?;
+    Ok(())
+}
+
+async fn model_set(State(state): State<GatewayState>, body: Bytes) -> Response {
+    let Ok(Value::Object(body)) = serde_json::from_slice::<Value>(&body) else {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid JSON in request body");
+    };
+    let scope = body
+        .get("scope")
+        .and_then(Value::as_str)
+        .unwrap_or("main")
+        .trim()
+        .to_ascii_lowercase();
+    if scope != "main" {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Only the main model scope is supported",
+        );
+    }
+    if body
+        .get("api_key")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "api_key updates are not supported; set credentials in the profile .env",
+        );
+    }
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    if model.is_empty() || model.chars().count() > 256 {
+        return json_error(StatusCode::BAD_REQUEST, "model is required");
+    }
+    let provider = body
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    let base_url = body
+        .get("base_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    let root = state.profile_root.clone();
+    let model_for_write = model.clone();
+    let provider_for_write = provider.clone();
+    let base_url_for_write = base_url.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let raw = read_config(&root).map_err(|error| format!("{error:#}"))?;
+        let parsed = document::parse_document(&raw).unwrap_or_else(|_| json!({}));
+        let mut updated = if parsed.get("model").is_some_and(Value::is_string) {
+            let existing = parsed
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let value = json!({"default": existing});
+            document::set_text(&raw, "model", &value, true).map_err(|error| format!("{error:#}"))?
+        } else {
+            raw.clone()
+        };
+        updated = document::set_text(
+            &updated,
+            "model.default",
+            &Value::String(model_for_write),
+            false,
+        )
+        .map_err(|error| format!("{error:#}"))?;
+        if provider_for_write.is_empty() {
+            if let Some(next) = document::unset_text(&updated, "model.provider")
+                .map_err(|error| format!("{error:#}"))?
+            {
+                updated = next;
+            }
+        } else {
+            updated = document::set_text(
+                &updated,
+                "model.provider",
+                &Value::String(provider_for_write),
+                false,
+            )
+            .map_err(|error| format!("{error:#}"))?;
+        }
+        if base_url_for_write.is_empty() {
+            if let Some(next) = document::unset_text(&updated, "model.base_url")
+                .map_err(|error| format!("{error:#}"))?
+            {
+                updated = next;
+            }
+        } else {
+            updated = document::set_text(
+                &updated,
+                "model.base_url",
+                &Value::String(base_url_for_write),
+                false,
+            )
+            .map_err(|error| format!("{error:#}"))?;
+        }
+        write_profile_config(&root, &updated)
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => Json(json!({
+            "ok": true,
+            "scope": "main",
+            "provider": provider,
+            "model": model,
+            "base_url": base_url,
+        }))
+        .into_response(),
+        Ok(Err(message)) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to save model assignment: {message}"),
+        ),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to save model assignment",
+        ),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Embedded static UI
 // ---------------------------------------------------------------------------
@@ -949,6 +1599,11 @@ pub(super) fn router(state: GatewayState) -> Router {
         .route("/api/pty", get(ws::pty_ws))
         .route("/api/console", get(ws::console_ws))
         .route("/api/sessions/stats", get(sessions_stats))
+        .route("/api/sessions/{session_id}/export", get(session_export))
+        .route("/api/sessions/{session_id}/status", get(session_status))
+        .route("/api/model/set", post(model_set))
+        .route("/api/pub", get(ws::pub_ws))
+        .route("/api/events", get(ws::events_ws))
         .with_state(state)
 }
 
@@ -1047,7 +1702,12 @@ struct PasswordLoginBody {
     next: Option<String>,
 }
 
-fn issue_login(state: &GatewayState, headers: &HeaderMap, body: &PasswordLoginBody) -> Response {
+fn issue_login(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    body: &PasswordLoginBody,
+    client_ip: &str,
+) -> Response {
     if !cookie_write_allowed(headers) {
         return json_error(
             StatusCode::FORBIDDEN,
@@ -1055,7 +1715,36 @@ fn issue_login(state: &GatewayState, headers: &HeaderMap, body: &PasswordLoginBo
         );
     }
     let provider = body.provider.as_deref().unwrap_or("session-token").trim();
+    let provider_label = if provider.is_empty() {
+        "session-token"
+    } else {
+        provider
+    };
+    if state.dashboard.login_rate_limited(client_ip) {
+        audit::log(
+            &state.profile_root,
+            "login_failure",
+            &[
+                ("provider", json!(provider_label)),
+                ("reason", json!("rate_limited")),
+                ("ip", json!(client_ip)),
+            ],
+        );
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many login attempts. Try again shortly.",
+        );
+    }
     if !matches!(provider, "" | "session-token" | "token" | "loopback") {
+        audit::log(
+            &state.profile_root,
+            "login_failure",
+            &[
+                ("provider", json!(provider_label)),
+                ("reason", json!("unknown_password_provider")),
+                ("ip", json!(client_ip)),
+            ],
+        );
         return json_error(StatusCode::NOT_FOUND, "Unknown provider");
     }
     let candidate = body
@@ -1065,6 +1754,15 @@ fn issue_login(state: &GatewayState, headers: &HeaderMap, body: &PasswordLoginBo
         .unwrap_or_default()
         .trim();
     if candidate.is_empty() || !state.dashboard.token_matches(candidate) {
+        audit::log(
+            &state.profile_root,
+            "login_failure",
+            &[
+                ("provider", json!(provider_label)),
+                ("reason", json!("invalid_credentials")),
+                ("ip", json!(client_ip)),
+            ],
+        );
         return json_error(StatusCode::UNAUTHORIZED, "Invalid credentials");
     }
     let next = body
@@ -1074,6 +1772,15 @@ fn issue_login(state: &GatewayState, headers: &HeaderMap, body: &PasswordLoginBo
         .filter(|target| safe_next_target(target))
         .unwrap_or("/");
     let session_id = state.dashboard.mint_session();
+    audit::log(
+        &state.profile_root,
+        "login_success",
+        &[
+            ("provider", json!(provider_label)),
+            ("user_id", json!("local")),
+            ("ip", json!(client_ip)),
+        ],
+    );
     let mut response = Json(json!({"ok": true, "next": next})).into_response();
     attach_cookie(&mut response, headers, &session_id);
     response
@@ -1081,6 +1788,7 @@ fn issue_login(state: &GatewayState, headers: &HeaderMap, body: &PasswordLoginBo
 
 async fn auth_password_login(
     State(state): State<GatewayState>,
+    Extension(client): Extension<ClientAddr>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -1088,11 +1796,12 @@ async fn auth_password_login(
         Ok(body) => body,
         Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid JSON in request body"),
     };
-    issue_login(&state, &headers, &body)
+    issue_login(&state, &headers, &body, &client.0)
 }
 
 async fn auth_login(
     State(state): State<GatewayState>,
+    Extension(client): Extension<ClientAddr>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -1100,10 +1809,14 @@ async fn auth_login(
         Ok(body) => body,
         Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid JSON in request body"),
     };
-    issue_login(&state, &headers, &body)
+    issue_login(&state, &headers, &body, &client.0)
 }
 
-async fn auth_logout(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
+async fn auth_logout(
+    State(state): State<GatewayState>,
+    Extension(client): Extension<ClientAddr>,
+    headers: HeaderMap,
+) -> Response {
     if has_session_cookie(&headers) && !cookie_write_allowed(&headers) {
         return json_error(
             StatusCode::FORBIDDEN,
@@ -1116,6 +1829,23 @@ async fn auth_logout(State(state): State<GatewayState>, headers: HeaderMap) -> R
             revoked.push(record);
         }
     }
+    let provider = revoked
+        .first()
+        .map(|record| record.provider)
+        .unwrap_or("unknown");
+    let user_id = revoked
+        .first()
+        .map(|record| record.identity.user_id.clone())
+        .unwrap_or_default();
+    audit::log(
+        &state.profile_root,
+        "logout",
+        &[
+            ("provider", json!(provider)),
+            ("user_id", json!(user_id)),
+            ("ip", json!(client.0)),
+        ],
+    );
     if let Some(client) = state.dashboard.oidc() {
         for record in revoked {
             if let Some(refresh_token) = record.refresh_token.as_deref() {
@@ -1159,7 +1889,17 @@ async fn auth_me(Extension(principal): Extension<Principal>) -> Json<Value> {
 async fn ws_ticket(
     State(state): State<GatewayState>,
     Extension(principal): Extension<Principal>,
+    Extension(client): Extension<ClientAddr>,
 ) -> Json<Value> {
+    audit::log(
+        &state.profile_root,
+        "ws_ticket_minted",
+        &[
+            ("provider", json!(principal.provider)),
+            ("user_id", json!(principal.identity.user_id)),
+            ("ip", json!(client.0)),
+        ],
+    );
     Json(json!({
         "ticket": state.dashboard.mint_ticket(&principal),
         "ttl_seconds": TICKET_TTL_SECONDS,
@@ -1678,6 +2418,13 @@ pub(super) fn model_options_payload(
     include_unconfigured: bool,
     explicit_only: bool,
 ) -> Value {
+    let profile_env = hermes_config::credentials::ProfileEnv::load(&state.profile_root);
+    let credential_is_set = |name: &str| {
+        profile_env
+            .resolve(name, |variable| std::env::var(variable).ok())
+            .is_some_and(|value| !value.trim().is_empty())
+            || credential_present(name)
+    };
     let raw = read_config(&state.profile_root).unwrap_or_default();
     let config = document::merged_config_for_profile(&state.profile_root, &raw)
         .unwrap_or_else(|_| json!({}));
@@ -1705,7 +2452,7 @@ pub(super) fn model_options_payload(
             }
             None => Vec::new(),
         };
-        let authenticated = env_vars.iter().any(|name| credential_present(name))
+        let authenticated = env_vars.iter().any(|name| credential_is_set(name))
             || profile
                 .is_some_and(|profile| !hermes_providers::registry::requires_credential(profile));
         let is_current = !current_slug.is_empty() && current_slug == entry.slug;
@@ -1739,7 +2486,7 @@ pub(super) fn model_options_payload(
             .as_deref()
             .is_some_and(|key| !key.trim().is_empty());
         let key_env = entry.key_env.as_deref().unwrap_or("");
-        let authenticated = inline_key || (!key_env.is_empty() && credential_present(key_env));
+        let authenticated = inline_key || (!key_env.is_empty() && credential_is_set(key_env));
         let is_current = current_provider.eq_ignore_ascii_case(&entry.name)
             || entry
                 .provider_key

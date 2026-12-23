@@ -34,7 +34,30 @@ recovers a live session after a disconnect with a bounded reconnect budget.
 - **Transcript**: user/assistant/system/tool/error rows, converted stored tool
   rows (name, compact args, first-line content preview), wrapped display width,
   bottom-anchored scrolling (`PgUp`/`PgDn`), controls stripped and ANSI escape
-  sequences removed before rendering.
+  sequences removed before rendering. Assistant markdown renders headings,
+  bullets/numbered items, blockquotes, horizontal rules, inline bold/italic/
+  strikethrough/code/links/autolinks, `MEDIA:` links and fenced code blocks
+  with bounded syntax highlighting (rust, python, JS/TS, shell, Go, SQL, JSON,
+  YAML); plain text is unchanged.
+- **Themes**: local dark/light palettes plus `/theme [dark|light|auto]`
+  (`HERMES_TUI_LIGHT` / `HERMES_TUI_THEME` / `COLORFGBG` detection for auto).
+  Palette colors drive transcript, tool, prompt, footer, picker and code
+  highlighting styles.
+- **Queue / steer editing**: `/queue [list|add <text>|edit <N> <text>|remove
+  <N>|move <from> <to>|clear|steer <N>]` inspects and edits the local queue;
+  `/steer <message>` (and `/queue steer <N>`) sends `session.steer` while a
+  turn runs and falls back to local queueing when idle or rejected. The footer
+  keeps the queued count and queue commands report status/rows in the
+  transcript.
+- **Clipboard / export**: `/copy [N|all]` copies an assistant reply (or the
+  full markdown transcript) via native platform clipboard commands (fallback
+  ladder per OS); `/export [path]` (alias `/save`) writes a markdown transcript
+  to the given path or the session cwd/default filename. Side effects run from
+  the runtime effect loop and report success/failure as a system notice.
+- **Model picker panel**: `/models` or bare `/model` requests `model.options`
+  and opens a bounded overlay; `↑/↓`/`j/k` select, `Enter` sends `config.set`
+  `{key:"model", value:"<model> --provider <slug>"}` for the live session, and
+  `Esc` closes. `/model <args>` still falls through to `slash.exec`.
 - **Streaming**: `message.start`, `message.delta`, `tool.start`, `tool.complete`
   (running/complete/blocked status), `message.complete` (complete/interrupted/
   error, usage totals, recoverable suffix), per-session `seq` deduplication and
@@ -49,10 +72,13 @@ recovers a live session after a disconnect with a bounded reconnect budget.
 - **Busy behavior**: plain input submitted while a turn is running queues
   locally (footer count); the next prompt drains automatically after
   `message.complete`. A server `4009 session busy` reply also queues locally.
-- **Slash palette**: local `/` prefix completion (`Tab`, `↑/↓`, `Enter` applies
-  a non-exact prefix; footer hints) for `/help`, `/new` (`/clear`, `/reset`),
-  `/resume` (`/sessions`), `/status`, `/stop` (`/interrupt`), `/quit`
-  (`/exit`). Unknown slash commands fall through to `slash.exec`; `!cmd` falls
+- **Slash palette**: local `/` completion (`Tab`, `Shift+Tab`, `↑/↓`, `Enter`
+  applies a non-exact prefix; footer hints) for `/help`, `/new` (`/clear`,
+  `/reset`), `/resume` (`/sessions`), `/status`, `/stop` (`/interrupt`),
+  `/queue` (`/q`), `/steer` (`/s`), `/models`, `/theme`, `/copy`, `/export`
+  (`/save`), `/quit` (`/exit`). Matching ranks exact name/alias prefixes,
+  name substrings and description substrings, shows aliases in palette rows and
+  help. Unknown slash commands fall through to `slash.exec`; `!cmd` falls
   through to `shell.exec`; both surface the gateway's `-32601` gap as an error
   line.
 - **Prompts (server→client requests)**: `approval` (choices from explicit
@@ -79,36 +105,42 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   handler, deduplicated by request id.
 - **Status/footer**: connection state (connecting/connected/reconnecting n/3/
   disconnected), session title or short id, model/provider, running/ready,
-  queued count, token total, notice/hints, modal prompt/picker controls.
+  queued count, token total, notice/hints, modal prompt/picker/panel controls.
+  The session picker shows pinned/archived markers from richer `session.list`
+  rows.
 
 ## Unported upstream UI features
 
 - Ink renderer internals: React reconciler, `Static` viewport, render caches,
   mouse hit-testing/selection/clipboard/OSC52, bracketed-paste handling,
   hyperlinks, focus graph, resize coalescing, and terminal-keyboard setup.
-- Theming/skin pipeline (`gateway.ready` skin colors/branding, light/dark
-  polarity, OSC 10/11 probes, theme boot cache, `/theme`, truecolor forcing),
-  i18n catalogs and locale selection.
-- Markdown rendering (headings, tables, lists, code fences/syntax), ANSI color
-  passthrough, Unicode math/emoji normalization, inline images/
-  kitty/sixel/terminal graphics, image or file attachments, clipboard images,
-  startup images.
+- Full theming/skin pipeline (gateway `gateway.ready` skin colors/branding,
+  persisted theme config, OSC 10/11 probes, truecolor forcing), i18n catalogs
+  and locale selection. Local `/theme` is session-only and does not persist to
+  `config.yaml`.
+- Rich markdown beyond the bounded subset: tables, TeX/math Unicode rewrites,
+  footnotes/superscripts, ANSI color passthrough, emoji normalization, inline
+  images/kitty/sixel/terminal graphics, file/image attachments, clipboard
+  images, startup images.
 - Full slash catalog / `commands.catalog` / `complete.slash` / `complete.path`,
-  skills and plugins hubs, model picker/reasoning/fast controls, config sync,
-  `/billing` / credits / subscription / free-tier overlays, connectors and
-  vault management overlays, onboarding/setup wizard, `/save` export,
-  `/compress`, `/branch`, `/undo`/`/rewind`/backtrack, `/title`, `/worktree`,
-  `/personality`, voice/wake/pet/battery/usage overlays, debug overlays.
+  skills and plugins hubs, reasoning/fast controls, config sync, `/billing` /
+  credits / subscription / free-tier overlays, connectors and vault management
+  overlays, onboarding/setup wizard, `/compress`, `/branch`, `/undo`/`/rewind`/
+  backtrack, `/title`, `/worktree`, `/personality`, voice/wake/pet/battery/
+  usage overlays, debug overlays. The local `/models` picker covers only the
+  flat `model.options` -> `config.set model` path.
 - Subagent roster/dock (`subagent.list`/`tail`/`steer`/`interrupt`), todo
   panel, activity charms/verbs/faces/spinners, goal bar, loop bar, prompt cache
   timers, context gauge, rich status rule (battery, git branch, MCP count,
   active subagent count, version/update badge), statusbar modes.
-- Queue editing UI, input-history editor (`Ctrl+G` `$EDITOR`), paste expansion,
-  inline `{!cmd}` shell interpolation, `!cmd` execution (client sends
-  `shell.exec`, unported in `hermes-rpc`), destructive-command confirmations
-  for slash commands, active-session switcher/background session cards, usage
-  tick notifications, protocol-error gateway diagnostics beyond the notice,
-  session polling/recent-session auto-resume (`session.most_recent` unported).
+- Interactive queue editor keys/panel (editing is via `/queue` slash commands),
+  input-history editor (`Ctrl+G` `$EDITOR`), paste expansion, inline `{!cmd}`
+  shell interpolation, `!cmd` execution (client sends `shell.exec`, unported in
+  `hermes-rpc`), destructive-command confirmations for slash commands,
+  active-session switcher/background session cards, usage tick notifications,
+  protocol-error gateway diagnostics beyond the notice, session polling/
+  recent-session auto-resume (`session.most_recent` unported), session
+  rename/archive/delete/search actions in the picker.
 - Approval extras: command paging (`v`), paged long commands, "No, and tell
   Hermes…" steer-then-deny flow, smart-deny explanatory copy, approval
   decision history. Esc/deny is supported.
@@ -156,17 +188,17 @@ recovers a live session after a disconnect with a bounded reconnect budget.
   `session.close`), while an idle previous session is closed before the create
   request. The client does not re-attach prompts/turns for the abandoned live
   session until it is explicitly resumed.
-- **Local queue**: queued messages are client-only, in memory, sent one at a
-  time after `message.complete`; they are not persisted, re-orderable, editable
-  as queue items, or coordinated with upstream's busy-admission
-  queue/steer/redirect semantics (`hermes-rpc` answers `4009` for busy
-  sessions; `session.steer` exists in the core but the client only uses plain
-  queueing).
-- **Slash commands** are a static local subset. The palette matches command
-  names/aliases by prefix; `/re` can match both `resume` and alias `reset`.
-  There are no dynamic `commands.catalog` entries or argument completions.
-  `/status` shows only the bounded `session.status` output from `hermes-rpc`,
-  not upstream's full rendered status/billing/context dashboard.
+- **Local queue**: queued messages are client-only, in memory, editable/reorderable
+  via `/queue` and sent one at a time after `message.complete`. They are not
+  persisted across restarts, and `session.steer` is best-effort (rejected/ended
+  turns requeue locally); upstream's persistent pending-input store and
+  busy-admission redirect semantics are not ported.
+- **Slash commands** are a static local subset. The palette ranks command
+  names/aliases by prefix and names/descriptions by substring; `/re` can still
+  match both `resume` and alias `reset`. There are no dynamic
+  `commands.catalog` entries or argument completions. `/status` shows only the
+  bounded `session.status` output from `hermes-rpc`, not upstream's full
+  rendered status/billing/context dashboard.
 - **Input rendering** clips long single-line drafts horizontally (no horizontal
   scroll), shows at most five composer rows, and has no selection/copy. Cursor
   position is placed for the visible composer line.
@@ -205,9 +237,10 @@ recovers a live session after a disconnect with a bounded reconnect budget.
 ## Verification
 
 CI needs no real terminal: `crates/tui/tests/app_tests.rs` drives the pure
-`App` state machine and renders through Ratatui `TestBackend`;
-`crates/tui/tests/loopback.rs` exercises the real client loop and app driver
-against `hermes-rpc` servers over stdio duplex and WebSocket loopback,
-including streaming text/tool events, session list/new/resume, server→client
-request responses, protocol noise, disconnect erroring and replay-based
-reconnect recovery.
+`App` state machine and renders through Ratatui `TestBackend` (including
+markdown/code/theme rendering, queue/steer editing, clipboard/export effects,
+palette matching and the model picker panel); `crates/tui/tests/loopback.rs`
+exercises the real client loop and app driver against `hermes-rpc` servers over
+stdio duplex and WebSocket loopback, including streaming text/tool events,
+session list/new/resume, server→client request responses, protocol noise,
+disconnect erroring and replay-based reconnect recovery.
