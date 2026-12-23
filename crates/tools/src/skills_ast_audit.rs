@@ -75,11 +75,8 @@ fn parses(text: &str) -> bool {
                     return false;
                 }
             }
-            '}' => {
-                if stack.pop() != Some('{') {
-                    return false;
-                }
-            }
+            '}' if stack.pop() != Some('{') => return false,
+            '}' => {}
             _ => {}
         }
         index += 1;

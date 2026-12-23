@@ -133,7 +133,7 @@ pub fn latest_activity_at(record: &Map<String, Value>) -> Option<String> {
     .into_iter()
     .filter_map(parse_timestamp)
     .collect();
-    stamps.sort_by(|a, b| a.0.cmp(&b.0));
+    stamps.sort_by_key(|a| a.0);
     stamps.pop().map(|(_, raw)| raw)
 }
 

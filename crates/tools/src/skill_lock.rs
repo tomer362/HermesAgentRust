@@ -398,10 +398,10 @@ fn glob_expand(path: &Path) -> Vec<PathBuf> {
 
 fn expand_word(word: &str, cwd: &str, env: &BTreeMap<String, String>) -> Vec<PathBuf> {
     let mut expanded = expand_vars(word, env);
-    if expanded == "~" || expanded.starts_with("~/") {
-        if let Some(home) = env.get("HOME") {
-            expanded = format!("{home}{}", &expanded[1..]);
-        }
+    if (expanded == "~" || expanded.starts_with("~/"))
+        && let Some(home) = env.get("HOME")
+    {
+        expanded = format!("{home}{}", &expanded[1..]);
     }
     let raw = PathBuf::from(&expanded);
     let joined = if raw.is_absolute() {
@@ -519,14 +519,14 @@ fn segments(tokens: &[String]) -> Vec<Segment> {
     let mut index = 0;
     while index < tokens.len() {
         let token = &tokens[index];
-        if matches!(token.as_str(), ">" | ">>") {
-            if let Some(target) = tokens.get(index + 1) {
-                if !target.starts_with('&') && target != "/dev/null" {
-                    redirects.push(target.clone());
-                }
-                index += 2;
-                continue;
+        if matches!(token.as_str(), ">" | ">>")
+            && let Some(target) = tokens.get(index + 1)
+        {
+            if !target.starts_with('&') && target != "/dev/null" {
+                redirects.push(target.clone());
             }
+            index += 2;
+            continue;
         }
         if matches!(token.as_str(), "<" | "<<" | "<<<") {
             index += 2;
@@ -655,14 +655,12 @@ fn target_directory(args: &[String]) -> (Option<String>, Vec<String>) {
 }
 
 fn check_unlock(verb: &str, args: &[String]) -> Option<String> {
-    if verb == "hermes"
-        || (verb.starts_with("python") && args.iter().any(|arg| arg.contains("hermes_cli.main")))
+    if (verb == "hermes"
+        || (verb.starts_with("python") && args.iter().any(|arg| arg.contains("hermes_cli.main"))))
+        && let Some(curator) = args.iter().position(|arg| arg == "curator")
+        && args[curator..].iter().any(|arg| arg == "unlock")
     {
-        if let Some(curator) = args.iter().position(|arg| arg == "curator")
-            && args[curator..].iter().any(|arg| arg == "unlock")
-        {
-            return Some(UNLOCK_REFUSAL.to_owned());
-        }
+        return Some(UNLOCK_REFUSAL.to_owned());
     }
     None
 }
@@ -751,13 +749,12 @@ fn check_extract(verb: &str, args: &[String], scope: &Scope<'_>) -> Option<Strin
     let mut dest = scope.cwd.clone();
     let mut index = 0;
     while index + 1 < args.len() {
-        if matches!(args[index].as_str(), "-C" | "--directory" | "-d") {
-            if let Some(path) = expand_word(&args[index + 1], &scope.cwd, &scope.env)
+        if matches!(args[index].as_str(), "-C" | "--directory" | "-d")
+            && let Some(path) = expand_word(&args[index + 1], &scope.cwd, &scope.env)
                 .into_iter()
                 .next()
-            {
-                dest = path.to_string_lossy().into_owned();
-            }
+        {
+            dest = path.to_string_lossy().into_owned();
         }
         index += 1;
     }
@@ -1196,7 +1193,7 @@ mod tests {
         let (_dir, profile) = locked_profile();
         fs::write(skill_usage::usage_path(&profile), "{\"locked-skill\": ").unwrap();
         let free = profile.join("skills/ops/free-skill/SKILL.md");
-        let refusal = path_refusal(&profile, &[free.clone()]).unwrap();
+        let refusal = path_refusal(&profile, std::slice::from_ref(&free)).unwrap();
         assert!(refusal.contains("cannot be read"), "{refusal}");
         let command = format!("echo x > {}/SKILL.md", free.parent().unwrap().display());
         let refusal = command_refusal(&profile, &command, &profile.to_string_lossy()).unwrap();

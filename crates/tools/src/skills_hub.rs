@@ -650,13 +650,13 @@ pub fn uninstall_skill(profile: &Path, skill_name: &str) -> (bool, String) {
             );
         }
     };
-    if target.exists() {
-        if let Err(error) = fs::remove_dir_all(&target) {
-            return (
-                false,
-                format!("failed to uninstall '{skill_name}': {error}"),
-            );
-        }
+    if target.exists()
+        && let Err(error) = fs::remove_dir_all(&target)
+    {
+        return (
+            false,
+            format!("failed to uninstall '{skill_name}': {error}"),
+        );
     }
     if let Err(error) = record_uninstall(profile, skill_name) {
         return (false, format!("failed to update hub lock: {error}"));

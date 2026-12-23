@@ -1427,7 +1427,10 @@ mod tests {
         assert_eq!(determine_verdict(&[]), "safe");
         let critical = Finding::new("x", "critical", "c", "f", 1, "m", "d");
         let high = Finding::new("y", "high", "c", "f", 1, "m", "d");
-        assert_eq!(determine_verdict(&[critical.clone()]), "dangerous");
+        assert_eq!(
+            determine_verdict(std::slice::from_ref(&critical)),
+            "dangerous"
+        );
         assert_eq!(determine_verdict(&[high]), "caution");
     }
 

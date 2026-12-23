@@ -67,7 +67,7 @@ pub fn config_string_list(value: Option<&Value>) -> Vec<String> {
                         .filter(|text| !text.is_empty())
                         .collect();
                 }
-                if let Some(Value::Array(items)) = document::parse_document(trimmed).ok() {
+                if let Ok(Value::Array(items)) = document::parse_document(trimmed) {
                     return items
                         .into_iter()
                         .filter_map(|item| item.as_str().map(|text| text.trim().to_owned()))
@@ -100,10 +100,10 @@ fn home_dir() -> Option<PathBuf> {
 /// `os.path.expandvars`).
 pub fn expand_path(entry: &str) -> PathBuf {
     let mut expanded = entry.trim().to_owned();
-    if expanded == "~" || expanded.starts_with("~/") || expanded.starts_with("~\\") {
-        if let Some(home) = home_dir() {
-            expanded = format!("{}{}", home.display(), &expanded[1..]);
-        }
+    if (expanded == "~" || expanded.starts_with("~/") || expanded.starts_with("~\\"))
+        && let Some(home) = home_dir()
+    {
+        expanded = format!("{}{}", home.display(), &expanded[1..]);
     }
     let mut out = String::with_capacity(expanded.len());
     let chars: Vec<char> = expanded.chars().collect();

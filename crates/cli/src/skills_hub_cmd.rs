@@ -86,9 +86,7 @@ pub fn search(
             continue;
         }
         let row_source = row.get("source").and_then(Value::as_str).unwrap_or("hub");
-        if source != "all"
-            && !source_matches(source, row_source)
-            && source_matches(source, "hub") == false
+        if source != "all" && !source_matches(source, row_source) && !source_matches(source, "hub")
         {
             continue;
         }
