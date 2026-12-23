@@ -396,6 +396,14 @@ impl RunRegistry {
         self.limit
     }
 
+    /// `(live_work, stored_runs)` for `/health/detailed`: queued/running/approval/stopping
+    /// runs plus in-flight chat turns, and all retained run statuses.
+    pub(super) fn counts(&self) -> (usize, usize) {
+        let inner = self.lock();
+        let live = inner.runs.values().filter(|run| !run.finished()).count() + inner.turns;
+        (live, inner.runs.len())
+    }
+
     pub(super) fn is_durable(&self) -> bool {
         self.durable.is_some()
     }
@@ -1266,6 +1274,9 @@ pub(super) async fn create(
         Ok(owner) => owner,
         Err(response) => return response,
     };
+    if let Some(response) = super::drain_refusal(&state.profile_root) {
+        return response;
+    }
     let owner: Arc<str> = Arc::from(owner);
     let session_key = match session_key_header(&headers) {
         Ok(key) => key,
