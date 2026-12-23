@@ -118,6 +118,17 @@ def list_page(cursor):
                 }
             )
         return {"tools": tools, "ttlMs": 60000, "cacheScope": "private"}
+    if mode == "events":
+        return {
+            "tools": TOOLS
+            + [
+                {
+                    "name": "emit_resource_updated",
+                    "description": "Emit a resources/updated notification",
+                    "inputSchema": {"type": "object", "properties": {}},
+                }
+            ]
+        }
     if mode == "interactive":
         return {"tools": INTERACTIVE_TOOLS + TOOLS}
     if mode == "endless_cursor":
@@ -199,6 +210,12 @@ def handle(message):
                 "resources": {"listChanged": True},
                 "prompts": {"listChanged": True},
             }
+        elif mode == "events":
+            capabilities = {
+                "tools": {},
+                "resources": {"listChanged": True},
+                "prompts": {},
+            }
         elif mode == "dynamic":
             capabilities = {"tools": {"listChanged": True}}
         write(
@@ -214,6 +231,107 @@ def handle(message):
         )
         return
     if method == "ping":
+        ping_mode = os.environ.get("FAKE_MCP_PING_MODE", "")
+        if ping_mode == "unsupported":
+            write(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "error": {"code": -32601, "message": "Method not found: ping"},
+                }
+            )
+            return
+        if ping_mode == "error":
+            write(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "error": {"code": -32000, "message": "ping failed"},
+                }
+            )
+            return
+        write({"jsonrpc": "2.0", "id": msg_id, "result": {}})
+        return
+    if method == "events/list":
+        if os.environ.get("FAKE_MCP_EVENTS_ENDLESS") == "1":
+            cursor = params.get("cursor") or "0"
+            write(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "events": [{"name": f"event{int(cursor) + 1}"}],
+                        "nextCursor": str(int(cursor) + 1),
+                    },
+                }
+            )
+            return
+        cursor = params.get("cursor")
+        if not cursor:
+            write(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "events": [
+                            {
+                                "name": "feed.emission.created",
+                                "description": "Emission created",
+                                "inputSchema": {"type": "object"},
+                            }
+                        ],
+                        "nextCursor": "events-page-2",
+                    },
+                }
+            )
+            return
+        write(
+            {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {"events": [{"name": "feed.second"}]},
+            }
+        )
+        return
+    if method == "events/subscribe":
+        if os.environ.get("FAKE_MCP_EVENTS_REFUSE") == "1":
+            write(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "error": {"code": -32024, "message": "forbidden"},
+                }
+            )
+            return
+        if os.environ.get("FAKE_MCP_EVENTS_FAIL") == "1":
+            write(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "error": {
+                        "code": -32027,
+                        "message": "CallbackEndpointError",
+                        "data": {"reason": "timeout"},
+                    },
+                }
+            )
+            return
+        write(
+            {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "id": "sub_1",
+                    "refreshBefore": "2030-01-01T00:00:00Z",
+                    "cursor": None,
+                },
+            }
+        )
+        return
+    if method == "events/unsubscribe":
+        write({"jsonrpc": "2.0", "id": msg_id, "result": {}})
+        return
+    if method in ("resources/subscribe", "resources/unsubscribe"):
         write({"jsonrpc": "2.0", "id": msg_id, "result": {}})
         return
     if method == "tools/list":
@@ -356,7 +474,29 @@ def handle(message):
             )
             return
         if name == "crash":
+            delete_path = os.environ.get("FAKE_MCP_DELETE_ON_CRASH")
+            if delete_path:
+                try:
+                    os.remove(delete_path)
+                except OSError:
+                    pass
             os._exit(1)
+        if name == "emit_resource_updated":
+            write(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/resources/updated",
+                    "params": {"uri": "files://readme"},
+                }
+            )
+            write(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {"content": [{"type": "text", "text": "updated"}]},
+                }
+            )
+            return
         if name == "slow":
             time.sleep(10)
             write(

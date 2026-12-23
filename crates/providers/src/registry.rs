@@ -8,6 +8,8 @@
 //! * [`Transport`] (one module under `transports/`): how an [`ApiMode`] builds and authorizes a
 //!   wire client, listed in [`crate::transports::ALL`].
 
+use std::sync::{Mutex, OnceLock};
+
 use anyhow::Result;
 
 use crate::api_mode::ApiMode;
@@ -92,6 +94,209 @@ pub fn profile(name: &str) -> Option<&'static ProviderProfile> {
         .iter()
         .copied()
         .find(|profile| profile.name == name)
+}
+
+/// A data-only model provider profile registered by a plugin host (`ctx.register_provider`).
+/// Plugin profiles never shadow built-ins; they are consulted after configured `custom_providers`
+/// and before native route fallback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginProviderProfile {
+    pub owner: String,
+    pub name: String,
+    pub base_url: String,
+    pub key_env: Option<String>,
+    pub aliases: Vec<String>,
+    pub api_mode: Option<String>,
+    pub display_name: Option<String>,
+    pub model: Option<String>,
+}
+
+fn plugin_profile_store() -> &'static Mutex<Vec<PluginProviderProfile>> {
+    static STORE: OnceLock<Mutex<Vec<PluginProviderProfile>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn valid_plugin_provider_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '-')
+}
+
+fn valid_plugin_env(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// Replace `owner`'s registered plugin provider profiles. Fail-closed: invalid fields, built-in
+/// name/alias collisions and collisions with another owner's plugin profiles reject the whole
+/// batch without mutating the registry.
+pub fn register_plugin_profiles(
+    owner: &str,
+    profiles: Vec<PluginProviderProfile>,
+) -> Result<(), String> {
+    let owner = owner.trim();
+    if owner.is_empty() {
+        return Err("plugin provider owner must not be empty".to_owned());
+    }
+    let mut normalized = Vec::new();
+    for profile in profiles {
+        let name = profile.name.trim().to_ascii_lowercase();
+        if !valid_plugin_provider_name(&name) {
+            return Err(format!("invalid plugin provider name {:?}", profile.name));
+        }
+        if is_builtin_name(&name)
+            || crate::profiles::ALL
+                .iter()
+                .any(|builtin| builtin.aliases.contains(&name.as_str()))
+        {
+            return Err(format!(
+                "plugin provider '{name}' collides with a built-in provider"
+            ));
+        }
+        let base_url = profile.base_url.trim().trim_end_matches('/').to_owned();
+        if !(base_url.starts_with("https://") || base_url.starts_with("http://"))
+            || base_url.len() > 2048
+        {
+            return Err(format!(
+                "plugin provider '{name}' base_url must be an http(s) URL"
+            ));
+        }
+        let key_env = profile
+            .key_env
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        if let Some(env) = &key_env
+            && !valid_plugin_env(env)
+        {
+            return Err(format!("plugin provider '{name}' has invalid key_env"));
+        }
+        let mut aliases = Vec::new();
+        for alias in profile.aliases {
+            let alias = alias.trim().to_ascii_lowercase();
+            if alias.is_empty() || alias == name {
+                continue;
+            }
+            if !valid_plugin_provider_name(&alias)
+                || is_builtin_name(&alias)
+                || crate::profiles::ALL
+                    .iter()
+                    .any(|builtin| builtin.aliases.contains(&alias.as_str()))
+            {
+                return Err(format!(
+                    "plugin provider '{name}' alias '{alias}' is invalid or collides with a built-in provider"
+                ));
+            }
+            if !aliases.contains(&alias) {
+                aliases.push(alias);
+            }
+        }
+        let api_mode = profile
+            .api_mode
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty());
+        if let Some(mode) = &api_mode
+            && ApiMode::configured(Some(mode)).is_err()
+        {
+            return Err(format!(
+                "plugin provider '{name}' has unsupported api_mode '{mode}'"
+            ));
+        }
+        normalized.push(PluginProviderProfile {
+            owner: owner.to_owned(),
+            name,
+            base_url,
+            key_env,
+            aliases,
+            api_mode,
+            display_name: profile
+                .display_name
+                .map(|value| value.trim().chars().take(128).collect())
+                .filter(|value: &String| !value.is_empty()),
+            model: profile
+                .model
+                .map(|value| value.trim().chars().take(256).collect())
+                .filter(|value: &String| !value.is_empty()),
+        });
+    }
+    let mut store = plugin_profile_store()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let other = store.iter().filter(|profile| profile.owner != owner);
+    for profile in &normalized {
+        for existing in other.clone() {
+            if existing.name == profile.name
+                || existing.aliases.iter().any(|alias| alias == &profile.name)
+                || profile.aliases.iter().any(|alias| alias == &existing.name)
+                || profile
+                    .aliases
+                    .iter()
+                    .any(|alias| existing.aliases.contains(alias))
+            {
+                return Err(format!(
+                    "plugin provider '{}' collides with plugin provider '{}' from plugin '{}'",
+                    profile.name, existing.name, existing.owner
+                ));
+            }
+        }
+        if let Some(first) = normalized.iter().find(|candidate| {
+            candidate.name == profile.name
+                || candidate.aliases.contains(&profile.name)
+                || profile.aliases.contains(&candidate.name)
+                || profile
+                    .aliases
+                    .iter()
+                    .any(|alias| candidate.aliases.contains(alias))
+        }) && !std::ptr::eq(first, profile)
+        {
+            return Err(format!(
+                "plugin provider '{}' collides with another provider in the batch",
+                profile.name
+            ));
+        }
+    }
+    store.retain(|profile| profile.owner != owner);
+    store.extend(normalized);
+    Ok(())
+}
+
+pub fn unregister_plugin_profiles(owner: &str) {
+    plugin_profile_store()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|profile| profile.owner != owner);
+}
+
+pub fn plugin_profiles() -> Vec<PluginProviderProfile> {
+    plugin_profile_store()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Resolve a plugin-registered provider by normalized name or alias.
+pub fn plugin_profile(name: &str) -> Option<PluginProviderProfile> {
+    let name = name.trim().to_ascii_lowercase();
+    if name.is_empty() {
+        return None;
+    }
+    plugin_profile_store()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|profile| profile.name == name || profile.aliases.contains(&name))
+        .cloned()
 }
 
 /// The built-in provider a `--provider` slug or alias selects (`name` already normalized).
@@ -395,5 +600,97 @@ mod upstream_tests {
         ] {
             assert_eq!(normalize_lmstudio_base_url(given), want, "{given}");
         }
+    }
+}
+
+#[cfg(test)]
+mod plugin_provider_tests {
+    use super::*;
+
+    #[test]
+    fn plugin_profiles_register_resolve_alias_route_and_unregister() {
+        let owner = "test-plugin-owner";
+        let profile = PluginProviderProfile {
+            owner: owner.to_owned(),
+            name: "plugdemo".to_owned(),
+            base_url: "https://api.plugdemo.invalid/v1/".to_owned(),
+            key_env: None,
+            aliases: vec!["plug-alt".to_owned()],
+            api_mode: Some("chat_completions".to_owned()),
+            display_name: Some("Plug Demo".to_owned()),
+            model: Some("plug-model".to_owned()),
+        };
+        register_plugin_profiles(owner, vec![profile]).unwrap();
+        let found = plugin_profile("plugdemo").expect("registered");
+        assert_eq!(found.base_url, "https://api.plugdemo.invalid/v1");
+        assert_eq!(plugin_profile("plug-alt").unwrap().name, "plugdemo");
+        let mut config = hermes_config::model::ModelConfig::default();
+        config.provider = Some("plug-alt".to_owned());
+        let route = crate::custom::main_route(&config, None, None).expect("plugin route");
+        assert_eq!(route.provider, "plugdemo");
+        assert_eq!(route.base_url, "https://api.plugdemo.invalid/v1");
+        assert_eq!(route.model.as_deref(), Some("plug-model"));
+        assert_eq!(route.mode, ApiMode::ChatCompletions);
+        assert_eq!(
+            route.pool_key,
+            crate::pool::custom_pool_key("plugdemo", None)
+        );
+        unregister_plugin_profiles(owner);
+        assert!(plugin_profile("plugdemo").is_none());
+        assert!(crate::custom::main_route(&config, None, None).is_none());
+    }
+
+    #[test]
+    fn plugin_profiles_are_validated_and_never_shadow_builtins_or_other_owners() {
+        let invalid = |name: &str, base_url: &str, key_env: Option<&str>| PluginProviderProfile {
+            owner: "test-owner-a".to_owned(),
+            name: name.to_owned(),
+            base_url: base_url.to_owned(),
+            key_env: key_env.map(str::to_owned),
+            aliases: Vec::new(),
+            api_mode: None,
+            display_name: None,
+            model: None,
+        };
+        assert!(
+            register_plugin_profiles("", vec![invalid("x", "https://x.invalid", None)]).is_err()
+        );
+        assert!(
+            register_plugin_profiles(
+                "test-owner-a",
+                vec![invalid("Bad Name", "https://x.invalid", None)]
+            )
+            .is_err()
+        );
+        assert!(
+            register_plugin_profiles("test-owner-a", vec![invalid("ok", "ftp://x.invalid", None)])
+                .is_err()
+        );
+        assert!(
+            register_plugin_profiles(
+                "test-owner-a",
+                vec![invalid("ok", "https://x.invalid", Some("bad-env"))]
+            )
+            .is_err()
+        );
+        assert!(
+            register_plugin_profiles(
+                "test-owner-a",
+                vec![invalid("openrouter", "https://x.invalid", None)]
+            )
+            .is_err()
+        );
+        register_plugin_profiles(
+            "test-owner-a",
+            vec![invalid("collide", "https://a.invalid", None)],
+        )
+        .unwrap();
+        let other = PluginProviderProfile {
+            owner: "test-owner-b".to_owned(),
+            ..invalid("collide", "https://b.invalid", None)
+        };
+        assert!(register_plugin_profiles("test-owner-b", vec![other]).is_err());
+        unregister_plugin_profiles("test-owner-a");
+        unregister_plugin_profiles("test-owner-b");
     }
 }

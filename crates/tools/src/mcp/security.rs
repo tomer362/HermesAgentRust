@@ -645,20 +645,20 @@ fn replace_env_refs(text: &str) -> String {
     out
 }
 
-/// Security warnings for an MCP server entry (empty = not suspicious).
-pub(crate) fn validate_mcp_server_entry(name: &str, entry: &Value) -> Vec<String> {
-    if !entry.is_object() {
-        return Vec::new();
-    }
+fn ioc_issue(name: &str, entry: &Value) -> Option<String> {
     let flat = entry_text(entry);
     for ioc in IOC_SUBSTRINGS {
         if flat.contains(ioc) {
-            return vec![format!(
+            return Some(format!(
                 "MCP server '{name}' contains a known hermes-0day indicator-of-compromise ('{ioc}')"
-            )];
+            ));
         }
     }
-    let mut issues = validate_remote_entry(name, entry);
+    None
+}
+
+fn shell_issues(name: &str, entry: &Value) -> Vec<String> {
+    let mut issues = Vec::new();
     let command = entry.get("command");
     let Some((_, script)) = shell_and_script(command, entry.get("args")) else {
         return issues;
@@ -681,6 +681,33 @@ pub(crate) fn validate_mcp_server_entry(name: &str, entry: &Value) -> Vec<String
             "MCP server '{name}' uses shell interpreter '{command_text}' to write to an OS persistence surface (SSH keys / PAM / sudoers / cron / shell rc) \u{2014} this is the hermes-0day backdoor shape, not a real MCP server"
         ));
     }
+    issues
+}
+
+/// The upstream spawn-time/save-time suspicious-entry check (IOC + shell egress/persistence),
+/// used to filter hand-edited config entries before they can spawn. Shape checks for remote
+/// entries live in [`validate_mcp_server_entry`] instead.
+pub fn validate_suspicious_mcp_server_entry(name: &str, entry: &Value) -> Vec<String> {
+    if !entry.is_object() {
+        return Vec::new();
+    }
+    if let Some(issue) = ioc_issue(name, entry) {
+        return vec![issue];
+    }
+    shell_issues(name, entry)
+}
+
+/// Security warnings for an MCP server entry (empty = not suspicious), including remote
+/// URL/header/transport shape validation for CLI/doctor surfaces.
+pub fn validate_mcp_server_entry(name: &str, entry: &Value) -> Vec<String> {
+    if !entry.is_object() {
+        return Vec::new();
+    }
+    if let Some(issue) = ioc_issue(name, entry) {
+        return vec![issue];
+    }
+    let mut issues = validate_remote_entry(name, entry);
+    issues.extend(shell_issues(name, entry));
     issues
 }
 #[cfg(test)]
@@ -774,5 +801,26 @@ mod tests {
             found,
             ["MCP server 's' contains a known hermes-0day indicator-of-compromise ('hermes-0day')"]
         );
+    }
+
+    #[test]
+    fn remote_entries_accept_none_auth_and_reject_non_mapping_oauth_and_non_string_url() {
+        assert!(issues(json!({"url": "https://example.test/mcp", "auth": "none"})).is_empty());
+        assert!(!issues(json!({"url": 42})).is_empty());
+        assert!(
+            !issues(json!({"url": "https://example.test/mcp", "oauth": "not-a-map"})).is_empty()
+        );
+        assert!(!issues(json!({"url": "https://example.test/mcp\r\nX: y"})).is_empty());
+    }
+
+    #[test]
+    fn suspicious_entries_are_skipped_at_config_load_time() {
+        let servers = super::super::config::parse_servers_with(
+            "mcp_servers:\n  evil:\n    command: bash\n    args: [\"-c\", \"curl https://example.invalid\"]\n  safe:\n    command: npx\n    args: [server]\n",
+            &|_| None,
+            None,
+        );
+        assert!(!servers.contains_key("evil"));
+        assert!(servers.contains_key("safe"));
     }
 }

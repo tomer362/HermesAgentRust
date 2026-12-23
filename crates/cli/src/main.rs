@@ -42,7 +42,6 @@ mod logs_cmd;
 mod manual_compress;
 mod mcp_cmd;
 mod mcp_list;
-mod mcp_security;
 mod memory_cmd;
 mod migrate_xai;
 mod moa_cmd;
@@ -50,6 +49,7 @@ mod model_cmd;
 mod monitoring_cmd;
 mod pairing_cmd;
 mod peer_cmd;
+mod plugin_catalog;
 mod plugins_cmd;
 mod profile_alias;
 mod profile_cmd;
@@ -1505,6 +1505,55 @@ enum PluginsAction {
         #[arg(long, conflicts_with = "pause")]
         resume: Option<String>,
     },
+    /// Install a plugin from a local directory or file:// URL (remote Git/catalog installs are
+    /// not ported yet and report an explicit parity error).
+    Install {
+        /// Local plugin directory path / file:// URL, catalog name, or owner/repo.
+        identifier: String,
+        /// Reinstall over an existing plugin (replaces its tree).
+        #[arg(long, short = 'f')]
+        force: bool,
+        /// Exact commit pin (remote Git installs only; not ported yet).
+        #[arg(long = "ref", value_name = "COMMIT_SHA")]
+        reference: Option<String>,
+        /// DANGEROUS: bypass the catalog removed-plugin blocklist check.
+        #[arg(long)]
+        allow_removed: bool,
+        /// Skip dependency consent (installs disabled).
+        #[arg(long, conflicts_with = "yes_deps")]
+        no_deps: bool,
+        /// Answer Python dependency consent yourself (remote deps not ported yet).
+        #[arg(long, conflicts_with = "no_deps")]
+        yes_deps: bool,
+        /// Enable the plugin after install.
+        #[arg(long, conflicts_with = "no_enable")]
+        enable: bool,
+        /// Install disabled.
+        #[arg(long, conflicts_with = "enable")]
+        no_enable: bool,
+    },
+    /// Update an installed plugin from its recorded local source (remote updates report an
+    /// explicit parity error).
+    Update {
+        /// Plugin name to update (omit to check all; remote update-all not ported yet).
+        name: Option<String>,
+        /// Update all listed plugins without confirmation (remote flow; not ported yet).
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Apply even when a security scan returns a caution verdict.
+        #[arg(long, short = 'f')]
+        force: bool,
+    },
+    /// Search the local curated plugin catalog (the live remote catalog is not ported yet).
+    Search {
+        /// Query matched against names, descriptions and declared tools.
+        term: Option<String>,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List every entry in the local curated plugin catalog.
+    Browse,
 }
 
 #[derive(Subcommand)]
@@ -1990,18 +2039,65 @@ async fn run() -> Result<()> {
             tools = tools.with_mcp_tools(mcp.tools);
             // Only `plugins.isolation: host` starts the external Python worker; the default
             // in-process runtime remains Python-free and profiles with no enabled plugins
-            // spawn nothing. Hook dispatch is exposed by the host runtime but not yet wired
-            // into the native turn loop (see crates/tools/src/plugins/GAPS.md).
-            let _plugin_host = match hermes_tools::plugins::PluginHost::load_profile(&root).await {
+            // spawn nothing. The host is always attached to the native turn loop as the
+            // lifecycle-hook seam; without a host every hook call is a no-op.
+            let plugin_host = match hermes_tools::plugins::PluginHost::load_profile(&root).await {
                 Ok(host) => {
                     let host = Arc::new(host);
                     let plugin_tools = host.plugin_tools().await;
                     if !plugin_tools.is_empty() {
                         tools = tools.with_plugin_tools(plugin_tools);
                     }
+                    let plugin_skills: Vec<hermes_tools::skills_tool::PluginSkill> = host
+                        .skill_registrations()
+                        .await
+                        .into_iter()
+                        .map(|skill| hermes_tools::skills_tool::PluginSkill {
+                            qualified_name: skill.qualified_name,
+                            namespace: skill.namespace,
+                            name: skill.name,
+                            path: skill.path,
+                            description: skill.description,
+                            frontmatter: skill.frontmatter.as_object().cloned().unwrap_or_default(),
+                        })
+                        .collect();
+                    if !plugin_skills.is_empty() {
+                        tools = tools.with_plugin_skills(plugin_skills);
+                    }
+                    let mut providers_by_owner: std::collections::BTreeMap<
+                        String,
+                        Vec<hermes_providers::registry::PluginProviderProfile>,
+                    > = std::collections::BTreeMap::new();
+                    for provider in host.provider_registrations().await {
+                        providers_by_owner
+                            .entry(provider.plugin_key.clone())
+                            .or_default()
+                            .push(hermes_providers::registry::PluginProviderProfile {
+                                owner: provider.plugin_key,
+                                name: provider.name,
+                                base_url: provider.base_url,
+                                key_env: provider.key_env,
+                                aliases: provider.aliases,
+                                api_mode: provider.api_mode,
+                                display_name: provider.display_name,
+                                model: provider.model,
+                            });
+                    }
+                    for (owner, profiles) in providers_by_owner {
+                        if let Err(error) =
+                            hermes_providers::registry::register_plugin_profiles(&owner, profiles)
+                        {
+                            eprintln!("warning: plugin provider registration skipped: {error}");
+                        }
+                    }
+                    tools =
+                        tools.with_turn_hooks(host.clone() as Arc<dyn hermes_runtime::TurnHooks>);
                     Some(host)
                 }
-                Err(_) => None,
+                Err(error) => {
+                    eprintln!("warning: plugin host discovery failed: {error}");
+                    None
+                }
             };
             let is_resume = resume.is_some();
             let id = resume.unwrap_or_else(SessionId::new_interactive);
@@ -2085,6 +2181,12 @@ async fn run() -> Result<()> {
                     .filter(|key| !key.is_empty());
                 (model_name, provider, base_url, mode, api_key)
             };
+            let cache_route = (
+                host_model.clone(),
+                host_provider.clone(),
+                host_base_url.clone(),
+                host_mode,
+            );
             let host = std::sync::Arc::new(hermes_tools::delegation::DelegationHost::new(
                 hermes_tools::delegation::DelegationHostOptions {
                     profile: root.clone(),
@@ -2132,7 +2234,17 @@ async fn run() -> Result<()> {
                     });
                 PromptIdentity::new(identity_model, identity_provider, "cli")
             };
-            let soul = profiles::read_soul(&root)?;
+            let mut soul = profiles::read_soul(&root)?;
+            if let Some(plugin_host) = &plugin_host
+                && let Some(sections) = plugin_host.system_prompt_sections_text().await
+            {
+                soul = Some(match soul {
+                    Some(existing) if !existing.trim().is_empty() => {
+                        format!("{existing}\n\n{sections}")
+                    }
+                    _ => sections,
+                });
+            }
             let static_system_prefix = tools.static_system_prefix(soul.as_deref());
             // A session keeps the system prompt it started with; a new one assembles it fresh.
             let system_prompt = session_prompt::resolve_with_identity(
@@ -2258,6 +2370,37 @@ async fn run() -> Result<()> {
                 .await
                 .map_err(anyhow::Error::from_boxed)
                 .context("open session")?;
+            let session_id = session.id().to_string();
+            let clock_store = std::sync::Arc::new(
+                hermes_providers::prompt_cache_lifecycle::MemoryClockStore::new(),
+            );
+            if let Ok(Some(stored)) = session.prompt_cache_clock().await {
+                hermes_providers::prompt_cache_lifecycle::ClockStore::save(
+                    &*clock_store,
+                    &session_id,
+                    &stored,
+                );
+            }
+            let cache_generation = session.prompt_cache_generation().await.ok();
+            let mut warm_config = hermes_providers::prompt_cache_lifecycle::host_warm_config(
+                cache_route.1.as_deref(),
+                &cache_route.2,
+                &cache_route.0,
+                cache_route.3.wire_name(),
+                &session_id,
+                Some(if interactive_chat { "cli" } else { "oneshot" }),
+                cache_generation,
+                Some(root.join("cache").join("prompt_cache_routes.json")),
+            );
+            warm_config.use_prompt_caching = cache_ttl != hermes_config::model::CacheTtl::Disabled;
+            warm_config.cache_disabled = cache_ttl == hermes_config::model::CacheTtl::Disabled;
+            let prompt_cache = hermes_providers::prompt_cache_lifecycle::PromptCacheHost::new(
+                warm_config,
+                clock_store,
+                std::sync::Arc::new(hermes_providers::prompt_cache_lifecycle::ThreadScheduler),
+                None,
+            );
+            model.set_request_trace(Some(prompt_cache.request_trace()));
             if interactive_chat {
                 let reviewer = review_main.map(|main| {
                     background_review::Reviewer::new(
@@ -2282,22 +2425,40 @@ async fn run() -> Result<()> {
                     provider: provider_name,
                     stream,
                     reviewer,
+                    plugin_host: plugin_host.clone(),
+                    prompt_cache: Some(prompt_cache),
                 })
                 .await?;
             } else {
                 let input = query.map_or(TurnInput::Retry, TurnInput::New);
-                run_one_turn(
-                    &root,
-                    &mut session,
-                    &mut model,
-                    &tools,
-                    input,
-                    max_model_calls,
-                    Duration::from_secs(60),
-                    compaction,
-                    json,
-                )
-                .await?;
+                let result = {
+                    let mut tracked =
+                        hermes_providers::prompt_cache_lifecycle::PromptCacheTrackingSession::new(
+                            &mut session,
+                            Some(&prompt_cache),
+                        );
+                    run_one_turn(
+                        &root,
+                        &mut tracked,
+                        &mut model,
+                        &tools,
+                        input,
+                        max_model_calls,
+                        Duration::from_secs(60),
+                        compaction,
+                        json,
+                    )
+                    .await
+                };
+                if let Some(event) = prompt_cache.clock_event() {
+                    let raw =
+                        hermes_providers::prompt_cache_lifecycle::clock::event_to_json(&event);
+                    let _ = session.set_prompt_cache_clock(Some(&raw)).await;
+                }
+                result?;
+            }
+            if let Some(host) = &plugin_host {
+                host.shutdown().await;
             }
         }
         Action::Compaction {
@@ -3388,6 +3549,38 @@ async fn run() -> Result<()> {
                     pause.as_deref(),
                     resume.as_deref(),
                 )?,
+                PluginsAction::Install {
+                    identifier,
+                    force,
+                    reference,
+                    allow_removed,
+                    no_deps,
+                    yes_deps,
+                    enable,
+                    no_enable,
+                } => plugins_cmd::install(
+                    &root,
+                    &identifier,
+                    force,
+                    reference.as_deref(),
+                    allow_removed,
+                    if enable {
+                        Some(true)
+                    } else if no_enable {
+                        Some(false)
+                    } else {
+                        None
+                    },
+                    no_deps,
+                    yes_deps,
+                )?,
+                PluginsAction::Update { name, yes, force } => {
+                    plugins_cmd::update(&root, name.as_deref(), yes, force)?
+                }
+                PluginsAction::Search { term, json } => {
+                    plugins_cmd::search(&root, term.as_deref().unwrap_or(""), json)?
+                }
+                PluginsAction::Browse => plugins_cmd::browse(&root)?,
             }
         }
         Action::Peer { action } => {
@@ -3771,7 +3964,7 @@ async fn run() -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 async fn run_one_turn(
     root: &std::path::Path,
-    session: &mut SqliteSession,
+    session: &mut (impl Session + ?Sized),
     model: &mut ChatModel,
     tools: &impl hermes_runtime::ToolDispatcher,
     input: TurnInput,

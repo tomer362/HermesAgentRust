@@ -3,10 +3,12 @@
 pub mod approval;
 pub mod clock;
 pub mod compaction;
+pub mod completion_notices;
 pub mod cron_expression;
 pub mod cron_planning;
 pub mod goal;
 pub mod heartbeat;
+pub mod monitoring;
 pub mod pricing;
 pub mod state_meta;
 pub mod subagent;
@@ -226,6 +228,28 @@ pub trait ToolDispatcher: Sync + Send {
     /// Attach the live turn cancellation token so long-running tools (notably
     /// `delegate_task`) can propagate a parent cancel to their work.
     fn set_cancel(&self, _cancel: CancellationToken) {}
+
+    /// Optional lifecycle hooks wired into the native turn loop (pre/post tool calls, pre/post
+    /// LLM-turn calls and session start/end events).
+    fn turn_hooks(&self) -> Option<&dyn TurnHooks> {
+        None
+    }
+}
+
+/// Lifecycle hooks invoked by the native turn loop at tool, LLM-turn and session boundaries.
+/// Implementations are optional (`ToolDispatcher::turn_hooks` returns `None` by default) and are
+/// expected to be fail-open observers/guards: the plugin host isolates callback failures and
+/// fails closed only for `pre_tool_call` and `pre_llm_call` block directives.
+#[async_trait]
+pub trait TurnHooks: Send + Sync {
+    /// Invoke one lifecycle hook with a JSON payload and return its non-null results.
+    async fn invoke_hook(&self, name: &str, payload: serde_json::Value) -> Vec<serde_json::Value>;
+
+    /// Apply a request middleware chain (`tool_request`, `llm_request`) and return the effective
+    /// payload. The default leaves the payload unchanged.
+    async fn apply_middleware(&self, _kind: &str, payload: serde_json::Value) -> serde_json::Value {
+        payload
+    }
 }
 
 /// A store provides one active writer lease per session.
@@ -302,6 +326,8 @@ pub enum TurnError {
     Empty,
     #[error("model returned an empty tool batch or an invalid tool call ID")]
     InvalidCall,
+    #[error("{0}")]
+    Blocked(String),
     #[error("{operation} failed: {source}")]
     Adapter {
         operation: &'static str,
@@ -496,6 +522,70 @@ pub async fn run_turn_steered(
     limits: TurnLimits,
     steer: Option<&SteerQueue>,
 ) -> Result<CommittedTurn, TurnError> {
+    let hooks = tools.turn_hooks();
+    let session_id = session.id().as_str().to_owned();
+    let result = run_turn_core(
+        session,
+        model,
+        tools,
+        input,
+        events,
+        cancel.clone(),
+        limits,
+        steer,
+        hooks,
+    )
+    .await;
+    if let Some(hooks) = hooks {
+        let (completed, turn_exit_reason) = match &result {
+            Ok(_) => (true, "completed"),
+            Err(TurnError::Blocked(_)) => (false, "blocked_by_plugin_pre_llm_call"),
+            Err(TurnError::Cancelled) => (false, "interrupted"),
+            Err(TurnError::Deadline) => (false, "timeout"),
+            Err(TurnError::Budget) => (false, "max_iterations"),
+            Err(_) => (false, "error"),
+        };
+        if let Ok(committed) = &result {
+            let _ = hooks
+                .invoke_hook(
+                    "post_llm_call",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "assistant_response": committed.response,
+                        "platform": "native",
+                    }),
+                )
+                .await;
+        }
+        let _ = hooks
+            .invoke_hook(
+                "on_session_end",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "completed": completed,
+                    "failed": !completed,
+                    "interrupted": matches!(result, Err(TurnError::Cancelled)),
+                    "turn_exit_reason": turn_exit_reason,
+                    "platform": "native",
+                }),
+            )
+            .await;
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_turn_core(
+    session: &mut (impl Session + ?Sized),
+    model: &mut (impl Model + ?Sized),
+    tools: &(impl ToolDispatcher + ?Sized),
+    input: TurnInput,
+    events: mpsc::Sender<TurnEvent>,
+    cancel: CancellationToken,
+    limits: TurnLimits,
+    steer: Option<&SteerQueue>,
+    hooks: Option<&dyn TurnHooks>,
+) -> Result<CommittedTurn, TurnError> {
     let deadline = tokio::time::sleep(limits.timeout);
     tokio::pin!(deadline);
     tools.set_cancel(cancel.clone());
@@ -526,6 +616,21 @@ pub async fn run_turn_steered(
     let turn_tail = last_user.map_or(&[][..], |index| &transcript[index + 1..]);
     let mut pending = pending_tools(turn_tail)?;
     let mut call_ids = HashSet::new();
+    let is_first_turn = !transcript
+        .iter()
+        .any(|message| matches!(message, Message::User { .. }));
+    if is_first_turn && let Some(hooks) = hooks {
+        let _ = hooks
+            .invoke_hook(
+                "on_session_start",
+                serde_json::json!({
+                    "session_id": session.id().as_str(),
+                    "model": serde_json::Value::Null,
+                    "platform": "native",
+                }),
+            )
+            .await;
+    }
     match input {
         TurnInput::New(content) => {
             if !pending.is_empty() {
@@ -576,8 +681,66 @@ pub async fn run_turn_steered(
                 &events,
                 &cancel,
                 deadline.as_mut(),
+                hooks,
             )
             .await?;
+        }
+    }
+    if let Some(hooks) = hooks {
+        let last_user = transcript
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                Message::User { content } => Some(content.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let results = hooks
+            .invoke_hook(
+                "pre_llm_call",
+                serde_json::json!({
+                    "session_id": session.id().as_str(),
+                    "user_message": last_user,
+                    "message_count": transcript.len(),
+                    "is_first_turn": is_first_turn,
+                    "model": serde_json::Value::Null,
+                    "platform": "native",
+                }),
+            )
+            .await;
+        let mut contexts = Vec::new();
+        for result in results {
+            if let Some(object) = result.as_object() {
+                if object.get("action").and_then(serde_json::Value::as_str) == Some("block") {
+                    if let Some(message) = object
+                        .get("message")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|message| !message.is_empty())
+                    {
+                        return Err(TurnError::Blocked(message.to_owned()));
+                    }
+                } else if let Some(context) = object
+                    .get("context")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|context| !context.is_empty())
+                {
+                    contexts.push(context.to_owned());
+                }
+            } else if let Some(context) = result
+                .as_str()
+                .map(str::trim)
+                .filter(|context| !context.is_empty())
+            {
+                contexts.push(context.to_owned());
+            }
+        }
+        if !contexts.is_empty()
+            && let Some(Message::User { content }) = transcript.last_mut()
+        {
+            content.push_str("\n\n");
+            content.push_str(&contexts.join("\n\n"));
         }
     }
 
@@ -884,6 +1047,7 @@ pub async fn run_turn_steered(
                     &events,
                     &cancel,
                     deadline.as_mut(),
+                    hooks,
                 )
                 .await?;
                 deliver_steer(session, steer, &mut transcript).await?;
@@ -991,6 +1155,148 @@ fn prepare_tools(
         .collect()
 }
 
+struct PreToolDirective {
+    block: Option<String>,
+    approve: Option<String>,
+    modified_args: Option<serde_json::Value>,
+}
+
+fn parse_pre_tool_results(
+    results: &[serde_json::Value],
+    original_args: &serde_json::Value,
+) -> PreToolDirective {
+    let mut directive = PreToolDirective {
+        block: None,
+        approve: None,
+        modified_args: None,
+    };
+    let mut merged = original_args.as_object().cloned();
+    for result in results {
+        let Some(object) = result.as_object() else {
+            continue;
+        };
+        match object.get("action").and_then(serde_json::Value::as_str) {
+            Some("modify") => {
+                if let Some(partial) = object.get("args").and_then(serde_json::Value::as_object)
+                    && !partial.is_empty()
+                {
+                    let target = merged.get_or_insert_with(serde_json::Map::new);
+                    for (key, value) in partial {
+                        target.insert(key.clone(), value.clone());
+                    }
+                    directive.modified_args = merged.clone().map(serde_json::Value::Object);
+                }
+            }
+            Some("block") => {
+                let message = object
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|message| !message.is_empty());
+                if let Some(message) = message {
+                    return PreToolDirective {
+                        block: Some(message.to_owned()),
+                        approve: None,
+                        modified_args: directive.modified_args,
+                    };
+                }
+            }
+            Some("approve") if directive.approve.is_none() => {
+                directive.approve = Some(
+                    object
+                        .get("message")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                );
+            }
+            _ => {}
+        }
+    }
+    directive
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn emit_post_tool(
+    hooks: Option<&dyn TurnHooks>,
+    session_id: &str,
+    call: &ToolCall,
+    args: &serde_json::Value,
+    result: &str,
+    status: &str,
+    error_type: Option<&str>,
+    error_message: Option<&str>,
+    duration_ms: u128,
+) {
+    let Some(hooks) = hooks else { return };
+    let payload = serde_json::json!({
+        "session_id": session_id,
+        "tool_call_id": call.id,
+        "tool_name": call.name,
+        "args": args,
+        "result": result,
+        "status": status,
+        "error_type": error_type,
+        "error_message": error_message,
+        "duration_ms": duration_ms.min(u64::MAX as u128),
+        "platform": "native",
+    });
+    let _ = hooks.invoke_hook("post_tool_call", payload).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_blocked_tool_result(
+    call: &ToolCall,
+    reason: &str,
+    status: &str,
+    session: &mut (impl Session + ?Sized),
+    transcript: &mut Vec<Message>,
+    events: &mpsc::Sender<TurnEvent>,
+    cancel: &CancellationToken,
+    deadline: &mut Pin<&mut Sleep>,
+    hooks: Option<&dyn TurnHooks>,
+    session_id: &str,
+    started_at: std::time::Instant,
+) -> Result<(), TurnError> {
+    let content = serde_json::json!({ "error": reason }).to_string();
+    let result = Message::Tool {
+        tool_call_id: call.id.clone(),
+        content: content.clone(),
+        effect_disposition: Some(EffectDisposition::None),
+    };
+    session
+        .append(std::slice::from_ref(&result))
+        .await
+        .map_err(adapter("save blocked tool result"))?;
+    transcript.push(result);
+    let blocked = emit(
+        events,
+        TurnEvent::ToolBlocked {
+            id: call.id.clone(),
+        },
+    );
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(TurnError::Cancelled),
+        () = &mut *deadline => return Err(TurnError::Deadline),
+        result = blocked => result?,
+    }
+    emit_post_tool(
+        hooks,
+        session_id,
+        call,
+        &call.arguments,
+        &content,
+        status,
+        Some("plugin_block"),
+        Some(reason),
+        started_at.elapsed().as_millis(),
+    )
+    .await;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn execute_tools(
     calls: Vec<(ToolCall, ToolPreparation)>,
     tools: &(impl ToolDispatcher + ?Sized),
@@ -999,8 +1305,97 @@ async fn execute_tools(
     events: &mpsc::Sender<TurnEvent>,
     cancel: &CancellationToken,
     mut deadline: Pin<&mut Sleep>,
+    hooks: Option<&dyn TurnHooks>,
 ) -> Result<(), TurnError> {
-    for (call, preparation) in calls {
+    let session_id = session.id().as_str().to_owned();
+    for (mut call, preparation) in calls {
+        let started_at = std::time::Instant::now();
+        let mut preparation = preparation;
+        if let Some(hooks) = hooks {
+            // Request middleware may rewrite the effective arguments before the policy-focused
+            // pre_tool_call hooks, approval and execution see them.
+            let payload = serde_json::json!({
+                "session_id": session_id,
+                "tool_call_id": call.id,
+                "tool_name": call.name,
+                "args": call.arguments,
+                "original_args": call.arguments,
+                "platform": "native",
+            });
+            let updated = hooks.apply_middleware("tool_request", payload).await;
+            let args_changed = updated
+                .get("args")
+                .is_some_and(|args| args != &call.arguments);
+            if let Some(args) = updated.get("args") {
+                call.arguments = args.clone();
+            }
+            let mut modified = args_changed;
+            let pre_payload = serde_json::json!({
+                "session_id": session_id,
+                "tool_call_id": call.id,
+                "tool_name": call.name,
+                "args": call.arguments,
+                "platform": "native",
+            });
+            let results = hooks.invoke_hook("pre_tool_call", pre_payload).await;
+            let directive = parse_pre_tool_results(&results, &call.arguments);
+            if let Some(modified_args) = directive.modified_args
+                && modified_args != call.arguments
+            {
+                call.arguments = modified_args;
+                modified = true;
+            }
+            if let Some(message) = directive.block {
+                record_blocked_tool_result(
+                    &call,
+                    &message,
+                    "blocked",
+                    session,
+                    transcript,
+                    events,
+                    cancel,
+                    &mut deadline,
+                    Some(hooks),
+                    &session_id,
+                    started_at,
+                )
+                .await?;
+                continue;
+            }
+            if let Some(approve_message) = directive.approve {
+                let decision = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(TurnError::Cancelled),
+                    () = &mut deadline => return Err(TurnError::Deadline),
+                    decision = tools.approve_external(session.id(), &call) => decision,
+                };
+                if let Some(reason) = approval_refusal(decision) {
+                    let reason = if approve_message.trim().is_empty() {
+                        reason.to_owned()
+                    } else {
+                        format!("{approve_message}: {reason}")
+                    };
+                    record_blocked_tool_result(
+                        &call,
+                        &reason,
+                        "blocked",
+                        session,
+                        transcript,
+                        events,
+                        cancel,
+                        &mut deadline,
+                        Some(hooks),
+                        &session_id,
+                        started_at,
+                    )
+                    .await?;
+                    continue;
+                }
+            }
+            if modified {
+                preparation = tools.prepare(&call).map_err(adapter("tool"))?;
+            }
+        }
         let authorized = match preparation {
             ToolPreparation::Ready(ToolEffect::External) => {
                 let decision = tokio::select! {
@@ -1009,7 +1404,7 @@ async fn execute_tools(
                     () = &mut deadline => return Err(TurnError::Deadline),
                     decision = tools.approve_external(session.id(), &call) => decision,
                 };
-                match decision.refusal() {
+                match approval_refusal(decision) {
                     Some(reason) => Err(reason.to_owned()),
                     None => Ok(ToolEffect::External),
                 }
@@ -1020,23 +1415,20 @@ async fn execute_tools(
         let effect = match authorized {
             Ok(effect) => effect,
             Err(reason) => {
-                let result = Message::Tool {
-                    tool_call_id: call.id.clone(),
-                    content: serde_json::json!({ "error": reason }).to_string(),
-                    effect_disposition: Some(EffectDisposition::None),
-                };
-                session
-                    .append(std::slice::from_ref(&result))
-                    .await
-                    .map_err(adapter("save blocked tool result"))?;
-                transcript.push(result);
-                let blocked = emit(events, TurnEvent::ToolBlocked { id: call.id });
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return Err(TurnError::Cancelled),
-                    () = &mut deadline => return Err(TurnError::Deadline),
-                    result = blocked => result?,
-                }
+                record_blocked_tool_result(
+                    &call,
+                    &reason,
+                    "blocked",
+                    session,
+                    transcript,
+                    events,
+                    cancel,
+                    &mut deadline,
+                    hooks,
+                    &session_id,
+                    started_at,
+                )
+                .await?;
                 continue;
             }
         };
@@ -1059,11 +1451,62 @@ async fn execute_tools(
                 .await
                 .map_err(adapter("save tool checkpoint"))?;
         }
-        let content = tokio::select! {
+        let invoked = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(TurnError::Cancelled),
             () = &mut deadline => return Err(TurnError::Deadline),
-            result = tools.invoke(&call, transcript) => result.map_err(adapter("tool"))?,
+            result = tools.invoke(&call, transcript) => result,
+        };
+        let content = match invoked {
+            Ok(result) => {
+                emit_post_tool(
+                    hooks,
+                    &session_id,
+                    &call,
+                    &call.arguments,
+                    &result,
+                    "ok",
+                    None,
+                    None,
+                    started_at.elapsed().as_millis(),
+                )
+                .await;
+                if let Some(hooks) = hooks {
+                    let payload = serde_json::json!({
+                        "session_id": session_id,
+                        "tool_call_id": call.id,
+                        "tool_name": call.name,
+                        "args": call.arguments,
+                        "result": result,
+                        "status": "ok",
+                        "duration_ms": started_at.elapsed().as_millis().min(u64::MAX as u128),
+                        "platform": "native",
+                    });
+                    let transformed = hooks.invoke_hook("transform_tool_result", payload).await;
+                    transformed
+                        .into_iter()
+                        .find_map(|value| value.as_str().map(str::to_owned))
+                        .unwrap_or(result)
+                } else {
+                    result
+                }
+            }
+            Err(error) => {
+                let message = error.to_string();
+                emit_post_tool(
+                    hooks,
+                    &session_id,
+                    &call,
+                    &call.arguments,
+                    "",
+                    "error",
+                    None,
+                    Some(&message),
+                    started_at.elapsed().as_millis(),
+                )
+                .await;
+                return Err(adapter("tool")(error));
+            }
         };
         let result = Message::Tool {
             tool_call_id: call.id.clone(),
@@ -1085,6 +1528,10 @@ async fn execute_tools(
         }
     }
     Ok(())
+}
+
+fn approval_refusal(decision: ApprovalDecision) -> Option<&'static str> {
+    decision.refusal()
 }
 
 async fn emit(events: &mpsc::Sender<TurnEvent>, event: TurnEvent) -> Result<(), TurnError> {

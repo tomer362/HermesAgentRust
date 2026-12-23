@@ -214,6 +214,60 @@ pub fn route(
     }
 }
 
+fn plugin_route(
+    profile: crate::registry::PluginProviderProfile,
+    config: &ModelConfig,
+    explicit_base_url: Option<&str>,
+    explicit_mode: Option<ApiMode>,
+) -> Route {
+    let base_url = explicit_base_url
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .unwrap_or(&profile.base_url)
+        .trim_end_matches('/')
+        .to_owned();
+    let mode = explicit_mode
+        .or_else(|| {
+            profile
+                .api_mode
+                .as_deref()
+                .and_then(|value| ApiMode::configured(Some(value)).ok())
+        })
+        .unwrap_or_else(|| ApiMode::infer_from_url(&base_url));
+    let key = profile
+        .key_env
+        .as_deref()
+        .and_then(credentials::secret)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| {
+            eprintln!(
+                "Warning: plugin provider '{}' has no resolvable credential{}; request will be sent with placeholder {PLACEHOLDER_KEY}",
+                profile.name,
+                profile
+                    .key_env
+                    .as_deref()
+                    .map(|env| format!(" ({env})"))
+                    .unwrap_or_default()
+            );
+            PLACEHOLDER_KEY.to_owned()
+        });
+    Route {
+        provider: profile.name.clone(),
+        base_url,
+        model: profile.model.or_else(|| config.model.clone()),
+        mode,
+        key,
+        key_source: None,
+        headers: Vec::new(),
+        extra_body: None,
+        tls: TlsConfig::from_provider(None, None),
+        session_affinity_header: None,
+        affinity_key: None,
+        pool_key: crate::pool::custom_pool_key(&profile.name, None),
+    }
+}
+
 /// The route `model.provider` names when it selects a custom entry, with the caller's explicit
 /// `--base-url` and `--api-mode` composed over it. Anything else (unset, `auto`, a built-in or
 /// an unknown name) leaves the plain `model.base_url` route in charge.
@@ -230,6 +284,14 @@ pub fn main_route(
         return None;
     }
     let normalized = hermes_config::providers::normalize_name(provider);
+    if let Some(plugin) = crate::registry::plugin_profile(&normalized) {
+        return Some(plugin_route(
+            plugin,
+            config,
+            explicit_base_url,
+            explicit_mode,
+        ));
+    }
     let profile = crate::registry::route_profile(&normalized)?;
     if !matches!(
         profile.name,

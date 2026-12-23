@@ -51,7 +51,7 @@ pub(crate) const API_KEYS: [(&str, &str); 28] = [
     ("GITHUB_TOKEN", "github"),
 ];
 
-pub(crate) const PLATFORM_ENV: [(&str, &str); 12] = [
+pub(crate) const PLATFORM_ENV: [(&str, &str); 15] = [
     ("telegram", "TELEGRAM_BOT_TOKEN"),
     ("discord", "DISCORD_BOT_TOKEN"),
     ("slack", "SLACK_BOT_TOKEN"),
@@ -63,6 +63,9 @@ pub(crate) const PLATFORM_ENV: [(&str, &str); 12] = [
     ("matrix", "MATRIX_HOMESERVER"),
     ("mattermost", "MATTERMOST_URL"),
     ("teams", "TEAMS_CLIENT_ID"),
+    ("irc", "IRC_SERVER"),
+    ("google_chat", "GOOGLE_CHAT_SERVICE_ACCOUNT_JSON"),
+    ("ntfy", "NTFY_TOPIC"),
     ("api_server", "API_SERVER_KEY"),
 ];
 
@@ -458,6 +461,7 @@ const INTERESTING: [(&str, &str); 21] = [
 ];
 
 pub fn run(root: &Path, show_keys: bool) -> Result<()> {
+    hermes_config::secret_sources::hydrate_profile_secret_sources(root);
     println!("{}", report(root, show_keys)?);
     Ok(())
 }

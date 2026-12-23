@@ -120,10 +120,18 @@ pub struct PluginManifest {
     pub emits: Vec<String>,
     pub listens: Vec<String>,
     pub portable: bool,
+    /// `module:attr` target when this manifest came from a Python entry point.
+    pub entrypoint: Option<String>,
+    /// Distribution metadata directory (site-packages root) for entry-point imports.
+    pub distribution: Option<String>,
     pub raw: Value,
 }
 
 impl PluginManifest {
+    pub fn is_entrypoint(&self) -> bool {
+        self.entrypoint.is_some()
+    }
+
     /// Effective plugin id used for `plugins.enabled` / `plugins.entries` lookups.
     pub fn id(&self) -> &str {
         &self.key
@@ -409,12 +417,15 @@ pub fn parse_manifest(dir: &Path, source: &str, prefix: &str) -> Result<PluginMa
         emits: string_list(raw.get("emits")),
         listens: string_list(raw.get("listens")),
         portable,
+        entrypoint: None,
+        distribution: None,
         raw,
     })
 }
 
 fn scan_level(
     base: &Path,
+    source: &str,
     skip: &[&str],
     prefix: &str,
     depth: usize,
@@ -442,11 +453,11 @@ fn scan_level(
         }
         if manifest_file(&dir).is_none() {
             if depth == 0 {
-                scan_level(&dir, &[], dir_name, 1, seen, diagnostics);
+                scan_level(&dir, source, &[], dir_name, 1, seen, diagnostics);
             }
             continue;
         }
-        match parse_manifest(&dir, "user", prefix) {
+        match parse_manifest(&dir, source, prefix) {
             Ok(manifest) => seen.push(manifest),
             Err(error) => diagnostics.push(format!(
                 "skipping {}: {error}",
@@ -456,22 +467,336 @@ fn scan_level(
     }
 }
 
-/// Discover plugin manifests under `<profile>/plugins`, matching the CLI listing scan:
-/// sorted, root categories skipped, one nested category level, supporting both YAML and
-/// portable JSON manifests. Malformed manifests are skipped with a diagnostic.
-pub fn discover_plugins(profile: &Path) -> (Vec<PluginManifest>, Vec<String>) {
+/// Opt-in project plugins (`HERMES_ENABLE_PROJECT_PLUGINS=1`) and Python entry-point metadata
+/// (`hermes_agent.plugins` group) discovery seams. Entry-point scanning reads `*.dist-info` /
+/// `*.egg-info` `entry_points.txt` metadata directly, so discovery is deterministic and never
+/// imports plugin code in the host process.
+#[derive(Clone, Debug, Default)]
+pub struct PluginDiscoveryOptions {
+    pub include_project: bool,
+    pub project_dir: Option<PathBuf>,
+    pub entry_point_paths: Vec<PathBuf>,
+}
+
+impl PluginDiscoveryOptions {
+    /// Read the project-plugin opt-in and explicit entry-point search paths from the
+    /// environment. `HERMES_PLUGIN_ENTRYPOINT_PATHS` is a platform path-list separator.
+    pub fn from_env() -> Self {
+        let enabled = std::env::var("HERMES_ENABLE_PROJECT_PLUGINS")
+            .ok()
+            .map(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+            .unwrap_or(false);
+        let project_dir = enabled.then(|| {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(".hermes")
+                .join("plugins")
+        });
+        let mut entry_point_paths = Vec::new();
+        if let Some(value) = std::env::var_os("HERMES_PLUGIN_ENTRYPOINT_PATHS") {
+            entry_point_paths.extend(std::env::split_paths(&value));
+        }
+        if let Some(value) = std::env::var_os("HERMES_PLUGIN_ENTRYPOINT_DIR") {
+            let path = PathBuf::from(value);
+            if !path.as_os_str().is_empty() && !entry_point_paths.contains(&path) {
+                entry_point_paths.push(path);
+            }
+        }
+        Self {
+            include_project: enabled,
+            project_dir,
+            entry_point_paths,
+        }
+    }
+}
+
+fn env_enabled(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Discover manifests under `<profile>/plugins`, plus opt-in project plugins and entry-point
+/// metadata. One category level (`web/exa`), root categories skipped, later sources win on key
+/// collision (project > user > entrypoint), and entry points never shadow a directory plugin.
+pub fn discover_plugins_with_options(
+    profile: &Path,
+    options: &PluginDiscoveryOptions,
+) -> (Vec<PluginManifest>, Vec<String>) {
     let mut seen = Vec::new();
     let mut diagnostics = Vec::new();
     scan_level(
         &profile.join("plugins"),
+        "user",
         &SKIP_AT_ROOT,
         "",
         0,
         &mut seen,
         &mut diagnostics,
     );
+    let mut user_keys: BTreeSet<String> =
+        seen.iter().map(|manifest| manifest.key.clone()).collect();
+    if options.include_project || options.project_dir.is_some() {
+        let project_dir = options.project_dir.clone().unwrap_or_else(|| {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(".hermes")
+                .join("plugins")
+        });
+        let mut project = Vec::new();
+        scan_level(
+            &project_dir,
+            "project",
+            &[],
+            "",
+            0,
+            &mut project,
+            &mut diagnostics,
+        );
+        let project_keys: BTreeSet<String> = project
+            .iter()
+            .map(|manifest| manifest.key.clone())
+            .collect();
+        seen.retain(|manifest| !project_keys.contains(&manifest.key));
+        seen.extend(project);
+        user_keys.extend(project_keys);
+    }
+    let (entrypoints, entry_diagnostics) =
+        discover_entrypoint_manifests(&options.entry_point_paths);
+    diagnostics.extend(entry_diagnostics);
+    for manifest in entrypoints {
+        if !user_keys.contains(&manifest.key) {
+            seen.push(manifest);
+        }
+    }
     seen.sort_by(|left, right| left.key.cmp(&right.key).then(left.dir.cmp(&right.dir)));
-    (seen, diagnostics)
+    (dedupe_manifests(seen), diagnostics)
+}
+
+/// Discover Python entry-point manifests in `hermes_agent.plugins` from distribution metadata
+/// under `search_paths` (site-packages directories, or explicit `*.dist-info`/`*.egg-info`
+/// directories). Companion `hermes_agent.plugin_capabilities` entries `<name>.<capability>`
+/// declare capabilities without importing plugin code.
+pub fn discover_entrypoint_manifests(
+    search_paths: &[PathBuf],
+) -> (Vec<PluginManifest>, Vec<String>) {
+    const GROUP: &str = "hermes_agent.plugins";
+    const CAP_GROUP: &str = "hermes_agent.plugin_capabilities";
+    let mut manifests = Vec::new();
+    let mut diagnostics = Vec::new();
+    let mut seen = BTreeSet::new();
+    for search in search_paths {
+        let mut dist_dirs = Vec::new();
+        let name = search
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        if name.ends_with(".dist-info") || name.ends_with(".egg-info") {
+            dist_dirs.push(search.clone());
+        } else if let Ok(entries) = fs::read_dir(search) {
+            let mut children = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .collect::<Vec<_>>();
+            children.sort();
+            for child in children {
+                let child_name = child
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default();
+                if child.is_dir()
+                    && (child_name.ends_with(".dist-info") || child_name.ends_with(".egg-info"))
+                {
+                    dist_dirs.push(child);
+                }
+            }
+        }
+        for dist in dist_dirs {
+            let ep_file = dist.join("entry_points.txt");
+            let Ok(text) = fs::read_to_string(&ep_file) else {
+                continue;
+            };
+            let groups = parse_entry_points(&text);
+            let capability_entries = groups.get(CAP_GROUP).cloned().unwrap_or_default();
+            let Some(entries) = groups.get(GROUP) else {
+                continue;
+            };
+            let (version, summary) = read_distribution_metadata(&dist);
+            let dist_name = dist
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| {
+                    name.trim_end_matches(".dist-info")
+                        .trim_end_matches(".egg-info")
+                        .to_owned()
+                })
+                .unwrap_or_default();
+            for (ep_name, ep_value) in entries {
+                let ep_name = ep_name.trim();
+                let ep_value = ep_value.trim();
+                if ep_name.is_empty()
+                    || ep_name.len() > 128
+                    || ep_name
+                        .chars()
+                        .any(|ch| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.')))
+                {
+                    diagnostics.push(format!(
+                        "skipping entry point with invalid name {ep_name:?} in {}",
+                        ep_file.display()
+                    ));
+                    continue;
+                }
+                if ep_value.is_empty() || !ep_value.contains(':') && !ep_value.contains('.') {
+                    diagnostics.push(format!(
+                        "skipping entry point '{ep_name}' with invalid target {ep_value:?}"
+                    ));
+                    continue;
+                }
+                if !seen.insert(ep_name.to_owned()) {
+                    continue;
+                }
+                let declared: Vec<String> = capability_entries
+                    .iter()
+                    .filter(|(cap_name, cap_value)| {
+                        cap_value == ep_value
+                            && cap_name
+                                .strip_prefix(&format!("{ep_name}."))
+                                .is_some_and(|capability| VALID_CAPABILITIES.contains(&capability))
+                    })
+                    .filter_map(|(cap_name, _)| {
+                        cap_name
+                            .strip_prefix(&format!("{ep_name}."))
+                            .map(str::to_owned)
+                    })
+                    .collect();
+                manifests.push(PluginManifest {
+                    name: ep_name.to_owned(),
+                    version: version.clone(),
+                    description: summary.clone(),
+                    source: "entrypoint".to_owned(),
+                    dir: search.clone(),
+                    key: ep_name.to_owned(),
+                    kind: "standalone".to_owned(),
+                    manifest_version: 1,
+                    api_version: None,
+                    requires_hermes: String::new(),
+                    requires_plugins: Vec::new(),
+                    python_dependencies: Vec::new(),
+                    python_runtime: String::new(),
+                    provides_tools: Vec::new(),
+                    provides_hooks: Vec::new(),
+                    requires_env: Vec::new(),
+                    optional_env: Vec::new(),
+                    config_schema: BTreeMap::new(),
+                    capabilities: normalize_capabilities(Some(&Value::Array(
+                        declared.into_iter().map(Value::String).collect(),
+                    ))),
+                    emits: Vec::new(),
+                    listens: Vec::new(),
+                    portable: false,
+                    entrypoint: Some(ep_value.to_owned()),
+                    distribution: Some(dist_name.clone()),
+                    raw: serde_json::json!({"entrypoint": ep_value}),
+                });
+            }
+        }
+    }
+    manifests.sort_by(|left, right| left.key.cmp(&right.key));
+    (manifests, diagnostics)
+}
+
+fn parse_entry_points(text: &str) -> BTreeMap<String, Vec<(String, String)>> {
+    fn flush(
+        current: &Option<String>,
+        last: &mut Option<(String, String)>,
+        groups: &mut BTreeMap<String, Vec<(String, String)>>,
+    ) {
+        if let (Some(group), Some((name, value))) = (current.as_ref(), last.take())
+            && !name.is_empty()
+            && !value.is_empty()
+        {
+            groups.entry(group.clone()).or_default().push((name, value));
+        }
+    }
+    let mut groups: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut current: Option<String> = None;
+    let mut last: Option<(String, String)> = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            flush(&current, &mut last, &mut groups);
+            current = Some(line.trim_matches(['[', ']']).trim().to_owned());
+            continue;
+        }
+        if let Some((name, value)) = line.split_once('=') {
+            flush(&current, &mut last, &mut groups);
+            last = Some((name.trim().to_owned(), value.trim().to_owned()));
+        } else if let Some((_, value)) = last.as_mut() {
+            value.push(' ');
+            value.push_str(line);
+        }
+    }
+    flush(&current, &mut last, &mut groups);
+    groups
+}
+
+fn read_distribution_metadata(dist: &Path) -> (String, String) {
+    let metadata_path = dist.join("METADATA");
+    let text = fs::read_to_string(metadata_path).unwrap_or_default();
+    let mut version = String::new();
+    let mut summary = String::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            break;
+        }
+        if let Some(value) = line.strip_prefix("Version:") {
+            version = value.trim().to_owned();
+        } else if let Some(value) = line.strip_prefix("Summary:") {
+            summary = value.trim().to_owned();
+        }
+    }
+    if version.is_empty() {
+        let stem = dist
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .trim_end_matches(".dist-info")
+            .trim_end_matches(".egg-info");
+        if let Some((_, tail)) = stem.rsplit_once('-')
+            && tail.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+        {
+            version = tail.to_owned();
+        }
+    }
+    (version, summary)
+}
+
+/// Discover plugin manifests under `<profile>/plugins`, matching the CLI listing scan:
+/// sorted, root categories skipped, one nested category level, supporting both YAML and
+/// portable JSON manifests. Malformed manifests are skipped with a diagnostic.
+pub fn discover_plugins(profile: &Path) -> (Vec<PluginManifest>, Vec<String>) {
+    discover_plugins_with_options(
+        profile,
+        &PluginDiscoveryOptions {
+            include_project: env_enabled("HERMES_ENABLE_PROJECT_PLUGINS"),
+            project_dir: None,
+            entry_point_paths: Vec::new(),
+        },
+    )
 }
 
 /// Deduplicate manifests by key, keeping the first in scan order.
@@ -983,6 +1308,8 @@ mod tests {
             emits: Vec::new(),
             listens: Vec::new(),
             portable: false,
+            entrypoint: None,
+            distribution: None,
             raw: serde_json::json!({}),
         };
         let names = manifest.scoped_env_names();

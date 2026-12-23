@@ -238,3 +238,134 @@ detection, delivery target parsing and CLI status/dump/cron platform recognition
 - Loopback/fake HTTP/WebSocket servers test inbound normalization, signature/JWT/authz denial,
   media policy and SSRF rejection, chunking, threads/quotes/edits/reactions/typing, polling
   dedupe, error mapping, registry/settings/delivery wiring and ledger delivery.
+
+
+---
+
+# IRC / Google Chat / ntfy extension
+
+This branch adds bounded adapters for IRC (`crates/gateway/src/irc.rs`), Google Chat
+(`crates/gateway/src/google_chat.rs`) and ntfy (`crates/gateway/src/ntfy.rs`), wired through
+`PlatformRegistry::with_builtin`, `GatewaySettings` shorthand blocks, `serve` config-only
+enablement, delivery target parsing/ledger targets, CLI `dump`/`status` env recognition, cron
+home-channel/target recognition, webhook delivery-target lists and the config env catalog
+(`crates/config/src/defaults.json`).
+
+## IRC
+
+### Implemented
+- Config parsing from `platforms.irc` with `IRC_*` env precedence matching upstream
+  `_env_or_extra` (`server`, `port` default 6697, `nickname` default `hermes-bot`,
+  `channel` including comma-separated joins, `use_tls` default true, `server_password`,
+  `nickserv_password`, legacy `allowed_users`, `max_message_length` default 450,
+  `connect_timeout_ms`).
+- Plain TCP and TLS (`tokio-rustls` + `webpki-roots`) transport; `PASS`/`NICK`/`USER`
+  registration, bounded nick-collision retries (`432`/`433`), `464`/`465` rejection,
+  registration timeout, `PING`/`PONG`, optional NickServ IDENTIFY, channel JOINs, `QUIT` on
+  disconnect, and recorded fatal error codes.
+- Inbound `PRIVMSG` normalization: self-filter, CTCP ACTION (`/me`) conversion, other CTCP
+  suppression, channel (`#`/`&`) vs DM routing (DM chat id is the sender nick), case-insensitive
+  channel nickname addressing (`nick:`, `nick,`, `nick `), optional legacy nick allowlist, and
+  unique per-line message IDs/timestamps.
+- Outbound markdown stripping (bold/italic/code/fences/images/links), CR/LF/NUL protocol
+  injection neutralization, UTF-8-byte-aware chunking against the 512-byte IRC line limit and
+  configured max length, invalid-target rejection, and error results.
+- Authz env names `IRC_ALLOWED_USERS` / `IRC_ALLOW_ALL_USERS`; `Entry` required env
+  `IRC_SERVER` + `IRC_CHANNEL`.
+
+### Remaining gaps
+- No automatic reconnect loop after a dropped connection (connection-lost fatal state is
+  recorded); TLS handshake is implemented but not exercised against a live TLS server in tests.
+- NickServ identification is sent immediately without upstream's 2s settle delay; multi-channel
+  joins are sent as separate `JOIN` lines rather than one comma list; flood-protection pacing is
+  not enforced.
+- No standalone out-of-process IRC sender; cron delivery uses the live gateway messenger and
+  ledger path. Nicknames remain case-sensitive in router env allowlists (adapter legacy
+  `allowed_users` matching is case-insensitive).
+- Upstream scoped credential identity lock across profiles is not ported.
+
+## Google Chat
+
+### Implemented
+- Config parsing from `platforms.google_chat` with `GOOGLE_CHAT_*` / `GOOGLE_CLOUD_PROJECT` /
+  `GOOGLE_APPLICATION_CREDENTIALS` fallbacks (`project_id`, `subscription_name`, HTTP events
+  URL/audience/service-account email, service-account JSON path or inline, API base URL, JWKS
+  URL, webhook host/port/path, max message/attachment bytes, retry delay/counts,
+  `allow_private_urls` loopback test opt-in). Validation enforces the subscription path pattern
+  and project match, requires HTTP callback URL or project+subscription, and validates URLs.
+- Authenticated HTTP callback server (default `/api/platforms/google_chat/events`, `/health`,
+  1 MiB body cap): Google-signed OIDC RS256 JWTs verified against Google JWKS with kid/alg/exp/
+  nbf/issuer/audience checks (ring) or an injected `GoogleChatTokenVerifier`; expected
+  service-account email claim enforced fail-closed (401/403), malformed JSON 400, oversized 413.
+- Envelope parsing for Workspace Add-ons, native Chat API and relay-flat formats; membership
+  events cache the bot user id; card/widget events are acknowledged without dispatch; bot
+  sender/self filtering, message-name LRU dedup, DM main-flow vs side-thread tracking, group
+  threads, slash command `/cmd_<id>` normalization, timestamps and email-as-user-id identity.
+- Inbound attachments (authorized senders only) via `media.download` resource names or
+  Google-owned-HTTPS `downloadUri` with SSRF/size checks and caching under the profile media
+  cache; legacy thread-count/bot-id caches are in-memory only.
+- Outbound Chat REST API with service-account JWT bearer minting (`ring` RS256 assertion +
+  OAuth token exchange, cached token) or an injected token provider; Markdown-to-Chat dialect
+  formatting (`format_message`), 4000-character chunking, thread metadata with
+  `messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD`, bounded 429/5xx retry, error-kind
+  and Retry-After mapping, edits (`PATCH updateMask=text`, truncation), deletes, chat info,
+  Cards v2 spec rendering (`card_spec_to_cards_v2`) + `send_card`, and media fallback (remote
+  URL posted as text; local files post `/setup-files` OAuth notice and fail closed).
+- Authz env names `GOOGLE_CHAT_ALLOWED_USERS` / `GOOGLE_CHAT_ALLOW_ALL_USERS`; `Entry` required
+  env `GOOGLE_CHAT_SERVICE_ACCOUNT_JSON`.
+
+### Remaining gaps
+- Cloud Pub/Sub pull inbound is not implemented (config validates it, but `connect` records
+  `pubsub_pull_not_supported` and refuses to start without `http_events_url`).
+- Native file attachments via per-user OAuth `media.upload` and `/setup-files` token store are
+  not ported; remote `downloadUri` and resource-name downloads are supported for inbound.
+- Interactive Card v2 clicks/clarify/approval actions are acknowledged only; visible typing
+  markers/typing-card patch-in-place, ADC fallback, proxy error redaction helpers, persisted
+  thread-count/bot-id caches, and streaming draft edits are not ported.
+- `allow_private_urls` is a non-upstream loopback test escape hatch for API/JWKS/token/attachment
+  endpoints; production configs should leave it off.
+
+## ntfy
+
+### Implemented
+- Config parsing from `platforms.ntfy` with `NTFY_*` env fallbacks (`server` default
+  `https://ntfy.sh`, `topic`, `publish_topic` default topic, `token`, `markdown`,
+  `max_message_length` default 4096, stream read timeout).
+- Auth header builder (`user:pass` → Basic, otherwise Bearer, whitespace-stripped) and publish
+  headers (`Content-Type: text/plain; charset=utf-8`, `X-Tags: hermes-agent`, optional
+  `X-Markdown: true`).
+- Streaming subscribe listener (`GET <server>/<topic>/json?poll=false`, NDJSON keepalive/message
+  events) with authenticated headers, bounded reconnect backoff, read timeout, fatal
+  `ntfy_unauthorized` (401) / `ntfy_topic_not_found` (404) states, dedup by message id
+  (bounded FIFO), echo-tag suppression, empty-body skip, and topic-as-identity normalization
+  (`user_id == topic`; publisher `title` ignored).
+- Outbound publish POST with topic mapping (`metadata.publish_topic` → configured publish topic →
+  subscribe topic → chat id), 4096-character chunking with continuation message ids, response id
+  fallback, transport timeout handling, token redaction in errors, and HTTP error-kind/
+  Retry-After mapping. (Upstream truncates over-limit bodies; this port chunks them to avoid
+  data loss and still advertises the 4096 capability limit.)
+- Authz env names `NTFY_ALLOWED_USERS` / `NTFY_ALLOW_ALL_USERS`; `Entry` required env
+  `NTFY_TOPIC`.
+
+### Remaining gaps
+- No separate SSE endpoint or attachment/thread support (ntfy has no thread/attachment
+  primitive); reconnect backoff timings are fixed to upstream seconds and not injectable.
+- Standalone out-of-process sender is not ported; cron delivery uses the live gateway messenger
+  and ledger path.
+- Message dedup is bounded FIFO without TTL expiry; proxy error-description helpers are not
+  ported.
+
+## Shared wiring and tests
+- `PlatformRegistry::with_builtin` registers `irc`, `google_chat` and `ntfy`; `GatewaySettings`
+  shorthand accepts `gateway.irc` / `gateway.google_chat` / `gateway.ntfy`; `serve::platform_enabled`
+  recognizes config-only `server`+`channel`, `topic`, and Google Chat HTTP/Pub/Sub+credential
+  blocks; delivery targets parse `irc:<channel>`, `google_chat:<space>[:<thread>]`,
+  `ntfy:<topic>` plus home targets; cron recognizes bare platform names and IRC_CHANNEL /
+  NTFY_TOPIC fallbacks; CLI status/dump env detection, webhook target lists and config env
+  catalog include all three.
+- Loopback/fake TCP and HTTP(S) servers cover IRC registration/join/PONG/inbound gating/actions
+  and outbound byte chunking, ntfy authenticated streaming/dedup/echo/fatal statuses/topic
+  mapping/chunking/errors, and Google Chat JWT/JWKS verification denial, envelope/thread/mention/
+  dedup normalization, authorized attachment download/cache, service-account JWT assertion
+  exchange, outbound chunking/threads/retry/cards/edit/delete/media fallback/errors, plus
+  registry/settings/delivery/CLI wiring.

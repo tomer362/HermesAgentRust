@@ -1,16 +1,21 @@
 //! Bounded multi-server MCP supervisor: parallel connect with a concurrency cap, per-server
-//! reconnect policy, dynamic `list_changed` refresh of tools/resources/prompts, and schema-cache
-//! write-through.
+//! reconnect policy, dynamic `list_changed` refresh of tools/resources/prompts, schema-cache
+//! write-through, keepalive probes, idle/lifetime recycling, parking with backoff and a circuit
+//! breaker.
 //!
-//! Upstream's `MCPServerTask` runs one long-lived task per server with keepalive/idle/park
-//! state. This port keeps the lifecycle bounded and observable: servers are connected with the
-//! existing retry policy, notifications are watched through the client's broadcast channel, and
-//! callers can reconnect or shut down explicitly. Long-lived background parking/keepalive
-//! loops remain a documented gap.
+//! Upstream's `MCPServerTask` keeps one long-lived task per server. This port keeps lifecycle
+//! decisions deterministic and observable: timers are injectable ([`SupervisorTimers`]),
+//! [`SupervisedServer::run_maintenance`] evaluates a monotonic timestamp without sleeping, and the
+//! optional background task drives the same method through the injected timer. Existing connect,
+//! reconnect, notification and tool-call behavior is preserved.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tokio::sync::Semaphore;
@@ -24,6 +29,65 @@ use super::config::ServerConfig;
 pub enum SupervisorState {
     Connected,
     Failed,
+    /// Reconnect budget exhausted (or parked on a permanent failure); periodic probe may revive.
+    Parked,
+    /// Stdio session recycled after idle/lifetime limit; lazily revived on the next call or probe.
+    Dormant,
+}
+
+/// Injectable monotonic clock + sleeper used by the background lifecycle task.
+pub trait SupervisorTimers: Send + Sync {
+    fn now(&self) -> Duration;
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+}
+
+/// Real process clock + tokio sleep.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemSupervisorTimers;
+
+static PROCESS_START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+impl SupervisorTimers for SystemSupervisorTimers {
+    fn now(&self) -> Duration {
+        PROCESS_START.elapsed()
+    }
+
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(tokio::time::sleep(duration))
+    }
+}
+
+/// Circuit-breaker / keepalive / parking policy. Defaults mirror upstream constants.
+#[derive(Clone, Debug)]
+pub struct SupervisorPolicy {
+    pub circuit_failure_threshold: u32,
+    pub circuit_backoff_base: Duration,
+    pub circuit_backoff_max: Duration,
+    pub default_keepalive: Duration,
+    pub parked_backoff_max: Duration,
+}
+
+impl Default for SupervisorPolicy {
+    fn default() -> Self {
+        Self {
+            circuit_failure_threshold: 3,
+            circuit_backoff_base: Duration::from_secs(1),
+            circuit_backoff_max: Duration::from_secs(60),
+            default_keepalive: Duration::from_secs(300),
+            parked_backoff_max: Duration::from_secs(3600),
+        }
+    }
+}
+
+/// Result of evaluating one maintenance tick (pure decision + any I/O performed).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MaintenanceAction {
+    Idle,
+    KeepaliveOk,
+    KeepaliveFailed(String),
+    Recycled(String),
+    Revived,
+    ProbeFailed(String),
 }
 
 #[derive(Clone, Debug)]
@@ -36,6 +100,11 @@ pub struct SupervisedServerSnapshot {
     pub prompts: Vec<ListedPrompt>,
     pub error: Option<String>,
     pub reconnect_attempts: u32,
+    pub consecutive_failures: u32,
+    pub circuit_open_until: Option<Duration>,
+    pub session_proven: bool,
+    pub park_reason: Option<String>,
+    pub parked_probe_failures: u32,
 }
 
 struct SupervisedInner {
@@ -47,15 +116,31 @@ struct SupervisedInner {
     prompts: Vec<ListedPrompt>,
     error: Option<String>,
     reconnect_attempts: u32,
+    consecutive_failures: u32,
+    circuit_failures: u32,
+    circuit_open_until: Option<Duration>,
+    session_proven: bool,
+    ping_unsupported: bool,
+    last_activity: Duration,
+    lifecycle_started: Duration,
+    parked_probe_failures: u32,
+    park_reason: Option<String>,
+    next_probe_at: Option<Duration>,
 }
 
-/// One supervised server: connection, current discovery snapshot and notification watcher.
+/// One supervised server: connection, current discovery snapshot, notification watcher and
+/// optional lifecycle task.
 pub struct SupervisedServer {
     name: String,
     config: ServerConfig,
     options: ClientOptions,
+    timers: Arc<dyn SupervisorTimers>,
+    policy: SupervisorPolicy,
     inner: Arc<RwLock<SupervisedInner>>,
     watcher: Mutex<Option<JoinHandle<()>>>,
+    lifecycle_task: Mutex<Option<JoinHandle<()>>>,
+    event_task: Mutex<Option<JoinHandle<()>>>,
+    in_flight: Arc<AtomicU32>,
 }
 
 impl std::fmt::Debug for SupervisedServer {
@@ -65,6 +150,21 @@ impl std::fmt::Debug for SupervisedServer {
             .field("name", &self.name)
             .field("state", &self.state())
             .finish()
+    }
+}
+
+struct InFlightGuard(Arc<AtomicU32>);
+
+impl InFlightGuard {
+    fn new(counter: Arc<AtomicU32>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -186,6 +286,27 @@ impl SupervisedServer {
                                 state.generation += 1;
                             }
                         }
+                        "notifications/resources/updated" => {
+                            // Resource subscription push: refresh the resource snapshot and bump
+                            // the generation so watchers observe the update.
+                            let client = inner
+                                .read()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .client
+                                .clone();
+                            if let Some(client) = client
+                                && client
+                                    .initialize_result()
+                                    .is_none_or(|result| result.advertises_resources())
+                                && let Ok(resources) = client.list_resources().await
+                            {
+                                let mut state = inner
+                                    .write()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                state.resources = resources;
+                                state.generation += 1;
+                            }
+                        }
                         _ => {}
                     },
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -203,12 +324,77 @@ impl SupervisedServer {
         }
     }
 
+    fn start_event_refresh_task(&self) {
+        if !self.config.events_enabled {
+            return;
+        }
+        let Some(client) = self.client() else {
+            return;
+        };
+        let home = client
+            .config()
+            .hermes_home
+            .clone()
+            .or_else(|| {
+                std::env::var("HERMES_HOME")
+                    .ok()
+                    .filter(|value| !value.trim().is_empty())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| {
+                std::env::var("HOME")
+                    .or_else(|_| std::env::var("USERPROFILE"))
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| PathBuf::from("."))
+                    .join(".hermes")
+            });
+        let server_name = self.name.clone();
+        let handle = tokio::spawn(async move {
+            super::events::run_refresh_loop(client, server_name, home).await;
+        });
+        if let Some(old) = self
+            .event_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(handle)
+        {
+            old.abort();
+        }
+    }
+
+    fn start_lifecycle_task(self: &Arc<Self>) {
+        let timers = Arc::clone(&self.timers);
+        let server = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            loop {
+                let now = timers.now();
+                let delay = server
+                    .next_maintenance_in(now)
+                    .unwrap_or(Duration::from_secs(3600));
+                timers.sleep(delay).await;
+                let _ = server.run_maintenance(timers.now()).await;
+            }
+        });
+        if let Some(old) = self
+            .lifecycle_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(handle)
+        {
+            old.abort();
+        }
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }
 
     pub fn config(&self) -> &ServerConfig {
         &self.config
+    }
+
+    pub fn policy(&self) -> &SupervisorPolicy {
+        &self.policy
     }
 
     fn client(&self) -> Option<Arc<McpClient>> {
@@ -251,6 +437,11 @@ impl SupervisedServer {
             prompts: inner.prompts.clone(),
             error: inner.error.clone(),
             reconnect_attempts: inner.reconnect_attempts,
+            consecutive_failures: inner.consecutive_failures,
+            circuit_open_until: inner.circuit_open_until,
+            session_proven: inner.session_proven,
+            park_reason: inner.park_reason.clone(),
+            parked_probe_failures: inner.parked_probe_failures,
         }
     }
 
@@ -264,6 +455,328 @@ impl SupervisedServer {
 
     pub fn prompts(&self) -> Vec<ListedPrompt> {
         self.snapshot().prompts
+    }
+
+    fn circuit_backoff(&self, failures: u32) -> Duration {
+        let excess = failures.saturating_sub(self.policy.circuit_failure_threshold);
+        let base = self.policy.circuit_backoff_base.as_secs_f64();
+        let seconds = (base * 2.0_f64.powi(excess.min(20) as i32))
+            .min(self.policy.circuit_backoff_max.as_secs_f64());
+        Duration::from_secs_f64(seconds)
+    }
+
+    fn parked_probe_delay(&self, failures: u32) -> Duration {
+        let base = self
+            .config
+            .lifecycle
+            .parked_retry_interval
+            .as_secs_f64()
+            .max(0.001);
+        let seconds = (base * 2.0_f64.powi(failures.min(20) as i32))
+            .min(self.policy.parked_backoff_max.as_secs_f64());
+        Duration::from_secs_f64(seconds)
+    }
+
+    fn record_success(&self, now: Duration) {
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.consecutive_failures = 0;
+        inner.circuit_failures = 0;
+        inner.circuit_open_until = None;
+        inner.session_proven = true;
+        inner.parked_probe_failures = 0;
+        inner.park_reason = None;
+        inner.next_probe_at = None;
+        if inner.state == SupervisorState::Connected || inner.state == SupervisorState::Dormant {
+            inner.state = SupervisorState::Connected;
+        }
+        inner.last_activity = now;
+    }
+
+    fn record_failure(&self, now: Duration) {
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.consecutive_failures = inner.consecutive_failures.saturating_add(1);
+        inner.circuit_failures = inner.circuit_failures.saturating_add(1);
+        if inner.circuit_failures >= self.policy.circuit_failure_threshold {
+            let delay = self.circuit_backoff(inner.circuit_failures);
+            inner.circuit_open_until = Some(now + delay);
+        }
+    }
+
+    fn circuit_check(&self, now: Duration) -> Result<(), McpError> {
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(until) = inner.circuit_open_until {
+            if now < until {
+                let remaining = until.saturating_sub(now).as_secs_f64();
+                return Err(McpError::Closed(format!(
+                    "circuit breaker open for MCP server '{}' (retry in {remaining:.1}s)",
+                    self.name
+                )));
+            }
+            // Cooldown elapsed: allow one half-open probe; a failure reopens with a longer delay.
+            inner.circuit_open_until = None;
+        }
+        Ok(())
+    }
+
+    fn park(&self, reason: &str, now: Duration) {
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.state = SupervisorState::Parked;
+        inner.error = Some(reason.to_owned());
+        inner.park_reason = Some(reason.to_owned());
+        inner.next_probe_at = Some(now + self.parked_probe_delay(inner.parked_probe_failures));
+        inner.ping_unsupported = false;
+        let client = inner.client.take();
+        drop(inner);
+        if let Some(client) = client
+            && let Ok(mut client) = Arc::try_unwrap(client)
+        {
+            // Best-effort shutdown without blocking the caller's lock.
+            let handle = tokio::spawn(async move {
+                client.shutdown().await;
+            });
+            drop(handle);
+        }
+    }
+
+    /// Evaluate the next lifecycle deadline relative to `now` (keepalive, recycle, parked probe).
+    pub fn next_maintenance_in(&self, now: Duration) -> Option<Duration> {
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match inner.state {
+            SupervisorState::Parked => inner.next_probe_at.map(|probe| probe.saturating_sub(now)),
+            SupervisorState::Connected => {
+                let mut next: Option<Duration> = None;
+                if !self.config.is_http() && self.in_flight.load(Ordering::SeqCst) == 0 {
+                    for (start, limit) in [
+                        (inner.lifecycle_started, self.config.lifecycle.max_lifetime),
+                        (inner.last_activity, self.config.lifecycle.idle_timeout),
+                    ] {
+                        if let Some(limit) = limit {
+                            let deadline = start + limit;
+                            let remaining = deadline.saturating_sub(now);
+                            next = Some(next.map_or(remaining, |current| current.min(remaining)));
+                        }
+                    }
+                }
+                let keepalive = self.config.lifecycle.keepalive_interval.or_else(|| {
+                    self.config
+                        .is_http()
+                        .then_some(self.policy.default_keepalive)
+                });
+                if let Some(keepalive) = keepalive {
+                    let remaining = (inner.last_activity + keepalive).saturating_sub(now);
+                    next = Some(next.map_or(remaining, |current| current.min(remaining)));
+                }
+                next
+            }
+            _ => None,
+        }
+    }
+
+    fn recycle_reason(&self, now: Duration) -> Option<&'static str> {
+        if self.config.is_http() || self.in_flight.load(Ordering::SeqCst) > 0 {
+            return None;
+        }
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(limit) = self.config.lifecycle.max_lifetime
+            && now >= inner.lifecycle_started + limit
+        {
+            return Some("max_lifetime_seconds");
+        }
+        if let Some(limit) = self.config.lifecycle.idle_timeout
+            && now >= inner.last_activity + limit
+        {
+            return Some("idle_timeout_seconds");
+        }
+        None
+    }
+
+    /// Probe the session: `ping` first (optional in MCP); on method-not-found or timeout with a
+    /// tools capability, fall back to `list_tools` and latch `ping_unsupported` for this connection.
+    async fn keepalive_probe_client(&self, client: &Arc<McpClient>) -> Result<(), McpError> {
+        let ping_unsupported = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ping_unsupported;
+        let advertises_tools = client
+            .initialize_result()
+            .is_none_or(|result| result.advertises_tools());
+        if !ping_unsupported {
+            match client.ping().await {
+                Ok(()) => return Ok(()),
+                Err(error) if error.is_method_not_found() => {
+                    if !advertises_tools {
+                        return Err(error);
+                    }
+                    self.inner
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .ping_unsupported = true;
+                }
+                Err(error) if error.is_timeout() && advertises_tools => {
+                    if client.list_tools().await.is_err() {
+                        return Err(error);
+                    }
+                    self.inner
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .ping_unsupported = true;
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let client = Arc::clone(client);
+        tokio::time::timeout(
+            Duration::from_secs_f64(client.config().tool_timeout.as_secs_f64().min(30.0)),
+            client.list_tools(),
+        )
+        .await
+        .map_err(|_| McpError::Timeout {
+            method: "tools/list".to_owned(),
+            timeout: Duration::from_secs(30),
+        })?
+        .map(|_| ())
+    }
+
+    /// Run one keepalive probe now and record its outcome.
+    pub async fn keepalive(&self) -> Result<(), McpError> {
+        let now = self.timers.now();
+        let Some(client) = self.client() else {
+            return Err(McpError::Closed(format!(
+                "MCP server '{}' is not connected",
+                self.name
+            )));
+        };
+        match self.keepalive_probe_client(&client).await {
+            Ok(()) => {
+                self.record_success(now);
+                Ok(())
+            }
+            Err(error) => {
+                self.record_failure(now);
+                Err(error)
+            }
+        }
+    }
+
+    /// Deterministic maintenance tick evaluated at monotonic timestamp `now`. Performs the
+    /// scheduled keepalive/recycle/parked-probe action (if due) and returns what happened.
+    pub async fn run_maintenance(&self, now: Duration) -> MaintenanceAction {
+        // 1. Stdio idle/max-lifetime recycle (never while an RPC is in flight).
+        if self.state() == SupervisorState::Connected
+            && let Some(reason) = self.recycle_reason(now)
+        {
+            let client = {
+                let mut inner = self
+                    .inner
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                inner.state = SupervisorState::Dormant;
+                inner.park_reason = Some(format!("recycled: {reason}"));
+                inner.next_probe_at = None;
+                inner.client.take()
+            };
+            if let Some(client) = client
+                && let Ok(mut client) = Arc::try_unwrap(client)
+            {
+                client.shutdown().await;
+            }
+            return MaintenanceAction::Recycled(reason.to_owned());
+        }
+        // 2. Parked server: self-probe when the backoff deadline has elapsed.
+        if self.state() == SupervisorState::Parked {
+            let due = self
+                .inner
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .next_probe_at
+                .is_some_and(|probe| now >= probe);
+            if !due {
+                return MaintenanceAction::Idle;
+            }
+            match self.reconnect().await {
+                Ok(()) => {
+                    let mut inner = self
+                        .inner
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    inner.parked_probe_failures = 0;
+                    inner.park_reason = None;
+                    inner.next_probe_at = None;
+                    return MaintenanceAction::Revived;
+                }
+                Err(error) => {
+                    let mut inner = self
+                        .inner
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    inner.parked_probe_failures = inner.parked_probe_failures.saturating_add(1);
+                    inner.next_probe_at =
+                        Some(now + self.parked_probe_delay(inner.parked_probe_failures));
+                    return MaintenanceAction::ProbeFailed(error.to_string());
+                }
+            }
+        }
+        // 3. Connected: keepalive when configured/defaulted for remote servers and due.
+        if self.state() == SupervisorState::Connected {
+            let keepalive = self.config.lifecycle.keepalive_interval.or_else(|| {
+                self.config
+                    .is_http()
+                    .then_some(self.policy.default_keepalive)
+            });
+            let Some(interval) = keepalive else {
+                return MaintenanceAction::Idle;
+            };
+            let (last_activity, has_client) = {
+                let inner = self
+                    .inner
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (inner.last_activity, inner.client.is_some())
+            };
+            if !has_client || now < last_activity + interval {
+                return MaintenanceAction::Idle;
+            }
+            if self.in_flight.load(Ordering::SeqCst) > 0 {
+                return MaintenanceAction::Idle;
+            }
+            let Some(client) = self.client() else {
+                return MaintenanceAction::Idle;
+            };
+            return match self.keepalive_probe_client(&client).await {
+                Ok(()) => {
+                    self.record_success(now);
+                    MaintenanceAction::KeepaliveOk
+                }
+                Err(error) => {
+                    self.record_failure(now);
+                    let message = error.to_string();
+                    // A failed keepalive triggers a reconnect (suspect -> degraded).
+                    let _ = self.reconnect_with(false).await;
+                    MaintenanceAction::KeepaliveFailed(message)
+                }
+            };
+        }
+        MaintenanceAction::Idle
     }
 
     pub async fn refresh_tools(&self) {
@@ -340,7 +853,14 @@ impl SupervisedServer {
     }
 
     /// Reconnect with the configured initial/reconnect retry policy and refresh discovery.
+    /// Explicit reconnect closes the circuit breaker and resets failure counters; auto-reconnect
+    /// preserves breaker state until a tool call succeeds. Exhausting the configured reconnect
+    /// budget parks the server with backoff.
     pub async fn reconnect(&self) -> Result<(), McpError> {
+        self.reconnect_with(true).await
+    }
+
+    async fn reconnect_with(&self, reset_breaker: bool) -> Result<(), McpError> {
         if let Some(old) = self
             .watcher
             .lock()
@@ -349,12 +869,14 @@ impl SupervisedServer {
         {
             old.abort();
         }
+        let now = self.timers.now();
         let old_client = {
             let mut inner = self
                 .inner
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             inner.reconnect_attempts += 1;
+            inner.ping_unsupported = false;
             inner.client.take()
         };
         if let Some(old_client) = old_client
@@ -383,6 +905,17 @@ impl SupervisedServer {
                 inner.generation += 1;
                 inner.state = SupervisorState::Connected;
                 inner.error = None;
+                if reset_breaker {
+                    inner.circuit_failures = 0;
+                    inner.circuit_open_until = None;
+                    inner.consecutive_failures = 0;
+                }
+                inner.ping_unsupported = false;
+                inner.lifecycle_started = now;
+                inner.last_activity = now;
+                inner.session_proven = false;
+                inner.park_reason = None;
+                inner.next_probe_at = None;
             }
             write_cache_for(&self.name, &self.config, &client, &tools);
             Ok::<(), McpError>(())
@@ -391,45 +924,98 @@ impl SupervisedServer {
         match attempt {
             Ok(()) => {
                 self.start_watcher();
+                self.start_event_refresh_task();
                 Ok(())
             }
             Err(error) => {
-                let mut inner = self
-                    .inner
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                inner.state = SupervisorState::Failed;
-                inner.client = None;
-                inner.error = Some(error.to_string());
+                let (should_park, reason, parked_failures) = {
+                    let mut inner = self
+                        .inner
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    inner.state = SupervisorState::Failed;
+                    inner.client = None;
+                    inner.error = Some(error.to_string());
+                    inner.consecutive_failures = inner.consecutive_failures.saturating_add(1);
+                    inner.circuit_failures = inner.circuit_failures.saturating_add(1);
+                    game_over_check(self, &mut inner)
+                };
+                if should_park {
+                    self.park(&reason, now);
+                    let mut inner = self
+                        .inner
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    inner.parked_probe_failures = parked_failures;
+                    inner.next_probe_at = Some(now + self.parked_probe_delay(parked_failures));
+                }
                 Err(error)
             }
         }
     }
 
-    /// Call one tool, reconnecting once if the transport is closed or fails transiently.
-    pub async fn call_tool(&self, tool_name: &str, arguments: Value) -> Result<Value, McpError> {
+    async fn ensure_connected_for_call(&self) -> Result<Arc<McpClient>, McpError> {
+        let now = self.timers.now();
+        self.circuit_check(now)?;
+        match self.state() {
+            SupervisorState::Parked => {
+                return Err(McpError::Closed(format!(
+                    "MCP server '{}' is parked: {}",
+                    self.name,
+                    self.snapshot()
+                        .park_reason
+                        .unwrap_or_else(|| "waiting for revival".to_owned())
+                )));
+            }
+            SupervisorState::Dormant => {
+                self.reconnect_with(false).await?;
+            }
+            _ => {}
+        }
         let mut client = self.client().ok_or_else(|| {
             McpError::Closed(format!("MCP server '{}' is not connected", self.name))
         })?;
         if client.is_closed() {
-            self.reconnect().await?;
+            self.reconnect_with(false).await?;
             client = self.client().ok_or_else(|| {
                 McpError::Closed(format!("MCP server '{}' is not connected", self.name))
             })?;
         }
+        Ok(client)
+    }
+
+    /// Call one tool, reconnecting once if the transport is closed or fails transiently.
+    pub async fn call_tool(&self, tool_name: &str, arguments: Value) -> Result<Value, McpError> {
+        let _guard = InFlightGuard::new(Arc::clone(&self.in_flight));
+        let client = self.ensure_connected_for_call().await?;
         match client.call_tool(tool_name, arguments.clone()).await {
-            Ok(result) => Ok(serde_json::from_str(&result.render_for_model(&self.name))
-                .unwrap_or_else(|_| Value::String(result.render_for_model(&self.name)))),
-            Err(error) if !error.is_permanent() => {
-                self.reconnect().await?;
-                let client = self.client().ok_or_else(|| {
-                    McpError::Closed(format!("MCP server '{}' is not connected", self.name))
-                })?;
-                let result = client.call_tool(tool_name, arguments).await?;
+            Ok(result) => {
+                self.record_success(self.timers.now());
                 Ok(serde_json::from_str(&result.render_for_model(&self.name))
                     .unwrap_or_else(|_| Value::String(result.render_for_model(&self.name))))
             }
-            Err(error) => Err(error),
+            Err(error) if !error.is_permanent() => {
+                self.record_failure(self.timers.now());
+                self.reconnect_with(false).await?;
+                let client = self.client().ok_or_else(|| {
+                    McpError::Closed(format!("MCP server '{}' is not connected", self.name))
+                })?;
+                match client.call_tool(tool_name, arguments).await {
+                    Ok(result) => {
+                        self.record_success(self.timers.now());
+                        Ok(serde_json::from_str(&result.render_for_model(&self.name))
+                            .unwrap_or_else(|_| Value::String(result.render_for_model(&self.name))))
+                    }
+                    Err(error) => {
+                        self.record_failure(self.timers.now());
+                        Err(error)
+                    }
+                }
+            }
+            Err(error) => {
+                self.record_failure(self.timers.now());
+                Err(error)
+            }
         }
     }
 
@@ -439,19 +1025,37 @@ impl SupervisedServer {
         tool_name: &str,
         arguments: Value,
     ) -> Result<super::content::CallToolResult, McpError> {
-        let mut client = self.client().ok_or_else(|| {
-            McpError::Closed(format!("MCP server '{}' is not connected", self.name))
-        })?;
-        if client.is_closed() {
-            self.reconnect().await?;
-            client = self.client().ok_or_else(|| {
-                McpError::Closed(format!("MCP server '{}' is not connected", self.name))
-            })?;
+        let _guard = InFlightGuard::new(Arc::clone(&self.in_flight));
+        let client = self.ensure_connected_for_call().await?;
+        match client.call_tool(tool_name, arguments).await {
+            Ok(result) => {
+                self.record_success(self.timers.now());
+                Ok(result)
+            }
+            Err(error) => {
+                self.record_failure(self.timers.now());
+                Err(error)
+            }
         }
-        client.call_tool(tool_name, arguments).await
     }
 
     pub async fn shutdown(&self) {
+        if let Some(task) = self
+            .event_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            task.abort();
+        }
+        if let Some(task) = self
+            .lifecycle_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            task.abort();
+        }
         if let Some(task) = self
             .watcher
             .lock()
@@ -476,6 +1080,69 @@ impl SupervisedServer {
     }
 }
 
+/// Decide whether repeated reconnect failures should park the server.
+fn game_over_check(server: &SupervisedServer, inner: &mut SupervisedInner) -> (bool, String, u32) {
+    let budget = server.config.lifecycle.max_reconnect_retries;
+    if inner.consecutive_failures > budget {
+        (
+            true,
+            format!(
+                "reconnect budget exhausted after {} consecutive failures",
+                inner.consecutive_failures
+            ),
+            inner.parked_probe_failures.saturating_add(1),
+        )
+    } else {
+        (false, String::new(), inner.parked_probe_failures)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_supervised(
+    name: &str,
+    config: &ServerConfig,
+    options: ClientOptions,
+    client: McpClient,
+    timers: Arc<dyn SupervisorTimers>,
+    policy: SupervisorPolicy,
+    tools: Vec<ListedTool>,
+    resources: Vec<ListedResource>,
+    prompts: Vec<ListedPrompt>,
+) -> Arc<SupervisedServer> {
+    let now = timers.now();
+    Arc::new(SupervisedServer {
+        name: name.to_owned(),
+        config: config.clone(),
+        options,
+        timers,
+        policy,
+        inner: Arc::new(RwLock::new(SupervisedInner {
+            state: SupervisorState::Connected,
+            generation: 1,
+            client: Some(Arc::new(client)),
+            tools,
+            resources,
+            prompts,
+            error: None,
+            reconnect_attempts: 0,
+            consecutive_failures: 0,
+            circuit_failures: 0,
+            circuit_open_until: None,
+            session_proven: false,
+            ping_unsupported: false,
+            last_activity: now,
+            lifecycle_started: now,
+            parked_probe_failures: 0,
+            park_reason: None,
+            next_probe_at: None,
+        })),
+        watcher: Mutex::new(None),
+        lifecycle_task: Mutex::new(None),
+        event_task: Mutex::new(None),
+        in_flight: Arc::new(AtomicU32::new(0)),
+    })
+}
+
 /// Construct a supervised server from an already connected client (tests/embedders).
 pub async fn supervised_from_client(
     name: &str,
@@ -484,26 +1151,52 @@ pub async fn supervised_from_client(
     client: McpClient,
 ) -> Arc<SupervisedServer> {
     let (tools, resources, prompts) = discover_client(&client).await;
-    let server = Arc::new(SupervisedServer {
-        name: name.to_owned(),
-        config: config.clone(),
+    let server = build_supervised(
+        name,
+        config,
         options,
-        inner: Arc::new(RwLock::new(SupervisedInner {
-            state: SupervisorState::Connected,
-            generation: 1,
-            client: Some(Arc::new(client)),
-            tools: tools.clone(),
-            resources,
-            prompts,
-            error: None,
-            reconnect_attempts: 0,
-        })),
-        watcher: Mutex::new(None),
-    });
+        client,
+        Arc::new(SystemSupervisorTimers),
+        SupervisorPolicy::default(),
+        tools.clone(),
+        resources,
+        prompts,
+    );
     if let Some(client) = server.client() {
         write_cache_for(&server.name, &server.config, &client, &tools);
     }
     server.start_watcher();
+    server.start_lifecycle_task();
+    server.start_event_refresh_task();
+    server
+}
+
+async fn supervised_from_client_with_timers(
+    name: &str,
+    config: &ServerConfig,
+    options: ClientOptions,
+    client: McpClient,
+    timers: Arc<dyn SupervisorTimers>,
+    policy: SupervisorPolicy,
+) -> Arc<SupervisedServer> {
+    let (tools, resources, prompts) = discover_client(&client).await;
+    let server = build_supervised(
+        name,
+        config,
+        options,
+        client,
+        timers,
+        policy,
+        tools.clone(),
+        resources,
+        prompts,
+    );
+    if let Some(client) = server.client() {
+        write_cache_for(&server.name, &server.config, &client, &tools);
+    }
+    server.start_watcher();
+    server.start_lifecycle_task();
+    server.start_event_refresh_task();
     server
 }
 
@@ -512,11 +1205,16 @@ impl SupervisedServer {
         name: String,
         config: ServerConfig,
         options: ClientOptions,
+        timers: Arc<dyn SupervisorTimers>,
+        policy: SupervisorPolicy,
     ) -> Result<Arc<Self>, McpError> {
         let client =
             McpClient::connect_with_retry_and_options(name.clone(), &config, options.clone())
                 .await?;
-        Ok(supervised_from_client(&name, &config, options, client).await)
+        Ok(
+            supervised_from_client_with_timers(&name, &config, options, client, timers, policy)
+                .await,
+        )
     }
 }
 
@@ -524,6 +1222,8 @@ struct SupervisorInner {
     servers: Mutex<BTreeMap<String, Arc<SupervisedServer>>>,
     configs: Mutex<BTreeMap<String, ServerConfig>>,
     options: Mutex<ClientOptions>,
+    policy: Mutex<SupervisorPolicy>,
+    timers: Arc<dyn SupervisorTimers>,
 }
 
 /// Multi-server supervisor with bounded connect concurrency.
@@ -540,16 +1240,32 @@ impl Default for McpSupervisor {
 
 impl McpSupervisor {
     pub fn new() -> Self {
+        Self::with_timers(Arc::new(SystemSupervisorTimers))
+    }
+
+    /// Build a supervisor with an injectable timer/clock seam (tests / embedders).
+    pub fn with_timers(timers: Arc<dyn SupervisorTimers>) -> Self {
         Self {
             inner: Arc::new(SupervisorInner {
                 servers: Mutex::new(BTreeMap::new()),
                 configs: Mutex::new(BTreeMap::new()),
                 options: Mutex::new(ClientOptions::default()),
+                policy: Mutex::new(SupervisorPolicy::default()),
+                timers,
             }),
         }
     }
 
-    /// Set default client options (sampling/elicitation handlers) used by subsequent connects.
+    /// Set the circuit-breaker / keepalive / parking policy for subsequent connects.
+    pub fn set_policy(&self, policy: SupervisorPolicy) {
+        *self
+            .inner
+            .policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+    }
+
+    /// Set default client options (sampling/elicitation/events handlers) used by subsequent connects.
     pub fn set_options(&self, options: ClientOptions) {
         *self
             .inner
@@ -601,12 +1317,20 @@ impl McpSupervisor {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let policy = self
+            .inner
+            .policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let timers = Arc::clone(&self.inner.timers);
         if let Some(old) = self.server(name) {
             old.shutdown().await;
         }
-        let server = SupervisedServer::connect_named(name.to_owned(), config, options)
-            .await
-            .map_err(|error| error.to_string())?;
+        let server =
+            SupervisedServer::connect_named(name.to_owned(), config, options, timers, policy)
+                .await
+                .map_err(|error| error.to_string())?;
         self.inner
             .servers
             .lock()
@@ -632,29 +1356,45 @@ impl McpSupervisor {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let policy = self
+            .inner
+            .policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let timers = Arc::clone(&self.inner.timers);
         let semaphore = Arc::new(Semaphore::new(max_concurrent.max(1)));
         let mut handles = Vec::new();
         for (name, config) in entries {
             let semaphore = Arc::clone(&semaphore);
             let inner = Arc::clone(&self.inner);
             let options = options.clone();
+            let policy = policy.clone();
+            let timers = Arc::clone(&timers);
             handles.push(tokio::spawn(async move {
                 let _permit = semaphore.acquire().await;
-                let result =
-                    match SupervisedServer::connect_named(name.clone(), config, options).await {
-                        Ok(server) => {
-                            let old = inner
-                                .servers
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .insert(name.clone(), server);
-                            if let Some(old) = old {
-                                old.shutdown().await;
-                            }
-                            Ok(())
+                let result = match SupervisedServer::connect_named(
+                    name.clone(),
+                    config,
+                    options,
+                    timers,
+                    policy,
+                )
+                .await
+                {
+                    Ok(server) => {
+                        let old = inner
+                            .servers
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(name.clone(), server);
+                        if let Some(old) = old {
+                            old.shutdown().await;
                         }
-                        Err(error) => Err(error.to_string()),
-                    };
+                        Ok(())
+                    }
+                    Err(error) => Err(error.to_string()),
+                };
                 (name, result)
             }));
         }

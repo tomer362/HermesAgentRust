@@ -208,3 +208,20 @@ fn status_shows_estop_and_terminal_env_override() {
         "{text}"
     );
 }
+
+#[test]
+fn irc_google_chat_and_ntfy_env_platforms_are_reported() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let profile = seed(&state);
+    let mut env = std::fs::read_to_string(profile.join(".env")).unwrap();
+    env.push_str(
+        "IRC_SERVER=irc.example\nIRC_CHANNEL=#hermes\nNTFY_TOPIC=alerts\nGOOGLE_CHAT_SERVICE_ACCOUNT_JSON=sa.json\n",
+    );
+    std::fs::write(profile.join(".env"), env).unwrap();
+    let text = stdout(&cli(&state, &["status"]));
+    assert!(
+        text.contains("Platforms:    telegram, irc, google_chat, ntfy"),
+        "{text}"
+    );
+}

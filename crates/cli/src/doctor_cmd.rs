@@ -181,6 +181,9 @@ pub async fn run(root: &Path, fix: bool, live: bool, ack: Option<&str>) -> Resul
     // Snapshot vault status before resolving config references, so loose key permissions are
     // reported/fixed even though reading the key repairs it to 0600 as a precaution.
     let vault_status = hermes_config::vault::VaultStore::new(root).status();
+    // Apply enabled external secret sources once (names/outcomes only; never values) so config
+    // resolution below sees injected environment values and diagnostics report failures.
+    let external = hermes_config::secret_sources::hydrate_profile_secret_sources(root);
 
     println!();
     println!("◆ Security Advisories");
@@ -333,6 +336,57 @@ pub async fn run(root: &Path, fix: bool, live: bool, ack: Option<&str>) -> Resul
                         if path.is_empty() { "(root)" } else { path.as_str() }
                     ),
                 );
+            }
+        }
+        if user_value
+            .get("secrets")
+            .is_some_and(|value| !value.is_null() && !value.is_object())
+        {
+            findings.fail(
+                "secrets section is malformed",
+                "secrets: must be a mapping of source names to configuration",
+            );
+        }
+        if external.report.sources.is_empty() {
+            findings.info("no external secret sources enabled");
+        } else {
+            for entry in &external.report.sources {
+                if entry.result.ok() {
+                    findings.ok(&format!(
+                        "external secret source '{}': {} applied, {} existing, {} claimed",
+                        entry.label,
+                        entry.applied.len(),
+                        entry.skipped_existing.len(),
+                        entry.skipped_claimed.len()
+                    ));
+                    for warning in &entry.result.warnings {
+                        findings.info(warning);
+                    }
+                } else {
+                    let kind = entry
+                        .result
+                        .error_kind
+                        .map(|kind| kind.as_str())
+                        .unwrap_or("error");
+                    let error = entry.result.error.clone().unwrap_or_default();
+                    findings.fail(
+                        &format!("external secret source '{}' failed", entry.label),
+                        &format!("{} ({kind}): {error}", entry.name),
+                    );
+                    let registry = hermes_config::secret_sources::SecretSourceRegistry::builtin();
+                    if let Some(source) = registry.get(&entry.name) {
+                        let section =
+                            hermes_config::secret_sources::secrets_section_for_profile(root);
+                        let cfg = section.get(&entry.name).cloned().unwrap_or_default();
+                        let hint = source.remediation(entry.result.error_kind, &cfg);
+                        if !hint.is_empty() {
+                            findings.info(&hint);
+                        }
+                    }
+                }
+            }
+            for conflict in &external.report.conflicts {
+                findings.warn(conflict);
             }
         }
     }
@@ -651,7 +705,8 @@ pub async fn run(root: &Path, fix: bool, live: bool, ack: Option<&str>) -> Resul
             let mut names: Vec<&String> = servers.keys().collect();
             names.sort();
             for name in names {
-                let issues = crate::mcp_security::validate_mcp_server_entry(name, &servers[name]);
+                let issues =
+                    hermes_tools::mcp::security::validate_mcp_server_entry(name, &servers[name]);
                 if issues.is_empty() {
                     continue;
                 }

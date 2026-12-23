@@ -40,6 +40,7 @@ struct Layer {
 #[derive(Clone, Default)]
 pub struct ProfileEnv {
     layers: Vec<Layer>,
+    root: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for ProfileEnv {
@@ -79,12 +80,14 @@ impl ProfileEnv {
         let process_op_token = std::env::var("OP_SERVICE_ACCOUNT_TOKEN")
             .ok()
             .is_some_and(|value| !value.is_empty());
-        Self::load_layers(
+        let mut env = Self::load_layers(
             profile_root,
             project_env.as_deref(),
             managed_env.as_deref(),
             process_op_token,
-        )
+        );
+        env.root = Some(profile_root.to_path_buf());
+        env
     }
 
     /// Load the layered dotenv files. Only regular, non-symlink files up to 1 MiB are read.
@@ -134,7 +137,7 @@ impl ProfileEnv {
                 override_layer: true,
             });
         }
-        Self { layers }
+        Self { layers, root: None }
     }
 
     /// A single dotenv layer with upstream's user-file precedence.
@@ -144,7 +147,17 @@ impl ProfileEnv {
                 assignments: parse_dotenv(text),
                 override_layer: true,
             }],
+            root: None,
         }
+    }
+
+    /// Resolved values of every key defined by the dotenv layers (for the external secret-source
+    /// environment view). Launch-only keys are already excluded by `effective`.
+    pub(crate) fn resolved_assignments(
+        &self,
+        process: impl Fn(&str) -> Option<String>,
+    ) -> BTreeMap<String, String> {
+        self.effective(&process).into_iter().collect()
     }
 
     #[cfg(test)]
@@ -231,6 +244,11 @@ impl ProfileEnv {
     /// Resolve `name` as upstream does after a load: a non-blank `.env` value beats the process
     /// value; an empty or absent `.env` assignment falls through to the process environment.
     pub fn resolve(&self, name: &str, process: impl Fn(&str) -> Option<String>) -> Option<String> {
+        if let Some(root) = &self.root
+            && let Some(value) = crate::secret_sources::lookup_applied_secret(root, name)
+        {
+            return Some(clean(name, value));
+        }
         let current = self.effective(&process);
         let value = current
             .get(name)
@@ -536,7 +554,14 @@ pub fn get(name: &str) -> Option<String> {
         .clone();
     match active {
         Some(env) => env.resolve(name, process),
-        None => process(name).map(|value| clean(name, value)),
+        None => {
+            if let Some(root) = active_root()
+                && let Some(value) = crate::secret_sources::lookup_applied_secret(&root, name)
+            {
+                return Some(clean(name, value));
+            }
+            process(name).map(|value| clean(name, value))
+        }
     }
 }
 

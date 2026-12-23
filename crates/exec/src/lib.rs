@@ -34,4 +34,4 @@ pub use docker::{
 pub use local::LocalBackend;
 #[cfg(unix)]
 pub use pty::PtyQueryResponder;
-pub use registry::{MAX_OUTPUT_CHARS, MAX_PROCESSES, Process, Redactor, Registry};
+pub use registry::{MAX_OUTPUT_CHARS, MAX_PROCESSES, Process, Redactor, Registry, SpawnOptions};

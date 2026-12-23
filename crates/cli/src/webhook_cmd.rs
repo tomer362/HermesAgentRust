@@ -210,7 +210,7 @@ fn generate_secret() -> String {
 }
 
 fn is_known_delivery_target(target: &str) -> bool {
-    const BUILTIN: [&str; 13] = [
+    const BUILTIN: [&str; 17] = [
         "telegram",
         "discord",
         "slack",
@@ -224,6 +224,10 @@ fn is_known_delivery_target(target: &str) -> bool {
         "bluebubbles",
         "qqbot",
         "api_server",
+        "teams",
+        "irc",
+        "google_chat",
+        "ntfy",
     ];
     // Platforms that left core for a catalog plugin (upstream `LEFT_CORE`).
     const LEFT_CORE: [&str; 8] = [

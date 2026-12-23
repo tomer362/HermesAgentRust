@@ -156,3 +156,77 @@ fn parse_manifest_scopes_declared_secret_env_and_tolerates_unknown_fields() {
     let report = validate_plugin_dir(&dir);
     assert!(!report.ok(), "missing __init__.py fails loadable check");
 }
+
+#[test]
+fn project_plugins_are_opt_in_and_override_user_plugins() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path().join("profile");
+    let project = temp.path().join("project-plugins");
+    fs::create_dir_all(profile.join("plugins/demo")).unwrap();
+    fs::write(
+        profile.join("plugins/demo/plugin.yaml"),
+        "name: demo-plugin\nversion: 1.0.0\n",
+    )
+    .unwrap();
+    fs::create_dir_all(project.join("demo")).unwrap();
+    fs::write(
+        project.join("demo/plugin.yaml"),
+        "name: demo-plugin\nversion: 2.0.0\n",
+    )
+    .unwrap();
+    let (manifests, _) = discover_plugins_with_options(
+        &profile,
+        &PluginDiscoveryOptions {
+            include_project: false,
+            project_dir: None,
+            entry_point_paths: Vec::new(),
+        },
+    );
+    assert_eq!(manifests.len(), 1);
+    assert_eq!(manifests[0].source, "user");
+    assert_eq!(manifests[0].version, "1.0.0");
+    let (manifests, _) = discover_plugins_with_options(
+        &profile,
+        &PluginDiscoveryOptions {
+            include_project: true,
+            project_dir: Some(project),
+            entry_point_paths: Vec::new(),
+        },
+    );
+    assert_eq!(manifests.len(), 1);
+    assert_eq!(manifests[0].source, "project");
+    assert_eq!(manifests[0].version, "2.0.0");
+}
+
+#[test]
+fn entrypoint_discovery_reads_distribution_metadata_without_importing_code() {
+    let temp = tempfile::tempdir().unwrap();
+    let site = temp.path().join("site-packages");
+    let dist = site.join("meta_plugin-1.2.3.dist-info");
+    fs::create_dir_all(&dist).unwrap();
+    fs::write(
+        dist.join("METADATA"),
+        "Metadata-Version: 2.1\nName: meta-plugin\nVersion: 1.2.3\nSummary: Metadata only\n\n",
+    )
+    .unwrap();
+    fs::write(
+        dist.join("entry_points.txt"),
+        "[hermes_agent.plugins]\nmeta-plugin = meta_plugin:register\nbad name = x:y\n\n[hermes_agent.plugin_capabilities]\nmeta-plugin.tools.override = meta_plugin:register\nmeta-plugin.unknown.cap = meta_plugin:register\n",
+    )
+    .unwrap();
+    let (manifests, diagnostics) = discover_entrypoint_manifests(&[site]);
+    assert_eq!(manifests.len(), 1, "{diagnostics:?}");
+    let manifest = &manifests[0];
+    assert_eq!(manifest.key, "meta-plugin");
+    assert_eq!(manifest.source, "entrypoint");
+    assert_eq!(manifest.version, "1.2.3");
+    assert_eq!(manifest.description, "Metadata only");
+    assert_eq!(manifest.entrypoint.as_deref(), Some("meta_plugin:register"));
+    assert_eq!(manifest.capabilities, vec!["tools.override".to_owned()]);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|message| message.contains("invalid name")),
+        "{diagnostics:?}"
+    );
+}

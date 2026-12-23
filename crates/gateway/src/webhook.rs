@@ -78,6 +78,10 @@ const BUILTIN_DELIVER_PLATFORMS: &[&str] = &[
     "bluebubbles",
     "qqbot",
     "api_server",
+    "teams",
+    "irc",
+    "google_chat",
+    "ntfy",
 ];
 
 fn is_known_delivery_target(target: &str) -> bool {

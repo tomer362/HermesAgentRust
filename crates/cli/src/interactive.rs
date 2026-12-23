@@ -306,6 +306,10 @@ impl ToolDispatcher for InteractiveTools {
         self.inner.set_cancel(cancel);
     }
 
+    fn turn_hooks(&self) -> Option<&dyn hermes_runtime::TurnHooks> {
+        self.inner.turn_hooks()
+    }
+
     async fn invoke(&self, call: &ToolCall, history: &[Message]) -> Result<String, AdapterError> {
         self.inner.invoke(call, history).await
     }
@@ -357,6 +361,10 @@ pub struct Setup {
     pub stream: bool,
     /// The post-turn background review (`auxiliary.background_review`).
     pub reviewer: Option<crate::background_review::Reviewer>,
+    /// Optional plugin host for plugin-registered slash commands.
+    pub plugin_host: Option<Arc<hermes_tools::plugins::PluginHost>>,
+    /// Prompt-cache clock/route recorder and warmer timer for this chat.
+    pub prompt_cache: Option<hermes_providers::prompt_cache_lifecycle::PromptCacheHost>,
 }
 
 /// Slash command output goes to stdout like upstream's `print`, or to stderr under
@@ -404,6 +412,8 @@ struct Repl {
     pending_note: Option<String>,
     /// The post-turn background review; its main route follows `/model`.
     reviewer: Option<crate::background_review::Reviewer>,
+    /// Prompt-cache clock/route recorder and warmer timer (dropped on session reset).
+    prompt_cache: Option<hermes_providers::prompt_cache_lifecycle::PromptCacheHost>,
     /// `/model --once`: the reviewer's main route to put back with `restore`.
     review_restore: Option<crate::background_review::MainRoute>,
     /// Bare `/resume` arms a one-shot numbered picker over these rows.
@@ -412,6 +422,8 @@ struct Repl {
     pending_picker: Option<ModelPicker>,
     /// Completion time of the last model reply, for the adaptive `auto` 1h upgrade.
     last_reply_at: Option<std::time::SystemTime>,
+    /// Optional plugin host for plugin-registered slash commands.
+    plugin_host: Option<Arc<hermes_tools::plugins::PluginHost>>,
 }
 
 struct PickerProvider {
@@ -2221,6 +2233,8 @@ impl Repl {
         self.tools.approvals =
             SessionApprovals::with_shared_grants(id, self.timeout, Arc::clone(&self.grants) as _);
         self.session = session;
+        self.prompt_cache = None;
+        self.model.set_request_trace(None);
         self.pending_title = None;
         self.reasoning_override = None;
         self.started = Instant::now();
@@ -2538,6 +2552,8 @@ impl Repl {
             Arc::clone(&self.grants) as _,
         );
         self.session = session;
+        self.prompt_cache = None;
+        self.model.set_request_trace(None);
         self.pending_title = None;
         self.reasoning_override = None;
         self.started = Instant::now();
@@ -4661,6 +4677,8 @@ pub async fn run(setup: Setup) -> Result<()> {
         provider,
         stream,
         reviewer,
+        plugin_host,
+        prompt_cache,
     } = setup;
     let timeout = hermes_tools::write_file::prompt_timeout(root.clone()).await;
     let grants = Arc::new(
@@ -4709,10 +4727,12 @@ pub async fn run(setup: Setup) -> Result<()> {
         reasoning_override: None,
         pending_note: None,
         reviewer,
+        prompt_cache,
         review_restore: None,
         pending_resume: None,
         pending_picker: None,
         last_reply_at: None,
+        plugin_host,
     };
     let tty = io::stdin().is_terminal();
     let mut delete = false;
@@ -4753,6 +4773,35 @@ pub async fn run(setup: Setup) -> Result<()> {
                 .next()
                 .is_some_and(|word| word.len() > 1 && !word[1..].contains('/'));
         if is_command {
+            let typed = text
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_start_matches('/')
+                .to_lowercase();
+            if crate::slash::resolve(&typed).is_none()
+                && let Some(host) = &repl.plugin_host
+            {
+                let plugin_command = host
+                    .command_registrations()
+                    .await
+                    .into_iter()
+                    .find(|command| command.name == typed.replace(' ', "-"));
+                if let Some(command) = plugin_command {
+                    let raw_args = text
+                        .split_once(char::is_whitespace)
+                        .map(|(_, rest)| rest.trim())
+                        .unwrap_or("");
+                    match host.execute_command(&command.name, raw_args).await {
+                        Ok(Some(output)) => say(repl.json, &output),
+                        Ok(None) => {}
+                        Err(error) => {
+                            say(repl.json, &format!("Plugin command failed: {error}"));
+                        }
+                    }
+                    continue;
+                }
+            }
             let (def, line) = match crate::slash::route(text) {
                 crate::slash::Resolution::Run(def, line) => (def, line),
                 crate::slash::Resolution::Notice(notice) => {
@@ -4787,18 +4836,31 @@ pub async fn run(setup: Setup) -> Result<()> {
         repl.model.set_api_note(repl.pending_note.take());
         repl.agent_started = true;
         repl.upgrade_cache_tier_if_paused();
-        let result = crate::run_one_turn(
-            &repl.root,
-            &mut repl.session,
-            &mut repl.model,
-            &repl.tools,
-            hermes_runtime::TurnInput::New(text.to_owned()),
-            repl.max_model_calls,
-            TURN_TIMEOUT,
-            repl.compaction.clone(),
-            repl.json,
-        )
-        .await;
+        let result = {
+            let mut tracked =
+                hermes_providers::prompt_cache_lifecycle::PromptCacheTrackingSession::new(
+                    &mut repl.session,
+                    repl.prompt_cache.as_ref(),
+                );
+            crate::run_one_turn(
+                &repl.root,
+                &mut tracked,
+                &mut repl.model,
+                &repl.tools,
+                hermes_runtime::TurnInput::New(text.to_owned()),
+                repl.max_model_calls,
+                TURN_TIMEOUT,
+                repl.compaction.clone(),
+                repl.json,
+            )
+            .await
+        };
+        if let Some(host) = &repl.prompt_cache
+            && let Some(event) = host.clock_event()
+        {
+            let raw = hermes_providers::prompt_cache_lifecycle::clock::event_to_json(&event);
+            let _ = repl.session.set_prompt_cache_clock(Some(&raw)).await;
+        }
         if result.is_ok() {
             repl.last_reply_at = Some(std::time::SystemTime::now());
         }

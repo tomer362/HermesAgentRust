@@ -19,11 +19,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream;
-use hermes_config::model::ModelConfig;
+use hermes_config::model::{CacheTtl, ModelConfig};
 use hermes_config::toolsets::platform_toolsets;
 use hermes_contracts::ToolCall;
 use hermes_contracts::{Message, TokenUsage, TurnEvent};
 use hermes_providers::ChatModel;
+use hermes_providers::prompt_cache_lifecycle::ClockStore as _;
 use hermes_providers::{ApiMode, auxiliary, custom as providers};
 use hermes_runtime::approval::{ApprovalRequest, ApprovalScope, SessionApprovals};
 use hermes_runtime::{
@@ -995,6 +996,8 @@ struct ClientHistory {
     prefix: Vec<Message>,
     /// Stored rows from before this request that the model must not see.
     stored_rows: usize,
+    /// Prompt-cache clock/route recorder and warmer timer for this turn.
+    prompt_cache: Option<hermes_providers::prompt_cache_lifecycle::PromptCacheHost>,
 }
 
 #[async_trait]
@@ -1067,6 +1070,13 @@ impl Session for ClientHistory {
         &mut self,
         usage: &hermes_runtime::pricing::UsageRecord,
     ) -> Result<(), AdapterError> {
+        let cache_event = self.prompt_cache.as_ref().and_then(|host| {
+            host.record_response(&usage.usage, None, now_secs_f64())
+                .map(|event| hermes_providers::prompt_cache_lifecycle::clock::event_to_json(&event))
+        });
+        if let Some(raw) = cache_event {
+            let _ = self.inner.set_prompt_cache_clock(Some(&raw)).await;
+        }
         self.inner.record_usage(usage).await
     }
 
@@ -1348,6 +1358,10 @@ impl ToolDispatcher for GatewayTools {
 
     fn set_cancel(&self, cancel: CancellationToken) {
         self.inner.set_cancel(cancel);
+    }
+
+    fn turn_hooks(&self) -> Option<&dyn hermes_runtime::TurnHooks> {
+        self.inner.turn_hooks()
     }
 
     async fn invoke(&self, call: &ToolCall, history: &[Message]) -> Result<String, AdapterError> {
@@ -1657,6 +1671,30 @@ async fn prepare_gateway_turn(
                 .clone()
                 .filter(|name| !name.eq_ignore_ascii_case("auto"))
         });
+    let clock_store = Arc::new(hermes_providers::prompt_cache_lifecycle::MemoryClockStore::new());
+    if let Ok(Some(stored)) = session.prompt_cache_clock().await {
+        clock_store.save(&session_id, &stored);
+    }
+    let cache_generation = session.prompt_cache_generation().await.ok();
+    let mut warm_config = hermes_providers::prompt_cache_lifecycle::host_warm_config(
+        provider_name.as_deref(),
+        &base_url,
+        &main_model_name,
+        mode.wire_name(),
+        &session_id,
+        Some(platform),
+        cache_generation,
+        Some(profile_root.join("cache").join("prompt_cache_routes.json")),
+    );
+    warm_config.use_prompt_caching = config.cache_ttl != CacheTtl::Disabled;
+    warm_config.cache_disabled = config.cache_ttl == CacheTtl::Disabled;
+    let prompt_cache_host = hermes_providers::prompt_cache_lifecycle::PromptCacheHost::new(
+        warm_config,
+        clock_store,
+        Arc::new(hermes_providers::prompt_cache_lifecycle::ThreadScheduler),
+        None,
+    );
+    let prompt_cache_trace = prompt_cache_host.request_trace();
     let model = providers::build(providers::Build {
         base_url: &base_url,
         model: model_name,
@@ -1673,6 +1711,7 @@ async fn prepare_gateway_turn(
         route_ttl_ceilings: &config.route_ttl_ceilings,
         reasoning,
     })?
+    .with_request_trace(prompt_cache_trace)
     .with_native_options(&config.native)
     .with_default_headers(&config.default_headers)?
     .with_session_scope(Some(&session_id));
@@ -1752,6 +1791,7 @@ async fn prepare_gateway_turn(
             inner: session,
             prefix,
             stored_rows,
+            prompt_cache: Some(prompt_cache_host),
         },
         model,
         tools,
