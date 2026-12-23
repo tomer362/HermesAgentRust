@@ -1,16 +1,19 @@
 #![forbid(unsafe_code)]
 
+mod acp_cmd;
 mod approvals_cmd;
 mod approvals_suggest;
 mod auth_cmd;
 mod backup_archive;
 mod backup_cmd;
+mod browser_cmd;
 mod bundles_cmd;
 mod checkpoints_cmd;
 mod clipboard_cmd;
 mod compaction;
 mod completion;
 mod config_cmd;
+mod connectors_cmd;
 mod context_cmd;
 mod cron_doctor;
 mod cron_edit;
@@ -44,6 +47,7 @@ mod moa_cmd;
 mod model_cmd;
 mod monitoring_cmd;
 mod pairing_cmd;
+mod peer_cmd;
 mod plugins_cmd;
 mod profile_alias;
 mod profile_cmd;
@@ -76,6 +80,7 @@ mod usage_cmd;
 mod vault_cmd;
 mod verify_cmd;
 mod webhook_cmd;
+mod worktree_cmd;
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -567,6 +572,59 @@ enum Action {
     Plugins {
         #[command(subcommand)]
         action: PluginsAction,
+    },
+    /// Register and manage peer Hermes gateways.
+    Peer {
+        #[command(subcommand)]
+        action: Option<peer_cmd::PeerAction>,
+    },
+    /// Audit accumulated git worktrees and merged local branches.
+    Worktree {
+        #[command(subcommand)]
+        action: Option<worktree_cmd::WorktreeAction>,
+    },
+    /// Manage hosted app connectors and their accounts.
+    Connectors {
+        #[command(subcommand)]
+        action: Option<connectors_cmd::ConnectorsAction>,
+    },
+    /// Real-profile browsing helpers.
+    Browser {
+        #[command(subcommand)]
+        action: Option<browser_cmd::BrowserAction>,
+    },
+    /// Interactively browse stored sessions and pick one to resume.
+    Browse {
+        /// Filter by source (cli, telegram, discord, etc.).
+        #[arg(long)]
+        source: Option<String>,
+        /// Maximum number of sessions to load (default: 500).
+        #[arg(long, default_value_t = 500)]
+        limit: u32,
+        /// Show every source and sessions with no messages.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Run Hermes Agent as an ACP (Agent Client Protocol) server.
+    Acp {
+        /// Auto-approve unseen shell hooks declared in config.yaml.
+        #[arg(long)]
+        accept_hooks: bool,
+        /// Print Hermes ACP version and exit.
+        #[arg(long = "version")]
+        version: bool,
+        /// Verify ACP dependencies and adapter imports, then exit.
+        #[arg(long)]
+        check: bool,
+        /// Run interactive provider/model setup for ACP terminal auth.
+        #[arg(long)]
+        setup: bool,
+        /// Install the pinned Chromium for browser_exec.
+        #[arg(long)]
+        setup_browser: bool,
+        /// Accept all prompts.
+        #[arg(short = 'y', long = "yes")]
+        yes: bool,
     },
     /// Read this machine's clipboard (device-local).
     Clipboard {
@@ -1178,6 +1236,7 @@ enum McpAction {
     /// Test connection to a configured MCP server and list its tools.
     Test { name: String },
     /// Re-probe a configured MCP server and update its enabled tools.
+    #[command(visible_alias = "config")]
     Configure { name: String },
     /// Authorize an OAuth MCP server (browser PKCE or device flow).
     Login {
@@ -1355,7 +1414,7 @@ enum SkillsAction {
 #[derive(Subcommand)]
 enum PluginsAction {
     /// List installed plugins.
-    #[command(alias = "ls")]
+    #[command(visible_alias = "ls")]
     List {
         /// Show only enabled plugins.
         #[arg(long)]
@@ -1374,7 +1433,7 @@ enum PluginsAction {
         json: bool,
     },
     /// Show details for one plugin.
-    #[command(alias = "info")]
+    #[command(visible_alias = "info")]
     Show {
         /// Plugin name or key to show.
         name: String,
@@ -1390,7 +1449,7 @@ enum PluginsAction {
         name: String,
     },
     /// View a plugin's declared settings.
-    #[command(alias = "configure", alias = "settings")]
+    #[command(visible_aliases = ["configure", "settings"])]
     Config {
         /// Plugin name or key to configure.
         name: String,
@@ -1401,14 +1460,21 @@ enum PluginsAction {
         name: Option<String>,
     },
     /// Show or set unattended plugin updates (plugins.auto_apply).
-    #[command(alias = "autoupdate")]
+    #[command(visible_alias = "autoupdate")]
     AutoUpdate {
         /// on or off (omit to show the current setting).
         #[arg(value_parser = ["on", "off"])]
         state: Option<String>,
     },
+    /// Check whether installed plugins have updates (read-only).
+    #[command(visible_alias = "check")]
+    CheckUpdates {
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove an installed plugin.
-    #[command(alias = "rm", alias = "uninstall")]
+    #[command(visible_aliases = ["rm", "uninstall"])]
     Remove {
         /// Plugin directory name or key to remove.
         name: String,
@@ -3281,6 +3347,7 @@ async fn run() -> Result<()> {
                 PluginsAction::AutoUpdate { state } => {
                     plugins_cmd::auto_update(&root, state.as_deref())?
                 }
+                PluginsAction::CheckUpdates { json } => plugins_cmd::check_updates(&root, json)?,
                 PluginsAction::Remove { name } => plugins_cmd::remove(&root, &name)?,
                 PluginsAction::Pack { action } => match action {
                     PackAction::Export { enabled_only, name } => {
@@ -3304,6 +3371,40 @@ async fn run() -> Result<()> {
                     resume.as_deref(),
                 )?,
             }
+        }
+        Action::Peer { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            peer_cmd::run(&root, action)?;
+        }
+        Action::Worktree { action } => {
+            worktree_cmd::run(action)?;
+        }
+        Action::Connectors { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            connectors_cmd::run(&root, action)?;
+        }
+        Action::Browser { action } => {
+            browser_cmd::run(action)?;
+        }
+        Action::Browse { source, limit, all } => {
+            sessions_cmd::browse(&profiles, cli.profile.as_deref(), source, limit, all).await?;
+        }
+        Action::Acp {
+            accept_hooks,
+            version,
+            check,
+            setup,
+            setup_browser,
+            yes,
+        } => {
+            acp_cmd::run(acp_cmd::AcpOptions {
+                accept_hooks,
+                version,
+                check,
+                setup,
+                setup_browser,
+                yes,
+            })?;
         }
         Action::Clipboard { action } => match action {
             ClipboardAction::Image { out, json } => {

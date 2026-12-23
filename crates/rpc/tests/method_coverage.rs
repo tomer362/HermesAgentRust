@@ -812,3 +812,329 @@ async fn websocket_new_methods_errors_and_event_replay() {
     let _ = tokio::time::timeout(Duration::from_secs(5), ws.close(None)).await;
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
 }
+
+#[tokio::test]
+async fn slash_command_parity_catalog_branch_rewind_cron_and_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = dir.path().join("fixture.json");
+    std::fs::write(
+        &fixture,
+        r#"[{"reply": {"type": "text", "chunks": ["Hello"]}}]"#,
+    )
+    .unwrap();
+    let root = dir.path().to_path_buf();
+    let server = RpcServer::with_fixture(root.clone(), fixture);
+    let mut wire = Wire::connect(server).await;
+
+    let catalog = wire.result("commands.catalog", json!({})).await;
+    let pairs = catalog["pairs"].as_array().unwrap();
+    for command in ["/compress", "/branch", "/rewind", "/cron", "/approvals"] {
+        assert!(
+            pairs.iter().any(|pair| pair[0] == command),
+            "missing {command} in catalog: {catalog}"
+        );
+    }
+    assert_eq!(catalog["canon"]["/compact"], "/compress");
+    assert_eq!(catalog["canon"]["/fork"], "/branch");
+    assert_eq!(catalog["commands"]["/compress"]["slash_exec"], true);
+    let resolved = wire
+        .result("command.resolve", json!({"name": "/compact"}))
+        .await;
+    assert_eq!(resolved["canonical"], "compress");
+    let resolved = wire
+        .result("command.resolve", json!({"name": "/fork"}))
+        .await;
+    assert_eq!(resolved["canonical"], "branch");
+    let completions = wire.result("complete.slash", json!({"text": "/rew"})).await;
+    assert!(
+        completions["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["text"] == "/rewind"),
+        "{completions}"
+    );
+    let completions = wire
+        .result("complete.slash", json!({"text": "/comp"}))
+        .await;
+    assert!(
+        completions["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["text"] == "/compress"),
+        "{completions}"
+    );
+
+    let created = wire
+        .result("session.create", json!({"title": "Parity"}))
+        .await;
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+
+    // Unsupported-command parity is explicit output, never an unknown/empty reply.
+    let compressed = wire
+        .result(
+            "slash.exec",
+            json!({"session_id": sid, "command": "/compress"}),
+        )
+        .await;
+    assert!(
+        compressed["output"]
+            .as_str()
+            .unwrap()
+            .contains("not supported by this backend yet"),
+        "{compressed}"
+    );
+    let tools_edit = wire
+        .result(
+            "slash.exec",
+            json!({"session_id": sid, "command": "/tools enable memory"}),
+        )
+        .await;
+    assert!(
+        tools_edit["output"]
+            .as_str()
+            .unwrap()
+            .contains("not supported by this backend yet"),
+        "{tools_edit}"
+    );
+    let skills_search = wire
+        .result(
+            "slash.exec",
+            json!({"session_id": sid, "command": "/skills search foo"}),
+        )
+        .await;
+    assert!(
+        skills_search["output"]
+            .as_str()
+            .unwrap()
+            .contains("Unknown /skills subcommand"),
+        "{skills_search}"
+    );
+    let unknown = wire
+        .result(
+            "slash.exec",
+            json!({"session_id": sid, "command": "/zzzzzz"}),
+        )
+        .await;
+    assert!(
+        unknown["output"]
+            .as_str()
+            .unwrap()
+            .contains("Unknown command /zzzzzz"),
+        "{unknown}"
+    );
+
+    // approvals read/set/validate through the persistent profile config.
+    let approvals = wire
+        .result(
+            "slash.exec",
+            json!({"session_id": sid, "command": "/approvals"}),
+        )
+        .await;
+    assert!(
+        approvals["output"]
+            .as_str()
+            .unwrap()
+            .contains("Approval mode:"),
+        "{approvals}"
+    );
+    let set_approvals = wire
+        .result(
+            "slash.exec",
+            json!({"session_id": sid, "command": "/approvals off"}),
+        )
+        .await;
+    assert!(
+        set_approvals["output"]
+            .as_str()
+            .unwrap()
+            .contains("Approval mode: off"),
+        "{set_approvals}"
+    );
+    let bad_approvals = wire
+        .result(
+            "slash.exec",
+            json!({"session_id": sid, "command": "/approvals bogus"}),
+        )
+        .await;
+    assert!(
+        bad_approvals["output"]
+            .as_str()
+            .unwrap()
+            .contains("Usage: /approvals"),
+        "{bad_approvals}"
+    );
+
+    // cron list reads the profile jobs file; mutations answer an explicit parity error.
+    let cron_empty = wire
+        .result("slash.exec", json!({"session_id": sid, "command": "/cron"}))
+        .await;
+    assert!(
+        cron_empty["output"]
+            .as_str()
+            .unwrap()
+            .contains("No scheduled jobs"),
+        "{cron_empty}"
+    );
+    std::fs::create_dir_all(root.join("cron")).unwrap();
+    std::fs::write(
+        root.join("cron/jobs.json"),
+        json!({"jobs": [{
+            "id": "job-1234567890",
+            "name": "Demo job",
+            "enabled": true,
+            "state": "scheduled",
+            "schedule_display": "every 2h",
+            "prompt": "check status"
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let cron_list = wire
+        .result(
+            "slash.exec",
+            json!({"session_id": sid, "command": "/cron list"}),
+        )
+        .await;
+    let text = cron_list["output"].as_str().unwrap();
+    assert!(
+        text.contains("Demo job") && text.contains("check status"),
+        "{text}"
+    );
+    let cron_pause = wire
+        .result(
+            "slash.exec",
+            json!({"session_id": sid, "command": "/cron pause job-1234567890"}),
+        )
+        .await;
+    assert!(
+        cron_pause["output"]
+            .as_str()
+            .unwrap()
+            .contains("not supported by this backend yet"),
+        "{cron_pause}"
+    );
+
+    // /branch creates a child live session, returns its id, and switches-capable output.
+    let submitted = wire
+        .result("prompt.submit", json!({"session_id": sid, "text": "hello"}))
+        .await;
+    assert_eq!(submitted, json!({"status": "streaming"}));
+    let completion = wire.wait_completion().await;
+    assert_eq!(completion["text"], "Hello");
+    let branch = wire
+        .result(
+            "slash.exec",
+            json!({"session_id": sid, "command": "/branch Copy"}),
+        )
+        .await;
+    let branch_text = branch["output"].as_str().unwrap();
+    assert!(branch_text.contains("Branched to Copy"), "{branch}");
+    let child = branch["branched_session_id"].as_str().unwrap().to_owned();
+    assert_ne!(child, sid);
+    assert_eq!(branch["branched_from"], sid);
+    let child_snapshot = wire
+        .result("session.resume", json!({"session_id": child}))
+        .await;
+    assert_eq!(child_snapshot["message_count"], 2);
+    assert_eq!(child_snapshot["messages"][0]["text"], "hello");
+    assert_eq!(child_snapshot["info"]["title"], "Copy");
+
+    // /rewind validates its range, then returns a prefill directive and cuts the turns.
+    let bad_rewind = wire
+        .result(
+            "slash.exec",
+            json!({"session_id": sid, "command": "/rewind 9"}),
+        )
+        .await;
+    assert!(
+        bad_rewind["output"]
+            .as_str()
+            .unwrap()
+            .contains("No prompt 9"),
+        "{bad_rewind}"
+    );
+    let rewind = wire
+        .result(
+            "slash.exec",
+            json!({"session_id": sid, "command": "/rewind 1"}),
+        )
+        .await;
+    assert_eq!(rewind["type"], "prefill");
+    assert_eq!(rewind["message"], "hello");
+    assert!(
+        rewind["notice"]
+            .as_str()
+            .unwrap()
+            .contains("Rewound to prompt 1"),
+        "{rewind}"
+    );
+    let history = wire
+        .result("session.history", json!({"session_id": sid}))
+        .await;
+    assert_eq!(history["count"], 0, "{history}");
+
+    // /rewind fork N branches before the selected prompt and prefills it.
+    let second = wire
+        .result("session.create", json!({"title": "Fork"}))
+        .await;
+    let sid2 = second["session_id"].as_str().unwrap().to_owned();
+    wire.result(
+        "prompt.submit",
+        json!({"session_id": sid2, "text": "first"}),
+    )
+    .await;
+    let completion = wire.wait_completion().await;
+    assert_eq!(completion["text"], "Hello");
+    wire.result(
+        "prompt.submit",
+        json!({"session_id": sid2, "text": "second"}),
+    )
+    .await;
+    let completion = wire.wait_completion().await;
+    assert_eq!(completion["text"], "Hello");
+    let fork = wire
+        .result(
+            "slash.exec",
+            json!({"session_id": sid2, "command": "/rewind fork 2"}),
+        )
+        .await;
+    assert_eq!(fork["type"], "prefill");
+    assert_eq!(fork["message"], "second");
+    assert!(
+        fork["notice"]
+            .as_str()
+            .unwrap()
+            .contains("Forked before prompt 2"),
+        "{fork}"
+    );
+    let fork_child = fork["branched_session_id"].as_str().unwrap().to_owned();
+    let fork_snapshot = wire
+        .result("session.resume", json!({"session_id": fork_child}))
+        .await;
+    assert_eq!(fork_snapshot["message_count"], 2, "{fork_snapshot}");
+    assert_eq!(fork_snapshot["messages"][0]["text"], "first");
+    let parent_snapshot = wire
+        .result("session.resume", json!({"session_id": sid2}))
+        .await;
+    assert_eq!(parent_snapshot["message_count"], 4, "{parent_snapshot}");
+
+    // Branching an empty session is a domain error, not a crash or empty success.
+    let empty = wire.result("session.create", json!({})).await;
+    let empty_id = empty["session_id"].as_str().unwrap().to_owned();
+    let error = wire
+        .error(
+            "slash.exec",
+            json!({"session_id": empty_id, "command": "/branch Empty"}),
+        )
+        .await;
+    assert_eq!(error["code"], 4008, "{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("nothing to branch"),
+        "{error}"
+    );
+}

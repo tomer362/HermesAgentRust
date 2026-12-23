@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use hermes_config::document as doc;
 use hermes_contracts::{Message, SessionId, ToolCall};
 use hermes_runtime::approval::{
     ApprovalPrompt, ApprovalRequest, ApprovalScope, PromptChoice, SessionApprovals,
@@ -397,6 +398,8 @@ struct Repl {
     restore: Option<Restore>,
     /// `/model --once --reasoning`: the effort to put back with `restore`.
     reasoning_restore: Option<Option<hermes_config::model::ReasoningConfig>>,
+    /// `/reasoning`: session-scoped override reported even when the fixture model keeps none.
+    reasoning_override: Option<Option<hermes_config::model::ReasoningConfig>>,
     /// `_pending_model_switch_note`, prepended to the next user message.
     pending_note: Option<String>,
     /// The post-turn background review; its main route follows `/model`.
@@ -811,15 +814,35 @@ impl Repl {
                 let review = words.first().is_some_and(|word| {
                     hermes_tools::skill_review::REVIEW_WORDS.contains(&word.to_lowercase().as_str())
                 });
-                match review
-                    .then(|| hermes_tools::skill_review::handle(&self.root, &words))
-                    .flatten()
-                {
-                    Some(out) => say(self.json, &out),
-                    None => eprintln!(
-                        "/skills {} is not supported by this port yet (only pending, approve, reject, diff, approval).",
-                        args.escape_debug()
-                    ),
+                if review {
+                    if let Some(out) = hermes_tools::skill_review::handle(&self.root, &words) {
+                        say(self.json, &out);
+                    }
+                } else {
+                    match words.first().map(|word| word.to_lowercase()).as_deref() {
+                        None | Some("list") => {
+                            if let Err(error) =
+                                hermes_tools::skills_list::list(&self.root, "all", false, false)
+                            {
+                                say(self.json, &format!("  Error: {error:#}"));
+                            }
+                        }
+                        Some("inspect") | Some("show") => {
+                            let Some(identifier) = words.get(1) else {
+                                say(self.json, "  Usage: /skills inspect <name>");
+                                return Ok(Flow::Continue);
+                            };
+                            if let Err(error) =
+                                hermes_tools::skills_list::inspect(&self.root, identifier, false)
+                            {
+                                say(self.json, &format!("  Error: {error:#}"));
+                            }
+                        }
+                        _ => eprintln!(
+                            "/skills {} is not supported by this port yet (only pending, approve, reject, diff, approval, list, inspect).",
+                            args.escape_debug()
+                        ),
+                    }
                 }
                 Ok(Flow::Continue)
             }
@@ -868,11 +891,1074 @@ impl Repl {
                 self.memory(args);
                 Ok(Flow::Continue)
             }
+            "branch" => {
+                self.branch_command(args).await?;
+                Ok(Flow::Continue)
+            }
+            "rewind" => {
+                self.rewind_command(args).await?;
+                Ok(Flow::Continue)
+            }
+            "reasoning" => {
+                self.reasoning(args);
+                Ok(Flow::Continue)
+            }
+            "profile" => {
+                self.profile();
+                Ok(Flow::Continue)
+            }
+            "config" => {
+                self.config_command(args);
+                Ok(Flow::Continue)
+            }
+            "tools" => {
+                self.tools_command(args).await;
+                Ok(Flow::Continue)
+            }
+            "toolsets" => {
+                self.toolsets_command();
+                Ok(Flow::Continue)
+            }
+            "goal" => {
+                self.goal_command(args).await?;
+                Ok(Flow::Continue)
+            }
+            "cron" => {
+                self.cron_command(args).await?;
+                Ok(Flow::Continue)
+            }
             _ => {
                 eprintln!("/{} is not supported by this port yet.", def.name);
                 Ok(Flow::Continue)
             }
         }
+    }
+
+    async fn user_prompts(&self) -> Result<Vec<(usize, String)>> {
+        let messages = self.view().await?;
+        Ok(messages
+            .iter()
+            .enumerate()
+            .filter_map(|(index, message)| match message {
+                Message::User { content } if !content.trim().is_empty() => {
+                    Some((index, content.clone()))
+                }
+                _ => None,
+            })
+            .collect())
+    }
+
+    async fn branch_command(&mut self, args: &str) -> Result<()> {
+        let trimmed = args.trim();
+        let requested = if let Some(rest) = trimmed.strip_prefix("--here") {
+            if rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace) {
+                rest.trim()
+            } else {
+                trimmed
+            }
+        } else {
+            trimmed
+        };
+        let messages = self.view().await?;
+        if !messages.iter().any(
+            |message| matches!(message, Message::User { content } if !content.trim().is_empty()),
+        ) {
+            say(
+                self.json,
+                "  No conversation to branch \u{2014} send a message first.",
+            );
+            return Ok(());
+        }
+        let title = (!requested.is_empty()).then(|| requested.to_owned());
+        let _ = self.branch_with_messages(messages, title).await?;
+        Ok(())
+    }
+
+    async fn branch_with_messages(
+        &mut self,
+        messages: Vec<Message>,
+        requested_title: Option<String>,
+    ) -> Result<Option<String>> {
+        let parent_id = self.session.id().clone();
+        let parent_text = parent_id.to_string();
+        let parent_title = self
+            .session
+            .title()
+            .await
+            .map_err(anyhow::Error::from_boxed)?
+            .unwrap_or_default();
+        let title = match requested_title {
+            Some(raw) => match sanitize_title(&raw) {
+                Ok(title) if !title.is_empty() => title,
+                Ok(_) => {
+                    say(
+                        self.json,
+                        "  Title is empty after cleanup. Please use printable characters.",
+                    );
+                    return Ok(None);
+                }
+                Err(error) => {
+                    say(self.json, &format!("  {error}"));
+                    return Ok(None);
+                }
+            },
+            None => {
+                if parent_title.trim().is_empty() {
+                    "branch".to_owned()
+                } else {
+                    format!("{} (branch)", parent_title.trim())
+                }
+            }
+        };
+        let new_id = SessionId::new_interactive();
+        let system_prompt = match self.model.system_prompt() {
+            Some(prompt) => Some(prompt.to_owned()),
+            None => hermes_sqlite::stored_system_prompt(self.root.clone(), parent_id.clone())
+                .await
+                .map_err(anyhow::Error::from_boxed)
+                .ok()
+                .flatten(),
+        };
+        let cwd = std::env::current_dir()
+            .ok()
+            .map(|path| path.to_string_lossy().into_owned());
+        let model = self.model.name().map(str::to_owned);
+        let message_count = messages
+            .iter()
+            .filter(|message| matches!(message, Message::User { .. }))
+            .count();
+        let final_title = match hermes_sqlite::seed_session(
+            self.root.clone(),
+            hermes_sqlite::SeedSession {
+                id: new_id.clone(),
+                source: "cli".to_owned(),
+                cwd,
+                title: Some(title.clone()),
+                model,
+                provider: self.provider.clone(),
+                parent_session_id: Some(parent_text.clone()),
+                system_prompt,
+                messages,
+            },
+        )
+        .await
+        {
+            Ok(final_title) => final_title.unwrap_or(title),
+            Err(error) => {
+                say(self.json, &format!("  Failed to create branch: {error}"));
+                return Ok(None);
+            }
+        };
+        let opened = match SqliteSession::open(self.root.clone(), new_id.clone(), true).await {
+            Ok(session) => session,
+            Err(error) => {
+                say(self.json, &format!("  Failed to open branch: {error}"));
+                return Ok(None);
+            }
+        };
+        let old = std::mem::replace(&mut self.session, opened);
+        drop(old);
+        self.pending_title = None;
+        self.reasoning_override = None;
+        self.started = Instant::now();
+        self.agent_started = true;
+        self.restore = None;
+        self.reasoning_restore = None;
+        self.review_restore = None;
+        let copied = if message_count == 1 {
+            "message copied"
+        } else {
+            "messages copied"
+        };
+        say(
+            self.json,
+            &format!("  \u{2442} Branched to {final_title} ({message_count} {copied})"),
+        );
+        say(self.json, &format!("  Original: {parent_id}"));
+        say(self.json, &format!("  Branch: {new_id}"));
+        say(self.json, "  Use /resume to switch back to the original.");
+        Ok(Some(new_id.to_string()))
+    }
+
+    async fn rewind_command(&mut self, args: &str) -> Result<()> {
+        let tokens: Vec<&str> = args.split_whitespace().collect();
+        let fork = tokens
+            .first()
+            .is_some_and(|token| token.eq_ignore_ascii_case("fork"));
+        let rest = if fork { &tokens[1..] } else { &tokens[..] };
+        let prompts = self.user_prompts().await?;
+        if !fork && rest.is_empty() {
+            if prompts.is_empty() {
+                say(self.json, "  (._.) No earlier prompts to rewind to.");
+                return Ok(());
+            }
+            say(
+                self.json,
+                "  \u{21ba} Transcript \u{2014} pick a prompt to edit",
+            );
+            for (index, (_, prompt)) in prompts.iter().enumerate() {
+                let (text, suffix) = preview(prompt, 80);
+                say(self.json, &format!("  {}. {text}{suffix}", index + 1));
+            }
+            say(self.json, "  Usage: /rewind [N | fork N]");
+            return Ok(());
+        }
+        if rest.len() != 1 || rest[0].parse::<usize>().is_err() || rest[0].parse::<usize>() == Ok(0)
+        {
+            say(self.json, "  Usage: /rewind [N | fork N]");
+            return Ok(());
+        }
+        let number = rest[0].parse::<usize>().unwrap_or(0);
+        if prompts.is_empty() {
+            say(self.json, "  (._.) No earlier prompts to rewind to.");
+            return Ok(());
+        }
+        if number == 0 || number > prompts.len() {
+            say(
+                self.json,
+                &format!(
+                    "  (._.) No prompt {number} \u{2014} pick 1 to {}.",
+                    prompts.len()
+                ),
+            );
+            return Ok(());
+        }
+        let (message_index, prompt_text) = prompts[number - 1].clone();
+        if fork {
+            let messages = self.view().await?;
+            if message_index == 0 {
+                say(
+                    self.json,
+                    "  Cannot fork before the first prompt: the branch would be empty.",
+                );
+                return Ok(());
+            }
+            let parent = self.session.id().to_string();
+            let truncated = messages[..message_index].to_vec();
+            if self.branch_with_messages(truncated, None).await?.is_some() {
+                say(
+                    self.json,
+                    &format!(
+                        "  \u{2442} Forked before prompt {number}; the original session {parent} is unchanged. Edit the prompt below and press Enter to send."
+                    ),
+                );
+                say(self.json, &format!("  Prompt: {prompt_text}"));
+            }
+            return Ok(());
+        }
+        let turns = prompts.len() - number + 1;
+        let rewound = match self.session.rewind_user_turns(turns).await {
+            Ok(rewound) => rewound,
+            Err(error) => {
+                say(
+                    self.json,
+                    &format!(
+                        "  (x_x) Rewind failed; history was not changed: {}",
+                        rewind_error(&error)
+                    ),
+                );
+                return Ok(());
+            }
+        };
+        say(
+            self.json,
+            &format!(
+                "  \u{21ba} Rewound to prompt {number} ({} message(s) archived). Edit and resubmit, or send a new message.",
+                rewound.removed.len()
+            ),
+        );
+        say(self.json, &format!("  Prompt: {prompt_text}"));
+        Ok(())
+    }
+
+    fn reasoning(&mut self, args: &str) {
+        let mut tokens: Vec<&str> = args.split_whitespace().collect();
+        let global = tokens.contains(&"--global");
+        tokens.retain(|token| *token != "--global");
+        let raw = tokens.join(" ");
+        let arg = raw.trim().to_ascii_lowercase();
+        if arg.is_empty() {
+            let parsed = crate::profiles::read_config(&self.root)
+                .ok()
+                .and_then(|source| {
+                    hermes_config::model::ModelConfig::parse_for_profile(&self.root, &source).ok()
+                });
+            let current = self
+                .model
+                .reasoning()
+                .cloned()
+                .or_else(|| self.reasoning_override.clone().flatten())
+                .or_else(|| {
+                    let config = parsed.as_ref()?;
+                    let name = self
+                        .model
+                        .name()
+                        .map(str::to_owned)
+                        .or_else(|| config.model.clone())?;
+                    config.reasoning_for_model(&name)
+                });
+            let level = match current {
+                None => "medium (default)".to_owned(),
+                Some(hermes_config::model::ReasoningConfig::Disabled) => {
+                    "none (disabled)".to_owned()
+                }
+                Some(hermes_config::model::ReasoningConfig::Effort(effort)) => effort,
+            };
+            let document = crate::profiles::read_config(&self.root)
+                .ok()
+                .and_then(|source| doc::parse_document(&source).ok());
+            let display = |key: &str, default: bool| {
+                document
+                    .as_ref()
+                    .and_then(|value| doc::get_path(value, key).ok().flatten())
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(default)
+            };
+            let show = display(
+                "display.platforms.cli.show_reasoning",
+                display("display.show_reasoning", true),
+            );
+            let full = display("display.reasoning_full", false);
+            say(self.json, &format!("  \u{1f9e0} Reasoning effort: {level}"));
+            say(
+                self.json,
+                &format!(
+                    "  Reasoning display: {} ({})",
+                    if show { "on" } else { "off" },
+                    if full { "full" } else { "clamped" }
+                ),
+            );
+            say(
+                self.json,
+                "  Usage: /reasoning <none|minimal|low|medium|high|xhigh|max|ultra|reset|show|hide|full|clamp> [--global]",
+            );
+            return;
+        }
+        if raw.eq_ignore_ascii_case("reset") {
+            if global {
+                say(
+                    self.json,
+                    "  \u{26a0}\u{fe0f} `/reasoning reset --global` is not supported. Use `/reasoning <level> --global` to change the global default.",
+                );
+                return;
+            }
+            self.model.set_reasoning(None);
+            self.reasoning_override = Some(None);
+            say(
+                self.json,
+                "  \u{1f9e0} \u{2713} Session reasoning override cleared; falling back to global config.",
+            );
+            return;
+        }
+        let toggle = match arg.as_str() {
+            "show" | "on" => Some(("display.platforms.cli.show_reasoning", true, "display_on")),
+            "hide" | "off" => Some(("display.platforms.cli.show_reasoning", false, "display_off")),
+            "full" | "all" => Some(("display.reasoning_full", true, "detail_full")),
+            "clamp" | "collapse" | "short" => {
+                Some(("display.reasoning_full", false, "detail_clamped"))
+            }
+            _ => None,
+        };
+        if let Some((key, value, label)) = toggle {
+            match set_nested_config(&self.root, key, &serde_json::Value::Bool(value)) {
+                Ok(()) => {
+                    let text = match label {
+                        "display_on" => "Reasoning display: ON (saved to config)",
+                        "display_off" => "Reasoning display: OFF (saved to config)",
+                        "detail_full" => "Reasoning detail: full (saved to config)",
+                        _ => "Reasoning detail: clamped (saved to config)",
+                    };
+                    say(self.json, &format!("  \u{1f9e0} \u{2713} {text}"));
+                }
+                Err(error) => say(
+                    self.json,
+                    &format!("  Reasoning display: {label} (not saved: {error:#})"),
+                ),
+            }
+            return;
+        }
+        let Some(parsed) = hermes_config::model::parse_reasoning_effort_value(&arg) else {
+            say(
+                self.json,
+                &format!("  \u{26a0}\u{fe0f} Unknown argument: `{raw}`"),
+            );
+            say(
+                self.json,
+                "  Valid levels: none, minimal, low, medium, high, xhigh, max, ultra, reset",
+            );
+            say(self.json, "  Display: show, hide, full, clamp");
+            say(
+                self.json,
+                "  Persist: add `--global` to save beyond this session",
+            );
+            return;
+        };
+        self.reasoning_override = Some(Some(parsed.clone()));
+        self.model.set_reasoning(Some(parsed));
+        let label = match arg.as_str() {
+            "none" | "false" | "off" | "disabled" => "none".to_owned(),
+            other => other.to_owned(),
+        };
+        if global {
+            match crate::profiles::set_config_value(&self.root, "agent", "reasoning_effort", &label)
+            {
+                Ok(()) => say(
+                    self.json,
+                    &format!(
+                        "  \u{1f9e0} \u{2713} Reasoning effort set to `{label}` (saved to config)"
+                    ),
+                ),
+                Err(error) => say(
+                    self.json,
+                    &format!(
+                        "  \u{1f9e0} \u{2713} Reasoning effort set to `{label}` (session only \u{2014} config save failed: {error:#})"
+                    ),
+                ),
+            }
+        } else {
+            say(
+                self.json,
+                &format!(
+                    "  \u{1f9e0} \u{2713} Reasoning effort set to `{label}` (session only \u{2014} add `--global` to persist)"
+                ),
+            );
+        }
+    }
+
+    fn profile(&self) {
+        let name = self
+            .root
+            .parent()
+            .filter(|parent| parent.file_name().is_some_and(|name| name == "profiles"))
+            .and_then(|_| self.root.file_name())
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("default")
+            .to_owned();
+        let root_home = self.root.display().to_string();
+        let home = match std::env::var("HOME") {
+            Ok(home)
+                if !home.is_empty()
+                    && (root_home == home
+                        || root_home.starts_with(&format!("{home}/"))
+                        || root_home.starts_with(&format!("{home}\\"))) =>
+            {
+                format!("~{}", &root_home[home.len()..])
+            }
+            _ => root_home,
+        };
+        say(self.json, &format!("  Profile: {name}"));
+        say(self.json, &format!("  Home:    {home}"));
+    }
+
+    fn config_command(&self, args: &str) {
+        let words: Vec<&str> = args.split_whitespace().collect();
+        let action = match words.as_slice() {
+            [] | ["show"] => crate::config_cmd::ConfigAction::Show,
+            ["path"] => crate::config_cmd::ConfigAction::Path,
+            ["env-path"] => crate::config_cmd::ConfigAction::EnvPath,
+            ["get", key, ..] => crate::config_cmd::ConfigAction::Get {
+                key: Some((*key).to_owned()),
+                json: false,
+                raw: false,
+            },
+            ["set", key, _, ..] => crate::config_cmd::ConfigAction::Set {
+                key: Some((*key).to_owned()),
+                value: Some(words[2..].join(" ")),
+                force: false,
+            },
+            ["unset", key, ..] => crate::config_cmd::ConfigAction::Unset {
+                key: Some((*key).to_owned()),
+            },
+            _ => {
+                say(
+                    self.json,
+                    "  Usage: /config [show|get <key>|set <key> <value>|unset <key>|path|env-path]",
+                );
+                return;
+            }
+        };
+        if let Err(error) = crate::config_cmd::run(&self.root, action) {
+            say(self.json, &format!("  Error: {error:#}"));
+        }
+    }
+
+    async fn tools_command(&mut self, args: &str) {
+        let words: Vec<&str> = args.split_whitespace().collect();
+        let sub = words
+            .first()
+            .copied()
+            .unwrap_or("list")
+            .to_ascii_lowercase();
+        let action = match sub.as_str() {
+            "list" => crate::tools_cmd::ToolsAction::List {
+                platform: "cli".to_owned(),
+            },
+            "summary" => {
+                if let Err(error) = crate::tools_cmd::run(&self.root, None, false) {
+                    say(self.json, &format!("  Error: {error:#}"));
+                }
+                return;
+            }
+            "enable" | "disable" => {
+                let names: Vec<String> = words[1..].iter().map(|name| (*name).to_owned()).collect();
+                if names.is_empty() {
+                    say(self.json, &format!("  Usage: /tools {sub} <name...>"));
+                    return;
+                }
+                if sub == "enable" {
+                    crate::tools_cmd::ToolsAction::Enable {
+                        names,
+                        platform: "cli".to_owned(),
+                    }
+                } else {
+                    crate::tools_cmd::ToolsAction::Disable {
+                        names,
+                        platform: "cli".to_owned(),
+                    }
+                }
+            }
+            _ => {
+                say(
+                    self.json,
+                    "  Usage: /tools [list|summary|disable|enable] [name...]",
+                );
+                return;
+            }
+        };
+        let changed = matches!(sub.as_str(), "enable" | "disable");
+        match crate::tools_cmd::run(&self.root, Some(action), false) {
+            Ok(()) if changed => say(
+                self.json,
+                "  Toolset selection saved to config.yaml; start a new chat session to apply it.",
+            ),
+            Ok(()) => {}
+            Err(error) => say(self.json, &format!("  Error: {error:#}")),
+        }
+    }
+
+    fn toolsets_command(&self) {
+        match crate::tools_cmd::run(
+            &self.root,
+            Some(crate::tools_cmd::ToolsAction::List {
+                platform: "cli".to_owned(),
+            }),
+            false,
+        ) {
+            Ok(()) => {}
+            Err(error) => say(self.json, &format!("  Error: {error:#}")),
+        }
+    }
+
+    async fn load_goal_state(&self) -> Option<serde_json::Value> {
+        let root = self.root.clone();
+        let key = format!("goal:{}", self.session.id());
+        tokio::task::spawn_blocking(move || hermes_sqlite::state_meta_get(&root, &key))
+            .await
+            .ok()
+            .and_then(|result| result.ok().flatten())
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+    }
+
+    async fn save_goal_state(&self, state: &serde_json::Value) -> Result<()> {
+        let value = serde_json::to_string(state)?;
+        hermes_sqlite::state_meta_set(
+            self.root.clone(),
+            format!("goal:{}", self.session.id()),
+            value,
+        )
+        .await
+        .map_err(anyhow::Error::from_boxed)
+        .context("save goal state")
+    }
+
+    async fn goal_command(&mut self, args: &str) -> Result<()> {
+        let trimmed = args.trim();
+        let words: Vec<&str> = trimmed.split_whitespace().collect();
+        let loaded = self.load_goal_state().await;
+        let has_goal = |state: &Option<serde_json::Value>| {
+            state.as_ref().is_some_and(|value| {
+                matches!(
+                    value.get("status").and_then(serde_json::Value::as_str),
+                    Some("active" | "paused")
+                )
+            })
+        };
+        let verb = words.first().copied().unwrap_or("").to_ascii_lowercase();
+        match verb.as_str() {
+            "" | "status" => {
+                let line = loaded
+                    .as_ref()
+                    .map(goal_status_line)
+                    .unwrap_or_else(|| "No active goal. Set one with /goal <text>.".to_owned());
+                say(self.json, &format!("  {line}"));
+            }
+            "show" => {
+                if has_goal(&loaded) {
+                    let state = loaded.as_ref().expect("checked");
+                    let subgoals = goal_subgoals_text(state);
+                    say(self.json, &format!("  {}", goal_status_line(state)));
+                    say(self.json, &format!("  {subgoals}"));
+                } else {
+                    say(self.json, "  No active goal. Set one with /goal <text>.");
+                }
+            }
+            "pause" => {
+                if let Some(mut state) = loaded.filter(|value| {
+                    matches!(
+                        value.get("status").and_then(serde_json::Value::as_str),
+                        Some("active" | "paused")
+                    )
+                }) {
+                    state["status"] = serde_json::json!("paused");
+                    state["paused_reason"] = serde_json::json!("user-paused");
+                    self.save_goal_state(&state).await?;
+                    say(
+                        self.json,
+                        &format!(
+                            "  \u{23f8} Goal paused: {}",
+                            state
+                                .get("goal")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("")
+                        ),
+                    );
+                } else {
+                    say(self.json, "  No goal set.");
+                }
+            }
+            "resume" | "continue" | "unpause" => {
+                if let Some(mut state) = loaded.filter(|value| {
+                    matches!(
+                        value.get("status").and_then(serde_json::Value::as_str),
+                        Some("active" | "paused")
+                    )
+                }) {
+                    state["status"] = serde_json::json!("active");
+                    state["paused_reason"] = serde_json::Value::Null;
+                    state["turns_used"] = serde_json::json!(0);
+                    self.save_goal_state(&state).await?;
+                    say(
+                        self.json,
+                        &format!(
+                            "  \u{25b6} Goal resumed: {}",
+                            state
+                                .get("goal")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("")
+                        ),
+                    );
+                } else {
+                    say(self.json, "  No goal to resume.");
+                }
+            }
+            "clear" | "stop" | "done" => {
+                if !has_goal(&loaded) {
+                    if let Some(mut state) = loaded {
+                        state["status"] = serde_json::json!("cleared");
+                        self.save_goal_state(&state).await?;
+                    }
+                    say(self.json, "  No active goal.");
+                } else {
+                    let mut state = loaded.expect("checked");
+                    state["status"] = serde_json::json!("cleared");
+                    self.save_goal_state(&state).await?;
+                    say(self.json, "  \u{2713} Goal cleared.");
+                }
+            }
+            "add" => {
+                if !has_goal(&loaded) {
+                    say(self.json, "  No active goal. Set one with /goal <text>.");
+                } else {
+                    let text = trimmed
+                        .split_once(char::is_whitespace)
+                        .map(|(_, rest)| rest.trim())
+                        .filter(|text| !text.is_empty());
+                    if let Some(text) = text {
+                        let mut state = loaded.expect("checked");
+                        let length = if let Some(subgoals) = state
+                            .get_mut("subgoals")
+                            .and_then(serde_json::Value::as_array_mut)
+                        {
+                            subgoals.push(serde_json::json!(text));
+                            subgoals.len()
+                        } else {
+                            state["subgoals"] = serde_json::json!([text]);
+                            1
+                        };
+                        self.save_goal_state(&state).await?;
+                        say(
+                            self.json,
+                            &format!("  \u{2713} Added subgoal {length}: {text}"),
+                        );
+                    } else {
+                        say(
+                            self.json,
+                            "  Usage: /goal add <criterion> (use /goal -- <text> for a goal that starts with 'add')",
+                        );
+                    }
+                }
+            }
+            "remove" => {
+                if !has_goal(&loaded) {
+                    say(self.json, "  No active goal. Set one with /goal <text>.");
+                } else {
+                    let target = words.get(1).copied().unwrap_or("");
+                    let mut state = loaded.expect("checked");
+                    let mut subgoals = state
+                        .get("subgoals")
+                        .and_then(serde_json::Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    if target.eq_ignore_ascii_case("all") {
+                        let count = subgoals.len();
+                        state["subgoals"] = serde_json::json!([]);
+                        self.save_goal_state(&state).await?;
+                        if count == 0 {
+                            say(self.json, "  No subgoals to clear.");
+                        } else if count == 1 {
+                            say(self.json, "  \u{2713} Cleared 1 subgoal.");
+                        } else {
+                            say(self.json, &format!("  \u{2713} Cleared {count} subgoals."));
+                        }
+                    } else if let Some(index) =
+                        target.parse::<usize>().ok().filter(|index| *index > 0)
+                    {
+                        if index > subgoals.len() {
+                            say(
+                                self.json,
+                                &format!("  index out of range (1..{})", subgoals.len()),
+                            );
+                        } else {
+                            let removed = subgoals.remove(index - 1);
+                            state["subgoals"] = serde_json::Value::Array(subgoals);
+                            self.save_goal_state(&state).await?;
+                            say(
+                                self.json,
+                                &format!(
+                                    "  \u{2713} Removed subgoal {index}: {}",
+                                    removed.as_str().unwrap_or("")
+                                ),
+                            );
+                        }
+                    } else {
+                        say(
+                            self.json,
+                            "  Usage: /goal remove <N|all> (N is the 1-based subgoal number from /goal subgoals; use /goal -- <text> for a goal that starts with 'remove')",
+                        );
+                    }
+                }
+            }
+            "subgoals" => {
+                if !has_goal(&loaded) {
+                    say(self.json, "  No active goal. Set one with /goal <text>.");
+                } else if let Some(state) = loaded.as_ref() {
+                    say(self.json, &format!("  {}", goal_status_line(state)));
+                    say(self.json, &format!("  {}", goal_subgoals_text(state)));
+                }
+            }
+            other => {
+                let text = if other == "--" {
+                    trimmed.strip_prefix("--").unwrap_or("").trim().to_owned()
+                } else if other == "draft" {
+                    trimmed
+                        .split_once(char::is_whitespace)
+                        .map(|(_, rest)| rest.trim())
+                        .unwrap_or("")
+                        .to_owned()
+                } else {
+                    trimmed.to_owned()
+                };
+                if text.is_empty() {
+                    say(
+                        self.json,
+                        "  Usage: /goal draft <objective in plain language>",
+                    );
+                    return Ok(());
+                }
+                let max_turns = crate::profiles::read_config(&self.root)
+                    .ok()
+                    .and_then(|raw| {
+                        let config = doc::merged_config(&raw).ok()?;
+                        doc::get_path(&config, "goals.max_turns")
+                            .ok()
+                            .flatten()
+                            .and_then(|value| value.as_i64())
+                    })
+                    .filter(|turns| *turns > 0)
+                    .unwrap_or(20);
+                let previous = loaded
+                    .as_ref()
+                    .filter(|state| has_goal(&Some((*state).clone())))
+                    .and_then(|state| state.get("goal").and_then(serde_json::Value::as_str))
+                    .map(str::to_owned);
+                let state = serde_json::json!({
+                    "goal": text,
+                    "status": "active",
+                    "turns_used": 0,
+                    "max_turns": max_turns,
+                    "created_at": now_epoch(),
+                    "last_turn_at": 0.0,
+                    "subgoals": [],
+                    "gates": [],
+                    "contract": {},
+                });
+                self.save_goal_state(&state).await?;
+                let mut output = format!("  \u{2299} Goal set ({max_turns}-turn budget): {text}");
+                if let Some(previous) =
+                    previous.filter(|previous| previous.as_str() != text.as_str())
+                {
+                    output.push_str(&format!(
+                        "\n  (replaced the previous goal)\n    was: {previous}"
+                    ));
+                }
+                output.push_str(
+                    "\n  (goal judge/automatic continuation is not available on this backend yet; use /goal status, /goal pause, or /goal clear)",
+                );
+                for line in output.lines() {
+                    say(self.json, line);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn cron_list_lines(&self, include_all: bool) -> Result<()> {
+        let jobs = crate::cron_list::read_jobs(&self.root)?;
+        let jobs: Vec<serde_json::Value> = jobs
+            .into_iter()
+            .filter(|job| {
+                include_all
+                    || job.get("enabled").and_then(serde_json::Value::as_bool) == Some(true)
+                    || job.get("state").and_then(serde_json::Value::as_str) == Some("paused")
+            })
+            .collect();
+        if jobs.is_empty() {
+            say(self.json, "  (._.) No scheduled jobs.");
+            return Ok(());
+        }
+        say(self.json, "  Scheduled Jobs:");
+        say(self.json, &format!("  {}", "-".repeat(80)));
+        for job in jobs {
+            let text = |key: &str| {
+                job.get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_owned()
+            };
+            say(self.json, &format!("  ID: {}", text("id")));
+            say(self.json, &format!("  Name: {}", text("name")));
+            say(
+                self.json,
+                &format!(
+                    "  State: {}",
+                    job.get("state")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(
+                            if job.get("enabled").and_then(serde_json::Value::as_bool) == Some(true)
+                            {
+                                "scheduled"
+                            } else {
+                                "disabled"
+                            }
+                        )
+                ),
+            );
+            let schedule = job
+                .get("schedule_display")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    job.get("schedule").map(|value| match value {
+                        serde_json::Value::String(text) => text.clone(),
+                        other => other.to_string(),
+                    })
+                })
+                .unwrap_or_default();
+            say(self.json, &format!("  Schedule: {schedule}"));
+            if let Some(next) = job.get("next_run_at").and_then(serde_json::Value::as_str) {
+                say(self.json, &format!("  Next run: {next}"));
+            }
+            let prompt = text("prompt");
+            let prompt: String = prompt.chars().take(200).collect();
+            say(self.json, &format!("  Prompt: {prompt}"));
+            say(self.json, "");
+        }
+        Ok(())
+    }
+
+    async fn cron_command(&mut self, args: &str) -> Result<()> {
+        let tokens = split_shell_words(args);
+        let Some(first) = tokens.first() else {
+            say(self.json, "  (^_^) Scheduled Tasks");
+            say(
+                self.json,
+                "  Commands: /cron list | add <schedule> <prompt> | edit <id> ... | pause <id> | resume <id> | remove <id>",
+            );
+            if crate::cron_list::read_jobs(&self.root)
+                .unwrap_or_default()
+                .is_empty()
+            {
+                say(
+                    self.json,
+                    "  No scheduled jobs. Use '/cron add' to create one.",
+                );
+            } else {
+                self.cron_list_lines(false).await?;
+            }
+            return Ok(());
+        };
+        let sub = first.to_lowercase();
+        let rest = &tokens[1..];
+        match sub.as_str() {
+            "list" | "ls" => {
+                let include_all = rest.iter().any(|token| token == "--all" || token == "-a");
+                self.cron_list_lines(include_all).await?;
+            }
+            "add" | "create" => {
+                let parsed = parse_cron_flags(rest);
+                let Some(parsed) = parsed else {
+                    say(self.json, "  (._.) --repeat must be an integer");
+                    return Ok(());
+                };
+                let schedule = parsed
+                    .schedule
+                    .or_else(|| parsed.positionals.first().cloned())
+                    .unwrap_or_default();
+                let prompt = parsed.prompt.or_else(|| {
+                    let parts: Vec<String> = parsed.positionals.iter().skip(1).cloned().collect();
+                    (!parts.is_empty()).then(|| parts.join(" "))
+                });
+                if schedule.trim().is_empty() {
+                    say(self.json, "  (._.) Usage: /cron add <schedule> <prompt>");
+                    return Ok(());
+                }
+                if prompt
+                    .as_deref()
+                    .is_none_or(|prompt| prompt.trim().is_empty())
+                {
+                    say(
+                        self.json,
+                        "  (._.) Please provide a prompt or at least one skill",
+                    );
+                    return Ok(());
+                }
+                let request = crate::cron_edit::CreateRequest {
+                    schedule,
+                    prompt,
+                    name: parsed.name,
+                    deliver: parsed.deliver,
+                    repeat: parsed.repeat,
+                    paused: false,
+                    paused_reason: None,
+                    timezone: None,
+                    grace_minutes: None,
+                    catch_up: None,
+                    wrap_response: None,
+                    model: None,
+                    provider: None,
+                    pinned: false,
+                    skills: parsed.skills,
+                    script: None,
+                    no_agent: false,
+                    monitor_script: None,
+                    monitor_url: None,
+                    workdir: None,
+                    interpreter: None,
+                    continuity: false,
+                    failure_deliver: None,
+                    reasoning_effort: None,
+                };
+                match crate::cron_edit::create(&self.root, request) {
+                    Ok(()) => {}
+                    Err(error) => say(
+                        self.json,
+                        &format!("  (x_x) Failed to create job: {error:#}"),
+                    ),
+                }
+            }
+            "edit" => {
+                let parsed = parse_cron_flags(rest);
+                let Some(parsed) = parsed else {
+                    say(self.json, "  (._.) --repeat must be an integer");
+                    return Ok(());
+                };
+                let Some(job) = parsed.positionals.first().cloned() else {
+                    say(
+                        self.json,
+                        "  (._.) Usage: /cron edit <job_id> [--schedule ...] [--prompt ...]",
+                    );
+                    return Ok(());
+                };
+                let request = crate::cron_edit::EditRequest {
+                    job,
+                    schedule: parsed.schedule,
+                    prompt: parsed.prompt,
+                    name: parsed.name,
+                    deliver: parsed.deliver,
+                    repeat: parsed.repeat,
+                    timezone: None,
+                    grace_minutes: None,
+                    catch_up: None,
+                    wrap_response: None,
+                    model: None,
+                    provider: None,
+                    pinned: None,
+                    skills: (!parsed.skills.is_empty()).then_some(parsed.skills),
+                    add_skills: Vec::new(),
+                    remove_skills: Vec::new(),
+                    clear_skills: parsed.clear_skills,
+                    script: None,
+                    no_agent: None,
+                    monitor_script: None,
+                    monitor_url: None,
+                    workdir: None,
+                    interpreter: None,
+                    continuity: None,
+                    failure_deliver: None,
+                    reasoning_effort: None,
+                };
+                match crate::cron_edit::edit(&self.root, request) {
+                    Ok(()) => {}
+                    Err(error) => say(
+                        self.json,
+                        &format!("  (x_x) Failed to update job: {error:#}"),
+                    ),
+                }
+            }
+            "pause" | "resume" | "remove" | "rm" | "delete" => {
+                let Some(job) = rest.first() else {
+                    say(self.json, &format!("  (._.) Usage: /cron {sub} <job_id>"));
+                    return Ok(());
+                };
+                let result = match sub.as_str() {
+                    "pause" => crate::cron_edit::pause(&self.root, job),
+                    "resume" => crate::cron_edit::resume(&self.root, job, None, false),
+                    _ => crate::cron_edit::remove(&self.root, job),
+                };
+                if let Err(error) = result {
+                    say(
+                        self.json,
+                        &format!("  (x_x) Failed to {sub} job: {error:#}"),
+                    );
+                }
+            }
+            "run" => {
+                say(
+                    self.json,
+                    "  (._.) /cron run is not supported in interactive chat yet; use `hermes cron run <job_id>` from a terminal.",
+                );
+            }
+            other => {
+                say(self.json, &format!("  (._.) Unknown cron command: {other}"));
+                say(
+                    self.json,
+                    "  Available: list, add, edit, pause, resume, remove",
+                );
+            }
+        }
+        Ok(())
     }
 
     /// `new_session`: a fresh session ID with empty history, per-session approval grants
@@ -916,6 +2002,7 @@ impl Repl {
             SessionApprovals::with_shared_grants(id, self.timeout, Arc::clone(&self.grants) as _);
         self.session = session;
         self.pending_title = None;
+        self.reasoning_override = None;
         self.started = Instant::now();
         self.agent_started = false;
         self.last_reply_at = None;
@@ -1232,6 +2319,7 @@ impl Repl {
         );
         self.session = session;
         self.pending_title = None;
+        self.reasoning_override = None;
         self.started = Instant::now();
         self.agent_started = false;
         self.last_reply_at = None;
@@ -2644,6 +3732,7 @@ impl Repl {
             .model
             .reasoning()
             .cloned()
+            .or_else(|| self.reasoning_override.clone().flatten())
             .or_else(|| model.and_then(|name| config.reasoning_for_model(name)));
         match reasoning {
             Some(hermes_config::model::ReasoningConfig::Disabled) => {
@@ -2763,6 +3852,162 @@ impl Repl {
         );
         Ok(())
     }
+}
+
+fn now_epoch() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn set_nested_config(root: &std::path::Path, key: &str, value: &serde_json::Value) -> Result<()> {
+    let text = crate::profiles::read_config(root)?;
+    let updated = doc::set_text(&text, key, value, false)?;
+    crate::config_cmd::write_config(root, &updated)
+}
+
+fn goal_status_line(state: &serde_json::Value) -> String {
+    let goal = state
+        .get("goal")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let status = state
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("active");
+    let turns_used = state
+        .get("turns_used")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let max_turns = state
+        .get("max_turns")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(20);
+    let subgoals = state
+        .get("subgoals")
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, Vec::len);
+    let sub = if subgoals > 0 {
+        format!(
+            ", {subgoals} subgoal{}",
+            if subgoals == 1 { "" } else { "s" }
+        )
+    } else {
+        String::new()
+    };
+    let meta = format!("{turns_used}/{max_turns} turns{sub}");
+    match status {
+        "cleared" => "No active goal. Set one with /goal <text>.".to_owned(),
+        "active" => format!("\u{2299} Goal (active, {meta}): {goal}"),
+        "paused" => {
+            let extra = state
+                .get("paused_reason")
+                .and_then(serde_json::Value::as_str)
+                .map(|reason| format!(" \u{2014} {reason}"))
+                .unwrap_or_default();
+            format!("\u{23f8} Goal (paused, {meta}{extra}): {goal}")
+        }
+        "done" => format!("\u{2713} Goal done ({meta}): {goal}"),
+        other => format!("Goal ({other}, {meta}): {goal}"),
+    }
+}
+
+fn goal_subgoals_text(state: &serde_json::Value) -> String {
+    state
+        .get("subgoals")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            if items.is_empty() {
+                "(no subgoals \u{2014} use /goal add <criterion> to add criteria)".to_owned()
+            } else {
+                items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, item)| {
+                        item.as_str().map(|text| format!("- {}. {text}", index + 1))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        })
+        .unwrap_or_else(|| "(no subgoals)".to_owned())
+}
+
+fn split_shell_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in text.chars() {
+        match quote {
+            Some(active) if ch == active => quote = None,
+            Some(_) => current.push(ch),
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !current.is_empty() {
+                    words.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+#[derive(Default)]
+struct CronFlags {
+    schedule: Option<String>,
+    prompt: Option<String>,
+    name: Option<String>,
+    deliver: Option<String>,
+    repeat: Option<i64>,
+    skills: Vec<String>,
+    clear_skills: bool,
+    positionals: Vec<String>,
+}
+
+fn parse_cron_flags(tokens: &[String]) -> Option<CronFlags> {
+    let mut flags = CronFlags::default();
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = tokens[index].as_str();
+        let value = tokens.get(index + 1).cloned();
+        match token {
+            "--clear-skills" => {
+                flags.clear_skills = true;
+                index += 1;
+            }
+            "--name" | "--deliver" | "--prompt" | "--schedule" | "--skill" | "--add-skill"
+            | "--remove-skill"
+                if value.is_some() =>
+            {
+                let value = value.expect("checked");
+                match token {
+                    "--name" => flags.name = Some(value),
+                    "--deliver" => flags.deliver = Some(value),
+                    "--prompt" => flags.prompt = Some(value),
+                    "--schedule" => flags.schedule = Some(value),
+                    "--skill" | "--add-skill" => flags.skills.push(value),
+                    "--remove-skill" => {}
+                    _ => {}
+                }
+                index += 2;
+            }
+            "--repeat" => {
+                let value = value?;
+                flags.repeat = Some(value.parse::<i64>().ok()?);
+                index += 2;
+            }
+            other => {
+                flags.positionals.push(other.to_owned());
+                index += 1;
+            }
+        }
+    }
+    Some(flags)
 }
 
 fn is_reset_token(target: &str) -> bool {
@@ -3143,6 +4388,7 @@ pub async fn run(setup: Setup) -> Result<()> {
         stream,
         restore: None,
         reasoning_restore: None,
+        reasoning_override: None,
         pending_note: None,
         reviewer,
         review_restore: None,

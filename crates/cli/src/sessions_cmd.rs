@@ -20,6 +20,18 @@ pub(crate) const BULK_LIMIT: u32 = 100_000;
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 pub enum SessionsAction {
+    /// Interactive session picker — browse, search, and resume sessions.
+    Browse {
+        /// Filter by source (cli, telegram, discord, etc.).
+        #[arg(long)]
+        source: Option<String>,
+        /// Maximum number of sessions to load (default: 500).
+        #[arg(long, default_value_t = 500)]
+        limit: u32,
+        /// Show every source and sessions with no messages.
+        #[arg(long)]
+        all: bool,
+    },
     /// List human conversations by last activity without opening transcript content.
     List {
         /// Maximum number of sessions to print (1–200).
@@ -263,8 +275,75 @@ pub enum SessionsAction {
     Export(ExportArgs),
 }
 
+/// `hermes sessions browse` / `hermes browse`: bounded numbered picker over stored sessions.
+/// The upstream curses UI is not ported; this line-oriented picker prints the same leading
+/// "Resuming session: <id>" line after a selection and leaves the relaunch to the caller.
+pub async fn browse(
+    profiles: &Profiles,
+    profile: Option<&str>,
+    source: Option<String>,
+    limit: u32,
+    all: bool,
+) -> Result<()> {
+    let root = profiles.select(profile)?;
+    let filters = hermes_sqlite::SessionFilters {
+        limit,
+        show_all: all,
+        source,
+        ..Default::default()
+    };
+    let entries =
+        tokio::task::spawn_blocking(move || hermes_sqlite::list_sessions(&root, &filters))
+            .await?
+            .map_err(anyhow::Error::from_boxed)
+            .context("list profile sessions")?;
+    if entries.is_empty() {
+        println!("No sessions found.");
+        return Ok(());
+    }
+    println!("Browse sessions ({}):", entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let label = entry
+            .title
+            .as_deref()
+            .or(entry.preview.as_deref())
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .unwrap_or(&entry.session_id);
+        let label: String = label.chars().take(60).collect();
+        println!(
+            "  {:>3}. {}  [{}]  ({} msgs)",
+            index + 1,
+            label.escape_debug(),
+            entry.session_id,
+            entry.message_count
+        );
+    }
+    print!("Select a session by number (q to cancel): ");
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    let read = io::stdin().read_line(&mut line).unwrap_or(0);
+    let answer = line.trim();
+    if read == 0 || answer.is_empty() || answer.eq_ignore_ascii_case("q") {
+        println!("Cancelled.");
+        return Ok(());
+    }
+    match answer.parse::<usize>() {
+        Ok(number) if number >= 1 && number <= entries.len() => {
+            let selected = &entries[number - 1];
+            println!("Resuming session: {}", selected.session_id);
+            println!("Run: hermes chat --resume {}", selected.session_id);
+        }
+        _ => println!("No session number {answer}."),
+    }
+    Ok(())
+}
+
 pub async fn run(profiles: &Profiles, profile: Option<&str>, action: SessionsAction) -> Result<()> {
     match action {
+        SessionsAction::Browse { source, limit, all } => {
+            browse(profiles, profile, source, limit, all).await?;
+        }
         SessionsAction::RefreshPrompts { session, json } => {
             let root = profiles.select(profile)?;
             if !crate::refresh_prompts::run(&root, session, json).await? {
