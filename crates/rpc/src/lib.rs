@@ -6,25 +6,34 @@
 //!
 //! Bounded core methods:
 //! `ping`, `gateway.ping`, `gateway.capabilities`, `client.capabilities`,
-//! `session.create`, `session.list`, `session.resume`, `session.status`,
-//! `session.active_list`, `session.interrupt`, `session.steer`,
-//! `session.redirect`, `session.close`, `session.delete`, `session.branch`,
-//! `session.branch_whole`, `session.branch_stored`, `session.fork`,
-//! `session.mutate` (model/reasoning/branch/rewind), `config.get`/`config.set`
-//! (model/reasoning/busy), `session.events.since`, `session.events.stats`,
-//! `prompt.submit` (streaming `message.start`/`message.delta`/`tool.*`/
-//! `message.complete` events) and server→client request routing
-//! (`approval`, `clarify`, `sudo`, `secret`, `vault.*` prompts, `clarify.lock`,
-//! `request.answer`, `approval.pending`/`received`/`respond`).
+//! `session.create`, `session.list`, `session.resume`, `session.activate`,
+//! `session.status`, `session.active_list`, `session.title`,
+//! `session.set_hidden`, `session.archive`, `session.most_recent`,
+//! `session.history`, `session.usage`, `session.stats`, `session.undo`,
+//! `session.cwd.set`, `session.workspace.move`, `session.interrupt`,
+//! `session.steer`, `session.redirect`, `session.close`, `session.delete`,
+//! `session.branch`, `session.branch_whole`, `session.branch_stored`,
+//! `session.fork`, `session.mutate` (model/reasoning/branch/rewind/rename/
+//! archive/workspace), `session.control.read`/`session.control` (goal/subgoal
+//! subset), `config.get`/`config.set` (model/reasoning/busy),
+//! `config.show`, `profiles.list`, `model.options`, `tools.list`,
+//! `toolsets.list`, `skills.manage` (list/inspect), `skills.reload`,
+//! `commands.catalog`, `command.resolve`, `command.dispatch`,
+//! `complete.slash`, `slash.exec`, `session.events.since`,
+//! `session.events.stats`, `prompt.submit` (streaming
+//! `message.start`/`message.delta`/`tool.*`/`message.complete` events) and
+//! server→client request routing (`approval`, `clarify`, `sudo`, `secret`,
+//! `vault.*` prompts, `clarify.lock`, `request.answer`,
+//! `approval.pending`/`received`/`respond`).
 //!
-//! Unported upstream methods (slash commands, attachments, compression/undo
-//! beyond the local rewind, config/profile/billing/voice/connectors/display/
-//! pet/etc.) are intentionally absent and answer `-32601` exactly like an
-//! undeclared method on the upstream backend.
+//! Unported upstream methods (attachments, compression, billing/voice/
+//! connectors/display/pet/etc.) are intentionally absent and answer `-32601`
+//! exactly like an undeclared method on the upstream backend.
 
 #![forbid(unsafe_code)]
 
 pub mod backend;
+pub mod commands;
 pub mod protocol;
 pub mod replay;
 pub mod server;

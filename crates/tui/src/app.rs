@@ -62,6 +62,90 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
         description: "interrupt the running turn",
     },
     SlashCommandDef {
+        name: "usage",
+        aliases: &[],
+        args_hint: "",
+        description: "show session token usage",
+    },
+    SlashCommandDef {
+        name: "history",
+        aliases: &[],
+        args_hint: "",
+        description: "show conversation history",
+    },
+    SlashCommandDef {
+        name: "title",
+        aliases: &[],
+        args_hint: "[name]",
+        description: "read or set the session title",
+    },
+    SlashCommandDef {
+        name: "undo",
+        aliases: &[],
+        args_hint: "[N]",
+        description: "back up user turns for editing",
+    },
+    SlashCommandDef {
+        name: "model",
+        aliases: &[],
+        args_hint: "[model] [--provider name]",
+        description: "switch the session model",
+    },
+    SlashCommandDef {
+        name: "reasoning",
+        aliases: &[],
+        args_hint: "[level]",
+        description: "change reasoning effort",
+    },
+    SlashCommandDef {
+        name: "busy",
+        aliases: &[],
+        args_hint: "[queue|steer|interrupt|status]",
+        description: "set busy-turn input behavior",
+    },
+    SlashCommandDef {
+        name: "tools",
+        aliases: &[],
+        args_hint: "",
+        description: "list available tools",
+    },
+    SlashCommandDef {
+        name: "toolsets",
+        aliases: &[],
+        args_hint: "",
+        description: "list toolsets and enabled state",
+    },
+    SlashCommandDef {
+        name: "skills",
+        aliases: &[],
+        args_hint: "[pending|approve|reject|diff|approval]",
+        description: "list skills or review pending skill writes",
+    },
+    SlashCommandDef {
+        name: "memory",
+        aliases: &[],
+        args_hint: "[pending|approve|reject|approval]",
+        description: "review pending memory writes",
+    },
+    SlashCommandDef {
+        name: "goal",
+        aliases: &[],
+        args_hint: "[text|status|pause|resume|clear|add|remove|subgoals]",
+        description: "manage the standing session goal",
+    },
+    SlashCommandDef {
+        name: "config",
+        aliases: &[],
+        args_hint: "",
+        description: "show the active configuration",
+    },
+    SlashCommandDef {
+        name: "profile",
+        aliases: &[],
+        args_hint: "",
+        description: "show the active profile and path",
+    },
+    SlashCommandDef {
         name: "quit",
         aliases: &["exit"],
         args_hint: "",
@@ -980,15 +1064,64 @@ impl App {
                     return Vec::new();
                 }
                 match result {
-                    Ok(value) => {
-                        let output = value
-                            .get("output")
-                            .and_then(Value::as_str)
-                            .filter(|text| !text.trim().is_empty())
-                            .unwrap_or("(no output)");
-                        self.append_system(output.to_owned());
-                        Vec::new()
-                    }
+                    Ok(value) => match value.get("type").and_then(Value::as_str) {
+                        Some("prefill") => {
+                            if let Some(message) = value
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .filter(|text| !text.trim().is_empty())
+                            {
+                                self.set_input(message.to_owned());
+                            }
+                            let notice = value
+                                .get("notice")
+                                .and_then(Value::as_str)
+                                .filter(|text| !text.trim().is_empty())
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| {
+                                    "↶ Undid one turn — edit and resubmit, or send a new message."
+                                        .to_owned()
+                                });
+                            self.append_system(notice.clone());
+                            self.set_notice(notice);
+                            return Vec::new();
+                        }
+                        Some("send") => {
+                            let notice = value
+                                .get("notice")
+                                .and_then(Value::as_str)
+                                .filter(|text| !text.trim().is_empty())
+                                .map(str::to_owned);
+                            if let Some(notice) = notice.clone() {
+                                self.append_system(notice.clone());
+                                self.set_notice(notice);
+                            }
+                            if let Some(message) = value
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .filter(|text| !text.trim().is_empty())
+                            {
+                                return self.submit_prompt(message.to_owned());
+                            }
+                            return Vec::new();
+                        }
+                        _ => {
+                            let output = value
+                                .get("output")
+                                .and_then(Value::as_str)
+                                .filter(|text| !text.trim().is_empty())
+                                .unwrap_or("(no output)");
+                            self.append_system(output.to_owned());
+                            if let Some(warning) = value
+                                .get("warning")
+                                .and_then(Value::as_str)
+                                .filter(|text| !text.trim().is_empty())
+                            {
+                                self.append_system(format!("Warning: {warning}"));
+                            }
+                            Vec::new()
+                        }
+                    },
                     Err(error) => {
                         self.append_error(format!("/{command} failed: {error}"));
                         self.set_notice(format!("/{command} not available on this backend"));
@@ -2107,7 +2240,7 @@ fn help_text() -> String {
         "Keys: Enter send · Shift+Enter/Alt+Enter/Ctrl+J newline · \\+Enter continue line · Tab complete · Up/Down palette or history · PgUp/PgDn scroll · Ctrl+C interrupt/clear/exit · Ctrl+D exit · Ctrl+L new session".to_owned(),
     );
     lines.push(
-        "Unsupported slash commands fall through to slash.exec; `!cmd` uses shell.exec. Both are unported in hermes-rpc and show the backend's -32601 gap.".to_owned(),
+        "Backend slash commands fall through to slash.exec; use /help there for the server catalog. `!cmd` uses shell.exec, which is not ported by hermes-rpc.".to_owned(),
     );
     lines.join("\n")
 }

@@ -196,6 +196,7 @@ pub struct SessionListingEntry {
     pub pinned: bool,
     pub workspace: Option<String>,
     pub archived: bool,
+    pub hidden: bool,
     /// First active user message, when the store keeps message content.
     pub preview: Option<String>,
 }
@@ -233,6 +234,8 @@ pub struct SessionFilters {
     pub branch: Option<String>,
     /// Include archived rows in the inventory (default: hide them).
     pub include_archived: bool,
+    /// Include hidden rows in the inventory (default: hide them).
+    pub include_hidden: bool,
 }
 
 impl Default for SessionFilters {
@@ -263,6 +266,7 @@ impl Default for SessionFilters {
             chat_type: None,
             branch: None,
             include_archived: false,
+            include_hidden: false,
         }
     }
 }
@@ -1028,6 +1032,11 @@ pub fn list_sessions(
     } else {
         "0"
     };
+    let hidden = if metadata_columns.contains("hidden") {
+        "COALESCE(sm.hidden, 0)"
+    } else {
+        "0"
+    };
     let workspace =
         if metadata_columns.contains("git_repo_root") && metadata_columns.contains("cwd") {
             "COALESCE(NULLIF(TRIM(sm.git_repo_root), ''), NULLIF(TRIM(sm.cwd), ''))"
@@ -1251,16 +1260,18 @@ pub fn list_sessions(
         "1"
     };
     let include_archived = filters.include_archived;
+    let include_hidden = filters.include_hidden;
     let sql = format!(
         "WITH message_stats AS ({message_stats}) \
          SELECT ids.session_id, {title}, {source}, COALESCE({persisted_count}, {count_expr}, 0), \
-         COALESCE({last_msg}, {ended}, {started}, 0), COALESCE({pinned}, 0), {workspace}, {archived}, {preview} \
+         COALESCE({last_msg}, {ended}, {started}, 0), COALESCE({pinned}, 0), {workspace}, {archived}, {hidden}, {preview} \
          FROM (SELECT session_id FROM ({message_ids}) UNION SELECT session_id FROM ({metadata_ids})) ids \
          {metadata_join} {messages_join} \
          WHERE (?2 OR COALESCE({source}, '') NOT IN ('cron','webhook','push','kanban','tool','oneshot','subagent')) \
          AND (?3 IS NULL OR COALESCE({source}, 'cli') = ?3) \
          AND (?4 IS NULL OR instr(lower(COALESCE({title}, '')), lower(?4)) > 0) \
-         AND ({include_archived} OR COALESCE({archived}, 0) = 0 OR COALESCE({pinned}, 0) != 0){filter_sql} \
+         AND ({include_archived} OR COALESCE({archived}, 0) = 0 OR COALESCE({pinned}, 0) != 0) \
+         AND ({include_hidden} OR COALESCE({hidden}, 0) = 0){filter_sql} \
          GROUP BY ids.session_id \
          HAVING COALESCE({persisted_count}, {count_expr}, 0) >= {count_floor} \
          ORDER BY COALESCE({last_msg}, {sequence}, {ended}, {started}, 0) DESC, ids.session_id ASC LIMIT ?1"
@@ -1283,7 +1294,8 @@ pub fn list_sessions(
             pinned: row.get::<_, i64>(5)? != 0,
             workspace: row.get(6)?,
             archived: row.get::<_, i64>(7)? != 0,
-            preview: row.get(8)?,
+            hidden: row.get::<_, i64>(8)? != 0,
+            preview: row.get(9)?,
         })
     })?;
     rows.collect::<Result<Vec<_>, _>>()
@@ -3249,6 +3261,163 @@ pub async fn set_session_identity(
     .await?
 }
 
+/// Point-read one `state_meta` key from the profile session store. Returns `None` when the
+/// store, table, or key is absent (never creates a database).
+pub fn state_meta_get(root: &Path, key: &str) -> Result<Option<String>, AdapterError> {
+    let root = match root.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let path = root.join("sessions.sqlite3");
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let connection = connect_existing(&path)?;
+    let has_table: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='state_meta')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(None);
+    }
+    Ok(connection
+        .query_row(
+            "SELECT value FROM state_meta WHERE key = ?1",
+            [key],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?)
+}
+
+/// Write one `state_meta` key/value row (creating the table/database when needed).
+pub async fn state_meta_set(root: PathBuf, key: String, value: String) -> Result<(), AdapterError> {
+    tokio::task::spawn_blocking(move || {
+        let (root, _) = prepare_profile_layout(&root)?;
+        let connection = connect(&root.join("sessions.sqlite3"))?;
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS state_meta (key TEXT PRIMARY KEY, value TEXT)",
+            [],
+        )?;
+        connection.execute(
+            "INSERT INTO state_meta (key, value) VALUES (?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    })
+    .await?
+}
+
+/// Set a session's title, creating its metadata row when the live draft has not persisted one
+/// yet (upstream `session.title` persists an explicit title immediately). Returns the id of a
+/// different session that already holds the title, if any.
+pub async fn set_session_title(
+    root: PathBuf,
+    id: SessionId,
+    title: &str,
+) -> Result<Option<String>, AdapterError> {
+    let title = title.trim().to_owned();
+    tokio::task::spawn_blocking(move || {
+        let (root, _) = prepare_profile_layout(&root)?;
+        let mut connection = connect(&root.join("sessions.sqlite3"))?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        initialize_session_schema(&transaction)?;
+        let owner: Option<String> = transaction
+            .query_row(
+                "SELECT session_id FROM session_metadata WHERE title = ?1 AND session_id != ?2 LIMIT 1",
+                params![title, id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if owner.is_some() {
+            transaction.commit()?;
+            return Ok(owner);
+        }
+        transaction.execute(
+            "INSERT INTO session_metadata(session_id, title) VALUES (?1, ?2) \
+             ON CONFLICT(session_id) DO UPDATE SET title = excluded.title",
+            params![id.as_str(), title],
+        )?;
+        transaction.commit()?;
+        Ok(None)
+    })
+    .await?
+}
+
+/// Update the durable archive flag on a session + its compression lineage (`archived = flag`).
+pub async fn set_session_archived(
+    root: PathBuf,
+    id: SessionId,
+    archived: bool,
+) -> Result<(), AdapterError> {
+    tokio::task::spawn_blocking(move || {
+        let (root, _) = prepare_profile_layout(&root)?;
+        let mut connection = connect(&root.join("sessions.sqlite3"))?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        initialize_session_schema(&transaction)?;
+        transaction.execute(
+            "INSERT INTO session_metadata(session_id) VALUES (?1) \
+             ON CONFLICT(session_id) DO NOTHING",
+            [id.as_str()],
+        )?;
+        transaction.execute(
+            "UPDATE session_metadata SET archived = ?2, auto_archived = 0 WHERE session_id = ?1",
+            params![id.as_str(), if archived { 1 } else { 0 }],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    })
+    .await?
+}
+
+/// Update the durable hidden flag on a session + its compression lineage.
+pub async fn set_session_hidden(
+    root: PathBuf,
+    id: SessionId,
+    hidden: bool,
+) -> Result<(), AdapterError> {
+    tokio::task::spawn_blocking(move || {
+        let (root, _) = prepare_profile_layout(&root)?;
+        let mut connection = connect(&root.join("sessions.sqlite3"))?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        initialize_session_schema(&transaction)?;
+        transaction.execute(
+            "INSERT INTO session_metadata(session_id) VALUES (?1) \
+             ON CONFLICT(session_id) DO NOTHING",
+            [id.as_str()],
+        )?;
+        transaction.execute(
+            "UPDATE session_metadata SET hidden = ?2 WHERE session_id = ?1",
+            params![id.as_str(), if hidden { 1 } else { 0 }],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    })
+    .await?
+}
+
+/// Re-home a stored session's working directory and clear stale git identity, matching
+/// upstream `session.workspace.move`. A missing metadata row is left absent.
+pub async fn set_session_cwd(root: PathBuf, id: SessionId, cwd: &str) -> Result<(), AdapterError> {
+    let cwd = cwd.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let (root, _) = prepare_profile_layout(&root)?;
+        let mut connection = connect(&root.join("sessions.sqlite3"))?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        initialize_session_schema(&transaction)?;
+        transaction.execute(
+            "UPDATE session_metadata SET cwd = ?2, git_branch = NULL, git_repo_root = NULL \
+             WHERE session_id = ?1",
+            params![id.as_str(), cwd],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    })
+    .await?
+}
+
 /// One seeded session written immediately (branch or create-time seed).
 #[derive(Clone, Debug)]
 pub struct SeedSession {
@@ -4300,6 +4469,28 @@ impl SqliteSession {
             connection.execute(
                 "UPDATE session_metadata SET archived = ?2 WHERE session_id = ?1",
                 params![id, if archived { 1 } else { 0 }],
+            )?;
+            Ok(())
+        })
+        .await?
+    }
+
+    /// Set the durable hidden flag on this session's metadata.
+    pub async fn set_hidden(&self, hidden: bool) -> Result<(), AdapterError> {
+        let path = self.db_path.clone();
+        let id = self.id.to_string();
+        let lock = Arc::clone(&self.lock);
+        tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            let connection = connect(&path)?;
+            connection.execute(
+                "INSERT INTO session_metadata(session_id) VALUES (?1) \
+                 ON CONFLICT(session_id) DO NOTHING",
+                [&id],
+            )?;
+            connection.execute(
+                "UPDATE session_metadata SET hidden = ?2 WHERE session_id = ?1",
+                params![id, if hidden { 1 } else { 0 }],
             )?;
             Ok(())
         })

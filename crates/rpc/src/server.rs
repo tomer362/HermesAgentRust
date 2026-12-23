@@ -21,18 +21,22 @@ use hermes_sqlite::{
     lookup_session_target,
 };
 use hermes_tools::clarify::{ClarifyQuestion as ToolClarifyQuestion, ClarifyReply};
+use hermes_tools::registry::{ALL as TOOL_ENTRIES, TOOLSETS};
 use serde_json::{Map, Value, json};
+use sha2::Digest;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::backend::{
     ProfileBackend, PromptClient, TurnFailure, TurnOutcome, TurnRunRequest, TurnRunner,
 };
+use crate::commands as slash_commands;
 use crate::protocol::{
-    INVALID_CWD, METHOD_NOT_FOUND, RpcError, RpcRequest, SESSION_ACTIVE, SESSION_BUSY,
-    SESSION_DELETE_FAILED, SESSION_ID_REQUIRED, SESSION_LIST_FAILED, SESSION_NOT_FOUND,
-    SESSION_NOT_LIVE, SESSION_OPERATION_FAILED, TEXT_REQUIRED, UNKNOWN_PARAMS_KEY, error_response,
-    event_frame, normalize_request, success_response, unknown_method_message,
+    CWD_REQUIRED, EMPTY_COMMAND, INVALID_CWD, METHOD_NOT_FOUND, RpcError, RpcRequest,
+    SESSION_ACTIVE, SESSION_BUSY, SESSION_DELETE_FAILED, SESSION_ID_REQUIRED, SESSION_KEY_REQUIRED,
+    SESSION_LIST_FAILED, SESSION_NOT_FOUND, SESSION_NOT_LIVE, SESSION_OPERATION_FAILED,
+    TEXT_REQUIRED, TITLE_CONFLICT, TITLE_REQUIRED, UNKNOWN_COMMAND, UNKNOWN_PARAMS_KEY,
+    error_response, event_frame, normalize_request, success_response, unknown_method_message,
     validate_unknown_params,
 };
 use crate::replay::ReplayBuffer;
@@ -323,7 +327,18 @@ impl RpcServer {
             "session.create" => self.session_create(params, peer).await?,
             "session.list" => self.session_list(params).await?,
             "session.resume" => self.session_resume(params, peer).await?,
+            "session.activate" => self.session_activate(params, peer).await?,
             "session.status" => self.session_status(params).await?,
+            "session.title" => self.session_title(params).await?,
+            "session.set_hidden" => self.session_set_hidden(params).await?,
+            "session.archive" => self.session_archive(params).await?,
+            "session.most_recent" => self.session_most_recent(params).await?,
+            "session.history" => self.session_history(params).await?,
+            "session.usage" => self.session_usage(params).await?,
+            "session.stats" => self.session_stats(params).await?,
+            "session.undo" => self.session_undo(params).await?,
+            "session.cwd.set" => self.session_cwd_set(params).await?,
+            "session.workspace.move" => self.session_workspace_move(params).await?,
             "session.interrupt" => self.session_interrupt(params)?,
             "session.steer" => self.session_steer(params)?,
             "session.redirect" => self.session_redirect(params)?,
@@ -336,8 +351,22 @@ impl RpcServer {
             "session.branch_whole" => self.session_branch(params, peer, true).await?,
             "session.branch_stored" => self.session_branch_stored(params, peer).await?,
             "session.mutate" => self.session_mutate(params, peer).await?,
+            "session.control.read" => self.session_control_read(params).await?,
+            "session.control" => self.session_control(params).await?,
             "config.get" => self.config_get(params).await?,
             "config.set" => self.config_set(params).await?,
+            "config.show" => self.config_show(params).await?,
+            "profiles.list" => self.profiles_list(params).await?,
+            "model.options" => self.model_options(params).await?,
+            "tools.list" => self.tools_list(params, true).await?,
+            "toolsets.list" => self.tools_list(params, false).await?,
+            "skills.manage" => self.skills_manage(params).await?,
+            "skills.reload" => self.skills_reload(params).await?,
+            "commands.catalog" => self.commands_catalog(params).await?,
+            "command.resolve" => self.command_resolve(params)?,
+            "complete.slash" => self.complete_slash(params).await?,
+            "command.dispatch" => self.command_dispatch(params, peer).await?,
+            "slash.exec" => self.slash_exec(params, peer).await?,
             "clarify.lock" => self.clarify_lock(params)?,
             "request.answer" => self.request_answer(params)?,
             "approval.pending" => self.approval_pending(params)?,
@@ -443,6 +472,94 @@ impl RpcServer {
         }
         self.live_session(&session_id)
             .ok_or_else(|| RpcError::new(SESSION_NOT_LIVE, "session not found"))
+    }
+
+    /// Resolve a live runtime id (or exact live title), else a stored id/title/prefix.
+    /// Returns the resolved session key and the live record when the target is live.
+    async fn resolve_target(
+        &self,
+        target: &str,
+    ) -> Result<(String, Option<Arc<LiveSession>>), RpcError> {
+        if let Some(live) = self.live_session(target) {
+            return Ok((live.id.clone(), Some(live)));
+        }
+        let live_by_title = {
+            let sessions = lock(&self.inner.sessions);
+            sessions
+                .values()
+                .find(|session| lock(&session.state).title.as_deref() == Some(target))
+                .cloned()
+        };
+        if let Some(live) = live_by_title {
+            return Ok((live.id.clone(), Some(live)));
+        }
+        let root = self.inner.profile_root.clone();
+        let lookup_target = target.to_owned();
+        let lookup =
+            tokio::task::spawn_blocking(move || lookup_session_target(&root, &lookup_target))
+                .await
+                .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?
+                .map_err(|error| {
+                    RpcError::new(SESSION_OPERATION_FAILED, format!("lookup failed: {error}"))
+                })?;
+        match lookup {
+            SessionTargetLookup::Resolved(id) => {
+                let live = self.live_session(&id);
+                Ok((id, live))
+            }
+            SessionTargetLookup::NotFound | SessionTargetLookup::AmbiguousPrefix => {
+                Err(RpcError::new(SESSION_NOT_LIVE, "session not found"))
+            }
+        }
+    }
+
+    async fn profile_skill_rows(&self) -> Result<Vec<(String, String, String)>, RpcError> {
+        let root = self.inner.profile_root.clone();
+        tokio::task::spawn_blocking(move || {
+            let rows = hermes_tools::skills_list::catalog_for_dashboard(&root).unwrap_or_default();
+            rows.into_iter()
+                .filter_map(|row| {
+                    if row.get("enabled").and_then(Value::as_bool) == Some(false) {
+                        return None;
+                    }
+                    let name = row.get("name")?.as_str()?.trim().to_owned();
+                    if name.is_empty() {
+                        return None;
+                    }
+                    let description = row
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let category = row
+                        .get("category")
+                        .and_then(Value::as_str)
+                        .filter(|category| !category.trim().is_empty())
+                        .unwrap_or("general")
+                        .to_owned();
+                    Some((name, description, category))
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))
+    }
+
+    async fn stored_transcript(&self, id: &str) -> Option<Vec<Message>> {
+        let parsed: SessionId = id.parse().ok()?;
+        let rows = hermes_sqlite::session_export_messages(self.inner.profile_root.clone(), parsed)
+            .await
+            .ok()?;
+        if rows.is_empty() {
+            return None;
+        }
+        let mut messages = Vec::new();
+        for row in rows {
+            if let Ok(message) = serde_json::from_str::<Message>(&row.payload) {
+                messages.push(message);
+            }
+        }
+        (!messages.is_empty()).then_some(messages)
     }
 
     fn session_info(&self, session_id: &str, state: &LiveState) -> Value {
@@ -690,6 +807,7 @@ impl RpcServer {
         let filters = SessionFilters {
             limit,
             title: title.clone(),
+            include_hidden: param_flag(params, "include_hidden"),
             ..SessionFilters::default()
         };
         let entries = tokio::task::spawn_blocking(move || list_sessions(&root, &filters))
@@ -890,6 +1008,1797 @@ impl RpcServer {
             "Tokens: {input_tokens} in / {output_tokens} out\n"
         ));
         Ok(json!({ "output": output }))
+    }
+
+    async fn session_activate(
+        &self,
+        params: &Map<String, Value>,
+        peer: Option<&Peer>,
+    ) -> Result<Value, RpcError> {
+        let target = param_string(params, "session_id");
+        let session = self.resolve_live(params)?;
+        let omit_messages = param_flag(params, "omit_messages");
+        lock(&session.state).last_active = now_secs();
+        self.subscribe(peer, &session.id);
+        Ok(self.session_snapshot(&session, Some(&target), omit_messages))
+    }
+
+    async fn session_title(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let session = self.resolve_live(params)?;
+        let session_key = session.id.clone();
+        if let Some(value) = params.get("title") {
+            let title = value
+                .as_str()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .ok_or_else(|| RpcError::new(TITLE_REQUIRED, "title required"))?
+                .to_owned();
+            let id: SessionId = session_key
+                .parse()
+                .map_err(|_| RpcError::new(SESSION_OPERATION_FAILED, "invalid session id"))?;
+            let owner =
+                hermes_sqlite::set_session_title(self.inner.profile_root.clone(), id, &title)
+                    .await
+                    .map_err(|error| RpcError::new(5007, error.to_string()))?;
+            if let Some(owner) = owner
+                && owner != session_key
+            {
+                return Err(RpcError::new(
+                    TITLE_CONFLICT,
+                    format!("Title already in use by session {owner}"),
+                ));
+            }
+            {
+                let mut state = lock(&session.state);
+                state.title = Some(title.clone());
+                state.last_active = now_secs();
+            }
+            let info = {
+                let state = lock(&session.state);
+                self.session_info(&session.id, &state)
+            };
+            self.emit(&session.id, "session.info", Some(info));
+            return Ok(json!({
+                "title": title,
+                "session_key": session_key,
+                "pending": false,
+            }));
+        }
+        let title = {
+            let state = lock(&session.state);
+            state.title.clone().unwrap_or_default()
+        };
+        Ok(json!({"title": title, "session_key": session_key}))
+    }
+
+    async fn session_set_hidden(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        if !params.contains_key("hidden") {
+            return Err(RpcError::new(TITLE_REQUIRED, "hidden required"));
+        }
+        let target = param_string(params, "session_id");
+        if target.is_empty() {
+            return Err(RpcError::new(SESSION_KEY_REQUIRED, "session_id required"));
+        }
+        let hidden = param_flag(params, "hidden");
+        let (key, live) = self.resolve_target(&target).await?;
+        let id: SessionId = key
+            .parse()
+            .map_err(|_| RpcError::new(SESSION_OPERATION_FAILED, "invalid session id"))?;
+        hermes_sqlite::set_session_hidden(self.inner.profile_root.clone(), id, hidden)
+            .await
+            .map_err(|error| RpcError::new(5007, error.to_string()))?;
+        if let Some(session) = live {
+            lock(&session.state).last_active = now_secs();
+        }
+        Ok(json!({"hidden": hidden, "session_key": key}))
+    }
+
+    async fn session_archive(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let target = {
+            let sid = param_string(params, "session_id");
+            if sid.is_empty() {
+                param_string(params, "session_key")
+            } else {
+                sid
+            }
+        };
+        if target.is_empty() {
+            return Err(RpcError::new(SESSION_KEY_REQUIRED, "session_id required"));
+        }
+        let archived = params.get("archived").map(truthy).unwrap_or(true);
+        let (key, live) = self.resolve_target(&target).await?;
+        let id: SessionId = key
+            .parse()
+            .map_err(|_| RpcError::new(SESSION_OPERATION_FAILED, "invalid session id"))?;
+        hermes_sqlite::set_session_archived(self.inner.profile_root.clone(), id, archived)
+            .await
+            .map_err(|error| RpcError::new(5007, error.to_string()))?;
+        if let Some(session) = live {
+            lock(&session.state).last_active = now_secs();
+        }
+        Ok(json!({"archived": archived, "session_key": key}))
+    }
+
+    async fn session_most_recent(&self, _params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let root = self.inner.profile_root.clone();
+        let entries = tokio::task::spawn_blocking(move || {
+            list_sessions(
+                &root,
+                &SessionFilters {
+                    limit: 50,
+                    show_all: false,
+                    include_archived: false,
+                    include_hidden: false,
+                    ..SessionFilters::default()
+                },
+            )
+        })
+        .await;
+        let Ok(Ok(entries)) = entries else {
+            return Ok(json!({"session_id": null}));
+        };
+        let Some(row) = entries.into_iter().find(|row| {
+            row.source
+                .as_deref()
+                .map(|source| source.trim().to_ascii_lowercase() != "unknown")
+                .unwrap_or(true)
+        }) else {
+            return Ok(json!({"session_id": null}));
+        };
+        Ok(json!({
+            "session_id": row.session_id,
+            "title": row.title.unwrap_or_default(),
+            "started_at": row.last_active,
+            "source": row.source.unwrap_or_default(),
+        }))
+    }
+
+    async fn session_history(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let session = self.resolve_live(params)?;
+        let mut messages = lock(&session.state).messages.clone();
+        if messages.is_empty()
+            && let Some(stored) = self.stored_transcript(&session.id).await
+        {
+            messages = stored;
+        }
+        let projected = project_messages(&messages);
+        Ok(json!({
+            "count": projected.len(),
+            "messages": projected,
+        }))
+    }
+
+    async fn session_usage(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let session = self.resolve_live(params)?;
+        let state = lock(&session.state).clone();
+        let metadata = match session.id.parse::<SessionId>() {
+            Ok(id) => hermes_sqlite::session_export_metadata(self.inner.profile_root.clone(), id)
+                .await
+                .ok()
+                .flatten(),
+            Err(_) => None,
+        };
+        let default_route = self.inner.runner.route_info();
+        let model = state
+            .model
+            .clone()
+            .or_else(|| metadata.as_ref().and_then(|m| m.model.clone()))
+            .filter(|model| !model.is_empty())
+            .unwrap_or(default_route.model);
+        let input = metadata.as_ref().map_or(0, |m| m.input_tokens);
+        let output = metadata.as_ref().map_or(0, |m| m.output_tokens);
+        let cache_read = metadata.as_ref().map_or(0, |m| m.cache_read_tokens);
+        let cache_write = metadata.as_ref().map_or(0, |m| m.cache_write_tokens);
+        let reasoning = metadata.as_ref().map_or(0, |m| m.reasoning_tokens);
+        let calls = metadata.as_ref().map_or(0, |m| m.api_call_count);
+        let prompt = input.saturating_add(cache_read).saturating_add(cache_write);
+        let total = prompt.saturating_add(output);
+        let mut value = json!({
+            "model": model,
+            "input": input,
+            "output": output,
+            "reasoning": reasoning,
+            "prompt": prompt,
+            "completion": output,
+            "total": total,
+            "calls": calls,
+            "cache_read": cache_read,
+            "cache_write": cache_write,
+        });
+        if let Some(metadata) = metadata.as_ref() {
+            if let Some(cost) = metadata.actual_cost_usd.or(metadata.estimated_cost_usd) {
+                value["cost_usd"] = json!(cost);
+            }
+            if let Some(status) = metadata.cost_status.as_ref() {
+                value["cost_status"] = json!(status);
+            }
+        }
+        Ok(value)
+    }
+
+    async fn session_stats(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let session = self.resolve_live(params)?;
+        let state = lock(&session.state).clone();
+        let metadata = match session.id.parse::<SessionId>() {
+            Ok(id) => hermes_sqlite::session_export_metadata(self.inner.profile_root.clone(), id)
+                .await
+                .ok()
+                .flatten(),
+            Err(_) => None,
+        };
+        let default_route = self.inner.runner.route_info();
+        let model = state
+            .model
+            .clone()
+            .or_else(|| metadata.as_ref().and_then(|m| m.model.clone()))
+            .filter(|model| !model.is_empty())
+            .unwrap_or(default_route.model);
+        let provider = state
+            .provider
+            .clone()
+            .filter(|provider| !provider.is_empty())
+            .unwrap_or(default_route.provider);
+        let input = metadata.as_ref().map_or(0, |m| m.input_tokens);
+        let output = metadata.as_ref().map_or(0, |m| m.output_tokens);
+        let cache_read = metadata.as_ref().map_or(0, |m| m.cache_read_tokens);
+        let cache_write = metadata.as_ref().map_or(0, |m| m.cache_write_tokens);
+        let reasoning = metadata.as_ref().map_or(0, |m| m.reasoning_tokens);
+        let calls = metadata.as_ref().map_or(0, |m| m.api_call_count);
+        let prompt = input.saturating_add(cache_read).saturating_add(cache_write);
+        let total = prompt.saturating_add(output);
+        let context_length = hermes_config::profile_config::read_config(&self.inner.profile_root)
+            .ok()
+            .and_then(|raw| hermes_config::model::ModelConfig::parse(&raw).ok())
+            .and_then(|config| config.context_length);
+        Ok(json!({
+            "input_tokens": input,
+            "output_tokens": output,
+            "cache_read_tokens": cache_read,
+            "cache_write_tokens": cache_write,
+            "prompt_tokens": prompt,
+            "completion_tokens": output,
+            "total_tokens": total,
+            "reasoning_tokens": reasoning,
+            "api_calls": calls,
+            "last_prompt_tokens": 0,
+            "context_tokens": prompt,
+            "context_length": context_length,
+            "config_context_length": context_length,
+            "context_source": "provider_usage",
+            "compression_count": 0,
+            "last_turn_tokens": 0,
+            "active_subagents": 0,
+            "model": model,
+            "provider": provider,
+            "fallback_model": null,
+            "rate_limit": null,
+        }))
+    }
+
+    async fn undo_turns(
+        &self,
+        session: &Arc<LiveSession>,
+        turns: usize,
+    ) -> Result<(usize, Option<String>), RpcError> {
+        if lock(&session.state).running {
+            return Err(RpcError::new(SESSION_BUSY, "session busy"));
+        }
+        let turns = turns.max(1);
+        let id: SessionId = session
+            .id
+            .parse()
+            .map_err(|_| RpcError::new(SESSION_OPERATION_FAILED, "invalid session id"))?;
+        match SqliteSession::open(self.inner.profile_root.clone(), id, true).await {
+            Ok(mut sqlite) => {
+                let rewound = sqlite.rewind_user_turns(turns).await.map_err(|error| {
+                    let message = format!("undo: {error}");
+                    let code = if message.contains("no user message") {
+                        EMPTY_COMMAND
+                    } else {
+                        5008
+                    };
+                    RpcError::new(code, message)
+                })?;
+                let prefill = rewound.removed.iter().find_map(|message| match message {
+                    Message::User { content } => Some(content.clone()),
+                    _ => None,
+                });
+                let messages = sqlite.load().await.unwrap_or_default();
+                drop(sqlite);
+                {
+                    let mut state = lock(&session.state);
+                    state.messages = messages;
+                    state.last_active = now_secs();
+                }
+                Ok((rewound.removed.len(), prefill))
+            }
+            Err(error) if error.as_ref().downcast_ref::<SessionNotFound>().is_some() => {
+                let mut state = lock(&session.state);
+                let user_indices: Vec<usize> = state
+                    .messages
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, message)| {
+                        matches!(message, Message::User { .. }).then_some(index)
+                    })
+                    .collect();
+                if user_indices.is_empty() {
+                    return Err(RpcError::new(
+                        EMPTY_COMMAND,
+                        "undo: no user messages to undo",
+                    ));
+                }
+                let take_from = user_indices.len().saturating_sub(turns);
+                let start = user_indices[take_from];
+                let removed: Vec<Message> = state.messages.drain(start..).collect();
+                let prefill = removed.iter().find_map(|message| match message {
+                    Message::User { content } => Some(content.clone()),
+                    _ => None,
+                });
+                state.last_active = now_secs();
+                Ok((removed.len(), prefill))
+            }
+            Err(error) => Err(RpcError::new(5008, format!("undo: {error}"))),
+        }
+    }
+
+    async fn session_undo(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let session = self.resolve_live(params)?;
+        let (removed, _prefill) = self.undo_turns(&session, 1).await?;
+        Ok(json!({"removed": removed}))
+    }
+
+    async fn session_cwd_set(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let session = self.resolve_live(params)?;
+        if lock(&session.state).running {
+            return Err(RpcError::new(SESSION_BUSY, "session busy"));
+        }
+        let raw = params
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|cwd| !cwd.is_empty())
+            .ok_or_else(|| RpcError::new(CWD_REQUIRED, "cwd required"))?;
+        let cwd = resolve_cwd(raw)?;
+        {
+            let mut state = lock(&session.state);
+            state.cwd = cwd.clone();
+            state.last_active = now_secs();
+        }
+        if let Ok(id) = session.id.parse::<SessionId>() {
+            hermes_sqlite::set_session_cwd(self.inner.profile_root.clone(), id, &cwd)
+                .await
+                .map_err(|error| RpcError::new(5007, error.to_string()))?;
+        }
+        let info = {
+            let state = lock(&session.state);
+            self.session_info(&session.id, &state)
+        };
+        self.emit(&session.id, "session.info", Some(info.clone()));
+        Ok(info)
+    }
+
+    async fn session_workspace_move(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let key = param_string(params, "session_key");
+        if key.is_empty() {
+            return Err(RpcError::new(SESSION_NOT_FOUND, "session_key required"));
+        }
+        let raw = params
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|cwd| !cwd.is_empty())
+            .ok_or_else(|| RpcError::new(CWD_REQUIRED, "cwd required"))?;
+        let cwd = resolve_cwd(raw)?;
+        let (resolved, live) = match self.resolve_target(&key).await {
+            Ok(found) => found,
+            Err(_) => return Err(RpcError::new(SESSION_NOT_FOUND, "session not found")),
+        };
+        if let Some(session) = live {
+            {
+                let mut state = lock(&session.state);
+                state.cwd = cwd.clone();
+                state.last_active = now_secs();
+            }
+            let info = {
+                let state = lock(&session.state);
+                self.session_info(&session.id, &state)
+            };
+            self.emit(&session.id, "session.info", Some(info));
+        }
+        if let Ok(id) = resolved.parse::<SessionId>() {
+            hermes_sqlite::set_session_cwd(self.inner.profile_root.clone(), id, &cwd)
+                .await
+                .map_err(|error| RpcError::new(5007, format!("move failed: {error}")))?;
+        }
+        Ok(json!({"cwd": cwd, "branch": null, "git_repo_root": null}))
+    }
+
+    async fn tools_list(
+        &self,
+        params: &Map<String, Value>,
+        with_tools: bool,
+    ) -> Result<Value, RpcError> {
+        let platform = params
+            .get("session_id")
+            .and_then(Value::as_str)
+            .and_then(|id| self.live_session(id))
+            .map(|session| lock(&session.state).source.clone())
+            .filter(|source| !source.trim().is_empty())
+            .unwrap_or_else(|| "tui".to_owned());
+        let root = self.inner.profile_root.clone();
+        let raw = tokio::task::spawn_blocking(move || {
+            hermes_config::profile_config::read_config(&root).unwrap_or_default()
+        })
+        .await
+        .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?;
+        let enabled = enabled_toolset_names(&raw, &platform);
+        let all_enabled = enabled.is_empty();
+        let mut toolsets: Vec<&hermes_tools::registry::Toolset> = TOOLSETS.iter().collect();
+        toolsets.sort_by_key(|toolset| toolset.name());
+        let rows: Vec<Value> = toolsets
+            .into_iter()
+            .map(|toolset| {
+                let name = toolset.name();
+                let names: Vec<&str> = TOOL_ENTRIES
+                    .iter()
+                    .filter(|entry| entry.toolset == Some(*toolset))
+                    .map(|entry| entry.name)
+                    .collect();
+                let mut row = Map::new();
+                row.insert("name".to_owned(), json!(name));
+                row.insert("description".to_owned(), json!(toolset_label(name)));
+                row.insert("tool_count".to_owned(), json!(names.len()));
+                row.insert(
+                    "enabled".to_owned(),
+                    json!(all_enabled || enabled.iter().any(|entry| entry == name)),
+                );
+                if with_tools {
+                    row.insert("tools".to_owned(), json!(names));
+                }
+                Value::Object(row)
+            })
+            .collect();
+        Ok(json!({"toolsets": rows}))
+    }
+
+    async fn config_show(&self, _params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let root = self.inner.profile_root.clone();
+        let root_for_task = root.clone();
+        let (raw, merged, env) = tokio::task::spawn_blocking(move || {
+            let raw =
+                hermes_config::profile_config::read_config(&root_for_task).unwrap_or_default();
+            let merged = hermes_config::document::merged_config(&raw).unwrap_or_else(|_| json!({}));
+            let env = hermes_config::credentials::ProfileEnv::load(&root_for_task);
+            (raw, merged, env)
+        })
+        .await
+        .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?;
+        let model_config = hermes_config::model::ModelConfig::parse(&raw).unwrap_or_default();
+        let model = model_config.model.clone().unwrap_or_default();
+        let base_url = model_config
+            .base_url
+            .clone()
+            .or_else(|| {
+                hermes_config::document::get_path(&merged, "model.base_url")
+                    .ok()
+                    .flatten()
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default();
+        let api_key = env
+            .resolve("HERMES_API_KEY", |name| std::env::var(name).ok())
+            .or_else(|| {
+                hermes_config::document::get_path(&merged, "api_key")
+                    .ok()
+                    .flatten()
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default();
+        let masked = if api_key.chars().count() > 4 {
+            let tail: String = api_key
+                .chars()
+                .rev()
+                .take(4)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            format!("****{tail}")
+        } else {
+            "(not set)".to_owned()
+        };
+        let max_turns = model_config
+            .max_turns
+            .map(|turns| turns.to_string())
+            .unwrap_or_else(|| "unlimited".to_owned());
+        let toolsets = hermes_config::document::get_path(&merged, "enabled_toolsets")
+            .ok()
+            .flatten()
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "all".to_owned());
+        let verbose = hermes_config::document::get_path(&merged, "verbose")
+            .ok()
+            .flatten()
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let cwd = std::env::current_dir()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let config_file = root.join("config.yaml").to_string_lossy().into_owned();
+        Ok(json!({
+            "sections": [
+                {"title": "Model", "rows": [
+                    ["Model", if model.is_empty() { "(not set)" } else { &model }],
+                    ["Base URL", if base_url.is_empty() { "(default)" } else { &base_url }],
+                    ["API Key", &masked],
+                ]},
+                {"title": "Agent", "rows": [
+                    ["Max Turns", &max_turns],
+                    ["Toolsets", &toolsets],
+                    ["Verbose", if verbose { "True" } else { "False" }],
+                ]},
+                {"title": "Environment", "rows": [
+                    ["Working Dir", &cwd],
+                    ["Config File", &config_file],
+                ]},
+            ]
+        }))
+    }
+
+    async fn profiles_list(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let include_sessions = params.get("include_sessions").map(truthy).unwrap_or(true);
+        let profiles = hermes_config::profiles::Profiles::at(self.inner.profile_root.clone())
+            .map_err(|error| RpcError::new(5061, error.to_string()))?;
+        let listed = profiles
+            .list(None)
+            .map_err(|error| RpcError::new(5061, error.to_string()))?;
+        let mut rows = Vec::new();
+        for (name, selected) in listed {
+            let details = profiles
+                .show_details(&name)
+                .map_err(|error| RpcError::new(5061, error.to_string()))?;
+            let meta = profiles.read_meta(&name).unwrap_or_default();
+            let raw = hermes_config::profile_config::read_config(&details.path).unwrap_or_default();
+            let config = hermes_config::model::ModelConfig::parse(&raw).unwrap_or_default();
+            let skill_count = hermes_tools::skills_list::catalog_for_dashboard(&details.path)
+                .map(|rows| rows.len())
+                .unwrap_or(0);
+            let _selected = selected;
+            let mut row = Map::new();
+            row.insert("name".to_owned(), json!(name));
+            row.insert("path".to_owned(), json!(details.path.to_string_lossy()));
+            row.insert("is_default".to_owned(), json!(name == "default"));
+            row.insert("model".to_owned(), json!(config.model));
+            row.insert("provider".to_owned(), json!(config.provider));
+            row.insert("description".to_owned(), json!(meta.description));
+            row.insert("display_name".to_owned(), json!(meta.display_name));
+            row.insert("skill_count".to_owned(), json!(skill_count));
+            row.insert("previous_names".to_owned(), json!(meta.previous_names));
+            if include_sessions {
+                let last_session = list_sessions(
+                    &details.path,
+                    &SessionFilters {
+                        limit: 1,
+                        ..SessionFilters::default()
+                    },
+                )
+                .ok()
+                .and_then(|entries| entries.into_iter().next())
+                .map(|entry| {
+                    json!({
+                        "id": entry.session_id,
+                        "title": entry.title.unwrap_or_default(),
+                        "preview": entry.preview.unwrap_or_default(),
+                        "started_at": entry.last_active,
+                        "last_active": entry.last_active,
+                        "message_count": entry.message_count,
+                        "live_message_count": null,
+                    })
+                })
+                .unwrap_or(Value::Null);
+                row.insert("last_session".to_owned(), last_session);
+                row.insert("worker_session".to_owned(), Value::Null);
+                row.insert("canonical_session".to_owned(), Value::Null);
+            }
+            row.insert("ui_meta_revisions".to_owned(), json!({}));
+            row.insert("ui_meta".to_owned(), Value::Null);
+            row.insert("has_avatar".to_owned(), json!(false));
+            rows.push(Value::Object(row));
+        }
+        Ok(json!({
+            "profiles": rows,
+            "bot_mode_protocol": true,
+            "install_id": "",
+        }))
+    }
+
+    async fn model_options(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let session_id = param_string(params, "session_id");
+        let (model, provider) = if !session_id.is_empty()
+            && let Some(session) = self.live_session(&session_id)
+        {
+            let state = lock(&session.state).clone();
+            let route = self.inner.runner.route_info();
+            (
+                state
+                    .model
+                    .filter(|model| !model.is_empty())
+                    .unwrap_or(route.model),
+                state
+                    .provider
+                    .filter(|provider| !provider.is_empty())
+                    .unwrap_or(route.provider),
+            )
+        } else {
+            let route = self.inner.runner.route_info();
+            (route.model, route.provider)
+        };
+        let include_unconfigured = param_flag(params, "include_unconfigured");
+        let explicit_only = param_flag(params, "explicit_only");
+        let root = self.inner.profile_root.clone();
+        let env = hermes_config::credentials::ProfileEnv::load(&root);
+        let current_provider = provider.trim().to_ascii_lowercase();
+        let mut rows = Vec::new();
+        for entry in hermes_providers::catalog::canonical_providers() {
+            if explicit_only && !include_unconfigured {
+                let configured = hermes_providers::registry::profile(entry.slug)
+                    .map(|profile| {
+                        profile.key_env.is_empty()
+                            || env
+                                .resolve(profile.key_env, |name| std::env::var(name).ok())
+                                .is_some_and(|value| !value.trim().is_empty())
+                    })
+                    .unwrap_or(false);
+                if !configured {
+                    continue;
+                }
+            }
+            let profile = hermes_providers::registry::profile(entry.slug)
+                .or_else(|| hermes_providers::registry::route_profile(entry.slug));
+            let key_env = profile.map(|profile| profile.key_env).unwrap_or("");
+            let authenticated = key_env.is_empty()
+                || env
+                    .resolve(key_env, |name| std::env::var(name).ok())
+                    .is_some_and(|value| !value.trim().is_empty());
+            let is_current = entry.slug == current_provider
+                || hermes_providers::catalog::normalize_provider(&current_provider) == entry.slug;
+            if !include_unconfigured && !authenticated && !is_current {
+                continue;
+            }
+            let models: Vec<&str> = hermes_providers::catalog::static_catalog(entry.slug).to_vec();
+            rows.push(json!({
+                "slug": entry.slug,
+                "name": entry.label,
+                "description": entry.description,
+                "models": models,
+                "total_models": models.len(),
+                "is_current": is_current,
+                "is_user_defined": false,
+                "source": "builtin",
+                "auth_type": "api_key",
+                "authenticated": authenticated,
+                "key_env": if key_env.is_empty() { Value::Null } else { json!(key_env) },
+            }));
+        }
+        if let Some(custom) = hermes_providers::custom::main_route(
+            &hermes_config::model::ModelConfig::parse(
+                &hermes_config::profile_config::read_config(&root).unwrap_or_default(),
+            )
+            .unwrap_or_default(),
+            None,
+            None,
+        ) {
+            rows.push(json!({
+                "slug": "custom",
+                "name": "Custom endpoint",
+                "models": [custom.model.clone().unwrap_or_default()],
+                "total_models": 1,
+                "is_current": current_provider == "custom",
+                "is_user_defined": true,
+                "source": "custom",
+                "authenticated": true,
+                "api_url": custom.base_url,
+            }));
+        }
+        Ok(json!({
+            "providers": rows,
+            "model": model,
+            "provider": provider,
+        }))
+    }
+
+    async fn skills_manage(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let action = params
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|action| !action.is_empty())
+            .unwrap_or("list")
+            .to_ascii_lowercase();
+        match action.as_str() {
+            "list" => {
+                let rows = self.profile_skill_rows().await?;
+                let mut grouped: Map<String, Value> = Map::new();
+                for (name, _description, category) in rows {
+                    let entry = grouped
+                        .entry(category)
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    if let Some(items) = entry.as_array_mut() {
+                        items.push(Value::String(name));
+                    }
+                }
+                Ok(json!({"skills": grouped}))
+            }
+            "inspect" => {
+                let query = param_string(params, "query");
+                if query.is_empty() {
+                    return Ok(json!({"info": {}}));
+                }
+                let root = self.inner.profile_root.clone();
+                let query_for_task = query.clone();
+                let raw = tokio::task::spawn_blocking(move || {
+                    hermes_tools::skills_tool::SkillsTool::new(&root)
+                        .view(&json!({"name": query_for_task}))
+                })
+                .await
+                .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?;
+                let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                if parsed.get("success").and_then(Value::as_bool) != Some(true) {
+                    return Ok(json!({"info": {}}));
+                }
+                let content = parsed
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                Ok(json!({
+                    "info": {
+                        "name": parsed.get("name").cloned().unwrap_or_else(|| json!(query)),
+                        "description": parsed.get("description").cloned().unwrap_or_else(|| json!("")),
+                        "source": "local",
+                        "identifier": query,
+                        "skill_md_preview": content.chars().take(16 * 1024).collect::<String>(),
+                    }
+                }))
+            }
+            "search" | "install" | "browse" => Err(RpcError::new(
+                4017,
+                format!("skills hub action is not available on this backend: {action}"),
+            )),
+            other => Err(RpcError::new(
+                4017,
+                format!("unknown skills action: {other}"),
+            )),
+        }
+    }
+
+    async fn skills_reload(&self, _params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let rows = self.profile_skill_rows().await?;
+        let total = rows.len();
+        let unchanged: Vec<String> = rows.iter().map(|(name, _, _)| name.clone()).collect();
+        let mut lines = vec![
+            "Reloading skills...".to_owned(),
+            "No new skills detected.".to_owned(),
+        ];
+        lines.push(format!("{total} skill(s) available"));
+        Ok(json!({
+            "output": lines.join("\n"),
+            "result": {
+                "added": [],
+                "removed": [],
+                "unchanged": unchanged,
+                "total": total,
+                "commands": 0,
+            }
+        }))
+    }
+
+    async fn skill_pairs(&self) -> Result<Vec<(String, String)>, RpcError> {
+        Ok(self
+            .profile_skill_rows()
+            .await?
+            .into_iter()
+            .map(|(name, description, _category)| (name, description))
+            .collect())
+    }
+
+    async fn commands_catalog(&self, _params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let skills = self.skill_pairs().await?;
+        Ok(slash_commands::catalog(skills))
+    }
+
+    fn command_resolve(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let name = param_string(params, "name");
+        let Some(command) = slash_commands::resolve(&name) else {
+            return Err(RpcError::new(
+                UNKNOWN_COMMAND,
+                format!("unknown command: {name}"),
+            ));
+        };
+        Ok(json!({
+            "canonical": command.name,
+            "description": command.description,
+            "category": command.category,
+        }))
+    }
+
+    async fn complete_slash(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let text = params
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let skills = self.skill_pairs().await?;
+        Ok(slash_commands::completions(text, &skills))
+    }
+
+    async fn command_dispatch(
+        &self,
+        params: &Map<String, Value>,
+        peer: Option<&Peer>,
+    ) -> Result<Value, RpcError> {
+        let name = param_string(params, "name");
+        let arg = params
+            .get("arg")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        self.run_slash_command(&name, &arg, params, peer, true)
+            .await
+    }
+
+    async fn slash_exec(
+        &self,
+        params: &Map<String, Value>,
+        peer: Option<&Peer>,
+    ) -> Result<Value, RpcError> {
+        let session = self.resolve_live(params)?;
+        let command = params
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        if command.trim_matches('/').trim().is_empty() {
+            return Err(RpcError::new(EMPTY_COMMAND, "empty command"));
+        }
+        let body = command.trim_start_matches('/');
+        let mut parts = body.splitn(2, char::is_whitespace);
+        let base = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
+        let arg = parts.next().unwrap_or_default().trim().to_owned();
+        let mut scoped = params.clone();
+        scoped.insert("session_id".to_owned(), json!(session.id));
+        let result = self
+            .run_slash_command(&base, &arg, &scoped, peer, false)
+            .await?;
+        if result.get("type").and_then(Value::as_str) == Some("exec") {
+            let output = result
+                .get("output")
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or("(no output)")
+                .to_owned();
+            return Ok(json!({"output": output}));
+        }
+        Ok(result)
+    }
+
+    async fn run_slash_command(
+        &self,
+        raw_name: &str,
+        arg: &str,
+        params: &Map<String, Value>,
+        _peer: Option<&Peer>,
+        strict: bool,
+    ) -> Result<Value, RpcError> {
+        let name = raw_name.trim().trim_start_matches('/').to_ascii_lowercase();
+        let Some(command) = slash_commands::resolve(&name) else {
+            if strict {
+                return Err(RpcError::new(
+                    4018,
+                    format!("not a quick/plugin/bundle/skill command: {name}"),
+                ));
+            }
+            return Ok(json!({
+                "type": "exec",
+                "output": format!(
+                    "Unknown command /{name} — nothing was sent.\nType /help for the full list."
+                ),
+            }));
+        };
+        let live = {
+            let sid = param_string(params, "session_id");
+            if sid.is_empty() {
+                None
+            } else {
+                self.live_session(&sid)
+            }
+        };
+        let require_live = || -> Result<Arc<LiveSession>, RpcError> {
+            live.clone()
+                .ok_or_else(|| RpcError::new(SESSION_NOT_LIVE, "no active session"))
+        };
+        let exec = |output: String| Ok(json!({"type": "exec", "output": output}));
+        match command.name {
+            "help" => {
+                let filter = arg.trim().to_ascii_lowercase();
+                if filter.is_empty() {
+                    return exec(slash_commands::help_text());
+                }
+                let lines: Vec<String> = slash_commands::help_text()
+                    .lines()
+                    .filter(|line| line.to_ascii_lowercase().contains(&filter))
+                    .map(str::to_owned)
+                    .collect();
+                return exec(if lines.is_empty() {
+                    "No matching commands.".to_owned()
+                } else {
+                    lines.join("\n")
+                });
+            }
+            "clear" => {
+                return exec(
+                    "Screen clear is terminal-only; desktop/TUI chat left unchanged.".to_owned(),
+                );
+            }
+            "new" | "resume" => {
+                return exec(format!(
+                    "Use /{} in the TUI to manage sessions.",
+                    command.name
+                ));
+            }
+            "stop" => {
+                let session = require_live()?;
+                let mut scoped = Map::new();
+                scoped.insert("session_id".to_owned(), json!(session.id));
+                let result = self.session_interrupt(&scoped)?;
+                let status = result
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("not_interrupted");
+                return exec(if status == "interrupted" {
+                    "Interrupted the running turn.".to_owned()
+                } else {
+                    "No active turn to interrupt.".to_owned()
+                });
+            }
+            "status" => {
+                let session = require_live()?;
+                let mut scoped = Map::new();
+                scoped.insert("session_id".to_owned(), json!(session.id));
+                let result = self.session_status(&scoped).await?;
+                return exec(
+                    result
+                        .get("output")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                );
+            }
+            "usage" => {
+                let session = require_live()?;
+                let mut scoped = Map::new();
+                scoped.insert("session_id".to_owned(), json!(session.id));
+                let usage = self.session_usage(&scoped).await?;
+                return exec(format_usage_text(&usage));
+            }
+            "history" => {
+                let session = require_live()?;
+                let mut scoped = Map::new();
+                scoped.insert("session_id".to_owned(), json!(session.id));
+                let history = self.session_history(&scoped).await?;
+                return exec(format_history_text(&history));
+            }
+            "tools" => {
+                let result = self.tools_list(params, true).await?;
+                return exec(format_toolsets_text(&result));
+            }
+            "toolsets" => {
+                let result = self.tools_list(params, false).await?;
+                return exec(format_toolsets_text(&result));
+            }
+            "config" => {
+                let show = self.config_show(params).await?;
+                return exec(format_config_show_text(&show));
+            }
+            "profile" => {
+                let root = &self.inner.profile_root;
+                let name = root
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("default");
+                return exec(format!("Profile: {name}\nPath: {}", root.to_string_lossy()));
+            }
+            "busy" => {
+                let trimmed = arg.trim().to_ascii_lowercase();
+                if trimmed.is_empty() || trimmed == "status" {
+                    let mode = self.busy_input_mode().await;
+                    return exec(format!("Busy input mode: {mode}"));
+                }
+                let mut scoped = Map::new();
+                scoped.insert("key".to_owned(), json!("busy"));
+                scoped.insert("value".to_owned(), json!(trimmed));
+                let result = self.config_set(&scoped).await?;
+                let value = result
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&trimmed);
+                return exec(format!("Busy input mode set to {value}"));
+            }
+            "model" => {
+                if arg.trim().is_empty() {
+                    let route = self.inner.runner.route_info();
+                    let (model, provider) = if let Some(session) = live.as_ref() {
+                        let state = lock(&session.state);
+                        (
+                            state
+                                .model
+                                .clone()
+                                .filter(|model| !model.is_empty())
+                                .unwrap_or(route.model),
+                            state
+                                .provider
+                                .clone()
+                                .filter(|provider| !provider.is_empty())
+                                .unwrap_or(route.provider),
+                        )
+                    } else {
+                        (route.model, route.provider)
+                    };
+                    return exec(if provider.is_empty() {
+                        format!("Current model: {model}")
+                    } else {
+                        format!("Current model: {model} ({provider})")
+                    });
+                }
+                let session = require_live()?;
+                let (model, provider) = parse_model_value(arg)?;
+                let (model, provider) = self
+                    .apply_model_change(&session, Some(model), provider)
+                    .await?;
+                return exec(if provider.is_empty() {
+                    format!("Model set to {model}")
+                } else {
+                    format!("Model set to {model} ({provider})")
+                });
+            }
+            "reasoning" => {
+                let trimmed = arg.trim();
+                if trimmed.is_empty() {
+                    let value = if let Some(session) = live.as_ref() {
+                        lock(&session.state).reasoning_effort.clone()
+                    } else {
+                        String::new()
+                    };
+                    let label = if value.is_empty() { "default" } else { &value };
+                    return exec(format!("Reasoning effort: {label}"));
+                }
+                let session = require_live()?;
+                let value = self.apply_reasoning_change(&session, trimmed).await?;
+                return exec(format!("Reasoning effort set to {value}"));
+            }
+            "title" => {
+                let session = require_live()?;
+                let mut scoped = Map::new();
+                scoped.insert("session_id".to_owned(), json!(session.id));
+                if arg.trim().is_empty() {
+                    let result = self.session_title(&scoped).await?;
+                    let title = result
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    return exec(if title.is_empty() {
+                        "Current session has no title.".to_owned()
+                    } else {
+                        format!("Title: {title}")
+                    });
+                }
+                scoped.insert("title".to_owned(), json!(arg.trim()));
+                let result = self.session_title(&scoped).await?;
+                return exec(format!(
+                    "Session title set to {}",
+                    result
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or(arg.trim())
+                ));
+            }
+            "undo" => {
+                let session = require_live()?;
+                let turns = if arg.trim().is_empty() {
+                    1usize
+                } else {
+                    arg.trim()
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("1")
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|turns| *turns > 0)
+                        .ok_or_else(|| {
+                            RpcError::new(
+                                EMPTY_COMMAND,
+                                format!(
+                                    "undo: invalid count {:?} — use /undo or /undo N",
+                                    arg.trim()
+                                ),
+                            )
+                        })?
+                };
+                let (removed, prefill) = self.undo_turns(&session, turns).await?;
+                let turn_word = if turns == 1 { "turn" } else { "turns" };
+                return Ok(json!({
+                    "type": "prefill",
+                    "message": prefill.unwrap_or_default(),
+                    "notice": format!(
+                        "↶ Undid {turns} {turn_word} ({removed} message(s)). Edit and resubmit, or send a new message."
+                    ),
+                }));
+            }
+            "memory" => {
+                let root = self.inner.profile_root.clone();
+                let enabled = config_flag(&root, "memory.write_approval");
+                let args_owned: Vec<String> = arg.split_whitespace().map(str::to_owned).collect();
+                let output = tokio::task::spawn_blocking(move || {
+                    let args: Vec<&str> = args_owned.iter().map(String::as_str).collect();
+                    let save_root = root.clone();
+                    hermes_tools::memory_review::handle(&root, enabled, &args, &|value| {
+                        hermes_config::profile_config::set_config_value(
+                            &save_root,
+                            "memory",
+                            "write_approval",
+                            &value.to_string(),
+                        )
+                        .map_err(|error| error.to_string())
+                    })
+                })
+                .await
+                .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?;
+                return exec(output);
+            }
+            "skills" => {
+                let words: Vec<String> = arg.split_whitespace().map(str::to_owned).collect();
+                let review = words.first().is_some_and(|word| {
+                    hermes_tools::skill_review::REVIEW_WORDS
+                        .iter()
+                        .any(|candidate| candidate.eq_ignore_ascii_case(word))
+                });
+                if review {
+                    let root = self.inner.profile_root.clone();
+                    let output = tokio::task::spawn_blocking(move || {
+                        let args: Vec<&str> = words.iter().map(String::as_str).collect();
+                        hermes_tools::skill_review::handle_gateway(&root, &args)
+                    })
+                    .await
+                    .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?;
+                    return exec(output);
+                }
+                let rows = self.profile_skill_rows().await?;
+                return exec(format_skills_list_text(&rows));
+            }
+            "goal" => {
+                return self.slash_goal(arg, &live).await;
+            }
+            other => {
+                return Err(RpcError::new(
+                    4018,
+                    format!("not a quick/plugin/bundle/skill command: {other}"),
+                ));
+            }
+        }
+    }
+
+    async fn load_goal_state(&self, session_key: &str) -> Option<Value> {
+        let root = self.inner.profile_root.clone();
+        let key = format!("goal:{session_key}");
+        tokio::task::spawn_blocking(move || hermes_sqlite::state_meta_get(&root, &key))
+            .await
+            .ok()
+            .and_then(|result| result.ok().flatten())
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+    }
+
+    async fn save_goal_state(&self, session_key: &str, state: &Value) -> Result<(), RpcError> {
+        let value = serde_json::to_string(state)
+            .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?;
+        hermes_sqlite::state_meta_set(
+            self.inner.profile_root.clone(),
+            format!("goal:{session_key}"),
+            value,
+        )
+        .await
+        .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))
+    }
+
+    fn goal_control_snapshot(state: Option<&Value>) -> Value {
+        let goal = match state {
+            Some(value) => {
+                let status = value
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("active");
+                if status == "cleared" {
+                    None
+                } else {
+                    let mut snapshot = Map::new();
+                    snapshot.insert(
+                        "title".to_owned(),
+                        value.get("goal").cloned().unwrap_or_else(|| json!("")),
+                    );
+                    snapshot.insert("status".to_owned(), json!(status));
+                    snapshot.insert(
+                        "turns_used".to_owned(),
+                        json!(value.get("turns_used").and_then(Value::as_u64).unwrap_or(0)),
+                    );
+                    snapshot.insert(
+                        "max_turns".to_owned(),
+                        json!(value.get("max_turns").and_then(Value::as_u64).unwrap_or(20)),
+                    );
+                    snapshot.insert(
+                        "contract".to_owned(),
+                        value.get("contract").cloned().unwrap_or_else(|| json!({})),
+                    );
+                    snapshot.insert(
+                        "subgoals".to_owned(),
+                        value.get("subgoals").cloned().unwrap_or_else(|| json!([])),
+                    );
+                    snapshot.insert(
+                        "gates".to_owned(),
+                        value.get("gates").cloned().unwrap_or_else(|| json!([])),
+                    );
+                    for key in [
+                        "created_at",
+                        "updated_at",
+                        "paused_reason",
+                        "last_verdict",
+                        "last_reason",
+                    ] {
+                        if let Some(field) = value.get(key).filter(|field| !field.is_null()) {
+                            snapshot.insert(key.to_owned(), field.clone());
+                        }
+                    }
+                    Some(Value::Object(snapshot))
+                }
+            }
+            None => None,
+        };
+        let updated_at = state
+            .map(|value| {
+                let created = value
+                    .get("created_at")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let last_turn = value
+                    .get("last_turn_at")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                created.max(last_turn)
+            })
+            .unwrap_or(0.0);
+        let revision = if goal.is_none() {
+            String::new()
+        } else {
+            let visible = json!({"goal": goal, "loop": null, "heartbeat": null});
+            let mut hasher = sha2::Sha256::new();
+            hasher.update(visible.to_string().as_bytes());
+            hasher
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        json!({
+            "goal": goal,
+            "loop": null,
+            "heartbeat": null,
+            "revision": revision,
+            "updated_at": updated_at,
+        })
+    }
+
+    fn goal_status_line(state: &Value) -> String {
+        let goal = state.get("goal").and_then(Value::as_str).unwrap_or("");
+        let status = state
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("active");
+        let turns_used = state.get("turns_used").and_then(Value::as_u64).unwrap_or(0);
+        let max_turns = state.get("max_turns").and_then(Value::as_u64).unwrap_or(20);
+        let subgoals = state
+            .get("subgoals")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let sub = if subgoals > 0 {
+            format!(
+                ", {subgoals} subgoal{}",
+                if subgoals == 1 { "" } else { "s" }
+            )
+        } else {
+            String::new()
+        };
+        let meta = format!("{turns_used}/{max_turns} turns{sub}");
+        match status {
+            "cleared" => "No active goal. Set one with /goal <text>.".to_owned(),
+            "active" => format!("⊙ Goal (active, {meta}): {goal}"),
+            "paused" => {
+                let extra = state
+                    .get("paused_reason")
+                    .and_then(Value::as_str)
+                    .map(|reason| format!(" — {reason}"))
+                    .unwrap_or_default();
+                format!("⏸ Goal (paused, {meta}{extra}): {goal}")
+            }
+            "done" => format!("✓ Goal done ({meta}): {goal}"),
+            other => format!("Goal ({other}, {meta}): {goal}"),
+        }
+    }
+
+    async fn slash_goal(
+        &self,
+        arg: &str,
+        live: &Option<Arc<LiveSession>>,
+    ) -> Result<Value, RpcError> {
+        let session = live
+            .clone()
+            .ok_or_else(|| RpcError::new(SESSION_NOT_LIVE, "no active session for /goal"))?;
+        let key = session.id.clone();
+        let trimmed = arg.trim();
+        let loaded = self.load_goal_state(&key).await;
+        let has_goal = |state: &Option<Value>| {
+            state.as_ref().is_some_and(|value| {
+                matches!(
+                    value.get("status").and_then(Value::as_str),
+                    Some("active" | "paused")
+                )
+            })
+        };
+        let exec = |output: String| Ok(json!({"type": "exec", "output": output}));
+        let words: Vec<&str> = trimmed.split_whitespace().collect();
+        let verb = words.first().copied().unwrap_or("").to_ascii_lowercase();
+        match verb.as_str() {
+            "" | "status" => {
+                if let Some(state) = loaded.as_ref() {
+                    return exec(Self::goal_status_line(state));
+                }
+                return exec("No active goal. Set one with /goal <text>.".to_owned());
+            }
+            "show" => {
+                if has_goal(&loaded) {
+                    let state = loaded.as_ref().unwrap();
+                    let subgoals = state
+                        .get("subgoals")
+                        .and_then(Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(index, item)| {
+                                    item.as_str().map(|text| format!("- {}. {text}", index + 1))
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .filter(|text| !text.is_empty())
+                        .unwrap_or_else(|| "(no subgoals)".to_owned());
+                    return exec(format!("{}\n{subgoals}", Self::goal_status_line(state)));
+                }
+                return exec("No active goal. Set one with /goal <text>.".to_owned());
+            }
+            "pause" => {
+                let Some(mut state) = loaded.filter(|value| {
+                    matches!(
+                        value.get("status").and_then(Value::as_str),
+                        Some("active" | "paused")
+                    )
+                }) else {
+                    return exec("No goal set.".to_owned());
+                };
+                state["status"] = json!("paused");
+                state["paused_reason"] = json!("user-paused");
+                self.save_goal_state(&key, &state).await?;
+                return exec(format!(
+                    "⏸ Goal paused: {}",
+                    state.get("goal").and_then(Value::as_str).unwrap_or("")
+                ));
+            }
+            "resume" | "continue" | "unpause" => {
+                let Some(mut state) = loaded.filter(|value| {
+                    matches!(
+                        value.get("status").and_then(Value::as_str),
+                        Some("active" | "paused")
+                    )
+                }) else {
+                    return exec("No goal to resume.".to_owned());
+                };
+                state["status"] = json!("active");
+                state["paused_reason"] = Value::Null;
+                state["turns_used"] = json!(0);
+                self.save_goal_state(&key, &state).await?;
+                return exec(format!(
+                    "▶ Goal resumed: {}",
+                    state.get("goal").and_then(Value::as_str).unwrap_or("")
+                ));
+            }
+            "clear" | "stop" | "done" => {
+                if !has_goal(&loaded) {
+                    if let Some(mut state) = loaded {
+                        state["status"] = json!("cleared");
+                        self.save_goal_state(&key, &state).await?;
+                    }
+                    return exec("No active goal.".to_owned());
+                }
+                let mut state = loaded.unwrap();
+                state["status"] = json!("cleared");
+                self.save_goal_state(&key, &state).await?;
+                return exec("✓ Goal cleared.".to_owned());
+            }
+            "add" => {
+                if !has_goal(&loaded) {
+                    return exec("No active goal. Set one with /goal <text>.".to_owned());
+                }
+                let text = trimmed
+                    .split_once(char::is_whitespace)
+                    .map(|(_, rest)| rest.trim())
+                    .filter(|text| !text.is_empty());
+                let Some(text) = text else {
+                    return Err(RpcError::new(
+                        EMPTY_COMMAND,
+                        "Usage: /goal add <criterion> (use /goal -- <text> for a goal that starts with 'add')",
+                    ));
+                };
+                let mut state = loaded.unwrap();
+                let subgoals = state.get_mut("subgoals").and_then(Value::as_array_mut);
+                let length = if let Some(subgoals) = subgoals {
+                    subgoals.push(json!(text));
+                    subgoals.len()
+                } else {
+                    state["subgoals"] = json!([text]);
+                    1
+                };
+                self.save_goal_state(&key, &state).await?;
+                return exec(format!("✓ Added subgoal {length}: {text}"));
+            }
+            "remove" => {
+                if !has_goal(&loaded) {
+                    return exec("No active goal. Set one with /goal <text>.".to_owned());
+                }
+                let target = words.get(1).copied().unwrap_or("");
+                let mut state = loaded.unwrap();
+                let mut subgoals = state
+                    .get("subgoals")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if target.eq_ignore_ascii_case("all") {
+                    let count = subgoals.len();
+                    state["subgoals"] = json!([]);
+                    self.save_goal_state(&key, &state).await?;
+                    return exec(if count == 0 {
+                        "No subgoals to clear.".to_owned()
+                    } else if count == 1 {
+                        "✓ Cleared 1 subgoal.".to_owned()
+                    } else {
+                        format!("✓ Cleared {count} subgoals.")
+                    });
+                }
+                let index = target.parse::<usize>().ok().filter(|index| *index > 0);
+                let Some(index) = index else {
+                    return Err(RpcError::new(
+                        EMPTY_COMMAND,
+                        "Usage: /goal remove <N|all> (N is the 1-based subgoal number from /goal subgoals; use /goal -- <text> for a goal that starts with 'remove')",
+                    ));
+                };
+                if index > subgoals.len() {
+                    return Err(RpcError::new(
+                        EMPTY_COMMAND,
+                        format!("index out of range (1..{})", subgoals.len()),
+                    ));
+                }
+                let removed = subgoals.remove(index - 1);
+                state["subgoals"] = Value::Array(subgoals);
+                self.save_goal_state(&key, &state).await?;
+                return exec(format!(
+                    "✓ Removed subgoal {index}: {}",
+                    removed.as_str().unwrap_or("")
+                ));
+            }
+            "subgoals" => {
+                if !has_goal(&loaded) {
+                    return exec("No active goal. Set one with /goal <text>.".to_owned());
+                }
+                let state = loaded.unwrap();
+                let subgoals = state
+                    .get("subgoals")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        if items.is_empty() {
+                            "(no subgoals — use /goal add <criterion> to add criteria)".to_owned()
+                        } else {
+                            items
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(index, item)| {
+                                    item.as_str().map(|text| format!("- {}. {text}", index + 1))
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        }
+                    })
+                    .unwrap_or_else(|| "(no subgoals)".to_owned());
+                return exec(format!("{}\n{subgoals}", Self::goal_status_line(&state)));
+            }
+            other => {
+                if other == "--" {
+                    let text = trimmed.strip_prefix("--").unwrap_or("").trim();
+                    if text.is_empty() {
+                        return Err(RpcError::new(EMPTY_COMMAND, "goal text is empty"));
+                    }
+                    return self.set_goal_state(&key, text).await;
+                }
+                if other == "draft" {
+                    let text = trimmed
+                        .split_once(char::is_whitespace)
+                        .map(|(_, rest)| rest.trim())
+                        .unwrap_or("");
+                    if text.is_empty() {
+                        return Err(RpcError::new(
+                            EMPTY_COMMAND,
+                            "Usage: /goal draft <objective in plain language>",
+                        ));
+                    }
+                    return self.set_goal_state(&key, text).await;
+                }
+                let text = trimmed;
+                if text.is_empty() {
+                    return Err(RpcError::new(EMPTY_COMMAND, "goal text is empty"));
+                }
+                self.set_goal_state(&key, text).await
+            }
+        }
+    }
+
+    async fn set_goal_state(&self, session_key: &str, text: &str) -> Result<Value, RpcError> {
+        let root = self.inner.profile_root.clone();
+        let max_turns = tokio::task::spawn_blocking(move || {
+            hermes_config::profile_config::read_config(&root)
+                .ok()
+                .and_then(|raw| hermes_config::document::merged_config(&raw).ok())
+                .and_then(|config| {
+                    hermes_config::document::get_path(&config, "goals.max_turns")
+                        .ok()
+                        .flatten()
+                        .and_then(Value::as_i64)
+                })
+                .filter(|turns| *turns > 0)
+                .unwrap_or(20)
+        })
+        .await
+        .unwrap_or(20);
+        let previous = self
+            .load_goal_state(session_key)
+            .await
+            .filter(|state| {
+                matches!(
+                    state.get("status").and_then(Value::as_str),
+                    Some("active" | "paused")
+                )
+            })
+            .and_then(|state| state.get("goal").and_then(Value::as_str).map(str::to_owned));
+        let state = json!({
+            "goal": text,
+            "status": "active",
+            "turns_used": 0,
+            "max_turns": max_turns,
+            "created_at": now_secs(),
+            "last_turn_at": 0.0,
+            "subgoals": [],
+            "gates": [],
+            "contract": {},
+        });
+        self.save_goal_state(session_key, &state).await?;
+        let mut output = format!("⊙ Goal set ({max_turns}-turn budget): {text}");
+        if let Some(previous) = previous
+            && previous != text
+        {
+            output.push_str(&format!(
+                "\n(replaced the previous goal)\n  was: {previous}"
+            ));
+        }
+        output.push_str(
+            "\n(goal judge/automatic continuation is not available on this backend yet; use /goal status, /goal pause, or /goal clear)",
+        );
+        Ok(json!({"type": "exec", "output": output}))
+    }
+
+    async fn session_control_read(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let session = self.resolve_live(params)?;
+        let state = self.load_goal_state(&session.id).await;
+        let control = Self::goal_control_snapshot(state.as_ref());
+        Ok(json!({"control": control}))
+    }
+
+    async fn session_control(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let session = self.resolve_live(params)?;
+        let action = param_string(params, "action");
+        let args = params
+            .get("args")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let key = session.id.clone();
+        let loaded = self.load_goal_state(&key).await;
+        let has_goal = |state: &Option<Value>| {
+            state.as_ref().is_some_and(|value| {
+                matches!(
+                    value.get("status").and_then(Value::as_str),
+                    Some("active" | "paused")
+                )
+            })
+        };
+        let output: String;
+        match action.as_str() {
+            "goal.pause" => {
+                let Some(mut state) = loaded.filter(|value| {
+                    matches!(
+                        value.get("status").and_then(Value::as_str),
+                        Some("active" | "paused")
+                    )
+                }) else {
+                    return Err(RpcError::new(EMPTY_COMMAND, "No goal set."));
+                };
+                state["status"] = json!("paused");
+                state["paused_reason"] = json!("user-paused");
+                self.save_goal_state(&key, &state).await?;
+                output = format!(
+                    "⏸ Goal paused: {}",
+                    state.get("goal").and_then(Value::as_str).unwrap_or("")
+                );
+            }
+            "goal.resume" => {
+                let Some(mut state) = loaded.filter(|value| {
+                    matches!(
+                        value.get("status").and_then(Value::as_str),
+                        Some("active" | "paused")
+                    )
+                }) else {
+                    return Err(RpcError::new(EMPTY_COMMAND, "No goal to resume."));
+                };
+                state["status"] = json!("active");
+                state["paused_reason"] = Value::Null;
+                state["turns_used"] = json!(0);
+                self.save_goal_state(&key, &state).await?;
+                output = format!(
+                    "▶ Goal resumed: {}",
+                    state.get("goal").and_then(Value::as_str).unwrap_or("")
+                );
+            }
+            "goal.clear" => {
+                if let Some(mut state) = loaded.filter(|value| {
+                    matches!(
+                        value.get("status").and_then(Value::as_str),
+                        Some("active" | "paused")
+                    )
+                }) {
+                    state["status"] = json!("cleared");
+                    self.save_goal_state(&key, &state).await?;
+                    output = "✓ Goal cleared.".to_owned();
+                } else {
+                    output = "No active goal.".to_owned();
+                }
+            }
+            "goal.unwait" => {
+                output = "No wait barrier set.".to_owned();
+            }
+            "subgoal.add" => {
+                if !has_goal(&loaded) {
+                    return Err(RpcError::new(EMPTY_COMMAND, "no active goal"));
+                }
+                let Some(text) = args
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                else {
+                    return Err(RpcError::new(EMPTY_COMMAND, "subgoal text is required"));
+                };
+                let mut state = loaded.unwrap();
+                let subgoals = state.get_mut("subgoals").and_then(Value::as_array_mut);
+                let length = if let Some(subgoals) = subgoals {
+                    subgoals.push(json!(text));
+                    subgoals.len()
+                } else {
+                    state["subgoals"] = json!([text]);
+                    1
+                };
+                self.save_goal_state(&key, &state).await?;
+                output = format!("✓ Added subgoal {length}: {text}");
+            }
+            "subgoal.remove" => {
+                if !has_goal(&loaded) {
+                    return Err(RpcError::new(EMPTY_COMMAND, "no active goal"));
+                }
+                let index = args.get("index").and_then(Value::as_i64).ok_or_else(|| {
+                    RpcError::new(EMPTY_COMMAND, "subgoal index must be an integer")
+                })?;
+                if index < 1 {
+                    return Err(RpcError::new(EMPTY_COMMAND, "subgoal index must be >= 1"));
+                }
+                let mut state = loaded.unwrap();
+                let mut subgoals = state
+                    .get("subgoals")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let index = index as usize;
+                if index > subgoals.len() {
+                    return Err(RpcError::new(
+                        EMPTY_COMMAND,
+                        format!("index out of range (1..{})", subgoals.len()),
+                    ));
+                }
+                let removed = subgoals.remove(index - 1);
+                state["subgoals"] = Value::Array(subgoals);
+                self.save_goal_state(&key, &state).await?;
+                output = format!(
+                    "✓ Removed subgoal {index}: {}",
+                    removed.as_str().unwrap_or("")
+                );
+            }
+            "subgoal.clear" => {
+                if !has_goal(&loaded) {
+                    return Err(RpcError::new(EMPTY_COMMAND, "no active goal"));
+                }
+                let mut state = loaded.unwrap();
+                let count = state
+                    .get("subgoals")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                state["subgoals"] = json!([]);
+                self.save_goal_state(&key, &state).await?;
+                output = if count == 0 {
+                    "No subgoals to clear.".to_owned()
+                } else if count == 1 {
+                    "✓ Cleared 1 subgoal.".to_owned()
+                } else {
+                    format!("✓ Cleared {count} subgoals.")
+                };
+            }
+            "loop.pause" | "loop.resume" | "loop.stop" | "heartbeat.pause" | "heartbeat.resume"
+            | "heartbeat.clear" => {
+                return Err(RpcError::new(
+                    4004,
+                    format!("session.control action is not available on this backend: {action}"),
+                ));
+            }
+            other => {
+                return Err(RpcError::new(
+                    4004,
+                    format!("unknown session.control action: {other}"),
+                ));
+            }
+        }
+        let state = self.load_goal_state(&key).await;
+        let control = Self::goal_control_snapshot(state.as_ref());
+        self.emit(&session.id, "session.control.update", Some(control.clone()));
+        Ok(json!({
+            "control": control,
+            "dispatch": {
+                "type": "exec",
+                "output": output,
+                "notice": null,
+                "message": null,
+                "display": null,
+            }
+        }))
     }
 
     fn session_interrupt(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
@@ -1724,6 +3633,60 @@ impl RpcServer {
                     "revision": null,
                     "value": value,
                     "reasoning_effort": value,
+                }))
+            }
+            "rename" => {
+                let title = payload
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|title| !title.is_empty())
+                    .ok_or_else(|| RpcError::new(TEXT_REQUIRED, "title is required"))?
+                    .to_owned();
+                let mut scoped = Map::new();
+                scoped.insert("session_id".to_owned(), json!(session.id));
+                scoped.insert("title".to_owned(), json!(title));
+                let result = self.session_title(&scoped).await?;
+                Ok(json!({
+                    "session_id": session.id,
+                    "operation": "rename",
+                    "revision": null,
+                    "title": result.get("title").cloned().unwrap_or(Value::Null),
+                }))
+            }
+            "archive" => {
+                let archived = payload
+                    .get("archived")
+                    .map(truthy)
+                    .ok_or_else(|| RpcError::new(TEXT_REQUIRED, "archived is required"))?;
+                let mut scoped = Map::new();
+                scoped.insert("session_id".to_owned(), json!(session.id));
+                scoped.insert("archived".to_owned(), json!(archived));
+                let result = self.session_archive(&scoped).await?;
+                Ok(json!({
+                    "session_id": session.id,
+                    "operation": "archive",
+                    "revision": null,
+                    "archived": result.get("archived").cloned().unwrap_or(json!(archived)),
+                }))
+            }
+            "workspace" => {
+                let cwd = payload
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|cwd| !cwd.is_empty())
+                    .ok_or_else(|| RpcError::new(CWD_REQUIRED, "cwd is required"))?
+                    .to_owned();
+                let mut scoped = Map::new();
+                scoped.insert("session_key".to_owned(), json!(session.id));
+                scoped.insert("cwd".to_owned(), json!(cwd));
+                let result = self.session_workspace_move(&scoped).await?;
+                Ok(json!({
+                    "session_id": session.id,
+                    "operation": "workspace",
+                    "revision": null,
+                    "cwd": result.get("cwd").cloned().unwrap_or(Value::Null),
                 }))
             }
             "branch" => {
@@ -2735,6 +4698,263 @@ fn project_messages(messages: &[Message]) -> Vec<Value> {
     projected
 }
 
+fn toolset_label(name: &str) -> &'static str {
+    match name {
+        "todo" => "Task list",
+        "clarify" => "Clarifying questions",
+        "file" => "Workspace file reads, writes and patches",
+        "terminal" => "Local terminal and background processes",
+        "code_execution" => "Python code execution with tool RPC",
+        "memory" => "Persistent memory",
+        "web" => "Web search and extraction",
+        "vision" => "Image analysis and vision",
+        "video" => "Video analysis",
+        "image_gen" => "Image generation",
+        "video_gen" => "Video generation",
+        "tts" => "Text-to-speech",
+        "stt" => "Speech-to-text transcription",
+        "skills" => "Skills list, view and manage",
+        "session_search" => "Past conversation search",
+        "cronjob" => "Cron job management",
+        "delegation" => "Task delegation (subagents)",
+        "kanban" => "Kanban board workflow tools",
+        "messaging" => "Agent messaging and platform reactions",
+        _ => "",
+    }
+}
+
+fn enabled_toolset_names(raw: &str, platform: &str) -> Vec<String> {
+    let defaults: Vec<String> = hermes_tools::dispatcher::platform_default_toolsets("", platform)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|toolset| toolset.name().to_owned())
+        .collect();
+    let selected = hermes_config::toolsets::platform_toolsets(raw, platform)
+        .ok()
+        .flatten()
+        .or_else(|| {
+            if platform == "cli" {
+                None
+            } else {
+                hermes_config::toolsets::platform_toolsets(raw, "cli")
+                    .ok()
+                    .flatten()
+            }
+        });
+    let Some(selected) = selected else {
+        return defaults;
+    };
+    let meta = format!("hermes-{}", platform.replace('_', "-"));
+    let mut out = Vec::new();
+    for item in selected {
+        if matches!(item.as_str(), "hermes" | "hermes-cli") || item == meta {
+            for default in &defaults {
+                if !out.contains(default) {
+                    out.push(default.clone());
+                }
+            }
+        } else if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn format_usage_text(usage: &Value) -> String {
+    let number = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let model = usage
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|model| !model.is_empty())
+        .unwrap_or("(unknown)");
+    let mut rows: Vec<(&str, String)> = vec![
+        ("Input tokens:", number("input").to_string()),
+        ("Output tokens:", number("output").to_string()),
+    ];
+    if number("reasoning") > 0 {
+        rows.push(("Reasoning tokens:", number("reasoning").to_string()));
+    }
+    rows.extend([
+        ("Prompt tokens:", number("prompt").to_string()),
+        ("Completion tokens:", number("completion").to_string()),
+        ("Total tokens:", number("total").to_string()),
+        ("API calls:", number("calls").to_string()),
+    ]);
+    if let Some(cost) = usage.get("cost_usd").and_then(Value::as_f64) {
+        rows.push(("Cost (USD):", format!("{cost:.4}")));
+    }
+    let mut lines = vec![
+        "Session Token Usage".to_owned(),
+        "────────────────────────────────────────".to_owned(),
+        format!("Model: {model}"),
+    ];
+    lines.extend(
+        rows.into_iter()
+            .map(|(label, value)| format!("{label:<30}{value}")),
+    );
+    lines.join("\n")
+}
+
+fn format_history_text(history: &Value) -> String {
+    let messages = history
+        .get("messages")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if messages.is_empty() {
+        return "No conversation history yet.".to_owned();
+    }
+    let mut lines = vec![
+        "Conversation History".to_owned(),
+        "────────────────────────────────────────".to_owned(),
+    ];
+    for (index, message) in messages.iter().enumerate() {
+        let role = message
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let label = match role {
+            "user" => "You".to_owned(),
+            "assistant" => "Hermes".to_owned(),
+            other => {
+                let mut chars = other.chars();
+                match chars.next() {
+                    Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                    None => "Unknown".to_owned(),
+                }
+            }
+        };
+        let text = message
+            .get("text")
+            .or_else(|| message.get("content"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let text: String = if text.chars().count() > 400 {
+            format!("{}...", text.chars().take(400).collect::<String>())
+        } else {
+            text.to_owned()
+        };
+        lines.push(format!(
+            "[{label} #{}] {}",
+            index + 1,
+            if text.is_empty() { "(no text)" } else { &text }
+        ));
+    }
+    lines.join("\n")
+}
+
+fn format_toolsets_text(value: &Value) -> String {
+    let toolsets = value
+        .get("toolsets")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if toolsets.is_empty() {
+        return "No toolsets available.".to_owned();
+    }
+    let with_tools = toolsets.first().and_then(|row| row.get("tools")).is_some();
+    if with_tools {
+        let mut names: Vec<String> = toolsets
+            .iter()
+            .flat_map(|row| {
+                row.get("tools")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|name| name.as_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        names.sort();
+        names.dedup();
+        if names.is_empty() {
+            return "No tools available.".to_owned();
+        }
+        let mut lines = vec![format!("Available tools ({}):", names.len())];
+        lines.extend(names.into_iter().map(|name| format!("  {name}")));
+        return lines.join("\n");
+    }
+    let mut lines = vec!["Toolsets:".to_owned()];
+    for row in toolsets {
+        let name = row.get("name").and_then(Value::as_str).unwrap_or("unknown");
+        let enabled = row.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        let description = row.get("description").and_then(Value::as_str).unwrap_or("");
+        let count = row.get("tool_count").and_then(Value::as_u64).unwrap_or(0);
+        lines.push(format!(
+            "  {} {name} ({count} tools) — {description}",
+            if enabled { "✓" } else { "✗" }
+        ));
+    }
+    lines.join("\n")
+}
+
+fn format_config_show_text(show: &Value) -> String {
+    let mut lines = vec!["Hermes Configuration".to_owned()];
+    for section in show
+        .get("sections")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        lines.push(String::new());
+        if let Some(title) = section.get("title").and_then(Value::as_str) {
+            lines.push(format!("◆ {title}"));
+        }
+        for row in section
+            .get("rows")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let label = row.get(0).and_then(Value::as_str).unwrap_or("");
+            let value = row.get(1).and_then(Value::as_str).unwrap_or("");
+            lines.push(format!("  {label:<16}{value}"));
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_skills_list_text(rows: &[(String, String, String)]) -> String {
+    if rows.is_empty() {
+        return "No skills found in skills/ directory.".to_owned();
+    }
+    let mut categories: Vec<(&str, Vec<(&str, &str)>)> = Vec::new();
+    for (name, description, category) in rows {
+        if let Some((_, items)) = categories
+            .iter_mut()
+            .find(|(candidate, _)| *candidate == category)
+        {
+            items.push((name, description));
+        } else {
+            categories.push((category, vec![(name, description)]));
+        }
+    }
+    let mut lines = vec!["Available skills:".to_owned()];
+    for (category, items) in categories {
+        lines.push(String::new());
+        lines.push(format!("{category}:"));
+        for (name, description) in items {
+            if description.trim().is_empty() {
+                lines.push(format!("  /{name}"));
+            } else {
+                lines.push(format!("  /{name} — {description}"));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn config_flag(root: &Path, path: &str) -> bool {
+    let raw = hermes_config::profile_config::read_config(root).unwrap_or_default();
+    let merged = hermes_config::document::merged_config(&raw).unwrap_or(Value::Null);
+    hermes_config::document::get_path(&merged, path)
+        .ok()
+        .flatten()
+        .is_some_and(truthy)
+}
+
 fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
     match method {
         "ping" | "gateway.ping" | "gateway.capabilities" => Some(&[]),
@@ -2772,7 +4992,20 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
             "close_on_disconnect",
             "inline_images",
         ]),
+        "session.activate" => Some(&["session_id", "profile", "cols", "omit_messages"]),
         "session.status" => Some(&["session_id", "profile"]),
+        "session.title" => Some(&["session_id", "profile", "title"]),
+        "session.set_hidden" => Some(&["session_id", "profile", "hidden"]),
+        "session.archive" => Some(&["session_id", "session_key", "archived", "profile"]),
+        "session.most_recent" => Some(&["profile"]),
+        "session.history" => Some(&["session_id", "profile"]),
+        "session.usage" => Some(&["session_id", "profile"]),
+        "session.stats" => Some(&["session_id"]),
+        "session.undo" => Some(&["session_id", "profile", "intent"]),
+        "session.cwd.set" => Some(&["session_id", "profile", "cwd"]),
+        "session.workspace.move" => Some(&["session_key", "cwd", "profile"]),
+        "session.control.read" => Some(&["session_id", "profile"]),
+        "session.control" => Some(&["session_id", "action", "args", "profile"]),
         "session.interrupt" => {
             Some(&["session_id", "profile", "expected_hosted_task_id", "resume"])
         }
@@ -2802,6 +5035,23 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
             "expected_generation",
         ]),
         "config.get" => Some(&["profile", "key", "session_id"]),
+        "config.show" => Some(&["profile"]),
+        "profiles.list" => Some(&["profile", "include_sessions"]),
+        "model.options" => Some(&[
+            "profile",
+            "session_id",
+            "explicit_only",
+            "include_unconfigured",
+            "refresh",
+        ]),
+        "tools.list" | "toolsets.list" => Some(&["session_id", "profile"]),
+        "skills.manage" => Some(&["profile", "action", "query", "page", "page_size"]),
+        "skills.reload" => Some(&["session_id", "profile"]),
+        "commands.catalog" => Some(&["session_id", "profile"]),
+        "command.resolve" => Some(&["name", "profile"]),
+        "complete.slash" => Some(&["text", "session_id", "profile"]),
+        "command.dispatch" => Some(&["name", "arg", "session_id", "profile"]),
+        "slash.exec" => Some(&["session_id", "command", "profile", "ask_owner"]),
         "config.set" => Some(&[
             "profile",
             "key",
