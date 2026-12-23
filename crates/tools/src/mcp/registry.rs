@@ -201,6 +201,11 @@ impl McpServerConnection {
             add_utility(UtilityKind::ListPrompts);
             add_utility(UtilityKind::GetPrompt);
         }
+        if config.events_enabled {
+            add_utility(UtilityKind::ListEventTypes);
+            add_utility(UtilityKind::SubscribeEvent);
+            add_utility(UtilityKind::UnsubscribeEvent);
+        }
         // Best-effort schema cache write-through when a profile home is configured.
         let list_meta = client.last_tools_list_meta();
         let utility_rows = utility_rows_for_config(name, config, initialize.capabilities.as_ref());

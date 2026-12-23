@@ -116,6 +116,10 @@ pub struct OAuthConfig {
     /// Injectable RFC 8628 device authorization endpoint.
     pub device_authorization_endpoint: Option<String>,
     pub client_name: Option<String>,
+    /// CIMD client metadata document URL override (HTTPS, non-root path).
+    pub client_metadata_url: Option<String>,
+    /// `cimd: false` disables presenting the client metadata document.
+    pub cimd: Option<bool>,
     pub redirect_host: Option<String>,
     pub redirect_uri: Option<String>,
     pub redirect_port: Option<u16>,
@@ -141,6 +145,8 @@ pub struct ServerConfig {
     pub resources_enabled: bool,
     /// Generated prompt utility tools (`tools.prompts`, default on).
     pub prompts_enabled: bool,
+    /// Experimental `events/*` extension utilities (`events: true`, opt-in default off).
+    pub events_enabled: bool,
     pub trust: TrustTier,
     /// `transport: sse` selects the legacy SSE transport; absent/`http`/`streamable-http`
     /// selects Streamable HTTP. Unknown values fail closed when connecting.
@@ -177,6 +183,7 @@ impl ServerConfig {
             tool_filter: ToolFilter::default(),
             resources_enabled: true,
             prompts_enabled: true,
+            events_enabled: false,
             trust: TrustTier::Full,
             transport: None,
             auth: None,
@@ -257,6 +264,9 @@ pub fn load_servers(profile: &Path) -> BTreeMap<String, ServerConfig> {
 /// Fail-closed `load_servers`: returns the safe error when a `${vault:NAME}` / `${secret:NAME}`
 /// reference is missing, locked or undecryptable.
 pub fn try_load_servers(profile: &Path) -> Result<BTreeMap<String, ServerConfig>, String> {
+    // Apply configured external secret sources (Bitwarden/1Password/command) into the profile
+    // overlay first so `${VAR}` references in MCP fields resolve against injected values.
+    hermes_config::secret_sources::hydrate_profile_secret_sources(profile);
     let source = profile_config::read_config(profile).unwrap_or_default();
     let profile_env = ProfileEnv::load(profile);
     let mut servers = parse_servers_with_profile(
@@ -316,6 +326,17 @@ pub fn parse_servers_with_profile(
     };
     let mut servers = BTreeMap::new();
     for (name, value) in entries {
+        // Load-time fail-closed security filter (upstream `_filter_suspicious_mcp_servers`):
+        // a hand-edited or pre-planted dangerous entry is skipped before it can spawn, matching
+        // the save-time CLI/doctor validation.
+        let issues = super::security::validate_suspicious_mcp_server_entry(name, &value.to_json());
+        if !issues.is_empty() {
+            eprintln!(
+                "Warning: skipping MCP server '{name}': {}",
+                issues.join("; ")
+            );
+            continue;
+        }
         if let Some(server) = parse_server(value, env, &workspace, global_tool_timeout) {
             servers.insert(name.clone(), server);
         }
@@ -377,6 +398,7 @@ fn parse_server(
         .unwrap_or(DEFAULT_CONNECT_TIMEOUT_SECS);
     let tool_filter = parse_tool_filter(map.get("tools"));
     let (resources_enabled, prompts_enabled) = parse_utility_flags(map.get("tools"));
+    let events_enabled = boolish(map.get("events"), false);
     let trust = TrustTier::parse(map.get("trust"));
     let transport = text("transport")
         .map(|value| value.trim().to_owned())
@@ -414,6 +436,7 @@ fn parse_server(
         tool_filter,
         resources_enabled,
         prompts_enabled,
+        events_enabled,
         trust,
         transport,
         auth,
@@ -501,6 +524,16 @@ fn parse_oauth(
         device_authorization_endpoint: text("device_authorization_endpoint")
             .filter(|value| !value.is_empty()),
         client_name: text("client_name").filter(|value| !value.is_empty()),
+        client_metadata_url: text("client_metadata_url").filter(|value| !value.is_empty()),
+        cimd: map.get("cimd").and_then(|value| match value {
+            SchemaValue::Bool(flag) => Some(*flag),
+            SchemaValue::Str(text) => match text.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" | "on" => Some(true),
+                "false" | "0" | "no" | "off" => Some(false),
+                _ => None,
+            },
+            _ => None,
+        }),
         redirect_host: text("redirect_host").filter(|value| !value.is_empty()),
         redirect_uri: text("redirect_uri").filter(|value| !value.is_empty()),
         redirect_port,

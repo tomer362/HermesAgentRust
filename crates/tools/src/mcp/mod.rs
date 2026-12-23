@@ -14,10 +14,12 @@ pub mod cache;
 pub mod client;
 pub mod config;
 pub mod content;
+pub mod events;
 pub mod interactive;
 pub mod oauth;
 pub mod registry;
 pub mod schema;
+pub mod security;
 pub mod session;
 pub mod supervisor;
 pub mod transport;
@@ -41,6 +43,10 @@ pub use config::{
     parse_servers_with_profile, render_text, try_load_servers,
 };
 pub use content::{CallToolResult, sanitize_error, tool_error_json};
+pub use events::{
+    EventConsentRequest, EventsConsentHandler, FnEventsConsent, callback_base, new_webhook_secret,
+    refresh_due_at, refresh_server_subscriptions, refresh_sleep_seconds, route_name,
+};
 pub use interactive::{
     AsyncFnSamplingHandler, ElicitationAction, ElicitationHandler, ElicitationRequest,
     ElicitationResponse, FnElicitationHandler, FnSamplingHandler, InteractiveMetrics,
@@ -49,20 +55,23 @@ pub use interactive::{
     validate_sampling_response,
 };
 pub use oauth::{
-    AuthorizationPrompt, AuthorizationPromptFn, DEVICE_GRANT, DevicePrompt, DevicePromptFn,
-    HermesTokenStorage, LoginFlow, LoginOutcome, OAuthToken, TokenStorage, access_token,
-    discover_metadata, login_authorization_code, login_device, pkce_s256, redact_url,
-    safe_filename,
+    AuthorizationPrompt, AuthorizationPromptFn, CIMD_CLIENT_METADATA_URL, CIMD_PORTS,
+    CallbackResult, DEVICE_GRANT, DevicePrompt, DevicePromptFn, HermesTokenStorage, LoginFlow,
+    LoginOutcome, OAuthToken, PasteCallbackFn, TokenStorage, access_token,
+    apply_oauth_provider_defaults, cimd_eligible, discover_metadata, is_valid_cimd_url,
+    login_authorization_code, login_authorization_code_with_paste, login_device,
+    metadata_issuer_allowed, parse_pasted_redirect, pkce_s256, redact_url, safe_filename,
 };
 pub use registry::{McpServerConnection, McpTool, McpToolSet, builtin_tool_names};
 pub use schema::{
     AdaptedTool, adapt_server_tools, adapt_tool, adapt_utility_tool, normalize_input_schema,
     utility_tool_specs,
 };
+pub use security::{validate_mcp_server_entry, validate_suspicious_mcp_server_entry};
 pub use session::{McpSelection, SessionTools, server_name, session_tools, shutdown_sessions};
 pub use supervisor::{
-    McpSupervisor, SupervisedServer, SupervisedServerSnapshot, SupervisorState,
-    supervised_from_client,
+    MaintenanceAction, McpSupervisor, SupervisedServer, SupervisedServerSnapshot, SupervisorPolicy,
+    SupervisorState, SupervisorTimers, SystemSupervisorTimers, supervised_from_client,
 };
 pub use transport::{
     HttpTransport, MAX_HTTP_BODY_BYTES, RemoteTransport, is_streamable_http_rejection,

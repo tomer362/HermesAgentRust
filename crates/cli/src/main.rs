@@ -40,7 +40,6 @@ mod logs_cmd;
 mod manual_compress;
 mod mcp_cmd;
 mod mcp_list;
-mod mcp_security;
 mod memory_cmd;
 mod migrate_xai;
 mod moa_cmd;

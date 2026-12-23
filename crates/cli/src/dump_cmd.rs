@@ -458,6 +458,7 @@ const INTERESTING: [(&str, &str); 21] = [
 ];
 
 pub fn run(root: &Path, show_keys: bool) -> Result<()> {
+    hermes_config::secret_sources::hydrate_profile_secret_sources(root);
     println!("{}", report(root, show_keys)?);
     Ok(())
 }

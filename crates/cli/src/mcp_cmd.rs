@@ -18,9 +18,9 @@ use anyhow::{Context, Result};
 use hermes_config::credentials::ProfileEnv;
 use hermes_config::document as doc;
 use hermes_tools::mcp::{
-    AuthorizationPrompt, DevicePrompt, ListedTool, LoginFlow, McpClient, ServerConfig,
-    TokenStorage, login_authorization_code, login_device, parse_servers_with_profile, redact_url,
-    sanitize_error,
+    AuthorizationPrompt, DevicePrompt, ListedTool, LoginFlow, McpClient, PasteCallbackFn,
+    ServerConfig, TokenStorage, login_authorization_code_with_paste, login_device,
+    parse_servers_with_profile, redact_url, sanitize_error,
 };
 use serde_json::{Value, json};
 
@@ -134,7 +134,7 @@ fn parse_env_assignments(
 
 /// Upstream `_validate_or_warn`: every issue is a warning; true when the entry is clean.
 fn validate_or_warn(name: &str, entry: &Value) -> bool {
-    let issues = crate::mcp_security::validate_mcp_server_entry(name, entry);
+    let issues = hermes_tools::mcp::security::validate_mcp_server_entry(name, entry);
     for issue in &issues {
         warning(issue);
     }
@@ -789,8 +789,33 @@ fn browser_prompt() -> hermes_tools::mcp::AuthorizationPromptFn {
         println!("    {}", redact_url(&prompt.authorization_url));
         println!();
         info(&format!("Callback listener: {}", prompt.redirect_uri));
+        if !can_open_browser() {
+            info(
+                "Headless/remote session: after authorizing, paste the full redirect URL here and press Enter.",
+            );
+        }
         open_browser(&prompt.authorization_url);
         Ok(())
+    })
+}
+
+fn stdin_paste_callback() -> PasteCallbackFn {
+    std::sync::Arc::new(|_prompt: &AuthorizationPrompt| {
+        Box::pin(async {
+            use tokio::io::AsyncBufReadExt;
+            let mut reader = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+            match reader.next_line().await {
+                Ok(Some(line)) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        Ok(None)
+                    } else {
+                        Ok(Some(trimmed.to_owned()))
+                    }
+                }
+                _ => Ok(None),
+            }
+        })
     })
 }
 
@@ -887,8 +912,15 @@ async fn login_one(
     info(&format!("Starting OAuth flow for '{name}'..."));
     let outcome = match flow {
         LoginFlow::Browser => {
-            login_authorization_code(name, url, &config.oauth, &storage, Some(browser_prompt()))
-                .await
+            login_authorization_code_with_paste(
+                name,
+                url,
+                &config.oauth,
+                &storage,
+                Some(browser_prompt()),
+                Some(stdin_paste_callback()),
+            )
+            .await
         }
         LoginFlow::Device => {
             login_device(name, url, &config.oauth, &storage, Some(device_prompt())).await

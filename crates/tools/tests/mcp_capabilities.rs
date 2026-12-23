@@ -181,6 +181,9 @@ async fn injected_sampling_and_elicitation_are_safe_and_opt_in() {
             assert_eq!(request.max_tokens, Some(50));
             Ok(SamplingResponse::text("sampled text", "test-model"))
         }))),
+        ..Default::default()
+    };
+    let options = ClientOptions {
         elicitation: Some(Arc::new(FnElicitationHandler(|request| {
             assert_eq!(request.mode, "form");
             assert!(
@@ -191,6 +194,7 @@ async fn injected_sampling_and_elicitation_are_safe_and_opt_in() {
             assert!(request.safe_consent_content().is_some());
             Ok(ElicitationResponse::accept(json!({"approved": true})))
         }))),
+        ..options
     };
     let connection = McpServerConnection::connect_with_options("interactive", &config, options)
         .await

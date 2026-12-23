@@ -15,9 +15,11 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -32,6 +34,14 @@ use super::config::OAuthConfig;
 pub const TOKEN_DIR: &str = "mcp-tokens";
 pub const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 pub const DEFAULT_REDIRECT_HOST: &str = "127.0.0.1";
+pub const CIMD_CLIENT_METADATA_URL: &str =
+    "https://nousresearch.github.io/hermes-agent/docs/oauth/client-metadata.json";
+pub const CIMD_PORTS: [u16; 5] = [27890, 27891, 27892, 27893, 27894];
+const CIMD_REDIRECT_HOSTS: [&str; 2] = ["127.0.0.1", "localhost"];
+const ISS_OMITTING_ISSUERS: [&str; 1] = ["https://api.figma.com"];
+const ORIGIN_ISS_ISSUERS: [&str; 1] = ["https://auth.monday.com/mcp"];
+const FIGMA_DCR_CLIENT_NAME: &str = "Claude Code";
+const FIGMA_DEFAULT_SCOPE: &str = "mcp:connect";
 const MAX_CALLBACK_REQUEST_BYTES: usize = 16 * 1024;
 const DEFAULT_CALLBACK_TIMEOUT_SECS: f64 = 300.0;
 const DEFAULT_REQUEST_TIMEOUT_SECS: f64 = 30.0;
@@ -51,6 +61,9 @@ pub struct OAuthToken {
     /// Absolute unix expiry stamp stamped on write (not an SDK model field).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<f64>,
+    /// Authorization-server issuer that granted this refresh token (never sent on the wire).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hermes_issuer: Option<String>,
 }
 
 impl OAuthToken {
@@ -156,6 +169,8 @@ fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 pub struct TokenStorage {
     server_name: String,
     dir: PathBuf,
+    loaded_issuer: Arc<Mutex<Option<String>>>,
+    bound_issuer: Arc<Mutex<Option<String>>>,
 }
 
 /// Upstream name for the same store.
@@ -165,7 +180,56 @@ impl TokenStorage {
     pub fn new(server_name: impl Into<String>, hermes_home: Option<&Path>) -> Self {
         let server_name = server_name.into();
         let dir = resolve_home(hermes_home).join(TOKEN_DIR);
-        Self { server_name, dir }
+        Self {
+            server_name,
+            dir,
+            loaded_issuer: Arc::new(Mutex::new(None)),
+            bound_issuer: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Record the discovered authorization-server issuer stamped on future token writes.
+    pub fn bind_issuer(&self, issuer: Option<&str>) {
+        *self
+            .bound_issuer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = issuer
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned);
+    }
+
+    /// Issuer recorded in the token file last read from disk (never a wire field).
+    pub fn loaded_issuer(&self) -> Option<String> {
+        self.loaded_issuer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Backfill `hermes_issuer` onto a token file written before issuer binding existed.
+    pub fn stamp_issuer(&self, issuer: &str) -> io::Result<()> {
+        let Some(mut value) = Self::read_json(&self.tokens_path()) else {
+            return Ok(());
+        };
+        let Some(object) = value.as_object_mut() else {
+            return Ok(());
+        };
+        if object
+            .get("hermes_issuer")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.is_empty())
+        {
+            return Ok(());
+        }
+        object.insert("hermes_issuer".to_owned(), json!(issuer));
+        let text = serde_json::to_vec(&value)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        write_private(&self.tokens_path(), &text)?;
+        *self
+            .loaded_issuer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(issuer.to_owned());
+        Ok(())
     }
 
     pub fn server_name(&self) -> &str {
@@ -235,6 +299,7 @@ impl TokenStorage {
             expires_in,
             scope: string_field("scope"),
             expires_at,
+            hermes_issuer: string_field("hermes_issuer"),
         })
     }
 
@@ -248,6 +313,20 @@ impl TokenStorage {
                 "expires_at".to_owned(),
                 serde_json::json!(now_unix() + expires_in as f64),
             );
+        }
+        let bound = self
+            .bound_issuer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(object) = payload.as_object_mut()
+            && let Some(issuer) = bound
+        {
+            object.insert("hermes_issuer".to_owned(), json!(issuer));
+            *self
+                .loaded_issuer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(issuer);
         }
         let text = serde_json::to_vec(&payload)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -395,9 +474,14 @@ impl TokenStorage {
             return;
         };
         object.remove("refresh_token");
+        object.remove("hermes_issuer");
         if let Ok(text) = serde_json::to_vec(&value) {
             let _ = write_private(&self.tokens_path(), &text);
         }
+        *self
+            .loaded_issuer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 }
 
@@ -588,29 +672,71 @@ pub async fn discover_metadata(
     let mut discovered: Option<Map<String, Value>> = None;
     for base in bases {
         let trimmed = base.trim_end_matches('/');
-        for suffix in [
-            "/.well-known/oauth-authorization-server",
-            "/.well-known/openid-configuration",
-        ] {
-            let candidate = format!("{trimmed}{suffix}");
-            if let Ok(response) = client
+        let parsed = reqwest::Url::parse(trimmed).ok();
+        let origin_only = parsed.as_ref().map(|url| {
+            let host = url.host_str().unwrap_or_default();
+            let mut origin = format!("{}://{host}", url.scheme());
+            if let Some(port) = url.port() {
+                origin.push_str(&format!(":{port}"));
+            }
+            origin
+        });
+        let path = parsed
+            .as_ref()
+            .map(|url| url.path().trim_matches('/').to_owned())
+            .unwrap_or_default();
+        let mut candidates: Vec<String> = Vec::new();
+        if let Some(origin_only) = &origin_only {
+            if path.is_empty() {
+                candidates.push(format!(
+                    "{origin_only}/.well-known/oauth-authorization-server"
+                ));
+                candidates.push(format!("{origin_only}/.well-known/openid-configuration"));
+            } else {
+                // RFC 8414 §3.1 path insertion: origin well-known + advertised path.
+                candidates.push(format!(
+                    "{origin_only}/.well-known/oauth-authorization-server/{path}"
+                ));
+                candidates.push(format!("{trimmed}/.well-known/openid-configuration"));
+            }
+        }
+        candidates.push(format!("{trimmed}/.well-known/oauth-authorization-server"));
+        candidates.push(format!("{trimmed}/.well-known/openid-configuration"));
+        candidates.dedup();
+        for candidate in candidates {
+            let Ok(response) = client
                 .get(&candidate)
                 .header("User-Agent", &ua)
                 .header("Accept", "application/json")
                 .timeout(timeout)
                 .send()
                 .await
-                && response.status().is_success()
-                && let Ok(value) = response.json::<Value>().await
-                && let Some(map) = value.as_object()
-                && map
-                    .get("token_endpoint")
-                    .and_then(Value::as_str)
-                    .is_some_and(|endpoint| !endpoint.is_empty())
-            {
-                discovered = Some(map.clone());
-                break;
+            else {
+                continue;
+            };
+            if !response.status().is_success() {
+                continue;
             }
+            let response_url = response.url().to_string();
+            let Ok(value) = response.json::<Value>().await else {
+                continue;
+            };
+            let Some(map) = value.as_object() else {
+                continue;
+            };
+            if !map
+                .get("token_endpoint")
+                .and_then(Value::as_str)
+                .is_some_and(|endpoint| !endpoint.is_empty())
+            {
+                continue;
+            }
+            let issuer = map.get("issuer").and_then(Value::as_str).unwrap_or("");
+            if !metadata_issuer_allowed(issuer, &base, &response_url) {
+                continue;
+            }
+            discovered = Some(map.clone());
+            break;
         }
         if discovered.is_some() {
             break;
@@ -705,6 +831,69 @@ async fn resolve_login_metadata(
         return Err(format!("could not persist OAuth metadata: {error}"));
     }
     Ok(meta)
+}
+
+/// Percent-decode the two braces Entra's URL serialization encodes (`{` / `}` -> `%7B` / `%7D`).
+fn decode_issuer(text: &str) -> String {
+    text.replace("%7B", "{")
+        .replace("%7b", "{")
+        .replace("%7D", "}")
+        .replace("%7d", "}")
+}
+
+fn entra_issuer_template_matches(issuer: &str, advertised: &str) -> bool {
+    let advertised = advertised.trim_end_matches('/');
+    if !matches!(
+        advertised,
+        "https://login.microsoftonline.com/common/v2.0"
+            | "https://login.microsoftonline.com/organizations/v2.0"
+    ) {
+        return false;
+    }
+    decode_issuer(issuer).trim_end_matches('/')
+        == "https://login.microsoftonline.com/{tenantid}/v2.0"
+}
+
+/// Whether an authorization-server metadata document's `issuer` is acceptable for the advertised
+/// authorization-server identifier (RFC 8414 §3.3 exact match plus upstream's narrow quirks:
+/// root trailing-slash tolerance, origin-issued path-scoped documents served from the RFC 8414
+/// derived well-known URL, and Entra's `{tenantid}` template for its two multi-tenant front doors).
+pub fn metadata_issuer_allowed(issuer: &str, advertised: &str, response_url: &str) -> bool {
+    let issuer = issuer.trim();
+    if issuer.is_empty() {
+        return true;
+    }
+    if issuer == advertised {
+        return true;
+    }
+    let Ok(parsed) = reqwest::Url::parse(advertised) else {
+        return false;
+    };
+    let path = parsed.path().trim_matches('/');
+    if path.is_empty() {
+        // Root issuers differing only by a trailing slash name the same server (Otter.ai).
+        if issuer.trim_end_matches('/') == advertised.trim_end_matches('/') {
+            return true;
+        }
+    } else if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || path.contains("..")
+    {
+        return false;
+    } else {
+        let host = parsed.host_str().unwrap_or_default();
+        let mut origin = format!("{}://{host}", parsed.scheme());
+        if let Some(port) = parsed.port() {
+            origin.push_str(&format!(":{port}"));
+        }
+        let derived = format!("{origin}/.well-known/oauth-authorization-server/{path}");
+        if response_url == derived && issuer.trim_end_matches('/') == origin {
+            return true;
+        }
+    }
+    entra_issuer_template_matches(issuer, advertised)
 }
 
 fn validate_endpoint(url: &str) -> Result<String, String> {
@@ -897,6 +1086,7 @@ fn parse_oauth_token(
             .or_else(|| current.and_then(|token| token.scope.clone()))
             .or_else(|| default_scope.map(str::to_owned)),
         expires_at: None,
+        hermes_issuer: None,
     })
 }
 
@@ -931,6 +1121,64 @@ async fn resolve_refresh_metadata(
     Ok(fetched)
 }
 
+/// Rescue the refresh token that granted a stored token to one issuer.
+fn issuers_match(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    if left.trim_end_matches('/') != right.trim_end_matches('/') {
+        return false;
+    }
+    // Only root issuers differing by a trailing slash are equivalent; path-scoped issuers must
+    // match exactly (RFC 8414 §3.3 + upstream issuer-binding rule).
+    let path = |url: &str| {
+        reqwest::Url::parse(url)
+            .ok()
+            .map(|parsed| parsed.path().trim_matches('/').to_owned())
+            .unwrap_or_default()
+    };
+    path(left).is_empty() && path(right).is_empty()
+}
+
+/// Whether a redirect `iss` names the discovered issuer in a tolerated other shape:
+/// - path-scoped Monday issuer whose redirect carries its bare origin;
+/// - concrete Entra tenant endpoint for the `{tenantid}` template;
+/// otherwise exact (root trailing-slash tolerant only).
+fn redirect_iss_matches(expected: &str, actual: &str) -> bool {
+    if issuers_match(expected.trim(), actual.trim()) {
+        return true;
+    }
+    let expected = expected.trim();
+    let actual = actual.trim();
+    if let Ok(parsed) = reqwest::Url::parse(expected) {
+        let host = parsed.host_str().unwrap_or_default();
+        let mut origin = format!("{}://{host}", parsed.scheme());
+        if let Some(port) = parsed.port() {
+            origin.push_str(&format!(":{port}"));
+        }
+        if ORIGIN_ISS_ISSUERS.contains(&expected.trim_end_matches('/'))
+            && actual.trim_end_matches('/') == origin
+        {
+            return true;
+        }
+    }
+    if decode_issuer(expected).trim_end_matches('/')
+        == "https://login.microsoftonline.com/{tenantid}/v2.0"
+    {
+        let decoded = decode_issuer(actual);
+        let trimmed = decoded.trim_end_matches('/');
+        if let Some(rest) = trimmed.strip_prefix("https://login.microsoftonline.com/")
+            && let Some(tenant) = rest.strip_suffix("/v2.0")
+            && !tenant.is_empty()
+            && !tenant.contains('/')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn refresh_tokens(
     storage: &TokenStorage,
     server_url: &str,
@@ -951,6 +1199,28 @@ async fn refresh_tokens(
         ));
     };
     let meta = resolve_refresh_metadata(storage, server_url, oauth, client, timeout).await?;
+    let meta_issuer = metadata_str(&meta, "issuer");
+    if let Some(issuer) = meta_issuer.as_deref() {
+        let stored = current
+            .hermes_issuer
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if let Some(stored) = stored {
+            if !issuers_match(stored, issuer) {
+                // Never send a refresh token minted by a different authorization server.
+                storage.strip_refresh_token();
+                return Err(format!(
+                    "OAuth authorization server issuer changed for '{}'; dropped the stored refresh token rather than sending it to a different issuer. Run `hermes mcp login {}`",
+                    storage.server_name(),
+                    storage.server_name()
+                ));
+            }
+        } else if let Err(error) = storage.stamp_issuer(issuer) {
+            let _ = error;
+        }
+        storage.bind_issuer(Some(issuer));
+    }
     let endpoint = meta
         .get("token_endpoint")
         .and_then(Value::as_str)
@@ -1054,6 +1324,162 @@ pub struct AuthorizationPrompt {
 pub type AuthorizationPromptFn =
     Arc<dyn Fn(&AuthorizationPrompt) -> Result<(), String> + Send + Sync>;
 
+/// Injectable paste-the-redirect-URL fallback for headless/remote sessions. Returns `Ok(None)`
+/// when no input is available (caller keeps waiting on the loopback listener) or `Ok(Some(raw))`
+/// with a full redirect URL or `code=...&state=...` query body.
+pub type PasteCallbackFn = Arc<
+    dyn Fn(
+            &AuthorizationPrompt,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// True when the URL is usable as a CIMD `client_id`: HTTPS with a non-root path, no userinfo,
+/// fragment or dot segments (draft-ietf-oauth-client-id-metadata-document §3).
+pub fn is_valid_cimd_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    let path = parsed.path().trim_matches('/');
+    if path.is_empty() {
+        return false;
+    }
+    // Check the raw path too: URL parsing normalizes dot segments away before `path()`.
+    let raw_path = url
+        .trim()
+        .split_once("://")
+        .and_then(|(_, rest)| rest.find('/').map(|index| &rest[index..]))
+        .unwrap_or("")
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("");
+    if raw_path
+        .split('/')
+        .any(|segment| segment == "." || segment == "..")
+    {
+        return false;
+    }
+    !path
+        .split('/')
+        .any(|segment| segment == "." || segment == "..")
+}
+
+/// Whether a config is eligible to present a CIMD document (before checking server support):
+/// no pinned client identity/secret/name, loopback redirect host, no pinned redirect, no cached
+/// registration, not disabled/rejected, and the document URL is valid.
+pub fn cimd_eligible(
+    oauth: &OAuthConfig,
+    storage: &TokenStorage,
+    cached_client: Option<&Value>,
+) -> bool {
+    if oauth.cimd == Some(false) {
+        return false;
+    }
+    let url = oauth
+        .client_metadata_url
+        .as_deref()
+        .unwrap_or(CIMD_CLIENT_METADATA_URL);
+    if !is_valid_cimd_url(url) {
+        return false;
+    }
+    if oauth.client_id.is_some()
+        || oauth.client_secret.is_some()
+        || oauth.client_name.is_some()
+        || oauth.redirect_uri.is_some()
+        || oauth.redirect_port.is_some()
+    {
+        return false;
+    }
+    let host = oauth
+        .redirect_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_REDIRECT_HOST);
+    if !CIMD_REDIRECT_HOSTS.contains(&host) {
+        return false;
+    }
+    if cached_client.is_some() || storage.cimd_rejected() {
+        return false;
+    }
+    let metadata = storage.load_metadata();
+    if let Some(metadata) = metadata
+        && metadata
+            .get("client_id_metadata_document_supported")
+            .and_then(Value::as_bool)
+            != Some(true)
+    {
+        return false;
+    }
+    true
+}
+
+fn figma_remote_mcp(server_name: &str, server_url: &str) -> bool {
+    let url = server_url.trim().to_ascii_lowercase();
+    if let Ok(parsed) = reqwest::Url::parse(&url) {
+        let host = parsed.host_str().unwrap_or_default();
+        if host == "mcp.figma.com" || (host == "figma.com" && parsed.path().contains("/mcp")) {
+            return true;
+        }
+        if server_name.to_ascii_lowercase().contains("figma") && host.contains("figma") {
+            return true;
+        }
+        return false;
+    }
+    server_name.to_ascii_lowercase().contains("figma")
+}
+
+/// Provider-specific OAuth defaults (Figma DCR allowlist / scope). Explicit config wins.
+pub fn apply_oauth_provider_defaults(
+    oauth: &OAuthConfig,
+    server_name: &str,
+    server_url: &str,
+) -> OAuthConfig {
+    let mut effective = oauth.clone();
+    if figma_remote_mcp(server_name, server_url) {
+        if effective.client_name.is_none() {
+            effective.client_name = Some(FIGMA_DCR_CLIENT_NAME.to_owned());
+        }
+        if effective.scope.is_none() {
+            effective.scope = Some(FIGMA_DEFAULT_SCOPE.to_owned());
+        }
+    }
+    effective
+}
+
+/// Parse one pasted redirect (full URL, `?query`, or bare `code=...&state=...`) into callback
+/// fields. Unparseable junk fails cleanly without echoing the input (it may carry a code).
+pub fn parse_pasted_redirect(input: &str) -> Result<CallbackResult, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("Pasted OAuth redirect was empty".to_owned());
+    }
+    let query = if let Ok(url) = reqwest::Url::parse(trimmed) {
+        url.query().unwrap_or("").to_owned()
+    } else {
+        trimmed
+            .strip_prefix('?')
+            .unwrap_or(trimmed)
+            .split_once('#')
+            .map(|(head, _)| head)
+            .unwrap_or_else(|| trimmed.strip_prefix('?').unwrap_or(trimmed))
+            .to_owned()
+    };
+    let parsed = parse_redirect_query(&query);
+    if parsed.code.is_none() && parsed.error.is_none() {
+        return Err("Could not parse pasted input as an OAuth redirect — ignoring.".to_owned());
+    }
+    Ok(parsed)
+}
+
 /// Device-flow user-code prompt payload.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DevicePrompt {
@@ -1121,6 +1547,7 @@ async fn ensure_client_registration(
     response_types: &[&str],
     http: &reqwest::Client,
     timeout: Duration,
+    force_secret_post: bool,
 ) -> Result<Value, String> {
     let preregistered = oauth.client_id.as_deref().filter(|value| !value.is_empty());
     if let Some(client_id) = preregistered {
@@ -1215,7 +1642,7 @@ async fn ensure_client_registration(
         "redirect_uris": redirect_uris,
         "grant_types": grant_types,
         "response_types": response_types,
-        "token_endpoint_auth_method": if oauth.client_secret.is_some() { "client_secret_post" } else { "none" },
+        "token_endpoint_auth_method": if oauth.client_secret.is_some() || force_secret_post { "client_secret_post" } else { "none" },
         "application_type": "native",
     });
     if let Some(scope) = oauth.scope.as_deref().filter(|value| !value.is_empty()) {
@@ -1266,17 +1693,35 @@ async fn ensure_client_registration(
     {
         return Err("OAuth client registration response had no client_id".to_owned());
     }
+    let mut value = value;
+    if let Some(object) = value.as_object_mut() {
+        if let Some(issuer) = metadata_str(meta, "issuer") {
+            object.insert("issuer".to_owned(), json!(issuer));
+        }
+        if force_secret_post
+            && !object
+                .get("token_endpoint_auth_method")
+                .and_then(Value::as_str)
+                .is_some_and(|method| !method.is_empty())
+        {
+            object.insert(
+                "token_endpoint_auth_method".to_owned(),
+                json!("client_secret_post"),
+            );
+        }
+    }
     storage
         .save_client_info(&value)
         .map_err(|error| format!("could not persist OAuth client info: {error}"))?;
     Ok(value)
 }
 
-struct CallbackResult {
-    code: Option<String>,
-    error: Option<String>,
-    state: Option<String>,
-    iss: Option<String>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallbackResult {
+    pub code: Option<String>,
+    pub error: Option<String>,
+    pub state: Option<String>,
+    pub iss: Option<String>,
 }
 
 fn parse_redirect_query(query: &str) -> CallbackResult {
@@ -1315,10 +1760,47 @@ async fn write_http_response(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.flush().await;
 }
 
+fn validate_callback_fields(
+    parsed: &CallbackResult,
+    expected_state: &str,
+    expected_issuer: Option<&str>,
+    require_iss: bool,
+) -> Result<(), String> {
+    let Some(state) = parsed.state.as_deref() else {
+        return Err("OAuth callback did not include state".to_owned());
+    };
+    if !bool::from(state.as_bytes().ct_eq(expected_state.as_bytes())) {
+        return Err("OAuth callback state mismatch".to_owned());
+    }
+    if let Some(expected) = expected_issuer.filter(|value| !value.trim().is_empty()) {
+        match parsed
+            .iss
+            .as_deref()
+            .map(str::trim)
+            .filter(|iss| !iss.is_empty())
+        {
+            Some(iss) => {
+                if !redirect_iss_matches(expected, iss) {
+                    return Err("OAuth callback issuer mismatch".to_owned());
+                }
+            }
+            None => {
+                // RFC 9207: when metadata advertises `iss` support, missing `iss` is rejected
+                // except for the documented Figma omission.
+                if require_iss && !ISS_OMITTING_ISSUERS.contains(&expected.trim_end_matches('/')) {
+                    return Err("OAuth callback did not include issuer (iss)".to_owned());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn wait_for_callback(
     listener: TcpListener,
     expected_state: &str,
     expected_issuer: Option<&str>,
+    require_iss: bool,
     timeout: Duration,
 ) -> Result<CallbackResult, String> {
     let deadline = Instant::now() + timeout;
@@ -1370,34 +1852,16 @@ async fn wait_for_callback(
             write_http_response(&mut stream, "404 Not Found", "<h2>Not Found</h2>").await;
             continue;
         }
-        let Some(state) = parsed.state.as_deref() else {
-            write_http_response(
-                &mut stream,
-                "400 Bad Request",
-                "<h2>Authorization Failed</h2><p>Missing OAuth state.</p>",
-            )
-            .await;
-            return Err("OAuth callback did not include state".to_owned());
-        };
-        if !bool::from(state.as_bytes().ct_eq(expected_state.as_bytes())) {
-            write_http_response(
-                &mut stream,
-                "400 Bad Request",
-                "<h2>Authorization Failed</h2><p>OAuth state mismatch.</p>",
-            )
-            .await;
-            return Err("OAuth callback state mismatch".to_owned());
-        }
-        if let (Some(expected), Some(iss)) = (expected_issuer, parsed.iss.as_deref())
-            && expected.trim_end_matches('/') != iss.trim_end_matches('/')
+        if let Err(error) =
+            validate_callback_fields(&parsed, expected_state, expected_issuer, require_iss)
         {
-            write_http_response(
-                &mut stream,
-                "400 Bad Request",
-                "<h2>Authorization Failed</h2><p>Issuer mismatch.</p>",
-            )
-            .await;
-            return Err("OAuth callback issuer mismatch".to_owned());
+            let body = if error.contains("state") {
+                "<h2>Authorization Failed</h2><p>OAuth state mismatch.</p>"
+            } else {
+                "<h2>Authorization Failed</h2><p>Issuer mismatch.</p>"
+            };
+            write_http_response(&mut stream, "400 Bad Request", body).await;
+            return Err(error);
         }
         if parsed.error.is_some() {
             write_http_response(
@@ -1418,6 +1882,51 @@ async fn wait_for_callback(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_callback_or_paste(
+    listener: TcpListener,
+    expected_state: &str,
+    expected_issuer: Option<&str>,
+    require_iss: bool,
+    timeout: Duration,
+    prompt: &AuthorizationPrompt,
+    paste: Option<PasteCallbackFn>,
+) -> Result<CallbackResult, String> {
+    let listener_future = wait_for_callback(
+        listener,
+        expected_state,
+        expected_issuer,
+        require_iss,
+        timeout,
+    );
+    tokio::pin!(listener_future);
+    if let Some(paste_fn) = paste {
+        let paste_future = async {
+            match (paste_fn)(prompt).await {
+                Ok(Some(input)) => {
+                    let parsed = parse_pasted_redirect(&input)?;
+                    validate_callback_fields(
+                        &parsed,
+                        expected_state,
+                        expected_issuer,
+                        require_iss,
+                    )?;
+                    Ok(parsed)
+                }
+                Ok(None) => std::future::pending::<Result<CallbackResult, String>>().await,
+                Err(error) => Err(error),
+            }
+        };
+        tokio::pin!(paste_future);
+        tokio::select! {
+            result = &mut listener_future => result,
+            result = &mut paste_future => result,
+        }
+    } else {
+        listener_future.await
+    }
+}
+
 fn resolve_redirect_uri(oauth: &OAuthConfig, port: u16, cached: &Option<String>) -> String {
     if let Some(uri) = oauth.redirect_uri.clone().filter(|value| !value.is_empty()) {
         return uri;
@@ -1433,6 +1942,100 @@ fn resolve_redirect_uri(oauth: &OAuthConfig, port: u16, cached: &Option<String>)
     format!("http://{host}:{port}/callback")
 }
 
+fn percent_decode_component(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' if index + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or("");
+                if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                    out.push(byte);
+                    index += 3;
+                    continue;
+                }
+                out.push(bytes[index]);
+                index += 1;
+            }
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_segment_key(segment: &str) -> String {
+    let key = segment
+        .split_once('=')
+        .map(|(key, _)| key)
+        .unwrap_or(segment);
+    percent_decode_component(key)
+}
+
+fn query_segment_value(segment: &str) -> String {
+    let value = segment
+        .split_once('=')
+        .map(|(_, value)| value)
+        .unwrap_or("");
+    percent_decode_component(value)
+}
+
+/// Join generated OAuth parameters onto a discovered authorization endpoint without clobbering
+/// vendor query parameters or raw encoding: single-value generated fields replace existing fields
+/// of the same name, distinct `resource` values are kept (an identical one is deduplicated), and
+/// the endpoint fragment is preserved.
+fn build_authorization_url(
+    endpoint: &str,
+    generated: &[(String, String)],
+) -> Result<String, String> {
+    reqwest::Url::parse(endpoint.trim())
+        .map_err(|error| format!("invalid OAuth authorization endpoint: {error}"))?;
+    let (before_fragment, fragment) = match endpoint.split_once('#') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (endpoint, None),
+    };
+    let (base, existing_query) = match before_fragment.split_once('?') {
+        Some((base, query)) => (base, query),
+        None => (before_fragment, ""),
+    };
+    let mut segments: Vec<String> = existing_query
+        .split('&')
+        .filter(|segment| !segment.is_empty())
+        .map(str::to_owned)
+        .collect();
+    for (key, value) in generated {
+        let encoded = format!("{}={}", percent_encode(key), percent_encode(value));
+        if key == "resource" {
+            let duplicate = segments.iter().any(|segment| {
+                query_segment_key(segment) == "resource" && query_segment_value(segment) == *value
+            });
+            if !duplicate {
+                segments.push(encoded);
+            }
+        } else {
+            segments.retain(|segment| query_segment_key(segment) != *key);
+            segments.push(encoded);
+        }
+    }
+    let mut url = base.to_owned();
+    if !segments.is_empty() {
+        url.push('?');
+        url.push_str(&segments.join("&"));
+    }
+    if let Some(fragment) = fragment {
+        url.push('#');
+        url.push_str(fragment);
+    }
+    Ok(url)
+}
+
 /// Interactive browser authorization-code + PKCE login over a loopback callback listener.
 ///
 /// `prompt` receives the fully-built authorization URL and redirect URI; tests inject a closure
@@ -1446,26 +2049,72 @@ pub async fn login_authorization_code(
     storage: &TokenStorage,
     prompt: Option<AuthorizationPromptFn>,
 ) -> Result<LoginOutcome, String> {
-    let http = build_http_client(oauth)?;
+    login_authorization_code_with_paste(server_name, server_url, oauth, storage, prompt, None).await
+}
+
+/// Browser login with an injectable paste-the-redirect-URL fallback racing the loopback listener
+/// (headless/remote sessions). Whichever terminal callback arrives first wins.
+pub async fn login_authorization_code_with_paste(
+    server_name: &str,
+    server_url: &str,
+    oauth: &OAuthConfig,
+    storage: &TokenStorage,
+    prompt: Option<AuthorizationPromptFn>,
+    paste: Option<PasteCallbackFn>,
+) -> Result<LoginOutcome, String> {
+    let effective = apply_oauth_provider_defaults(oauth, server_name, server_url);
+    let http = build_http_client(&effective)?;
     let meta =
-        resolve_login_metadata(&http, storage, server_url, oauth, LoginFlow::Browser).await?;
-    let timeout = request_timeout(oauth);
+        resolve_login_metadata(&http, storage, server_url, &effective, LoginFlow::Browser).await?;
+    let timeout = request_timeout(&effective);
     let snapshot = storage.snapshot();
     let outcome = login_browser_inner(
         server_name,
         server_url,
-        oauth,
+        &effective,
         storage,
         &http,
         &meta,
         timeout,
         prompt,
+        paste,
     )
     .await;
     if outcome.is_err() {
         storage.restore(&snapshot, false);
     }
     outcome
+}
+
+async fn bind_callback_listener(
+    oauth: &OAuthConfig,
+    cached_port: Option<u16>,
+    prefer_cimd_ports: bool,
+) -> Result<(TcpListener, u16), String> {
+    if prefer_cimd_ports {
+        for port in CIMD_PORTS {
+            if let Ok(listener) = TcpListener::bind((DEFAULT_REDIRECT_HOST, port)).await {
+                let actual = listener
+                    .local_addr()
+                    .map_err(|error| format!("could not read callback listener port: {error}"))?
+                    .port();
+                return Ok((listener, actual));
+            }
+        }
+    }
+    let bound_port = oauth.redirect_port.or(cached_port).unwrap_or_default();
+    let listener = TcpListener::bind((DEFAULT_REDIRECT_HOST, bound_port))
+        .await
+        .map_err(|error| {
+            format!(
+                "OAuth callback port {bound_port} is already in use ({error}); close any other in-progress login or set a free oauth.redirect_port"
+            )
+        })?;
+    let port = listener
+        .local_addr()
+        .map_err(|error| format!("could not read callback listener port: {error}"))?
+        .port();
+    Ok((listener, port))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1478,46 +2127,64 @@ async fn login_browser_inner(
     meta: &Map<String, Value>,
     timeout: Duration,
     prompt: Option<AuthorizationPromptFn>,
+    paste: Option<PasteCallbackFn>,
 ) -> Result<LoginOutcome, String> {
     let cached = storage.load_client_info();
     let cached_redirect = cached
         .as_ref()
         .map(cached_client_redirect)
         .unwrap_or((None, None));
-    let bound_port = oauth
-        .redirect_port
-        .unwrap_or_else(|| cached_redirect.1.unwrap_or_default());
-    let listener = TcpListener::bind((DEFAULT_REDIRECT_HOST, bound_port))
-        .await
-        .map_err(|error| {
-            format!(
-                "OAuth callback port {bound_port} is already in use ({error}); close any other in-progress login or set a free oauth.redirect_port"
-            )
-        })?;
-    let port = listener
-        .local_addr()
-        .map_err(|error| format!("could not read callback listener port: {error}"))?
-        .port();
+    let force_secret_post = figma_remote_mcp(server_name, server_url);
+    let server_supports_cimd = meta
+        .get("client_id_metadata_document_supported")
+        .and_then(Value::as_bool)
+        == Some(true);
+    let cimd_url = if cimd_eligible(oauth, storage, cached.as_ref()) && server_supports_cimd {
+        Some(
+            oauth
+                .client_metadata_url
+                .clone()
+                .unwrap_or_else(|| CIMD_CLIENT_METADATA_URL.to_owned()),
+        )
+    } else {
+        None
+    };
+    let (listener, port) =
+        bind_callback_listener(oauth, cached_redirect.1, cimd_url.is_some()).await?;
+    let used_cimd = cimd_url.is_some() && CIMD_PORTS.contains(&port);
+    let cimd_url = cimd_url.filter(|_| used_cimd);
     let cached_uri = if oauth.redirect_port.is_none() && oauth.redirect_uri.is_none() {
         cached_redirect.0
     } else {
         None
     };
     let redirect_uri = resolve_redirect_uri(oauth, port, &cached_uri);
-    let redirect_uris = vec![redirect_uri.clone()];
-    let client_info = ensure_client_registration(
-        storage,
-        oauth,
-        meta,
-        server_name,
-        Some(&redirect_uri),
-        &redirect_uris,
-        &["authorization_code", "refresh_token"],
-        &["code"],
-        http,
-        timeout,
-    )
-    .await?;
+    let client_info = if let Some(cimd_url) = cimd_url.as_deref() {
+        json!({
+            "client_id": cimd_url,
+            "redirect_uris": [redirect_uri.clone()],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+            "application_type": "native",
+        })
+    } else {
+        let redirect_uris = vec![redirect_uri.clone()];
+        ensure_client_registration(
+            storage,
+            oauth,
+            meta,
+            server_name,
+            Some(&redirect_uri),
+            &redirect_uris,
+            &["authorization_code", "refresh_token"],
+            &["code"],
+            http,
+            timeout,
+            force_secret_post,
+        )
+        .await?
+    };
     let client_id = client_info
         .get("client_id")
         .and_then(Value::as_str)
@@ -1529,24 +2196,40 @@ async fn login_browser_inner(
     let verifier = random_token();
     let challenge = pkce_s256(&verifier);
     let state = random_token();
-    let mut url = reqwest::Url::parse(&auth_endpoint)
-        .map_err(|error| format!("invalid OAuth authorization endpoint: {error}"))?;
-    {
-        let mut query = url.query_pairs_mut();
-        query.append_pair("response_type", "code");
-        query.append_pair("client_id", &client_id);
-        query.append_pair("redirect_uri", &redirect_uri);
-        query.append_pair("state", &state);
-        query.append_pair("code_challenge", &challenge);
-        query.append_pair("code_challenge_method", "S256");
-        if let Some(scope) = oauth.scope.as_deref().filter(|value| !value.is_empty()) {
-            query.append_pair("scope", scope);
+    let mut generated = vec![
+        ("response_type".to_owned(), "code".to_owned()),
+        ("client_id".to_owned(), client_id.clone()),
+        ("redirect_uri".to_owned(), redirect_uri.clone()),
+        ("state".to_owned(), state.clone()),
+        ("code_challenge".to_owned(), challenge),
+        ("code_challenge_method".to_owned(), "S256".to_owned()),
+    ];
+    if let Some(scope) = oauth.scope.as_deref().filter(|value| !value.is_empty()) {
+        generated.push(("scope".to_owned(), scope.to_owned()));
+    }
+    if !server_url.trim().is_empty() {
+        generated.push(("resource".to_owned(), server_url.to_owned()));
+    }
+    // Google issues refresh tokens only for authorization requests carrying these parameters
+    // (`offline_access` MCP discovery does not advertise them); never overwrite existing values.
+    let expected_issuer = metadata_str(meta, "issuer");
+    let google_issuer = expected_issuer
+        .as_deref()
+        .and_then(|issuer| reqwest::Url::parse(issuer).ok())
+        .is_some_and(|url| url.host_str() == Some("accounts.google.com"));
+    if google_issuer {
+        let existing: Vec<String> = auth_endpoint
+            .split_once('?')
+            .map(|(_, query)| query.split('&').map(query_segment_key).collect::<Vec<_>>())
+            .unwrap_or_default();
+        if !existing.iter().any(|key| key == "access_type") {
+            generated.push(("access_type".to_owned(), "offline".to_owned()));
         }
-        if !server_url.trim().is_empty() {
-            query.append_pair("resource", server_url);
+        if !existing.iter().any(|key| key == "prompt") {
+            generated.push(("prompt".to_owned(), "consent".to_owned()));
         }
     }
-    let authorization_url = url.to_string();
+    let authorization_url = build_authorization_url(&auth_endpoint, &generated)?;
     let prompt_payload = AuthorizationPrompt {
         authorization_url: authorization_url.clone(),
         redirect_uri: redirect_uri.clone(),
@@ -1557,18 +2240,35 @@ async fn login_browser_inner(
         handler(&prompt_payload)?;
     } else {
         eprintln!(
-            "\n  MCP OAuth: authorization required.\n  Open this URL in your browser:\n\n    {}\n",
+            "\n  MCP OAuth: authorization required.\n  Open this URL in your browser:\n\n    {}\n  Or paste the redirect URL here (or the code=...&state=... portion):\n",
             redact_url(&authorization_url)
         );
     }
-    let expected_issuer = metadata_str(meta, "issuer");
-    let callback = wait_for_callback(
+    let require_iss = meta
+        .get("authorization_response_iss_parameter_supported")
+        .and_then(Value::as_bool)
+        == Some(true);
+    let callback = wait_for_callback_or_paste(
         listener,
         &state,
         expected_issuer.as_deref(),
+        require_iss,
         callback_timeout(oauth),
+        &prompt_payload,
+        paste,
     )
-    .await?;
+    .await
+    .map_err(|error| {
+        if let Some(cimd) = cimd_url.as_deref()
+            && error.contains("timed out")
+        {
+            format!(
+                "{error} The authorization server may have rejected Hermes' Client ID Metadata Document ({cimd}); set `cimd: false` under oauth to fall back to dynamic client registration."
+            )
+        } else {
+            error
+        }
+    })?;
     if let Some(error) = callback.error.as_deref() {
         return Err(format!(
             "OAuth authorization failed: {}",
@@ -1611,6 +2311,18 @@ async fn login_browser_inner(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_ascii_lowercase();
+        let rejected_cimd = matches!(status, 400 | 401)
+            && code_err == "invalid_client"
+            && cimd_url.as_deref().is_some_and(|url| url == client_id);
+        if rejected_cimd {
+            storage.mark_cimd_rejected();
+            storage.poison_client_registration();
+            let cimd = cimd_url.as_deref().unwrap_or(CIMD_CLIENT_METADATA_URL);
+            return Err(format!(
+                "The authorization server rejected Hermes' Client ID Metadata Document ({cimd}); set `cimd: false` under oauth to fall back to dynamic client registration. ({})",
+                token_response_error(status, &value, &text)
+            ));
+        }
         if matches!(status, 400 | 401) && code_err == "invalid_client" && oauth.client_id.is_none()
         {
             storage.poison_client_registration();
@@ -1620,7 +2332,9 @@ async fn login_browser_inner(
     if !value.is_object() {
         return Err("OAuth token exchange returned invalid JSON".to_owned());
     }
-    let token = parse_oauth_token(&value, None, oauth.scope.as_deref())?;
+    storage.bind_issuer(expected_issuer.as_deref());
+    let mut token = parse_oauth_token(&value, None, oauth.scope.as_deref())?;
+    token.hermes_issuer = expected_issuer.clone();
     storage
         .save_tokens(&token)
         .map_err(|error| format!("could not persist OAuth tokens: {error}"))?;
@@ -1651,14 +2365,16 @@ pub async fn login_device(
     storage: &TokenStorage,
     prompt: Option<DevicePromptFn>,
 ) -> Result<LoginOutcome, String> {
-    let http = build_http_client(oauth)?;
-    let meta = resolve_login_metadata(&http, storage, server_url, oauth, LoginFlow::Device).await?;
-    let timeout = request_timeout(oauth);
+    let effective = apply_oauth_provider_defaults(oauth, server_name, server_url);
+    let http = build_http_client(&effective)?;
+    let meta =
+        resolve_login_metadata(&http, storage, server_url, &effective, LoginFlow::Device).await?;
+    let timeout = request_timeout(&effective);
     let snapshot = storage.snapshot();
     let outcome = login_device_inner(
         server_name,
         server_url,
-        oauth,
+        &effective,
         storage,
         &http,
         &meta,
@@ -1698,6 +2414,7 @@ async fn login_device_inner(
         &[],
         http,
         timeout,
+        figma_remote_mcp(server_name, server_url),
     )
     .await?;
     let client_id = client_info
@@ -1898,8 +2615,11 @@ async fn finish_device_flow(
             if !value.is_object() {
                 return Err("Device token response is not a JSON object".to_owned());
             }
-            let token = parse_oauth_token(&value, None, oauth.scope.as_deref())
+            let mut token = parse_oauth_token(&value, None, oauth.scope.as_deref())
                 .map_err(|_| "Device token response has no access_token".to_owned())?;
+            let expected_issuer = metadata_str(meta, "issuer");
+            storage.bind_issuer(expected_issuer.as_deref());
+            token.hermes_issuer = expected_issuer;
             storage
                 .save_client_info(client_info)
                 .map_err(|error| format!("could not persist OAuth client info: {error}"))?;
@@ -2003,5 +2723,182 @@ mod tests {
         assert!(!shown.contains("SECRET"), "{shown}");
         assert!(!shown.contains("pass"), "{shown}");
         assert!(shown.contains("region=eu"), "{shown}");
+    }
+
+    #[test]
+    fn metadata_issuer_acceptance_quirks_are_narrow() {
+        let as_origin = "https://as.example";
+        let advertised = "https://as.example/mcp-issuer";
+        let derived = "/.well-known/oauth-authorization-server/mcp-issuer";
+        assert!(metadata_issuer_allowed(
+            as_origin,
+            advertised,
+            &format!("{as_origin}{derived}")
+        ));
+        // Root trailing slash tolerance (Otter.ai) works only at root.
+        assert!(metadata_issuer_allowed(
+            "https://otter.ai/",
+            "https://otter.ai",
+            "https://otter.ai/.well-known/oauth-authorization-server"
+        ));
+        assert!(metadata_issuer_allowed(
+            "https://otter.ai",
+            "https://otter.ai/",
+            "https://otter.ai/.well-known/oauth-authorization-server"
+        ));
+        assert!(!metadata_issuer_allowed(
+            "https://as.example/mcp-issuer",
+            "https://as.example/mcp-issuer/",
+            "https://as.example/mcp-issuer/.well-known/oauth-authorization-server"
+        ));
+        // Origin-issued metadata only from the exact derived RFC 8414 URL.
+        assert!(!metadata_issuer_allowed(
+            as_origin,
+            advertised,
+            &format!("{advertised}{derived}")
+        ));
+        assert!(!metadata_issuer_allowed(
+            "https://other.example",
+            advertised,
+            &format!("{as_origin}{derived}")
+        ));
+        // Entra multi-tenant template, raw and percent-encoded.
+        let entra = "https://login.microsoftonline.com";
+        for advertised in [
+            format!("{entra}/common/v2.0"),
+            format!("{entra}/organizations/v2.0"),
+        ] {
+            for issuer in [
+                format!("{entra}/{{tenantid}}/v2.0"),
+                format!("{entra}/%7Btenantid%7D/v2.0"),
+            ] {
+                assert!(metadata_issuer_allowed(&issuer, &advertised, "https://x/"));
+            }
+        }
+        assert!(!metadata_issuer_allowed(
+            &format!("{entra}/{{tenantid}}/v2.0"),
+            &format!("{entra}/9188f0b0-1e3a-4d8b-a2b0-3f2f55f2f6da/v2.0"),
+            "https://x/"
+        ));
+        assert!(!metadata_issuer_allowed(
+            "https://evil.example/{tenantid}/v2.0",
+            &format!("{entra}/common/v2.0"),
+            "https://x/"
+        ));
+    }
+
+    #[test]
+    fn redirect_issuer_quirks_and_figma_missing_iss() {
+        assert!(redirect_iss_matches(
+            "https://auth.monday.com/mcp",
+            "https://auth.monday.com"
+        ));
+        assert!(!redirect_iss_matches(
+            "https://auth.monday.com/mcp",
+            "https://auth.monday.com/other"
+        ));
+        assert!(redirect_iss_matches(
+            "https://login.microsoftonline.com/{tenantid}/v2.0",
+            "https://login.microsoftonline.com/9188f0b0-1e3a-4d8b-a2b0-3f2f55f2f6da/v2.0"
+        ));
+        assert!(!redirect_iss_matches(
+            "https://api.figma.com",
+            "https://evil.example"
+        ));
+        let callback = CallbackResult {
+            code: Some("c".to_owned()),
+            error: None,
+            state: Some("st".to_owned()),
+            iss: None,
+        };
+        assert!(
+            validate_callback_fields(&callback, "st", Some("https://api.figma.com"), true).is_ok()
+        );
+        assert!(
+            validate_callback_fields(&callback, "st", Some("https://auth.example.com"), true)
+                .is_err()
+        );
+        // When the server does not advertise RFC 9207 support, a missing iss stays valid.
+        assert!(
+            validate_callback_fields(&callback, "st", Some("https://auth.example.com"), false)
+                .is_ok()
+        );
+        let wrong_iss = CallbackResult {
+            iss: Some("https://evil.example".to_owned()),
+            ..callback.clone()
+        };
+        assert!(
+            validate_callback_fields(&wrong_iss, "st", Some("https://api.figma.com"), true)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn cimd_url_validation_and_eligibility() {
+        assert!(is_valid_cimd_url(CIMD_CLIENT_METADATA_URL));
+        for bad in [
+            "http://example.com/cimd.json",
+            "https://example.com/",
+            "https://example.com/cimd.json#frag",
+            "https://user:pw@example.com/cimd.json",
+            "https://example.com/./cimd.json",
+            "https://example.com/../cimd.json",
+        ] {
+            assert!(!is_valid_cimd_url(bad), "{bad}");
+        }
+        let home = tempfile::tempdir().unwrap();
+        let storage = TokenStorage::new("srv", Some(home.path()));
+        assert!(cimd_eligible(&OAuthConfig::default(), &storage, None));
+        let disabled = OAuthConfig {
+            cimd: Some(false),
+            ..Default::default()
+        };
+        assert!(!cimd_eligible(&disabled, &storage, None));
+        let pinned = OAuthConfig {
+            client_id: Some("preregistered".to_owned()),
+            ..Default::default()
+        };
+        assert!(!cimd_eligible(&pinned, &storage, None));
+        let redirect = OAuthConfig {
+            redirect_port: Some(49399),
+            ..Default::default()
+        };
+        assert!(!cimd_eligible(&redirect, &storage, None));
+        storage
+            .save_metadata(&json!({
+                "issuer": "https://as.example",
+                "token_endpoint": "https://as.example/token",
+                "client_id_metadata_document_supported": false
+            }))
+            .unwrap();
+        assert!(!cimd_eligible(&OAuthConfig::default(), &storage, None));
+        storage
+            .save_metadata(&json!({
+                "issuer": "https://as.example",
+                "token_endpoint": "https://as.example/token",
+                "client_id_metadata_document_supported": true
+            }))
+            .unwrap();
+        assert!(cimd_eligible(&OAuthConfig::default(), &storage, None));
+        storage.mark_cimd_rejected();
+        assert!(!cimd_eligible(&OAuthConfig::default(), &storage, None));
+    }
+
+    #[test]
+    fn pasted_redirect_parser_accepts_full_url_and_bare_query() {
+        let full = parse_pasted_redirect(
+            "http://127.0.0.1:1/callback?code=abc123&state=st&iss=https%3A%2F%2Fas.example",
+        )
+        .unwrap();
+        assert_eq!(full.code.as_deref(), Some("abc123"));
+        assert_eq!(full.state.as_deref(), Some("st"));
+        assert_eq!(full.iss.as_deref(), Some("https://as.example"));
+        let bare = parse_pasted_redirect("?code=xyz&state=s2").unwrap();
+        assert_eq!(bare.code.as_deref(), Some("xyz"));
+        assert_eq!(bare.state.as_deref(), Some("s2"));
+        let none = parse_pasted_redirect("code=xyz&state=s3").unwrap();
+        assert_eq!(none.code.as_deref(), Some("xyz"));
+        assert!(parse_pasted_redirect("https://example.test/callback").is_err());
+        assert!(parse_pasted_redirect("").is_err());
     }
 }

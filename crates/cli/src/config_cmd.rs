@@ -171,6 +171,14 @@ pub enum ConfigAction {
 }
 
 pub fn run(root: &Path, action: ConfigAction) -> Result<()> {
+    if matches!(
+        &action,
+        ConfigAction::Show | ConfigAction::Get { .. } | ConfigAction::Check
+    ) {
+        // Resolve configured external secret sources into the profile overlay before reading
+        // configuration; failures are reported by `doctor`/`secrets sync`, never fatal here.
+        hermes_config::secret_sources::hydrate_profile_secret_sources(root);
+    }
     match action {
         ConfigAction::Show => show(root),
         ConfigAction::Edit => edit(root),
@@ -4229,7 +4237,7 @@ fn migrate(root: &Path) -> Result<()> {
             .map(|(name, entry)| {
                 (
                     name.clone(),
-                    crate::mcp_security::validate_mcp_server_entry(name, entry),
+                    hermes_tools::mcp::security::validate_mcp_server_entry(name, entry),
                 )
             })
             .filter(|(_, issues)| !issues.is_empty())
