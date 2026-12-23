@@ -97,12 +97,50 @@ fn provider_authenticated(root: &Path, slug: &str) -> bool {
                 .is_some_and(|token| !token.trim().is_empty());
         }
     }
+    if slug == "anthropic"
+        && hermes_providers::oauth::anthropic::read_claude_code_credentials()
+            .is_some_and(|credentials| credentials.is_valid())
+    {
+        return true;
+    }
     false
 }
 
 fn default_base_url(root: &Path, slug: &str, config: &ModelConfig) -> Option<String> {
     if let Some(entry) = hermes_providers::custom::find(&config.custom_providers, slug) {
         return Some(entry.base_url.trim_end_matches('/').to_owned());
+    }
+    if let Some(canonical) = hermes_providers::custom::oauth_provider_id(slug) {
+        let env = match canonical {
+            "nous" => hermes_config::credentials::secret("NOUS_INFERENCE_BASE_URL"),
+            "openai-codex" => hermes_config::credentials::secret("HERMES_CODEX_BASE_URL"),
+            "xai-oauth" => hermes_config::credentials::secret("HERMES_XAI_BASE_URL")
+                .or_else(|| hermes_config::credentials::secret("XAI_BASE_URL")),
+            "minimax-oauth" => hermes_config::credentials::secret("HERMES_MINIMAX_BASE_URL"),
+            "qwen-oauth" => hermes_config::credentials::secret("HERMES_QWEN_BASE_URL"),
+            _ => None,
+        };
+        if let Some(url) = env.filter(|url| !url.trim().is_empty()) {
+            let url = url.trim().trim_end_matches('/').to_owned();
+            return Some(if canonical == "xai-oauth" {
+                hermes_providers::oauth::xai::validate_inference_base_url(
+                    &url,
+                    hermes_providers::oauth::xai::DEFAULT_BASE_URL,
+                )
+            } else {
+                url
+            });
+        }
+        if let Some(url) = hermes_providers::oauth::stored_base_url(root, canonical) {
+            return Some(if canonical == "xai-oauth" {
+                hermes_providers::oauth::xai::validate_inference_base_url(
+                    &url,
+                    hermes_providers::oauth::xai::DEFAULT_BASE_URL,
+                )
+            } else {
+                url
+            });
+        }
     }
     if let Some(profile) = hermes_providers::registry::route_profile(slug) {
         let candidate = profile
@@ -140,7 +178,6 @@ fn default_base_url(root: &Path, slug: &str, config: &ModelConfig) -> Option<Str
         "qwen-oauth" => hermes_providers::oauth::qwen::base_url(),
         _ => return None,
     };
-    let _ = root;
     Some(value.trim_end_matches('/').to_owned())
 }
 

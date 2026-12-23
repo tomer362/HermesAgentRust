@@ -33,13 +33,12 @@ pub fn read_document(profile_root: &Path) -> io::Result<Map<String, Value>> {
     }
 }
 
-/// Atomically replace `auth.json` with owner-only permissions.
-pub fn write_document(profile_root: &Path, document: &Map<String, Value>) -> io::Result<()> {
-    let path = auth_path(profile_root);
+/// Atomically write `value` as owner-only JSON to `path`, creating parent directories.
+pub fn write_private_json(path: &Path, value: &Value) -> io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer_pretty(&mut file, document)?;
+    serde_json::to_writer_pretty(&mut file, value)?;
     file.write_all(b"\n")?;
     file.as_file().sync_all()?;
     #[cfg(unix)]
@@ -47,8 +46,13 @@ pub fn write_document(profile_root: &Path, document: &Map<String, Value>) -> io:
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(file.path(), fs::Permissions::from_mode(0o600))?;
     }
-    file.persist(&path).map_err(|error| error.error)?;
+    file.persist(path).map_err(|error| error.error)?;
     Ok(())
+}
+
+/// Atomically replace `auth.json` with owner-only permissions.
+pub fn write_document(profile_root: &Path, document: &Map<String, Value>) -> io::Result<()> {
+    write_private_json(&auth_path(profile_root), &Value::Object(document.clone()))
 }
 
 /// `providers.<provider>` from the profile's auth store.

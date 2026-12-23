@@ -1401,7 +1401,7 @@ async fn prepare_gateway_turn(
         .context("read selected profile model settings")?;
     let mut compaction = crate::compaction::policy(&config);
     compaction.archive_root = Some(profile_root.to_path_buf());
-    let mut custom = providers::main_route(&config, None, None);
+    let mut custom = providers::main_route_for_profile(Some(profile_root), &config, None, None);
     let mut selected_model = config
         .model
         .clone()

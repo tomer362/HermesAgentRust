@@ -174,7 +174,8 @@ impl ProfileBackend {
                 provider: "fixture".to_owned(),
             };
         }
-        let custom = providers::main_route(config, None, None);
+        let custom =
+            providers::main_route_for_profile(Some(&self.profile_root), config, None, None);
         let provider = custom
             .as_ref()
             .map(|route| route.provider.clone())
@@ -437,7 +438,7 @@ impl ProfileBackend {
         if let Some(provider) = &explicit_provider {
             config.provider = Some(provider.clone());
         }
-        let custom = providers::main_route(&config, None, None);
+        let custom = providers::main_route_for_profile(Some(&root), &config, None, None);
         let builtin = if custom.is_none() {
             match explicit_provider.as_deref() {
                 Some(provider) => providers::builtin_route(provider)

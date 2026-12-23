@@ -22,6 +22,7 @@ pub const DEFAULT_NOUS_SCOPE: &str = "inference:invoke";
 pub mod anthropic;
 pub mod codex;
 pub mod minimax;
+pub mod nous;
 pub mod openrouter;
 pub mod pkce;
 pub mod qwen;
@@ -117,11 +118,13 @@ pub fn is_remote_session() -> bool {
         .any(|name| hermes_config::credentials::get(name).is_some_and(|value| !value.is_empty()))
 }
 
-/// Per-login knobs (`--timeout`, `--no-browser`).
-#[derive(Clone, Copy, Debug)]
+/// Per-login knobs (`--timeout`, `--no-browser`, `--client-id`, `--scope`).
+#[derive(Clone, Debug)]
 pub struct LoginOptions {
     pub timeout_seconds: f64,
     pub open_browser: bool,
+    pub client_id: Option<String>,
+    pub scope: Option<String>,
 }
 
 impl Default for LoginOptions {
@@ -129,6 +132,8 @@ impl Default for LoginOptions {
         Self {
             timeout_seconds: 15.0,
             open_browser: false,
+            client_id: None,
+            scope: None,
         }
     }
 }
@@ -457,6 +462,10 @@ fn iso_after(now: chrono::DateTime<chrono::Utc>, seconds: u64) -> String {
     (now + chrono::TimeDelta::seconds(seconds)).to_rfc3339()
 }
 
+fn expires_in(tokens: &Map<String, Value>) -> u64 {
+    field_seconds(&Value::Object(tokens.clone()), "expires_in")
+}
+
 /// A portal-supplied inference URL is used only when it is an absolute https URL.
 fn usable_inference_url(value: Option<&Value>) -> Option<String> {
     let text = value?.as_str()?.trim().trim_end_matches('/');
@@ -480,7 +489,7 @@ pub fn apply_tokens(credential: &mut Credential, tokens: &Map<String, Value>) {
     {
         credential.refresh_token = Some(refresh.to_owned());
     }
-    let expires_in = field_seconds(&Value::Object(tokens.clone()), "expires_in");
+    let expires_in = expires_in(tokens);
     credential.expires_at = Some(iso_after(now, expires_in));
     credential.last_refresh = Some(now.to_rfc3339());
     credential.agent_key = Some(access.clone());
@@ -492,6 +501,11 @@ pub fn apply_tokens(credential: &mut Credential, tokens: &Map<String, Value>) {
         if let Some(value) = tokens.get(key).filter(|value| !value.is_null()) {
             credential.extra.insert(key.to_owned(), value.clone());
         }
+    }
+    if let Some(horizon) = nous::refresh_horizon_iso(tokens, now) {
+        credential
+            .extra
+            .insert("refresh_expires_at".to_owned(), Value::String(horizon));
     }
     credential
         .extra
@@ -537,15 +551,21 @@ pub async fn nous_device_login_with(
 ) -> Result<Credential, AuthError> {
     let portal = portal.trim_end_matches('/');
     let client = http_client_with(options.timeout_seconds)?;
+    let client_id = options
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_NOUS_CLIENT_ID);
+    let scope = options
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_NOUS_SCOPE);
     let _ = writeln!(out, "Starting Hermes login via Nous Portal...");
     let _ = writeln!(out, "Portal: {portal}");
-    let device = request_device_code(
-        &client,
-        portal,
-        DEFAULT_NOUS_CLIENT_ID,
-        Some(DEFAULT_NOUS_SCOPE),
-    )
-    .await?;
+    let device = request_device_code(&client, portal, client_id, Some(scope)).await?;
     print_instructions(out, &device.verification_uri_complete, &device.user_code);
     if options.open_browser && open_browser(&device.verification_uri_complete) {
         let _ = writeln!(out, "  (Browser opened automatically)");
@@ -555,7 +575,7 @@ pub async fn nous_device_login_with(
         .clamp(1, DEVICE_AUTH_POLL_INTERVAL_CAP_SECONDS.max(1));
     let _ = writeln!(out, "Waiting for approval (polling every {interval}s)...");
     let _ = out.flush();
-    let tokens = poll_for_token(&client, portal, DEFAULT_NOUS_CLIENT_ID, &device).await?;
+    let tokens = poll_for_token(&client, portal, client_id, &device).await?;
     let label = label
         .map(|label| label.trim().to_owned())
         .filter(|label| !label.is_empty())
@@ -569,18 +589,31 @@ pub async fn nous_device_login_with(
         "portal_base_url".to_owned(),
         Value::String(portal.to_owned()),
     );
-    credential.extra.insert(
-        "client_id".to_owned(),
-        Value::String(DEFAULT_NOUS_CLIENT_ID.to_owned()),
-    );
-    credential.extra.insert(
-        "scope".to_owned(),
-        Value::String(DEFAULT_NOUS_SCOPE.to_owned()),
-    );
+    credential
+        .extra
+        .insert("client_id".to_owned(), Value::String(client_id.to_owned()));
+    credential
+        .extra
+        .insert("scope".to_owned(), Value::String(scope.to_owned()));
     credential
         .extra
         .insert("token_type".to_owned(), Value::String("Bearer".to_owned()));
     apply_tokens(&mut credential, &tokens);
+    if !credential.extra.contains_key("scope")
+        || credential
+            .extra
+            .get("scope")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+    {
+        credential
+            .extra
+            .insert("scope".to_owned(), Value::String(scope.to_owned()));
+    }
+    credential.extra.insert(
+        "grant_obtained_at".to_owned(),
+        Value::String(chrono::Utc::now().to_rfc3339()),
+    );
     if credential.inference_base_url.as_deref() != Some(inference.trim_end_matches('/'))
         && let Some(url) = &credential.inference_base_url
     {
@@ -643,40 +676,197 @@ pub fn is_expiring(credential: &Credential, now: f64) -> bool {
 
 /// Refresh `credential` against its portal, returning the updated entry.
 pub async fn refresh_credential(credential: &Credential) -> Result<Credential, AuthError> {
-    if anthropic::is_pkce_credential(credential) {
-        return anthropic::refresh_credential(credential).await;
+    refresh_credential_for_root(None, credential).await
+}
+
+/// [`refresh_credential`] with the owning profile so renewed grants write through to the
+/// provider singleton/shared store and a terminally rejected Codex grant can self-heal from a
+/// Codex CLI login (`_recover_codex_tokens_from_cli`).
+pub async fn refresh_credential_for_root(
+    profile_root: Option<&std::path::Path>,
+    credential: &Credential,
+) -> Result<Credential, AuthError> {
+    let refreshed = if anthropic::is_pkce_credential(credential) {
+        anthropic::refresh_credential(credential).await
+    } else if codex::is_codex_credential(credential) {
+        match codex::refresh_credential(credential).await {
+            Ok(updated) => Ok(updated),
+            Err(error) if error.terminal && codex::adopt_external_logins() => {
+                codex::recover_from_cli(credential).ok_or(error)
+            }
+            Err(error) => Err(error),
+        }
+    } else if xai::is_xai_credential(credential) {
+        xai::refresh_credential(credential).await
+    } else if minimax::is_minimax_credential(credential) {
+        minimax::refresh_credential(credential).await
+    } else if qwen::is_qwen_credential(credential) {
+        qwen::refresh_credential(credential).await
+    } else {
+        let portal = refresh_portal(credential);
+        let Some(portal) = portal else {
+            return Err(AuthError::new("This credential cannot be refreshed."));
+        };
+        let client_id = credential
+            .extra
+            .get("client_id")
+            .and_then(Value::as_str)
+            .unwrap_or(DEFAULT_NOUS_CLIENT_ID)
+            .to_owned();
+        let client = match http_client() {
+            Ok(client) => client,
+            Err(error) => return Err(error),
+        };
+        match refresh_access_token(
+            &client,
+            &portal,
+            &client_id,
+            credential.refresh_token.as_deref().unwrap_or_default(),
+        )
+        .await
+        {
+            Ok(tokens) => {
+                let mut updated = credential.clone();
+                apply_tokens(&mut updated, &tokens);
+                Ok(updated)
+            }
+            Err(error) => Err(error),
+        }
+    };
+    match &refreshed {
+        Ok(updated) => {
+            if let Some(root) = profile_root
+                && let Err(error) = persist_refreshed(root, credential, updated)
+            {
+                eprintln!(
+                    "warning: could not persist refreshed {provider} auth state: {error}",
+                    provider = credential
+                        .extra
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .unwrap_or("provider")
+                );
+            }
+        }
+        Err(error) if error.terminal && credential.auth_type == AUTH_TYPE_OAUTH => {
+            if let Some(root) = profile_root
+                && let Err(io_error) = quarantine_refreshed(root, credential)
+            {
+                eprintln!("warning: could not clear dead provider auth state: {io_error}");
+            }
+        }
+        Err(_) => {}
     }
-    if codex::is_codex_credential(credential) {
-        return codex::refresh_credential(credential).await;
+    refreshed
+}
+
+/// Whether `credential` belongs to the Nous Portal OAuth grant.
+pub fn is_nous_credential(credential: &Credential) -> bool {
+    credential.auth_type == AUTH_TYPE_OAUTH
+        && credential
+            .refresh_token
+            .as_deref()
+            .is_some_and(|token| !token.trim().is_empty())
+        && (credential.extra.get("provider").and_then(Value::as_str) == Some("nous")
+            || (credential.source == NOUS_DEVICE_CODE_SOURCE
+                && credential.extra.get("portal_base_url").is_some()))
+}
+
+/// Write a refreshed OAuth credential back to the provider's flat auth-store singleton (and the
+/// shared Nous store) when the stored singleton belongs to the same grant.
+pub fn persist_refreshed(
+    profile_root: &std::path::Path,
+    previous: &Credential,
+    updated: &Credential,
+) -> std::io::Result<()> {
+    if is_nous_credential(previous) {
+        let written = nous::update_provider_state(profile_root, previous, updated)?;
+        if !written && previous.source == NOUS_DEVICE_CODE_SOURCE {
+            nous::save_login_state(profile_root, updated, store::ActiveMode::Keep)?;
+        }
+        return Ok(());
     }
-    if xai::is_xai_credential(credential) {
-        return xai::refresh_credential(credential).await;
+    if codex::is_codex_credential(previous) {
+        codex::update_provider_state(profile_root, previous, updated)?;
+    } else if xai::is_xai_credential(previous) {
+        xai::update_provider_state(profile_root, previous, updated)?;
+    } else if minimax::is_minimax_credential(previous) {
+        minimax::update_provider_state(profile_root, previous, updated)?;
     }
-    if minimax::is_minimax_credential(credential) {
-        return minimax::refresh_credential(credential).await;
+    Ok(())
+}
+
+/// Clear dead OAuth material from the profile singleton after a terminal refresh refusal while
+/// keeping routing metadata and recording `last_auth_error`.
+pub fn quarantine_refreshed(
+    profile_root: &std::path::Path,
+    previous: &Credential,
+) -> std::io::Result<()> {
+    if is_nous_credential(previous) {
+        nous::clear_shared_state(profile_root);
+        if let Some(mut state) = store::load_provider_state(profile_root, "nous") {
+            if let Some(map) = state.as_object_mut() {
+                for key in [
+                    "access_token",
+                    "refresh_token",
+                    "expires_at",
+                    "expires_in",
+                    "obtained_at",
+                    "refresh_expires_at",
+                ] {
+                    map.remove(key);
+                }
+                map.insert(
+                    "last_auth_error".to_owned(),
+                    serde_json::json!({
+                        "provider": "nous",
+                        "reason": "runtime_refresh_failure",
+                        "relogin_required": true,
+                        "at": chrono::Utc::now().to_rfc3339(),
+                    }),
+                );
+            }
+            store::save_provider_state(profile_root, "nous", &state, store::ActiveMode::Keep)?;
+        }
+        return Ok(());
     }
-    if qwen::is_qwen_credential(credential) {
-        return qwen::refresh_credential(credential).await;
+    if codex::is_codex_credential(previous) {
+        codex::quarantine_provider_state(profile_root, previous)?;
+    } else if xai::is_xai_credential(previous) {
+        xai::quarantine_provider_state(profile_root, previous)?;
+    } else if minimax::is_minimax_credential(previous) {
+        minimax::quarantine_provider_state(profile_root, previous)?;
     }
-    let portal = refresh_portal(credential)
-        .ok_or_else(|| AuthError::new("This credential cannot be refreshed."))?;
-    let client_id = credential
-        .extra
-        .get("client_id")
-        .and_then(Value::as_str)
-        .unwrap_or(DEFAULT_NOUS_CLIENT_ID)
-        .to_owned();
-    let client = http_client()?;
-    let tokens = refresh_access_token(
-        &client,
-        &portal,
-        &client_id,
-        credential.refresh_token.as_deref().unwrap_or_default(),
-    )
-    .await?;
-    let mut updated = credential.clone();
-    apply_tokens(&mut updated, &tokens);
-    Ok(updated)
+    Ok(())
+}
+
+/// Reconstruct a refreshable credential from the profile's stored provider singleton when the
+/// pool has no entry (`resolve_codex_runtime_credentials` / `resolve_nous_runtime_credentials`
+/// state fallback). Secrets stay on disk until a request needs them.
+pub fn stored_credential(profile_root: &std::path::Path, provider: &str) -> Option<Credential> {
+    match provider {
+        "nous" => store::load_provider_state(profile_root, "nous")
+            .and_then(|state| nous::credential_from_state(&state)),
+        "openai-codex" => store::load_provider_state(profile_root, "openai-codex")
+            .and_then(|state| codex::credential_from_state(&state)),
+        "xai-oauth" => store::load_provider_state(profile_root, "xai-oauth")
+            .and_then(|state| xai::credential_from_state(&state)),
+        "minimax-oauth" => store::load_provider_state(profile_root, "minimax-oauth")
+            .and_then(|state| minimax::credential_from_state(&state)),
+        "qwen-oauth" => {
+            let state = store::load_provider_state(profile_root, "qwen-oauth");
+            qwen::credential_from_state(state.as_ref())
+        }
+        _ => None,
+    }
+}
+
+/// The base URL a stored OAuth singleton supplies, if any.
+pub fn stored_base_url(profile_root: &std::path::Path, provider: &str) -> Option<String> {
+    stored_credential(profile_root, provider)
+        .and_then(|credential| credential.inference_base_url.or(credential.base_url))
+        .map(|url| url.trim().trim_end_matches('/').to_owned())
+        .filter(|url| !url.is_empty())
 }
 
 #[cfg(test)]

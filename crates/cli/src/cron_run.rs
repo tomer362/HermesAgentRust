@@ -293,7 +293,12 @@ pub(crate) fn build_model_with_pins(
         return Ok(ChatModel::Fixture(FixtureModel::open(path)?));
     }
     let (config, pinned_reasoning) = apply_model_pins(config, pins);
-    let custom = crate::providers::main_route(&config, pins.base_url.as_deref(), None);
+    let custom = crate::providers::main_route_for_profile(
+        Some(root),
+        &config,
+        pins.base_url.as_deref(),
+        None,
+    );
     let base_url = custom
         .as_ref()
         .map(|route| route.base_url.as_str())
