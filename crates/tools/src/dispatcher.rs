@@ -53,6 +53,28 @@ pub fn cli_default_toolsets(source: &str) -> io::Result<Vec<Toolset>> {
     platform_default_toolsets(source, "cli")
 }
 
+/// Toolsets a session offers only when `platform_toolsets.<platform>` names them. Upstream's
+/// bundles include some of these; in this port defaults and bundles never turn them on.
+pub const OPT_IN_TOOLSETS: &[Toolset] = &[
+    Toolset::X_SEARCH,
+    Toolset::DESKTOP_UI,
+    Toolset::PROJECT,
+    Toolset::CATALOG,
+    Toolset::CONNECTIONS,
+    Toolset::ONBOARDING,
+    Toolset::SESSION_SEARCH,
+    Toolset::VISION,
+    Toolset::VIDEO,
+    Toolset::IMAGE_GEN,
+    Toolset::VIDEO_GEN,
+    Toolset::TTS,
+    Toolset::STT,
+    Toolset::BROWSER,
+    Toolset::BROWSER_CDP,
+    Toolset::BROWSER_USE,
+    Toolset::COMPUTER_USE,
+];
+
 /// Same defaults as [`cli_default_toolsets`], resolved for an arbitrary platform key.
 pub fn platform_default_toolsets(source: &str, platform: &str) -> io::Result<Vec<Toolset>> {
     let selected = hermes_config::toolsets::platform_toolsets(source, platform)?;
@@ -88,18 +110,11 @@ pub fn platform_default_toolsets(source: &str, platform: &str) -> io::Result<Vec
     if explicitly("messaging") && !toolsets.contains(&Toolset::MESSAGING) {
         toolsets.push(Toolset::MESSAGING);
     }
-    for (name, toolset) in [
-        ("x_search", Toolset::X_SEARCH),
-        ("desktop_ui", Toolset::DESKTOP_UI),
-        ("project", Toolset::PROJECT),
-        ("catalog", Toolset::CATALOG),
-        ("connections", Toolset::CONNECTIONS),
-        ("onboarding", Toolset::ONBOARDING),
-    ] {
-        if explicitly(name) && !toolsets.contains(&toolset) {
-            toolsets.push(toolset);
-        }
-    }
+    toolsets.extend(
+        OPT_IN_TOOLSETS
+            .iter()
+            .filter(|toolset| explicitly(toolset.name())),
+    );
     Ok(toolsets)
 }
 
@@ -1670,6 +1685,18 @@ mod tests {
             identity.trailer().as_deref(),
             Some("Model: model-x\nProvider: provider-y\nPlatform: api_server")
         );
+    }
+
+    #[test]
+    fn opt_in_toolsets_need_an_explicit_name() {
+        for toolset in OPT_IN_TOOLSETS {
+            let source = format!("platform_toolsets:\n  cli: [{}]\n", toolset.name());
+            assert_eq!(cli_default_toolsets(&source).unwrap(), [*toolset]);
+        }
+        for source in ["", "platform_toolsets:\n  cli: [hermes-cli]\n"] {
+            let defaults = cli_default_toolsets(source).unwrap();
+            assert!(OPT_IN_TOOLSETS.iter().all(|item| !defaults.contains(item)));
+        }
     }
 
     #[test]

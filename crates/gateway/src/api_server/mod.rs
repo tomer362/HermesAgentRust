@@ -1180,30 +1180,11 @@ fn gateway_tools(profile_root: &Path, source: &str, platform: &str) -> Result<To
     if explicitly("messaging") {
         toolsets.push(Toolset::MESSAGING);
     }
-    for (name, toolset) in [
-        ("x_search", Toolset::X_SEARCH),
-        ("desktop_ui", Toolset::DESKTOP_UI),
-        ("project", Toolset::PROJECT),
-        ("catalog", Toolset::CATALOG),
-        ("connections", Toolset::CONNECTIONS),
-        ("onboarding", Toolset::ONBOARDING),
-        // Upstream's bundles include some of these; here they stay opt-in per platform.
-        ("session_search", Toolset::SESSION_SEARCH),
-        ("vision", Toolset::VISION),
-        ("video", Toolset::VIDEO),
-        ("image_gen", Toolset::IMAGE_GEN),
-        ("video_gen", Toolset::VIDEO_GEN),
-        ("tts", Toolset::TTS),
-        ("stt", Toolset::STT),
-        ("browser", Toolset::BROWSER),
-        ("browser-cdp", Toolset::BROWSER_CDP),
-        ("browser-use", Toolset::BROWSER_USE),
-        ("computer_use", Toolset::COMPUTER_USE),
-    ] {
-        if explicitly(name) {
-            toolsets.push(toolset);
-        }
-    }
+    toolsets.extend(
+        hermes_tools::OPT_IN_TOOLSETS
+            .iter()
+            .filter(|toolset| explicitly(toolset.name())),
+    );
     // An explicit `web` entry always offers the tools; the default set follows upstream's
     // `check_fn`, which lights up on any available backend including the keyless tier.
     let explicit_web = selected
