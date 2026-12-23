@@ -19,7 +19,9 @@ mod cron_doctor;
 mod cron_edit;
 mod cron_incidents_cmd;
 mod cron_list;
+mod cron_monitor;
 mod cron_notepad_cmd;
+mod cron_output;
 mod cron_run;
 mod cron_scheduler;
 mod cron_script;
@@ -2822,11 +2824,22 @@ async fn run() -> Result<()> {
                     ),
                     None => None,
                 };
-                let config = cron_scheduler::SchedulerConfig::new(root)
+                let mut config = cron_scheduler::SchedulerConfig::new(root.clone())
                     .with_fixture(fixture)
                     .with_claim_ttl_seconds(claim_ttl_seconds)
                     .with_script_timeout(Duration::from_secs(script_timeout_seconds.max(1)))
                     .with_max_jobs_per_tick(max_jobs_per_tick);
+                match hermes_gateway::serve::configured_messenger(&root) {
+                    Ok(messenger) if !messenger.platform_ids().is_empty() => {
+                        config = config.with_messenger(messenger);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        eprintln!(
+                            "warning: could not load gateway platform adapters for cron delivery: {error:#}"
+                        );
+                    }
+                }
                 let options = cron_scheduler::DaemonOptions {
                     interval: Duration::from_secs(interval_seconds),
                     max_iterations,
