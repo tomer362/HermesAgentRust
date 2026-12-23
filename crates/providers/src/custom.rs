@@ -222,8 +222,126 @@ pub fn main_route(
     explicit_base_url: Option<&str>,
     explicit_mode: Option<ApiMode>,
 ) -> Option<Route> {
-    let entry = find(&config.custom_providers, config.provider.as_deref()?)?;
-    Some(route(entry, explicit_base_url, None, explicit_mode, None))
+    if let Some(entry) = find(&config.custom_providers, config.provider.as_deref()?) {
+        return Some(route(entry, explicit_base_url, None, explicit_mode, None));
+    }
+    let provider = config.provider.as_deref()?.trim();
+    if provider.is_empty() || provider.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    let normalized = hermes_config::providers::normalize_name(provider);
+    let profile = crate::registry::route_profile(&normalized)?;
+    if !matches!(
+        profile.name,
+        "bedrock" | "gemini" | "vertex" | "azure-foundry"
+    ) {
+        return None;
+    }
+    let base_url = explicit_base_url
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(|url| url.to_owned())
+        .or_else(|| {
+            config
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| match profile.name {
+            "bedrock" => Some(crate::native::resolve_bedrock_base_url(
+                None,
+                &config.native,
+            )),
+            "gemini" | "vertex" => Some(crate::native::resolve_gemini_route_base_url(
+                Some(profile.name),
+                None,
+                &config.native,
+            )),
+            "azure-foundry" => credentials::secret("AZURE_FOUNDRY_BASE_URL")
+                .map(|url| url.trim_end_matches('/').to_owned())
+                .filter(|url| !url.is_empty()),
+            _ => None,
+        })?;
+    if profile.name == "azure-foundry" && base_url.trim().is_empty() {
+        return None;
+    }
+    let mode = explicit_mode
+        .or_else(|| {
+            ApiMode::resolve_for(
+                Some(profile.name),
+                None,
+                config.api_mode.as_deref(),
+                &base_url,
+                config.model.as_deref(),
+            )
+            .ok()
+        })
+        .unwrap_or_else(|| {
+            crate::registry::declared_api_mode(profile)
+                .unwrap_or_else(|| ApiMode::infer_from_url(&base_url))
+        });
+    let key = match profile.name {
+        "bedrock" => match crate::native::resolve_aws_auth(&config.native, None, &base_url) {
+            Ok(crate::native::AwsAuth::Bearer(token)) => token,
+            Ok(crate::native::AwsAuth::SigV4 { .. }) => "aws-sdk".to_owned(),
+            Err(_) => "aws-sdk".to_owned(),
+        },
+        "gemini" | "vertex" => {
+            crate::native::resolve_gemini_auth(Some(profile.name), &base_url, &config.native, None)
+                .map(|auth| auth.expose().to_owned())
+                .unwrap_or_default()
+        }
+        "azure-foundry" => azure_foundry_key(config),
+        _ => String::new(),
+    };
+    let model = config.model.clone().or_else(|| {
+        (profile.name == "azure-foundry")
+            .then(|| config.native.deployment.clone())
+            .flatten()
+    });
+    Some(Route {
+        provider: profile.name.to_owned(),
+        base_url: base_url.trim_end_matches('/').to_owned(),
+        model,
+        mode,
+        key,
+        key_source: None,
+        headers: Vec::new(),
+        extra_body: None,
+        tls: TlsConfig::default(),
+        session_affinity_header: None,
+        affinity_key: None,
+        pool_key: profile.name.to_owned(),
+    })
+}
+
+fn azure_foundry_key(config: &ModelConfig) -> String {
+    let native = &config.native;
+    let explicit = native
+        .api_key
+        .clone()
+        .or_else(|| native.key_env.as_deref().and_then(credentials::secret));
+    let auth_mode = native
+        .auth_mode
+        .as_deref()
+        .unwrap_or("api_key")
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(
+        auth_mode.as_str(),
+        "entra_id" | "entra-id" | "entra" | "bearer" | "oauth"
+    ) {
+        explicit
+            .or_else(|| credentials::secret("AZURE_FOUNDRY_ACCESS_TOKEN"))
+            .or_else(|| credentials::secret("AZURE_ACCESS_TOKEN"))
+            .unwrap_or_default()
+    } else {
+        explicit
+            .or_else(|| credentials::secret("AZURE_FOUNDRY_API_KEY"))
+            .unwrap_or_default()
+    }
 }
 
 /// The credential upstream sends to a no-auth LM Studio server (`auth_constants.py`).
@@ -231,6 +349,12 @@ pub const LMSTUDIO_NOAUTH_PLACEHOLDER: &str = "dummy-lm-api-key";
 
 /// The endpoint a built-in route uses: the provider's base-URL variable, else its default.
 fn route_base_url(profile: &crate::registry::ProviderProfile) -> String {
+    if profile.name == "bedrock" {
+        return crate::native::resolve_bedrock_base_url(
+            None,
+            &hermes_config::model::NativeConfig::default(),
+        );
+    }
     let url = profile
         .route_base_url_env
         .and_then(credentials::secret)
@@ -260,20 +384,44 @@ pub fn builtin_route(name: &str) -> Result<Option<Route>, String> {
     let found = variables
         .iter()
         .find_map(|variable| credentials::secret(variable).filter(|key| usable_secret(key)));
-    let key = match found {
-        Some(key) => key,
-        // Upstream `resolve_api_key_provider_credentials`: no-auth LM Studio gets a placeholder.
-        None if !crate::registry::requires_credential(profile) => {
-            LMSTUDIO_NOAUTH_PLACEHOLDER.to_owned()
+    let base_url = route_base_url(profile);
+    if canonical == "azure-foundry" && base_url.trim().is_empty() {
+        return Err(
+            "Azure Foundry requires a base URL. Set model.base_url or AZURE_FOUNDRY_BASE_URL."
+                .to_owned(),
+        );
+    }
+    let key = if canonical == "bedrock" {
+        match crate::native::resolve_aws_auth(
+            &hermes_config::model::NativeConfig::default(),
+            found.as_deref(),
+            &base_url,
+        ) {
+            Ok(crate::native::AwsAuth::Bearer(token)) => token,
+            Ok(crate::native::AwsAuth::SigV4 { .. }) => "aws-sdk".to_owned(),
+            Err(message) => return Err(message),
         }
-        None => {
-            return Err(format!(
-                "No credentials found for provider '{canonical}'. Set {}.",
-                variables.join(" or ")
-            ));
+    } else if canonical == "azure-foundry" {
+        found.unwrap_or_else(|| {
+            credentials::secret("AZURE_FOUNDRY_ACCESS_TOKEN")
+                .or_else(|| credentials::secret("AZURE_ACCESS_TOKEN"))
+                .unwrap_or_default()
+        })
+    } else {
+        match found {
+            Some(key) => key,
+            // Upstream `resolve_api_key_provider_credentials`: no-auth LM Studio gets a placeholder.
+            None if !crate::registry::requires_credential(profile) => {
+                LMSTUDIO_NOAUTH_PLACEHOLDER.to_owned()
+            }
+            None => {
+                return Err(format!(
+                    "No credentials found for provider '{canonical}'. Set {}.",
+                    variables.join(" or ")
+                ));
+            }
         }
     };
-    let base_url = route_base_url(profile);
     let mode = crate::registry::declared_api_mode(profile)
         .unwrap_or_else(|| ApiMode::infer_from_url(&base_url));
     Ok(Some(Route {

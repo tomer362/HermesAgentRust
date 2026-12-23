@@ -21,7 +21,7 @@ use super::truncation::{
     EmptyLadder, INCOMPLETE_NUDGE, content_policy_reply, runaway_stop_copy, terminal_notice,
 };
 use super::{
-    UsageMode, apply_extra_body, model_endpoint, read_response, report_normalized_usage,
+    UsageMode, apply_extra_body, azure, model_endpoint, read_response, report_normalized_usage,
     response_events,
 };
 use crate::key_cmd::CommandTokenSource;
@@ -52,6 +52,7 @@ pub struct Responses {
     pub(super) replay_rejected: Mutex<HashSet<String>>,
     pub(super) router_efforts: Option<std::collections::BTreeMap<String, Vec<String>>>,
     pub(super) request_trace: Option<crate::request_trace::RequestTrace>,
+    pub(super) native: hermes_config::model::NativeConfig,
 }
 
 impl Responses {
@@ -128,6 +129,7 @@ impl Responses {
             replay_rejected: Mutex::new(HashSet::new()),
             router_efforts: None,
             request_trace: None,
+            native: hermes_config::model::NativeConfig::default(),
         })
     }
 
@@ -230,6 +232,51 @@ impl Responses {
         Ok(())
     }
 
+    fn request_endpoint(&self) -> Result<Url, AdapterError> {
+        if azure::is_azure_foundry(self.provider.as_deref(), &self.base_url) {
+            return azure::endpoint(
+                &self.base_url,
+                "responses",
+                crate::api_mode::ApiMode::CodexResponses,
+                &self.native,
+                None,
+            )
+            .map_err(|error| io::Error::other(error.to_string()).into());
+        }
+        Ok(self.endpoint.clone())
+    }
+
+    fn request_model(&self, model: &str) -> String {
+        azure::wire_model(
+            self.provider.as_deref(),
+            &self.base_url,
+            model,
+            &self.native,
+            &self.model,
+        )
+    }
+
+    fn authorize_request(
+        &self,
+        request: reqwest::RequestBuilder,
+        key: Option<String>,
+    ) -> Result<reqwest::RequestBuilder, AdapterError> {
+        if azure::is_azure_foundry(self.provider.as_deref(), &self.base_url) {
+            let key = key.ok_or_else(|| {
+                io::Error::other("Azure Foundry requires an API key or Entra bearer token")
+            })?;
+            if azure::uses_bearer_auth(&self.native) {
+                Ok(request.bearer_auth(key))
+            } else {
+                Ok(request.header("api-key", key))
+            }
+        } else if let Some(key) = key {
+            Ok(request.bearer_auth(key))
+        } else {
+            Ok(request)
+        }
+    }
+
     /// Route summary calls to `auxiliary.compression.model`; a model equal to the main one is
     /// not distinct.
     #[must_use]
@@ -281,7 +328,8 @@ impl Responses {
         wire: &[Value],
     ) -> Result<(String, Option<hermes_contracts::TokenUsage>), AdapterError> {
         let mut body = self.summary_body(wire)?;
-        body["model"] = json!(self.summary_model_name(route));
+        let summary_model = self.request_model(self.summary_model_name(route));
+        body["model"] = json!(summary_model);
         super::record_request_trace(
             &self.request_trace,
             "codex_responses",
@@ -290,10 +338,9 @@ impl Responses {
             &self.base_url,
             &body,
         );
-        let mut request = self.client.post(self.endpoint.clone()).json(&body);
-        if let Some(key) = self.request_key()? {
-            request = request.bearer_auth(key);
-        }
+        let endpoint = self.request_endpoint()?;
+        let mut request = self.client.post(endpoint).json(&body);
+        request = self.authorize_request(request, self.request_key()?)?;
         let response = request.send().await.map_err(super::transport_failure)?;
         if !response.status().is_success() {
             return Err(super::http_failure(response.status()));
@@ -583,6 +630,11 @@ impl Responses {
         if !replay_enabled {
             include.clear();
         }
+        let wire_model = if azure::is_azure_foundry(self.provider.as_deref(), &self.base_url) {
+            self.request_model(&wire_model)
+        } else {
+            wire_model
+        };
         let mut body = json!({"model": wire_model, "input": input, "store": false});
         if let Some(field) = reasoning_field {
             body["reasoning"] = field;
@@ -621,10 +673,9 @@ impl Responses {
             &self.base_url,
             &body,
         );
-        let mut request = self.client.post(self.endpoint.clone()).json(&body);
-        if let Some(key) = self.request_key()? {
-            request = request.bearer_auth(key);
-        }
+        let endpoint = self.request_endpoint()?;
+        let mut request = self.client.post(endpoint).json(&body);
+        request = self.authorize_request(request, self.request_key()?)?;
         let response = request.send().await.map_err(reqwest::Error::without_url)?;
         if !response.status().is_success() {
             let status = response.status();

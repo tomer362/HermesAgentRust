@@ -1494,6 +1494,15 @@ enum ApiModeArg {
     AnthropicMessages,
     #[value(name = "codex_responses")]
     CodexResponses,
+    #[value(name = "bedrock_converse", alias = "bedrock", alias = "converse")]
+    BedrockConverse,
+    #[value(
+        name = "gemini_native",
+        alias = "gemini",
+        alias = "generate_content",
+        alias = "vertex_native"
+    )]
+    GeminiNative,
 }
 
 impl From<ApiModeArg> for ApiMode {
@@ -1502,6 +1511,8 @@ impl From<ApiModeArg> for ApiMode {
             ApiModeArg::ChatCompletions => Self::ChatCompletions,
             ApiModeArg::AnthropicMessages => Self::AnthropicMessages,
             ApiModeArg::CodexResponses => Self::CodexResponses,
+            ApiModeArg::BedrockConverse => Self::BedrockConverse,
+            ApiModeArg::GeminiNative => Self::GeminiNative,
         }
     }
 }
@@ -1758,8 +1769,14 @@ async fn run() -> Result<()> {
                 .is_some()
             {
                 let base_url = profile_config.base_url.clone().unwrap_or_default();
-                let mode = ApiMode::resolve(None, profile_config.api_mode.as_deref(), &base_url)
-                    .unwrap_or(ApiMode::ChatCompletions);
+                let mode = ApiMode::resolve_for(
+                    profile_config.provider.as_deref(),
+                    None,
+                    profile_config.api_mode.as_deref(),
+                    &base_url,
+                    profile_config.model.as_deref(),
+                )
+                .unwrap_or(ApiMode::ChatCompletions);
                 (
                     profile_config
                         .model
@@ -1794,8 +1811,17 @@ async fn run() -> Result<()> {
                     .unwrap_or_default();
                 let mode = match &custom {
                     Some(route) => route.mode,
-                    None => ApiMode::resolve(api_mode_arg, config.api_mode.as_deref(), &base_url)
-                        .unwrap_or(ApiMode::ChatCompletions),
+                    None => ApiMode::resolve_for(
+                        custom
+                            .as_ref()
+                            .map(|route| route.provider.as_str())
+                            .or(config.provider.as_deref()),
+                        api_mode_arg,
+                        config.api_mode.as_deref(),
+                        &base_url,
+                        Some(model_name.as_str()),
+                    )
+                    .unwrap_or(ApiMode::ChatCompletions),
                 };
                 let provider = custom
                     .as_ref()
@@ -1905,7 +1931,13 @@ async fn run() -> Result<()> {
                         .context("set --model or model.default in the selected profile")?;
                     let api_mode = match &custom {
                         Some(route) => route.mode,
-                        None => ApiMode::resolve(api_mode, config.api_mode.as_deref(), &base_url)?,
+                        None => ApiMode::resolve_for(
+                            provider_name.as_deref(),
+                            api_mode,
+                            config.api_mode.as_deref(),
+                            &base_url,
+                            Some(&model),
+                        )?,
                     };
                     provider_name =
                         custom
@@ -1937,6 +1969,7 @@ async fn run() -> Result<()> {
                         route_ttl_ceilings: &route_ttl_ceilings,
                         reasoning: profile_config.reasoning_for_model(&main_model_name),
                     })?
+                    .with_native_options(&config.native)
                     .with_default_headers(&config.default_headers)?
                     .with_session_scope(Some(id.as_str()));
                     let built = match &custom {
@@ -1960,6 +1993,7 @@ async fn run() -> Result<()> {
                         custom: custom.map(std::sync::Arc::new),
                         default_headers: config.default_headers.clone(),
                         session_scope: Some(id.as_str().to_owned()),
+                        native: config.native.clone(),
                     });
                     auxiliary::apply_for(
                         &root,

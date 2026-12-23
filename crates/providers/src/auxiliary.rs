@@ -430,6 +430,35 @@ fn resolve_profile_route(
             .iter()
             .find_map(|variable| credentials::secret(variable));
     }
+    let base_for_native = route
+        .base_url
+        .clone()
+        .unwrap_or_else(|| profile.base_url.to_owned());
+    if key.is_none() && profile.name == "bedrock" {
+        key = match crate::native::resolve_aws_auth(
+            &hermes_config::model::NativeConfig::default(),
+            None,
+            &base_for_native,
+        ) {
+            Ok(crate::native::AwsAuth::Bearer(token)) => Some(token),
+            Ok(crate::native::AwsAuth::SigV4 { .. }) => Some("aws-sdk".to_owned()),
+            Err(_) => None,
+        };
+    }
+    if key.is_none() && matches!(profile.name, "gemini" | "vertex") {
+        key = crate::native::resolve_gemini_auth(
+            Some(profile.name),
+            &base_for_native,
+            &hermes_config::model::NativeConfig::default(),
+            None,
+        )
+        .ok()
+        .map(|auth| auth.expose().to_owned());
+    }
+    if key.is_none() && profile.name == "azure-foundry" {
+        key = credentials::secret("AZURE_FOUNDRY_ACCESS_TOKEN")
+            .or_else(|| credentials::secret("AZURE_ACCESS_TOKEN"));
+    }
     if key.is_none() {
         if crate::registry::requires_credential(profile) {
             return None;
