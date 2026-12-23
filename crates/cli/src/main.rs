@@ -571,13 +571,40 @@ enum Action {
         #[command(subcommand)]
         action: Option<CheckpointsAction>,
     },
-    /// Show the selected default model and registered providers.
+    /// Select the default model and provider.
     Model {
-        /// Also note that live catalog refresh is not ported.
+        /// Wipe the model picker disk cache and re-fetch every provider's live /v1/models list.
         #[arg(long)]
         refresh: bool,
+        /// Print the provider/model option rows as JSON instead of opening the picker.
+        #[arg(long)]
+        json: bool,
+        /// Portal base URL for Nous login.
+        #[arg(long)]
+        portal_url: Option<String>,
+        /// Inference API base URL for Nous login.
+        #[arg(long)]
+        inference_url: Option<String>,
+        /// OAuth client id to use for Nous login.
+        #[arg(long)]
+        client_id: Option<String>,
+        /// OAuth scope to request for Nous login.
+        #[arg(long)]
+        scope: Option<String>,
+        /// Do not attempt to open the browser automatically during Nous login.
+        #[arg(long)]
+        no_browser: bool,
+        /// HTTP request timeout in seconds for Nous login.
+        #[arg(long)]
+        timeout: Option<f64>,
+        /// Path to CA bundle PEM file for Nous TLS verification.
+        #[arg(long)]
+        ca_bundle: Option<String>,
+        /// Disable TLS verification for Nous login (testing only).
+        #[arg(long)]
+        insecure: bool,
     },
-    /// Inspect the fallback provider chain.
+    /// Manage fallback providers (tried when the primary model fails).
     Fallback {
         #[command(subcommand)]
         action: Option<FallbackAction>,
@@ -1416,6 +1443,12 @@ enum FallbackAction {
     /// Show the current fallback chain.
     #[command(visible_alias = "ls")]
     List,
+    /// Pick a provider + model and append it to the chain.
+    Add {
+        /// Wipe the model picker disk cache while choosing.
+        #[arg(long)]
+        refresh: bool,
+    },
     /// Check each entry's provider and credential without starting a session.
     Check {
         /// Also send one live inference request per entry.
@@ -3018,13 +3051,42 @@ async fn run() -> Result<()> {
                 std::process::exit(code);
             }
         }
-        Action::Model { refresh } => {
+        Action::Model {
+            refresh,
+            json,
+            portal_url,
+            inference_url,
+            client_id,
+            scope,
+            no_browser,
+            timeout,
+            ca_bundle,
+            insecure,
+        } => {
             let root = profiles.select(cli.profile.as_deref())?;
-            model_cmd::run(&root, refresh)?;
+            model_cmd::run(
+                &root,
+                model_cmd::ModelOptions {
+                    refresh,
+                    json,
+                    portal_url,
+                    inference_url,
+                    client_id,
+                    scope,
+                    no_browser,
+                    timeout,
+                    ca_bundle,
+                    insecure,
+                },
+            )
+            .await?;
         }
         Action::Fallback { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
             match action {
+                Some(FallbackAction::Add { refresh }) => {
+                    fallback_cmd::add(&root, refresh).await?;
+                }
                 Some(FallbackAction::Remove) => fallback_cmd::remove(&root)?,
                 Some(FallbackAction::Clear { yes }) => fallback_cmd::clear(&root, yes)?,
                 Some(FallbackAction::Check { live, json }) => {
