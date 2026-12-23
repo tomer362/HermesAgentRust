@@ -1,52 +1,19 @@
 //! `/context [all]` category and detail breakdown, mirroring `agent/context_breakdown.py`
 //! (`compute_session_context_breakdown`, `render_context_breakdown_lines`, `compute_context_details`).
+//! Category estimates and budget calculations live in the shared runtime reliability context
+//! module; this file keeps the CLI presentation and per-toolset/per-skill detail rows.
 
 use std::collections::BTreeMap;
 
 use hermes_contracts::Message;
+use hermes_runtime::reliability::context::{
+    self, ContextInputs, compute_context_breakdown, render_category_lines, render_grid,
+    render_summary_line,
+};
 use serde_json::{Value, json};
-
-const GLYPHS: [(&str, &str, &str); 8] = [
-    ("system_prompt", "System prompt", "■"),
-    ("tool_definitions", "Tool definitions", "▣"),
-    ("rules", "Rules", "▩"),
-    ("skills", "Skills", "▤"),
-    ("mcp", "MCP", "▥"),
-    ("subagent_definitions", "Subagent definitions", "▦"),
-    ("memory", "Memory", "▧"),
-    ("conversation", "Conversation", "▨"),
-];
-
-struct Category {
-    label: &'static str,
-    glyph: &'static str,
-    tokens: u64,
-}
-
-fn tokens(text: &str) -> u64 {
-    hermes_runtime::compaction::estimate_tokens_rough(text)
-}
 
 fn bytes_to_tokens(bytes: usize) -> u64 {
     (bytes as u64).div_ceil(4)
-}
-
-fn json_tokens(values: &[Value]) -> u64 {
-    if values.is_empty() {
-        return 0;
-    }
-    tokens(&serde_json::to_string(values).unwrap_or_default())
-}
-
-fn skills_block(prompt: &str) -> &str {
-    let Some(start) = prompt.find("<available_skills>") else {
-        return "";
-    };
-    let rest = &prompt[start..];
-    let Some(end) = rest.find("</available_skills>") else {
-        return "";
-    };
-    &rest[..end + "</available_skills>".len()]
 }
 
 fn tool_name(definition: &Value) -> &str {
@@ -56,81 +23,6 @@ fn tool_name(definition: &Value) -> &str {
         .and_then(Value::as_str)
         .or_else(|| definition.get("name").and_then(Value::as_str))
         .unwrap_or("")
-}
-
-fn split_tools(definitions: &[Value]) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
-    let mut builtin = Vec::new();
-    let mut mcp = Vec::new();
-    let mut subagent = Vec::new();
-    for definition in definitions {
-        let name = tool_name(definition);
-        if name.starts_with("mcp_") {
-            mcp.push(definition.clone());
-        } else if name == "delegate_task" {
-            subagent.push(definition.clone());
-        } else {
-            builtin.push(definition.clone());
-        }
-    }
-    (builtin, mcp, subagent)
-}
-
-fn categories(
-    prompt: &str,
-    skills: &str,
-    memory: &str,
-    definitions: &[Value],
-    messages: &[Message],
-) -> Vec<Category> {
-    let (builtin, mcp, subagent) = split_tools(definitions);
-    let mut system_text = prompt.to_owned();
-    if !skills.is_empty() {
-        system_text = system_text.replace(skills, "");
-    }
-    if !memory.is_empty() {
-        system_text = system_text.replace(memory, "");
-    }
-    let values: BTreeMap<&str, u64> = BTreeMap::from([
-        ("system_prompt", tokens(system_text.trim())),
-        ("tool_definitions", json_tokens(&builtin)),
-        ("rules", 0),
-        ("skills", tokens(skills)),
-        ("mcp", json_tokens(&mcp)),
-        ("subagent_definitions", json_tokens(&subagent)),
-        ("memory", tokens(memory)),
-        (
-            "conversation",
-            hermes_runtime::compaction::estimate_messages_tokens(messages),
-        ),
-    ]);
-    GLYPHS
-        .iter()
-        .filter_map(|(id, label, glyph)| {
-            let tokens = *values.get(id).unwrap_or(&0);
-            (tokens > 0 || *id == "conversation").then_some(Category {
-                label,
-                glyph,
-                tokens,
-            })
-        })
-        .collect()
-}
-
-fn render_grid(categories: &[Category], limit: u64) -> Vec<String> {
-    let mut cells: Vec<&str> = Vec::new();
-    if limit > 0 {
-        for category in categories {
-            let scaled = (category.tokens as f64 / limit as f64 * 100.0).round() as usize;
-            let count = scaled.max(usize::from(category.tokens > 0));
-            let room = 100usize.saturating_sub(cells.len());
-            cells.extend(std::iter::repeat_n(category.glyph, count.min(room)));
-        }
-    }
-    cells.resize(100, "·");
-    cells
-        .chunks(20)
-        .map(|row| format!("  {}", row.join(" ")))
-        .collect()
 }
 
 struct SkillRow {
@@ -258,65 +150,34 @@ pub fn render(
     expanded: bool,
     profile_root: &std::path::Path,
 ) -> Vec<String> {
-    let skills = skills_block(prompt);
+    let skills = context::skills_block(prompt);
     let memory = memory.unwrap_or("");
-    let categories = categories(prompt, skills, memory, definitions, messages);
-    let total: u64 = categories.iter().map(|category| category.tokens).sum();
+    let payload = compute_context_breakdown(&ContextInputs {
+        model,
+        system_prompt: prompt,
+        rules: "",
+        memory,
+        tools: definitions,
+        messages,
+        context_length: limit,
+        ..ContextInputs::default()
+    });
     let mut lines = Vec::new();
     if let Some(model) = model.filter(|name| !name.is_empty()) {
         lines.push(format!("  🧠 Context Usage — {model}"));
     }
     lines.push("  Context window estimate".to_owned());
     if limit > 0 {
-        lines.extend(render_grid(&categories, limit));
+        lines.extend(
+            render_grid(&payload)
+                .into_iter()
+                .map(|row| format!("  {row}")),
+        );
     }
-    lines.push("  Estimated usage by category".to_owned());
-    let denominator = if limit > 0 { limit } else { total };
-    let width = categories
-        .iter()
-        .map(|category| category.label.chars().count())
-        .max()
-        .unwrap_or(0)
-        .max("Free space".len());
-    for category in &categories {
-        let percent = if denominator == 0 {
-            0.0
-        } else {
-            category.tokens as f64 * 100.0 / denominator as f64
-        };
-        lines.push(format!(
-            "  {} {:<width$} ~{:>9} tokens ~{percent:>5.1}%",
-            category.glyph,
-            category.label,
-            commas(category.tokens),
-            width = width + 1,
-        ));
+    for row in render_category_lines(&payload) {
+        lines.push(format!("  {row}"));
     }
-    if limit > 0 {
-        let free = limit.saturating_sub(total);
-        let percent = free as f64 * 100.0 / limit as f64;
-        lines.push(format!(
-            "  · {:<width$} ~{:>9} tokens ~{percent:>5.1}%",
-            "Free space",
-            commas(free),
-            width = width + 1,
-        ));
-    }
-    if limit > 0 {
-        let used = total.min(limit);
-        let percent = u128::from(used) * 100 / u128::from(limit);
-        lines.push(format!(
-            "  Estimated context: {} / {} (~{}%)",
-            commas(used),
-            commas(limit),
-            percent
-        ));
-    } else {
-        lines.push(format!(
-            "  Estimated total: {} tokens (context limit unavailable)",
-            commas(total)
-        ));
-    }
+    lines.push(format!("  {}", render_summary_line(&payload)));
     if expanded {
         let toolsets = toolset_rows(definitions);
         if !toolsets.is_empty() {

@@ -593,6 +593,7 @@ impl Responses {
                 content: Some(head + &content.unwrap_or_default()),
                 reasoning,
             },
+            other @ ModelReply::Truncated { .. } => other,
         }
     }
 
