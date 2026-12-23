@@ -246,6 +246,7 @@ pub(super) async fn select_provider(State(state): State<GatewayState>, body: Byt
             );
         }
     }
+    let _guard = super::state_write_lock();
     let raw = match read_config(&state.profile_root) {
         Ok(raw) => raw,
         Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")),
@@ -532,6 +533,7 @@ pub(super) async fn put_provider_config(
             Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
         }
     }
+    let _guard = super::state_write_lock();
     let mut stored = match read_flat_json(&state.profile_root, &schema) {
         Ok(stored) => stored,
         Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
