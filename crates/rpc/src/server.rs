@@ -15,6 +15,8 @@ use async_trait::async_trait;
 use futures_util::future::BoxFuture;
 use hermes_contracts::{Message, SessionId, TokenUsage, TurnEvent};
 use hermes_runtime::approval::{ApprovalRequest, ApprovalScope, PromptChoice};
+use hermes_runtime::compaction::CompactionPolicy;
+use hermes_runtime::reliability::context::{self, ContextInputs, compute_context_breakdown};
 use hermes_runtime::{Session, SteerQueue};
 use hermes_sqlite::{
     SessionFilters, SessionNotFound, SessionTargetLookup, SqliteSession, list_sessions,
@@ -1246,10 +1248,52 @@ impl RpcServer {
         let calls = metadata.as_ref().map_or(0, |m| m.api_call_count);
         let prompt = input.saturating_add(cache_read).saturating_add(cache_write);
         let total = prompt.saturating_add(output);
-        let context_length = hermes_config::profile_config::read_config(&self.inner.profile_root)
+        let config = hermes_config::profile_config::read_config(&self.inner.profile_root)
             .ok()
-            .and_then(|raw| hermes_config::model::ModelConfig::parse(&raw).ok())
-            .and_then(|config| config.context_length);
+            .and_then(|raw| hermes_config::model::ModelConfig::parse(&raw).ok());
+        let context_length = config.as_ref().and_then(|config| config.context_length);
+        let policy = CompactionPolicy {
+            enabled: config
+                .as_ref()
+                .and_then(|config| config.compression.enabled)
+                .unwrap_or(true),
+            threshold_percent: config
+                .as_ref()
+                .and_then(|config| config.compression.threshold)
+                .unwrap_or(0.50),
+            threshold_tokens_cap: config
+                .as_ref()
+                .and_then(|config| config.compression.threshold_tokens),
+            protect_first_n: config
+                .as_ref()
+                .and_then(|config| config.compression.protect_first_n)
+                .unwrap_or(3),
+            protect_last_n: config
+                .as_ref()
+                .and_then(|config| config.compression.protect_last_n)
+                .unwrap_or(20),
+            context_length: context_length.unwrap_or(256_000),
+            max_tokens: config.as_ref().and_then(|config| config.max_tokens),
+            ..CompactionPolicy::default()
+        };
+        let mut messages = state.messages.clone();
+        if messages.is_empty()
+            && let Some(stored) = self.stored_transcript(&session.id).await
+        {
+            messages = stored;
+        }
+        let breakdown = compute_context_breakdown(&ContextInputs {
+            model: Some(&model),
+            system_prompt: metadata
+                .as_ref()
+                .and_then(|metadata| metadata.system_prompt.as_deref())
+                .unwrap_or(""),
+            messages: &messages,
+            context_length: policy.context_length,
+            max_tokens: policy.max_tokens,
+            ..ContextInputs::default()
+        });
+        let budget = context::context_budget(&policy, &messages, None);
         Ok(json!({
             "input_tokens": input,
             "output_tokens": output,
@@ -1261,10 +1305,15 @@ impl RpcServer {
             "reasoning_tokens": reasoning,
             "api_calls": calls,
             "last_prompt_tokens": 0,
-            "context_tokens": prompt,
+            "context_tokens": breakdown.context_used,
             "context_length": context_length,
             "config_context_length": context_length,
-            "context_source": "provider_usage",
+            "context_source": breakdown.context_source.as_str(),
+            "context_used": breakdown.context_used,
+            "context_percent": breakdown.context_percent,
+            "context_estimated": breakdown.context_estimated,
+            "context_breakdown": breakdown.to_json(),
+            "context_budget": budget.to_json(),
             "compression_count": 0,
             "last_turn_tokens": 0,
             "active_subagents": 0,

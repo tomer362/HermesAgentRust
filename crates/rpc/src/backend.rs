@@ -20,9 +20,10 @@ use hermes_providers::{ApiMode, ChatModel, FixtureModel};
 use hermes_providers::{auxiliary, custom as providers};
 use hermes_runtime::approval::{ApprovalPrompt, ApprovalRequest, PromptChoice, SessionApprovals};
 use hermes_runtime::compaction::CompactionPolicy;
+use hermes_runtime::reliability::ReliabilityPolicy;
 use hermes_runtime::{
     AdapterError, ApprovalDecision, Session, SteerQueue, ToolDispatcher, ToolPreparation,
-    TurnError, TurnInput, TurnLimits, run_turn_steered,
+    TurnError, TurnInput, TurnLimits, run_turn_steered_with_policy,
 };
 use hermes_sqlite::{SessionNotFound, SqliteApprovalGrants, SqliteSession};
 use hermes_tools::clarify::{ClarifyPrompt, ClarifyQuestion, ClarifyReply};
@@ -218,6 +219,7 @@ impl TurnRunner for ProfileBackend {
             mut tools,
             max_model_calls,
             compaction,
+            reliability,
             route,
             approval_timeout,
             clarify_timeout,
@@ -242,7 +244,7 @@ impl TurnRunner for ProfileBackend {
             prompt: request.prompts.clone(),
             timeout: approval_timeout,
         };
-        let result = run_turn_steered(
+        let result = run_turn_steered_with_policy(
             &mut session,
             &mut model,
             &tools,
@@ -255,6 +257,7 @@ impl TurnRunner for ProfileBackend {
                 compaction: Some(compaction),
             },
             Some(&request.steer),
+            reliability,
         )
         .await;
         let transcript = session.load().await.ok();
@@ -295,6 +298,7 @@ struct Prepared {
     tools: Tools,
     max_model_calls: usize,
     compaction: CompactionPolicy,
+    reliability: ReliabilityPolicy,
     route: RouteInfo,
     approval_timeout: Duration,
     clarify_timeout: Option<Duration>,
@@ -680,12 +684,21 @@ impl ProfileBackend {
             .and_then(|value| value.as_i64())
             .map(|seconds| (seconds > 0).then(|| Duration::from_secs(seconds as u64)))
             .unwrap_or(Some(Duration::from_secs(300)));
+        let reliability = ReliabilityPolicy {
+            empty: hermes_runtime::reliability::EmptyResponsePolicy {
+                guard_enabled: config.empty_response_guard.enabled,
+                cost_threshold_usd: config.empty_response_guard.cost_threshold_usd,
+                ..hermes_runtime::reliability::EmptyResponsePolicy::upstream()
+            },
+            ..ReliabilityPolicy::default()
+        };
         Ok(Prepared {
             session,
             model,
             tools,
             max_model_calls,
             compaction,
+            reliability,
             route: RouteInfo {
                 model: model_name,
                 provider: provider_name.unwrap_or_default(),
