@@ -25,6 +25,9 @@ const SHORTHAND_PLATFORMS: &[&str] = &[
     "signal",
     "mattermost",
     "teams",
+    "webhook",
+    "email",
+    "sms",
     "api_server",
 ];
 

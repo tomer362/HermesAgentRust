@@ -1,0 +1,147 @@
+# Secrets and Vault Flows — Parity Notes
+
+Upstream reference: `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e10b9e678`
+(read-only checkout at `/Users/rachelbernadsky/tmp/hermes-agent-upstream`).
+
+## Upstream sources inspected
+
+- `agent/vault_store.py`, `agent/vault_backends/{local,base,plugin,browser,onepassword,bitwarden}.py`,
+  `agent/vault_backend_registry.py`, `agent/vault_keychain.py`
+- `agent/secret_sources/{base,registry,cache,command,bitwarden,onepassword}.py`
+- `hermes_cli/subcommands/{secrets,vault,security}.py`, `hermes_cli/vault.py`,
+  `hermes_cli/secrets_cli.py`, `hermes_cli/_secrets_common.py`, `hermes_cli/onepassword_secrets_cli.py`
+- `hermes_cli/config.py` (`_expand_env_vars`, `_is_non_env_secret_ref`, config get/set credential
+  handling), `hermes_cli/config_secret_refs.py`, `hermes_cli/config_secret_display.py`
+- `agent/redact.py`, `agent/redact_secret_sources.py`, `agent/redact_vault_values.py`,
+  `agent/secret_scope.py`
+- Upstream tests: `tests/agent/test_vault_store.py`, `test_vault_key_storage.py`,
+  `test_vault_keychain_native.py`, `test_redact_secret_sources*.py`,
+  `tests/hermes_cli/test_config_secret_refs.py`, `test_vault_key_cli.py`,
+  `tests/secret_sources/test_applied_secret_redaction.py`, and the Bitwarden/1Password suites.
+
+## Implemented slice
+
+### Local encrypted profile vault (`crates/config/src/vault.rs`)
+
+- Profile-scoped store at `<profile>/vault/`:
+  - `vault.key` — 32-byte random key created `0600`; existing keys are never replaced while
+    ciphertext exists and loose permissions are repaired to `0600` on read.
+  - `vault.json.enc` — authenticated encrypted JSON envelope (`0600`, atomic temp-file replace,
+    directory fsync); the `vault/` directory is `0700`.
+  - `vault.lock` — persistent non-interactive lock marker (`0600`); reads, writes, listings and
+    reference resolution fail closed with `vault is locked` until `vault unlock` verifies the key
+    decrypts the vault and removes the marker.
+- ChaCha20-Poly1305 AEAD via `ring` (already in `Cargo.lock` through rustls), random key/nonce via
+  `ring::rand::SystemRandom`, `hex` encoding. No new heavy crypto dependency and no `unsafe`.
+- CRUD API (`init`, `status`, `list`, `get`, `require`, `set`, `rotate`, `remove`, `lock`,
+  `unlock`, `harden_permissions`), metadata-only listing, timestamps, strict secret-name
+  validation, safe error type that never includes values, keys or ciphertext.
+- Tampered ciphertext, wrong key, missing key with existing ciphertext and bad key file all fail
+  closed; `set`/`init` never mint a replacement key over existing ciphertext.
+
+### Secret reference syntax and resolution (`crates/config/src/secret_refs.rs`)
+
+- Existing syntax preserved:
+  - `${VAR}` and `${env:VAR}` resolve through profile `.env` layers + process env; unresolved
+    placeholders stay verbatim (existing tests preserved).
+  - Non-env external prefixes (`${bitwarden:...}`, `${file:...}`, etc.) remain verbatim, matching
+    upstream's config expansion behavior.
+- Added local profile-vault syntax: `${vault:NAME}` and alias `${secret:NAME}` (validated names,
+  embedded in larger strings too).
+- Vault references resolve fail-closed on locked vault, missing key, decryption/corruption error,
+  invalid reference/name or absent secret. Error messages carry only source/name/status, never
+  values or key material. Resolved values register in the exact-value redaction registry.
+- `document::merged_config_for_profile(root, raw)` expands env refs, applies the managed overlay,
+  then resolves vault refs. Editing paths keep using `merged_config` so `${...}` templates are
+  never baked into `config.yaml`.
+- Model/provider fields: `ModelConfig::parse_for_profile` resolves fields on `model`,
+  `custom_providers`/`providers`, native Bedrock/Gemini/Azure credential fields, headers and
+  `auxiliary.compression`; wired into CLI chat/runtime, model/fallback commands, gateway, RPC,
+  delegation and background review. `DelegationConfig::parse_for_profile` resolves route fields.
+- MCP fields: `tools::mcp::config::parse_servers_with_profile` / `try_load_servers` resolve
+  `${vault:...}` / `${secret:...}` in every server string (`command`, `args`, `env`, `headers`,
+  `url`, OAuth, TLS, proxy, lifecycle) before env/context interpolation; failures omit/error the
+  MCP config and never print the secret. `hermes mcp test` uses the checked path.
+- `hermes config get/show` and `hermes dump` resolve secret refs fail-closed; `hermes config set`
+  still stores literal credentials in `.env` and keeps `${...}` references untouched; `config
+  check`, `doctor`, and `dump` diagnose vault state without values; `migrate xai` operates on raw
+  `config.yaml` and never writes expanded values.
+
+### CLI (`crates/cli/src/{secrets_cmd,vault_cmd}.rs`)
+
+- `hermes secrets list|set|remove|rotate|resolve [--json]`:
+  - non-interactive value input via positional/`--value`, `--stdin`, `--value-env`, or
+    `--generate` (32-byte secure random hex); outputs never echo values.
+  - `rotate` requires an existing name; `resolve` handles `${VAR}`, `${env:VAR}`,
+    `${vault:NAME}`, `${secret:NAME}` and fails on unresolved/missing/locked/decrypt errors.
+- `hermes vault init|status|list|set|get|remove|lock|unlock [--json]`:
+  - idempotent `init`, metadata-only `status`/`list`, explicit `get` output, fail-closed
+    `lock`/`unlock`. Key permissions (`0600`) reported and repaired.
+- `hermes security audit` was inspected; no new behavior changed there. It remains the OSV
+  supply-chain audit slice.
+
+### Diagnostics and redaction
+
+- `hermes doctor` adds `◆ Secrets & Vault`: vault readability/lock/corruption/key mode, unresolved
+  vault reference failures with issue entries (`--fix` repairs loose key modes).
+- `hermes config check` reports locked/corrupt vault, loose key permissions and unresolved vault
+  references as saved-configuration diagnostics; `config show` shows vault state.
+- `hermes dump` resolves config refs fail-closed and applies exact-value redaction before output.
+- Exact-value redaction registry (`hermes_config::vault::redact_registered_values`) is invoked at
+  the end of `hermes_tools::redact::redact_impl`, so text/file/code-output/delegate/session redaction
+  paths scrub opaque vault secrets that shape patterns cannot recognize. Existing regex passes and
+  tests are unchanged when the registry is empty.
+
+## Tests added
+
+- `crates/config/src/vault.rs`: temp-dir init/modes/0600, CRUD metadata, lock/unlock, tampered
+  ciphertext/missing-key fail-closed, deterministic injected-nonce AEAD roundtrip/tamper, redaction
+  registry bounds.
+- `crates/config/src/secret_refs.rs`: source classification, vault/env resolution, fail-closed
+  locked/missing errors, recursive config values, model/custom-provider/config resolution.
+- `crates/tools/src/mcp/tests.rs`: vault refs in MCP args/env and fail-closed locked/missing.
+- `crates/tools/src/redact/text.rs`: exact-value vault redaction.
+- `crates/cli/tests/secrets_vault_cli.rs`: non-interactive vault/secrets lifecycle and 0600/0700
+  permissions, lock/unlock enforcement across CLI/config, tampered vault no-leak, config/doctor/
+  dump redaction & fail-closed behavior, key permission diagnostics/fix, migrate-xai reference
+  preservation.
+
+All tests use deterministic temp directories; crypto tests use an injected fixed nonce for the
+roundtrip check and real `ring` randomness for storage operations. No network is required.
+
+## Deliberate gaps / differences from upstream
+
+- **Crypto and wire format**: upstream uses Python Fernet (AES-128-CBC + HMAC) with a Fernet key;
+  this port uses ChaCha20-Poly1305 with a 32-byte key and a JSON envelope. Existing upstream
+  `vault.json.enc` files are not readable and there is no migration; the key file format also
+  differs.
+- **Vault item model**: upstream stores browser-autofill `login`/`payment`/`address` items with
+  origin normalization, identifier metadata, allowed origins and TOTP seeds plus `browser_vault`
+  fill paths and plugin login backends. This slice stores generic named secrets with timestamps;
+  browser autofill/TOTP/origin metadata/plugin backends are not ported.
+- **Key storage**: no OS keychain (`vault.key_storage: keychain`, `vault.keyref`, `vault key
+  migrate --to keychain|file`) or profile-clone key adoption; keychain unavailable paths fail over
+  to the 0600 file in upstream but only the 0600 file exists here.
+- **Lock semantics**: `vault lock` is a persistent marker file and `vault unlock` verifies the
+  key; there is no process-session unlock token or interactive master-password prompt. A user with
+  file access to `vault.key` can remove the marker; this matches upstream's "0600 files OK" local
+  model but is not an OS-isolated secret service.
+- **External secret sources**: Bitwarden Secrets Manager, 1Password (`op://`), command sources,
+  startup env injection, secret caches and `hermes secrets bitwarden|onepassword setup/status/
+  token/sync/disable/install` are not ported. The `secrets` CLI here manages the local profile
+  vault and resolves references rather than external managers. `${bitwarden:...}`/`${file:...}`
+  config refs stay verbatim as upstream config expansion does (external sources inject env vars at
+  startup upstream).
+- **Config reference scope**: upstream intentionally does not resolve `${vault:...}` inline in
+  `config.yaml` (external sources inject env vars); this port adds inline `${vault:NAME}` /
+  `${secret:NAME}` resolution as requested, while keeping env/external behavior compatible.
+- **Redaction registry**: process-wide exact-value registry bounded to 64 forms per scope; upstream
+  keys per profile home and also splits PEM lines/escaped JSON forms from secret-source pulls.
+  Registry is populated as vault values resolve rather than on every config load; it is never
+  persisted.
+- **Diagnostics**: `config check` reports secret/vault problems as diagnostics without changing
+  its exit status (matching config-check warning behavior); `doctor` fails with issues. No
+  interactive prompts, TUI/dashboard vault unlock cards, or gateway multiplex per-profile secret
+  scope isolation beyond the active-profile resolver are ported.
+- **`security` subcommand**: upstream `hermes security` is the OSV supply-chain audit; no vault
+  command is attached there. The existing Rust `security audit` behavior is unchanged.

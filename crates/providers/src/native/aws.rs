@@ -1,0 +1,1140 @@
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use hermes_config::model::NativeConfig;
+use serde_json::Value;
+
+use super::*;
+
+const AWS_REFRESH_LEEWAY_SECONDS: i64 = 300;
+const AWS_UNKNOWN_EXPIRY_TTL_SECONDS: i64 = 900;
+const CREDENTIAL_PROCESS_TIMEOUT_SECONDS: u64 = 15;
+const ECS_TIMEOUT: Duration = Duration::from_secs(3);
+const IMDS_TIMEOUT: Duration = Duration::from_secs(2);
+const STS_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Debug)]
+pub enum AwsAuth {
+    Bearer(String),
+    SigV4 {
+        access_key: String,
+        secret_key: String,
+        session_token: Option<String>,
+        region: String,
+    },
+}
+
+impl AwsAuth {
+    pub fn region(&self) -> &str {
+        match self {
+            Self::Bearer(_) => "",
+            Self::SigV4 { region, .. } => region,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SigCredentials {
+    access_key: String,
+    secret_key: String,
+    session_token: Option<String>,
+}
+
+struct CachedAwsCredentials {
+    credentials: SigCredentials,
+    refresh_at: i64,
+}
+
+struct LoadedAwsCredentials {
+    credentials: SigCredentials,
+    expires_at: Option<i64>,
+    ttl_if_no_expiry: Option<i64>,
+}
+
+static CACHE: Mutex<BTreeMap<String, CachedAwsCredentials>> = Mutex::new(BTreeMap::new());
+
+pub(super) fn clear_cache() {
+    CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+}
+
+fn cached(
+    key: String,
+    now: i64,
+    load: impl FnOnce() -> Result<LoadedAwsCredentials, String>,
+) -> Result<SigCredentials, String> {
+    {
+        let mut cache = CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = cache.get(&key) {
+            if now < entry.refresh_at {
+                return Ok(entry.credentials.clone());
+            }
+            cache.remove(&key);
+        }
+    }
+    let LoadedAwsCredentials {
+        credentials,
+        expires_at,
+        ttl_if_no_expiry,
+    } = load()?;
+    let refresh_at = match expires_at {
+        Some(expires_at) => {
+            if expires_at <= now {
+                return Err("AWS credential source returned expired credentials".to_owned());
+            }
+            expires_at - AWS_REFRESH_LEEWAY_SECONDS
+        }
+        None => now + ttl_if_no_expiry.unwrap_or(AWS_UNKNOWN_EXPIRY_TTL_SECONDS),
+    };
+    if refresh_at > now {
+        let mut cache = CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.insert(
+            key,
+            CachedAwsCredentials {
+                credentials: credentials.clone(),
+                refresh_at,
+            },
+        );
+    }
+    Ok(credentials)
+}
+
+fn aws_profile_name(env: &dyn EnvSource, native: &NativeConfig) -> String {
+    clean(native.profile.clone())
+        .or_else(|| env.get("AWS_PROFILE"))
+        .or_else(|| env.get("AWS_DEFAULT_PROFILE"))
+        .unwrap_or_else(|| "default".to_owned())
+}
+
+fn profile_has_explicit_source(env: &dyn EnvSource, native: &NativeConfig) -> bool {
+    clean(native.profile.clone()).is_some()
+        || env.get("AWS_PROFILE").is_some()
+        || env.get("AWS_DEFAULT_PROFILE").is_some()
+}
+
+fn aws_config_region(
+    file: &BTreeMap<String, BTreeMap<String, String>>,
+    profile: &str,
+) -> Option<String> {
+    let key = if profile == "default" {
+        "default".to_owned()
+    } else {
+        format!("profile {profile}")
+    };
+    file.get(&key)
+        .or_else(|| file.get(profile))
+        .and_then(|section| section.get("region"))
+        .cloned()
+}
+
+/// Extract a region from a `bedrock-runtime.<region>.amazonaws.com` endpoint.
+pub fn bedrock_region_from_url(base_url: &str) -> Option<String> {
+    let host = crate::registry::base_url_hostname(base_url)?;
+    let rest = host.strip_prefix("bedrock-runtime.")?;
+    let region = rest.strip_suffix(".amazonaws.com")?;
+    (!region.is_empty()).then(|| region.to_owned())
+}
+
+fn config_path(env: &dyn EnvSource) -> PathBuf {
+    clean(env.get("AWS_CONFIG_FILE"))
+        .map(|path| expand_home_with(env, &path))
+        .unwrap_or_else(|| expand_home_with(env, "~/.aws/config"))
+}
+
+fn credentials_path(env: &dyn EnvSource, native: &NativeConfig) -> PathBuf {
+    clean(native.credentials.clone())
+        .map(|path| expand_home_with(env, &path))
+        .or_else(|| {
+            clean(env.get("AWS_SHARED_CREDENTIALS_FILE")).map(|path| expand_home_with(env, &path))
+        })
+        .unwrap_or_else(|| expand_home_with(env, "~/.aws/credentials"))
+}
+
+fn resolve_aws_region_with(env: &dyn EnvSource, native: &NativeConfig, base_url: &str) -> String {
+    let profile = aws_profile_name(env, native);
+    clean(native.region.clone())
+        .or_else(|| env.get("AWS_REGION"))
+        .or_else(|| env.get("AWS_DEFAULT_REGION"))
+        .or_else(|| aws_config_region(&read_ini(&config_path(env)), &profile))
+        .or_else(|| bedrock_region_from_url(base_url))
+        .unwrap_or_else(|| "us-east-1".to_owned())
+}
+
+pub fn resolve_aws_region(native: &NativeConfig, base_url: &str) -> String {
+    resolve_aws_region_with(&ProcessEnv, native, base_url)
+}
+
+/// The runtime base URL for a Bedrock route: an explicit override (used verbatim), else the
+/// profile default adjusted to the resolved region.
+pub fn resolve_bedrock_base_url(explicit: Option<&str>, native: &NativeConfig) -> String {
+    if let Some(url) = explicit.map(str::trim).filter(|url| !url.is_empty()) {
+        return url.trim_end_matches('/').to_owned();
+    }
+    if let Some(url) = clean(credentials::secret("BEDROCK_BASE_URL")) {
+        return url.trim_end_matches('/').to_owned();
+    }
+    let region = resolve_aws_region(native, "");
+    format!("https://bedrock-runtime.{region}.amazonaws.com")
+}
+
+fn env_static_credentials(env: &dyn EnvSource) -> Option<SigCredentials> {
+    let access_key = clean(env.get("AWS_ACCESS_KEY_ID"))?;
+    let secret_key = clean(env.get("AWS_SECRET_ACCESS_KEY"))?;
+    let session_token =
+        clean(env.get("AWS_SESSION_TOKEN")).or_else(|| clean(env.get("AWS_SECURITY_TOKEN")));
+    Some(SigCredentials {
+        access_key,
+        secret_key,
+        session_token,
+    })
+}
+
+fn profile_section(
+    env: &dyn EnvSource,
+    native: &NativeConfig,
+    profile: &str,
+) -> BTreeMap<String, String> {
+    let credentials_file = read_ini(&credentials_path(env, native));
+    let config_file = read_ini(&config_path(env));
+    let mut merged = BTreeMap::new();
+    let config_key = if profile == "default" {
+        "default".to_owned()
+    } else {
+        format!("profile {profile}")
+    };
+    if let Some(section) = config_file
+        .get(&config_key)
+        .or_else(|| config_file.get(profile))
+    {
+        merged.extend(section.clone());
+    }
+    if let Some(section) = credentials_file
+        .get(profile)
+        .or_else(|| credentials_file.get(&config_key))
+    {
+        merged.extend(section.clone());
+    }
+    merged
+}
+
+fn run_credential_process(command: &str, profile: &str) -> Result<String, String> {
+    let mut process = if cfg!(windows) {
+        #[cfg(windows)]
+        use std::os::windows::process::CommandExt;
+        let mut process = Command::new("cmd");
+        process.arg("/C");
+        #[cfg(windows)]
+        process.raw_arg(command);
+        #[cfg(not(windows))]
+        process.arg(command);
+        process
+    } else {
+        let mut process = Command::new("/bin/sh");
+        process.args(["-c", command]);
+        process
+    };
+    let mut child = process
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| {
+            format!("AWS credential_process for profile '{profile}' could not be executed")
+        })?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let read = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(pipe) = pipe {
+                let _ = pipe
+                    .take((MAX_CREDENTIAL_BODY + 1) as u64)
+                    .read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    };
+    let stdout = read(stdout.map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
+    let stderr = read(stderr.map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
+    let deadline = Instant::now() + Duration::from_secs(CREDENTIAL_PROCESS_TIMEOUT_SECONDS);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = stdout.join().unwrap_or_default();
+                let _err = stderr.join().unwrap_or_default();
+                if !status.success() {
+                    let code = status
+                        .code()
+                        .map_or_else(|| "signal".to_owned(), |code| code.to_string());
+                    return Err(format!(
+                        "AWS credential_process for profile '{profile}' exited {code}"
+                    ));
+                }
+                if out.len() > MAX_CREDENTIAL_BODY {
+                    return Err(format!(
+                        "AWS credential_process for profile '{profile}' produced too much output"
+                    ));
+                }
+                return Ok(String::from_utf8_lossy(&out).into_owned());
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout.join();
+                let _ = stderr.join();
+                return Err(format!(
+                    "AWS credential_process for profile '{profile}' timed out"
+                ));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout.join();
+                let _ = stderr.join();
+                return Err(format!(
+                    "AWS credential_process for profile '{profile}' could not be waited on"
+                ));
+            }
+        }
+    }
+}
+
+fn parse_expiration(value: &Value) -> Option<i64> {
+    value
+        .as_str()
+        .and_then(parse_rfc3339)
+        .or_else(|| value.as_i64())
+}
+
+fn parse_credential_process(output: &str, profile: &str) -> Result<LoadedAwsCredentials, String> {
+    let value: Value = serde_json::from_str(output.trim()).map_err(|_| {
+        format!("AWS credential_process for profile '{profile}' returned invalid JSON")
+    })?;
+    if value
+        .get("Version")
+        .and_then(Value::as_i64)
+        .is_some_and(|version| version != 1)
+    {
+        return Err(format!(
+            "AWS credential_process for profile '{profile}' returned an unsupported version"
+        ));
+    }
+    let access_key = value
+        .get("AccessKeyId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            format!("AWS credential_process for profile '{profile}' returned no AccessKeyId")
+        })?
+        .to_owned();
+    let secret_key = value
+        .get("SecretAccessKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            format!("AWS credential_process for profile '{profile}' returned no SecretAccessKey")
+        })?
+        .to_owned();
+    let session_token = value
+        .get("SessionToken")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let expires_at = value.get("Expiration").and_then(parse_expiration);
+    Ok(LoadedAwsCredentials {
+        credentials: SigCredentials {
+            access_key,
+            secret_key,
+            session_token,
+        },
+        expires_at,
+        ttl_if_no_expiry: Some(AWS_UNKNOWN_EXPIRY_TTL_SECONDS),
+    })
+}
+
+fn form_encode(value: &str) -> String {
+    uri_encode(value, true)
+}
+
+fn xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    let value = xml[start..end].trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn sts_endpoint(env: &dyn EnvSource, native: &NativeConfig) -> String {
+    if let Some(endpoint) = clean(env.get("AWS_ENDPOINT_URL_STS"))
+        .or_else(|| clean(env.get("AWS_STS_ENDPOINT")))
+        .or_else(|| clean(env.get("AWS_ENDPOINT_URL")))
+    {
+        return endpoint.trim_end_matches('/').to_owned();
+    }
+    let region = clean(env.get("AWS_STS_REGION"))
+        .or_else(|| clean(env.get("AWS_REGION")))
+        .or_else(|| clean(env.get("AWS_DEFAULT_REGION")))
+        .unwrap_or_else(|| resolve_aws_region_with(env, native, ""));
+    format!("https://sts.{region}.amazonaws.com")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assume_role(
+    env: &dyn EnvSource,
+    http: &dyn CredentialHttp,
+    native: &NativeConfig,
+    source_key: &str,
+    source: &SigCredentials,
+    role_arn: &str,
+    session_name: &str,
+    external_id: Option<&str>,
+    now: i64,
+) -> Result<SigCredentials, String> {
+    let endpoint = sts_endpoint(env, native);
+    let region = clean(env.get("AWS_STS_REGION"))
+        .or_else(|| clean(env.get("AWS_REGION")))
+        .or_else(|| clean(env.get("AWS_DEFAULT_REGION")))
+        .unwrap_or_else(|| resolve_aws_region_with(env, native, ""));
+    let cache_key = format!(
+        "sts:{}:{}:{}:{}:{}:{}:{}",
+        endpoint,
+        role_arn,
+        session_name,
+        external_id.unwrap_or(""),
+        source.access_key,
+        source_key,
+        sha256_hex(source.secret_key.as_bytes())
+    );
+    cached(cache_key, now, || {
+        let mut pairs = vec![
+            ("Action", "AssumeRole"),
+            ("Version", "2011-06-15"),
+            ("RoleArn", role_arn),
+            ("RoleSessionName", session_name),
+            ("DurationSeconds", "3600"),
+        ];
+        if let Some(external_id) = external_id {
+            pairs.push(("ExternalId", external_id));
+        }
+        let body = pairs
+            .iter()
+            .map(|(key, value)| format!("{}={}", form_encode(key), form_encode(value)))
+            .collect::<Vec<_>>()
+            .join("&");
+        let url =
+            reqwest::Url::parse(&endpoint).map_err(|_| "invalid AWS STS endpoint".to_owned())?;
+        let host = match url.port() {
+            Some(port) => format!("{}:{port}", url.host_str().unwrap_or_default()),
+            None => url.host_str().unwrap_or_default().to_owned(),
+        };
+        let timestamp = chrono::Utc::now();
+        let amz_date = timestamp.format("%Y%m%dT%H%M%SZ").to_string();
+        let date = timestamp.format("%Y%m%d").to_string();
+        let mut signed = vec![
+            (
+                "content-type".to_owned(),
+                "application/x-www-form-urlencoded".to_owned(),
+            ),
+            ("host".to_owned(), host.clone()),
+            ("x-amz-date".to_owned(), amz_date.clone()),
+        ];
+        if let Some(token) = &source.session_token {
+            signed.push(("x-amz-security-token".to_owned(), token.clone()));
+        }
+        signed.sort_by(|a, b| a.0.cmp(&b.0));
+        let canonical_headers: String = signed
+            .iter()
+            .map(|(name, value)| format!("{name}:{}\n", collapse_whitespace(value)))
+            .collect();
+        let signed_headers = signed
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>()
+            .join(";");
+        let canonical_request = format!(
+            "POST\n{}\n\n{}\n{}\n{}",
+            canonical_uri(&url),
+            canonical_headers,
+            signed_headers,
+            hex_sha256(body.as_bytes())
+        );
+        let scope = format!("{date}/{region}/sts/aws4_request");
+        let string_to_sign = format!(
+            "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+            hex_sha256(canonical_request.as_bytes())
+        );
+        let key = signing_key(&source.secret_key, &date, &region, "sts");
+        let signature = hex_bytes(&hmac_sha256(&key, string_to_sign.as_bytes()));
+        let authorization = format!(
+            "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
+            source.access_key
+        );
+        let mut headers = vec![
+            (
+                "content-type".to_owned(),
+                "application/x-www-form-urlencoded".to_owned(),
+            ),
+            ("host".to_owned(), host),
+            ("x-amz-date".to_owned(), amz_date),
+            ("authorization".to_owned(), authorization),
+        ];
+        if let Some(token) = &source.session_token {
+            headers.push(("x-amz-security-token".to_owned(), token.clone()));
+        }
+        let response = http.request(
+            "POST",
+            &endpoint,
+            &headers,
+            Some(body.as_bytes()),
+            STS_TIMEOUT,
+        )?;
+        if response.status != 200 {
+            return Err(format!(
+                "AWS STS AssumeRole failed with HTTP {}",
+                response.status
+            ));
+        }
+        let xml = String::from_utf8_lossy(&response.body);
+        let access_key = xml_tag(&xml, "AccessKeyId")
+            .ok_or_else(|| "AWS STS AssumeRole response had no credentials".to_owned())?;
+        let secret_key = xml_tag(&xml, "SecretAccessKey")
+            .ok_or_else(|| "AWS STS AssumeRole response had no credentials".to_owned())?;
+        let session_token = xml_tag(&xml, "SessionToken");
+        let expires_at = xml_tag(&xml, "Expiration").and_then(|value| parse_rfc3339(&value));
+        Ok(LoadedAwsCredentials {
+            credentials: SigCredentials {
+                access_key,
+                secret_key,
+                session_token,
+            },
+            expires_at,
+            ttl_if_no_expiry: Some(AWS_UNKNOWN_EXPIRY_TTL_SECONDS),
+        })
+    })
+}
+
+fn resolve_named_profile(
+    env: &dyn EnvSource,
+    http: &dyn CredentialHttp,
+    native: &NativeConfig,
+    profile: &str,
+    now: i64,
+    depth: usize,
+) -> Result<SigCredentials, String> {
+    if depth > 4 {
+        return Err("AWS profile source chain is too deep or cyclic".to_owned());
+    }
+    let section = profile_section(env, native, profile);
+    if section.is_empty() {
+        return Err(format!(
+            "AWS profile '{profile}' was not found in shared config/credentials files"
+        ));
+    }
+    if let Some(command) = section
+        .get("credential_process")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        let key = format!(
+            "process:{}:{}:{}",
+            profile,
+            credentials_path(env, native).display(),
+            sha256_hex(command.as_bytes())
+        );
+        return cached(key, now, || {
+            let output = run_credential_process(command, profile)?;
+            parse_credential_process(&output, profile)
+        });
+    }
+    if let Some(role_arn) = section
+        .get("role_arn")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        let source = match section
+            .get("source_profile")
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+        {
+            Some(source_profile) => {
+                resolve_named_profile(env, http, native, source_profile, now, depth + 1)?
+            }
+            None => match section
+                .get("credential_source")
+                .map(|value| value.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("environment") | Some("env") => {
+                    env_static_credentials(env).ok_or_else(|| {
+                        "AWS assume-role credential_source=Environment but environment keys are missing"
+                            .to_owned()
+                    })?
+                }
+                Some("ec2instancemetadata") | Some("ec2") => fetch_imds(env, http, now)?,
+                Some("ecscontainer") | Some("ecs") => fetch_ecs(env, http, now)?,
+                Some(other) => {
+                    return Err(format!(
+                        "AWS profile '{profile}' uses unsupported credential_source '{other}'"
+                    ));
+                }
+                None => env_static_credentials(env).ok_or_else(|| {
+                    format!(
+                        "AWS profile '{profile}' has role_arn but no source_profile or ambient credentials"
+                    )
+                })?,
+            },
+        };
+        let session_name = section
+            .get("role_session_name")
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .unwrap_or("hermes-session");
+        let external_id = section
+            .get("external_id")
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty());
+        return assume_role(
+            env,
+            http,
+            native,
+            profile,
+            &source,
+            role_arn,
+            session_name,
+            external_id,
+            now,
+        );
+    }
+    let access = section
+        .get("aws_access_key_id")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty());
+    let secret = section
+        .get("aws_secret_access_key")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty());
+    if let (Some(access), Some(secret)) = (access, secret) {
+        let session_token = section
+            .get("aws_session_token")
+            .or_else(|| section.get("aws_security_token"))
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        return Ok(SigCredentials {
+            access_key: access.to_owned(),
+            secret_key: secret.to_owned(),
+            session_token,
+        });
+    }
+    Err(format!(
+        "AWS profile '{profile}' has no usable credentials (set keys, credential_process, or role_arn)"
+    ))
+}
+
+fn parse_metadata_credentials(
+    body: &[u8],
+    source_label: &str,
+) -> Result<LoadedAwsCredentials, String> {
+    let value: Value = serde_json::from_slice(body)
+        .map_err(|_| format!("{source_label} returned invalid credentials JSON"))?;
+    if let Some(code) = value.get("Code").and_then(Value::as_str)
+        && !code.eq_ignore_ascii_case("Success")
+    {
+        return Err(format!("{source_label} returned an error status"));
+    }
+    let access_key = value
+        .get("AccessKeyId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("{source_label} returned no AccessKeyId"))?
+        .to_owned();
+    let secret_key = value
+        .get("SecretAccessKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("{source_label} returned no SecretAccessKey"))?
+        .to_owned();
+    let session_token = value
+        .get("Token")
+        .or_else(|| value.get("SessionToken"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let expires_at = value
+        .get("Expiration")
+        .and_then(parse_expiration)
+        .or_else(|| {
+            value
+                .get("ExpiresAt")
+                .and_then(Value::as_str)
+                .and_then(parse_rfc3339)
+        });
+    Ok(LoadedAwsCredentials {
+        credentials: SigCredentials {
+            access_key,
+            secret_key,
+            session_token,
+        },
+        expires_at,
+        ttl_if_no_expiry: Some(AWS_UNKNOWN_EXPIRY_TTL_SECONDS),
+    })
+}
+
+fn fetch_ecs(
+    env: &dyn EnvSource,
+    http: &dyn CredentialHttp,
+    now: i64,
+) -> Result<SigCredentials, String> {
+    let endpoint = if let Some(relative) = clean(env.get("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"))
+    {
+        if !relative.starts_with('/') {
+            return Err("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI must start with '/'".to_owned());
+        }
+        format!("http://169.254.170.2{relative}")
+    } else if let Some(full) = clean(env.get("AWS_CONTAINER_CREDENTIALS_FULL_URI")) {
+        full
+    } else {
+        return Err("no ECS credential endpoint configured".to_owned());
+    };
+    let _url =
+        reqwest::Url::parse(&endpoint).map_err(|_| "invalid ECS credential endpoint".to_owned())?;
+    let authorization = clean(env.get("AWS_CONTAINER_AUTHORIZATION_TOKEN")).or_else(|| {
+        clean(env.get("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE"))
+            .map(|path| expand_home_with(env, &path))
+            .and_then(|path| read_bounded_file(&path))
+            .and_then(|value| clean(Some(value)))
+    });
+    let key = format!(
+        "ecs:{}:{}",
+        endpoint,
+        sha256_hex(authorization.as_deref().unwrap_or("").as_bytes())
+    );
+    cached(key, now, || {
+        let mut headers = Vec::new();
+        if let Some(token) = authorization.as_deref() {
+            headers.push(("authorization".to_owned(), token.to_owned()));
+        }
+        let response = http.request("GET", &endpoint, &headers, None, ECS_TIMEOUT)?;
+        if response.status != 200 {
+            return Err(format!(
+                "AWS ECS credential endpoint failed with HTTP {}",
+                response.status
+            ));
+        }
+        parse_metadata_credentials(&response.body, "AWS ECS credential endpoint")
+    })
+}
+
+fn fetch_imds(
+    env: &dyn EnvSource,
+    http: &dyn CredentialHttp,
+    now: i64,
+) -> Result<SigCredentials, String> {
+    if env
+        .get("AWS_EC2_METADATA_DISABLED")
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+    {
+        return Err("AWS EC2 metadata is disabled".to_owned());
+    }
+    let base = clean(env.get("AWS_EC2_METADATA_SERVICE_ENDPOINT"))
+        .or_else(|| clean(env.get("AWS_METADATA_SERVICE_ENDPOINT")))
+        .unwrap_or_else(|| "http://169.254.169.254".to_owned());
+    let base = base.trim_end_matches('/').to_owned();
+    let _base_url =
+        reqwest::Url::parse(&base).map_err(|_| "invalid AWS metadata endpoint".to_owned())?;
+
+    // One cache entry per metadata endpoint; the role name and token are resolved inside.
+    let key = format!("imds:{base}");
+    cached(key, now, || {
+        let token_url = format!("{base}/latest/api/token");
+        let token_headers = vec![(
+            "x-aws-ec2-metadata-token-ttl-seconds".to_owned(),
+            "21600".to_owned(),
+        )];
+        let token = match http.request("PUT", &token_url, &token_headers, None, IMDS_TIMEOUT) {
+            Ok(response) if response.status == 200 => {
+                let token = String::from_utf8_lossy(&response.body).trim().to_owned();
+                (!token.is_empty()).then_some(token)
+            }
+            Ok(response) if matches!(response.status, 403..=405) => None,
+            Ok(response) => {
+                return Err(format!(
+                    "AWS IMDS token request failed with HTTP {}",
+                    response.status
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+        let mut headers = Vec::new();
+        if let Some(token) = token.as_deref() {
+            headers.push(("x-aws-ec2-metadata-token".to_owned(), token.to_owned()));
+        }
+        let roles_url = format!("{base}/latest/meta-data/iam/security-credentials/");
+        let response = http.request("GET", &roles_url, &headers, None, IMDS_TIMEOUT)?;
+        if response.status != 200 {
+            return Err(format!(
+                "AWS IMDS role listing failed with HTTP {}",
+                response.status
+            ));
+        }
+        let role = String::from_utf8_lossy(&response.body)
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .ok_or_else(|| "AWS IMDS returned no instance role".to_owned())?
+            .to_owned();
+        if role.contains('/') || role.contains('?') || role.contains('#') {
+            return Err("AWS IMDS returned an invalid role name".to_owned());
+        }
+        let credentials_url = format!("{base}/latest/meta-data/iam/security-credentials/{role}");
+        let response = http.request("GET", &credentials_url, &headers, None, IMDS_TIMEOUT)?;
+        if response.status != 200 {
+            return Err(format!(
+                "AWS IMDS credential request failed with HTTP {}",
+                response.status
+            ));
+        }
+        parse_metadata_credentials(&response.body, "AWS IMDS")
+    })
+}
+
+fn resolve_aws_auth_with(
+    env: &dyn EnvSource,
+    http: &dyn CredentialHttp,
+    native: &NativeConfig,
+    inline_key: Option<&str>,
+    base_url: &str,
+    now: i64,
+) -> Result<AwsAuth, String> {
+    let bearer = clean(inline_key.map(str::to_owned))
+        .or_else(|| clean(native.api_key.clone()))
+        .or_else(|| {
+            native
+                .key_env
+                .as_deref()
+                .and_then(|name| env.get(name))
+                .and_then(|value| clean(Some(value)))
+        })
+        .or_else(|| env.get("AWS_BEARER_TOKEN_BEDROCK"));
+    if let Some(token) = bearer
+        && token != "aws-sdk"
+        && token != "no-key-required"
+    {
+        return Ok(AwsAuth::Bearer(token));
+    }
+    let region = resolve_aws_region_with(env, native, base_url);
+    if let Some(credentials) = env_static_credentials(env) {
+        return Ok(AwsAuth::SigV4 {
+            access_key: credentials.access_key,
+            secret_key: credentials.secret_key,
+            session_token: credentials.session_token,
+            region,
+        });
+    }
+    let profile = aws_profile_name(env, native);
+    let section_exists = !profile_section(env, native, &profile).is_empty();
+    if section_exists || profile_has_explicit_source(env, native) {
+        match resolve_named_profile(env, http, native, &profile, now, 0) {
+            Ok(credentials) => {
+                return Ok(AwsAuth::SigV4 {
+                    access_key: credentials.access_key,
+                    secret_key: credentials.secret_key,
+                    session_token: credentials.session_token,
+                    region,
+                });
+            }
+            Err(error) if section_exists => return Err(error),
+            Err(_) => {}
+        }
+    }
+    if env.get("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI").is_some()
+        || env.get("AWS_CONTAINER_CREDENTIALS_FULL_URI").is_some()
+    {
+        let credentials = fetch_ecs(env, http, now)?;
+        return Ok(AwsAuth::SigV4 {
+            access_key: credentials.access_key,
+            secret_key: credentials.secret_key,
+            session_token: credentials.session_token,
+            region,
+        });
+    }
+    match fetch_imds(env, http, now) {
+        Ok(credentials) => Ok(AwsAuth::SigV4 {
+            access_key: credentials.access_key,
+            secret_key: credentials.secret_key,
+            session_token: credentials.session_token,
+            region,
+        }),
+        Err(_) => Err(
+            "No AWS credentials available for Bedrock. Set AWS_BEARER_TOKEN_BEDROCK, AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY, AWS_PROFILE (shared credentials/config, credential_process, or role_arn), ECS container credentials, or an EC2 instance role, or configure model.api_key / model.credentials / model.profile."
+                .to_owned(),
+        ),
+    }
+}
+
+/// Resolve Bedrock auth. `inline_key` is a route credential (usually the Bedrock API key).
+pub fn resolve_aws_auth(
+    native: &NativeConfig,
+    inline_key: Option<&str>,
+    base_url: &str,
+) -> Result<AwsAuth, String> {
+    resolve_aws_auth_with(
+        &ProcessEnv,
+        &RealHttp,
+        native,
+        inline_key,
+        base_url,
+        now_unix(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::test_support::{MapEnv, ScriptedHttp, ok_json, ok_xml, status};
+    use serde_json::json;
+
+    fn native() -> NativeConfig {
+        NativeConfig {
+            region: Some("eu-west-1".to_owned()),
+            ..NativeConfig::default()
+        }
+    }
+
+    fn sig_parts(auth: AwsAuth) -> (String, String, Option<String>, String) {
+        match auth {
+            AwsAuth::SigV4 {
+                access_key,
+                secret_key,
+                session_token,
+                region,
+            } => (access_key, secret_key, session_token, region),
+            AwsAuth::Bearer(_) => panic!("expected SigV4"),
+        }
+    }
+
+    #[test]
+    fn precedence_bearer_then_env_then_profile() {
+        let env = MapEnv::new(&[
+            ("AWS_BEARER_TOKEN_BEDROCK", "bearer-key"),
+            ("AWS_ACCESS_KEY_ID", "env-access"),
+            ("AWS_SECRET_ACCESS_KEY", "env-secret"),
+        ]);
+        let http = ScriptedHttp::new(Vec::new());
+        let auth =
+            resolve_aws_auth_with(&env, &http, &native(), None, "http://127.0.0.1", 1).unwrap();
+        assert!(matches!(auth, AwsAuth::Bearer(token) if token == "bearer-key"));
+
+        let env = MapEnv::new(&[
+            ("AWS_ACCESS_KEY_ID", "env-access"),
+            ("AWS_SECRET_ACCESS_KEY", "env-secret"),
+        ]);
+        let (access, secret, _, region) = sig_parts(
+            resolve_aws_auth_with(&env, &http, &native(), None, "http://127.0.0.1", 1).unwrap(),
+        );
+        assert_eq!(
+            (access.as_str(), secret.as_str()),
+            ("env-access", "env-secret")
+        );
+        assert_eq!(region, "eu-west-1");
+    }
+
+    #[test]
+    fn credential_process_is_cached_and_expiry_refreshes() {
+        let dir = tempfile::tempdir().unwrap();
+        let credentials = dir.path().join("credentials");
+        let command = if cfg!(windows) {
+            "echo {\"Version\": 1, \"AccessKeyId\": \"PROCKEY\", \"SecretAccessKey\": \"procsecret\", \"SessionToken\": \"proctoken\", \"Expiration\": \"2099-01-01T00:00:00Z\"}"
+        } else {
+            "printf '%s' '{\"Version\": 1, \"AccessKeyId\": \"PROCKEY\", \"SecretAccessKey\": \"procsecret\", \"SessionToken\": \"proctoken\", \"Expiration\": \"2099-01-01T00:00:00Z\"}'"
+        };
+        std::fs::write(
+            &credentials,
+            format!("[work]\ncredential_process = {command}\n"),
+        )
+        .unwrap();
+        let env = MapEnv::new(&[("AWS_PROFILE", "work")]);
+        let native = NativeConfig {
+            region: Some("us-west-2".to_owned()),
+            credentials: Some(credentials.display().to_string()),
+            ..NativeConfig::default()
+        };
+        let http = ScriptedHttp::new(Vec::new());
+        let first =
+            resolve_aws_auth_with(&env, &http, &native, None, "http://127.0.0.1", 100).unwrap();
+        let second =
+            resolve_aws_auth_with(&env, &http, &native, None, "http://127.0.0.1", 100).unwrap();
+        let (access, secret, token, _) = sig_parts(first);
+        assert_eq!(access, "PROCKEY");
+        assert_eq!(secret, "procsecret");
+        assert_eq!(token.as_deref(), Some("proctoken"));
+        assert!(matches!(second, AwsAuth::SigV4 { .. }));
+    }
+
+    #[test]
+    fn ecs_credentials_use_loopback_injection_token_and_cache() {
+        let env = MapEnv::new(&[
+            (
+                "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                "http://127.0.0.1:9/creds",
+            ),
+            ("AWS_CONTAINER_AUTHORIZATION_TOKEN", "ecs-auth-token"),
+        ]);
+        let http = ScriptedHttp::new(vec![
+            ok_json(json!({
+                "AccessKeyId": "ECSKEY",
+                "SecretAccessKey": "ecssecret",
+                "Token": "ecstoken",
+                "Expiration": "2099-01-01T00:00:00Z"
+            })),
+            Err("should not be called twice".to_owned()),
+        ]);
+        let auth =
+            resolve_aws_auth_with(&env, &http, &native(), None, "http://127.0.0.1", 10).unwrap();
+        let (access, _, token, _) = sig_parts(auth);
+        assert_eq!(access, "ECSKEY");
+        assert_eq!(token.as_deref(), Some("ecstoken"));
+        let requests = http.requests();
+        assert_eq!(requests[0].1, "http://127.0.0.1:9/creds");
+        assert!(
+            requests[0]
+                .2
+                .iter()
+                .any(|(key, value)| key == "authorization" && value == "ecs-auth-token")
+        );
+        let again =
+            resolve_aws_auth_with(&env, &http, &native(), None, "http://127.0.0.1", 11).unwrap();
+        assert!(matches!(again, AwsAuth::SigV4 { .. }));
+    }
+
+    #[test]
+    fn imds_v2_fetches_token_role_and_credentials() {
+        let base = "http://127.0.0.1:10";
+        let env = MapEnv::new(&[("AWS_EC2_METADATA_SERVICE_ENDPOINT", base)]);
+        let http = ScriptedHttp::new(vec![
+            Ok(HttpResponse {
+                status: 200,
+                body: b"imds-token".to_vec(),
+            }),
+            Ok(HttpResponse {
+                status: 200,
+                body: b"hermes-role\n".to_vec(),
+            }),
+            ok_json(json!({
+                "Code": "Success",
+                "AccessKeyId": "IMDSKEY",
+                "SecretAccessKey": "imdssecret",
+                "Token": "imdstoken",
+                "Expiration": "2099-01-01T00:00:00Z"
+            })),
+        ]);
+        let auth =
+            resolve_aws_auth_with(&env, &http, &native(), None, "http://127.0.0.1", 20).unwrap();
+        let (access, _, token, _) = sig_parts(auth);
+        assert_eq!(access, "IMDSKEY");
+        assert_eq!(token.as_deref(), Some("imdstoken"));
+        let requests = http.requests();
+        assert_eq!(requests[0].0, "PUT");
+        assert_eq!(requests[0].1, format!("{base}/latest/api/token"));
+        assert_eq!(
+            requests[2].1,
+            format!("{base}/latest/meta-data/iam/security-credentials/hermes-role")
+        );
+        assert!(
+            requests[2]
+                .2
+                .iter()
+                .any(|(key, value)| key == "x-aws-ec2-metadata-token" && value == "imds-token")
+        );
+    }
+
+    #[test]
+    fn assume_role_signs_sts_request_and_returns_temporary_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let credentials = dir.path().join("credentials");
+        std::fs::write(
+            &credentials,
+            "[base]\naws_access_key_id = BASEKEY\naws_secret_access_key = basesecret\naws_session_token = basetoken\n\n[work]\nrole_arn = arn:aws:iam::123456789012:role/demo\nsource_profile = base\nrole_session_name = hermes-test\n",
+        )
+        .unwrap();
+        let env = MapEnv::new(&[
+            ("AWS_PROFILE", "work"),
+            ("AWS_ENDPOINT_URL_STS", "http://127.0.0.1:11/sts"),
+        ]);
+        let native = NativeConfig {
+            region: Some("us-east-1".to_owned()),
+            credentials: Some(credentials.display().to_string()),
+            ..NativeConfig::default()
+        };
+        let http = ScriptedHttp::new(vec![ok_xml(
+            "<AssumeRoleResponse><AssumeRoleResult><Credentials><AccessKeyId>ROLEKEY</AccessKeyId><SecretAccessKey>rolesecret</SecretAccessKey><SessionToken>roletoken</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleResult></AssumeRoleResponse>",
+        )]);
+        let auth =
+            resolve_aws_auth_with(&env, &http, &native, None, "http://127.0.0.1", 30).unwrap();
+        let (access, secret, token, _) = sig_parts(auth);
+        assert_eq!(access, "ROLEKEY");
+        assert_eq!(secret, "rolesecret");
+        assert_eq!(token.as_deref(), Some("roletoken"));
+        let requests = http.requests();
+        assert_eq!(requests[0].1, "http://127.0.0.1:11/sts");
+        assert!(
+            requests[0]
+                .2
+                .iter()
+                .any(|(key, value)| key == "authorization"
+                    && value.starts_with("AWS4-HMAC-SHA256 Credential=BASEKEY/"))
+        );
+        let body = String::from_utf8(requests[0].3.clone().unwrap()).unwrap();
+        assert!(body.contains("Action=AssumeRole"));
+        assert!(body.contains("RoleArn=arn%3Aaws%3Aiam%3A%3A123456789012%3Arole%2Fdemo"));
+    }
+
+    #[test]
+    fn expired_and_failed_credential_sources_redact_secrets() {
+        let env = MapEnv::new(&[(
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+            "http://127.0.0.1:12/creds",
+        )]);
+        let http = ScriptedHttp::new(vec![ok_json(json!({
+            "AccessKeyId": "OLDKEY",
+            "SecretAccessKey": "oldsecret",
+            "Token": "oldtoken",
+            "Expiration": "1970-01-01T00:00:01Z"
+        }))]);
+        let error = resolve_aws_auth_with(&env, &http, &native(), None, "http://127.0.0.1", 40)
+            .unwrap_err();
+        assert!(error.contains("expired"));
+        assert!(!error.contains("oldsecret"));
+        assert!(!error.contains("oldtoken"));
+
+        let env = MapEnv::new(&[(
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+            "http://127.0.0.1:13/creds",
+        )]);
+        let http = ScriptedHttp::new(vec![status(500)]);
+        let error = resolve_aws_auth_with(&env, &http, &native(), None, "http://127.0.0.1", 41)
+            .unwrap_err();
+        assert!(!error.contains("super-secret-should-not-leak"));
+        assert!(error.contains("500") || error.contains("No AWS credentials"));
+    }
+}

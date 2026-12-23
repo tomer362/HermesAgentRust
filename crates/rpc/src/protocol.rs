@@ -22,6 +22,18 @@ pub const UNKNOWN_PARAMS_KEY: i32 = 4000;
 pub const SESSION_NOT_LIVE: i32 = 4001;
 /// A required prompt/correction text was missing.
 pub const TEXT_REQUIRED: i32 = 4002;
+/// An empty slash command reached the worker.
+pub const EMPTY_COMMAND: i32 = 4004;
+/// A requested session id/lookup key was missing.
+pub const SESSION_KEY_REQUIRED: i32 = 4006;
+/// A slash command name is not in the command registry.
+pub const UNKNOWN_COMMAND: i32 = 4011;
+/// A required `cwd` parameter was missing.
+pub const CWD_REQUIRED: i32 = 4016;
+/// A required title/hidden flag was missing.
+pub const TITLE_REQUIRED: i32 = 4021;
+/// A title is already held by another session.
+pub const TITLE_CONFLICT: i32 = 4022;
 /// A required `session_id` (or stored lookup key) was missing.
 pub const SESSION_ID_REQUIRED: i32 = 4006;
 /// A stored session lookup found nothing.

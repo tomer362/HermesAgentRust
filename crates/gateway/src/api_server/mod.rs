@@ -1325,8 +1325,8 @@ async fn prepare_gateway_turn(
 ) -> Result<PreparedGatewayTurn> {
     let streaming = stream.is_some();
     let config_source = profiles::read_config(profile_root)?;
-    let config =
-        ModelConfig::parse(&config_source).context("read selected profile model settings")?;
+    let config = ModelConfig::parse_for_profile(profile_root, &config_source)
+        .context("read selected profile model settings")?;
     let mut compaction = crate::compaction::policy(&config);
     compaction.archive_root = Some(profile_root.to_path_buf());
     let mut custom = providers::main_route(&config, None, None);
@@ -1633,13 +1633,14 @@ async fn prepare_gateway_turn(
         session_scope: Some(session_id.clone()),
         native: config.native.clone(),
     };
-    let model = auxiliary::apply_for(
+    let model = auxiliary::apply_for_native(
         profile_root,
         Some(&session_id),
         model,
         &main_model_name,
         &config.compression,
         &config.custom_providers,
+        &config.native,
     );
     if let Some(stream) = stream {
         let grants = hermes_sqlite::SqliteApprovalGrants::open(profile_root.to_path_buf())

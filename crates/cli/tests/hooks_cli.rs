@@ -596,3 +596,86 @@ fn doctor_walks_events_in_config_order() {
         "{listed}"
     );
 }
+
+#[test]
+fn test_fires_configured_outbound_webhooks() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (sender, receiver) = mpsc::channel::<(String, String)>();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let read = stream.read(&mut chunk).unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+                let text = String::from_utf8_lossy(&buffer).into_owned();
+                if let Some(index) = text.find("\r\n\r\n") {
+                    let head = &text[..index];
+                    let content_length = head
+                        .lines()
+                        .find_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            key.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if buffer.len() >= index + 4 + content_length {
+                        let body = text[index + 4..index + 4 + content_length].to_owned();
+                        let _ = sender.send((head.to_owned(), body));
+                        break;
+                    }
+                }
+            }
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    let config = format!(
+        "hooks:\n  outbound:\n    - url: http://{address}/hook\n      name: audit\n      events: [on_session_end]\n      secret: s3cret\n"
+    );
+    seed(&state, &config, r#"{"approvals":[]}"#);
+    let output = cli(&state, &["hooks", "test", "on_session_end"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = stdout(&output);
+    assert!(
+        text.contains("Firing outbound webhook(s) for event 'on_session_end'"),
+        "{text}"
+    );
+    assert!(
+        text.contains("audit (on_session_end) HTTP Some(200)"),
+        "{text}"
+    );
+    let (head, body) = receiver
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("webhook request");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("x-hermes-event: on_session_end"),
+        "{head}"
+    );
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("x-hermes-signature-256: sha256="),
+        "{head}"
+    );
+    let payload: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(payload["hook_event_name"], "on_session_end");
+    assert_eq!(payload["profile"], "coder");
+    assert_eq!(payload["session_id"], "test-session");
+}

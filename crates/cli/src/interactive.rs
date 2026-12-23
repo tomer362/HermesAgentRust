@@ -1874,7 +1874,8 @@ impl Repl {
 
     async fn collect_picker_providers(&self) -> Vec<PickerProvider> {
         let raw = crate::profiles::read_config(&self.root).unwrap_or_default();
-        let config = hermes_config::model::ModelConfig::parse(&raw).unwrap_or_default();
+        let config = hermes_config::model::ModelConfig::parse_for_profile(&self.root, &raw)
+            .unwrap_or_default();
         let mut providers = Vec::new();
         for entry in &config.custom_providers.entries {
             let slug = entry
@@ -2169,7 +2170,7 @@ impl Repl {
     async fn try_switch_request(&mut self, request: SwitchRequest) -> Result<(), String> {
         let session_id = self.session.id().to_string();
         let raw = crate::profiles::read_config(&self.root).map_err(|e| e.to_string())?;
-        let config = hermes_config::model::ModelConfig::parse(&raw)
+        let config = hermes_config::model::ModelConfig::parse_for_profile(&self.root, &raw)
             .map_err(|e| format!("Could not reload profile model settings: {e}"))?;
         let old_name = self.model.name().map(str::to_owned);
         let Some(old_name) = old_name else {
@@ -2327,13 +2328,14 @@ impl Repl {
                 ))
             })
             .map_err(|e| format!("Could not switch to {target}: {e:#}"))?;
-            let built = crate::auxiliary::apply_for(
+            let built = crate::auxiliary::apply_for_native(
                 &self.root,
                 Some(&session_id),
                 built,
                 &target,
                 &config.compression,
                 &config.custom_providers,
+                &config.native,
             );
             new_main = Some(crate::background_review::MainRoute {
                 base_url: base.clone(),
@@ -2520,7 +2522,9 @@ impl Repl {
             Some(Restore::Name(name)) => {
                 let config = crate::profiles::read_config(&self.root)
                     .ok()
-                    .and_then(|raw| hermes_config::model::ModelConfig::parse(&raw).ok())
+                    .and_then(|raw| {
+                        hermes_config::model::ModelConfig::parse_for_profile(&self.root, &raw).ok()
+                    })
                     .unwrap_or_default();
                 self.model.set_name(&name, &config);
             }
@@ -2632,8 +2636,10 @@ impl Repl {
             model.unwrap_or("(unknown)"),
             self.provider.as_deref().unwrap_or("unknown")
         ));
-        let config =
-            hermes_config::model::ModelConfig::parse(&crate::profiles::read_config(&self.root)?)?;
+        let config = hermes_config::model::ModelConfig::parse_for_profile(
+            &self.root,
+            &crate::profiles::read_config(&self.root)?,
+        )?;
         let reasoning = self
             .model
             .reasoning()

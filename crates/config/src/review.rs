@@ -51,6 +51,29 @@ fn integer(node: &saphyr::Yaml<'_>) -> Option<i64> {
 }
 
 impl ReviewConfig {
+    /// Parse and resolve secret references in the `background_review` route.
+    pub fn parse_for_profile(root: &std::path::Path, document: &str) -> io::Result<Self> {
+        let mut config = Self::parse(document)?;
+        if let Some(route) = config.route.as_mut() {
+            let resolver = crate::secret_refs::SecretResolver::for_profile(root);
+            let fail = |error: crate::secret_refs::SecretError| io::Error::other(error);
+            resolver
+                .resolve_optional(&mut route.provider)
+                .map_err(fail)?;
+            resolver.resolve_optional(&mut route.model).map_err(fail)?;
+            resolver
+                .resolve_optional(&mut route.base_url)
+                .map_err(fail)?;
+            resolver
+                .resolve_optional(&mut route.api_key)
+                .map_err(fail)?;
+            resolver
+                .resolve_optional(&mut route.key_env)
+                .map_err(fail)?;
+        }
+        Ok(config)
+    }
+
     /// A missing or malformed section keeps every default, as upstream's fail-open reads do.
     pub fn parse(document: &str) -> io::Result<Self> {
         let mut config = Self::default();

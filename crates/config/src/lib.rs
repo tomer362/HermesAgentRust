@@ -27,5 +27,6 @@ mod schema_sections;
 pub mod secret_refs;
 pub mod terminal;
 pub mod toolsets;
+pub mod vault;
 pub mod web;
 mod yaml;

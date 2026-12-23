@@ -99,7 +99,7 @@ impl SessionSource {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum MessageType {
     #[default]
     Text,
@@ -337,6 +337,10 @@ pub trait Platform: Send + Sync {
     async fn chat_info(&self, chat_id: &str) -> Value {
         serde_json::json!({"name": chat_id, "type": "dm"})
     }
+
+    /// Attach the gateway messenger for adapters that deliver cross-platform responses
+    /// (webhook response routing). Adapters that do not need it ignore this.
+    fn attach_messenger(&self, _messenger: std::sync::Arc<crate::messaging::GatewayMessenger>) {}
 
     /// Processing lifecycle hook fired when a turn starts (e.g. 👀 reaction).
     async fn on_processing_start(&self, _event: &MessageEvent) {}

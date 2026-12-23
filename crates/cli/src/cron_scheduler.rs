@@ -592,6 +592,8 @@ fn platform_known(name: &str) -> bool {
             | "mattermost"
             | "teams"
             | "email"
+            | "sms"
+            | "webhook"
             | "api_server"
             | "local"
     )
@@ -1054,7 +1056,8 @@ pub async fn tick(
         return Ok(report);
     }
     let config_source = profiles::read_config(&config.root).unwrap_or_default();
-    let model_config = ModelConfig::parse(&config_source).context("read profile model settings")?;
+    let model_config = ModelConfig::parse_for_profile(&config.root, &config_source)
+        .context("read profile model settings")?;
     let profile_zone = model_config
         .timezone
         .as_deref()

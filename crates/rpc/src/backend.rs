@@ -163,7 +163,8 @@ impl ProfileBackend {
 
     fn parse_config(&self) -> Result<ModelConfig, String> {
         let raw = read_config(&self.profile_root).map_err(|error| format!("{error:#}"))?;
-        ModelConfig::parse(&raw).map_err(|error| format!("{error:#}"))
+        ModelConfig::parse_for_profile(&self.profile_root, &raw)
+            .map_err(|error| format!("{error:#}"))
     }
 
     fn route_info_for_config(&self, config: &ModelConfig) -> RouteInfo {
@@ -421,7 +422,8 @@ impl ProfileBackend {
             };
 
         let raw_config = read_config(&root).context("read selected profile config")?;
-        let mut config = ModelConfig::parse(&raw_config).context("parse profile model settings")?;
+        let mut config = ModelConfig::parse_for_profile(&root, &raw_config)
+            .context("parse profile model settings")?;
         let explicit_provider = request
             .provider
             .as_deref()
@@ -618,13 +620,14 @@ impl ProfileBackend {
                 hermes_providers::pool::route_pool_key(config.provider.as_deref(), route.as_ref());
             let built =
                 built.with_pool(hermes_providers::pool::lease(&root, pool_key.as_deref()))?;
-            auxiliary::apply_for(
+            auxiliary::apply_for_native(
                 &root,
                 Some(request.session_id.as_str()),
                 built,
                 &model_name,
                 &config.compression,
                 &config.custom_providers,
+                &config.native,
             )
         };
         let max_model_calls = config.max_turns.unwrap_or(DEFAULT_MAX_MODEL_CALLS);

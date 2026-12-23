@@ -75,6 +75,9 @@ impl PlatformRegistry {
         registry.register(crate::signal::entry());
         registry.register(crate::mattermost::entry());
         registry.register(crate::teams::entry());
+        registry.register(crate::webhook::entry());
+        registry.register(crate::email::entry());
+        registry.register(crate::sms::entry());
         registry
     }
 

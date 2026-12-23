@@ -346,6 +346,21 @@ section! {
         persist_switch_by_default: bool = false,
         providers: Value = Value::Null,
         entra: Value = Value::Null,
+        region: Option<String> = None,
+        deployment: Option<String> = None,
+        deployment_name: Option<String> = None,
+        api_version: Option<String> = None,
+        azure_api_version: Option<String> = None,
+        auth_mode: Option<String> = None,
+        credentials: Option<String> = None,
+        credentials_path: Option<String> = None,
+        credentials_file: Option<String> = None,
+        profile: Option<String> = None,
+        aws_profile: Option<String> = None,
+        key_env: Option<String> = None,
+        api_key_env: Option<String> = None,
+        project_id: Option<String> = None,
+        entra_scope: Option<String> = None,
     }
 }
 

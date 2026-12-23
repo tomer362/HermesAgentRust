@@ -331,6 +331,7 @@ pub async fn run(profiles: &Profiles, profile: Option<&str>, action: SessionsAct
                 chat_type,
                 branch,
                 include_archived: false,
+                include_hidden: false,
             };
             let entries =
                 tokio::task::spawn_blocking(move || hermes_sqlite::list_sessions(&root, &filters))

@@ -225,11 +225,20 @@ pub fn resolve_entry_route(
     env: &ProfileEnv,
 ) -> Result<Route, String> {
     let normalized = catalog::normalize_provider(&entry.provider);
-    let explicit_key = entry.resolve_api_key(env);
+    let explicit_key = match entry.api_key.as_deref() {
+        Some(key) if key.contains("${") => Some(
+            hermes_config::secret_refs::resolve_text_for_profile(Some(profile_root), key)
+                .map_err(|error| error.to_string())?
+                .trim()
+                .to_owned(),
+        )
+        .filter(|key| !key.is_empty()),
+        _ => entry.resolve_api_key(env),
+    };
 
     // Configured custom provider by name/key.
     if let Ok(text) = hermes_config::profile_config::read_config(profile_root)
-        && let Ok(config) = ModelConfig::parse(&text)
+        && let Ok(config) = ModelConfig::parse_for_profile(profile_root, &text)
         && let Some(custom) = crate::custom::find(&config.custom_providers, &entry.provider)
     {
         let mut route = crate::custom::route(

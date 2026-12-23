@@ -303,13 +303,14 @@ pub(crate) fn build_model(
     let pool_key =
         hermes_providers::pool::route_pool_key(config.provider.as_deref(), custom.as_ref());
     let built = built.with_pool(hermes_providers::pool::lease(root, pool_key.as_deref()))?;
-    Ok(crate::auxiliary::apply_for(
+    Ok(crate::auxiliary::apply_for_native(
         root,
         None,
         built,
         &main_model_name,
         &config.compression,
         &config.custom_providers,
+        &config.native,
     ))
 }
 

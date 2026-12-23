@@ -196,12 +196,78 @@ pub struct SessionRow {
     pub source: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionHistory {
+    pub count: usize,
+    pub messages: Vec<TranscriptMessage>,
+}
+
+impl SessionHistory {
+    pub fn from_value(value: &Value) -> Self {
+        let messages: Vec<TranscriptMessage> = value
+            .get("messages")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(TranscriptMessage::from_value)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let count = value
+            .get("count")
+            .and_then(Value::as_u64)
+            .map_or(messages.len(), |count| count as usize);
+        Self { count, messages }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionUsage {
+    pub model: String,
+    pub input: u64,
+    pub output: u64,
+    pub reasoning: u64,
+    pub prompt: u64,
+    pub completion: u64,
+    pub total: u64,
+    pub calls: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub cost_usd: Option<f64>,
+}
+
+impl SessionUsage {
+    pub fn from_value(value: &Value) -> Self {
+        Self {
+            model: string_field(value, "model"),
+            input: u64_field(value, "input"),
+            output: u64_field(value, "output"),
+            reasoning: u64_field(value, "reasoning"),
+            prompt: u64_field(value, "prompt"),
+            completion: u64_field(value, "completion"),
+            total: u64_field(value, "total"),
+            calls: u64_field(value, "calls"),
+            cache_read: u64_field(value, "cache_read"),
+            cache_write: u64_field(value, "cache_write"),
+            cost_usd: value.get("cost_usd").and_then(Value::as_f64),
+        }
+    }
+}
+
 pub fn parse_session_create_result(value: &Value) -> SessionCreateResult {
     SessionCreateResult::from_value(value)
 }
 
 pub fn parse_session_snapshot(value: &Value) -> SessionSnapshot {
     SessionSnapshot::from_value(value)
+}
+
+pub fn parse_session_history(value: &Value) -> SessionHistory {
+    SessionHistory::from_value(value)
+}
+
+pub fn parse_session_usage(value: &Value) -> SessionUsage {
+    SessionUsage::from_value(value)
 }
 
 pub fn parse_session_list(value: &Value) -> Vec<SessionRow> {
