@@ -258,18 +258,59 @@ impl WorkerConfig {
         self
     }
 
+    /// Materialize the embedded worker entry script in the profile cache (the script is too
+    /// large to pass via `-c` on Windows) and return its path.
+    fn worker_script_path(&self) -> Result<PathBuf, WorkerError> {
+        let dir = self.profile.join("cache").join("plugins");
+        std::fs::create_dir_all(&dir).map_err(|error| {
+            WorkerError::Config(format!("create plugin worker cache dir failed: {error}"))
+        })?;
+        let path = dir.join("worker_entry.py");
+        let current = std::fs::read_to_string(&path).ok();
+        if current.as_deref() != Some(WORKER_ENTRY_SCRIPT) {
+            let temporary = dir.join(format!(
+                ".worker_entry.{}.{}.tmp",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |elapsed| elapsed.as_nanos())
+            ));
+            std::fs::write(&temporary, WORKER_ENTRY_SCRIPT).map_err(|error| {
+                WorkerError::Config(format!("write plugin worker script failed: {error}"))
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ =
+                    std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600));
+            }
+            if let Err(error) = std::fs::rename(&temporary, &path)
+                && !path.exists()
+            {
+                let _ = std::fs::remove_file(&temporary);
+                return Err(WorkerError::Config(format!(
+                    "publish plugin worker script failed: {error}"
+                )));
+            }
+            let _ = std::fs::remove_file(&temporary);
+        }
+        Ok(path)
+    }
+
     /// Spawn argv: launcher prefix plus configured/embedded worker command.
     pub fn argv(&self) -> Result<Vec<String>, WorkerError> {
         let base = match &self.command {
             Some(command) if !command.is_empty() => command.clone(),
             Some(_) => return Err(WorkerError::Config("worker command is empty".to_owned())),
-            None => vec![
-                if cfg!(windows) { "python" } else { "python3" }.to_owned(),
-                "-I".to_owned(),
-                "-u".to_owned(),
-                "-c".to_owned(),
-                WORKER_ENTRY_SCRIPT.to_owned(),
-            ],
+            None => {
+                let script = self.worker_script_path()?;
+                vec![
+                    if cfg!(windows) { "python" } else { "python3" }.to_owned(),
+                    "-I".to_owned(),
+                    "-u".to_owned(),
+                    script.to_string_lossy().into_owned(),
+                ]
+            }
         };
         let mut argv = self.launcher.clone();
         argv.extend(base);
