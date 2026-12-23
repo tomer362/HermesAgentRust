@@ -169,6 +169,21 @@ fn validate_python_interpreter(raw: &str) -> std::result::Result<String, String>
     Ok(expanded.display().to_string())
 }
 
+fn bash_executable() -> std::ffi::OsString {
+    #[cfg(windows)]
+    {
+        for base in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+            if let Ok(dir) = std::env::var(base) {
+                let candidate = Path::new(&dir).join("Git").join("bin").join("bash.exe");
+                if candidate.is_file() {
+                    return candidate.into_os_string();
+                }
+            }
+        }
+    }
+    "bash".into()
+}
+
 fn script_command(path: &Path, interpreter: Option<&str>) -> std::result::Result<Command, String> {
     let ext = path
         .extension()
@@ -176,7 +191,7 @@ fn script_command(path: &Path, interpreter: Option<&str>) -> std::result::Result
         .unwrap_or("")
         .to_ascii_lowercase();
     let mut command = if matches!(ext.as_str(), "sh" | "bash") {
-        let mut command = Command::new("bash");
+        let mut command = Command::new(bash_executable());
         let script_arg = if cfg!(windows) {
             let text = path.to_string_lossy();
             let text = text.strip_prefix(r"\\?\").unwrap_or(&text);

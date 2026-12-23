@@ -1,17 +1,19 @@
 //! Integration-style tests over the real gateway router (auth, profile prefix, session/jobs
 //! resources, room grants and fail-closed paths).
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, body::Bytes};
 use hermes_sqlite::SqliteResponseStore;
+use ring::rand::SystemRandom;
+use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -48,6 +50,7 @@ fn test_state() -> (TempDir, GatewayState) {
         dashboard: Arc::new(
             super::dashboard::DashboardState::from_environment().expect("test dashboard state"),
         ),
+        metrics: Arc::new(super::ApiMetrics::default()),
         ws_chat: Arc::new(hermes_rpc::RpcServer::with_profile_backend(root.clone())),
     };
     (directory, state)
@@ -577,6 +580,26 @@ async fn cron_fire_verifies_jwt_dedupes_fire_at_and_honours_estop() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["status"], "duplicate");
 
+    // Drain marker refuses a fresh fire with gateway_draining and Retry-After 1.
+    let drain_path = directory
+        .path()
+        .join("profiles")
+        .join("tester")
+        .join(".drain_request.json");
+    std::fs::write(&drain_path, json!({"action": "drain"}).to_string()).unwrap();
+    let (status, body, headers) = request_headers(
+        &app,
+        Method::POST,
+        "/api/cron/fire",
+        &[("authorization", &auth)],
+        Some(json!({"job_id": job_id, "fire_at": "2026-01-01T00:02:00Z"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "gateway_draining");
+    assert_eq!(headers["retry-after"], "1");
+    std::fs::remove_file(&drain_path).unwrap();
+
     // ESTOP refuses a fresh fire with Retry-After 60.
     std::fs::write(
         directory
@@ -972,6 +995,12 @@ async fn session_chat_model_lock_and_idempotency_replay() {
     assert_eq!(response_headers["x-hermes-session-id"], "chat-1");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
+    let (status, health, _) = request(&app, Method::GET, "/health/detailed", Some(KEY), None).await;
+    assert_eq!(status, StatusCode::OK, "{health}");
+    assert_eq!(health["metrics_today"]["requests"], 1);
+    assert_eq!(health["metrics_today"]["tokens"], 5);
+    assert_eq!(health["api_server"]["active_runs"], 0);
+
     let (status, body, _) = request_headers(
         &app,
         Method::POST,
@@ -1076,4 +1105,338 @@ async fn session_chat_stream_emits_ordered_events_and_done() {
         assert!(text.contains(name), "missing {name} in {text}");
     }
     assert!(text.contains("Mock reply"), "{text}");
+}
+
+fn b64url_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0] as u32;
+        let second = chunk.get(1).copied().unwrap_or(0) as u32;
+        let third = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (first << 16) | (second << 8) | third;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn ec_public_jwk(key: &EcdsaKeyPair, kid: &str, curve: &str, alg: &str) -> Value {
+    let public = key.public_key().as_ref();
+    let size = (public.len() - 1) / 2;
+    json!({
+        "kty": "EC",
+        "crv": curve,
+        "kid": kid,
+        "x": b64url_encode(&public[1..1 + size]),
+        "y": b64url_encode(&public[1 + size..]),
+        "use": "sig",
+        "alg": alg,
+    })
+}
+
+fn generate_ec_key() -> EcdsaKeyPair {
+    let rng = SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap()
+}
+
+fn mint_es256_jwt(key: &EcdsaKeyPair, kid: &str) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let header = json!({"alg": "ES256", "typ": "JWT", "kid": kid});
+    let payload = json!({
+        "aud": "agent:test",
+        "iss": "https://portal.example.test",
+        "purpose": "cron_fire",
+        "iat": now,
+        "nbf": now - 5,
+        "exp": now + 3000,
+    });
+    let signing_input = format!(
+        "{}.{}",
+        b64url_encode(header.to_string().as_bytes()),
+        b64url_encode(payload.to_string().as_bytes())
+    );
+    let rng = SystemRandom::new();
+    let signature = key.sign(&rng, signing_input.as_bytes()).unwrap();
+    format!("{signing_input}.{}", b64url_encode(signature.as_ref()))
+}
+
+#[tokio::test]
+async fn native_health_detailed_skills_toolsets_and_model_options_auth_and_prefix() {
+    let (_directory, state) = test_state();
+    std::fs::write(
+        state.profile_root.join("config.yaml"),
+        "platform_toolsets:\n  api_server: [skills]\n",
+    )
+    .unwrap();
+    let skill_dir = state.profile_root.join("skills").join("demo-skill");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo-skill\ndescription: Demo skill for GET /v1/skills\n---\n\n# Demo\n",
+    )
+    .unwrap();
+    let app = app(state);
+
+    for path in [
+        "/health/detailed",
+        "/v1/skills",
+        "/v1/toolsets",
+        "/api/model/options",
+    ] {
+        let (status, body, _) = request(&app, Method::GET, path, None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: {body}");
+        assert_eq!(body["error"]["code"], "gateway_auth_failed");
+    }
+
+    let (status, body, _) = request(&app, Method::GET, "/health/detailed", Some(KEY), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["platform"], "hermes-agent");
+    assert_eq!(body["gateway_state"], "running");
+    assert_eq!(body["gateway_drainable"], true);
+    assert_eq!(body["readiness"]["status"], "ok");
+    assert!(body["readiness"]["checks"]["state_db"]["status"].is_string());
+    assert!(body["platforms"]["api_server"]["metrics"]["metrics_today"].is_object());
+    assert!(body["pid"].is_u64());
+    assert!(body["updated_at"].is_string());
+
+    let (status, body, _) = request(
+        &app,
+        Method::GET,
+        "/p/tester/health/detailed",
+        Some(KEY),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body, _) = request(
+        &app,
+        Method::GET,
+        "/p/other/health/detailed",
+        Some(KEY),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["code"], "profile_unknown");
+
+    let (status, body, _) = request(&app, Method::GET, "/v1/skills", Some(KEY), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["object"], "list");
+    let skills = body["data"].as_array().unwrap();
+    let demo = skills
+        .iter()
+        .find(|row| row["name"] == "demo-skill")
+        .expect("demo skill listed");
+    assert_eq!(demo["description"], "Demo skill for GET /v1/skills");
+    assert_eq!(demo.as_object().unwrap().len(), 3);
+
+    let (status, body, _) = request(&app, Method::GET, "/v1/toolsets", Some(KEY), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["object"], "list");
+    assert_eq!(body["platform"], "api_server");
+    let rows = body["data"].as_array().unwrap();
+    let skills_row = rows.iter().find(|row| row["name"] == "skills").unwrap();
+    assert_eq!(skills_row["enabled"], true);
+    assert!(
+        skills_row["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool == "skills_list")
+    );
+    let todo_row = rows.iter().find(|row| row["name"] == "todo").unwrap();
+    assert_eq!(todo_row["enabled"], false);
+
+    let (status, body, _) = request(&app, Method::GET, "/api/model/options", Some(KEY), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let default_rows = body["providers"].as_array().unwrap().len();
+    assert!(default_rows > 0);
+    let (status, body, _) = request(
+        &app,
+        Method::GET,
+        "/api/model/options?include_unconfigured=false",
+        Some(KEY),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["providers"].as_array().unwrap().len() <= default_rows);
+    let (status, body, _) = request(
+        &app,
+        Method::GET,
+        "/p/tester/api/model/options",
+        Some(KEY),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["providers"].is_array());
+    let (status, body, _) = request(
+        &app,
+        Method::GET,
+        "/p/other/api/model/options",
+        Some(KEY),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["code"], "profile_unknown");
+}
+
+#[tokio::test]
+async fn drain_marker_refuses_new_agent_work_but_keeps_health_and_stale_markers_ignored() {
+    let (_directory, state) = test_state();
+    let root = state.profile_root.clone();
+    let app = app(state);
+    std::fs::write(
+        root.join(".drain_request.json"),
+        json!({"action": "drain", "principal": "test"}).to_string(),
+    )
+    .unwrap();
+
+    let cases = [
+        (
+            "/v1/chat/completions",
+            json!({"model": "test-model", "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+        ("/v1/responses", json!({"input": "hi"})),
+        ("/v1/runs", json!({"input": "hi"})),
+        ("/api/sessions/any/chat", json!({"message": "hi"})),
+        ("/api/sessions/any/chat/stream", json!({"message": "hi"})),
+    ];
+    for (path, body) in cases {
+        let (status, response, headers) =
+            request(&app, Method::POST, path, Some(KEY), Some(body)).await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{path}: {response}"
+        );
+        assert_eq!(response["error"]["code"], "gateway_draining");
+        assert_eq!(headers["retry-after"], "1");
+    }
+
+    let (status, body, _) = request(&app, Method::GET, "/health", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "ok");
+
+    let (status, body, _) = request(&app, Method::GET, "/health/detailed", Some(KEY), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["gateway_state"], "draining");
+    assert_eq!(body["gateway_drainable"], false);
+    assert_eq!(body["gateway_busy"], false);
+
+    // A stale marker (older than the one-hour bound) is ignored.
+    std::fs::write(
+        root.join(".drain_request.json"),
+        json!({"action": "drain", "requested_at": "2000-01-01T00:00:00Z"}).to_string(),
+    )
+    .unwrap();
+    let (status, body, _) = request(
+        &app,
+        Method::POST,
+        "/api/sessions/missing/chat",
+        Some(KEY),
+        Some(json!({"message": "hi"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "session_not_found");
+}
+
+#[tokio::test]
+async fn cron_fire_verifies_es256_via_jwks_caches_and_refreshes_rotated_kid() {
+    let (directory, state) = test_state();
+    let app = app(state);
+    let (status, body, _) = request(
+        &app,
+        Method::POST,
+        "/api/jobs",
+        Some(KEY),
+        Some(json!({"name": "nightly", "schedule": "every 5m", "prompt": "summarize"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let job_id = body["job"]["id"].as_str().unwrap().to_owned();
+
+    let key1 = generate_ec_key();
+    let key2 = generate_ec_key();
+    let jwk1 = ec_public_jwk(&key1, "ec1", "P-256", "ES256");
+    let jwk2 = ec_public_jwk(&key2, "ec2", "P-256", "ES256");
+    let keys = Arc::new(Mutex::new(vec![jwk1]));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let server_keys = Arc::clone(&keys);
+    let server_hits = Arc::clone(&hits);
+    let jwks_app = Router::new().route(
+        "/jwks",
+        get(move || {
+            let keys = Arc::clone(&server_keys);
+            let hits = Arc::clone(&server_hits);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let keys = keys.lock().unwrap().clone();
+                Json(json!({"keys": keys}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, jwks_app).await.unwrap();
+    });
+    let root_config = format!(
+        "cron:\n  chronos:\n    expected_audience: agent:test\n    portal_url: https://portal.example.test\n    nas_jwks_url: http://{address}/jwks\n"
+    );
+    std::fs::write(directory.path().join("config.yaml"), root_config).unwrap();
+
+    let token1 = mint_es256_jwt(&key1, "ec1");
+    let auth1 = format!("Bearer {token1}");
+    let (status, body, _) = request_headers(
+        &app,
+        Method::POST,
+        "/api/cron/fire",
+        &[("authorization", &auth1)],
+        Some(json!({"job_id": job_id, "fire_at": "2026-01-01T00:00:00Z"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // The second fire reuses the cached JWKS (no second HTTP fetch).
+    let (status, body, _) = request_headers(
+        &app,
+        Method::POST,
+        "/api/cron/fire",
+        &[("authorization", &auth1)],
+        Some(json!({"job_id": job_id, "fire_at": "2026-01-01T00:05:00Z"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // A rotated kid not in the cached set triggers one refresh and then verifies.
+    *keys.lock().unwrap() = vec![jwk2];
+    let token2 = mint_es256_jwt(&key2, "ec2");
+    let auth2 = format!("Bearer {token2}");
+    let (status, body, _) = request_headers(
+        &app,
+        Method::POST,
+        "/api/cron/fire",
+        &[("authorization", &auth2)],
+        Some(json!({"job_id": job_id, "fire_at": "2026-01-01T00:10:00Z"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
 }
