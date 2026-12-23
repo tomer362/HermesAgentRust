@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 
 use hermes_config::credentials;
-use hermes_config::model::{AuxiliaryRoute, CompressionConfig};
+use hermes_config::model::{AuxiliaryRoute, CompressionConfig, NativeConfig};
 use hermes_config::providers::{CustomProvider, CustomProviders};
 use serde_json::Value;
 
@@ -37,7 +37,15 @@ pub fn apply(
     config: &CompressionConfig,
     providers: &CustomProviders,
 ) -> ChatModel {
-    apply_at(None, None, model, main_model, config, providers)
+    apply_at(
+        None,
+        None,
+        model,
+        main_model,
+        config,
+        providers,
+        &NativeConfig::default(),
+    )
 }
 
 /// [`apply`] with the selected profile root and conversation session id, so an auxiliary route
@@ -50,6 +58,29 @@ pub fn apply_for(
     config: &CompressionConfig,
     providers: &CustomProviders,
 ) -> ChatModel {
+    apply_for_native(
+        profile_root,
+        session_id,
+        model,
+        main_model,
+        config,
+        providers,
+        &NativeConfig::default(),
+    )
+}
+
+/// [`apply_for`] with the profile's main [`NativeConfig`] propagated into the auxiliary route
+/// (and overridden by any native fields declared on `auxiliary.<task>`).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_for_native(
+    profile_root: &Path,
+    session_id: Option<&str>,
+    model: ChatModel,
+    main_model: &str,
+    config: &CompressionConfig,
+    providers: &CustomProviders,
+    native: &NativeConfig,
+) -> ChatModel {
     apply_at(
         Some(profile_root),
         session_id,
@@ -57,9 +88,11 @@ pub fn apply_for(
         main_model,
         config,
         providers,
+        native,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_at(
     profile_root: Option<&Path>,
     session_id: Option<&str>,
@@ -67,6 +100,7 @@ fn apply_at(
     main_model: &str,
     config: &CompressionConfig,
     providers: &CustomProviders,
+    native: &NativeConfig,
 ) -> ChatModel {
     let route = config.auxiliary.as_ref().and_then(|route| {
         resolve_context(
@@ -77,6 +111,7 @@ fn apply_at(
             providers,
             Vec::new(),
             None,
+            native,
         )
     });
     model
@@ -105,6 +140,7 @@ pub fn resolve(
         providers,
         definitions,
         system_prompt,
+        &NativeConfig::default(),
     )
 }
 
@@ -118,6 +154,30 @@ pub fn resolve_for(
     definitions: Vec<serde_json::Value>,
     system_prompt: Option<String>,
 ) -> Option<(ChatModel, String)> {
+    resolve_for_native(
+        profile_root,
+        session_id,
+        route,
+        main_model,
+        providers,
+        definitions,
+        system_prompt,
+        &NativeConfig::default(),
+    )
+}
+
+/// [`resolve_for`] with the profile's main [`NativeConfig`] merged under route overrides.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_for_native(
+    profile_root: &Path,
+    session_id: Option<&str>,
+    route: &AuxiliaryRoute,
+    main_model: &str,
+    providers: &CustomProviders,
+    definitions: Vec<serde_json::Value>,
+    system_prompt: Option<String>,
+    native: &NativeConfig,
+) -> Option<(ChatModel, String)> {
     resolve_context(
         Some(profile_root),
         session_id,
@@ -126,9 +186,11 @@ pub fn resolve_for(
         providers,
         definitions,
         system_prompt,
+        native,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_context(
     profile_root: Option<&Path>,
     session_id: Option<&str>,
@@ -137,6 +199,7 @@ fn resolve_context(
     providers: &CustomProviders,
     definitions: Vec<serde_json::Value>,
     system_prompt: Option<String>,
+    native: &NativeConfig,
 ) -> Option<(ChatModel, String)> {
     let effective_root: Option<PathBuf> = profile_root
         .map(Path::to_path_buf)
@@ -215,6 +278,7 @@ fn resolve_context(
             main_model,
             definitions,
             system_prompt,
+            native,
         );
     }
 
@@ -405,7 +469,9 @@ fn resolve_profile_route(
     main_model: &str,
     definitions: Vec<serde_json::Value>,
     system_prompt: Option<String>,
+    native_base: &NativeConfig,
 ) -> Option<(ChatModel, String)> {
+    let native = route.merged_native(native_base);
     let explicit_key = route
         .api_key
         .clone()
@@ -435,29 +501,26 @@ fn resolve_profile_route(
         .clone()
         .unwrap_or_else(|| profile.base_url.to_owned());
     if key.is_none() && profile.name == "bedrock" {
-        key = match crate::native::resolve_aws_auth(
-            &hermes_config::model::NativeConfig::default(),
-            None,
-            &base_for_native,
-        ) {
+        key = match crate::native::resolve_aws_auth(&native, None, &base_for_native) {
             Ok(crate::native::AwsAuth::Bearer(token)) => Some(token),
             Ok(crate::native::AwsAuth::SigV4 { .. }) => Some("aws-sdk".to_owned()),
             Err(_) => None,
         };
     }
     if key.is_none() && matches!(profile.name, "gemini" | "vertex") {
-        key = crate::native::resolve_gemini_auth(
-            Some(profile.name),
-            &base_for_native,
-            &hermes_config::model::NativeConfig::default(),
-            None,
-        )
-        .ok()
-        .map(|auth| auth.expose().to_owned());
+        let route_key =
+            crate::native::gemini_route_key(Some(profile.name), &base_for_native, &native);
+        if !route_key.is_empty() {
+            key = Some(route_key);
+        }
     }
     if key.is_none() && profile.name == "azure-foundry" {
         key = credentials::secret("AZURE_FOUNDRY_ACCESS_TOKEN")
             .or_else(|| credentials::secret("AZURE_ACCESS_TOKEN"));
+        if key.is_none() && crate::native::azure_uses_bearer_auth(&native) {
+            // The adapter resolves/mints the bearer token from the Entra chain per request.
+            key = Some(String::new());
+        }
     }
     if key.is_none() {
         if crate::registry::requires_credential(profile) {
@@ -480,6 +543,16 @@ fn resolve_profile_route(
         base_url = Some(url);
     }
     let base_url = base_url.unwrap_or_else(|| {
+        if profile.name == "bedrock" {
+            return crate::native::resolve_bedrock_base_url(None, &native)
+                .trim_end_matches('/')
+                .to_owned();
+        }
+        if matches!(profile.name, "gemini" | "vertex") {
+            return crate::native::resolve_gemini_route_base_url(Some(profile.name), None, &native)
+                .trim_end_matches('/')
+                .to_owned();
+        }
         profile
             .aux_base_url_env
             .and_then(credentials::secret)
@@ -504,6 +577,7 @@ fn resolve_profile_route(
         .plain(&base_url, model, definitions, system_prompt)
         .ok()?;
     let chat = transport.with_key(chat, key).ok()?;
+    let chat = chat.with_native_options(&native);
     let mut headers = crate::request_policy::default_headers(Some(profile.name), &base_url);
     if is_opencode_target(profile.name, &base_url) {
         let key = session_id
@@ -929,6 +1003,66 @@ mod tests {
         .expect("resolved");
         assert_eq!(label, "openrouter");
         assert_eq!(model.name(), Some("cheap"));
+    }
+
+    #[test]
+    fn native_settings_propagate_to_auxiliary_routes_and_route_overrides_win() {
+        let dir = tempfile::tempdir().unwrap();
+        let credentials = dir.path().join("credentials");
+        std::fs::write(
+            &credentials,
+            "[aux]\naws_access_key_id = AUXKEY\naws_secret_access_key = auxsecret\n",
+        )
+        .unwrap();
+        let config = ModelConfig::parse(&format!(
+            "model:\n  provider: bedrock\n  default: main-model\n  region: us-east-1\n  profile: main\nauxiliary:\n  compression:\n    provider: bedrock\n    model: cheap\n    region: eu-west-1\n    profile: aux\n    credentials: {}\n",
+            credentials.display()
+        ))
+        .unwrap();
+        let route = config.compression.auxiliary.as_ref().expect("route");
+        let (model, label) = resolve_for_native(
+            dir.path(),
+            None,
+            route,
+            "main-model",
+            &config.custom_providers,
+            Vec::new(),
+            None,
+            &config.native,
+        )
+        .expect("auxiliary bedrock route resolves");
+        assert_eq!(label, "bedrock");
+        let native = model.native_config().expect("bedrock model native config");
+        assert_eq!(native.region.as_deref(), Some("eu-west-1"));
+        assert_eq!(native.profile.as_deref(), Some("aux"));
+        assert_eq!(
+            native.credentials.as_deref(),
+            Some(credentials.to_str().unwrap())
+        );
+
+        let plain = ModelConfig::parse(&format!(
+            "model:\n  provider: bedrock\n  region: us-east-1\n  profile: aux\n  credentials: {}\nauxiliary: {{compression: {{provider: bedrock, model: cheap}}}}\n",
+            credentials.display()
+        ))
+        .unwrap();
+        let route = plain.compression.auxiliary.as_ref().expect("route");
+        let (model, _) = resolve_for_native(
+            dir.path(),
+            None,
+            route,
+            "main-model",
+            &plain.custom_providers,
+            Vec::new(),
+            None,
+            &plain.native,
+        )
+        .expect("inherited bedrock native config resolves");
+        assert_eq!(
+            model
+                .native_config()
+                .and_then(|native| native.region.as_deref()),
+            Some("us-east-1")
+        );
     }
 
     #[test]

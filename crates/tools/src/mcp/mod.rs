@@ -5,25 +5,33 @@
 //! framing with bounded frames and timeouts, Streamable HTTP and legacy HTTP+SSE transports,
 //! OAuth token storage/refresh, TLS client certificates, proxy bypass/options, URL/header
 //! fail-closed validation, reconnect/retry policy, `initialize` / `tools/list` pagination /
-//! `tools/call`, schema normalization and name collision handling, result rendering and
-//! adapter types that plug into the tool dispatcher. Interactive OAuth login/DCR, sampling/
-//! elicitation, utility resource/prompt tools, schema caching and long-lived background
-//! multi-server supervision are intentionally outside this bounded core.
+//! `tools/call`, resources/prompts discovery and utility tools, server notification refresh,
+//! injectable sampling/elicitation handlers, interactive OAuth (PKCE loopback, DCR, device flow),
+//! schema caching and a bounded multi-server supervisor.
 
+pub mod cache;
 pub mod client;
 pub mod config;
 pub mod content;
+pub mod interactive;
 pub mod oauth;
 pub mod registry;
 pub mod schema;
+pub mod supervisor;
 pub mod transport;
 
 #[cfg(test)]
 mod tests;
 
+pub use cache::{
+    CACHE_FILENAME, cache_path, config_fingerprint, get_cached_entry, tools_from_cache_entry,
+    utility_tools_from_cache_entry, write_cache_entry,
+};
 pub use client::{
-    InitializeResult, ListedTool, MAX_FRAME_BYTES, MAX_LIST_PAGES, McpClient, McpError,
-    PROTOCOL_VERSION, ReconnectPolicy, build_safe_env, resolve_command,
+    ClientOptions, InitializeResult, ListedPrompt, ListedResource, ListedTool, MAX_FRAME_BYTES,
+    MAX_LIST_PAGES, McpClient, McpError, McpNotification, PROTOCOL_VERSION, PromptArgument,
+    PromptGetResult, ReconnectPolicy, ResourceReadResult, ToolsListMeta, UtilityKind,
+    build_safe_env, resolve_command,
 };
 pub use config::{
     DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_TOOL_TIMEOUT_SECS, LifecycleConfig, OAuthConfig,
@@ -31,11 +39,28 @@ pub use config::{
     parse_servers_with_profile, render_text, try_load_servers,
 };
 pub use content::{CallToolResult, sanitize_error, tool_error_json};
+pub use interactive::{
+    AsyncFnSamplingHandler, ElicitationAction, ElicitationHandler, ElicitationRequest,
+    ElicitationResponse, FnElicitationHandler, FnSamplingHandler, InteractiveMetrics,
+    SafeElicitationPolicy, SamplingHandler, SamplingRequest, SamplingResponse,
+    ScriptedSamplingHandler, format_elicitation_summary, safe_consent_content,
+    validate_sampling_response,
+};
 pub use oauth::{
-    HermesTokenStorage, OAuthToken, TokenStorage, access_token, redact_url, safe_filename,
+    AuthorizationPrompt, AuthorizationPromptFn, DEVICE_GRANT, DevicePrompt, DevicePromptFn,
+    HermesTokenStorage, LoginFlow, LoginOutcome, OAuthToken, TokenStorage, access_token,
+    discover_metadata, login_authorization_code, login_device, pkce_s256, redact_url,
+    safe_filename,
 };
 pub use registry::{McpServerConnection, McpTool, McpToolSet, builtin_tool_names};
-pub use schema::{AdaptedTool, adapt_server_tools, adapt_tool, normalize_input_schema};
+pub use schema::{
+    AdaptedTool, adapt_server_tools, adapt_tool, adapt_utility_tool, normalize_input_schema,
+    utility_tool_specs,
+};
+pub use supervisor::{
+    McpSupervisor, SupervisedServer, SupervisedServerSnapshot, SupervisorState,
+    supervised_from_client,
+};
 pub use transport::{
     HttpTransport, MAX_HTTP_BODY_BYTES, RemoteTransport, is_streamable_http_rejection,
     proxy_for_url, validate_remote_url,

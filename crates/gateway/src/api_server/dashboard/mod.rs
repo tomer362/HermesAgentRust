@@ -877,6 +877,23 @@ pub(super) async fn compat_session_chat(
     finish_dashboard_response(response, uri.path())
 }
 
+pub(super) async fn compat_model_options(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if use_gateway_session_handler(&state, &headers) {
+        return super::model_options(State(state), Query(query), headers).await;
+    }
+    if let Err(response) = gate_check(&state, &Method::GET, uri.path(), uri.query(), &headers) {
+        return finish_dashboard_response(response, uri.path());
+    }
+    let path = uri.path().to_owned();
+    let response = model_options(State(state), uri).await.into_response();
+    finish_dashboard_response(response, &path)
+}
+
 pub(super) async fn compat_session_chat_stream(
     State(state): State<GatewayState>,
     Path(session_id): Path<String>,
@@ -912,7 +929,6 @@ pub(super) fn router(state: GatewayState) -> Router {
         .route("/api/config/schema", get(config_schema))
         .route("/api/env", get(get_env))
         .route("/api/model/info", get(model_info))
-        .route("/api/model/options", get(model_options))
         .route("/api/model/recommended-default", get(recommended_default))
         .route("/api/providers", get(model_options))
         .route("/api/models", get(model_options))
@@ -1650,6 +1666,18 @@ async fn model_options(State(state): State<GatewayState>, uri: Uri) -> Json<Valu
     let query = uri.query();
     let include_unconfigured = query_bool(query, "include_unconfigured", false);
     let explicit_only = query_bool(query, "explicit_only", false);
+    Json(model_options_payload(
+        &state,
+        include_unconfigured,
+        explicit_only,
+    ))
+}
+
+pub(super) fn model_options_payload(
+    state: &GatewayState,
+    include_unconfigured: bool,
+    explicit_only: bool,
+) -> Value {
     let raw = read_config(&state.profile_root).unwrap_or_default();
     let config = document::merged_config_for_profile(&state.profile_root, &raw)
         .unwrap_or_else(|_| json!({}));
@@ -1766,11 +1794,11 @@ async fn model_options(State(state): State<GatewayState>, uri: Uri) -> Json<Valu
             "env_vars": [],
         }));
     }
-    Json(json!({
+    json!({
         "providers": rows,
         "model": current_model,
         "provider": current_provider,
-    }))
+    })
 }
 
 async fn recommended_default(State(state): State<GatewayState>, uri: Uri) -> Json<Value> {
@@ -1900,7 +1928,7 @@ fn toolset_enabled(raw: &str, name: &str) -> bool {
     }
 }
 
-async fn tools_toolsets(State(state): State<GatewayState>) -> Json<Value> {
+pub(super) fn toolset_rows(state: &GatewayState) -> Vec<Value> {
     let raw = read_config(&state.profile_root).unwrap_or_default();
     let mut rows = Vec::new();
     for toolset in TOOLSETS {
@@ -1923,7 +1951,11 @@ async fn tools_toolsets(State(state): State<GatewayState>) -> Json<Value> {
             "tools": tools,
         }));
     }
-    Json(Value::Array(rows))
+    rows
+}
+
+async fn tools_toolsets(State(state): State<GatewayState>) -> Json<Value> {
+    Json(Value::Array(toolset_rows(&state)))
 }
 
 async fn terminal_backends(State(state): State<GatewayState>) -> Json<Value> {

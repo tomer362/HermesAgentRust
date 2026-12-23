@@ -1009,3 +1009,37 @@ fn reset_step_and_cancel_error_frame_imports() {
     let frame = error_frame(json!(7), -32601, "unknown method: x");
     assert_eq!(frame["error"]["code"], -32601);
 }
+
+#[test]
+fn session_history_and_usage_protocol_parsers_track_gateway_shapes() {
+    let history = hermes_tui::protocol::parse_session_history(&json!({
+        "count": 2,
+        "messages": [
+            {"role": "user", "text": "hello"},
+            {"role": "assistant", "text": "world"}
+        ]
+    }));
+    assert_eq!(history.count, 2);
+    assert_eq!(history.messages.len(), 2);
+    assert_eq!(history.messages[0].role, "user");
+    assert_eq!(history.messages[1].text, "world");
+
+    let usage = hermes_tui::protocol::parse_session_usage(&json!({
+        "model": "fake-model",
+        "input": 10,
+        "output": 4,
+        "reasoning": 1,
+        "prompt": 12,
+        "completion": 4,
+        "total": 16,
+        "calls": 2,
+        "cache_read": 2,
+        "cache_write": 0,
+        "cost_usd": 0.5
+    }));
+    assert_eq!(usage.model, "fake-model");
+    assert_eq!(usage.total, 16);
+    assert_eq!(usage.calls, 2);
+    assert_eq!(usage.reasoning, 1);
+    assert_eq!(usage.cost_usd, Some(0.5));
+}

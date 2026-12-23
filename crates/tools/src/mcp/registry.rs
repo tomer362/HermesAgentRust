@@ -2,15 +2,18 @@
 //! provider-safe [`McpTool`]s and a [`McpToolSet`] dispatches registry names back to raw server
 //! names. The dispatcher attaches these through `Tools::with_mcp_tools` / `with_mcp_toolset`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde_json::Value;
 
-use super::client::{InitializeResult, ListedTool, McpClient, McpError};
+use super::cache::{utility_rows_for_config, write_server_cache};
+use super::client::{
+    ClientOptions, InitializeResult, ListedTool, McpClient, McpError, UtilityKind,
+};
 use super::config::{ServerConfig, TrustTier};
 use super::content::tool_error_json;
-use super::schema::{AdaptedTool, adapt_server_tools};
+use super::schema::{AdaptedTool, adapt_server_tools, adapt_utility_tool};
 
 /// Names owned by built-in tools (and aliases) that MCP tools may not shadow.
 pub fn builtin_tool_names() -> BTreeSet<String> {
@@ -24,11 +27,18 @@ pub fn builtin_tool_names() -> BTreeSet<String> {
     names
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum McpToolInvocation {
+    Native,
+    Utility(UtilityKind),
+}
+
 #[derive(Clone)]
 pub struct McpTool {
     adapted: AdaptedTool,
     client: Arc<McpClient>,
     requires_approval: bool,
+    invocation: McpToolInvocation,
 }
 
 impl McpTool {
@@ -38,7 +48,27 @@ impl McpTool {
             adapted,
             client,
             requires_approval,
+            invocation: McpToolInvocation::Native,
         }
+    }
+
+    pub fn utility(
+        adapted: AdaptedTool,
+        kind: UtilityKind,
+        client: Arc<McpClient>,
+        trust: TrustTier,
+    ) -> Self {
+        let requires_approval = trust == TrustTier::Untrusted && !adapted.read_only_hint;
+        Self {
+            adapted,
+            client,
+            requires_approval,
+            invocation: McpToolInvocation::Utility(kind),
+        }
+    }
+
+    pub fn is_utility(&self) -> bool {
+        matches!(self.invocation, McpToolInvocation::Utility(_))
     }
 
     pub fn name(&self) -> &str {
@@ -83,13 +113,22 @@ impl McpTool {
     /// Call the raw MCP tool, returning the model-facing JSON string (errors become bounded
     /// `{"error": ...}` payloads, matching upstream's handler contract).
     pub async fn call_for_model(&self, arguments: &Value) -> String {
-        self.client
-            .call_tool_rendered(
-                &self.adapted.server_name,
-                &self.adapted.raw_name,
-                arguments.clone(),
-            )
-            .await
+        match self.invocation {
+            McpToolInvocation::Native => {
+                self.client
+                    .call_tool_rendered(
+                        &self.adapted.server_name,
+                        &self.adapted.raw_name,
+                        arguments.clone(),
+                    )
+                    .await
+            }
+            McpToolInvocation::Utility(kind) => {
+                self.client
+                    .call_utility_rendered(&self.adapted.server_name, kind, arguments.clone())
+                    .await
+            }
+        }
     }
 }
 
@@ -100,6 +139,7 @@ pub struct McpServerConnection {
     initialize: InitializeResult,
     listed: Vec<ListedTool>,
     tools: Vec<AdaptedTool>,
+    utility_kinds: BTreeMap<String, UtilityKind>,
 }
 
 impl McpServerConnection {
@@ -109,18 +149,69 @@ impl McpServerConnection {
         Self::connect_with_reserved(name, config, &reserved).await
     }
 
+    pub async fn connect_with_options(
+        name: &str,
+        config: &ServerConfig,
+        options: ClientOptions,
+    ) -> Result<Self, McpError> {
+        let reserved = builtin_tool_names();
+        Self::connect_with_reserved_and_options(name, config, &reserved, options).await
+    }
+
     pub async fn connect_with_reserved(
         name: &str,
         config: &ServerConfig,
         reserved: &BTreeSet<String>,
     ) -> Result<Self, McpError> {
-        let client = Arc::new(McpClient::connect(name, config).await?);
+        Self::connect_with_reserved_and_options(name, config, reserved, ClientOptions::default())
+            .await
+    }
+
+    pub async fn connect_with_reserved_and_options(
+        name: &str,
+        config: &ServerConfig,
+        reserved: &BTreeSet<String>,
+        options: ClientOptions,
+    ) -> Result<Self, McpError> {
+        let client = Arc::new(McpClient::connect_with_options(name, config, options).await?);
         let listed = client.list_tools().await?;
         let initialize = client
             .initialize_result()
             .cloned()
             .ok_or_else(|| McpError::Config("MCP server did not initialize".to_owned()))?;
-        let tools = adapt_server_tools(name, &listed, &config.tool_filter, reserved);
+        let mut tools = adapt_server_tools(name, &listed, &config.tool_filter, reserved);
+        let mut taken: BTreeSet<String> = tools
+            .iter()
+            .map(|tool| tool.registry_name.clone())
+            .chain(reserved.iter().cloned())
+            .collect();
+        let mut utility_kinds: BTreeMap<String, UtilityKind> = BTreeMap::new();
+        let mut add_utility = |kind: UtilityKind| {
+            let adapted = adapt_utility_tool(name, kind);
+            if taken.insert(adapted.registry_name.clone()) {
+                utility_kinds.insert(adapted.registry_name.clone(), kind);
+                tools.push(adapted);
+            }
+        };
+        if config.resources_enabled && initialize.advertises_resources() {
+            add_utility(UtilityKind::ListResources);
+            add_utility(UtilityKind::ReadResource);
+        }
+        if config.prompts_enabled && initialize.advertises_prompts() {
+            add_utility(UtilityKind::ListPrompts);
+            add_utility(UtilityKind::GetPrompt);
+        }
+        // Best-effort schema cache write-through when a profile home is configured.
+        let list_meta = client.last_tools_list_meta();
+        let utility_rows = utility_rows_for_config(name, config, initialize.capabilities.as_ref());
+        let _ = write_server_cache(
+            name,
+            config,
+            &listed,
+            &utility_rows,
+            list_meta.ttl_ms,
+            list_meta.cache_scope.as_deref(),
+        );
         Ok(Self {
             name: name.to_owned(),
             config: config.clone(),
@@ -128,6 +219,7 @@ impl McpServerConnection {
             initialize,
             listed,
             tools,
+            utility_kinds,
         })
     }
 
@@ -159,7 +251,13 @@ impl McpServerConnection {
         let trust = self.config.trust;
         self.tools
             .into_iter()
-            .map(|adapted| McpTool::new(adapted, Arc::clone(&self.client), trust))
+            .map(|adapted| {
+                if let Some(kind) = self.utility_kinds.get(&adapted.registry_name).copied() {
+                    McpTool::utility(adapted, kind, Arc::clone(&self.client), trust)
+                } else {
+                    McpTool::new(adapted, Arc::clone(&self.client), trust)
+                }
+            })
             .collect()
     }
 
@@ -235,6 +333,27 @@ impl McpToolSet {
 
     pub fn add_connection(&mut self, connection: McpServerConnection) -> Vec<String> {
         self.register_tools(connection.into_tools())
+    }
+
+    /// Remove every tool belonging to `server_name` (used by dynamic list_changed refresh).
+    pub fn remove_server(&mut self, server_name: &str) -> Vec<String> {
+        let mut removed = Vec::new();
+        self.tools.retain(|tool| {
+            if tool.server_name() == server_name {
+                removed.push(tool.name().to_owned());
+                false
+            } else {
+                true
+            }
+        });
+        removed
+    }
+
+    /// Replace one server's tools atomically after a dynamic refresh or reconnect, preserving
+    /// other servers' registrations and collision ownership.
+    pub fn replace_connection(&mut self, connection: McpServerConnection) -> Vec<String> {
+        self.remove_server(&connection.name);
+        self.add_connection(connection)
     }
 
     /// Connect a server and register its filtered tools, skipping built-in and cross-server

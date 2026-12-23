@@ -22,6 +22,9 @@ const SHORTHAND_PLATFORMS: &[&str] = &[
     "slack",
     "whatsapp_cloud",
     "matrix",
+    "webhook",
+    "email",
+    "sms",
     "api_server",
 ];
 
@@ -75,6 +78,61 @@ impl BusyMode {
 /// Upstream `DEFAULT_UNAUTHORIZED_DM_DECLINE_MESSAGE`.
 pub const DEFAULT_DECLINE_MESSAGE: &str = "Hi! I'm a personal assistant and can only chat with my owner, so I can't help you directly. Sorry!";
 
+/// Kanban gateway watcher settings. New in this bounded port and deliberately
+/// explicit opt-in: both loops stay disabled unless config/env turns them on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KanbanRuntimeSettings {
+    pub dispatch_enabled: bool,
+    pub notify_enabled: bool,
+    pub dispatch_interval_seconds: u64,
+    pub notify_interval_seconds: u64,
+    pub max_spawn: Option<usize>,
+    pub max_in_progress_per_profile: Option<usize>,
+    pub failure_limit: i64,
+    pub claim_ttl_seconds: i64,
+    pub stale_timeout_seconds: i64,
+    pub reconcile_orphans: bool,
+    pub review_dispatch: bool,
+    pub default_assignee: Option<String>,
+    pub done_sub_retention_days: i64,
+    pub worker_program: Option<String>,
+}
+
+impl Default for KanbanRuntimeSettings {
+    fn default() -> Self {
+        Self {
+            dispatch_enabled: false,
+            notify_enabled: false,
+            dispatch_interval_seconds: 60,
+            notify_interval_seconds: 5,
+            max_spawn: None,
+            max_in_progress_per_profile: None,
+            failure_limit: 2,
+            claim_ttl_seconds: 1800,
+            stale_timeout_seconds: 0,
+            reconcile_orphans: true,
+            review_dispatch: true,
+            default_assignee: None,
+            done_sub_retention_days: 30,
+            worker_program: None,
+        }
+    }
+}
+
+fn positive_usize(value: Option<&Value>) -> Option<usize> {
+    value
+        .and_then(Value::as_i64)
+        .filter(|number| *number >= 1)
+        .map(|number| number as usize)
+}
+
+fn positive_i64(value: Option<&Value>, default: i64) -> i64 {
+    value
+        .and_then(Value::as_i64)
+        .filter(|number| *number >= 1)
+        .unwrap_or(default)
+}
+
 #[derive(Debug, Clone)]
 pub struct GatewaySettings {
     pub unauthorized_dm_behavior: DmBehavior,
@@ -84,6 +142,7 @@ pub struct GatewaySettings {
     pub reset_triggers: Vec<String>,
     pub busy_input_mode: BusyMode,
     pub platforms: BTreeMap<String, PlatformConfig>,
+    pub kanban: KanbanRuntimeSettings,
 }
 
 impl Default for GatewaySettings {
@@ -96,7 +155,94 @@ impl Default for GatewaySettings {
             reset_triggers: vec!["/new".to_owned(), "/reset".to_owned()],
             busy_input_mode: BusyMode::Interrupt,
             platforms: BTreeMap::new(),
+            kanban: KanbanRuntimeSettings::default(),
         }
+    }
+}
+
+fn kanban_runtime_settings(
+    config: &Value,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> KanbanRuntimeSettings {
+    let defaults = KanbanRuntimeSettings::default();
+    let section = config.get("kanban");
+    let get = |key: &str| section.and_then(|value| value.get(key));
+    let env_flag = |name: &str| match env(name).map(|value| value.trim().to_ascii_lowercase()) {
+        Some(value) if matches!(value.as_str(), "0" | "false" | "no" | "off") => Some(false),
+        Some(value) if matches!(value.as_str(), "1" | "true" | "yes" | "on") => Some(true),
+        _ => None,
+    };
+    // Explicit opt-in: absent config/env stays disabled even though upstream defaults
+    // these watchers on; enabling requires kanban.* true or the env override.
+    let dispatch_enabled = env_flag("HERMES_KANBAN_DISPATCH_IN_GATEWAY")
+        .or_else(|| match get("dispatch_in_gateway") {
+            Some(Value::Bool(flag)) => Some(*flag),
+            _ => None,
+        })
+        .unwrap_or(false);
+    let notify_enabled = env_flag("HERMES_KANBAN_NOTIFY_IN_GATEWAY")
+        .or_else(|| match get("notify_in_gateway") {
+            Some(Value::Bool(flag)) => Some(*flag),
+            _ => None,
+        })
+        .unwrap_or(false);
+    let dispatch_interval_seconds = get("dispatch_interval_seconds")
+        .and_then(Value::as_u64)
+        .filter(|value| *value >= 1)
+        .unwrap_or(defaults.dispatch_interval_seconds);
+    let notify_interval_seconds = get("notify_interval_seconds")
+        .and_then(Value::as_u64)
+        .filter(|value| *value >= 1)
+        .unwrap_or(defaults.notify_interval_seconds);
+    let max_spawn =
+        positive_usize(get("max_spawn")).or_else(|| positive_usize(get("max_in_progress")));
+    let max_in_progress_per_profile = positive_usize(get("max_in_progress_per_profile"));
+    let failure_limit = get("failure_limit")
+        .and_then(Value::as_i64)
+        .filter(|value| *value >= 1)
+        .unwrap_or(defaults.failure_limit);
+    let claim_ttl_seconds = positive_i64(get("claim_ttl_seconds"), defaults.claim_ttl_seconds);
+    let stale_timeout_seconds = get("dispatch_stale_timeout_seconds")
+        .and_then(Value::as_i64)
+        .filter(|value| *value >= 0)
+        .unwrap_or(defaults.stale_timeout_seconds);
+    let reconcile_orphans = match get("reconcile_orphans") {
+        Some(Value::Bool(flag)) => *flag,
+        _ => defaults.reconcile_orphans,
+    };
+    let review_dispatch = match get("review_dispatch") {
+        Some(Value::Bool(flag)) => *flag,
+        _ => defaults.review_dispatch,
+    };
+    let default_assignee = get("default_assignee")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let done_sub_retention_days = get("done_sub_retention_days")
+        .and_then(Value::as_i64)
+        .filter(|value| *value >= 0)
+        .unwrap_or(defaults.done_sub_retention_days);
+    let worker_program = get("worker_command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    KanbanRuntimeSettings {
+        dispatch_enabled,
+        notify_enabled,
+        dispatch_interval_seconds,
+        notify_interval_seconds,
+        max_spawn,
+        max_in_progress_per_profile,
+        failure_limit,
+        claim_ttl_seconds,
+        stale_timeout_seconds,
+        reconcile_orphans,
+        review_dispatch,
+        default_assignee,
+        done_sub_retention_days,
+        worker_program,
     }
 }
 
@@ -164,6 +310,7 @@ impl GatewaySettings {
             reset_triggers,
             busy_input_mode: BusyMode::parse(&busy),
             platforms: merge_platforms(config, gateway),
+            kanban: kanban_runtime_settings(config, env),
         }
     }
 
@@ -342,5 +489,50 @@ mod tests {
         assert!(matrix.enabled);
         assert_eq!(matrix.extra["homeserver"], json!("https://matrix.example"));
         assert_eq!(matrix.extra["user_id"], json!("@bot:example.org"));
+    }
+    #[test]
+    fn kanban_watchers_are_explicit_opt_in_and_env_can_override() {
+        let defaults = GatewaySettings::from_config(&json!({}), &no_env);
+        assert!(!defaults.kanban.dispatch_enabled);
+        assert!(!defaults.kanban.notify_enabled);
+        let enabled = GatewaySettings::from_config(
+            &json!({"kanban": {
+                "dispatch_in_gateway": true,
+                "notify_in_gateway": true,
+                "dispatch_interval_seconds": 15,
+                "max_spawn": 3,
+                "max_in_progress_per_profile": 2,
+                "failure_limit": 4,
+                "dispatch_stale_timeout_seconds": 300,
+                "reconcile_orphans": false,
+                "review_dispatch": false,
+                "default_assignee": "worker",
+                "done_sub_retention_days": 7,
+                "worker_command": "/bin/true"
+            }}),
+            &no_env,
+        );
+        assert!(enabled.kanban.dispatch_enabled);
+        assert!(enabled.kanban.notify_enabled);
+        assert_eq!(enabled.kanban.dispatch_interval_seconds, 15);
+        assert_eq!(enabled.kanban.max_spawn, Some(3));
+        assert_eq!(enabled.kanban.max_in_progress_per_profile, Some(2));
+        assert_eq!(enabled.kanban.failure_limit, 4);
+        assert_eq!(enabled.kanban.stale_timeout_seconds, 300);
+        assert!(!enabled.kanban.reconcile_orphans);
+        assert!(!enabled.kanban.review_dispatch);
+        assert_eq!(enabled.kanban.default_assignee.as_deref(), Some("worker"));
+        assert_eq!(enabled.kanban.done_sub_retention_days, 7);
+        assert_eq!(enabled.kanban.worker_program.as_deref(), Some("/bin/true"));
+        let disabled = GatewaySettings::from_config(
+            &json!({"kanban": {"dispatch_in_gateway": true}}),
+            &|name| (name == "HERMES_KANBAN_DISPATCH_IN_GATEWAY").then(|| "false".to_owned()),
+        );
+        assert!(!disabled.kanban.dispatch_enabled);
+        let env_on = GatewaySettings::from_config(
+            &json!({"kanban": {"notify_in_gateway": false}}),
+            &|name| (name == "HERMES_KANBAN_NOTIFY_IN_GATEWAY").then(|| "1".to_owned()),
+        );
+        assert!(env_on.kanban.notify_enabled);
     }
 }

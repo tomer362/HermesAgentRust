@@ -1000,3 +1000,89 @@ async fn app_driver_round_trips_real_clarify_and_approval_prompts() {
     assert!(harness.app.prompts.is_empty());
     harness.client.close();
 }
+
+#[tokio::test]
+async fn app_driver_surfaces_slash_exec_outputs_prefill_and_session_info() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = write_fixture(
+        &dir,
+        r#"[
+            {"reply": {"type": "text", "chunks": ["Hello ", "slash"]}}
+        ]"#,
+    );
+    let server = RpcServer::with_fixture(dir.path().to_path_buf(), fixture);
+    let (client, incoming) = stdio_client(server);
+    let mut harness = Harness::new(client, incoming);
+    harness.start(1_000);
+    harness
+        .pump_until(Duration::from_secs(10), |app| app.session_id.is_some())
+        .await;
+
+    type_text(&mut harness.app, "hello");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            !app.running
+                && app
+                    .transcript
+                    .iter()
+                    .any(|entry| entry.text == "Hello slash")
+        })
+        .await;
+
+    type_text(&mut harness.app, "/usage");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.transcript
+                .iter()
+                .any(|entry| entry.text.contains("Session Token Usage"))
+        })
+        .await;
+
+    type_text(&mut harness.app, "/title Tui Slash Title");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.session_title() == Some("Tui Slash Title")
+        })
+        .await;
+
+    type_text(&mut harness.app, "/goal status");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.transcript
+                .iter()
+                .any(|entry| entry.text.contains("No active goal"))
+        })
+        .await;
+
+    type_text(&mut harness.app, "/undo");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.input == "hello"
+                && app
+                    .transcript
+                    .iter()
+                    .any(|entry| entry.text.contains("Undid 1 turn"))
+        })
+        .await;
+    harness.client.close();
+}

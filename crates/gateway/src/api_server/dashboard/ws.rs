@@ -543,7 +543,7 @@ fn spawn_console_reader(
     mut stream: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
     name: &'static str,
     tx: mpsc::Sender<ConsoleEvent>,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut buffer = [0u8; 4096];
         loop {
@@ -563,7 +563,7 @@ fn spawn_console_reader(
                 }
             }
         }
-    });
+    })
 }
 
 fn spawn_console_command(
@@ -581,15 +581,19 @@ fn spawn_console_command(
     let spawned = backend.spawn(&spec)?;
     let pid = spawned.pid;
     let (tx, events) = mpsc::channel::<ConsoleEvent>(64);
+    let mut readers = Vec::new();
     if let Some(stdout) = spawned.stdout {
-        spawn_console_reader(stdout, "stdout", tx.clone());
+        readers.push(spawn_console_reader(stdout, "stdout", tx.clone()));
     }
     if let Some(stderr) = spawned.stderr {
-        spawn_console_reader(stderr, "stderr", tx.clone());
+        readers.push(spawn_console_reader(stderr, "stderr", tx.clone()));
     }
     let mut exit = spawned.exit;
     tokio::spawn(async move {
         let code = exit.as_mut().await.unwrap_or(-1);
+        for reader in readers {
+            let _ = reader.await;
+        }
         let _ = tx.send(ConsoleEvent::Done(code)).await;
     });
     Ok(ActiveConsole {
