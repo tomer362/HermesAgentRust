@@ -28,6 +28,8 @@ Upstream reference: `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e1
     ciphertext exists and loose permissions are repaired to `0600` on read.
   - `vault.json.enc` — authenticated encrypted JSON envelope (`0600`, atomic temp-file replace,
     directory fsync); the `vault/` directory is `0700`.
+  - `.vault.lock` — advisory file lock held across every read-modify-write and first key creation
+    (upstream `_locked`), so concurrent processes cannot drop items or mint competing keys.
   - `vault.lock` — persistent non-interactive lock marker (`0600`); reads, writes, listings and
     reference resolution fail closed with `vault is locked` until `vault unlock` verifies the key
     decrypts the vault and removes the marker.

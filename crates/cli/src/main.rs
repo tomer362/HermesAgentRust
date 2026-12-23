@@ -28,7 +28,6 @@ mod doctor_live;
 mod dump_cmd;
 mod egress;
 mod fallback_cmd;
-mod file_lock;
 mod gateway_status;
 mod hooks_cmd;
 mod insights_cmd;

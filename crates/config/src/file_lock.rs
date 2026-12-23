@@ -1,5 +1,5 @@
 //! Cross-process advisory lock on a sibling lock file (upstream `_FileLock` / `flock` around
-//! the hook allowlist and webhook subscription read-modify-write).
+//! the hook allowlist, webhook subscription and vault read-modify-write).
 
 use std::fs::{File, OpenOptions};
 use std::path::Path;
