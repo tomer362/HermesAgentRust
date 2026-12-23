@@ -359,13 +359,11 @@ fn registry_wires_all_auxiliary_tools_into_toolsets_effects_and_approvals() {
             effect == EffectClass::ReadOnly,
             "{name}"
         );
-        for expected in [toolset] {
-            assert!(
-                registry::toolset_names().any(|candidate| candidate == expected),
-                "missing toolset {expected}"
-            );
-            assert!(Toolset::from_name(expected).is_some());
-        }
+        assert!(
+            registry::toolset_names().any(|candidate| candidate == toolset),
+            "missing toolset {toolset}"
+        );
+        assert!(Toolset::from_name(toolset).is_some());
     }
 }
 
