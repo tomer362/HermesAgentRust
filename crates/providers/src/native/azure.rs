@@ -674,6 +674,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn azure_cli_token_is_parsed_and_cached() {
         let dir = tempfile::tempdir().unwrap();
