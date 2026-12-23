@@ -3608,14 +3608,19 @@ async fn run() -> Result<()> {
             setup_browser,
             yes,
         } => {
-            acp_cmd::run(acp_cmd::AcpOptions {
-                accept_hooks,
-                version,
-                check,
-                setup,
-                setup_browser,
-                yes,
-            })?;
+            let root = profiles.select(cli.profile.as_deref())?;
+            acp_cmd::run(
+                root,
+                acp_cmd::AcpOptions {
+                    accept_hooks,
+                    version,
+                    check,
+                    setup,
+                    setup_browser,
+                    yes,
+                },
+            )
+            .await?;
         }
         Action::Clipboard { action } => match action {
             ClipboardAction::Image { out, json } => {

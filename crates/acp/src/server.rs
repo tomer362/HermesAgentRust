@@ -1,0 +1,2683 @@
+//! ACP Agent server core over newline-delimited JSON-RPC 2.0.
+//!
+//! The server owns ACP session state, streams `session/update` notifications from the native turn
+//! event channel, bridges runtime approvals to `session/request_permission`, replays persisted
+//! history on `session/load`/`session/resume`, and cleans sessions up on disconnect.
+
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use hermes_config::model::ModelConfig;
+use hermes_contracts::{Message, SessionId, TokenUsage, TurnEvent};
+use hermes_rpc::backend::{PromptClient, RouteInfo, TurnOutcome};
+use hermes_runtime::SteerQueue;
+use hermes_runtime::approval::{ApprovalRequest, ApprovalScope, PromptChoice};
+use hermes_sqlite::{
+    SessionFilters, SessionPatch, get_session_api, list_sessions, patch_session_api,
+    session_history_messages,
+};
+use hermes_tools::clarify::{ClarifyQuestion, ClarifyReply};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::content::{NormalizedPrompt, normalize_prompt_blocks, prompt_display_text};
+use crate::fs::{FsCapability, LocalFsCapability};
+use crate::logging::{AcpLogger, redact_log_line};
+use crate::permissions::{
+    ApprovalPrompt, PermissionOutcome, PermissionRequest, build_permission_tool_call,
+    build_request_permission_params, close_permission_tool_call, map_outcome_to_choice,
+    next_permission_tool_call_id, parse_permission_response,
+};
+use crate::protocol::{
+    AUTH_REQUIRED, PROTOCOL_VERSION, RpcError, RpcRequest, acp_error, acp_invalid_params,
+    acp_method_not_found, acp_parse_error, acp_success, error_frame, normalize_acp_request,
+    optional_string, required_string,
+};
+use crate::runner::{AcpRunner, AcpTurnRequest, ProfileTurnRunner};
+use crate::updates::{
+    AssistantMessageIdAllocator, agent_message_update, history_updates, tool_complete_update,
+    tool_start_update, user_message_update,
+};
+
+const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const LIST_SESSIONS_PAGE_SIZE: usize = 50;
+const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_UNACKED: usize = 64;
+const MAX_LOST: usize = 256;
+const MAX_QUEUED_PROMPTS: usize = 64;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn now_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64())
+}
+
+/// Modes exposed by `session/new` (edit approval policy, upstream `acp_adapter/modes.py`).
+pub const MODES: &[(&str, &str, &str)] = &[
+    ("default", "Default", "Ask before edits."),
+    (
+        "accept_edits",
+        "Accept Edits",
+        "Auto-allow workspace and temp-dir edits; still asks for sensitive paths.",
+    ),
+    (
+        "dont_ask",
+        "Don't Ask",
+        "Auto-allow file edits for this session except sensitive paths.",
+    ),
+];
+const DEFAULT_MODE: &str = "default";
+const EDIT_APPROVAL_POLICY_CONFIG_ID: &str = "edit_approval_policy";
+
+fn mode_for_policy(policy: &str) -> &'static str {
+    match policy.trim() {
+        "workspace_session" => "accept_edits",
+        "session" => "dont_ask",
+        _ => DEFAULT_MODE,
+    }
+}
+
+impl ClientCapabilities {
+    fn fs_read(&self) -> bool {
+        self.fs_read
+    }
+
+    fn fs_write(&self) -> bool {
+        self.fs_write
+    }
+
+    fn client_name(&self) -> Option<&str> {
+        self.client_name.as_deref()
+    }
+}
+
+fn modes_value(current: &str) -> Value {
+    let current = if MODES.iter().any(|(id, _, _)| *id == current) {
+        current
+    } else {
+        DEFAULT_MODE
+    };
+    let available: Vec<Value> = MODES
+        .iter()
+        .map(|(id, name, description)| json!({"id": id, "name": name, "description": description}))
+        .collect();
+    json!({
+        "currentModeId": current,
+        "availableModes": available,
+    })
+}
+
+#[derive(Clone)]
+pub struct AcpServerConfig {
+    pub profile_root: Option<PathBuf>,
+    pub approval_prompt: Option<Arc<dyn ApprovalPrompt>>,
+    /// Optional host file capability; `None` uses the client-advertised `fs/*` capability when
+    /// available and otherwise confines access to the session cwd with [`LocalFsCapability`].
+    pub fs: Option<Arc<dyn FsCapability>>,
+    pub provider: Option<String>,
+    pub version: String,
+    pub logger: AcpLogger,
+}
+
+impl Default for AcpServerConfig {
+    fn default() -> Self {
+        Self {
+            profile_root: None,
+            approval_prompt: None,
+            fs: None,
+            provider: None,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            logger: AcpLogger::default(),
+        }
+    }
+}
+
+impl AcpServerConfig {
+    pub fn with_profile_root(mut self, root: PathBuf) -> Self {
+        self.profile_root = Some(root);
+        self
+    }
+
+    pub fn with_approval_prompt(mut self, prompt: Arc<dyn ApprovalPrompt>) -> Self {
+        self.approval_prompt = Some(prompt);
+        self
+    }
+
+    pub fn with_fs(mut self, fs: Arc<dyn FsCapability>) -> Self {
+        self.fs = Some(fs);
+        self
+    }
+
+    pub fn with_provider(mut self, provider: impl Into<String>) -> Self {
+        self.provider = Some(provider.into());
+        self
+    }
+
+    pub fn with_version(mut self, version: impl Into<String>) -> Self {
+        self.version = version.into();
+        self
+    }
+
+    pub fn with_logger(mut self, logger: AcpLogger) -> Self {
+        self.logger = logger;
+        self
+    }
+}
+
+#[derive(Clone, Default)]
+struct ClientCapabilities {
+    fs_read: bool,
+    fs_write: bool,
+    client_name: Option<String>,
+}
+
+struct SessionState {
+    id: String,
+    inner: Mutex<SessionInner>,
+}
+
+struct SessionInner {
+    cwd: PathBuf,
+    mode: String,
+    model: String,
+    provider: String,
+    config: HashMap<String, String>,
+    history: Vec<Message>,
+    running: bool,
+    cancel: Option<CancellationToken>,
+    current_prompt_text: String,
+    interrupted_prompt_text: String,
+    active_input_id: Option<String>,
+    queued: VecDeque<String>,
+    steer: SteerQueue,
+    message_ids: AssistantMessageIdAllocator,
+    last_active: f64,
+}
+
+impl SessionInner {
+    fn new(cwd: PathBuf, route: &RouteInfo) -> Self {
+        Self {
+            cwd,
+            mode: DEFAULT_MODE.to_owned(),
+            model: route.model.clone(),
+            provider: route.provider.clone(),
+            config: HashMap::new(),
+            history: Vec::new(),
+            running: false,
+            cancel: None,
+            current_prompt_text: String::new(),
+            interrupted_prompt_text: String::new(),
+            active_input_id: None,
+            queued: VecDeque::new(),
+            steer: SteerQueue::default(),
+            message_ids: AssistantMessageIdAllocator::new(),
+            last_active: now_secs(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct UnackedPrompt {
+    fingerprint: String,
+    input_id: String,
+    completed: Option<CachedCompletion>,
+}
+
+#[derive(Clone)]
+struct CachedCompletion {
+    result: Value,
+    final_text: Option<String>,
+}
+
+#[derive(Clone)]
+struct LostTurn {
+    admission_id: String,
+}
+
+struct UnackedState {
+    entries: HashMap<String, UnackedPrompt>,
+    order: VecDeque<String>,
+}
+
+impl Default for UnackedState {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
+struct LostState {
+    entries: HashMap<String, LostTurn>,
+    order: VecDeque<String>,
+}
+
+impl Default for LostState {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ClientRequestError {
+    Unavailable,
+    Timeout,
+    Rpc(RpcError),
+}
+
+struct PendingClientRequest {
+    sender: oneshot::Sender<Result<Value, RpcError>>,
+    session_id: Option<String>,
+}
+
+struct Connection {
+    id: u64,
+    tx: mpsc::UnboundedSender<Value>,
+    pending: Mutex<HashMap<String, PendingClientRequest>>,
+    next_request_id: AtomicU64,
+    closed: CancellationToken,
+}
+
+impl Connection {
+    fn new(id: u64, tx: mpsc::UnboundedSender<Value>, closed: CancellationToken) -> Self {
+        Self {
+            id,
+            tx,
+            pending: Mutex::new(HashMap::new()),
+            next_request_id: AtomicU64::new(1),
+            closed,
+        }
+    }
+
+    fn send_frame(&self, frame: Value) -> bool {
+        !self.closed.is_cancelled() && self.tx.send(frame).is_ok()
+    }
+
+    fn send_notification(&self, method: &str, params: Value) -> bool {
+        self.send_frame(json!({"jsonrpc": "2.0", "method": method, "params": params}))
+    }
+
+    fn resolve_response(&self, frame: &Value) {
+        let Some(id) = frame.get("id") else {
+            return;
+        };
+        let key = id.to_string();
+        let Some(pending) = lock(&self.pending).remove(&key) else {
+            return;
+        };
+        let result = if let Some(error) = frame.get("error") {
+            let code = error.get("code").and_then(Value::as_i64).unwrap_or(-32603) as i32;
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("client request failed")
+                .to_owned();
+            let mut rpc_error = RpcError::new(code, message);
+            if let Some(data) = error.get("data") {
+                rpc_error = rpc_error.with_data(data.clone());
+            }
+            Err(rpc_error)
+        } else {
+            Ok(frame.get("result").cloned().unwrap_or(Value::Null))
+        };
+        let _ = pending.sender.send(result);
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Value, ClientRequestError> {
+        if self.closed.is_cancelled() {
+            return Err(ClientRequestError::Unavailable);
+        }
+        let id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+        let key = Value::from(id).to_string();
+        let (sender, receiver) = oneshot::channel();
+        lock(&self.pending).insert(
+            key.clone(),
+            PendingClientRequest {
+                sender,
+                session_id: session_id.map(str::to_owned),
+            },
+        );
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        if self.tx.send(frame).is_err() {
+            lock(&self.pending).remove(&key);
+            return Err(ClientRequestError::Unavailable);
+        }
+        match tokio::time::timeout(timeout, receiver).await {
+            Err(_) => {
+                lock(&self.pending).remove(&key);
+                Err(ClientRequestError::Timeout)
+            }
+            Ok(Err(_)) => Err(ClientRequestError::Unavailable),
+            Ok(Ok(Ok(value))) => Ok(value),
+            Ok(Ok(Err(error))) => Err(ClientRequestError::Rpc(error)),
+        }
+    }
+
+    fn cancel_session(&self, session_id: &str) {
+        lock(&self.pending).retain(|_, pending| {
+            !pending
+                .session_id
+                .as_deref()
+                .is_some_and(|id| id == session_id)
+        });
+    }
+
+    fn close(&self) {
+        self.closed.cancel();
+        lock(&self.pending).clear();
+    }
+}
+
+struct Inner {
+    runner: Arc<dyn AcpRunner>,
+    config: AcpServerConfig,
+    sessions: Mutex<HashMap<String, Arc<SessionState>>>,
+    connection: Mutex<Option<Arc<Connection>>>,
+    next_connection_id: AtomicU64,
+    client_capabilities: Mutex<ClientCapabilities>,
+    unacked: Mutex<UnackedState>,
+    lost: Mutex<LostState>,
+}
+
+#[derive(Clone)]
+pub struct AcpServer {
+    inner: Arc<Inner>,
+}
+
+impl AcpServer {
+    pub fn new(runner: Arc<dyn AcpRunner>, config: AcpServerConfig) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                runner,
+                config,
+                sessions: Mutex::new(HashMap::new()),
+                connection: Mutex::new(None),
+                next_connection_id: AtomicU64::new(1),
+                client_capabilities: Mutex::new(ClientCapabilities::default()),
+                unacked: Mutex::new(UnackedState::default()),
+                lost: Mutex::new(LostState::default()),
+            }),
+        }
+    }
+
+    /// Build a server backed by the profile's native turn runner (`hermes-rpc` profile backend).
+    pub fn with_profile_backend(profile_root: PathBuf) -> Self {
+        let runner = Arc::new(ProfileTurnRunner::new(profile_root.clone()));
+        let config = AcpServerConfig::default().with_profile_root(profile_root);
+        Self::new(runner, config)
+    }
+
+    /// Build a server whose native runner replays a scripted fixture instead of calling a model.
+    pub fn with_fixture(profile_root: PathBuf, fixture: PathBuf) -> Self {
+        let runner = Arc::new(ProfileTurnRunner::new(profile_root.clone()).with_fixture(fixture));
+        let config = AcpServerConfig::default().with_profile_root(profile_root);
+        Self::new(runner, config)
+    }
+
+    pub fn config(&self) -> &AcpServerConfig {
+        &self.inner.config
+    }
+
+    /// Number of live in-memory sessions (disconnect cleanup empties this).
+    pub fn session_count(&self) -> usize {
+        lock(&self.inner.sessions).len()
+    }
+
+    /// Current retained unacked submission id for a session, if any.
+    pub fn retained_input_id(&self, session_id: &str) -> Option<String> {
+        lock(&self.inner.unacked)
+            .entries
+            .get(session_id)
+            .map(|entry| entry.input_id.clone())
+    }
+
+    pub fn lost_turn_id(&self, session_id: &str) -> Option<String> {
+        lock(&self.inner.lost)
+            .entries
+            .get(session_id)
+            .map(|entry| entry.admission_id.clone())
+    }
+
+    /// Advertised client capabilities captured from `initialize` (`fs.readTextFile`/`writeTextFile`).
+    pub fn client_fs_capabilities(&self) -> (bool, bool) {
+        let capabilities = lock(&self.inner.client_capabilities);
+        (capabilities.fs_read(), capabilities.fs_write())
+    }
+
+    /// Client implementation name captured from `initialize`, if advertised.
+    pub fn client_name(&self) -> Option<String> {
+        lock(&self.inner.client_capabilities)
+            .client_name()
+            .map(str::to_owned)
+    }
+
+    fn logger(&self) -> &AcpLogger {
+        &self.inner.config.logger
+    }
+
+    async fn configured_provider(&self) -> Option<String> {
+        if let Some(provider) = &self.inner.config.provider {
+            let provider = provider.trim().to_ascii_lowercase();
+            if !provider.is_empty() {
+                return Some(provider);
+            }
+        }
+        let root = self.inner.config.profile_root.as_ref()?;
+        let root = root.clone();
+        tokio::task::spawn_blocking(move || detect_provider(&root))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    fn auth_methods(provider: Option<&str>) -> Vec<Value> {
+        let mut methods = Vec::new();
+        if let Some(provider) = provider {
+            methods.push(json!({
+                "id": provider,
+                "name": format!("{provider} runtime credentials"),
+                "description": format!(
+                    "Authenticate Hermes using the currently configured {provider} runtime credentials."
+                ),
+            }));
+        }
+        methods.push(json!({
+            "id": "hermes-setup",
+            "name": "Configure Hermes provider",
+            "type": "terminal",
+            "args": ["--setup"],
+            "description": "Open Hermes' interactive model/provider setup in a terminal. Use this when Hermes has not been configured on this machine yet.",
+        }));
+        methods
+    }
+
+    fn resolve_cwd(&self, raw: &str) -> Result<PathBuf, RpcError> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Err(acp_invalid_params(
+                "invalid params: cwd must be a non-empty string",
+            ));
+        }
+        let path = PathBuf::from(raw);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir()
+                .map_err(|error| acp_invalid_params(format!("invalid cwd: {error}")))?
+                .join(path)
+        };
+        match path.canonicalize() {
+            Ok(canonical) => {
+                if !canonical.is_dir() {
+                    return Err(acp_invalid_params(format!(
+                        "invalid params: cwd is not a directory: {}",
+                        canonical.display()
+                    )));
+                }
+                Ok(canonical)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(path),
+            Err(error) => Err(acp_invalid_params(format!("invalid cwd: {error}"))),
+        }
+    }
+
+    fn new_session_state(&self, cwd: PathBuf) -> Arc<SessionState> {
+        let route = self.inner.runner.route_info();
+        let id = Uuid::new_v4().to_string();
+        let session = Arc::new(SessionState {
+            id: id.clone(),
+            inner: Mutex::new(SessionInner::new(cwd, &route)),
+        });
+        lock(&self.inner.sessions).insert(id, Arc::clone(&session));
+        session
+    }
+
+    fn get_session(&self, session_id: &str) -> Option<Arc<SessionState>> {
+        lock(&self.inner.sessions).get(session_id).cloned()
+    }
+
+    fn model_state(&self, model: &str, provider: &str) -> Option<Value> {
+        let route = self.inner.runner.route_info();
+        let model = if model.trim().is_empty() {
+            route.model.trim()
+        } else {
+            model.trim()
+        };
+        if model.is_empty() {
+            return None;
+        }
+        let provider = if provider.trim().is_empty() {
+            route.provider.trim()
+        } else {
+            provider.trim()
+        };
+        let choice = if provider.is_empty() || provider == "fixture" {
+            model.to_owned()
+        } else {
+            format!("{provider}:{model}")
+        };
+        Some(json!({
+            "currentModelId": choice,
+            "availableModels": [{
+                "modelId": choice,
+                "name": model,
+            }],
+        }))
+    }
+
+    fn provenance_meta(&self, acp_session_id: &str) -> Value {
+        json!({
+            "hermes": {
+                "sessionProvenance": {
+                    "acpSessionId": acp_session_id,
+                    "currentHermesSessionId": acp_session_id,
+                    "rootHermesSessionId": acp_session_id,
+                    "parentHermesSessionId": Value::Null,
+                    "sessionKind": "root",
+                    "compressionDepth": 0,
+                }
+            }
+        })
+    }
+
+    fn session_response(&self, session: &SessionState) -> Value {
+        let (cwd, model, provider, mode, _) = {
+            let inner = lock(&session.inner);
+            (
+                inner.cwd.clone(),
+                inner.model.clone(),
+                inner.provider.clone(),
+                inner.mode.clone(),
+                inner.history.len(),
+            )
+        };
+        let _ = cwd;
+        let mut response = Map::new();
+        response.insert("sessionId".to_owned(), json!(session.id));
+        response.insert("modes".to_owned(), modes_value(&mode));
+        if let Some(models) = self.model_state(&model, &provider) {
+            response.insert("models".to_owned(), models);
+        }
+        response.insert("_meta".to_owned(), self.provenance_meta(&session.id));
+        Value::Object(response)
+    }
+
+    fn retire_unacked(&self, session_id: &str) {
+        let mut state = lock(&self.inner.unacked);
+        if state.entries.remove(session_id).is_some() {
+            state.order.retain(|id| id != session_id);
+        }
+    }
+
+    fn record_unacked(&self, session_id: &str, entry: UnackedPrompt) {
+        let mut state = lock(&self.inner.unacked);
+        if state.entries.insert(session_id.to_owned(), entry).is_none() {
+            state.order.push_back(session_id.to_owned());
+        }
+        while state.entries.len() > MAX_UNACKED {
+            let Some(victim) = state.order.pop_front() else {
+                break;
+            };
+            state.entries.remove(&victim);
+        }
+    }
+
+    fn record_lost(&self, session_id: &str, admission_id: &str) {
+        let mut state = lock(&self.inner.lost);
+        if state
+            .entries
+            .insert(
+                session_id.to_owned(),
+                LostTurn {
+                    admission_id: admission_id.to_owned(),
+                },
+            )
+            .is_none()
+        {
+            state.order.push_back(session_id.to_owned());
+        }
+        while state.entries.len() > MAX_LOST {
+            let Some(victim) = state.order.pop_front() else {
+                break;
+            };
+            state.entries.remove(&victim);
+        }
+    }
+
+    fn lost_turn(&self, session_id: &str) -> Option<String> {
+        lock(&self.inner.lost)
+            .entries
+            .get(session_id)
+            .map(|entry| entry.admission_id.clone())
+    }
+
+    fn clear_lost(&self, session_id: &str, admission_id: &str) -> bool {
+        let mut state = lock(&self.inner.lost);
+        let matches = state
+            .entries
+            .get(session_id)
+            .is_some_and(|entry| entry.admission_id == admission_id);
+        if matches {
+            state.entries.remove(session_id);
+            state.order.retain(|id| id != session_id);
+        }
+        matches
+    }
+
+    fn unknown_recovery(&self, session_id: &str, admission_id: &str, submitted: bool) -> String {
+        let state = if submitted {
+            "your input is accepted and kept"
+        } else {
+            "nothing was submitted"
+        };
+        format!(
+            "unknown_execution: do not resend accepted input; a turn in this session was lost when the gateway restarted and its outcome is unknown ({state}). Send `/discard {admission_id}` here (or `hermes sessions discard {session_id}` in a terminal), then continue."
+        )
+    }
+
+    fn send_chunk_with_id(
+        &self,
+        connection: &Connection,
+        session: &SessionState,
+        update_builder: impl FnOnce(Option<&str>) -> Value,
+    ) -> bool {
+        let message_id = {
+            let mut inner = lock(&session.inner);
+            inner.message_ids.current()
+        };
+        let update = update_builder(Some(&message_id));
+        connection.send_notification(
+            "session/update",
+            json!({ "sessionId": session.id, "update": update }),
+        )
+    }
+
+    fn send_agent_text(
+        &self,
+        connection: &Connection,
+        session: &SessionState,
+        text: &str,
+        close_after: bool,
+    ) -> bool {
+        if text.is_empty() {
+            return true;
+        }
+        let sent =
+            self.send_chunk_with_id(connection, session, |id| agent_message_update(text, id));
+        if close_after {
+            lock(&session.inner).message_ids.close();
+        }
+        sent
+    }
+
+    fn send_agent_text_no_id(connection: &Connection, session_id: &str, text: &str) -> bool {
+        connection.send_notification(
+            "session/update",
+            json!({
+                "sessionId": session_id,
+                "update": agent_message_update(text, None),
+            }),
+        )
+    }
+
+    fn spawn_drain_if_needed(&self, connection: Arc<Connection>, session_id: String) {
+        let Some(session) = self.get_session(&session_id) else {
+            return;
+        };
+        let has_queued = {
+            let inner = lock(&session.inner);
+            !inner.running && !inner.queued.is_empty()
+        };
+        if !has_queued {
+            return;
+        }
+        let server = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let Some(session) = server.get_session(&session_id) else {
+                    break;
+                };
+                let next = {
+                    let mut inner = lock(&session.inner);
+                    if inner.running {
+                        break;
+                    }
+                    inner.queued.pop_front()
+                };
+                let Some(text) = next else {
+                    break;
+                };
+                connection.send_notification(
+                    "session/update",
+                    json!({
+                        "sessionId": session_id,
+                        "update": user_message_update(&text),
+                    }),
+                );
+                let params = json!({
+                    "sessionId": session_id,
+                    "prompt": [{ "type": "text", "text": text }],
+                });
+                let Some(params) = params.as_object() else {
+                    break;
+                };
+                match server.prompt(&connection, params).await {
+                    Ok(completion) => {
+                        if let (Some(session_id), Some(input_id)) = (
+                            completion.session_id.as_deref(),
+                            completion.input_id.as_deref(),
+                        ) {
+                            server.ack_prompt(session_id, input_id);
+                        }
+                    }
+                    Err(error) => {
+                        server.logger().warn(&format!(
+                            "Queued prompt failed on session {session_id}: {}",
+                            error.message
+                        ));
+                    }
+                }
+            }
+        });
+    }
+
+    fn replay_history(&self, connection: &Connection, session: &SessionState) {
+        let history = lock(&session.inner).history.clone();
+        for update in history_updates(&history) {
+            if !connection.send_notification(
+                "session/update",
+                json!({ "sessionId": session.id, "update": update }),
+            ) {
+                break;
+            }
+        }
+    }
+
+    fn notify_lost(&self, connection: &Connection, session_id: &str) {
+        if let Some(admission_id) = self.lost_turn(session_id) {
+            let notice = self
+                .unknown_recovery(session_id, &admission_id, false)
+                .strip_prefix("unknown_execution: ")
+                .unwrap_or_default()
+                .to_owned()
+                + "\n";
+            Self::send_agent_text_no_id(connection, session_id, &notice);
+        }
+    }
+
+    async fn restore_persisted_session(
+        &self,
+        session_id: &str,
+        cwd: PathBuf,
+    ) -> Option<Arc<SessionState>> {
+        if let Some(session) = self.get_session(session_id) {
+            return Some(session);
+        }
+        // A lost-turn marker survives disconnect cleanup so a reattached editor gets the same
+        // unknown-execution notice and `/discard` recovery even when the runner has no store.
+        if self.lost_turn(session_id).is_some() {
+            let route = self.inner.runner.route_info();
+            let session = Arc::new(SessionState {
+                id: session_id.to_owned(),
+                inner: Mutex::new(SessionInner::new(cwd, &route)),
+            });
+            lock(&self.inner.sessions).insert(session_id.to_owned(), Arc::clone(&session));
+            return Some(session);
+        }
+        let root = self.inner.config.profile_root.clone()?;
+        let id = session_id.to_owned();
+        let exists = tokio::task::spawn_blocking(move || {
+            Ok::<_, hermes_runtime::AdapterError>(
+                get_session_api(&root, &id).ok().flatten().is_some()
+                    || !session_history_messages(&root, &id)
+                        .unwrap_or_default()
+                        .is_empty(),
+            )
+        })
+        .await
+        .ok()?
+        .ok()?;
+        if !exists {
+            return None;
+        }
+        let root = self.inner.config.profile_root.clone()?;
+        let id = session_id.to_owned();
+        let history_values = tokio::task::spawn_blocking(move || {
+            session_history_messages(&root, &id).unwrap_or_default()
+        })
+        .await
+        .ok()
+        .unwrap_or_default();
+        let history: Vec<Message> = history_values
+            .into_iter()
+            .filter_map(|value| serde_json::from_value(value).ok())
+            .collect();
+        let route = self.inner.runner.route_info();
+        let mut inner = SessionInner::new(cwd, &route);
+        inner.history = history;
+        let session = Arc::new(SessionState {
+            id: session_id.to_owned(),
+            inner: Mutex::new(inner),
+        });
+        lock(&self.inner.sessions).insert(session_id.to_owned(), Arc::clone(&session));
+        let root = self.inner.config.profile_root.clone()?;
+        let id = session_id.to_owned();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = hermes_sqlite::reopen_session(&root, &id);
+        })
+        .await;
+        Some(session)
+    }
+
+    async fn initialize(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        if let Some(version) = params.get("protocolVersion")
+            && !version.is_null()
+            && version.as_u64().is_none()
+        {
+            return Err(acp_invalid_params(
+                "invalid params: protocolVersion must be an integer",
+            ));
+        }
+        let capabilities = params.get("clientCapabilities").and_then(Value::as_object);
+        let fs = capabilities
+            .and_then(|caps| caps.get("fs"))
+            .and_then(Value::as_object);
+        let fs_read = fs
+            .and_then(|fs| fs.get("readTextFile"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let fs_write = fs
+            .and_then(|fs| fs.get("writeTextFile"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let client_name = params
+            .get("clientInfo")
+            .and_then(Value::as_object)
+            .and_then(|info| info.get("name"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        *lock(&self.inner.client_capabilities) = ClientCapabilities {
+            fs_read,
+            fs_write,
+            client_name: client_name.clone(),
+        };
+        let provider = self.configured_provider().await;
+        self.logger().info(&format!(
+            "Initialize from {} (protocol v{})",
+            client_name.as_deref().unwrap_or("unknown"),
+            params
+                .get("protocolVersion")
+                .and_then(Value::as_u64)
+                .unwrap_or(PROTOCOL_VERSION),
+        ));
+        Ok(json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "agentInfo": { "name": "hermes-agent", "version": self.inner.config.version },
+            "agentCapabilities": {
+                "loadSession": true,
+                "promptCapabilities": {
+                    "image": true,
+                    "embeddedContext": true,
+                },
+                "sessionCapabilities": {
+                    "fork": {},
+                    "list": {},
+                    "resume": {},
+                },
+            },
+            "authMethods": Self::auth_methods(provider.as_deref()),
+        }))
+    }
+
+    async fn authenticate(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let method_id = required_string(params, "methodId")?
+            .trim()
+            .to_ascii_lowercase();
+        let provider = self.configured_provider().await;
+        if method_id == "hermes-setup" {
+            return if provider.is_some() {
+                Ok(json!({}))
+            } else {
+                Err(RpcError::new(
+                    AUTH_REQUIRED,
+                    "Hermes provider is not configured; run `hermes model` or `hermes acp --setup`.",
+                ))
+            };
+        }
+        if provider
+            .as_deref()
+            .is_some_and(|provider| provider == method_id)
+        {
+            Ok(json!({}))
+        } else {
+            Err(RpcError::new(
+                AUTH_REQUIRED,
+                format!("unsupported authentication method: {method_id}"),
+            ))
+        }
+    }
+
+    async fn session_new(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let cwd_raw = required_string(params, "cwd")?;
+        if let Some(servers) = params.get("mcpServers")
+            && !servers.is_null()
+            && !servers.is_array()
+        {
+            return Err(acp_invalid_params(
+                "invalid params: mcpServers must be an array",
+            ));
+        }
+        let cwd = self.resolve_cwd(cwd_raw)?;
+        let session = self.new_session_state(cwd);
+        self.logger()
+            .info(&format!("Created ACP session {}", session.id));
+        Ok(self.session_response(&session))
+    }
+
+    async fn session_load(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let session_id = required_string(params, "sessionId")?.to_owned();
+        let cwd = self.resolve_cwd(required_string(params, "cwd")?)?;
+        let Some(session) = self
+            .restore_persisted_session(&session_id, cwd.clone())
+            .await
+        else {
+            self.logger()
+                .warn(&format!("load_session: session {session_id} not found"));
+            return Ok(Value::Null);
+        };
+        lock(&session.inner).cwd = cwd;
+        self.retire_unacked(&session_id);
+        if let Some(connection) = self.current_connection() {
+            self.replay_history(&connection, &session);
+            self.notify_lost(&connection, &session_id);
+        }
+        Ok(self.session_response(&session))
+    }
+
+    async fn session_resume(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let session_id = required_string(params, "sessionId")?.to_owned();
+        let cwd = self.resolve_cwd(required_string(params, "cwd")?)?;
+        let session = match self
+            .restore_persisted_session(&session_id, cwd.clone())
+            .await
+        {
+            Some(session) => {
+                lock(&session.inner).cwd = cwd;
+                session
+            }
+            None => self.new_session_state(cwd),
+        };
+        self.retire_unacked(&session.id);
+        if let Some(connection) = self.current_connection() {
+            self.replay_history(&connection, &session);
+            self.notify_lost(&connection, &session.id);
+        }
+        Ok(self.session_response(&session))
+    }
+
+    async fn session_fork(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let source_id = required_string(params, "sessionId")?.to_owned();
+        let cwd_raw = optional_string(params, "cwd")?;
+        let Some(source) = self.get_session(&source_id) else {
+            return Ok(json!({ "sessionId": "" }));
+        };
+        let cwd = match cwd_raw {
+            Some(cwd) => self.resolve_cwd(&cwd)?,
+            None => lock(&source.inner).cwd.clone(),
+        };
+        self.retire_unacked(&source_id);
+        let route = self.inner.runner.route_info();
+        let new_id = Uuid::new_v4().to_string();
+        let source_snapshot = {
+            let inner = lock(&source.inner);
+            (
+                inner.mode.clone(),
+                inner.model.clone(),
+                inner.provider.clone(),
+                inner.config.clone(),
+                inner.history.clone(),
+            )
+        };
+        let mut inner = SessionInner::new(cwd, &route);
+        inner.mode = source_snapshot.0;
+        if !source_snapshot.1.trim().is_empty() {
+            inner.model = source_snapshot.1;
+        }
+        if !source_snapshot.2.trim().is_empty() {
+            inner.provider = source_snapshot.2;
+        }
+        inner.config = source_snapshot.3;
+        inner.history = source_snapshot.4;
+        let forked = Arc::new(SessionState {
+            id: new_id.clone(),
+            inner: Mutex::new(inner),
+        });
+        lock(&self.inner.sessions).insert(new_id, Arc::clone(&forked));
+        self.logger()
+            .info(&format!("Forked session {source_id} -> {}", forked.id));
+        Ok(self.session_response(&forked))
+    }
+
+    async fn session_list(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let cursor = optional_string(params, "cursor")?;
+        let cwd_filter = match optional_string(params, "cwd")? {
+            Some(cwd) if !cwd.trim().is_empty() => Some(normalize_cwd_for_compare(&cwd)),
+            _ => None,
+        };
+        let mut rows: Vec<Value> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        {
+            let sessions = lock(&self.inner.sessions);
+            for session in sessions.values() {
+                let inner = lock(&session.inner);
+                if inner.history.is_empty() {
+                    continue;
+                }
+                if cwd_filter.as_ref().is_some_and(|filter| {
+                    normalize_cwd_for_compare(&inner.cwd.to_string_lossy()) != *filter
+                }) {
+                    continue;
+                }
+                seen.insert(session.id.clone());
+                rows.push(json!({
+                    "sessionId": session.id,
+                    "cwd": inner.cwd.to_string_lossy(),
+                    "title": Value::Null,
+                    "updatedAt": inner.last_active.to_string(),
+                }));
+            }
+        }
+        if let Some(root) = self.inner.config.profile_root.clone() {
+            let listings = tokio::task::spawn_blocking(move || {
+                list_sessions(
+                    &root,
+                    &SessionFilters {
+                        limit: 1000,
+                        show_all: true,
+                        include_hidden: true,
+                        ..SessionFilters::default()
+                    },
+                )
+                .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            for entry in listings {
+                if entry.message_count == 0 || seen.contains(&entry.session_id) {
+                    continue;
+                }
+                let cwd = entry.workspace.unwrap_or_else(|| ".".to_owned());
+                if cwd_filter
+                    .as_ref()
+                    .is_some_and(|filter| normalize_cwd_for_compare(&cwd) != *filter)
+                {
+                    continue;
+                }
+                seen.insert(entry.session_id.clone());
+                rows.push(json!({
+                    "sessionId": entry.session_id,
+                    "cwd": cwd,
+                    "title": entry.title,
+                    "updatedAt": entry.last_active.to_string(),
+                }));
+            }
+        }
+        rows.sort_by(|left, right| {
+            let left_key = left
+                .get("updatedAt")
+                .and_then(Value::as_str)
+                .and_then(|value| value.parse::<f64>().ok())
+                .unwrap_or(f64::NEG_INFINITY);
+            let right_key = right
+                .get("updatedAt")
+                .and_then(Value::as_str)
+                .and_then(|value| value.parse::<f64>().ok())
+                .unwrap_or(f64::NEG_INFINITY);
+            right_key.total_cmp(&left_key)
+        });
+        if let Some(cursor) = cursor {
+            match rows.iter().position(|row| {
+                row.get("sessionId").and_then(Value::as_str) == Some(cursor.as_str())
+            }) {
+                Some(index) => rows = rows.into_iter().skip(index + 1).collect(),
+                None => rows.clear(),
+            }
+        }
+        let has_more = rows.len() > LIST_SESSIONS_PAGE_SIZE;
+        rows.truncate(LIST_SESSIONS_PAGE_SIZE);
+        let next_cursor = if has_more {
+            rows.last().and_then(|row| row.get("sessionId")).cloned()
+        } else {
+            None
+        };
+        let mut result = Map::new();
+        result.insert("sessions".to_owned(), Value::Array(rows));
+        if let Some(next_cursor) = next_cursor {
+            result.insert("nextCursor".to_owned(), next_cursor);
+        }
+        Ok(Value::Object(result))
+    }
+
+    async fn session_set_mode(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let session_id = required_string(params, "sessionId")?;
+        let mode_id = required_string(params, "modeId")?;
+        let Some(session) = self.get_session(session_id) else {
+            return Err(acp_invalid_params(format!(
+                "session/{session_id} not found"
+            )));
+        };
+        let normalized = if MODES.iter().any(|(id, _, _)| *id == mode_id) {
+            mode_id
+        } else {
+            DEFAULT_MODE
+        };
+        lock(&session.inner).mode = normalized.to_owned();
+        self.retire_unacked(session_id);
+        Ok(json!({}))
+    }
+
+    async fn session_set_config_option(
+        &self,
+        params: &Map<String, Value>,
+    ) -> Result<Value, RpcError> {
+        let session_id = required_string(params, "sessionId")?;
+        let config_id = required_string(params, "configId")?;
+        let value = params.get("value").cloned().unwrap_or(Value::Null);
+        let Some(session) = self.get_session(session_id) else {
+            return Err(acp_invalid_params(format!(
+                "session/{session_id} not found"
+            )));
+        };
+        if config_id == EDIT_APPROVAL_POLICY_CONFIG_ID {
+            if let Some(policy) = value.as_str() {
+                lock(&session.inner).mode = mode_for_policy(policy).to_owned();
+            }
+        } else {
+            let value_text = match value {
+                Value::String(text) => text,
+                other => other.to_string(),
+            };
+            lock(&session.inner)
+                .config
+                .insert(config_id.to_owned(), value_text);
+        }
+        self.retire_unacked(session_id);
+        Ok(json!({ "configOptions": [] }))
+    }
+
+    async fn session_set_model(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let session_id = required_string(params, "sessionId")?;
+        if let Some(session) = self.get_session(session_id) {
+            let model_id = required_string(params, "modelId")?;
+            lock(&session.inner).model = model_id.to_owned();
+            self.retire_unacked(session_id);
+            Ok(json!({}))
+        } else {
+            Ok(Value::Null)
+        }
+    }
+
+    fn cancel_session(&self, session_id: &str) {
+        if let Some(session) = self.get_session(session_id) {
+            let token = {
+                let mut inner = lock(&session.inner);
+                if inner.running && !inner.current_prompt_text.is_empty() {
+                    inner.interrupted_prompt_text = inner.current_prompt_text.clone();
+                }
+                inner.cancel.clone()
+            };
+            if let Some(token) = token {
+                token.cancel();
+            }
+        }
+        if let Some(connection) = self.current_connection() {
+            connection.cancel_session(session_id);
+        }
+        self.logger()
+            .info(&format!("Cancelled session {session_id}"));
+    }
+
+    fn current_connection(&self) -> Option<Arc<Connection>> {
+        lock(&self.inner.connection).clone()
+    }
+
+    async fn ask_approval(
+        &self,
+        session_id: &str,
+        request: &ApprovalRequest<'_>,
+        timeout: Duration,
+    ) -> PromptChoice {
+        let (allow_permanent, allow_session) = match request.scope {
+            ApprovalScope::Permanent(_) => (true, true),
+            ApprovalScope::Session(_) => (false, true),
+            ApprovalScope::Once => (false, false),
+        };
+        let mut permission_request = PermissionRequest::new(session_id, request.description)
+            .tool_name(request.tool_name)
+            .allow_permanent(allow_permanent)
+            .allow_session(allow_session);
+        if permission_request.description.trim().is_empty() {
+            permission_request.description = request.tool_name.to_owned();
+        }
+        if let Some(prompt) = self.inner.config.approval_prompt.clone() {
+            return match tokio::time::timeout(
+                timeout,
+                prompt.request_permission(&permission_request),
+            )
+            .await
+            {
+                Err(_) => PromptChoice::TimedOut,
+                Ok(outcome) => {
+                    let allowed: Vec<String> = permission_request
+                        .options()
+                        .into_iter()
+                        .map(|option| option.option_id)
+                        .collect();
+                    map_outcome_to_choice(&outcome, &allowed)
+                }
+            };
+        }
+        let Some(connection) = self.current_connection() else {
+            return PromptChoice::Unavailable;
+        };
+        let tool_call_id = next_permission_tool_call_id();
+        let tool_call = build_permission_tool_call(&permission_request, &tool_call_id);
+        let params =
+            build_request_permission_params(&permission_request, &tool_call_id, &tool_call);
+        match connection
+            .request(
+                "session/request_permission",
+                params,
+                Some(session_id),
+                timeout,
+            )
+            .await
+        {
+            Err(ClientRequestError::Timeout) => {
+                Self::send_permission_close(&connection, session_id, &tool_call_id, false);
+                PromptChoice::TimedOut
+            }
+            Err(ClientRequestError::Unavailable) => {
+                Self::send_permission_close(&connection, session_id, &tool_call_id, false);
+                PromptChoice::Unavailable
+            }
+            Err(ClientRequestError::Rpc(error)) => {
+                self.logger().warn(&format!(
+                    "Permission request failed on session {session_id}: {}",
+                    error.message
+                ));
+                Self::send_permission_close(&connection, session_id, &tool_call_id, false);
+                PromptChoice::Deny
+            }
+            Ok(result) => {
+                let outcome = parse_permission_response(&result);
+                let allowed: Vec<String> = permission_request
+                    .options()
+                    .into_iter()
+                    .map(|option| option.option_id)
+                    .collect();
+                let choice = if matches!(outcome, PermissionOutcome::Cancelled) {
+                    PromptChoice::Deny
+                } else {
+                    map_outcome_to_choice(&outcome, &allowed)
+                };
+                Self::send_permission_close(
+                    &connection,
+                    session_id,
+                    &tool_call_id,
+                    outcome.is_allowed(),
+                );
+                choice
+            }
+        }
+    }
+
+    fn send_permission_close(
+        connection: &Connection,
+        session_id: &str,
+        tool_call_id: &str,
+        allowed: bool,
+    ) {
+        connection.send_notification(
+            "session/update",
+            json!({
+                "sessionId": session_id,
+                "update": close_permission_tool_call(tool_call_id, allowed),
+            }),
+        );
+    }
+
+    async fn ask_clarify(
+        &self,
+        questions: &[ClarifyQuestion],
+        timeout: Option<Duration>,
+    ) -> ClarifyReply {
+        let timeout = timeout.unwrap_or(DEFAULT_APPROVAL_TIMEOUT);
+        if questions.is_empty() {
+            return ClarifyReply {
+                answers: HashMap::new(),
+                outcome: "cancelled".to_owned(),
+                notice: Some("no questions provided".to_owned()),
+            };
+        }
+        let Some(connection) = self.current_connection() else {
+            return ClarifyReply {
+                answers: HashMap::new(),
+                outcome: "undelivered".to_owned(),
+                notice: Some("no ACP client connection is available".to_owned()),
+            };
+        };
+        let session_id = lock(&self.inner.sessions)
+            .values()
+            .find(|session| lock(&session.inner).running)
+            .map(|session| session.id.clone())
+            .unwrap_or_default();
+        let mut answers = HashMap::new();
+        for question in questions {
+            let tool_call_id = format!("clarify-{}", Uuid::new_v4().simple());
+            let choices = question.choices.clone().unwrap_or_default();
+            let tool_call = json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": tool_call_id,
+                "title": question.question,
+                "kind": "other",
+                "status": "pending",
+                "content": [{
+                    "type": "content",
+                    "content": { "type": "text", "text": question.question },
+                }],
+                "rawInput": {
+                    "question": question.question,
+                    "choices": choices,
+                },
+            });
+            let mut options: Vec<Value> = choices
+                .iter()
+                .enumerate()
+                .map(|(index, choice)| {
+                    json!({
+                        "optionId": format!("choice-{index}"),
+                        "kind": "allow_once",
+                        "name": choice,
+                    })
+                })
+                .collect();
+            options.push(json!({
+                "optionId": "skip",
+                "kind": "reject_once",
+                "name": "Skip",
+            }));
+            let params = json!({
+                "sessionId": session_id,
+                "toolCall": tool_call,
+                "options": options,
+            });
+            match connection
+                .request(
+                    "session/request_permission",
+                    params,
+                    if session_id.is_empty() {
+                        None
+                    } else {
+                        Some(session_id.as_str())
+                    },
+                    timeout,
+                )
+                .await
+            {
+                Ok(result) => {
+                    let outcome = parse_permission_response(&result);
+                    let answer = match &outcome {
+                        PermissionOutcome::Selected { option_id, .. } => option_id
+                            .strip_prefix("choice-")
+                            .and_then(|index| index.parse::<usize>().ok())
+                            .and_then(|index| choices.get(index).cloned()),
+                        PermissionOutcome::Cancelled => None,
+                    };
+                    answers.insert(question.qid.clone(), answer);
+                    Self::send_permission_close(
+                        &connection,
+                        &session_id,
+                        &tool_call_id,
+                        outcome.is_allowed(),
+                    );
+                }
+                Err(_) => {
+                    answers.entry(question.qid.clone()).or_insert(None);
+                    return ClarifyReply {
+                        answers,
+                        outcome: "undelivered".to_owned(),
+                        notice: Some(
+                            "clarify request was not answered by the ACP client".to_owned(),
+                        ),
+                    };
+                }
+            }
+        }
+        ClarifyReply {
+            answers,
+            outcome: "submitted".to_owned(),
+            notice: None,
+        }
+    }
+
+    async fn handle_request(
+        &self,
+        connection: &Arc<Connection>,
+        request: &RpcRequest,
+    ) -> Result<Value, RpcError> {
+        match request.method.as_str() {
+            "initialize" => self.initialize(&request.params).await,
+            "authenticate" => self.authenticate(&request.params).await,
+            "session/new" => self.session_new(&request.params).await,
+            "session/load" => self.session_load(&request.params).await,
+            "session/resume" => self.session_resume(&request.params).await,
+            "session/fork" => self.session_fork(&request.params).await,
+            "session/list" => self.session_list(&request.params).await,
+            "session/set_mode" => self.session_set_mode(&request.params).await,
+            "session/set_config_option" => self.session_set_config_option(&request.params).await,
+            "session/set_model" => self.session_set_model(&request.params).await,
+            "session/cancel" => {
+                let session_id = required_string(&request.params, "sessionId")?;
+                self.cancel_session(session_id);
+                Ok(Value::Null)
+            }
+            "session/prompt" => {
+                // Prompt requests are spawned concurrently by serve_stdio; direct callers still work.
+                let completion = self.prompt(connection, &request.params).await?;
+                let result = completion.result.clone();
+                if let (Some(session_id), Some(input_id)) =
+                    (completion.session_id.clone(), completion.input_id.clone())
+                {
+                    self.ack_prompt(&session_id, &input_id);
+                }
+                Ok(result)
+            }
+            other => Err(acp_method_not_found(other)),
+        }
+    }
+
+    fn ack_prompt(&self, session_id: &str, input_id: &str) {
+        let mut state = lock(&self.inner.unacked);
+        if state
+            .entries
+            .get(session_id)
+            .is_some_and(|entry| entry.input_id == input_id)
+        {
+            state.entries.remove(session_id);
+            state.order.retain(|id| id != session_id);
+        }
+    }
+
+    fn fail_delivery(&self, completion: &PromptCompletion) {
+        let (Some(session_id), Some(input_id), Some(fingerprint)) = (
+            completion.session_id.as_deref(),
+            completion.input_id.as_deref(),
+            completion.fingerprint.as_deref(),
+        ) else {
+            return;
+        };
+        let stop_reason = completion
+            .result
+            .get("stopReason")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if stop_reason == "end_turn" || stop_reason == "refusal" {
+            self.record_unacked(
+                session_id,
+                UnackedPrompt {
+                    fingerprint: fingerprint.to_owned(),
+                    input_id: input_id.to_owned(),
+                    completed: Some(CachedCompletion {
+                        result: completion.result.clone(),
+                        final_text: completion.final_text.clone(),
+                    }),
+                },
+            );
+        } else {
+            let mut state = lock(&self.inner.unacked);
+            state.entries.remove(session_id);
+            state.order.retain(|id| id != session_id);
+            drop(state);
+            self.record_lost(session_id, input_id);
+        }
+    }
+
+    async fn prompt(
+        &self,
+        connection: &Arc<Connection>,
+        params: &Map<String, Value>,
+    ) -> Result<PromptCompletion, RpcError> {
+        let session_id = required_string(params, "sessionId")?.to_owned();
+        let Some(prompt_value) = params.get("prompt") else {
+            return Err(acp_invalid_params("invalid params: prompt is required"));
+        };
+        let Some(session) = self.get_session(&session_id) else {
+            self.logger()
+                .warn(&format!("prompt: session {session_id} not found"));
+            return Ok(PromptCompletion::simple(json!({"stopReason": "refusal"})));
+        };
+        let cwd = lock(&session.inner).cwd.clone();
+        let normalized = normalize_prompt_blocks(prompt_value, Some(&cwd))?;
+        if normalized.is_empty() {
+            return Ok(PromptCompletion::simple(json!({"stopReason": "end_turn"})));
+        }
+        let text = normalized.text.clone();
+        let trimmed = text.trim();
+        if normalized.text_only && trimmed.starts_with("/discard") {
+            let target = trimmed.trim_start_matches("/discard").trim().to_owned();
+            let lost = self.lost_turn(&session_id);
+            let cleared = lost.as_deref().is_some_and(|admission_id| {
+                (target.is_empty() || target == admission_id)
+                    && self.clear_lost(&session_id, admission_id)
+            });
+            let message = if cleared {
+                format!("Discarded lost turn {}.", target.trim())
+            } else if let Some(admission_id) = lost {
+                format!(
+                    "Lost turn in this session is '{admission_id}'; send `/discard {admission_id}`."
+                )
+            } else {
+                "No lost turn to discard in this session.".to_owned()
+            };
+            Self::emit_quick_reply(connection, &session, &message);
+            return Ok(PromptCompletion::simple(json!({"stopReason": "end_turn"})));
+        }
+        if let Some(admission_id) = self.lost_turn(&session_id) {
+            return Err(RpcError::new(
+                -32000,
+                self.unknown_recovery(&session_id, &admission_id, false),
+            ));
+        }
+        // Claim the turn or steer/queue behind a running turn.
+        let busy = {
+            let mut inner = lock(&session.inner);
+            if inner.running {
+                if normalized.text_only && inner.steer.push(&text) {
+                    inner.last_active = now_secs();
+                    Self::emit_quick_reply(
+                        connection,
+                        &session,
+                        "Redirected the active turn with your correction.",
+                    );
+                    return Ok(PromptCompletion::simple(json!({"stopReason": "end_turn"})));
+                }
+                if inner.queued.len() >= MAX_QUEUED_PROMPTS {
+                    return Err(RpcError::new(-32000, "session prompt queue is full"));
+                }
+                inner.queued.push_back(text.clone());
+                let count = inner.queued.len();
+                Self::emit_quick_reply(
+                    connection,
+                    &session,
+                    &format!("Queued for the next turn. ({count} queued)"),
+                );
+                return Ok(PromptCompletion::simple(json!({"stopReason": "end_turn"})));
+            }
+            false
+        };
+        let _ = busy;
+        let fingerprint = prompt_fingerprint(&session_id, &normalized);
+        let cached_hit: Option<CachedCompletion>;
+        let input_id = {
+            let mut state = lock(&self.inner.unacked);
+            let previous = state.entries.remove(&session_id);
+            state.order.retain(|id| id != &session_id);
+            let (input_id, cached) = match previous {
+                Some(previous) if previous.fingerprint == fingerprint => {
+                    (previous.input_id, previous.completed)
+                }
+                Some(_) => (Uuid::new_v4().to_string(), None),
+                None => (Uuid::new_v4().to_string(), None),
+            };
+            let entry = UnackedPrompt {
+                fingerprint: fingerprint.clone(),
+                input_id: input_id.clone(),
+                completed: cached.clone(),
+            };
+            if state.entries.insert(session_id.clone(), entry).is_none() {
+                state.order.push_back(session_id.clone());
+            }
+            while state.entries.len() > MAX_UNACKED {
+                let Some(victim) = state.order.pop_front() else {
+                    break;
+                };
+                state.entries.remove(&victim);
+            }
+            cached_hit = cached;
+            input_id
+        };
+        if let Some(cached) = cached_hit {
+            if let Some(text) = cached.final_text.as_deref().filter(|text| !text.is_empty()) {
+                self.send_agent_text(connection, &session, text, true);
+            }
+            return Ok(PromptCompletion {
+                result: cached.result,
+                final_text: cached.final_text,
+                session_id: Some(session_id),
+                input_id: Some(input_id),
+                fingerprint: Some(fingerprint),
+            });
+        }
+        let cancel = CancellationToken::new();
+        let steer = {
+            let mut inner = lock(&session.inner);
+            inner.running = true;
+            inner.cancel = Some(cancel.clone());
+            inner.current_prompt_text = text.clone();
+            inner.active_input_id = Some(input_id.clone());
+            inner.message_ids.close();
+            inner.steer.clone()
+        };
+        let (model, provider) = {
+            let inner = lock(&session.inner);
+            (inner.model.clone(), inner.provider.clone())
+        };
+        self.logger().info(&format!(
+            "Prompt on session {session_id}: {}",
+            redact_log_line(
+                &prompt_display_text(prompt_value)
+                    .chars()
+                    .take(100)
+                    .collect::<String>()
+            )
+        ));
+        let prompts: Arc<dyn PromptClient> = Arc::new(AcpPromptBridge {
+            server: self.clone(),
+        });
+        let session_id_parsed: SessionId = session_id
+            .parse()
+            .map_err(|_| acp_invalid_params("invalid session id"))?;
+        let request = AcpTurnRequest {
+            session_id: session_id_parsed,
+            cwd: cwd.to_string_lossy().into_owned(),
+            text: text.clone(),
+            input_id: input_id.clone(),
+            model: (!model.trim().is_empty()).then_some(model),
+            provider: (!provider.trim().is_empty()).then_some(provider),
+            steer,
+            prompts: Some(prompts),
+        };
+        let (events_tx, mut events_rx) = mpsc::channel::<TurnEvent>(256);
+        let runner = Arc::clone(&self.inner.runner);
+        let cancel_for_runner = cancel.clone();
+        let join =
+            tokio::spawn(async move { runner.run(request, events_tx, cancel_for_runner).await });
+        let mut streamed = String::new();
+        let mut usage_event: Option<TokenUsage> = None;
+        let mut open_tools: HashMap<String, String> = HashMap::new();
+        while let Some(event) = events_rx.recv().await {
+            match event {
+                TurnEvent::Text { delta } => {
+                    if delta.is_empty() {
+                        continue;
+                    }
+                    streamed.push_str(&delta);
+                    self.send_chunk_with_id(connection, &session, |id| {
+                        agent_message_update(&delta, id)
+                    });
+                }
+                TurnEvent::Usage { counts } => {
+                    usage_event = Some(match usage_event {
+                        Some(total) => TokenUsage {
+                            input_tokens: total.input_tokens.saturating_add(counts.input_tokens),
+                            output_tokens: total.output_tokens.saturating_add(counts.output_tokens),
+                            cache_read_tokens: total
+                                .cache_read_tokens
+                                .saturating_add(counts.cache_read_tokens),
+                            cache_write_tokens: total
+                                .cache_write_tokens
+                                .saturating_add(counts.cache_write_tokens),
+                            reasoning_tokens: total
+                                .reasoning_tokens
+                                .saturating_add(counts.reasoning_tokens),
+                            cache_write_1h_tokens: total
+                                .cache_write_1h_tokens
+                                .saturating_add(counts.cache_write_1h_tokens),
+                        },
+                        None => counts,
+                    });
+                }
+                TurnEvent::ToolStarted { id, name } => {
+                    open_tools.insert(id.clone(), name.clone());
+                    connection.send_notification(
+                        "session/update",
+                        json!({
+                            "sessionId": session.id,
+                            "update": tool_start_update(&id, &name),
+                        }),
+                    );
+                }
+                TurnEvent::ToolFinished { id } => {
+                    if let Some(name) = open_tools.remove(&id) {
+                        connection.send_notification(
+                            "session/update",
+                            json!({
+                                "sessionId": session.id,
+                                "update": tool_complete_update(&id, &name, "completed"),
+                            }),
+                        );
+                    }
+                }
+                TurnEvent::ToolBlocked { id } => {
+                    let name = open_tools.remove(&id).unwrap_or_else(|| "tool".to_owned());
+                    connection.send_notification(
+                        "session/update",
+                        json!({
+                            "sessionId": session.id,
+                            "update": tool_complete_update(&id, &name, "failed"),
+                        }),
+                    );
+                }
+                TurnEvent::Committed { .. } => {}
+            }
+        }
+        let joined = join.await;
+        let was_cancelled = cancel.is_cancelled();
+        let mut stop_reason = "end_turn".to_owned();
+        let mut final_text: Option<String> = None;
+        let usage: TokenUsage;
+        let mut error_text: Option<String> = None;
+        match joined {
+            Ok(Ok(outcome)) => {
+                let TurnOutcome {
+                    response,
+                    usage: outcome_usage,
+                    transcript,
+                    ..
+                } = outcome;
+                usage = if token_usage_nonzero(outcome_usage) {
+                    outcome_usage
+                } else {
+                    usage_event.unwrap_or_default()
+                };
+                if was_cancelled {
+                    stop_reason = "cancelled".to_owned();
+                }
+                final_text = Some(response.clone());
+                let mut inner = lock(&session.inner);
+                inner.last_active = now_secs();
+                match transcript {
+                    Some(transcript) => inner.history = transcript,
+                    None => {
+                        inner.history.push(Message::User {
+                            content: text.clone(),
+                        });
+                        if !response.trim().is_empty() {
+                            inner.history.push(Message::Assistant {
+                                content: response.clone(),
+                                reasoning: Vec::new(),
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(Err(failure)) => {
+                usage = usage_event.unwrap_or_default();
+                let cancelled = was_cancelled || failure.cancelled;
+                if cancelled {
+                    stop_reason = "cancelled".to_owned();
+                } else {
+                    error_text = Some(format!("Error: {}", failure.message));
+                }
+                let mut inner = lock(&session.inner);
+                inner.last_active = now_secs();
+                match failure.transcript {
+                    Some(transcript) => inner.history = transcript,
+                    None => {
+                        inner.history.push(Message::User {
+                            content: text.clone(),
+                        });
+                        if !cancelled {
+                            inner.history.push(Message::Assistant {
+                                content: error_text.clone().unwrap_or_default(),
+                                reasoning: Vec::new(),
+                            });
+                        }
+                    }
+                }
+            }
+            Err(join_error) => {
+                usage = usage_event.unwrap_or_default();
+                if was_cancelled {
+                    stop_reason = "cancelled".to_owned();
+                } else {
+                    error_text = Some(format!("Error: runner task failed: {join_error}"));
+                }
+            }
+        }
+        {
+            let mut inner = lock(&session.inner);
+            inner.running = false;
+            inner.cancel = None;
+            inner.active_input_id = None;
+            if was_cancelled {
+                if inner.interrupted_prompt_text.is_empty() {
+                    inner.interrupted_prompt_text = inner.current_prompt_text.clone();
+                }
+            }
+            inner.current_prompt_text.clear();
+        }
+        for (id, name) in open_tools.drain() {
+            connection.send_notification(
+                "session/update",
+                json!({
+                    "sessionId": session.id,
+                    "update": tool_complete_update(&id, &name, "failed"),
+                }),
+            );
+        }
+        // Final text exactly once: streamed deltas already carried it unless transformed/missing.
+        let final_chunk = if let Some(error) = &error_text {
+            Some(error.clone())
+        } else if let Some(text) = final_text.as_deref() {
+            if text.is_empty() {
+                None
+            } else if streamed.is_empty() {
+                Some(text.to_owned())
+            } else if text.starts_with(&streamed) {
+                let rest = &text[streamed.len()..];
+                (!rest.is_empty()).then(|| rest.to_owned())
+            } else if text.trim() != streamed.trim() {
+                Some(format!("\n\n{text}"))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(chunk) = final_chunk.as_deref() {
+            self.send_agent_text(connection, &session, chunk, true);
+        } else {
+            lock(&session.inner).message_ids.close();
+        }
+        if error_text.is_some() {
+            final_text = error_text;
+        }
+        let mut result = Map::new();
+        result.insert("stopReason".to_owned(), json!(stop_reason));
+        if let Some(usage_json) = usage_json(usage) {
+            result.insert("usage".to_owned(), usage_json);
+        }
+        let result = Value::Object(result);
+        self.logger().info(&format!(
+            "Turn finished on session {session_id}: {stop_reason}"
+        ));
+        Ok(PromptCompletion {
+            result,
+            final_text,
+            session_id: Some(session_id),
+            input_id: Some(input_id),
+            fingerprint: Some(fingerprint),
+        })
+    }
+
+    fn emit_quick_reply(connection: &Connection, session: &SessionState, text: &str) {
+        Self::send_agent_text_no_id(connection, &session.id, text);
+    }
+
+    /// Server-side file capability: an injected [`FsCapability`] wins, then the client's
+    /// advertised `fs.readTextFile` capability over the live connection, then the confined local
+    /// bridge.
+    pub async fn read_text_file(
+        &self,
+        session_id: &str,
+        params: &Value,
+    ) -> Result<Value, RpcError> {
+        let Some(session) = self.get_session(session_id) else {
+            return Err(acp_invalid_params("unknown session"));
+        };
+        let cwd = lock(&session.inner).cwd.clone();
+        let params = params
+            .as_object()
+            .ok_or_else(|| acp_invalid_params("invalid params: expected an object"))?;
+        if let Some(fs) = self.inner.config.fs.clone() {
+            return fs.read_text_file(&cwd, session_id, params);
+        }
+        if self.client_fs_capabilities().0
+            && let Some(connection) = self.current_connection()
+        {
+            let result = connection
+                .request(
+                    "fs/read_text_file",
+                    Value::Object(params.clone()),
+                    Some(session_id),
+                    Duration::from_secs(30),
+                )
+                .await;
+            return match result {
+                Ok(value) => Ok(value),
+                Err(ClientRequestError::Rpc(error)) => Err(error),
+                Err(ClientRequestError::Timeout) => Err(RpcError::new(
+                    -32000,
+                    "fs/read_text_file timed out waiting for the ACP client",
+                )),
+                Err(ClientRequestError::Unavailable) => {
+                    LocalFsCapability.read_text_file(&cwd, session_id, params)
+                }
+            };
+        }
+        LocalFsCapability.read_text_file(&cwd, session_id, params)
+    }
+
+    pub async fn write_text_file(
+        &self,
+        session_id: &str,
+        params: &Value,
+    ) -> Result<Value, RpcError> {
+        let Some(session) = self.get_session(session_id) else {
+            return Err(acp_invalid_params("unknown session"));
+        };
+        let cwd = lock(&session.inner).cwd.clone();
+        let params = params
+            .as_object()
+            .ok_or_else(|| acp_invalid_params("invalid params: expected an object"))?;
+        if let Some(fs) = self.inner.config.fs.clone() {
+            return fs.write_text_file(&cwd, session_id, params);
+        }
+        if self.client_fs_capabilities().1
+            && let Some(connection) = self.current_connection()
+        {
+            let result = connection
+                .request(
+                    "fs/write_text_file",
+                    Value::Object(params.clone()),
+                    Some(session_id),
+                    Duration::from_secs(30),
+                )
+                .await;
+            return match result {
+                Ok(value) => Ok(value),
+                Err(ClientRequestError::Rpc(error)) => Err(error),
+                Err(ClientRequestError::Timeout) => Err(RpcError::new(
+                    -32000,
+                    "fs/write_text_file timed out waiting for the ACP client",
+                )),
+                Err(ClientRequestError::Unavailable) => {
+                    LocalFsCapability.write_text_file(&cwd, session_id, params)
+                }
+            };
+        }
+        LocalFsCapability.write_text_file(&cwd, session_id, params)
+    }
+
+    fn attach_connection(&self, connection: Arc<Connection>) {
+        *lock(&self.inner.connection) = Some(connection);
+    }
+
+    fn detach_connection(&self, connection_id: u64) -> Vec<String> {
+        let active = {
+            let mut slot = lock(&self.inner.connection);
+            if slot
+                .as_ref()
+                .is_some_and(|connection| connection.id == connection_id)
+            {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some(connection) = active {
+            connection.close();
+        }
+        let sessions: Vec<Arc<SessionState>> = lock(&self.inner.sessions)
+            .drain()
+            .map(|(_, value)| value)
+            .collect();
+        let mut ids = Vec::new();
+        for session in sessions {
+            ids.push(session.id.clone());
+            let active_input = {
+                let mut inner = lock(&session.inner);
+                if let Some(token) = inner.cancel.take() {
+                    token.cancel();
+                }
+                if inner.running {
+                    inner.running = false;
+                    inner.active_input_id.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(input_id) = active_input {
+                self.record_lost(&session.id, &input_id);
+            }
+            self.retire_unacked(&session.id);
+        }
+        ids
+    }
+
+    async fn mark_sessions_ended(&self, session_ids: Vec<String>) {
+        let Some(root) = self.inner.config.profile_root.clone() else {
+            return;
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            for session_id in session_ids {
+                let _ = patch_session_api(
+                    &root,
+                    &session_id,
+                    SessionPatch {
+                        end_reason: Some("acp_disconnect".to_owned()),
+                        ..SessionPatch::default()
+                    },
+                );
+            }
+        })
+        .await;
+    }
+}
+
+#[derive(Debug)]
+struct PromptCompletion {
+    result: Value,
+    final_text: Option<String>,
+    session_id: Option<String>,
+    input_id: Option<String>,
+    fingerprint: Option<String>,
+}
+
+impl PromptCompletion {
+    fn simple(result: Value) -> Self {
+        Self {
+            result,
+            final_text: None,
+            session_id: None,
+            input_id: None,
+            fingerprint: None,
+        }
+    }
+}
+
+fn token_usage_nonzero(usage: TokenUsage) -> bool {
+    usage.input_tokens > 0
+        || usage.output_tokens > 0
+        || usage.cache_read_tokens > 0
+        || usage.cache_write_tokens > 0
+        || usage.reasoning_tokens > 0
+        || usage.cache_write_1h_tokens > 0
+}
+
+fn usage_json(usage: TokenUsage) -> Option<Value> {
+    if !token_usage_nonzero(usage) {
+        return None;
+    }
+    let mut object = Map::new();
+    object.insert("inputTokens".to_owned(), json!(usage.input_tokens));
+    object.insert("outputTokens".to_owned(), json!(usage.output_tokens));
+    object.insert(
+        "totalTokens".to_owned(),
+        json!(usage.input_tokens.saturating_add(usage.output_tokens)),
+    );
+    if usage.reasoning_tokens > 0 {
+        object.insert("thoughtTokens".to_owned(), json!(usage.reasoning_tokens));
+    }
+    if usage.cache_read_tokens > 0 {
+        object.insert(
+            "cachedReadTokens".to_owned(),
+            json!(usage.cache_read_tokens),
+        );
+    }
+    Some(Value::Object(object))
+}
+
+fn prompt_fingerprint(session_id: &str, normalized: &NormalizedPrompt) -> String {
+    let mut digest = Sha256::new();
+    digest.update(session_id.as_bytes());
+    digest.update([0]);
+    let content = serde_json::to_string(&normalized.openai_content()).unwrap_or_default();
+    digest.update(content.as_bytes());
+    let bytes = digest.finalize();
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn normalize_cwd_for_compare(raw: &str) -> String {
+    let path = PathBuf::from(raw.trim());
+    match path.canonicalize() {
+        Ok(canonical) => canonical.to_string_lossy().into_owned(),
+        Err(_) => {
+            let mut normalized = PathBuf::new();
+            for component in path.components() {
+                match component {
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir => {
+                        normalized.pop();
+                    }
+                    other => normalized.push(other.as_os_str()),
+                }
+            }
+            normalized.to_string_lossy().into_owned()
+        }
+    }
+}
+
+fn detect_provider(root: &Path) -> Option<String> {
+    let raw = hermes_config::profile_config::read_config(root).ok()?;
+    let config = ModelConfig::parse_for_profile(root, &raw).ok()?;
+    let route = hermes_providers::custom::main_route(&config, None, None);
+    let route_exists = route.is_some();
+    let provider = route
+        .map(|route| route.provider)
+        .or_else(|| config.provider.clone())?
+        .trim()
+        .to_ascii_lowercase();
+    if provider.is_empty() || provider == "auto" {
+        return None;
+    }
+    // Only advertise an authenticated runtime provider when the profile actually names a model,
+    // endpoint or route; a bare profile still gets the terminal setup method.
+    if route_exists
+        || config
+            .model
+            .as_deref()
+            .is_some_and(|model| !model.trim().is_empty())
+        || config
+            .base_url
+            .as_deref()
+            .is_some_and(|url| !url.trim().is_empty())
+        || config
+            .native
+            .api_key
+            .as_deref()
+            .is_some_and(|key| !key.trim().is_empty())
+    {
+        Some(provider)
+    } else {
+        None
+    }
+}
+
+struct AcpPromptBridge {
+    server: AcpServer,
+}
+
+#[async_trait]
+impl PromptClient for AcpPromptBridge {
+    async fn approval(
+        &self,
+        session: &SessionId,
+        request: &ApprovalRequest<'_>,
+        timeout: Duration,
+    ) -> PromptChoice {
+        self.server
+            .ask_approval(session.as_str(), request, timeout)
+            .await
+    }
+
+    async fn clarify(
+        &self,
+        questions: &[ClarifyQuestion],
+        timeout: Option<Duration>,
+    ) -> ClarifyReply {
+        self.server.ask_clarify(questions, timeout).await
+    }
+}
+
+/// Serve one ACP connection over newline-delimited JSON-RPC on any async reader/writer.
+pub async fn serve_stdio<R, W>(server: AcpServer, reader: R, writer: W) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+    let closed = CancellationToken::new();
+    let connection_id = server
+        .inner
+        .next_connection_id
+        .fetch_add(1, Ordering::Relaxed);
+    let connection = Arc::new(Connection::new(connection_id, tx, closed.clone()));
+    server.attach_connection(Arc::clone(&connection));
+    let writer_closed = closed.clone();
+    let mut writer_task = tokio::spawn(async move {
+        let mut writer = writer;
+        loop {
+            let frame = tokio::select! {
+                biased;
+                () = writer_closed.cancelled() => break,
+                frame = rx.recv() => match frame {
+                    Some(frame) => frame,
+                    None => break,
+                },
+            };
+            let mut line = serde_json::to_string(&frame).unwrap_or_else(|error| {
+                format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{{\"code\":-32603,\"message\":\"response serialization error: {error}\"}}}}"
+                )
+            });
+            line.push('\n');
+            if writer.write_all(line.as_bytes()).await.is_err() {
+                break;
+            }
+            if writer.flush().await.is_err() {
+                break;
+            }
+        }
+        writer_closed.cancel();
+        let _ = writer.shutdown().await;
+    });
+    let mut reader = BufReader::new(reader);
+    loop {
+        let line: Vec<u8> = tokio::select! {
+            biased;
+            () = closed.cancelled() => break,
+            line = read_bounded_line(&mut reader, MAX_FRAME_BYTES) => match line {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(error) => {
+                    connection.send_frame(error_frame(
+                        Value::Null,
+                        -32700,
+                        format!("frame error: {error}"),
+                    ));
+                    break;
+                }
+            },
+        };
+        let text = String::from_utf8_lossy(&line);
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let frame: Value = match serde_json::from_str(text) {
+            Ok(frame) => frame,
+            Err(_) => {
+                connection.send_frame(acp_parse_error("parse error"));
+                continue;
+            }
+        };
+        if let Value::Object(object) = &frame
+            && !object.contains_key("method")
+            && object.contains_key("id")
+            && (object.contains_key("result") || object.contains_key("error"))
+        {
+            connection.resolve_response(&frame);
+            continue;
+        }
+        let request = match normalize_acp_request(&frame) {
+            Ok(request) => request,
+            Err(response) => {
+                connection.send_frame(response);
+                continue;
+            }
+        };
+        if request.method == "session/cancel" {
+            if let Ok(session_id) = required_string(&request.params, "sessionId") {
+                server.cancel_session(session_id);
+            }
+            if !request.notification {
+                connection.send_frame(acp_success(request.id, Value::Null));
+            }
+            continue;
+        }
+        if request.notification {
+            continue;
+        }
+        if request.method == "session/prompt" {
+            let connection = Arc::clone(&connection);
+            let server = server.clone();
+            tokio::spawn(async move {
+                handle_prompt_task(server, connection, request).await;
+            });
+            continue;
+        }
+        let response = match server.handle_request(&connection, &request).await {
+            Ok(result) => acp_success(request.id.clone(), result),
+            Err(error) => acp_error(request.id.clone(), &error),
+        };
+        connection.send_frame(response);
+    }
+    let ended = server.detach_connection(connection_id);
+    server.mark_sessions_ended(ended).await;
+    drop(connection);
+    if tokio::time::timeout(Duration::from_secs(2), &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+    }
+    Ok(())
+}
+
+async fn handle_prompt_task(server: AcpServer, connection: Arc<Connection>, request: RpcRequest) {
+    match server.prompt(&connection, &request.params).await {
+        Ok(completion) => {
+            let sent =
+                connection.send_frame(acp_success(request.id.clone(), completion.result.clone()));
+            if let (Some(session_id), Some(input_id)) = (
+                completion.session_id.as_deref(),
+                completion.input_id.as_deref(),
+            ) {
+                if sent {
+                    server.ack_prompt(session_id, input_id);
+                } else {
+                    server.fail_delivery(&completion);
+                }
+            }
+            if let Some(session_id) = completion.session_id.clone() {
+                server.spawn_drain_if_needed(Arc::clone(&connection), session_id);
+            }
+        }
+        Err(error) => {
+            connection.send_frame(acp_error(request.id.clone(), &error));
+        }
+    }
+}
+
+async fn read_bounded_line<R>(reader: &mut R, max_bytes: usize) -> io::Result<Option<Vec<u8>>>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut out = Vec::new();
+    loop {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            return Ok((!out.is_empty()).then_some(out));
+        }
+        if let Some(position) = buf.iter().position(|byte| *byte == b'\n') {
+            if out.len().saturating_add(position) > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "frame exceeds maximum size",
+                ));
+            }
+            out.extend_from_slice(&buf[..position]);
+            reader.consume(position + 1);
+            if out.ends_with(b"\r") {
+                out.pop();
+            }
+            return Ok(Some(out));
+        }
+        let length = buf.len();
+        if out.len().saturating_add(length) > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "frame exceeds maximum size",
+            ));
+        }
+        out.extend_from_slice(buf);
+        reader.consume(length);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hermes_rpc::backend::TurnFailure;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingRunner {
+        calls: AtomicUsize,
+        run: fn(&str) -> Result<TurnOutcome, TurnFailure>,
+    }
+
+    #[async_trait]
+    impl AcpRunner for CountingRunner {
+        fn route_info(&self) -> RouteInfo {
+            RouteInfo {
+                model: "fake-model".to_owned(),
+                provider: "fake".to_owned(),
+            }
+        }
+
+        async fn run(
+            &self,
+            request: AcpTurnRequest,
+            _events: mpsc::Sender<TurnEvent>,
+            _cancel: CancellationToken,
+        ) -> Result<TurnOutcome, TurnFailure> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            (self.run)(&request.text)
+        }
+    }
+
+    fn reply(text: &str) -> Result<TurnOutcome, TurnFailure> {
+        Ok(TurnOutcome {
+            response: text.to_owned(),
+            usage: TokenUsage::default(),
+            model: "fake-model".to_owned(),
+            provider: "fake".to_owned(),
+            transcript: None,
+        })
+    }
+
+    fn params(value: Value) -> Map<String, Value> {
+        value.as_object().cloned().expect("object params")
+    }
+
+    fn test_connection() -> (Arc<Connection>, mpsc::UnboundedReceiver<Value>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (
+            Arc::new(Connection::new(1, tx, CancellationToken::new())),
+            rx,
+        )
+    }
+
+    #[tokio::test]
+    async fn unacked_identity_is_reused_for_same_prompt_retry_and_cached_result_runs_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = Arc::new(CountingRunner {
+            calls: AtomicUsize::new(0),
+            run: |_text| reply("done"),
+        });
+        let server = AcpServer::new(runner.clone(), AcpServerConfig::default());
+        let (connection, _rx) = test_connection();
+        server.attach_connection(Arc::clone(&connection));
+        let created = server
+            .session_new(&params(
+                json!({"cwd": dir.path().to_string_lossy(), "mcpServers": []}),
+            ))
+            .await
+            .unwrap();
+        let session_id = created["sessionId"].as_str().unwrap().to_owned();
+        let prompt_params = params(json!({
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "same words"}],
+        }));
+        let first = server.prompt(&connection, &prompt_params).await.unwrap();
+        let first_input = first.input_id.clone().unwrap();
+        assert_eq!(runner.calls.load(Ordering::Relaxed), 1);
+        // Simulate the response never reaching the client (lost transport/ack).
+        server.fail_delivery(&first);
+        assert_eq!(
+            server.retained_input_id(&session_id).as_deref(),
+            Some(first_input.as_str())
+        );
+        let retry = server.prompt(&connection, &prompt_params).await.unwrap();
+        assert_eq!(retry.input_id.as_deref(), Some(first_input.as_str()));
+        assert_eq!(retry.result["stopReason"], "end_turn");
+        // The cached completion is returned without running a second turn.
+        assert_eq!(runner.calls.load(Ordering::Relaxed), 1);
+        // Other work retires the retained identity; the same text later is new work.
+        server.ack_prompt(&session_id, &first_input);
+        let mut other = prompt_params.clone();
+        other.insert(
+            "prompt".to_owned(),
+            json!([{"type": "text", "text": "other"}]),
+        );
+        let _ = server.prompt(&connection, &other).await.unwrap();
+        let fresh = server.prompt(&connection, &prompt_params).await.unwrap();
+        assert_ne!(fresh.input_id.as_deref(), Some(first_input.as_str()));
+        assert_eq!(runner.calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn lost_turn_refuses_prompt_until_discard_clears_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = Arc::new(CountingRunner {
+            calls: AtomicUsize::new(0),
+            run: |_text| reply("ok"),
+        });
+        let server = AcpServer::new(runner, AcpServerConfig::default());
+        let (connection, mut rx) = test_connection();
+        server.attach_connection(Arc::clone(&connection));
+        let created = server
+            .session_new(&params(
+                json!({"cwd": dir.path().to_string_lossy(), "mcpServers": []}),
+            ))
+            .await
+            .unwrap();
+        let session_id = created["sessionId"].as_str().unwrap().to_owned();
+        server.record_lost(&session_id, "lost-1");
+        let refused = server
+            .prompt(
+                &connection,
+                &params(json!({
+                    "sessionId": session_id,
+                    "prompt": [{"type": "text", "text": "next input"}],
+                })),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, -32000);
+        assert!(refused.message.contains("do not resend"));
+        assert!(refused.message.contains("/discard lost-1"));
+        assert!(refused.message.contains("sessions discard"));
+        let discarded = server
+            .prompt(
+                &connection,
+                &params(json!({
+                    "sessionId": session_id,
+                    "prompt": [{"type": "text", "text": "/discard lost-1"}],
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(discarded.result["stopReason"], "end_turn");
+        assert_eq!(server.lost_turn_id(&session_id), None);
+        // The discard emitted an agent notice.
+        let mut saw_notice = false;
+        while let Ok(frame) = rx.try_recv() {
+            if frame
+                .pointer("/params/update/sessionUpdate")
+                .and_then(Value::as_str)
+                == Some("agent_message_chunk")
+                && frame
+                    .pointer("/params/update/content/text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| text.contains("Discarded lost turn"))
+            {
+                saw_notice = true;
+            }
+        }
+        assert!(saw_notice);
+        let accepted = server
+            .prompt(
+                &connection,
+                &params(json!({
+                    "sessionId": session_id,
+                    "prompt": [{"type": "text", "text": "next input"}],
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(accepted.result["stopReason"], "end_turn");
+    }
+
+    struct FakeFs {
+        seen: Mutex<Vec<(String, String)>>,
+    }
+
+    impl FsCapability for FakeFs {
+        fn read_text_file(
+            &self,
+            cwd: &Path,
+            session_id: &str,
+            params: &Map<String, Value>,
+        ) -> Result<Value, RpcError> {
+            self.seen.lock().unwrap().push((
+                session_id.to_owned(),
+                format!(
+                    "read:{}:{}",
+                    cwd.display(),
+                    params["path"].as_str().unwrap_or_default()
+                ),
+            ));
+            Ok(json!({"content": "sentinel-read"}))
+        }
+
+        fn write_text_file(
+            &self,
+            cwd: &Path,
+            session_id: &str,
+            params: &Map<String, Value>,
+        ) -> Result<Value, RpcError> {
+            self.seen.lock().unwrap().push((
+                session_id.to_owned(),
+                format!(
+                    "write:{}:{}",
+                    cwd.display(),
+                    params["path"].as_str().unwrap_or_default()
+                ),
+            ));
+            Ok(Value::Null)
+        }
+    }
+
+    #[tokio::test]
+    async fn fs_capability_seam_is_injectable_and_receives_session_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = Arc::new(CountingRunner {
+            calls: AtomicUsize::new(0),
+            run: |_text| reply("ok"),
+        });
+        let fs = Arc::new(FakeFs {
+            seen: Mutex::new(Vec::new()),
+        });
+        let server = AcpServer::new(runner, AcpServerConfig::default().with_fs(fs.clone()));
+        let created = server
+            .session_new(&params(
+                json!({"cwd": dir.path().to_string_lossy(), "mcpServers": []}),
+            ))
+            .await
+            .unwrap();
+        let session_id = created["sessionId"].as_str().unwrap().to_owned();
+        let read = server
+            .read_text_file(&session_id, &json!({"path": "note.txt"}))
+            .await
+            .unwrap();
+        assert_eq!(read["content"], "sentinel-read");
+        let _ = server
+            .write_text_file(&session_id, &json!({"path": "out.txt", "content": "x"}))
+            .await
+            .unwrap();
+        let seen = fs.seen.lock().unwrap().clone();
+        let cwd = dir.path().canonicalize().unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                (
+                    session_id.clone(),
+                    format!("read:{}:note.txt", cwd.display())
+                ),
+                (session_id, format!("write:{}:out.txt", cwd.display())),
+            ]
+        );
+    }
+}
