@@ -13,6 +13,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use hermes_runtime::completion_notices::{
+    NoticeLifecycle, drain_notifications as drain_notice_events, format_process_notification,
+};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
@@ -99,6 +102,15 @@ struct State {
     kill_source: Option<&'static str>,
     /// Group members still held the pipes when the shell exited.
     orphans: bool,
+    /// A `notify_on_complete` completion event was published once (never duplicated).
+    completion_published: bool,
+}
+
+/// Options for starting a tracked background process.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SpawnOptions {
+    /// Publish one completion notice when the process exits (upstream `notify_on_complete`).
+    pub notify_on_complete: bool,
 }
 
 pub struct Process {
@@ -114,6 +126,8 @@ pub struct Process {
     pty_fallback: Option<String>,
     started: Instant,
     started_at: f64,
+    notify_on_complete: bool,
+    notices: Arc<NoticeLifecycle>,
     state: Mutex<State>,
     exit: watch::Sender<bool>,
 }
@@ -142,7 +156,30 @@ impl Process {
         state.reason = reason;
         state.source = source;
         state.exited_at = now();
+        let completion = if self.notify_on_complete && !state.completion_published {
+            state.completion_published = true;
+            let chars = state.buffer.chars;
+            let mut event = json!({
+                "type": "completion",
+                "session_id": self.id,
+                "owner_task_id": self.owner,
+                "command": self.command,
+                "exit_code": code,
+                "completion_reason": reason,
+                "termination_source": source,
+                "output": strip_ansi(last_chars(&state.buffer.text, COMPLETION_OUTPUT_CHARS)),
+            });
+            if chars > COMPLETION_OUTPUT_CHARS {
+                event["output_cut"] = json!(chars - COMPLETION_OUTPUT_CHARS);
+            }
+            Some(event)
+        } else {
+            None
+        };
         drop(state);
+        if let Some(event) = completion {
+            self.notices.enqueue(event);
+        }
         // Release finished handles now rather than at TTL prune (upstream
         // `_release_finished_handles`): a blocking reader still holding its clone keeps the
         // master open until its read ends.
@@ -201,6 +238,10 @@ impl Process {
     pub fn is_pty(&self) -> bool {
         self.pty
     }
+
+    pub fn notify_on_complete(&self) -> bool {
+        self.notify_on_complete
+    }
 }
 
 /// `_redact_process_result`: output, preview and command are masked before they leave.
@@ -238,6 +279,7 @@ struct Inner {
 /// process with none, is trusted). Dropping a view kills nothing.
 pub struct Registry {
     inner: Arc<Mutex<Inner>>,
+    notices: Arc<NoticeLifecycle>,
     owner: String,
     kill_on_drop: bool,
     redactor: Redactor,
@@ -247,6 +289,7 @@ impl Default for Registry {
     fn default() -> Self {
         Self {
             inner: Arc::default(),
+            notices: Arc::new(NoticeLifecycle::new()),
             owner: String::new(),
             kill_on_drop: true,
             redactor: no_redaction,
@@ -266,6 +309,7 @@ impl Registry {
     pub fn scoped(&self, owner: &str) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
+            notices: Arc::clone(&self.notices),
             owner: owner.to_owned(),
             kill_on_drop: false,
             redactor: self.redactor,
@@ -294,6 +338,18 @@ impl Registry {
         cwd: &Path,
         pty: bool,
     ) -> io::Result<Arc<Process>> {
+        self.spawn_with_options(backend, command, cwd, pty, SpawnOptions::default())
+    }
+
+    /// Start `command` on `backend` with completion-notice options.
+    pub fn spawn_with_options(
+        &self,
+        backend: &Arc<dyn ExecBackend>,
+        command: &str,
+        cwd: &Path,
+        pty: bool,
+        options: SpawnOptions,
+    ) -> io::Result<Arc<Process>> {
         let spec = CommandSpec {
             command: command.to_owned(),
             cwd: cwd.to_owned(),
@@ -318,6 +374,8 @@ impl Registry {
             pty_fallback,
             started: Instant::now(),
             started_at: now(),
+            notify_on_complete: options.notify_on_complete,
+            notices: Arc::clone(&self.notices),
             state: Mutex::new(State {
                 buffer: Buffer::default(),
                 exited: false,
@@ -327,6 +385,7 @@ impl Registry {
                 exited_at: 0.0,
                 kill_source: None,
                 orphans: false,
+                completion_published: false,
             }),
             exit,
         });
@@ -430,6 +489,9 @@ impl Registry {
         let Some(process) = self.get(session_id) else {
             return not_found(session_id);
         };
+        if process.exited() {
+            self.notices.mark_consumed(process.id());
+        }
         let full = strip_ansi(&lock(&process.state).buffer.text);
         let lines: Vec<&str> = full.lines().collect();
         let total = lines.len();
@@ -473,6 +535,7 @@ impl Registry {
             .await
             .is_ok();
         if exited {
+            self.notices.mark_consumed(process.id());
             let mut result = process.exit_snapshot("exited");
             if let Some(note) = timeout_note {
                 result["timeout_note"] = json!(note);
@@ -506,7 +569,48 @@ impl Registry {
         let Some(process) = self.get(session_id) else {
             return not_found(session_id);
         };
-        redacted(self.redactor, kill_process(&process, "process.kill").await)
+        let result = kill_process(&process, "process.kill").await;
+        if result.get("status").and_then(Value::as_str) != Some("error") {
+            self.notices.mark_consumed(process.id());
+        }
+        redacted(self.redactor, result)
+    }
+
+    /// Shared completion-notice lifecycle/queue (queued, in-flight holds and consumed ids).
+    pub fn notices(&self) -> Arc<NoticeLifecycle> {
+        Arc::clone(&self.notices)
+    }
+
+    pub fn is_completion_consumed(&self, session_id: &str) -> bool {
+        self.notices.is_consumed(session_id)
+    }
+
+    /// Drain queued notices for `session_key`, formatting them through the shared renderer and
+    /// redacting every emitted string with this registry's redactor. Child-process notices are
+    /// suppressed unless `surface_child` is true (`delegation.surface_child_process_notifications`).
+    pub fn drain_notifications(
+        &self,
+        session_key: &str,
+        surface_child: bool,
+    ) -> Vec<(Value, String)> {
+        self.drain_notifications_owned(session_key, None, surface_child)
+    }
+
+    /// [`Self::drain_notifications`] with a custom ownership predicate (fail-closed on panic).
+    pub fn drain_notifications_owned(
+        &self,
+        session_key: &str,
+        owns_event: Option<&dyn Fn(&Value) -> bool>,
+        surface_child: bool,
+    ) -> Vec<(Value, String)> {
+        drain_notice_events(&self.notices, session_key, owns_event, surface_child)
+            .into_iter()
+            .filter_map(|(event, _)| {
+                let event = redacted(self.redactor, event);
+                let text = format_process_notification(&event)?;
+                Some((event, text))
+            })
+            .collect()
     }
 
     /// Send raw bytes to a running PTY process's stdin (no newline appended).
@@ -1165,5 +1269,141 @@ mod tests {
         assert_eq!(slice_bounds(10, 2, 5), (2, 5));
         assert_eq!(slice_bounds(10, -3, 100), (7, 10));
         assert_eq!(slice_bounds(10, 8, 3), (8, 8));
+    }
+}
+
+#[cfg(test)]
+mod notification_tests {
+    use super::*;
+    use crate::backend::RawOutcome;
+    use serde_json::json;
+
+    #[test]
+    fn notice_queue_redacts_formats_and_honors_consumed_and_child_filters() {
+        let registry = Registry::with_redactor(|text| text.replace("secret-token", "[redacted]"));
+        registry.notices().enqueue(json!({
+            "type": "completion",
+            "session_id": "proc_1",
+            "command": "echo secret-token",
+            "exit_code": 0,
+            "output": "secret-token output"
+        }));
+        let drained = registry.drain_notifications("", false);
+        assert_eq!(drained.len(), 1);
+        let (event, text) = &drained[0];
+        assert_eq!(event["output"], "[redacted] output");
+        assert!(text.contains("[redacted]"));
+        assert!(!text.contains("secret-token"), "{text}");
+
+        registry.notices().enqueue(json!({
+            "type": "completion", "session_id": "proc_2", "command": "echo",
+            "exit_code": 0, "output": "done"
+        }));
+        registry.notices().mark_consumed("proc_2");
+        assert!(registry.drain_notifications("", false).is_empty());
+        assert!(registry.is_completion_consumed("proc_2"));
+
+        let child = json!({
+            "type": "completion", "session_id": "proc_3", "owner_task_id": "sa-child",
+            "command": "echo", "exit_code": 0, "output": "child"
+        });
+        registry.notices().enqueue(child.clone());
+        assert!(registry.drain_notifications("", false).is_empty());
+        registry.notices().enqueue(child);
+        let surfaced = registry.drain_notifications("", true);
+        assert_eq!(surfaced.len(), 1);
+        assert_eq!(surfaced[0].0["session_id"], "proc_3");
+    }
+
+    struct ImmediateBackend;
+
+    #[async_trait::async_trait]
+    impl ExecBackend for ImmediateBackend {
+        fn name(&self) -> &'static str {
+            "immediate-test"
+        }
+
+        async fn run(&self, _spec: &CommandSpec) -> io::Result<RawOutcome> {
+            Ok(RawOutcome {
+                output: String::new(),
+                exit_code: 0,
+                dropped_chars: 0,
+            })
+        }
+
+        fn spawn(&self, _spec: &CommandSpec) -> io::Result<Spawned> {
+            Ok(Spawned {
+                pid: 4242,
+                stdout: None,
+                stderr: None,
+                control: None,
+                pty: false,
+                pty_fallback: None,
+                exit: Box::pin(async { Ok(0) }),
+            })
+        }
+
+        fn signal(&self, _pid: u32, _signal: Signal) {}
+    }
+
+    #[tokio::test]
+    async fn notify_on_complete_spawn_enqueues_one_completion_and_wait_consumes_it() {
+        let registry = Registry::default();
+        let backend: Arc<dyn ExecBackend> = Arc::new(ImmediateBackend);
+        let process = registry
+            .spawn_with_options(
+                &backend,
+                "echo secret-token",
+                std::path::Path::new("."),
+                false,
+                SpawnOptions {
+                    notify_on_complete: true,
+                },
+            )
+            .unwrap();
+        assert!(process.notify_on_complete());
+        let mut exit = process.exit.subscribe();
+        tokio::time::timeout(Duration::from_secs(2), exit.wait_for(|exited| *exited))
+            .await
+            .expect("process exits")
+            .unwrap();
+        // Give the exit supervisor a chance to enqueue the notice, then drain.
+        let mut drained = Vec::new();
+        for _ in 0..100 {
+            drained = registry.drain_notifications("", false);
+            if !drained.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(drained.len(), 1, "{drained:?}");
+        assert_eq!(drained[0].0["type"], "completion");
+        assert_eq!(drained[0].0["session_id"], process.id());
+        assert!(drained[0].1.contains("completed normally"));
+
+        let waited = registry.wait(process.id(), Some(1)).await;
+        assert_eq!(waited["status"], "exited");
+        assert!(registry.is_completion_consumed(process.id()));
+    }
+
+    #[tokio::test]
+    async fn silently_spawned_processes_publish_no_completion_notice() {
+        let registry = Registry::default();
+        let backend: Arc<dyn ExecBackend> = Arc::new(ImmediateBackend);
+        let process = registry
+            .spawn_with_options(
+                &backend,
+                "echo",
+                std::path::Path::new("."),
+                false,
+                SpawnOptions::default(),
+            )
+            .unwrap();
+        let mut exit = process.exit.subscribe();
+        tokio::time::timeout(Duration::from_secs(2), exit.wait_for(|exited| *exited))
+            .await
+            .expect("process exits")
+            .unwrap();
+        assert!(registry.notices().is_empty());
     }
 }
