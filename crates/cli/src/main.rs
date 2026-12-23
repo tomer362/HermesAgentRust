@@ -27,6 +27,7 @@ mod cron_scheduler;
 mod cron_script;
 mod cron_status;
 mod cron_tick;
+mod curator_cmd;
 mod debug_cmd;
 mod doctor_cmd;
 mod doctor_live;
@@ -67,6 +68,7 @@ mod sessions_filters;
 mod sessions_import;
 mod sessions_repair_prompts;
 mod sessions_retitle;
+mod skills_hub_cmd;
 mod skills_opt;
 mod skills_tap;
 mod skills_trust;
@@ -344,6 +346,11 @@ enum Action {
     Skills {
         #[command(subcommand)]
         action: SkillsAction,
+    },
+    /// Background skill maintenance (curator) — status, pin/lock, archive, usage, ledger.
+    Curator {
+        #[command(subcommand)]
+        action: CuratorAction,
     },
     /// Migrate retired models and deprecated settings.
     Migrate {
@@ -1410,6 +1417,147 @@ enum SkillsAction {
         /// Print stable JSON metadata and the bounded SKILL.md preview.
         #[arg(long)]
         json: bool,
+    },
+    /// Search installed skills and hub lock entries (remote registries not ported).
+    Search {
+        query: String,
+        #[arg(long, default_value = "all")]
+        source: String,
+        #[arg(long, default_value_t = 25, allow_negative_numbers = true)]
+        limit: i64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install a skill from a local directory (quarantine + Skills Guard scan + hub lock).
+    Install {
+        identifier: String,
+        #[arg(long, default_value = "")]
+        category: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        force: bool,
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Remove a hub-installed skill.
+    Uninstall {
+        name: String,
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Check installed hub skills for updates (remote adapters not ported).
+    Check { name: Option<String> },
+    /// Re-scan installed hub skills; --deep adds the Python AST diagnostic.
+    Audit {
+        name: Option<String>,
+        #[arg(long)]
+        deep: bool,
+    },
+    /// List bundled skills you have edited.
+    ListModified {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show how your copy of a bundled skill differs from stock.
+    Diff { name: String },
+    /// Reset a bundled skill's manifest tracking (optionally restoring from stock).
+    Reset {
+        name: String,
+        #[arg(long)]
+        restore: bool,
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CuratorAction {
+    /// Show curator status and skill stats.
+    Status,
+    /// Show usage telemetry for all skills with provenance.
+    Usage {
+        #[arg(long, default_value = "activity", value_parser = ["activity", "recent", "name"])]
+        sort: String,
+        #[arg(long, value_parser = ["agent", "bundled", "hub", "external", "plugin"])]
+        provenance: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Trigger a curator review now (LLM pass not ported).
+    Run {
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        synchronous: bool,
+        #[arg(long)]
+        background: bool,
+        #[arg(long)]
+        consolidate: bool,
+    },
+    /// Pause the curator until resumed.
+    Pause,
+    /// Resume a paused curator.
+    Resume,
+    /// Pin a skill so the curator never auto-transitions it.
+    Pin { skill: String },
+    /// Unpin a skill.
+    Unpin { skill: String },
+    /// Lock a skill so the agent cannot change it.
+    Lock { skill: String },
+    /// Lift a content lock.
+    Unlock { skill: String },
+    /// List curation-eligible skills with no provenance marker.
+    ListUnmanaged,
+    /// Hand unmanaged skills to the curator (provenance is a user declaration).
+    Adopt {
+        /// Skill name(s) to adopt. Omit when using --all-unmanaged.
+        skill: Vec<String>,
+        #[arg(long)]
+        all_unmanaged: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Restore an archived skill.
+    Restore { skill: String },
+    /// List archived skills.
+    ListArchived,
+    /// Manually archive a skill (move to .archive/, excluded from prompt).
+    Archive { skill: String },
+    /// Bulk-archive curator-managed skills idle for >= N days.
+    Prune {
+        #[arg(long, allow_negative_numbers = true)]
+        days: Option<i64>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Take a manual tar.gz snapshot of skills (not ported).
+    Backup {
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// List the per-mutation skill audit ledger, or compact it.
+    Ledger {
+        #[arg(long)]
+        skill: Option<String>,
+        #[arg(long, default_value_t = 20, allow_negative_numbers = true)]
+        limit: i64,
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Restore a single mutation by ledger entry id.
+    Rollback {
+        entry_id: Option<String>,
+        #[arg(long)]
+        list: bool,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
 }
 
@@ -3505,7 +3653,123 @@ async fn run() -> Result<()> {
                 let root = profiles.select(cli.profile.as_deref())?;
                 skills_list::inspect(&root, &identifier, json)?;
             }
+            SkillsAction::Search {
+                query,
+                source,
+                limit,
+                json,
+            } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                skills_hub_cmd::search(
+                    &root,
+                    &query,
+                    &source,
+                    usize::try_from(limit.max(1)).unwrap_or(25),
+                    json,
+                )?;
+            }
+            SkillsAction::Install {
+                identifier,
+                category,
+                name,
+                force,
+                yes,
+            } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                skills_hub_cmd::install(
+                    &root,
+                    &identifier,
+                    &category,
+                    name.as_deref(),
+                    force,
+                    yes,
+                )?;
+            }
+            SkillsAction::Uninstall { name, yes } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                skills_hub_cmd::uninstall(&root, &name, yes)?;
+            }
+            SkillsAction::Check { name } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                skills_hub_cmd::check(&root, name.as_deref())?;
+            }
+            SkillsAction::Audit { name, deep } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                skills_hub_cmd::audit(&root, name.as_deref(), deep)?;
+            }
+            SkillsAction::ListModified { json } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                skills_hub_cmd::list_modified(&root, json)?;
+            }
+            SkillsAction::Diff { name } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                skills_hub_cmd::diff(&root, &name)?;
+            }
+            SkillsAction::Reset { name, restore, yes } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                skills_hub_cmd::reset(&root, &name, restore, yes)?;
+            }
         },
+        Action::Curator { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            let code = match action {
+                CuratorAction::Status => curator_cmd::status(&root),
+                CuratorAction::Usage {
+                    sort,
+                    provenance,
+                    json,
+                } => curator_cmd::usage(&root, &sort, provenance.as_deref(), json),
+                CuratorAction::Run { .. } => curator_cmd::run(),
+                CuratorAction::Pause => curator_cmd::set_paused(&root, true),
+                CuratorAction::Resume => curator_cmd::set_paused(&root, false),
+                CuratorAction::Pin { skill } => curator_cmd::pin(&root, &skill),
+                CuratorAction::Unpin { skill } => curator_cmd::unpin(&root, &skill),
+                CuratorAction::Lock { skill } => curator_cmd::lock(&root, &skill, true),
+                CuratorAction::Unlock { skill } => curator_cmd::lock(&root, &skill, false),
+                CuratorAction::ListUnmanaged => curator_cmd::list_unmanaged(&root),
+                CuratorAction::Adopt {
+                    skill,
+                    all_unmanaged,
+                    dry_run,
+                    yes,
+                } => curator_cmd::adopt(&root, &skill, all_unmanaged, dry_run, yes),
+                CuratorAction::Restore { skill } => curator_cmd::restore(&root, &skill),
+                CuratorAction::ListArchived => curator_cmd::list_archived(&root),
+                CuratorAction::Archive { skill } => curator_cmd::archive(&root, &skill),
+                CuratorAction::Prune { days, dry_run, yes } => {
+                    curator_cmd::prune(&root, days, dry_run, yes)
+                }
+                CuratorAction::Backup { .. } => curator_cmd::backup(),
+                CuratorAction::Ledger {
+                    skill,
+                    limit,
+                    compact,
+                } => curator_cmd::ledger(
+                    &root,
+                    skill.as_deref(),
+                    usize::try_from(limit.max(1)).unwrap_or(20),
+                    compact,
+                ),
+                CuratorAction::Rollback {
+                    entry_id,
+                    list,
+                    id,
+                    yes,
+                } => {
+                    if list || id.is_some() || entry_id.is_none() {
+                        println!(
+                            "curator: whole-tree snapshot rollback is not ported; pass a ledger entry id (`hermes curator ledger`)."
+                        );
+                        1
+                    } else {
+                        curator_cmd::rollback_entry(&root, entry_id.as_deref().unwrap_or(""), yes)
+                    }
+                }
+            };
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
         Action::Plugins { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
             match action {

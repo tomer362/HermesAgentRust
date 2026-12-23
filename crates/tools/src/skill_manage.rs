@@ -7,13 +7,15 @@
 //!
 //! Every filesystem access goes through `cap-std` directory handles that never follow
 //! symlinks, so a poisoned skill tree cannot redirect a write, read or delete outside the
-//! skill. Writes land through a temporary file and a rename. Not ported: the curator and
-//! background-review guards, the usage and audit ledgers, `skills.create_dir` and external
-//! skill roots, the advisory skill linter, upstream's `skills_guard` scanner (the opt-in
-//! `skills.guard_agent_created` scan reuses the memory threat patterns instead). The
+//! skill. Writes land through a temporary file and a rename. Curator guards (user lock,
+//! background ownership/pin/external/consolidation delete guards and read-before-write), the
+//! advisory linter, the `skills_guard` threat/credential scan, `skills.create_dir`, external
+//! skill roots, usage telemetry and the per-mutation audit ledger are wired in here. The
 //! `/skills pending|approve|reject|diff` review of staged writes lives in `skill_review`
-//! and replays through [`SkillManage::apply_pending`].
+//! and replays through [`SkillManage::apply_pending`]. Parity notes:
+//! `docs/parity/SKILLS_CURATOR_GUARD_PARITY.md`.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -27,10 +29,14 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::skill_ledger;
+use crate::skill_linter;
+use crate::skill_lock;
+use crate::skill_usage;
+use crate::skills_guard;
 use crate::skills_tool::{
     J, SkillsTool, clip_description, render, truthy, value_text, yaml_to_json,
 };
-use crate::threat_scan::scan_for_threats;
 
 pub const TOOL: &str = "skill_manage";
 
@@ -823,6 +829,15 @@ fn config_truthy(value: Option<&Value>, strings: &[&str]) -> bool {
     }
 }
 
+/// A skill resolved to the root it lives under (profile skills, create_dir, or an external dir)
+/// and its relative path inside that root.
+#[derive(Clone, Debug)]
+pub(crate) struct SkillLocation {
+    pub root: PathBuf,
+    pub rel: String,
+    pub dir_name: String,
+}
+
 /// The profile's skills, writable by the model.
 pub struct SkillManage {
     profile: PathBuf,
@@ -883,15 +898,156 @@ impl SkillManage {
         manage.invoke(payload, false)
     }
 
-    /// Guards of a background-review write that run before the action's own handler
-    /// (`_background_review_delete_guard`, `_background_review_read_before_write_guard`).
+    fn locked_refusal(_action: &str, message: String) -> Pairs {
+        let mut pairs = refusal(message);
+        pairs.push(pair("_locked", J::B(true)));
+        pairs
+    }
+
+    /// Guards that run on the bare action/name before the write gate and before any handler,
+    /// for both the single-op and the batch path: the user lock guard (every mutating action)
+    /// and the autonomous-delete ownership/pin/consolidation guards.
+    fn preflight_guard(
+        &self,
+        action: &str,
+        name: &str,
+        absorbed_into: Option<&str>,
+    ) -> Option<Pairs> {
+        if let Some(refused) = self.locked_guard(action, name) {
+            return Some(refused);
+        }
+        if action == "delete" {
+            return self.background_review_delete_guard(name, absorbed_into);
+        }
+        None
+    }
+
+    fn locked_guard(&self, action: &str, name: &str) -> Option<Pairs> {
+        if action == "create" || name.is_empty() {
+            return None;
+        }
+        let background = self.background.is_some();
+        let mut candidates = vec![name.to_owned(), base_name(name)];
+        if let Some(location) = self.skills.find_location(name) {
+            candidates.push(location.dir_name);
+            candidates.push(location.rel);
+        }
+        let data = match skill_usage::load_usage_strict(&self.profile) {
+            Ok(data) => data,
+            Err(_) => {
+                if !background {
+                    // A corrupt sidecar must not freeze every skill edit in normal turns.
+                    return None;
+                }
+                return Some(Self::locked_refusal(
+                    action,
+                    format!(
+                        "Refusing {action} for skill '{name}': its lock state could not be verified because the skills/.usage.json sidecar is unreadable. Leave the skill alone and tell the user; they can repair the sidecar or move it aside."
+                    ),
+                ));
+            }
+        };
+        let locked = candidates.into_iter().find(|candidate| {
+            data.get(candidate)
+                .and_then(Value::as_object)
+                .and_then(|record| record.get("locked"))
+                .is_some_and(truthy)
+        })?;
+        Some(Self::locked_refusal(
+            action,
+            format!("Refusing {action}: {}", skill_lock::skill_refusal(&locked)),
+        ))
+    }
+
+    fn is_curator_managed_record(record: Option<&Value>) -> bool {
+        record.and_then(Value::as_object).is_some_and(|record| {
+            record.get("created_by").and_then(Value::as_str) == Some("agent")
+                || record.get("agent_created").and_then(Value::as_bool) == Some(true)
+        })
+    }
+
+    /// Autonomous delete guard: only curator-managed local skills may be archived by the review
+    /// fork; pinned, protected, hub-installed, bundled, external and user-owned skills refuse.
+    fn background_review_delete_guard(
+        &self,
+        name: &str,
+        absorbed_into: Option<&str>,
+    ) -> Option<Pairs> {
+        if self.background.is_none() || name.is_empty() {
+            return None;
+        }
+        let location = self.skills.find_location(name)?;
+        let refuse = "Refusing background curator delete for";
+        let pinned = skill_usage::get_record(&self.profile, name)
+            .get("pinned")
+            .is_some_and(truthy)
+            || skill_usage::get_record(&self.profile, &location.dir_name)
+                .get("pinned")
+                .is_some_and(truthy);
+        if pinned {
+            return Some(refusal(format!(
+                "{refuse} pinned skill '{name}': pinned skills are off-limits to autonomous maintenance. Ask the user to run `hermes curator unpin {name}` if they want it changed."
+            )));
+        }
+        if self.is_external_location(&location) {
+            return Some(refusal(format!(
+                "{refuse} skill '{name}': the skill lives in skills.external_dirs, which are externally owned and read-only to autonomous curation."
+            )));
+        }
+        if skill_usage::is_protected_builtin(name) {
+            return Some(refusal(format!(
+                "{refuse} protected built-in skill '{name}'."
+            )));
+        }
+        if skill_usage::is_hub_installed(&self.profile, name) {
+            return Some(refusal(format!("{refuse} hub-installed skill '{name}'.")));
+        }
+        if skill_usage::is_bundled(&self.profile, name) {
+            return Some(refusal(format!("{refuse} bundled skill '{name}'.")));
+        }
+        let data = match skill_usage::load_usage_strict(&self.profile) {
+            Ok(data) => data,
+            Err(_) => {
+                return Some(refusal(format!(
+                    "{refuse} skill '{name}': agent ownership could not be verified because the provenance record is unavailable or unreadable."
+                )));
+            }
+        };
+        let record = data
+            .get(name)
+            .or_else(|| data.get(&location.dir_name))
+            .or_else(|| data.get(&location.rel));
+        if !Self::is_curator_managed_record(record) {
+            let detail = match record.and_then(Value::as_object) {
+                Some(record) => format!(
+                    "created_by={}",
+                    record
+                        .get("created_by")
+                        .map(|value| value.to_string())
+                        .unwrap_or_else(|| "null".to_owned())
+                ),
+                None => "no usage record".to_owned(),
+            };
+            return Some(refusal(format!(
+                "{refuse} skill '{name}': the skill is not curator-managed ({detail}). Only curator-managed skills may be archived autonomously. Run `hermes curator adopt {name}` to opt it in."
+            )));
+        }
+        // Consolidation pass fail-closed: the fork's only legitimate delete declares an umbrella.
+        if absorbed_into.map(str::trim).is_none_or(str::is_empty) {
+            return Some(refusal(format!(
+                "Refusing background curator delete of skill '{name}': the consolidation pass may only archive a skill it has absorbed into an umbrella. Pass absorbed_into=<umbrella> (the umbrella must already exist) to record a verified consolidation. Pruning a skill with no forwarding target is not permitted here — the deterministic inactivity prune handles staleness archival separately. Keeping '{name}' active."
+            )));
+        }
+        None
+    }
+
+    /// Background read-before-write guard: the fork must load the exact target before mutating
+    /// it. Deletes are handled by the preflight ownership guards.
     fn background_guard(&self, op: &Op) -> Option<Pairs> {
         let reads = self.background.as_ref()?;
         let name = op.name.as_str();
         if op.action == "delete" {
-            return Some(refusal(format!(
-                "Refusing background curator delete for skill '{name}': this port keeps no agent-ownership ledger, so the skill cannot be verified as curator-managed. Mention it in your summary instead; the user can delete it."
-            )));
+            return None;
         }
         let file_path = match op.action.as_str() {
             "edit" => None,
@@ -899,11 +1055,12 @@ impl SkillManage {
             "write_file" | "remove_file" => Some(op.file_path.as_deref().unwrap_or("")),
             _ => return None,
         };
-        let rel = self.skills.find(name)?;
+        let location = self.skills.find_location(name)?;
         if op.action == "write_file" {
             // A brand-new supporting file needs no prior read.
-            let skill = self.open_skill(&rel).ok()?;
-            let parts = Self::supporting_parts(file_path.unwrap_or(""), &rel, name).ok()?;
+            let skill = self.open_location(&location).ok()?;
+            let parts =
+                Self::supporting_parts(file_path.unwrap_or(""), &location.rel, name).ok()?;
             let (file, parents) = parts.split_last()?;
             let parent = walk(&skill, parents, false).ok()?;
             read_text(&parent, file).ok().flatten()?;
@@ -918,10 +1075,12 @@ impl SkillManage {
         let label = file_path
             .filter(|path| !path.trim().is_empty())
             .unwrap_or("SKILL.md");
-        Some(refusal(format!(
+        let mut pairs = refusal(format!(
             "Refusing background curator {} for skill '{name}': the current {label} content has not been loaded in this review turn. Call skill_view(name) for SKILL.md, or skill_view(name, file_path=...) for a supporting file, then retry the write using the content just returned.",
             op.action
-        )))
+        ));
+        pairs.push(pair("_read_before_write_required", J::B(true)));
+        Some(pairs)
     }
 
     /// Upstream `skill_pending_diff`: the full content of a create, or a unified diff against
@@ -1010,8 +1169,8 @@ impl SkillManage {
             return String::new();
         }
         let read = || -> Option<String> {
-            let rel = self.skills.find(name)?;
-            let skill = self.open_skill(&rel).ok()?;
+            let location = self.skills.find_location(name)?;
+            let skill = self.open_location(&location).ok()?;
             let parent = walk(&skill, &parts[..parts.len() - 1], false).ok()?;
             read_text(&parent, &parts[parts.len() - 1]).ok()?
         };
@@ -1111,10 +1270,23 @@ impl SkillManage {
         self.profile.join("skills")
     }
 
-    fn root(&self, create: bool) -> Result<Dir, String> {
-        let profile =
-            Dir::open_ambient_dir(&self.profile, ambient_authority()).map_err(|e| io_text(&e))?;
-        walk(&profile, &["skills".to_owned()], create)
+    /// Where a new skill is created: `skills.create_dir` when configured, else profile `skills/`.
+    fn create_root(&self) -> PathBuf {
+        let config = self.skills.config();
+        hermes_config::skills::create_dir(&self.profile, &config)
+            .unwrap_or_else(|| self.skills_dir())
+    }
+
+    fn open_root(&self, root_path: &Path, create: bool) -> Result<Dir, String> {
+        if root_path == self.skills_dir() {
+            let profile = Dir::open_ambient_dir(&self.profile, ambient_authority())
+                .map_err(|e| io_text(&e))?;
+            return walk(&profile, &["skills".to_owned()], create);
+        }
+        if create {
+            std::fs::create_dir_all(root_path).map_err(|e| io_text(&e))?;
+        }
+        Dir::open_ambient_dir(root_path, ambient_authority()).map_err(|e| io_text(&e))
     }
 
     fn rel_parts(rel: &str) -> Vec<String> {
@@ -1124,8 +1296,25 @@ impl SkillManage {
             .collect()
     }
 
-    fn open_skill(&self, rel: &str) -> Result<Dir, String> {
-        walk(&self.root(false)?, &Self::rel_parts(rel), false)
+    fn open_location(&self, location: &SkillLocation) -> Result<Dir, String> {
+        let root = self.open_root(&location.root, false)?;
+        walk(&root, &Self::rel_parts(&location.rel), false)
+    }
+
+    fn display_path(&self, location: &SkillLocation) -> String {
+        location.root.join(&location.rel).display().to_string()
+    }
+
+    fn is_external_location(&self, location: &SkillLocation) -> bool {
+        let config = self.skills.config();
+        let target = std::path::absolute(&location.root).unwrap_or_else(|_| location.root.clone());
+        hermes_config::skills::external_dirs(&self.profile, &config)
+            .iter()
+            .any(|root| {
+                let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+                let target = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+                root == target
+            })
     }
 
     fn profile_name(&self) -> String {
@@ -1151,9 +1340,9 @@ impl SkillManage {
         ))
     }
 
-    fn locate(&self, name: &str, suffix: &str) -> Result<String, Pairs> {
+    fn locate(&self, name: &str, suffix: &str) -> Result<SkillLocation, Pairs> {
         self.skills
-            .find(name)
+            .find_location(name)
             .ok_or_else(|| self.not_found(name, suffix))
     }
 
@@ -1170,11 +1359,31 @@ impl SkillManage {
     }
 
     fn single(&self, op: &Op, headless: bool) -> String {
+        if let Some(refused) =
+            self.preflight_guard(&op.action, &op.name, op.absorbed_into.as_deref())
+        {
+            return done(refused);
+        }
         if let Some(staged) = self.gate(&json!(op.payload()), &gist(op), op, headless) {
             return staged;
         }
         let _guard = lock();
-        done(match self.execute(op) {
+        let before = self.capture_before(op);
+        let reply = self.execute(op);
+        if let Ok(pairs) = &reply {
+            let archived = pairs
+                .iter()
+                .any(|(key, value)| key == "_archived" && matches!(value, J::B(true)));
+            self.record_success(
+                &op.action,
+                &op.name,
+                before,
+                op.file_path.as_deref(),
+                op.absorbed_into.as_deref(),
+                archived,
+            );
+        }
+        done(match reply {
             Ok(pairs) | Err(pairs) => pairs,
         })
     }
@@ -1290,6 +1499,94 @@ impl SkillManage {
         }
     }
 
+    fn capture_before(&self, op: &Op) -> Option<Vec<Value>> {
+        if !skill_ledger::ledger_enabled(&self.profile) {
+            return None;
+        }
+        let location = self.skills.find_location(&op.name)?;
+        skill_ledger::capture_before(
+            &self.profile,
+            Some(&location.root.join(&location.rel)),
+            op.action == "delete",
+            Some(&op.name),
+        )
+    }
+
+    /// Best-effort post-mutation side effects (never break the tool): audit ledger and curator
+    /// telemetry. Background-review mutations are tagged `curator` and mark creations agent-owned.
+    #[allow(clippy::too_many_arguments)]
+    fn record_success(
+        &self,
+        action: &str,
+        name: &str,
+        before: Option<Vec<Value>>,
+        file_path: Option<&str>,
+        absorbed_into: Option<&str>,
+        archived: bool,
+    ) {
+        let background = self.background.is_some();
+        let actor = if background { "curator" } else { "agent" };
+        skill_ledger::with_actor(actor, || {
+            let after = self
+                .skills
+                .find_location(name)
+                .map(|location| location.root.join(location.rel));
+            let mut evidence = serde_json::Map::new();
+            if action == "delete" {
+                evidence.insert("absorbed_into".into(), json!(absorbed_into.unwrap_or("")));
+                evidence.insert("archived".into(), json!(archived));
+            }
+            if let Some(file_path) = file_path {
+                evidence.insert("file_path".into(), json!(file_path));
+            }
+            let _ = skill_ledger::record_mutation(
+                &self.profile,
+                action,
+                name,
+                before.unwrap_or_default(),
+                after.as_deref(),
+                Some(Value::Object(evidence)),
+            );
+        });
+        match action {
+            "create" => skill_usage::record_created(&self.profile, name, background),
+            "patch" | "edit" | "write_file" | "remove_file" => {
+                skill_usage::bump_patch(&self.profile, name);
+            }
+            "delete" if !archived => skill_usage::forget(&self.profile, name),
+            _ => {}
+        }
+    }
+
+    fn attach_lint(&self, result: &mut Pairs, skill_md: &Path, before: Option<&str>) {
+        let limit = self.skills.index_desc_limit();
+        let mut findings = skill_linter::lint_skill(skill_md, limit);
+        if let Some(before) = before {
+            let standing: BTreeSet<String> =
+                skill_linter::lint_content(before, skill_md.parent(), limit)
+                    .into_iter()
+                    .map(|finding| finding.rule)
+                    .collect();
+            findings.retain(|finding| !standing.contains(&finding.rule));
+        }
+        if findings.is_empty() {
+            return;
+        }
+        result.push(pair(
+            "lint_warnings",
+            J::A(
+                findings
+                    .iter()
+                    .map(|finding| J::from_value(&finding.to_json()))
+                    .collect(),
+            ),
+        ));
+        result.push(pair(
+            "lint_hint",
+            text("The write succeeded. These are advisory authoring-convention findings (not blockers) — fix them with skill_manage(action='patch') to match Hermes skill standards."),
+        ));
+    }
+
     fn description_budget_error(&self, content: &str, before: Option<&str>) -> Option<String> {
         let description = description_of(content).unwrap_or_default();
         let limit = self.skills.index_desc_limit();
@@ -1304,11 +1601,16 @@ impl SkillManage {
         ))
     }
 
-    /// Opt-in `skills.guard_agent_created` scan of the text about to be written. Only findings
-    /// the write introduces count.
-    fn scan_error(&self, content: &str, before: Option<&str>) -> Option<String> {
-        // A background-origin write is always scanned (`_guard_agent_created_enabled() or
-        // _background_origin()`), whether the fork makes it or its approval replays it.
+    /// Opt-in `skills.guard_agent_created` scan (always on for background-origin writes) of the
+    /// text about to be written. Only findings the write introduces count; the agent-created
+    /// policy blocks a dangerous verdict while caution is allowed.
+    fn scan_error(
+        &self,
+        name: &str,
+        label: &str,
+        content: &str,
+        before: Option<&str>,
+    ) -> Option<String> {
         let background = self.background.is_some() || self.replaying_background;
         if !background
             && !config_truthy(
@@ -1318,25 +1620,67 @@ impl SkillManage {
         {
             return None;
         }
-        let known = before.map(scan_for_threats).unwrap_or_default();
-        let introduced: Vec<String> = scan_for_threats(content)
-            .into_iter()
-            .filter(|finding| !known.contains(finding))
-            .collect();
+        let key = |finding: &skills_guard::Finding| {
+            (
+                finding.pattern_id.clone(),
+                finding.severity.clone(),
+                finding.match_text.clone(),
+            )
+        };
+        let known: Vec<(String, String, String)> = before
+            .map(|text| {
+                skills_guard::scan_content(text, label, true)
+                    .iter()
+                    .map(key)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let introduced: Vec<skills_guard::Finding> =
+            skills_guard::scan_content(content, label, true)
+                .into_iter()
+                .filter(|finding| !known.contains(&key(finding)))
+                .collect();
         if introduced.is_empty() {
             return None;
         }
-        let report: Vec<String> = introduced.iter().map(|f| format!("  - {f}")).collect();
+        let mut result = skills_guard::ScanResult::new(
+            name.to_owned(),
+            "agent-created",
+            "agent-created",
+            introduced.clone(),
+        );
+        let (allowed, _reason) = skills_guard::should_allow_install(&result, false);
+        if allowed == Some(true) {
+            return None;
+        }
+        let mut labels: Vec<String> = Vec::new();
+        for finding in &introduced {
+            let label = if finding.pattern_id.starts_with("prompt_injection") {
+                "prompt_injection".to_owned()
+            } else {
+                finding.pattern_id.clone()
+            };
+            if !labels.contains(&label) {
+                labels.push(label);
+            }
+        }
+        result.findings = introduced;
         Some(format!(
             "Security scan blocked this skill (dangerous findings: {}):\n{}",
-            introduced.join(", "),
-            report.join("\n")
+            labels.join(", "),
+            skills_guard::format_scan_report(&result)
         ))
     }
 
     /// Upstream `_guarded_write`: description budget for SKILL.md, the opt-in scan, then an
     /// atomic write of `parts` below the skill directory.
-    fn guarded_write(&self, skill: &Dir, parts: &[String], content: &str) -> Result<(), Pairs> {
+    fn guarded_write(
+        &self,
+        name: &str,
+        skill: &Dir,
+        parts: &[String],
+        content: &str,
+    ) -> Result<(), Pairs> {
         let (file, parents) = parts
             .split_last()
             .ok_or_else(|| refusal("file_path is required."))?;
@@ -1350,7 +1694,8 @@ impl SkillManage {
         {
             return Err(refusal(error));
         }
-        if let Some(error) = self.scan_error(content, original.as_deref()) {
+        let label = parts.join("/");
+        if let Some(error) = self.scan_error(name, &label, content, original.as_deref()) {
             return Err(refusal(error));
         }
         let parent = walk(skill, parents, true).map_err(refusal)?;
@@ -1388,20 +1733,22 @@ impl SkillManage {
         {
             return Err(refusal(error));
         }
-        if let Some(existing) = self.skills.find(name) {
+        if let Some(existing) = self.skills.find_location(name) {
             return Err(refusal(format!(
                 "A skill named '{name}' already exists at {}.",
-                self.skills_dir().join(existing).display()
+                self.display_path(&existing)
             )));
         }
         let mut parts: Vec<String> = category.map(str::to_owned).into_iter().collect();
         parts.push(name.to_owned());
-        let root = self.root(true).map_err(refusal)?;
+        let create_root = self.create_root();
+        let root = self.open_root(&create_root, true).map_err(refusal)?;
         let parent = walk(&root, &parts[..parts.len() - 1], true).map_err(refusal)?;
+        let full_dir = create_root.join(parts.join("/"));
         let blocked = || {
             refusal(format!(
                 "Cannot create skill '{name}': {} already exists (not an empty directory, or unreadable). Choose another name, or move/remove that path and retry.",
-                self.skills_dir().join(parts.join("/")).display()
+                full_dir.display()
             ))
         };
         match parent.create_dir(OsStr::new(name)) {
@@ -1422,25 +1769,24 @@ impl SkillManage {
         let skill = parent
             .open_dir_nofollow(OsStr::new(name))
             .map_err(|e| refusal(io_text(&e)))?;
-        if let Err(error) = self.guarded_write(&skill, &["SKILL.md".to_owned()], content) {
+        if let Err(error) = self.guarded_write(name, &skill, &["SKILL.md".to_owned()], content) {
             drop(skill);
             let _ = parent.remove_dir(OsStr::new(name));
             return Err(error);
         }
         let rel = parts.join("/");
+        let display = if create_root == self.skills_dir() {
+            rel.clone()
+        } else {
+            full_dir.display().to_string()
+        };
         let mut result = vec![
             pair("success", J::B(true)),
             pair("message", text(format!("Skill '{name}' created."))),
-            pair("path", text(rel.clone())),
+            pair("path", text(display)),
             pair(
                 "skill_md",
-                text(
-                    self.skills_dir()
-                        .join(&rel)
-                        .join("SKILL.md")
-                        .display()
-                        .to_string(),
-                ),
+                text(full_dir.join("SKILL.md").display().to_string()),
             ),
             pair(
                 "_change",
@@ -1462,6 +1808,7 @@ impl SkillManage {
         if let Some(preview) = self.preview(content) {
             result.push(pair("system_prompt_preview", preview));
         }
+        self.attach_lint(&mut result, &full_dir.join("SKILL.md"), None);
         Ok(result)
     }
 
@@ -1472,19 +1819,16 @@ impl SkillManage {
         if let Some(error) = validate_content_size(content, "SKILL.md") {
             return Err(refusal(error));
         }
-        let rel = self.locate(name, "")?;
-        let skill = self.open_skill(&rel).map_err(refusal)?;
-        self.guarded_write(&skill, &["SKILL.md".to_owned()], content)?;
+        let location = self.locate(name, "")?;
+        let skill = self.open_location(&location).map_err(refusal)?;
+        self.guarded_write(name, &skill, &["SKILL.md".to_owned()], content)?;
         let mut result = vec![
             pair("success", J::B(true)),
             pair(
                 "message",
                 text(format!("Skill '{name}' updated (full rewrite).")),
             ),
-            pair(
-                "path",
-                text(self.skills_dir().join(&rel).display().to_string()),
-            ),
+            pair("path", text(self.display_path(&location))),
             pair(
                 "_change",
                 J::M(vec![pair(
@@ -1524,12 +1868,12 @@ impl SkillManage {
         let name = op.name.as_str();
         let old = op.old_string.as_deref().unwrap_or("");
         let new = op.new_string.as_deref().unwrap_or("");
-        let rel = self.locate(name, "")?;
-        let skill = self.open_skill(&rel).map_err(refusal)?;
+        let location = self.locate(name, "")?;
+        let skill = self.open_location(&location).map_err(refusal)?;
         let file_path = op.file_path.as_deref().filter(|p| !p.is_empty());
         let label = file_path.unwrap_or("SKILL.md");
         let parts = match file_path {
-            Some(path) => Self::supporting_parts(path, &rel, name)?,
+            Some(path) => Self::supporting_parts(path, &location.rel, name)?,
             None => vec!["SKILL.md".to_owned()],
         };
         let missing = || refusal(format!("File not found: {}", parts.join("/")));
@@ -1561,7 +1905,7 @@ impl SkillManage {
                 "Patch would break SKILL.md structure: {error}"
             )));
         }
-        self.guarded_write(&skill, &parts, &patched.text)?;
+        self.guarded_write(name, &skill, &parts, &patched.text)?;
         let plural = if patched.count > 1 { "s" } else { "" };
         let mut result = vec![
             pair("success", J::B(true)),
@@ -1583,17 +1927,21 @@ impl SkillManage {
         if let Some(note) = patched.note {
             result.push(pair("note", text(note)));
         }
+        if file_path.is_none() {
+            let skill_md = location.root.join(&location.rel).join("SKILL.md");
+            self.attach_lint(&mut result, &skill_md, Some(&content));
+        }
         Ok(result)
     }
 
     fn delete(&self, name: &str, absorbed_into: Option<&str>) -> Reply {
-        let rel = self.locate(name, "")?;
-        if name == "hermes-agent" {
+        let location = self.locate(name, "")?;
+        if name == "hermes-agent" || location.dir_name == "hermes-agent" {
             return Err(refusal(format!(
                 "Skill '{name}' is essential to Hermes (the agent's own operating manual referenced by the system prompt) and cannot be deleted. Patches and edits are still allowed."
             )));
         }
-        if self.is_pinned(name) {
+        if self.is_pinned(name, &location) {
             return Err(refusal(format!(
                 "Skill '{name}' is pinned and cannot be deleted by skill_manage. Ask the user to run `hermes curator unpin {name}` if they want to delete it. Patches and edits are allowed on pinned skills; only deletion is blocked."
             )));
@@ -1611,11 +1959,17 @@ impl SkillManage {
                 )));
             }
         }
-        let parts = Self::rel_parts(&rel);
-        let root = self.root(false).map_err(refusal)?;
+        let parts = Self::rel_parts(&location.rel);
+        if parts.is_empty() {
+            return Err(refusal(format!(
+                "Refusing to delete '{}': resolves to the skills root itself, which would remove every installed skill.",
+                location.root.display()
+            )));
+        }
+        let shown = location.root.join(&location.rel);
+        let root = self.open_root(&location.root, false).map_err(refusal)?;
         let parent = walk(&root, &parts[..parts.len() - 1], false).map_err(refusal)?;
         let last = &parts[parts.len() - 1];
-        let shown = self.skills_dir().join(&rel);
         match parent.symlink_metadata(OsStr::new(last)) {
             Ok(meta) if meta.is_symlink() => {
                 return Err(refusal(format!(
@@ -1626,16 +1980,30 @@ impl SkillManage {
             Ok(_) => {}
             Err(error) => return Err(refusal(io_text(&error))),
         }
-        parent
-            .remove_dir_all(OsStr::new(last))
-            .map_err(|e| refusal(io_text(&e)))?;
-        drop(parent);
-        rmdir_if_empty(&root, &parts[..parts.len() - 1]);
         let note = if absorbed.is_empty() {
             String::new()
         } else {
             format!(" Content absorbed into '{absorbed}'.")
         };
+        if self.background.is_some() {
+            let (ok, message) = skill_usage::archive_skill(&self.profile, name);
+            if !ok {
+                return Err(refusal(message));
+            }
+            return Ok(vec![
+                pair("success", J::B(true)),
+                pair(
+                    "message",
+                    text(format!("Skill '{name}' archived ({message}).{note}")),
+                ),
+                pair("_archived", J::B(true)),
+            ]);
+        }
+        parent
+            .remove_dir_all(OsStr::new(last))
+            .map_err(|e| refusal(io_text(&e)))?;
+        drop(parent);
+        rmdir_if_empty(&root, &parts[..parts.len() - 1]);
         Ok(vec![
             pair("success", J::B(true)),
             pair("message", text(format!("Skill '{name}' deleted.{note}"))),
@@ -1643,12 +2011,13 @@ impl SkillManage {
     }
 
     /// The usage sidecar's `pinned` flag; unreadable means not pinned, as upstream.
-    fn is_pinned(&self, name: &str) -> bool {
-        std::fs::read_to_string(self.skills_dir().join(".usage.json"))
-            .ok()
-            .and_then(|source| serde_json::from_str::<Value>(&source).ok())
-            .and_then(|usage| usage.get(name)?.get("pinned").map(truthy))
-            .unwrap_or(false)
+    fn is_pinned(&self, name: &str, location: &SkillLocation) -> bool {
+        let record = skill_usage::get_record(&self.profile, name);
+        if record.get("pinned").is_some_and(truthy) {
+            return true;
+        }
+        let record = skill_usage::get_record(&self.profile, &location.dir_name);
+        record.get("pinned").is_some_and(truthy)
     }
 
     fn write_file(&self, op: &Op) -> Reply {
@@ -1667,11 +2036,11 @@ impl SkillManage {
         if let Some(error) = validate_content_size(file_content, file_path) {
             return Err(refusal(error));
         }
-        let rel = self.locate(name, " Create it first with action='create'.")?;
-        let skill = self.open_skill(&rel).map_err(refusal)?;
-        let parts = Self::supporting_parts(file_path, &rel, name)?;
-        self.guarded_write(&skill, &parts, file_content)?;
-        Ok(vec![
+        let location = self.locate(name, " Create it first with action='create'.")?;
+        let skill = self.open_location(&location).map_err(refusal)?;
+        let parts = Self::supporting_parts(file_path, &location.rel, name)?;
+        self.guarded_write(name, &skill, &parts, file_content)?;
+        let mut result = vec![
             pair("success", J::B(true)),
             pair(
                 "message",
@@ -1680,14 +2049,22 @@ impl SkillManage {
             pair(
                 "path",
                 text(
-                    self.skills_dir()
-                        .join(&rel)
+                    location
+                        .root
+                        .join(&location.rel)
                         .join(parts.join("/"))
                         .display()
                         .to_string(),
                 ),
             ),
-        ])
+        ];
+        if file_path.starts_with("references/") {
+            let skill_md = location.root.join(&location.rel).join("SKILL.md");
+            if skill_md.is_file() {
+                self.attach_lint(&mut result, &skill_md, None);
+            }
+        }
+        Ok(result)
     }
 
     fn remove_file(&self, op: &Op) -> Reply {
@@ -1695,9 +2072,9 @@ impl SkillManage {
         if let Some(error) = validate_file_path(file_path) {
             return Err(refusal(error));
         }
-        let rel = self.locate(name, "")?;
-        let skill = self.open_skill(&rel).map_err(refusal)?;
-        let parts = Self::supporting_parts(file_path, &rel, name)?;
+        let location = self.locate(name, "")?;
+        let skill = self.open_location(&location).map_err(refusal)?;
+        let parts = Self::supporting_parts(file_path, &location.rel, name)?;
         if parts == ["SKILL.md"] {
             return Err(refusal(
                 "Cannot remove SKILL.md; use action='delete' to remove the whole skill.",
@@ -1770,6 +2147,13 @@ impl SkillManage {
             Ok(ops) => ops,
             Err(pairs) => return done(pairs),
         };
+        for op in &ops {
+            if let Some(refused) =
+                self.preflight_guard(&op.action, &op.name, op.absorbed_into.as_deref())
+            {
+                return done(refused);
+            }
+        }
         let names: Vec<String> = ops.iter().map(|op| op.name.clone()).collect();
         let actions: Vec<&str> = ops.iter().map(|op| op.action.as_str()).collect();
         let summary = format!(
@@ -1795,13 +2179,33 @@ impl SkillManage {
         };
         let mut results: Vec<J> = Vec::new();
         for (index, op) in ops.iter().enumerate() {
+            let before = self.capture_before(op);
             match self.execute(op) {
-                Ok(_) => results.push(J::M(vec![
-                    pair("name", text(&op.name)),
-                    pair("action", text(&op.action)),
-                    pair("file_path", op.file_path.as_deref().map_or(J::Null, text)),
-                    pair("success", J::B(true)),
-                ])),
+                Ok(pairs) => {
+                    let archived = pairs
+                        .iter()
+                        .any(|(key, value)| key == "_archived" && matches!(value, J::B(true)));
+                    let advisory: Vec<(String, J)> = pairs
+                        .into_iter()
+                        .filter(|(key, _)| matches!(key.as_str(), "lint_warnings" | "lint_hint"))
+                        .collect();
+                    self.record_success(
+                        &op.action,
+                        &op.name,
+                        before,
+                        op.file_path.as_deref(),
+                        op.absorbed_into.as_deref(),
+                        archived,
+                    );
+                    let mut row = vec![
+                        pair("name", text(&op.name)),
+                        pair("action", text(&op.action)),
+                        pair("file_path", op.file_path.as_deref().map_or(J::Null, text)),
+                        pair("success", J::B(true)),
+                    ];
+                    row.extend(advisory);
+                    results.push(J::M(row));
+                }
                 Err(parsed) => {
                     let note = self.rollback(&snapshots);
                     let message = parsed
@@ -1929,12 +2333,12 @@ impl SkillManage {
                     .filter(|c| !c.is_empty());
                 let mut parts: Vec<String> = category.map(str::to_owned).into_iter().collect();
                 parts.push(op.name.clone());
-                parts.join("/")
+                self.create_root().join(parts.join("/"))
             });
-            let pre = self.skills.find(&op.name);
+            let pre = self.skills.find_location(&op.name);
             let files = match &pre {
-                Some(rel) => {
-                    let dir = self.open_skill(rel).map_err(|e| {
+                Some(location) => {
+                    let dir = self.open_location(location).map_err(|e| {
                         format!("Could not snapshot '{}' for atomic batch: {e}", op.name)
                     })?;
                     let mut files = Vec::new();
@@ -1947,8 +2351,8 @@ impl SkillManage {
             };
             let adopted = pre.is_none()
                 && target
-                    .as_deref()
-                    .is_some_and(|t| self.open_skill(t).is_ok());
+                    .as_ref()
+                    .is_some_and(|path| Dir::open_ambient_dir(path, ambient_authority()).is_ok());
             saved.push(Saved {
                 name: op.name.clone(),
                 pre,
@@ -1976,15 +2380,26 @@ impl SkillManage {
     }
 
     fn restore(&self, item: &Saved) -> Result<(), String> {
-        if let (Some(rel), Some(files)) = (&item.pre, &item.files) {
-            let dir = self.open_skill(rel)?;
+        if let (Some(location), Some(files)) = (&item.pre, &item.files) {
+            let dir = self.open_location(location)?;
             return restore_dir(&dir, files);
         }
-        let Some(rel) = self.skills.find(&item.name).or_else(|| item.target.clone()) else {
+        let (root_path, rel) = if let Some(location) = self.skills.find_location(&item.name) {
+            (location.root, location.rel)
+        } else if let Some(target) = &item.target {
+            let create_root = self.create_root();
+            let Ok(relative) = target.strip_prefix(&create_root) else {
+                return Ok(());
+            };
+            (create_root, relative.to_string_lossy().replace('\\', "/"))
+        } else {
             return Ok(());
         };
         let parts = Self::rel_parts(&rel);
-        let root = self.root(false)?;
+        if parts.is_empty() {
+            return Ok(());
+        }
+        let root = self.open_root(&root_path, false)?;
         let Ok(dir) = walk(&root, &parts, false) else {
             return Ok(());
         };
@@ -2004,9 +2419,9 @@ impl SkillManage {
 
 struct Saved {
     name: String,
-    pre: Option<String>,
+    pre: Option<SkillLocation>,
     files: Option<Snapshot>,
-    target: Option<String>,
+    target: Option<PathBuf>,
     adopted: bool,
 }
 

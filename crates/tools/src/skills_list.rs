@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io;
 use std::io::Read;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 #[cfg(unix)]
@@ -31,6 +31,9 @@ pub(crate) struct SkillMetadata {
     pub(crate) category: Option<String>,
     pub(crate) path: String,
     pub(crate) enabled: bool,
+    /// Root directory the skill was discovered under (profile skills, create_dir, or external).
+    #[serde(skip)]
+    pub(crate) root: PathBuf,
 }
 
 #[derive(Debug, Serialize)]
@@ -110,7 +113,7 @@ pub fn inspect(profile_root: &Path, identifier: &str, json: bool) -> Result<()> 
             .join(", ")
     );
     let metadata = matching[0];
-    let preview = read_skill_preview(profile_root, &metadata.path)?;
+    let preview = read_skill_preview(&metadata.root, &metadata.path)?;
     let details = SkillDetails {
         metadata: SkillMetadata {
             name: metadata.name.clone(),
@@ -118,6 +121,7 @@ pub fn inspect(profile_root: &Path, identifier: &str, json: bool) -> Result<()> 
             category: metadata.category.clone(),
             path: metadata.path.clone(),
             enabled: metadata.enabled,
+            root: metadata.root.clone(),
         },
         skill_md_preview: preview,
     };
@@ -151,12 +155,9 @@ pub fn inspect(profile_root: &Path, identifier: &str, json: bool) -> Result<()> 
     Ok(())
 }
 
-fn read_skill_preview(profile_root: &Path, relative: &str) -> Result<String> {
-    let profile = Dir::open_ambient_dir(profile_root, ambient_authority())
-        .context("open selected profile directory")?;
-    let mut directory = profile
-        .open_dir_nofollow(OsStr::new("skills"))
-        .context("open profile skills directory without following links")?;
+fn read_skill_preview(root_path: &Path, relative: &str) -> Result<String> {
+    let mut directory = Dir::open_ambient_dir(root_path, ambient_authority())
+        .context("open skill root directory")?;
     for component in Path::new(relative).components() {
         let Component::Normal(name) = component else {
             anyhow::bail!("invalid profile skill path");
@@ -269,22 +270,57 @@ pub(crate) fn read_profile_skills(
     }
     let profile = Dir::open_ambient_dir(profile_root, ambient_authority())
         .context("open selected profile directory")?;
+    let local_root_path = profile_root.join("skills");
+    let mut result = Vec::new();
     let metadata = match profile.symlink_metadata(OsStr::new("skills")) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error).context("inspect profile skills directory"),
     };
-    ensure!(
-        metadata.is_dir() && !metadata.is_symlink(),
-        "profile skills path must be a real directory"
-    );
-    let root = profile
-        .open_dir_nofollow(OsStr::new("skills"))
-        .context("open profile skills directory without following links")?;
-
-    let mut result = Vec::new();
-    let mut visited = 0;
-    scan_directory(&root, Path::new(""), 0, &mut visited, &mut result, disabled)?;
+    if let Some(metadata) = metadata {
+        ensure!(
+            metadata.is_dir() && !metadata.is_symlink(),
+            "profile skills path must be a real directory"
+        );
+        let root = profile
+            .open_dir_nofollow(OsStr::new("skills"))
+            .context("open profile skills directory without following links")?;
+        let mut visited = 0;
+        scan_directory(
+            &root,
+            Path::new(""),
+            0,
+            &mut visited,
+            &mut result,
+            disabled,
+            &local_root_path,
+        )?;
+    }
+    let config = hermes_config::skills::read_skills_config(profile_root);
+    let local_absolute = std::path::absolute(&local_root_path).unwrap_or(local_root_path);
+    for skill_root in hermes_config::skills::skill_roots(profile_root, &config) {
+        if skill_root.kind == hermes_config::skills::SkillRootKind::Local
+            || !skill_root.path.is_dir()
+            || skill_root.path == local_absolute
+        {
+            continue;
+        }
+        let Ok(dir) = Dir::open_ambient_dir(&skill_root.path, ambient_authority()) else {
+            continue;
+        };
+        let mut visited = 0;
+        // External roots are best-effort: an unreadable/broken root is skipped rather than
+        // making the whole profile catalog fail.
+        let _ = scan_directory(
+            &dir,
+            Path::new(""),
+            0,
+            &mut visited,
+            &mut result,
+            disabled,
+            &skill_root.path,
+        );
+    }
     result.retain(|skill| !enabled_only || skill.enabled);
     result.sort_by(|a, b| {
         a.category
@@ -304,15 +340,17 @@ pub fn catalog_for_dashboard(profile_root: &Path) -> Result<Vec<serde_json::Valu
     Ok(skills
         .into_iter()
         .map(|skill| {
+            let record = crate::skill_usage::get_record(profile_root, &skill.name);
+            let provenance = crate::skill_usage::provenance(profile_root, &skill.name);
             serde_json::json!({
                 "name": skill.name,
                 "description": skill.description,
                 "category": skill.category,
                 "path": skill.path,
                 "enabled": skill.enabled,
-                "locked": false,
-                "usage": 0,
-                "provenance": "agent",
+                "locked": record.get("locked").and_then(serde_json::Value::as_bool).unwrap_or(false),
+                "usage": record.get("use_count").and_then(serde_json::Value::as_i64).unwrap_or(0),
+                "provenance": provenance,
             })
         })
         .collect())
@@ -325,12 +363,13 @@ fn scan_directory(
     visited: &mut usize,
     result: &mut Vec<SkillMetadata>,
     disabled: &HashSet<String>,
+    root: &Path,
 ) -> Result<()> {
     ensure!(
         depth <= MAX_DEPTH,
         "profile skills directory exceeds maximum depth"
     );
-    if let Some(skill) = read_skill_file(directory, relative, disabled)? {
+    if let Some(skill) = read_skill_file(directory, relative, disabled, root)? {
         result.push(skill);
         return Ok(());
     }
@@ -364,6 +403,7 @@ fn scan_directory(
                 visited,
                 result,
                 disabled,
+                root,
             )?;
         }
     }
@@ -374,6 +414,7 @@ fn read_skill_file(
     directory: &Dir,
     relative: &Path,
     disabled: &HashSet<String>,
+    root: &Path,
 ) -> Result<Option<SkillMetadata>> {
     let metadata = match directory.symlink_metadata(OsStr::new(SKILL_FILE)) {
         Ok(metadata) => metadata,
@@ -426,6 +467,7 @@ fn read_skill_file(
         description,
         category,
         path: relative.to_string_lossy().replace('\\', "/"),
+        root: root.to_path_buf(),
     }))
 }
 
