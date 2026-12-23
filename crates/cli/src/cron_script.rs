@@ -351,7 +351,7 @@ pub async fn run_script(
         }
         () = &mut deadline => {
             kill_script_group(&mut child).await;
-            (child.wait().await.ok(), false, false)
+            (child.wait().await.ok(), true, false)
         }
         status = child.wait() => (status.ok(), false, false),
     };
@@ -478,5 +478,28 @@ mod tests {
         assert!(!ok);
         assert!(output.contains("code 3"), "{output}");
         assert!(output.contains("stderr"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn timed_out_script_reports_the_timeout_instead_of_an_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::write(root.join("scripts/slow.sh"), "sleep 30\n").unwrap();
+        let (ok, output) = run_script(
+            root,
+            "slow.sh",
+            None,
+            None,
+            Duration::from_secs(1),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(!ok);
+        let path = resolve_script_path(root, "slow.sh").unwrap();
+        assert_eq!(
+            output,
+            format!("Script timed out after 1s: {}", path.display())
+        );
     }
 }
