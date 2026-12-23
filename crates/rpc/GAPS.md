@@ -132,8 +132,10 @@ primarily `transport.py`, `ws.py`, `rpc_dispatch.py`, `server.py`,
 - `session.history` projects the live transcript (falling back to stored active
   rows), without upstream's durable `row_id`/display metadata fields.
   `session.usage`/`session.stats` read `session_metadata` counters and model
-  config; cost/rate-limit/plan gauges, context breakdown, per-route usage
-  rows, compressions and live subagent counts remain absent. `session.undo`
+  config; cost/rate-limit/plan gauges, per-route usage rows, compressions and live
+  subagent counts remain absent. `session.stats` now includes the shared local context
+  breakdown/budget (`context_breakdown`, `context_budget`) but not upstream's full desktop
+  context panel or prompt-cache line. `session.undo`
   maps to the SQLite soft-delete rewind (one turn, or `/undo N` via
   `slash.exec`), with no checkpoint `undo_hint` or composer prefill on the
   direct RPC. `session.activate` only attaches to a live session.
