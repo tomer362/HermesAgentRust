@@ -217,6 +217,40 @@ fn per_feature_parsers_agree_with_the_schema_on_explicit_values() {
 }
 
 #[test]
+fn schema_models_native_provider_and_auxiliary_route_keys() {
+    for key in [
+        "model.region",
+        "model.deployment",
+        "model.api_version",
+        "model.auth_mode",
+        "model.credentials",
+        "model.profile",
+        "model.key_env",
+        "model.project_id",
+        "model.entra_scope",
+        "auxiliary.compression.region",
+        "auxiliary.compression.deployment",
+        "auxiliary.compression.api_version",
+        "auxiliary.compression.auth_mode",
+        "auxiliary.compression.credentials",
+        "auxiliary.compression.profile",
+        "auxiliary.compression.project_id",
+        "auxiliary.compression.entra_scope",
+    ] {
+        assert!(KEYS.contains(&key), "schema KEYS missing {key}");
+    }
+    let config = Config::parse(
+        "model:\n  provider: bedrock\n  region: eu-west-1\n  entra:\n    scope: https://custom.example/.default\nauxiliary:\n  compression:\n    provider: bedrock\n    region: ap-southeast-2\n",
+    )
+    .unwrap();
+    assert_eq!(config.model.region.as_deref(), Some("eu-west-1"));
+    assert_eq!(
+        config.auxiliary.compression.region.as_deref(),
+        Some("ap-southeast-2")
+    );
+}
+
+#[test]
 fn schema_covers_every_modelled_config_key_row() {
     // Rows in the inventory that are prose fragments of the example file, not keys.
     const NOT_KEYS: &[&str] = &["agent.interrupt", "agent.compression", "unchanged"];

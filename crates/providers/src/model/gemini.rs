@@ -26,7 +26,8 @@ use super::{
 };
 use crate::key_cmd::CommandTokenSource;
 use crate::native::{
-    GeminiAuth, bare_gemini_model_id, normalize_gemini_base_url, resolve_gemini_auth,
+    GOOGLE_ADC_KEY, GeminiAuth, bare_gemini_model_id, normalize_gemini_base_url,
+    resolve_gemini_auth,
 };
 use crate::tls::TlsConfig;
 use futures_util::StreamExt;
@@ -215,14 +216,13 @@ impl Gemini {
 
     fn authorize(&self, request: RequestBuilder) -> Result<RequestBuilder, AdapterError> {
         let key = self.request_key()?;
+        let explicit_key = key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty() && *key != GOOGLE_ADC_KEY);
         let base = self.base();
-        let auth = resolve_gemini_auth(
-            self.provider.as_deref(),
-            &base,
-            &self.native,
-            key.as_deref(),
-        )
-        .map_err(io::Error::other)?;
+        let auth = resolve_gemini_auth(self.provider.as_deref(), &base, &self.native, explicit_key)
+            .map_err(io::Error::other)?;
         let request = match auth {
             GeminiAuth::ApiKey(key) => request.header("x-goog-api-key", key),
             GeminiAuth::Bearer(token) => request.bearer_auth(token),

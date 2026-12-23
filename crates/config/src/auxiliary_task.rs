@@ -32,7 +32,7 @@ pub const BUILTIN_AUX_TASK_KEYS: [&str; 14] = [
 /// Core `auxiliary.<block>` slots a plugin task may inherit beyond the picker's tasks.
 pub const INHERITABLE_CORE_BLOCKS: [&str; 2] = ["background_review", "curator"];
 
-const AUX_ROUTE_KEYS: [&str; 8] = [
+const AUX_ROUTE_KEYS: [&str; 21] = [
     "provider",
     "model",
     "base_url",
@@ -41,8 +41,21 @@ const AUX_ROUTE_KEYS: [&str; 8] = [
     "key_env",
     "api_key_env",
     "reasoning_effort",
+    "region",
+    "deployment",
+    "deployment_name",
+    "api_version",
+    "azure_api_version",
+    "auth_mode",
+    "credentials",
+    "credentials_path",
+    "credentials_file",
+    "profile",
+    "aws_profile",
+    "project_id",
+    "entra_scope",
 ];
-const INHERITED_ROUTE_KEYS: [&str; 10] = [
+const INHERITED_ROUTE_KEYS: [&str; 23] = [
     "provider",
     "model",
     "base_url",
@@ -53,6 +66,19 @@ const INHERITED_ROUTE_KEYS: [&str; 10] = [
     "reasoning_effort",
     "extra_body",
     "fallback_chain",
+    "region",
+    "deployment",
+    "deployment_name",
+    "api_version",
+    "azure_api_version",
+    "auth_mode",
+    "credentials",
+    "credentials_path",
+    "credentials_file",
+    "profile",
+    "aws_profile",
+    "project_id",
+    "entra_scope",
 ];
 
 /// One registered plugin auxiliary task (`PluginContext.register_auxiliary_task`).

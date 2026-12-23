@@ -215,14 +215,33 @@ impl Messages {
     ) -> Result<reqwest::RequestBuilder, AdapterError> {
         let key = self.request_key()?;
         if azure::is_azure_foundry(self.provider.as_deref(), &self.base_url) {
-            let key = key.ok_or_else(|| {
-                io::Error::other("Azure Foundry requires an API key or Entra bearer token")
-            })?;
+            let explicit = key
+                .as_ref()
+                .and_then(|key| key.to_str().ok())
+                .map(str::trim)
+                .filter(|key| !key.is_empty())
+                .map(str::to_owned);
+            let token = match explicit {
+                Some(token) => token,
+                None if azure::uses_bearer_auth(&self.native) => {
+                    crate::native::resolve_azure_bearer_token(&self.native, None)
+                        .map_err(io::Error::other)?
+                }
+                None => {
+                    return Err(io::Error::other(
+                        "Azure Foundry requires an API key or Entra bearer token",
+                    )
+                    .into());
+                }
+            };
+            let mut header = HeaderValue::from_str(&token)
+                .map_err(|_| io::Error::other("invalid Azure bearer token"))?;
+            header.set_sensitive(true);
             let mut request = request;
             if !betas.is_empty() {
                 request = request.header("anthropic-beta", betas.join(","));
             }
-            return Ok(request.header("authorization", bearer(&key)));
+            return Ok(request.header("authorization", bearer(&header)));
         }
         let oauth = key
             .as_ref()

@@ -18,7 +18,6 @@ use hermes_runtime::compaction::FailureKind;
 use hermes_runtime::{AdapterError, SummaryRoute, TextOutput};
 use reqwest::{Client, RequestBuilder, Url};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use super::truncation::{Attempt, Recovery, Step, strip_think_blocks};
 use super::{
@@ -26,7 +25,10 @@ use super::{
     record_request_trace, transport_failure,
 };
 use crate::key_cmd::CommandTokenSource;
-use crate::native::{AwsAuth, resolve_aws_auth};
+use crate::native::{
+    AwsAuth, canonical_query, canonical_uri, collapse_whitespace, hex_bytes, hex_sha256,
+    hmac_sha256, resolve_aws_auth, signing_key, uri_encode,
+};
 use crate::tls::TlsConfig;
 
 const EMPTY_TEXT: &str = "(empty)";
@@ -754,87 +756,6 @@ fn nonblank(text: &str) -> &str {
     } else {
         text
     }
-}
-
-// ── AWS SigV4 helpers ────────────────────────────────────────────────────────
-
-fn collapse_whitespace(value: &str) -> String {
-    value.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn uri_encode(value: &str, encode_slash: bool) -> String {
-    let mut out = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
-        if unreserved || (!encode_slash && byte == b'/') {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
-}
-
-fn canonical_uri(url: &Url) -> String {
-    // AWS SigV4 for non-S3 services double-URI-encodes the path: the HTTP request path is
-    // already percent-encoded (`modelId` colons etc.), and the canonical URI encodes it again.
-    let path = url.path();
-    let path = if path.is_empty() { "/" } else { path };
-    uri_encode(path, false)
-}
-
-fn canonical_query(url: &Url) -> String {
-    let mut pairs: Vec<(String, String)> = url
-        .query_pairs()
-        .map(|(key, value)| (uri_encode(&key, true), uri_encode(&value, true)))
-        .collect();
-    pairs.sort();
-    pairs
-        .into_iter()
-        .map(|(key, value)| format!("{key}={value}"))
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
-fn hex_bytes(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
-}
-
-fn hex_sha256(data: &[u8]) -> String {
-    let digest = Sha256::digest(data);
-    hex_bytes(&digest)
-}
-
-fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
-    const BLOCK: usize = 64;
-    let mut key_block = [0_u8; BLOCK];
-    if key.len() > BLOCK {
-        let digest = Sha256::digest(key);
-        key_block[..digest.len()].copy_from_slice(&digest);
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-    let mut inner_pad = Vec::with_capacity(BLOCK + data.len());
-    let mut outer_pad = Vec::with_capacity(BLOCK + 32);
-    for byte in key_block {
-        inner_pad.push(byte ^ 0x36);
-        outer_pad.push(byte ^ 0x5c);
-    }
-    inner_pad.extend_from_slice(data);
-    let inner = Sha256::digest(&inner_pad);
-    outer_pad.extend_from_slice(&inner);
-    Sha256::digest(&outer_pad).to_vec()
-}
-
-fn signing_key(secret: &str, date: &str, region: &str, service: &str) -> Vec<u8> {
-    let k_date = hmac_sha256(format!("AWS4{secret}").as_bytes(), date.as_bytes());
-    let k_region = hmac_sha256(&k_date, region.as_bytes());
-    let k_service = hmac_sha256(&k_region, service.as_bytes());
-    hmac_sha256(&k_service, b"aws4_request")
 }
 
 // ── Bedrock event-stream decoding ────────────────────────────────────────────

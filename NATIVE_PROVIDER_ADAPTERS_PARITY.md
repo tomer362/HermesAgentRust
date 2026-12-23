@@ -40,13 +40,24 @@ prompt-cache behavior is preserved.
 - Direct Bedrock Runtime REST transport:
   - `POST /model/{urlencoded-model-id}/converse`
   - `POST /model/{urlencoded-model-id}/converse-stream`
-- Auth:
+- Auth (resolved per request with expiry-aware in-process caching and redacted errors):
   - `AWS_BEARER_TOKEN_BEDROCK` / route key -> `Authorization: Bearer`
   - SigV4 (`AWS4-HMAC-SHA256`) with `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` +
     optional `AWS_SESSION_TOKEN`
-  - named profile credentials from `~/.aws/credentials` (or `model.credentials` /
-    `AWS_SHARED_CREDENTIALS_FILE`) and region from `~/.aws/config` (or `model.profile` /
-    `AWS_PROFILE`), with standard `AWS_REGION` / `AWS_DEFAULT_REGION` precedence
+  - named profile credentials from `~/.aws/credentials` / `~/.aws/config` (or
+    `model.credentials` / `AWS_SHARED_CREDENTIALS_FILE` / `AWS_CONFIG_FILE`) and region from
+    config (or `model.profile` / `AWS_PROFILE` / `AWS_DEFAULT_PROFILE`), with standard
+    `AWS_REGION` / `AWS_DEFAULT_REGION` precedence
+  - profile `credential_process` (bounded timeout, Version 1 JSON, cached until `Expiration`)
+  - profile `role_arn` + `source_profile` (or `credential_source` Environment/ECS/IMDS) STS
+    `AssumeRole` via SigV4, with optional `role_session_name` / `external_id` and cached
+    temporary credentials
+  - ECS/container credentials from `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` /
+    `AWS_CONTAINER_CREDENTIALS_FULL_URI`, with `AWS_CONTAINER_AUTHORIZATION_TOKEN` or
+    `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`
+  - EC2 IMDSv2 (`PUT /latest/api/token` then role listing and credential JSON), honoring
+    `AWS_EC2_METADATA_SERVICE_ENDPOINT` / `AWS_METADATA_SERVICE_ENDPOINT`, with a bounded
+    IMDSv1 fallback on token endpoint 403/404/405 and `AWS_EC2_METADATA_DISABLED`
   - region also read from `bedrock-runtime.<region>.amazonaws.com`
 - OpenAI-shaped runtime messages/tools translate to Converse:
   - `system` blocks, merged user/assistant alternation with leading/trailing user padding
@@ -80,7 +91,20 @@ prompt-cache behavior is preserved.
   - `x-goog-api-key` for `gemini` (default) / `auth_mode: api_key` / express keys
   - `Authorization: Bearer` for `vertex` OAuth tokens (`VERTEX_ACCESS_TOKEN`,
     `GOOGLE_OAUTH_ACCESS_TOKEN`, `ya29...`/JWT-shaped route keys, or `auth_mode: bearer`)
-  - credential file `model.credentials` may contain `access_token`
+  - credential files resolve `model.credentials` (when it exists), then
+    `VERTEX_CREDENTIALS_PATH`, `GOOGLE_APPLICATION_CREDENTIALS`, and the well-known gcloud ADC
+    file; a static `access_token` field is used directly
+  - Google service-account JSON mints an RS256 JWT assertion and exchanges it at its
+    `token_uri` (`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`) with expiry-aware
+    caching and refresh before expiry; authorized-user ADC JSON refreshes via
+    `refresh_token`
+  - Vertex without a file falls back to the GCE metadata token endpoint
+    (`GCE_METADATA_HOST` / `GCE_METADATA_IP` override for loopback tests) with
+    `Metadata-Flavor: Google`
+  - project id resolves `VERTEX_PROJECT_ID` > config `model.project_id` / `vertex.project_id`
+    > `GOOGLE_CLOUD_PROJECT` > credential-file `project_id`
+  - route keys use a `google-adc` sentinel so service-account/ADC tokens refresh per request
+    instead of freezing a pre-minted token into the route
 - Request translation:
   - `contents`, `systemInstruction`
   - Gemini-compatible `functionDeclarations` (`parametersJsonSchema` on `/v1beta`, sanitized
@@ -114,36 +138,50 @@ prompt-cache behavior is preserved.
   - GPT-5.x / codex / o-series auto-upgrade to Responses API
 - Credentials resolve from `model.api_key`, `model.key_env`, `AZURE_FOUNDRY_API_KEY`, and
   `AZURE_FOUNDRY_ACCESS_TOKEN` / `AZURE_ACCESS_TOKEN` for bearer mode.
+- `auth_mode: entra_id` / `bearer` with no explicit token uses an injectable bounded Entra chain:
+  scope from `model.entra.scope` / `model.entra_scope` (default `https://ai.azure.com/.default`),
+  then client-secret environment service principal (`AZURE_TENANT_ID` / `AZURE_CLIENT_ID` /
+  `AZURE_CLIENT_SECRET` against `AZURE_AUTHORITY_HOST`), workload identity
+  (`AZURE_FEDERATED_TOKEN_FILE` client assertion), managed identity (`IDENTITY_ENDPOINT` +
+  `IDENTITY_HEADER`, legacy `MSI_ENDPOINT` + `MSI_SECRET`, or IMDS with `AZURE_IMDS_ENDPOINT`
+  override), and Azure CLI (`az account get-access-token`, `AZURE_CLI_PATH` override). Tokens
+  are cached per source/scope until near expiry; response bodies and secrets are never echoed
+  in errors.
 
 ## Remaining Gaps
 
-- **Bedrock credential chain**: IMDS/ECS/Lambda role credentials, web identity, SSO,
-  `credential_process`, assume-role, and automatic credential refresh are not implemented.
-  Static env keys, bearer tokens, and shared credentials/config files are supported.
+- **Bedrock credential chain**: web identity (`AssumeRoleWithWebIdentity`), SSO/SSO cache,
+  `credential_process` command output rotation beyond the expiry cache, cross-account role
+  chaining beyond `source_profile`/`credential_source`, and reactive 401 refresh are not
+  implemented. Credentials refresh between requests when their cached expiry nears.
 - **Bedrock advanced features**: prompt caching `cachePoint` markers and server rejection
   self-heal, signed/redacted reasoning replay policy, `additionalModelRequestFields` for Claude
   thinking / Nova reasoningConfig, Claude output-ceiling detection, `AnthropicBedrock`
   InvokeModel route, Bedrock Mantle OpenAI Responses endpoint, model discovery/control plane
   APIs, context-window probing, inference-profile ARN resolution, and guardrail refusal
   detail extraction beyond stop reasons.
-- **Gemini/Vertex OAuth minting**: Vertex service-account JWT exchange, ADC refresh, and
-  `google-auth` token caching are not implemented; callers must supply an access token/bearer
-  or API key. No automatic 401 refresh/retry.
+- **Gemini/Vertex OAuth**: external-account/workload-identity federation, encrypted service
+  account keys, metadata project-id lookup (only file/config/env project ids resolve), and
+  automatic 401 refresh/retry remain unported. Service-account JWT exchange, authorized-user
+  ADC refresh, metadata fallback, and in-process token caching are implemented.
 - **Gemini advanced features**: Interactions API, long-decode continuation tokens/hops,
   free-tier/standard-key/wrong-surface guidance text, model-family output-cap tables beyond
   the 65,535 default, full streaming continuation resume, exact upstream schema translator
   nuances for every union/ref edge case, and provider-specific catalog/health probes.
-- **Azure identity**: `azure-identity` `DefaultAzureCredential` chain (client secret certs,
-  workload identity, managed identity, Azure CLI/azd/PowerShell/broker), token minting and
-  refresh are not implemented in-process; only an explicit bearer token is supported for
-  `auth_mode: entra_id`. The setup wizard/endpoint auto-detection/live `/models` discovery and
-  Azure-specific doctor/auth diagnostics are not ported. Sovereign Azure host suffix detection
-  is limited to `*.azure.com`.
-- **Config/profile propagation**: `auxiliary.<task>` routes do not parse native
-  `region/deployment/api_version/credentials` fields (they fall back to environment/profile
-  defaults), and the generated config schema inventory does not list the new `model.*` native
-  keys even though `ModelConfig` reads them. Delegated children inherit native settings only
-  on the inherited build path, not their own pinned native routes.
+- **Azure identity**: client-certificate service principals, azd/PowerShell/VS Code/broker
+  interactive sources, and the `azure-identity` SDK itself remain unported; the bounded chain
+  covers client-secret env, workload identity, App Service/MSI/IMDS managed identity, and Azure
+  CLI. The setup wizard/endpoint auto-detection/live `/models` discovery and Azure-specific
+  doctor/auth diagnostics are not ported. Sovereign Azure host suffix detection is limited to
+  `*.azure.com`.
+- **Config/profile propagation**: `auxiliary.<task>` routes parse and merge native
+  `region/deployment/api_version/auth_mode/credentials/profile/project_id/entra_scope`
+  (with `deployment_name`, `azure_api_version`, `credentials_path`/`credentials_file`,
+  `aws_profile`, and `entra.scope` aliases) over the main `NativeConfig`, and CLI/gateway/RPC/
+  cron/delegation auxiliary builders pass the main native config. The generated schema and
+  `KEYS` inventory include the `model.*` native keys and auxiliary route native keys. Remaining:
+  auxiliary routes do not carry Bedrock guardrail settings, and delegation route configs do not
+  have their own native fields beyond inheriting the main config.
 - **Request policy/traces**: request traces capture JSON bodies but not signed headers or
   raw event-stream bytes; Bedrock cache/reasoning policy and Gemini long-decode policy are
   not in `request_policy.rs`. Provider `default_max_tokens` / fixed-temperature application
@@ -155,15 +193,25 @@ prompt-cache behavior is preserved.
 ## Tests
 
 - `cargo test -p hermes-providers` (core provider/config/policy tests plus new registry tests)
-- `cargo test -p hermes-config --lib parses_native_provider`
+- `cargo test -p hermes-config --lib parses_native_provider` and schema tests covering
+  `model.*` native keys and `auxiliary.<task>` route keys
+- Provider unit tests in `crates/providers/src/native/{aws,google,azure}.rs` cover credential
+  precedence, caching, near-expiry refresh, expired-credential rejection, and failure redaction
+  with map-backed env + scripted HTTP and temp credential files; `auxiliary.rs` tests native
+  propagation/override merging.
 - `cargo test -p hermes-cli --test native_providers` — loopback tests covering:
   - Bedrock SigV4 (independent signature verification, colon-encoded model path), profile
     credential file + session token, bearer auth, Converse tool round-trip, ConverseStream
     binary eventstream decode, HTTP 403 and incomplete-stream errors
+  - Bedrock ECS credential endpoint, IMDSv2 token/role/credential flow, and STS
+    `AssumeRole` cached credentials (profile `credential_process` is covered by the provider
+    unit tests)
   - Gemini generateContent tool call + thought-signature replay, SSE streaming usage/thoughts,
     API-key auth, 401 error handling
-  - Vertex native bearer auth + publisher path + thinkingConfig
+  - Vertex native bearer auth + publisher path + thinkingConfig, service-account JWT
+    exchange at a loopback `token_uri`, metadata token fallback via `GCE_METADATA_HOST`
   - Azure Foundry API-key/`api-key`/deployment/api-version, legacy deployment path preserving
-    base query, Entra bearer + Responses auto-upgrade, Anthropic-style Azure route
+    base query, Entra bearer + Responses auto-upgrade, Anthropic-style Azure route, and
+    client-secret chain token minting against a loopback authority host
 - Existing OpenAI, Anthropic, Responses, custom-provider and request-quirk CLI tests were run
   and remain green.

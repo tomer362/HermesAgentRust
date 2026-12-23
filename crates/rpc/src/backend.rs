@@ -618,13 +618,14 @@ impl ProfileBackend {
                 hermes_providers::pool::route_pool_key(config.provider.as_deref(), route.as_ref());
             let built =
                 built.with_pool(hermes_providers::pool::lease(&root, pool_key.as_deref()))?;
-            auxiliary::apply_for(
+            auxiliary::apply_for_native(
                 &root,
                 Some(request.session_id.as_str()),
                 built,
                 &model_name,
                 &config.compression,
                 &config.custom_providers,
+                &config.native,
             )
         };
         let max_model_calls = config.max_turns.unwrap_or(DEFAULT_MAX_MODEL_CALLS);

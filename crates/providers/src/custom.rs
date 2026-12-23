@@ -289,9 +289,7 @@ pub fn main_route(
             Err(_) => "aws-sdk".to_owned(),
         },
         "gemini" | "vertex" => {
-            crate::native::resolve_gemini_auth(Some(profile.name), &base_url, &config.native, None)
-                .map(|auth| auth.expose().to_owned())
-                .unwrap_or_default()
+            crate::native::gemini_route_key(Some(profile.name), &base_url, &config.native)
         }
         "azure-foundry" => azure_foundry_key(config),
         _ => String::new(),
@@ -323,16 +321,7 @@ fn azure_foundry_key(config: &ModelConfig) -> String {
         .api_key
         .clone()
         .or_else(|| native.key_env.as_deref().and_then(credentials::secret));
-    let auth_mode = native
-        .auth_mode
-        .as_deref()
-        .unwrap_or("api_key")
-        .trim()
-        .to_ascii_lowercase();
-    if matches!(
-        auth_mode.as_str(),
-        "entra_id" | "entra-id" | "entra" | "bearer" | "oauth"
-    ) {
+    if crate::native::azure_uses_bearer_auth(native) {
         explicit
             .or_else(|| credentials::secret("AZURE_FOUNDRY_ACCESS_TOKEN"))
             .or_else(|| credentials::secret("AZURE_ACCESS_TOKEN"))
@@ -402,11 +391,27 @@ pub fn builtin_route(name: &str) -> Result<Option<Route>, String> {
             Err(message) => return Err(message),
         }
     } else if canonical == "azure-foundry" {
-        found.unwrap_or_else(|| {
-            credentials::secret("AZURE_FOUNDRY_ACCESS_TOKEN")
-                .or_else(|| credentials::secret("AZURE_ACCESS_TOKEN"))
-                .unwrap_or_default()
-        })
+        found
+            .or_else(|| credentials::secret("AZURE_FOUNDRY_ACCESS_TOKEN"))
+            .or_else(|| credentials::secret("AZURE_ACCESS_TOKEN"))
+            .unwrap_or_default()
+    } else if matches!(canonical, "gemini" | "vertex") {
+        if let Some(key) = found {
+            key
+        } else {
+            let route_key = crate::native::gemini_route_key(
+                Some(canonical),
+                &base_url,
+                &hermes_config::model::NativeConfig::default(),
+            );
+            if route_key.is_empty() {
+                return Err(format!(
+                    "No credentials found for provider '{canonical}'. Set {}.",
+                    variables.join(" or ")
+                ));
+            }
+            route_key
+        }
     } else {
         match found {
             Some(key) => key,
