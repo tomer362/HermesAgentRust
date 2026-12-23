@@ -184,6 +184,17 @@ fn bash_executable() -> std::ffi::OsString {
     "bash".into()
 }
 
+fn script_working_dir(path: &Path) -> PathBuf {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    #[cfg(windows)]
+    {
+        let text = parent.to_string_lossy();
+        return PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text));
+    }
+    #[cfg(not(windows))]
+    parent.to_path_buf()
+}
+
 fn script_command(path: &Path, interpreter: Option<&str>) -> std::result::Result<Command, String> {
     let ext = path
         .extension()
@@ -219,7 +230,7 @@ fn script_command(path: &Path, interpreter: Option<&str>) -> std::result::Result
         command.arg(path);
         command
     };
-    command.current_dir(path.parent().unwrap_or_else(|| Path::new(".")));
+    command.current_dir(script_working_dir(path));
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
