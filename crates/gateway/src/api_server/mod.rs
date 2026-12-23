@@ -1318,7 +1318,13 @@ async fn prepare_gateway_turn(
     let max_model_calls = config.max_turns.unwrap_or(usize::MAX);
     let mode = match &custom {
         Some(route) => route.mode,
-        None => ApiMode::resolve(None, config.api_mode.as_deref(), &base_url)?,
+        None => ApiMode::resolve_for(
+            config.provider.as_deref(),
+            None,
+            config.api_mode.as_deref(),
+            &base_url,
+            Some(&model_name),
+        )?,
     };
     let (session, is_resume, stored_rows) = match requested_session {
         RequestedSession::Explicit(id) => {
@@ -1460,6 +1466,7 @@ async fn prepare_gateway_turn(
         route_ttl_ceilings: &config.route_ttl_ceilings,
         reasoning,
     })?
+    .with_native_options(&config.native)
     .with_default_headers(&config.default_headers)?
     .with_session_scope(Some(&session_id));
     let model = match &custom {
@@ -1483,6 +1490,7 @@ async fn prepare_gateway_turn(
         custom: custom.map(Arc::new),
         default_headers: config.default_headers.clone(),
         session_scope: Some(session_id.clone()),
+        native: config.native.clone(),
     };
     let model = auxiliary::apply_for(
         profile_root,

@@ -20,6 +20,7 @@ pub mod key_cmd;
 pub mod live_catalog;
 pub mod model;
 pub mod model_normalize;
+pub mod native;
 pub mod oauth;
 pub mod picker;
 pub mod pool;

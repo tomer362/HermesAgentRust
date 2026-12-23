@@ -2274,8 +2274,14 @@ impl Repl {
                 .ok_or("set model.base_url in the selected profile")?;
             let mode = match &custom {
                 Some(route) => route.mode,
-                None => crate::ApiMode::resolve(None, config.api_mode.as_deref(), &base)
-                    .map_err(|e| e.to_string())?,
+                None => crate::ApiMode::resolve_for(
+                    provider_name.as_deref(),
+                    None,
+                    config.api_mode.as_deref(),
+                    &base,
+                    Some(&target),
+                )
+                .map_err(|e| e.to_string())?,
             };
             let definitions = self.tools.inner.definitions().map_err(|e| e.to_string())?;
             let prompt = self.model.system_prompt().map(str::to_owned);
@@ -2303,6 +2309,7 @@ impl Repl {
                     .clone()
                     .or_else(|| config.reasoning_for_model(&target)),
             })
+            .map(|built| built.with_native_options(&config.native))
             .and_then(|built| built.with_default_headers(&config.default_headers))
             .map(|built| built.with_session_scope(Some(session_id.as_str())))
             .and_then(|built| match &custom {
@@ -2341,6 +2348,7 @@ impl Repl {
                 custom: custom.map(std::sync::Arc::new),
                 default_headers: config.default_headers.clone(),
                 session_scope: Some(session_id.clone()),
+                native: config.native.clone(),
             });
             base_url = Some(base);
             api_mode = Some(mode.wire_name());
