@@ -2337,6 +2337,10 @@ impl RpcServer {
                         "paused_reason",
                         "last_verdict",
                         "last_reason",
+                        "waiting_on_pid",
+                        "waiting_on_session",
+                        "waiting_until",
+                        "waiting_reason",
                     ] {
                         if let Some(field) = value.get(key).filter(|field| !field.is_null()) {
                             snapshot.insert(key.to_owned(), field.clone());
@@ -2401,7 +2405,36 @@ impl RpcServer {
         } else {
             String::new()
         };
-        let meta = format!("{turns_used}/{max_turns} turns{sub}");
+        let gates = state
+            .get("gates")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let gat = if gates > 0 {
+            format!(", {gates} gate{}", if gates == 1 { "" } else { "s" })
+        } else {
+            String::new()
+        };
+        let meta = format!("{turns_used}/{max_turns} turns{sub}{gat}");
+        if status == "active" && goal_has_wait(state) {
+            let target = if let Some(pid) = state.get("waiting_on_pid").and_then(Value::as_u64) {
+                format!("pid {pid}")
+            } else if let Some(session) = state.get("waiting_on_session").and_then(Value::as_str) {
+                format!("session {session}")
+            } else {
+                let until = state
+                    .get("waiting_until")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                format!("{}s remaining", (until - now_secs()).max(0.0) as i64)
+            };
+            let reason = state
+                .get("waiting_reason")
+                .and_then(Value::as_str)
+                .filter(|reason| !reason.trim().is_empty())
+                .map(|reason| format!(" — {reason}"))
+                .unwrap_or_default();
+            return format!("⏳ Goal (parked on {target}{reason}, {meta}): {goal}");
+        }
         match status {
             "cleared" => "No active goal. Set one with /goal <text>.".to_owned(),
             "active" => format!("⊙ Goal (active, {meta}): {goal}"),
@@ -2709,6 +2742,7 @@ impl RpcServer {
                 };
                 state["status"] = json!("paused");
                 state["paused_reason"] = json!("user-paused");
+                clear_goal_wait(&mut state);
                 self.save_goal_state(&key, &state).await?;
                 exec(format!(
                     "⏸ Goal paused: {}",
@@ -2727,6 +2761,7 @@ impl RpcServer {
                 state["status"] = json!("active");
                 state["paused_reason"] = Value::Null;
                 state["turns_used"] = json!(0);
+                clear_goal_wait(&mut state);
                 self.save_goal_state(&key, &state).await?;
                 exec(format!(
                     "▶ Goal resumed: {}",
@@ -2841,6 +2876,178 @@ impl RpcServer {
                     .unwrap_or_else(|| "(no subgoals)".to_owned());
                 exec(format!("{}\n{subgoals}", Self::goal_status_line(&state)))
             }
+            "wait" => {
+                let rest = trimmed
+                    .split_once(char::is_whitespace)
+                    .map(|(_, rest)| rest.trim())
+                    .unwrap_or("");
+                let mut tokens = rest.splitn(2, char::is_whitespace);
+                let pid_token = tokens.next().unwrap_or("").trim();
+                if pid_token.is_empty() {
+                    return Err(RpcError::new(
+                        EMPTY_COMMAND,
+                        "Usage: /goal wait <pid> [reason]",
+                    ));
+                }
+                let Ok(pid) = pid_token.parse::<u32>() else {
+                    return Err(RpcError::new(
+                        EMPTY_COMMAND,
+                        "/goal wait: <pid> must be an integer process id.",
+                    ));
+                };
+                let reason = tokens.next().unwrap_or("").trim().to_owned();
+                let Some(mut state) = loaded
+                    .filter(|value| value.get("status").and_then(Value::as_str) == Some("active"))
+                else {
+                    return Err(RpcError::new(
+                        EMPTY_COMMAND,
+                        "/goal wait: no active goal to park",
+                    ));
+                };
+                if pid == 0
+                    || !hermes_runtime::goal::GoalProbes::pid_alive(
+                        &hermes_runtime::goal::SystemProbes,
+                        pid,
+                    )
+                {
+                    return Err(RpcError::new(
+                        EMPTY_COMMAND,
+                        "/goal wait: pid is not alive on this host",
+                    ));
+                }
+                state["waiting_on_pid"] = json!(pid);
+                state["waiting_reason"] = if reason.is_empty() {
+                    Value::Null
+                } else {
+                    json!(reason)
+                };
+                state["waiting_since"] = json!(now_secs());
+                state["waiting_until"] = json!(0.0);
+                state["waiting_on_session"] = Value::Null;
+                state["waiting_on_delegations"] = json!(0);
+                self.save_goal_state(&key, &state).await?;
+                let suffix = if reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({reason})")
+                };
+                exec(format!(
+                    "⏳ Goal parked on pid {pid}{suffix}. Loop pauses until it exits."
+                ))
+            }
+            "unwait" => match loaded {
+                Some(mut state) if goal_has_wait(&state) => {
+                    clear_goal_wait(&mut state);
+                    self.save_goal_state(&key, &state).await?;
+                    exec("▶ Wait barrier cleared — goal loop resumes.".to_owned())
+                }
+                _ => exec("No wait barrier set.".to_owned()),
+            },
+            "gate" => {
+                let rest = trimmed
+                    .split_once(char::is_whitespace)
+                    .map(|(_, rest)| rest.trim())
+                    .unwrap_or("");
+                let (sub, arg) = match rest.split_once(char::is_whitespace) {
+                    Some((sub, arg)) => (sub.to_ascii_lowercase(), arg.trim()),
+                    None => (rest.to_ascii_lowercase(), ""),
+                };
+                if sub.is_empty() || sub == "list" {
+                    let text = loaded
+                        .as_ref()
+                        .map(goal_gates_text)
+                        .unwrap_or_else(|| "(no active goal)".to_owned());
+                    exec(text)
+                } else if sub == "add" {
+                    if arg.is_empty() {
+                        return Err(RpcError::new(
+                            EMPTY_COMMAND,
+                            "Usage: /goal gate [list | add <command> | remove <N> | clear]",
+                        ));
+                    }
+                    let Some(mut state) = loaded.filter(|value| has_goal(&Some(value.clone())))
+                    else {
+                        return Err(RpcError::new(
+                            EMPTY_COMMAND,
+                            "/goal gate add: no active goal",
+                        ));
+                    };
+                    let gates = state.get_mut("gates").and_then(Value::as_array_mut);
+                    let gate = json!({
+                        "command": arg,
+                        "timeout_seconds": 300,
+                        "max_retries": 3,
+                        "attempts": 0,
+                        "last_exit_code": null,
+                        "last_output_tail": "",
+                    });
+                    if let Some(gates) = gates {
+                        gates.push(gate);
+                    } else {
+                        state["gates"] = json!([gate]);
+                    }
+                    self.save_goal_state(&key, &state).await?;
+                    exec(format!(
+                        "⚿ Gate added: $ {arg} (3 retries, 300s timeout). It must pass before the goal can complete."
+                    ))
+                } else if matches!(sub.as_str(), "remove" | "rm") {
+                    let index = arg.parse::<usize>().ok().filter(|index| *index > 0);
+                    let Some(mut state) = loaded.filter(|value| has_goal(&Some(value.clone())))
+                    else {
+                        return Err(RpcError::new(
+                            EMPTY_COMMAND,
+                            "/goal gate remove: no active goal",
+                        ));
+                    };
+                    let mut gates = state
+                        .get("gates")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let Some(index) = index else {
+                        return Err(RpcError::new(
+                            EMPTY_COMMAND,
+                            "Usage: /goal gate [list | add <command> | remove <N> | clear]",
+                        ));
+                    };
+                    if index > gates.len() {
+                        return Err(RpcError::new(
+                            EMPTY_COMMAND,
+                            format!("/goal gate remove: index out of range (1..{})", gates.len()),
+                        ));
+                    }
+                    let removed = gates.remove(index - 1);
+                    state["gates"] = Value::Array(gates);
+                    self.save_goal_state(&key, &state).await?;
+                    exec(format!(
+                        "✓ Gate removed: $ {}",
+                        removed.get("command").and_then(Value::as_str).unwrap_or("")
+                    ))
+                } else if sub == "clear" {
+                    let Some(mut state) = loaded.filter(|value| has_goal(&Some(value.clone())))
+                    else {
+                        return Err(RpcError::new(
+                            EMPTY_COMMAND,
+                            "/goal gate clear: no active goal",
+                        ));
+                    };
+                    let count = state
+                        .get("gates")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    state["gates"] = json!([]);
+                    self.save_goal_state(&key, &state).await?;
+                    exec(format!(
+                        "✓ Cleared {count} gate{}.",
+                        if count == 1 { "" } else { "s" }
+                    ))
+                } else {
+                    Err(RpcError::new(
+                        EMPTY_COMMAND,
+                        "Usage: /goal gate [list | add <command> | remove <N> | clear]",
+                    ))
+                }
+            }
             other => {
                 if other == "--" {
                     let text = trimmed.strip_prefix("--").unwrap_or("").trim();
@@ -2898,8 +3105,14 @@ impl RpcServer {
                 )
             })
             .and_then(|state| state.get("goal").and_then(Value::as_str).map(str::to_owned));
+        let (headline, contract) = hermes_runtime::goal::parse_contract(text);
+        let goal_text = if headline.trim().is_empty() {
+            text.to_owned()
+        } else {
+            headline
+        };
         let state = json!({
-            "goal": text,
+            "goal": goal_text,
             "status": "active",
             "turns_used": 0,
             "max_turns": max_turns,
@@ -2907,16 +3120,22 @@ impl RpcServer {
             "last_turn_at": 0.0,
             "subgoals": [],
             "gates": [],
-            "contract": {},
+            "contract": if contract.is_empty() { json!({}) } else { contract.to_value() },
         });
         self.save_goal_state(session_key, &state).await?;
-        let mut output = format!("⊙ Goal set ({max_turns}-turn budget): {text}");
+        let mut output = format!("⊙ Goal set ({max_turns}-turn budget): {goal_text}");
         if let Some(previous) = previous
-            && previous != text
+            && previous != goal_text
         {
             output.push_str(&format!(
                 "\n(replaced the previous goal)\n  was: {previous}"
             ));
+        }
+        if !contract.is_empty() {
+            output.push_str("\nCompletion contract:");
+            for line in contract.render_block().lines() {
+                output.push_str(&format!("\n  {line}"));
+            }
         }
         output.push_str(
             "\n(goal judge/automatic continuation is not available on this backend yet; use /goal status, /goal pause, or /goal clear)",
@@ -2962,6 +3181,7 @@ impl RpcServer {
                 };
                 state["status"] = json!("paused");
                 state["paused_reason"] = json!("user-paused");
+                clear_goal_wait(&mut state);
                 self.save_goal_state(&key, &state).await?;
                 output = format!(
                     "⏸ Goal paused: {}",
@@ -2980,6 +3200,7 @@ impl RpcServer {
                 state["status"] = json!("active");
                 state["paused_reason"] = Value::Null;
                 state["turns_used"] = json!(0);
+                clear_goal_wait(&mut state);
                 self.save_goal_state(&key, &state).await?;
                 output = format!(
                     "▶ Goal resumed: {}",
@@ -3001,7 +3222,143 @@ impl RpcServer {
                 }
             }
             "goal.unwait" => {
-                output = "No wait barrier set.".to_owned();
+                if let Some(mut state) = loaded.filter(goal_has_wait) {
+                    clear_goal_wait(&mut state);
+                    self.save_goal_state(&key, &state).await?;
+                    output = "▶ Wait barrier cleared — goal loop resumes.".to_owned();
+                } else {
+                    output = "No wait barrier set.".to_owned();
+                }
+            }
+            "goal.wait" => {
+                let Some(mut state) = loaded
+                    .filter(|value| value.get("status").and_then(Value::as_str) == Some("active"))
+                else {
+                    return Err(RpcError::new(EMPTY_COMMAND, "no active goal to park"));
+                };
+                let pid = args.get("pid").and_then(Value::as_u64).unwrap_or(0);
+                if pid == 0 || pid > u32::MAX as u64 {
+                    return Err(RpcError::new(
+                        EMPTY_COMMAND,
+                        "pid must be a positive integer",
+                    ));
+                }
+                let pid = pid as u32;
+                if !hermes_runtime::goal::GoalProbes::pid_alive(
+                    &hermes_runtime::goal::SystemProbes,
+                    pid,
+                ) {
+                    return Err(RpcError::new(
+                        EMPTY_COMMAND,
+                        "pid is not alive on this host",
+                    ));
+                }
+                let reason = args
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_owned();
+                state["waiting_on_pid"] = json!(pid);
+                state["waiting_reason"] = if reason.is_empty() {
+                    Value::Null
+                } else {
+                    json!(reason)
+                };
+                state["waiting_since"] = json!(now_secs());
+                state["waiting_until"] = json!(0.0);
+                state["waiting_on_session"] = Value::Null;
+                state["waiting_on_delegations"] = json!(0);
+                self.save_goal_state(&key, &state).await?;
+                output = format!(
+                    "⏳ Goal parked on pid {pid}{}.",
+                    if reason.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({reason})")
+                    }
+                );
+            }
+            "gate.add" => {
+                if !has_goal(&loaded) {
+                    return Err(RpcError::new(EMPTY_COMMAND, "no active goal"));
+                }
+                let Some(command) = args
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|command| !command.is_empty())
+                else {
+                    return Err(RpcError::new(EMPTY_COMMAND, "gate command is required"));
+                };
+                let timeout = args
+                    .get("timeout_seconds")
+                    .and_then(Value::as_u64)
+                    .filter(|value| *value > 0)
+                    .unwrap_or(300);
+                let retries = args
+                    .get("max_retries")
+                    .and_then(Value::as_u64)
+                    .filter(|value| *value > 0)
+                    .unwrap_or(3);
+                let mut state = loaded.expect("checked");
+                let gate = json!({
+                    "command": command,
+                    "timeout_seconds": timeout,
+                    "max_retries": retries,
+                    "attempts": 0,
+                    "last_exit_code": null,
+                    "last_output_tail": "",
+                });
+                if let Some(gates) = state.get_mut("gates").and_then(Value::as_array_mut) {
+                    gates.push(gate);
+                } else {
+                    state["gates"] = json!([gate]);
+                }
+                self.save_goal_state(&key, &state).await?;
+                output =
+                    format!("⚿ Gate added: $ {command} ({retries} retries, {timeout}s timeout).");
+            }
+            "gate.remove" => {
+                if !has_goal(&loaded) {
+                    return Err(RpcError::new(EMPTY_COMMAND, "no active goal"));
+                }
+                let index = args.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let mut state = loaded.expect("checked");
+                let mut gates = state
+                    .get("gates")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if index == 0 || index > gates.len() {
+                    return Err(RpcError::new(
+                        EMPTY_COMMAND,
+                        format!("index out of range (1..{})", gates.len()),
+                    ));
+                }
+                let removed = gates.remove(index - 1);
+                state["gates"] = Value::Array(gates);
+                self.save_goal_state(&key, &state).await?;
+                output = format!(
+                    "✓ Gate removed: $ {}",
+                    removed.get("command").and_then(Value::as_str).unwrap_or("")
+                );
+            }
+            "gate.clear" => {
+                if !has_goal(&loaded) {
+                    return Err(RpcError::new(EMPTY_COMMAND, "no active goal"));
+                }
+                let mut state = loaded.expect("checked");
+                let count = state
+                    .get("gates")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                state["gates"] = json!([]);
+                self.save_goal_state(&key, &state).await?;
+                output = format!(
+                    "✓ Cleared {count} gate{}.",
+                    if count == 1 { "" } else { "s" }
+                );
             }
             "subgoal.add" => {
                 if !has_goal(&loaded) {
@@ -4850,6 +5207,58 @@ fn create_reasoning_effort(params: &Map<String, Value>) -> String {
             hermes_config::model::ReasoningConfig::Effort(level) => level.to_ascii_lowercase(),
         })
         .unwrap_or_default()
+}
+
+fn clear_goal_wait(state: &mut Value) {
+    state["waiting_on_pid"] = Value::Null;
+    state["waiting_on_session"] = Value::Null;
+    state["waiting_until"] = json!(0.0);
+    state["waiting_on_delegations"] = json!(0);
+    state["waiting_reason"] = Value::Null;
+    state["waiting_since"] = json!(0.0);
+}
+
+fn goal_has_wait(state: &Value) -> bool {
+    state
+        .get("waiting_on_pid")
+        .is_some_and(|value| !value.is_null())
+        || state
+            .get("waiting_on_session")
+            .is_some_and(|value| !value.is_null())
+        || state
+            .get("waiting_until")
+            .and_then(Value::as_f64)
+            .is_some_and(|until| until > 0.0)
+}
+
+fn goal_gates_text(state: &Value) -> String {
+    if state.get("status").and_then(Value::as_str) == Some("cleared") {
+        return "(no active goal)".to_owned();
+    }
+    let Some(gates) = state.get("gates").and_then(Value::as_array) else {
+        return "(no active goal)".to_owned();
+    };
+    if gates.is_empty() {
+        return "(no quality gates — use /goal gate add <command> to require one)".to_owned();
+    }
+    gates
+        .iter()
+        .enumerate()
+        .map(|(index, gate)| {
+            let command = gate.get("command").and_then(Value::as_str).unwrap_or("");
+            let status = match gate.get("last_exit_code").and_then(Value::as_i64) {
+                Some(0) => " ✓ passing".to_owned(),
+                Some(code) => format!(
+                    " ✗ failing (exit {code}, attempt {}/{})",
+                    gate.get("attempts").and_then(Value::as_u64).unwrap_or(0),
+                    gate.get("max_retries").and_then(Value::as_u64).unwrap_or(3),
+                ),
+                None => String::new(),
+            };
+            format!("- {}. $ {command}{status}", index + 1)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn parse_branch_args(raw: &str) -> (bool, String) {

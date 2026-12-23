@@ -526,6 +526,9 @@ impl ProfileBackend {
         }
         let mut tools = Tools::new(self.fixture.is_some(), &toolsets, workspace, &root)
             .with_mcp_tools(mcp.tools);
+        if let Some(search_config) = hermes_tools::deferral::config_from_yaml(&raw_config) {
+            tools = tools.with_tool_search(search_config);
+        }
 
         let soul = read_soul(&root).context("read profile SOUL.md")?;
         let static_system_prefix = tools.static_system_prefix(soul.as_deref());

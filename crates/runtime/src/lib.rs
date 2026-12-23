@@ -1,12 +1,16 @@
 #![forbid(unsafe_code)]
 
 pub mod approval;
+pub mod clock;
 pub mod compaction;
 pub mod completion_notices;
 pub mod cron_expression;
 pub mod cron_planning;
+pub mod goal;
+pub mod heartbeat;
 pub mod monitoring;
 pub mod pricing;
+pub mod state_meta;
 pub mod subagent;
 
 use std::collections::HashSet;

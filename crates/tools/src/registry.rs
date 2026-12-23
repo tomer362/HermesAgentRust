@@ -255,6 +255,10 @@ pub struct ToolEntry {
     /// Availability (upstream `check_fn`).
     pub check: fn(&BuildEnv) -> bool,
     pub build: fn(&mut BuildEnv) -> Tool,
+    /// Legacy call-shape keys a handler still accepts even though the schema does not list them.
+    pub compat_args: &'static [&'static str],
+    /// Required keys the handler validates itself (not refused by the generic missing-arg check).
+    pub self_checked_args: &'static [&'static str],
 }
 
 fn always(_: &BuildEnv) -> bool {
@@ -285,6 +289,8 @@ const fn entry(
         approval: ApprovalPolicy::Auto,
         check,
         build,
+        compat_args: &[],
+        self_checked_args: &[],
     }
 }
 
@@ -352,15 +358,20 @@ pub static ALL: &[ToolEntry] = &[
         always,
         |env| Tool::SessionSearch(Arc::new(SessionSearch::new(&env.profile))),
     ),
-    entry(
-        clarify::TOOL,
-        Some(Toolset::CLARIFY),
-        EffectClass::ReadOnly,
-        always,
-        |_| Tool::Clarify(Arc::new(Clarify::new(None))),
-    ),
+    ToolEntry {
+        self_checked_args: &["questions"],
+        ..entry(
+            clarify::TOOL,
+            Some(Toolset::CLARIFY),
+            EffectClass::ReadOnly,
+            always,
+            |_| Tool::Clarify(Arc::new(Clarify::new(None))),
+        )
+    },
     ToolEntry {
         native_write_policy: true,
+        compat_args: &["action", "content", "old_text", "new_text"],
+        self_checked_args: &["target", "operations"],
         ..entry(
             "memory",
             Some(Toolset::MEMORY),
@@ -385,6 +396,17 @@ pub static ALL: &[ToolEntry] = &[
     ),
     ToolEntry {
         native_write_policy: true,
+        compat_args: &[
+            "action",
+            "name",
+            "content",
+            "category",
+            "file_path",
+            "file_content",
+            "old_string",
+            "new_string",
+            "replace_all",
+        ],
         ..entry(
             skill_manage::TOOL,
             Some(Toolset::SKILLS),
@@ -407,20 +429,26 @@ pub static ALL: &[ToolEntry] = &[
         always,
         |env| Tool::WebExtract(env.web()),
     ),
-    entry(
-        crate::vision_analyze::VISION_TOOL,
-        Some(Toolset::VISION),
-        EffectClass::ReadOnly,
-        |env| VisionAnalyze::available(&env.profile),
-        |env| Tool::VisionAnalyze(Arc::new(VisionAnalyze::new(&env.profile))),
-    ),
-    entry(
-        crate::vision_analyze::VIDEO_TOOL,
-        Some(Toolset::VIDEO),
-        EffectClass::ReadOnly,
-        |env| VisionAnalyze::available(&env.profile),
-        |env| Tool::VideoAnalyze(Arc::new(VisionAnalyze::new(&env.profile))),
-    ),
+    ToolEntry {
+        self_checked_args: &["question"],
+        ..entry(
+            crate::vision_analyze::VISION_TOOL,
+            Some(Toolset::VISION),
+            EffectClass::ReadOnly,
+            |env| VisionAnalyze::available(&env.profile),
+            |env| Tool::VisionAnalyze(Arc::new(VisionAnalyze::new(&env.profile))),
+        )
+    },
+    ToolEntry {
+        self_checked_args: &["question"],
+        ..entry(
+            crate::vision_analyze::VIDEO_TOOL,
+            Some(Toolset::VIDEO),
+            EffectClass::ReadOnly,
+            |env| VisionAnalyze::available(&env.profile),
+            |env| Tool::VideoAnalyze(Arc::new(VisionAnalyze::new(&env.profile))),
+        )
+    },
     ToolEntry {
         native_write_policy: true,
         ..entry(
@@ -443,6 +471,7 @@ pub static ALL: &[ToolEntry] = &[
     },
     ToolEntry {
         native_write_policy: true,
+        compat_args: &["voice_id", "find_voices"],
         ..entry(
             crate::speech::TTS_TOOL,
             Some(Toolset::TTS),
@@ -468,13 +497,17 @@ pub static ALL: &[ToolEntry] = &[
         has_workspace,
         |env| Tool::ReadFile(env.workspace()),
     ),
-    entry(
-        "search_files",
-        Some(Toolset::FILE),
-        EffectClass::ReadOnly,
-        has_workspace,
-        |env| Tool::SearchFiles(env.workspace()),
-    ),
+    ToolEntry {
+        compat_args: &["mode", "patch", "cross_profile"],
+        self_checked_args: &["pattern"],
+        ..entry(
+            "search_files",
+            Some(Toolset::FILE),
+            EffectClass::ReadOnly,
+            has_workspace,
+            |env| Tool::SearchFiles(env.workspace()),
+        )
+    },
     entry(
         lsp_diagnostics::TOOL,
         Some(Toolset::FILE),
@@ -485,40 +518,49 @@ pub static ALL: &[ToolEntry] = &[
             lsp: Arc::clone(&env.lsp),
         },
     ),
-    entry(
-        "write_file",
-        Some(Toolset::FILE),
-        EffectClass::WorkspaceWrite,
-        has_workspace,
-        |env| Tool::WriteFile {
-            workspace: env.workspace(),
-            profile: env.profile.clone(),
-            lsp: Arc::clone(&env.lsp),
-        },
-    ),
-    entry(
-        "patch",
-        Some(Toolset::FILE),
-        EffectClass::WorkspaceWrite,
-        has_workspace,
-        |env| Tool::Patch {
-            workspace: env.workspace(),
-            profile: env.profile.clone(),
-            lsp: Arc::clone(&env.lsp),
-        },
-    ),
-    entry(
-        "terminal",
-        Some(Toolset::TERMINAL),
-        EffectClass::External,
-        has_workspace,
-        |env| {
-            let terminal =
-                Terminal::new(env.workspace().root_path().to_owned(), env.profile.clone());
-            env.process_registry = Some(terminal.registry());
-            Tool::Terminal(terminal)
-        },
-    ),
+    ToolEntry {
+        compat_args: &["cross_profile"],
+        ..entry(
+            "write_file",
+            Some(Toolset::FILE),
+            EffectClass::WorkspaceWrite,
+            has_workspace,
+            |env| Tool::WriteFile {
+                workspace: env.workspace(),
+                profile: env.profile.clone(),
+                lsp: Arc::clone(&env.lsp),
+            },
+        )
+    },
+    ToolEntry {
+        compat_args: &["mode", "patch", "cross_profile"],
+        ..entry(
+            "patch",
+            Some(Toolset::FILE),
+            EffectClass::WorkspaceWrite,
+            has_workspace,
+            |env| Tool::Patch {
+                workspace: env.workspace(),
+                profile: env.profile.clone(),
+                lsp: Arc::clone(&env.lsp),
+            },
+        )
+    },
+    ToolEntry {
+        compat_args: &["code", "notify_on_complete", "watch_patterns"],
+        ..entry(
+            "terminal",
+            Some(Toolset::TERMINAL),
+            EffectClass::External,
+            has_workspace,
+            |env| {
+                let terminal =
+                    Terminal::new(env.workspace().root_path().to_owned(), env.profile.clone());
+                env.process_registry = Some(terminal.registry());
+                Tool::Terminal(terminal)
+            },
+        )
+    },
     ToolEntry {
         native_write_policy: true,
         ..entry(
@@ -542,18 +584,22 @@ pub static ALL: &[ToolEntry] = &[
             ))
         },
     ),
-    entry(
-        execute_code::TOOL,
-        Some(Toolset::CODE_EXECUTION),
-        EffectClass::External,
-        has_workspace,
-        |env| {
-            Tool::ExecuteCode(ExecuteCode::new(
-                env.profile.clone(),
-                env.workspace().root_path().to_owned(),
-            ))
-        },
-    ),
+    ToolEntry {
+        compat_args: &["command"],
+        self_checked_args: &["code"],
+        ..entry(
+            execute_code::TOOL,
+            Some(Toolset::CODE_EXECUTION),
+            EffectClass::External,
+            has_workspace,
+            |env| {
+                Tool::ExecuteCode(ExecuteCode::new(
+                    env.profile.clone(),
+                    env.workspace().root_path().to_owned(),
+                ))
+            },
+        )
+    },
     entry(
         browser::BROWSER_CDP_TOOL,
         Some(Toolset::BROWSER_CDP),
@@ -589,13 +635,23 @@ pub static ALL: &[ToolEntry] = &[
         |env| ComputerUse::available(&env.profile),
         |env| Tool::ComputerUse(Arc::new(ComputerUse::new(&env.profile))),
     ),
-    entry(
-        delegate_task::TOOL,
-        Some(Toolset::DELEGATION),
-        EffectClass::External,
-        always,
-        |_| Tool::DelegateTask(Arc::new(delegate_task::DelegateTask::new())),
-    ),
+    ToolEntry {
+        compat_args: &[
+            "goal",
+            "context",
+            "images",
+            "max_iterations",
+            "output_schema",
+            "role",
+        ],
+        ..entry(
+            delegate_task::TOOL,
+            Some(Toolset::DELEGATION),
+            EffectClass::External,
+            always,
+            |_| Tool::DelegateTask(Arc::new(delegate_task::DelegateTask::new())),
+        )
+    },
     ToolEntry {
         approval: ApprovalPolicy::Auto,
         ..entry(
@@ -758,6 +814,7 @@ pub static ALL: &[ToolEntry] = &[
     },
     ToolEntry {
         approval: ApprovalPolicy::SelfChecked,
+        self_checked_args: &["emoji"],
         ..entry(
             messaging::REACT_TO_MESSAGE_TOOL,
             Some(Toolset::MESSAGING),

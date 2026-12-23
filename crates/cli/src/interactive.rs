@@ -1511,6 +1511,18 @@ impl Repl {
                     let subgoals = goal_subgoals_text(state);
                     say(self.json, &format!("  {}", goal_status_line(state)));
                     say(self.json, &format!("  {subgoals}"));
+                    if let Ok(contract) = serde_json::from_value::<hermes_runtime::goal::GoalContract>(
+                        state.get("contract").cloned().unwrap_or_default(),
+                    ) && !contract.is_empty()
+                    {
+                        say(self.json, "  Completion contract:");
+                        for line in contract.render_block().lines() {
+                            say(self.json, &format!("  {line}"));
+                        }
+                    }
+                    if goal_gates_text(state).starts_with("- ") {
+                        say(self.json, &format!("  {}", goal_gates_text(state)));
+                    }
                 } else {
                     say(self.json, "  No active goal. Set one with /goal <text>.");
                 }
@@ -1524,6 +1536,7 @@ impl Repl {
                 }) {
                     state["status"] = serde_json::json!("paused");
                     state["paused_reason"] = serde_json::json!("user-paused");
+                    clear_goal_wait(&mut state);
                     self.save_goal_state(&state).await?;
                     say(
                         self.json,
@@ -1549,6 +1562,7 @@ impl Repl {
                     state["status"] = serde_json::json!("active");
                     state["paused_reason"] = serde_json::Value::Null;
                     state["turns_used"] = serde_json::json!(0);
+                    clear_goal_wait(&mut state);
                     self.save_goal_state(&state).await?;
                     say(
                         self.json,
@@ -1669,6 +1683,190 @@ impl Repl {
                     say(self.json, &format!("  {}", goal_subgoals_text(state)));
                 }
             }
+            "wait" => {
+                let rest = trimmed
+                    .split_once(char::is_whitespace)
+                    .map(|(_, rest)| rest.trim())
+                    .unwrap_or("");
+                let mut tokens = rest.splitn(2, char::is_whitespace);
+                let pid_token = tokens.next().unwrap_or("").trim();
+                if pid_token.is_empty() {
+                    say(self.json, "  Usage: /goal wait <pid> [reason]");
+                    return Ok(());
+                }
+                let Ok(pid) = pid_token.parse::<u32>() else {
+                    say(
+                        self.json,
+                        "  /goal wait: <pid> must be an integer process id.",
+                    );
+                    return Ok(());
+                };
+                let reason = tokens.next().unwrap_or("").trim().to_owned();
+                let Some(mut state) = loaded.filter(|value| {
+                    value.get("status").and_then(serde_json::Value::as_str) == Some("active")
+                }) else {
+                    say(self.json, "  /goal wait: no active goal to park");
+                    return Ok(());
+                };
+                if pid == 0
+                    || !hermes_runtime::goal::GoalProbes::pid_alive(
+                        &hermes_runtime::goal::SystemProbes,
+                        pid,
+                    )
+                {
+                    say(self.json, "  /goal wait: pid is not alive on this host");
+                    return Ok(());
+                }
+                state["waiting_on_pid"] = serde_json::json!(pid);
+                state["waiting_reason"] = if reason.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!(reason)
+                };
+                state["waiting_since"] = serde_json::json!(now_epoch());
+                state["waiting_until"] = serde_json::json!(0.0);
+                state["waiting_on_session"] = serde_json::Value::Null;
+                state["waiting_on_delegations"] = serde_json::json!(0);
+                self.save_goal_state(&state).await?;
+                let suffix = if reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({reason})")
+                };
+                say(
+                    self.json,
+                    &format!(
+                        "  \u{23f3} Goal parked on pid {pid}{suffix}. Loop pauses until it exits."
+                    ),
+                );
+            }
+            "unwait" => match loaded {
+                Some(mut state) if goal_has_wait(&state) => {
+                    clear_goal_wait(&mut state);
+                    self.save_goal_state(&state).await?;
+                    say(
+                        self.json,
+                        "  \u{25b6} Wait barrier cleared \u{2014} goal loop resumes.",
+                    );
+                }
+                _ => say(self.json, "  No wait barrier set."),
+            },
+            "gate" => {
+                let rest = trimmed
+                    .split_once(char::is_whitespace)
+                    .map(|(_, rest)| rest.trim())
+                    .unwrap_or("");
+                let (sub, arg) = match rest.split_once(char::is_whitespace) {
+                    Some((sub, arg)) => (sub.to_ascii_lowercase(), arg.trim()),
+                    None => (rest.to_ascii_lowercase(), ""),
+                };
+                if sub.is_empty() || sub == "list" {
+                    let text = loaded
+                        .as_ref()
+                        .map(goal_gates_text)
+                        .unwrap_or_else(|| "(no active goal)".to_owned());
+                    for line in text.lines() {
+                        say(self.json, &format!("  {line}"));
+                    }
+                } else if sub == "add" {
+                    if arg.is_empty() {
+                        say(
+                            self.json,
+                            "  Usage: /goal gate [list | add <command> | remove <N> | clear]",
+                        );
+                    } else if let Some(mut state) =
+                        loaded.filter(|value| has_goal(&Some(value.clone())))
+                    {
+                        let gates = state
+                            .get_mut("gates")
+                            .and_then(serde_json::Value::as_array_mut);
+                        let gate = serde_json::json!({
+                            "command": arg,
+                            "timeout_seconds": 300,
+                            "max_retries": 3,
+                            "attempts": 0,
+                            "last_exit_code": null,
+                            "last_output_tail": "",
+                        });
+                        if let Some(gates) = gates {
+                            gates.push(gate);
+                        } else {
+                            state["gates"] = serde_json::json!([gate]);
+                        }
+                        self.save_goal_state(&state).await?;
+                        say(
+                            self.json,
+                            &format!(
+                                "  \u{26bf} Gate added: $ {arg} (3 retries, 300s timeout). It must pass before the goal can complete."
+                            ),
+                        );
+                    } else {
+                        say(self.json, "  /goal gate add: no active goal");
+                    }
+                } else if matches!(sub.as_str(), "remove" | "rm") {
+                    let index = arg.parse::<usize>().ok().filter(|index| *index > 0);
+                    if let Some(mut state) = loaded.filter(|value| has_goal(&Some(value.clone()))) {
+                        let mut gates = state
+                            .get("gates")
+                            .and_then(serde_json::Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        match index {
+                            Some(index) if index <= gates.len() => {
+                                let removed = gates.remove(index - 1);
+                                state["gates"] = serde_json::Value::Array(gates);
+                                self.save_goal_state(&state).await?;
+                                say(
+                                    self.json,
+                                    &format!(
+                                        "  \u{2713} Gate removed: $ {}",
+                                        removed
+                                            .get("command")
+                                            .and_then(serde_json::Value::as_str)
+                                            .unwrap_or("")
+                                    ),
+                                );
+                            }
+                            Some(_) => say(
+                                self.json,
+                                &format!(
+                                    "  /goal gate remove: index out of range (1..{})",
+                                    gates.len()
+                                ),
+                            ),
+                            None => say(
+                                self.json,
+                                "  Usage: /goal gate [list | add <command> | remove <N> | clear]",
+                            ),
+                        }
+                    } else {
+                        say(self.json, "  /goal gate remove: no active goal");
+                    }
+                } else if sub == "clear" {
+                    if let Some(mut state) = loaded.filter(|value| has_goal(&Some(value.clone()))) {
+                        let count = state
+                            .get("gates")
+                            .and_then(serde_json::Value::as_array)
+                            .map_or(0, Vec::len);
+                        state["gates"] = serde_json::json!([]);
+                        self.save_goal_state(&state).await?;
+                        say(
+                            self.json,
+                            &format!(
+                                "  \u{2713} Cleared {count} gate{}.",
+                                if count == 1 { "" } else { "s" }
+                            ),
+                        );
+                    } else {
+                        say(self.json, "  /goal gate clear: no active goal");
+                    }
+                } else {
+                    say(
+                        self.json,
+                        "  Usage: /goal gate [list | add <command> | remove <N> | clear]",
+                    );
+                }
+            }
             other => {
                 let text = if other == "--" {
                     trimmed.strip_prefix("--").unwrap_or("").trim().to_owned()
@@ -1704,8 +1902,18 @@ impl Repl {
                     .filter(|state| has_goal(&Some((*state).clone())))
                     .and_then(|state| state.get("goal").and_then(serde_json::Value::as_str))
                     .map(str::to_owned);
+                let (headline, contract) = if other == "draft" {
+                    (text.clone(), hermes_runtime::goal::GoalContract::default())
+                } else {
+                    hermes_runtime::goal::parse_contract(&text)
+                };
+                let goal_text = if headline.trim().is_empty() {
+                    text.clone()
+                } else {
+                    headline
+                };
                 let state = serde_json::json!({
-                    "goal": text,
+                    "goal": goal_text,
                     "status": "active",
                     "turns_used": 0,
                     "max_turns": max_turns,
@@ -1713,16 +1921,28 @@ impl Repl {
                     "last_turn_at": 0.0,
                     "subgoals": [],
                     "gates": [],
-                    "contract": {},
+                    "contract": if contract.is_empty() { serde_json::json!({}) } else { contract.to_value() },
                 });
                 self.save_goal_state(&state).await?;
-                let mut output = format!("  \u{2299} Goal set ({max_turns}-turn budget): {text}");
+                let mut output =
+                    format!("  \u{2299} Goal set ({max_turns}-turn budget): {goal_text}");
                 if let Some(previous) =
-                    previous.filter(|previous| previous.as_str() != text.as_str())
+                    previous.filter(|previous| previous.as_str() != goal_text.as_str())
                 {
                     output.push_str(&format!(
                         "\n  (replaced the previous goal)\n    was: {previous}"
                     ));
+                }
+                if !contract.is_empty() {
+                    let label = if other == "draft" {
+                        "Drafted completion contract:"
+                    } else {
+                        "Completion contract:"
+                    };
+                    output.push_str(&format!("\n  {label}"));
+                    for line in contract.render_block().lines() {
+                        output.push_str(&format!("\n  {line}"));
+                    }
                 }
                 output.push_str(
                     "\n  (goal judge/automatic continuation is not available on this backend yet; use /goal status, /goal pause, or /goal clear)",
@@ -3883,6 +4103,69 @@ fn set_nested_config(root: &std::path::Path, key: &str, value: &serde_json::Valu
     crate::config_cmd::write_config(root, &updated)
 }
 
+fn clear_goal_wait(state: &mut serde_json::Value) {
+    state["waiting_on_pid"] = serde_json::Value::Null;
+    state["waiting_on_session"] = serde_json::Value::Null;
+    state["waiting_until"] = serde_json::json!(0.0);
+    state["waiting_on_delegations"] = serde_json::json!(0);
+    state["waiting_reason"] = serde_json::Value::Null;
+    state["waiting_since"] = serde_json::json!(0.0);
+}
+
+fn goal_has_wait(state: &serde_json::Value) -> bool {
+    state
+        .get("waiting_on_pid")
+        .is_some_and(|value| !value.is_null())
+        || state
+            .get("waiting_on_session")
+            .is_some_and(|value| !value.is_null())
+        || state
+            .get("waiting_until")
+            .and_then(serde_json::Value::as_f64)
+            .is_some_and(|until| until > 0.0)
+}
+
+fn goal_gates_text(state: &serde_json::Value) -> String {
+    if state.get("status").and_then(serde_json::Value::as_str) == Some("cleared") {
+        return "(no active goal)".to_owned();
+    }
+    let Some(gates) = state.get("gates").and_then(serde_json::Value::as_array) else {
+        return "(no active goal)".to_owned();
+    };
+    if gates.is_empty() {
+        return "(no quality gates \u{2014} use /goal gate add <command> to require one)"
+            .to_owned();
+    }
+    gates
+        .iter()
+        .enumerate()
+        .map(|(index, gate)| {
+            let command = gate
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let status = match gate
+                .get("last_exit_code")
+                .and_then(serde_json::Value::as_i64)
+            {
+                Some(0) => " \u{2713} passing".to_owned(),
+                Some(code) => format!(
+                    " \u{2717} failing (exit {code}, attempt {}/{})",
+                    gate.get("attempts")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0),
+                    gate.get("max_retries")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(3),
+                ),
+                None => String::new(),
+            };
+            format!("- {}. $ {command}{status}", index + 1)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn goal_status_line(state: &serde_json::Value) -> String {
     let goal = state
         .get("goal")
@@ -3912,7 +4195,42 @@ fn goal_status_line(state: &serde_json::Value) -> String {
     } else {
         String::new()
     };
-    let meta = format!("{turns_used}/{max_turns} turns{sub}");
+    let gates = state
+        .get("gates")
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, Vec::len);
+    let gat = if gates > 0 {
+        format!(", {gates} gate{}", if gates == 1 { "" } else { "s" })
+    } else {
+        String::new()
+    };
+    let meta = format!("{turns_used}/{max_turns} turns{sub}{gat}");
+    if status == "active" && goal_has_wait(state) {
+        let target = if let Some(pid) = state
+            .get("waiting_on_pid")
+            .and_then(serde_json::Value::as_u64)
+        {
+            format!("pid {pid}")
+        } else if let Some(session) = state
+            .get("waiting_on_session")
+            .and_then(serde_json::Value::as_str)
+        {
+            format!("session {session}")
+        } else {
+            let until = state
+                .get("waiting_until")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.0);
+            format!("{}s remaining", (until - now_epoch()).max(0.0) as i64)
+        };
+        let reason = state
+            .get("waiting_reason")
+            .and_then(serde_json::Value::as_str)
+            .filter(|reason| !reason.trim().is_empty())
+            .map(|reason| format!(" \u{2014} {reason}"))
+            .unwrap_or_default();
+        return format!("\u{23f3} Goal (parked on {target}{reason}, {meta}): {goal}");
+    }
     match status {
         "cleared" => "No active goal. Set one with /goal <text>.".to_owned(),
         "active" => format!("\u{2299} Goal (active, {meta}): {goal}"),
