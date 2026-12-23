@@ -25,9 +25,10 @@ use uuid::Uuid;
 
 use super::super::GatewayState;
 use super::{
-    Identity, attach_cookie, json_error, percent_encode, query_value, read_cookie_values,
-    safe_next_target, scheme_is_https,
+    ClientAddr, Identity, attach_cookie, audit, json_error, percent_encode, query_value,
+    read_cookie_values, safe_next_target, scheme_is_https,
 };
+use axum::extract::Extension;
 
 pub(super) const OIDC_PROVIDER: &str = "self-hosted";
 const OIDC_COOKIE: &str = "hermes_session_pkce";
@@ -314,21 +315,11 @@ impl OidcClient {
         })
     }
 
-    async fn complete_login(
+    async fn token_post(
         &self,
-        code: &str,
-        verifier: &str,
-        expected_nonce: &str,
-        redirect_uri: &str,
-    ) -> Result<OidcSession, OidcError> {
-        let discovery = self.discovery().await?;
-        let mut form: Vec<(&str, String)> = vec![
-            ("grant_type", "authorization_code".to_owned()),
-            ("code", code.to_owned()),
-            ("redirect_uri", redirect_uri.to_owned()),
-            ("client_id", self.config.client_id.clone()),
-            ("code_verifier", verifier.to_owned()),
-        ];
+        discovery: &Discovery,
+        mut form: Vec<(String, String)>,
+    ) -> Result<Value, OidcError> {
         let mut auth_header: Option<String> = None;
         if !self.config.client_secret.is_empty() {
             let post_only = discovery
@@ -340,7 +331,10 @@ impl OidcClient {
                     .iter()
                     .any(|m| m == "client_secret_basic");
             if post_only {
-                form.push(("client_secret", self.config.client_secret.clone()));
+                form.push((
+                    "client_secret".to_owned(),
+                    self.config.client_secret.clone(),
+                ));
             } else {
                 let raw = format!(
                     "{}:{}",
@@ -382,39 +376,16 @@ impl OidcClient {
                 OidcError::Unreachable(detail)
             });
         }
-        let id_token = body
-            .get("id_token")
-            .and_then(Value::as_str)
-            .filter(|token| !token.is_empty())
-            .ok_or_else(|| {
-                OidcError::Unreachable(
-                    "OIDC token response missing id_token — ensure the 'openid' scope is configured"
-                        .to_owned(),
-                )
-            })?;
-        let access_token = body
-            .get("access_token")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let refresh_token = body
-            .get("refresh_token")
-            .and_then(Value::as_str)
-            .filter(|token| !token.is_empty())
-            .map(str::to_owned);
-        let expires_in = body
-            .get("expires_in")
-            .and_then(Value::as_u64)
-            .filter(|seconds| *seconds > 0)
-            .unwrap_or(3600);
-        if discovery.jwks_uri.is_none() && discovery.userinfo_endpoint.is_none() {
-            return Err(OidcError::Invalid(
-                "OIDC provider has neither JWKS nor userinfo endpoint".to_owned(),
-            ));
-        }
-        let claims = self
-            .verify_id_token(id_token, &discovery, expected_nonce)
-            .await?;
+        Ok(body)
+    }
+
+    async fn identity_from_claims(
+        &self,
+        discovery: &Discovery,
+        claims: &Value,
+        access_token: &str,
+        expires_in: u64,
+    ) -> Result<Identity, OidcError> {
         let id_sub = claims.get("sub").and_then(Value::as_str).unwrap_or("");
         if id_sub.is_empty() {
             return Err(OidcError::Invalid(
@@ -477,7 +448,7 @@ impl OidcClient {
             .unwrap_or_else(|| email.clone());
         let org_id = pick("org_id")
             .or_else(|| pick("organization"))
-            .or_else(|| groups_from(&userinfo).or_else(|| groups_from(&claims)))
+            .or_else(|| groups_from(&userinfo).or_else(|| groups_from(claims)))
             .unwrap_or_default();
         let now = unix_now();
         let token_exp = claims.get("exp").and_then(Value::as_i64);
@@ -485,16 +456,131 @@ impl OidcClient {
             .filter(|exp| *exp > 0)
             .unwrap_or(now + expires_in as i64)
             .max(now);
+        Ok(Identity {
+            user_id: id_sub.to_owned(),
+            email,
+            display_name,
+            org_id,
+            expires_at,
+            issuer: discovery.issuer.clone(),
+        })
+    }
+
+    async fn complete_login(
+        &self,
+        code: &str,
+        verifier: &str,
+        expected_nonce: &str,
+        redirect_uri: &str,
+    ) -> Result<OidcSession, OidcError> {
+        let discovery = self.discovery().await?;
+        let form = vec![
+            ("grant_type".to_owned(), "authorization_code".to_owned()),
+            ("code".to_owned(), code.to_owned()),
+            ("redirect_uri".to_owned(), redirect_uri.to_owned()),
+            ("client_id".to_owned(), self.config.client_id.clone()),
+            ("code_verifier".to_owned(), verifier.to_owned()),
+        ];
+        let body = self.token_post(&discovery, form).await?;
+        let id_token = body
+            .get("id_token")
+            .and_then(Value::as_str)
+            .filter(|token| !token.is_empty())
+            .ok_or_else(|| {
+                OidcError::Unreachable(
+                    "OIDC token response missing id_token — ensure the 'openid' scope is configured"
+                        .to_owned(),
+                )
+            })?;
+        let access_token = body
+            .get("access_token")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let refresh_token = body
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned);
+        let expires_in = body
+            .get("expires_in")
+            .and_then(Value::as_u64)
+            .filter(|seconds| *seconds > 0)
+            .unwrap_or(3600);
+        if discovery.jwks_uri.is_none() && discovery.userinfo_endpoint.is_none() {
+            return Err(OidcError::Invalid(
+                "OIDC provider has neither JWKS nor userinfo endpoint".to_owned(),
+            ));
+        }
+        let claims = self
+            .verify_id_token(id_token, &discovery, Some(expected_nonce))
+            .await?;
+        let identity = self
+            .identity_from_claims(&discovery, &claims, &access_token, expires_in)
+            .await?;
         Ok(OidcSession {
-            identity: Identity {
-                user_id: id_sub.to_owned(),
-                email,
-                display_name,
-                org_id,
-                expires_at,
-                issuer: discovery.issuer.clone(),
-            },
+            identity,
             refresh_token,
+            expires_in,
+            access_token,
+        })
+    }
+
+    /// Rotate an expired session's refresh token at the IdP, reusing the previous identity when
+    /// the refresh response omits an ID token.
+    pub(super) async fn refresh_session(
+        &self,
+        refresh_token: &str,
+        previous_identity: &Identity,
+    ) -> Result<OidcSession, OidcError> {
+        if refresh_token.is_empty() {
+            return Err(OidcError::Invalid("missing refresh token".to_owned()));
+        }
+        let discovery = self.discovery().await?;
+        let form = vec![
+            ("grant_type".to_owned(), "refresh_token".to_owned()),
+            ("refresh_token".to_owned(), refresh_token.to_owned()),
+            ("client_id".to_owned(), self.config.client_id.clone()),
+        ];
+        let body = self.token_post(&discovery, form).await?;
+        let access_token = body
+            .get("access_token")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let rotated = body
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned);
+        let expires_in = body
+            .get("expires_in")
+            .and_then(Value::as_u64)
+            .filter(|seconds| *seconds > 0)
+            .unwrap_or(3600);
+        let identity = match body
+            .get("id_token")
+            .and_then(Value::as_str)
+            .filter(|token| !token.is_empty())
+        {
+            Some(id_token) => {
+                if discovery.jwks_uri.is_none() && discovery.userinfo_endpoint.is_none() {
+                    return Err(OidcError::Invalid(
+                        "OIDC provider has neither JWKS nor userinfo endpoint".to_owned(),
+                    ));
+                }
+                let claims = self.verify_id_token(id_token, &discovery, None).await?;
+                self.identity_from_claims(&discovery, &claims, &access_token, expires_in)
+                    .await?
+            }
+            None => Identity {
+                expires_at: unix_now() + expires_in as i64,
+                ..previous_identity.clone()
+            },
+        };
+        Ok(OidcSession {
+            identity,
+            refresh_token: rotated,
             expires_in,
             access_token,
         })
@@ -504,7 +590,7 @@ impl OidcClient {
         &self,
         token: &str,
         discovery: &Discovery,
-        expected_nonce: &str,
+        expected_nonce: Option<&str>,
     ) -> Result<Value, OidcError> {
         let mut parts = token.split('.');
         let header_part = parts
@@ -614,11 +700,13 @@ impl OidcClient {
                 "ID token issued in the future".to_owned(),
             ));
         }
-        let nonce = claims.get("nonce").and_then(Value::as_str).unwrap_or("");
-        if expected_nonce.is_empty()
-            || !bool::from(nonce.as_bytes().ct_eq(expected_nonce.as_bytes()))
-        {
-            return Err(OidcError::Invalid("ID token nonce mismatch".to_owned()));
+        if let Some(expected_nonce) = expected_nonce {
+            let nonce = claims.get("nonce").and_then(Value::as_str).unwrap_or("");
+            if expected_nonce.is_empty()
+                || !bool::from(nonce.as_bytes().ct_eq(expected_nonce.as_bytes()))
+            {
+                return Err(OidcError::Invalid("ID token nonce mismatch".to_owned()));
+            }
         }
         Ok(claims)
     }
@@ -974,17 +1062,27 @@ fn constant_time_eq(left: &str, right: &str) -> bool {
 /// `GET /auth/login?provider=self-hosted[&next=...]`: 302 to the IdP with the PKCE cookie.
 pub(super) async fn auth_login_start(
     State(state): State<GatewayState>,
+    Extension(client): Extension<ClientAddr>,
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
     let provider = query_value(uri.query(), "provider").unwrap_or_default();
     if !matches!(provider.as_str(), "" | "self-hosted" | "oidc") {
+        audit::log(
+            &state.profile_root,
+            "login_failure",
+            &[
+                ("provider", json!(provider)),
+                ("reason", json!("unknown_provider")),
+                ("ip", json!(client.0)),
+            ],
+        );
         return json_error(
             StatusCode::NOT_FOUND,
             format!("Provider has no interactive login: {provider:?}"),
         );
     }
-    let Some(client) = state.dashboard.oidc() else {
+    let Some(client_oidc) = state.dashboard.oidc() else {
         return json_error(StatusCode::NOT_FOUND, "Unknown provider: 'self-hosted'");
     };
     let next = query_value(uri.query(), "next")
@@ -994,9 +1092,18 @@ pub(super) async fn auth_login_start(
         Ok(uri) => uri,
         Err(error) => return json_error(StatusCode::BAD_REQUEST, error.message()),
     };
-    let started = match client.start_login(&redirect_uri).await {
+    let started = match client_oidc.start_login(&redirect_uri).await {
         Ok(started) => started,
         Err(error) => {
+            audit::log(
+                &state.profile_root,
+                "login_failure",
+                &[
+                    ("provider", json!(OIDC_PROVIDER)),
+                    ("reason", json!("provider_unreachable")),
+                    ("ip", json!(client.0)),
+                ],
+            );
             let status = match error {
                 OidcError::Invalid(_) => StatusCode::BAD_REQUEST,
                 OidcError::Unreachable(_) => StatusCode::SERVICE_UNAVAILABLE,
@@ -1004,6 +1111,11 @@ pub(super) async fn auth_login_start(
             return json_error(status, error.message().to_owned());
         }
     };
+    audit::log(
+        &state.profile_root,
+        "login_start",
+        &[("provider", json!(OIDC_PROVIDER)), ("ip", json!(client.0))],
+    );
     let payload = PkcePayload {
         provider: OIDC_PROVIDER.to_owned(),
         state: started.state,
@@ -1029,12 +1141,22 @@ pub(super) async fn auth_login_start(
 /// with the stored verifier, verify the ID token and userinfo, mint the dashboard session.
 pub(super) async fn auth_callback(
     State(state): State<GatewayState>,
+    Extension(client): Extension<ClientAddr>,
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
     let query = uri.query();
     if let Some(error) = query_value(query, "error").filter(|value| !value.is_empty()) {
         let description = query_value(query, "error_description").unwrap_or_default();
+        audit::log(
+            &state.profile_root,
+            "login_failure",
+            &[
+                ("provider", json!(OIDC_PROVIDER)),
+                ("reason", json!("provider_error")),
+                ("ip", json!(client.0)),
+            ],
+        );
         return json_error(
             StatusCode::BAD_REQUEST,
             format!("OAuth error from provider: {error} ({description})"),
@@ -1070,19 +1192,34 @@ pub(super) async fn auth_callback(
     if code.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "Missing authorization code");
     }
-    let Some(client) = state.dashboard.oidc() else {
+    let Some(client_oidc) = state.dashboard.oidc() else {
         return json_error(StatusCode::BAD_REQUEST, "OIDC provider is not configured");
     };
     let redirect_uri = match redirect_uri_for(&headers) {
         Ok(uri) => uri,
         Err(error) => return json_error(StatusCode::BAD_REQUEST, error.message()),
     };
-    let session = match client
+    let session = match client_oidc
         .complete_login(&code, &payload.verifier, &payload.nonce, &redirect_uri)
         .await
     {
         Ok(session) => session,
         Err(error) => {
+            audit::log(
+                &state.profile_root,
+                "login_failure",
+                &[
+                    ("provider", json!(OIDC_PROVIDER)),
+                    (
+                        "reason",
+                        json!(match error {
+                            OidcError::Invalid(_) => "invalid_code",
+                            OidcError::Unreachable(_) => "provider_unreachable",
+                        }),
+                    ),
+                    ("ip", json!(client.0)),
+                ],
+            );
             let status = match error {
                 OidcError::Invalid(_) => StatusCode::BAD_REQUEST,
                 OidcError::Unreachable(_) => StatusCode::SERVICE_UNAVAILABLE,
@@ -1091,6 +1228,17 @@ pub(super) async fn auth_callback(
         }
     };
     let _ = &session.access_token;
+    audit::log(
+        &state.profile_root,
+        "login_success",
+        &[
+            ("provider", json!(OIDC_PROVIDER)),
+            ("user_id", json!(session.identity.user_id)),
+            ("email", json!(session.identity.email)),
+            ("org_id", json!(session.identity.org_id)),
+            ("ip", json!(client.0)),
+        ],
+    );
     let session_id = state.dashboard.mint_session_for(
         OIDC_PROVIDER,
         session.identity.clone(),

@@ -23,13 +23,16 @@ use futures_util::{SinkExt, StreamExt};
 use hermes_exec::{CommandSpec, ExecBackend, Signal};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 
 use super::super::GatewayState;
-use super::{AuthOutcome, Principal, authenticate, json_error};
+use super::{AuthOutcome, Principal, audit, authenticate, json_error};
 
 pub(super) fn is_ws_path(path: &str) -> bool {
-    matches!(path, "/api/ws" | "/api/pty" | "/api/console")
+    matches!(
+        path,
+        "/api/ws" | "/api/pty" | "/api/console" | "/api/pub" | "/api/events"
+    )
 }
 
 const MAX_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -42,6 +45,8 @@ const MAX_CONSOLE_LINE_CHARS: usize = 4096;
 const MAX_CONSOLE_OUTPUT_CHARS: usize = 50_000;
 const CONSOLE_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const CONSOLE_PROMPT: &str = "hermes> ";
+const MAX_EVENT_FRAME_BYTES: usize = 1024 * 1024;
+const MAX_EVENT_CHANNEL_CHARS: usize = 128;
 
 fn unauthorized(reason: &'static str) -> Response {
     (
@@ -65,7 +70,17 @@ fn ws_authenticate(
         .map(String::as_str)
         .filter(|ticket| !ticket.is_empty())
     {
-        let claims = state.dashboard.consume_ticket(ticket)?;
+        let claims = match state.dashboard.consume_ticket(ticket) {
+            Ok(claims) => claims,
+            Err(reason) => {
+                audit::log(
+                    &state.profile_root,
+                    "ws_ticket_rejected",
+                    &[("reason", json!(reason))],
+                );
+                return Err(reason);
+            }
+        };
         return Ok(Principal {
             provider: claims.provider,
             via_cookie: false,
@@ -80,11 +95,23 @@ fn ws_authenticate(
         if state.dashboard.token_matches(token) {
             return Ok(Principal::token(false));
         }
+        audit::log(
+            &state.profile_root,
+            "ws_ticket_rejected",
+            &[("reason", json!("token_mismatch"))],
+        );
         return Err("token_mismatch");
     }
     match authenticate(&state.dashboard, headers) {
         AuthOutcome::Authenticated(principal) => Ok(principal),
-        AuthOutcome::Unauthenticated(reason) => Err(reason),
+        AuthOutcome::Unauthenticated(reason) => {
+            audit::log(
+                &state.profile_root,
+                "ws_ticket_rejected",
+                &[("reason", json!(reason))],
+            );
+            Err(reason)
+        }
     }
 }
 
@@ -943,4 +970,162 @@ async fn run_console(socket: WebSocket, state: GatewayState) {
         command.backend.signal(command.pid, Signal::Kill);
     }
     let _ = sink.close().await;
+}
+
+// ---------------------------------------------------------------------------
+// /api/pub + /api/events: bounded channel broadcast sidecars
+// ---------------------------------------------------------------------------
+
+fn valid_channel(channel: &str) -> bool {
+    !channel.is_empty()
+        && channel.chars().count() <= MAX_EVENT_CHANNEL_CHARS
+        && channel
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+}
+
+fn event_channel(query: &HashMap<String, String>) -> Result<String, Response> {
+    let channel = query.get("channel").map(String::as_str).unwrap_or("");
+    if !valid_channel(channel) {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "Invalid channel (1-128 characters: letters, digits, ., _, -)",
+        ));
+    }
+    Ok(channel.to_owned())
+}
+
+fn acquire_event_permit(
+    state: &GatewayState,
+) -> Result<tokio::sync::OwnedSemaphorePermit, Response> {
+    state
+        .dashboard
+        .ws_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Too many open dashboard WebSocket connections",
+            )
+        })
+}
+
+pub(super) async fn pub_ws(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    if let Err(reason) = ws_authenticate(&state, &headers, &query) {
+        return reject_auth(reason);
+    }
+    let channel = match event_channel(&query) {
+        Ok(channel) => channel,
+        Err(response) => return response,
+    };
+    let permit = match acquire_event_permit(&state) {
+        Ok(permit) => permit,
+        Err(response) => return response,
+    };
+    let dashboard = state.dashboard.clone();
+    upgrade
+        .max_message_size(MAX_EVENT_FRAME_BYTES)
+        .max_frame_size(MAX_EVENT_FRAME_BYTES)
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            let (_sink, mut incoming) = socket.split();
+            while let Some(message) = incoming.next().await {
+                let Ok(message) = message else { break };
+                match message {
+                    Message::Text(text) => {
+                        if text.as_str().len() > MAX_EVENT_FRAME_BYTES {
+                            break;
+                        }
+                        if dashboard
+                            .broadcast_event(&channel, text.as_str().to_owned())
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Message::Binary(bytes) => {
+                        if bytes.len() > MAX_EVENT_FRAME_BYTES {
+                            break;
+                        }
+                        if let Ok(text) = String::from_utf8(bytes.to_vec())
+                            && dashboard.broadcast_event(&channel, text).is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Message::Close(_) => break,
+                    Message::Ping(_) | Message::Pong(_) => {}
+                }
+            }
+        })
+}
+
+pub(super) async fn events_ws(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    if let Err(reason) = ws_authenticate(&state, &headers, &query) {
+        return reject_auth(reason);
+    }
+    let channel = match event_channel(&query) {
+        Ok(channel) => channel,
+        Err(response) => return response,
+    };
+    let receiver = match state.dashboard.subscribe_channel(&channel) {
+        Ok(receiver) => receiver,
+        Err(message) => return json_error(StatusCode::SERVICE_UNAVAILABLE, message),
+    };
+    let permit = match acquire_event_permit(&state) {
+        Ok(permit) => permit,
+        Err(response) => {
+            state.dashboard.cleanup_channel(&channel);
+            return response;
+        }
+    };
+    let dashboard = state.dashboard.clone();
+    upgrade
+        .max_message_size(MAX_EVENT_FRAME_BYTES)
+        .max_frame_size(MAX_EVENT_FRAME_BYTES)
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            let (mut sink, mut incoming) = socket.split();
+            let mut receiver: broadcast::Receiver<String> = receiver;
+            loop {
+                tokio::select! {
+                    result = receiver.recv() => {
+                        match result {
+                            Ok(payload) => {
+                                if sink.send(Message::Text(payload.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                let warning = json!({"type": "lagged", "channel": channel, "skipped": skipped});
+                                if sink.send(Message::Text(warning.to_string().into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                    message = incoming.next() => {
+                        match message {
+                            Some(Ok(Message::Close(_))) | None => break,
+                            Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
+                            Some(Ok(_)) => {}
+                            Some(Err(_)) => break,
+                        }
+                    }
+                }
+            }
+            dashboard.cleanup_channel(&channel);
+        })
 }
