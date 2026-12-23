@@ -28,6 +28,8 @@ use crate::platform::{
 };
 use crate::registry::{PlatformEntry, PlatformSource};
 
+type AuthzEnv = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 pub const MAX_POST_LENGTH: usize = 4000;
 const DEFAULT_MAX_MEDIA_BYTES: u64 = 100 * 1024 * 1024;
 const DEDUP_LIMIT: usize = 2000;
@@ -377,7 +379,7 @@ pub struct MattermostPlatform {
     profile: Option<PathBuf>,
     media_policy: Option<MediaPolicy>,
     allow_private_urls: bool,
-    authz_env: Option<Arc<dyn Fn(&str) -> Option<String> + Send + Sync>>,
+    authz_env: Option<AuthzEnv>,
     bot_user_id: Mutex<String>,
     bot_username: Mutex<String>,
     dedup: Mutex<SeenPosts>,
@@ -439,7 +441,7 @@ impl MattermostPlatform {
     }
 
     #[must_use]
-    pub fn with_env(mut self, env: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>) -> Self {
+    pub fn with_env(mut self, env: AuthzEnv) -> Self {
         self.authz_env = Some(env);
         self
     }
@@ -1151,21 +1153,15 @@ impl MattermostPlatform {
 
     fn configured_bot(&self, user_id: &str) -> bool {
         if let Some(value) = self.platform_config.extra.get("bot_users") {
-            match value {
-                Value::Array(items) => {
-                    if items.iter().any(|item| item.as_str() == Some(user_id)) {
-                        return true;
-                    }
-                }
-                Value::String(text) => {
-                    if crate::authz::allow_set(text)
-                        .iter()
-                        .any(|item| item == user_id)
-                    {
-                        return true;
-                    }
-                }
-                _ => {}
+            let listed = match value {
+                Value::Array(items) => items.iter().any(|item| item.as_str() == Some(user_id)),
+                Value::String(text) => crate::authz::allow_set(text)
+                    .iter()
+                    .any(|item| item == user_id),
+                _ => false,
+            };
+            if listed {
+                return true;
             }
         }
         self.env_value("MATTERMOST_BOT_USERS").is_some_and(|text| {

@@ -16,6 +16,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::*;
 
+type Failure = (String, u16, Value, Option<String>);
+
 #[derive(Clone, Debug)]
 struct Call {
     method: String,
@@ -27,7 +29,7 @@ struct Call {
 #[derive(Default)]
 struct FakeTeams {
     calls: Mutex<Vec<Call>>,
-    failures: Mutex<Vec<(String, u16, Value, Option<String>)>>,
+    failures: Mutex<Vec<Failure>>,
     next_activity: AtomicU64,
     token_hits: AtomicU64,
     download_hits: AtomicU64,
@@ -87,14 +89,14 @@ async fn handler(
     });
     if path == "/token" {
         fake.token_hits.fetch_add(1, Ordering::Relaxed);
-        if let Value::String(form) = &parsed {
-            if !form.contains("client_id=appid") || !form.contains("client_secret=secret") {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({"error": "invalid_client"})),
-                )
-                    .into_response();
-            }
+        if let Value::String(form) = &parsed
+            && (!form.contains("client_id=appid") || !form.contains("client_secret=secret"))
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "invalid_client"})),
+            )
+                .into_response();
         }
         return Json(json!({"access_token": "BFTOKEN", "expires_in": 3600})).into_response();
     }
@@ -204,7 +206,7 @@ fn config(base: &str) -> TeamsConfig {
     }
 }
 
-fn allow_all_env() -> Arc<dyn Fn(&str) -> Option<String> + Send + Sync> {
+fn allow_all_env() -> AuthzEnv {
     Arc::new(|name: &str| {
         (name == "TEAMS_ALLOW_ALL_USERS" || name == "GATEWAY_ALLOW_ALL_USERS")
             .then(|| "true".to_owned())
@@ -508,7 +510,7 @@ async fn outbound_chunks_replies_edits_typing_errors_and_service_url_capture() {
     let long = "word ".repeat(200);
     let result = platform.send("conv1", &long, Some("reply1"), None).await;
     assert!(result.success, "{result:?}");
-    assert!(result.continuation_message_ids.len() >= 1);
+    assert!(!result.continuation_message_ids.is_empty());
     let reply_calls = fake.calls_matching("POST", "/activities/reply1");
     assert_eq!(reply_calls.len(), 1);
     assert!(reply_calls[0].authorized);

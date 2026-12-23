@@ -37,6 +37,8 @@ use crate::platform::{
 };
 use crate::registry::{PlatformEntry, PlatformSource};
 
+type AuthzEnv = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 pub const MAX_MESSAGE_LENGTH: usize = 28000;
 pub const DEFAULT_PORT: u16 = 3978;
 pub const WEBHOOK_PATH: &str = "/api/messages";
@@ -697,7 +699,7 @@ struct Inner {
     platform_config: PlatformConfig,
     profile: Option<PathBuf>,
     media_policy: Option<MediaPolicy>,
-    authz_env: Option<Arc<dyn Fn(&str) -> Option<String> + Send + Sync>>,
+    authz_env: Option<AuthzEnv>,
     verifier: Arc<dyn TeamsTokenVerifier>,
     dedup: Mutex<SeenActivities>,
     sent_ids: Mutex<VecDeque<String>>,
@@ -892,7 +894,8 @@ impl Inner {
                 let mime = mime_for_filename(&filename).to_owned();
                 let (bytes, _) = self.fetch_attachment_bytes(download_url).await.ok()?;
                 (bytes, filename, mime)
-            } else if let Some(url) = content_url {
+            } else {
+                let url = content_url?;
                 if content_type.starts_with("image/") {
                     let (bytes, fetched_type) = self.fetch_attachment_bytes(url).await.ok()?;
                     let mime = fetched_type
@@ -938,8 +941,6 @@ impl Inner {
                         .unwrap_or_else(|| mime_for_filename(&filename).to_owned());
                     (bytes, filename, mime)
                 }
-            } else {
-                return None;
             };
         if bytes.is_empty() || bytes.len() as u64 > self.config.max_media_bytes {
             return None;
@@ -1313,7 +1314,7 @@ impl TeamsPlatform {
     }
 
     #[must_use]
-    pub fn with_env(mut self, env: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>) -> Self {
+    pub fn with_env(mut self, env: AuthzEnv) -> Self {
         self.inner_mut().authz_env = Some(env);
         self
     }
@@ -1324,7 +1325,6 @@ impl TeamsPlatform {
         self
     }
 
-    #[must_use]
     pub fn with_service_url(mut self, service_url: &str) -> Result<Self> {
         let validated = validate_service_url(service_url, self.inner.config.allow_private_urls)
             .ok_or_else(|| anyhow::anyhow!("service URL is not allowed"))?;

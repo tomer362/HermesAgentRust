@@ -18,6 +18,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::*;
 
+type Failure = (String, u16, Value, Option<String>);
+
 #[derive(Clone, Debug)]
 struct Call {
     method: String,
@@ -31,7 +33,7 @@ struct Call {
 #[derive(Default)]
 struct FakeMattermost {
     calls: Mutex<Vec<Call>>,
-    failures: Mutex<Vec<(String, u16, Value, Option<String>)>>,
+    failures: Mutex<Vec<Failure>>,
     next_id: AtomicU64,
     ws_events: Mutex<VecDeque<String>>,
     ws_auth: Mutex<Vec<Value>>,
@@ -180,10 +182,10 @@ async fn ws_handler(
 ) -> Response {
     upgrade.on_upgrade(move |socket: WebSocket| async move {
         let mut socket = socket;
-        if let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
-            if let Ok(value) = serde_json::from_str::<Value>(text.as_str()) {
-                fake.ws_auth.lock().unwrap().push(value);
-            }
+        if let Some(Ok(WsMessage::Text(text))) = socket.recv().await
+            && let Ok(value) = serde_json::from_str::<Value>(text.as_str())
+        {
+            fake.ws_auth.lock().unwrap().push(value);
         }
         let events: Vec<String> = {
             let mut queue = fake.ws_events.lock().unwrap();
@@ -218,7 +220,7 @@ fn config(base: &str) -> MattermostConfig {
     }
 }
 
-fn allow_all_env() -> Arc<dyn Fn(&str) -> Option<String> + Send + Sync> {
+fn allow_all_env() -> AuthzEnv {
     Arc::new(|name: &str| {
         (name == "MATTERMOST_ALLOW_ALL_USERS" || name == "GATEWAY_ALLOW_ALL_USERS")
             .then(|| "true".to_owned())
@@ -528,7 +530,7 @@ async fn outbound_posts_chunks_threads_edits_reactions_typing_and_errors() {
     );
     let result = platform.send("chan1", &long, Some("reply1"), None).await;
     assert!(result.success, "{result:?}");
-    assert!(result.continuation_message_ids.len() >= 1);
+    assert!(!result.continuation_message_ids.is_empty());
     let posts = fake.calls_matching("POST", "/posts");
     assert!(posts.len() >= 2);
     for post in &posts {
@@ -647,7 +649,7 @@ async fn outbound_media_policy_upload_and_ssrf_fallback() {
         .await;
     assert!(sent.success, "{sent:?}");
     let upload = fake.calls_matching("POST", "/files").pop().unwrap();
-    assert_eq!(upload.authorized, true);
+    assert!(upload.authorized);
     assert!(upload.content_type.starts_with("multipart/form-data"));
     assert!(String::from_utf8_lossy(&upload.raw).contains("chan1"));
     let with_file = fake.calls_matching("POST", "/posts").pop().unwrap();

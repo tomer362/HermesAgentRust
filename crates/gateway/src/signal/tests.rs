@@ -18,6 +18,8 @@ use tokio_util::sync::CancellationToken;
 use super::*;
 use crate::platform::ChatType as PlatformChatType;
 
+type Failure = (String, u16, Value, Option<String>);
+
 #[derive(Clone, Debug)]
 struct Call {
     method: String,
@@ -28,7 +30,7 @@ struct Call {
 struct FakeSignal {
     calls: Mutex<Vec<Call>>,
     receive: Mutex<VecDeque<Value>>,
-    failures: Mutex<Vec<(String, u16, Value, Option<String>)>>,
+    failures: Mutex<Vec<Failure>>,
     next_timestamp: AtomicI64,
     attachment_hits: AtomicU64,
     send_results: Mutex<VecDeque<Value>>,
@@ -194,7 +196,7 @@ fn config(base: &str) -> SignalConfig {
     }
 }
 
-fn allow_all_env() -> Arc<dyn Fn(&str) -> Option<String> + Send + Sync> {
+fn allow_all_env() -> AuthzEnv {
     Arc::new(|name: &str| {
         (name == "SIGNAL_ALLOW_ALL_USERS" || name == "GATEWAY_ALLOW_ALL_USERS")
             .then(|| "true".to_owned())
@@ -385,7 +387,7 @@ async fn inbound_filters_self_unauthorized_attachments_and_disallowed_groups() {
     let profile = tempfile::tempdir().unwrap();
     let mut settings = config(&base);
     settings.group_allow_from.insert("allowed".to_owned());
-    let denied_env: Arc<dyn Fn(&str) -> Option<String> + Send + Sync> =
+    let denied_env: AuthzEnv =
         Arc::new(|name: &str| (name == "SIGNAL_ALLOWED_USERS").then(|| "+15550000001".to_owned()));
     let platform = SignalPlatform::new(settings)
         .unwrap()

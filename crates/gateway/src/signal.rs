@@ -28,6 +28,8 @@ use crate::platform::{
 };
 use crate::registry::{PlatformEntry, PlatformSource};
 
+type AuthzEnv = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 pub const MAX_MESSAGE_LENGTH: usize = 8000;
 pub const DEFAULT_SIGNAL_HTTP_URL: &str = "http://127.0.0.1:8080";
 const DEFAULT_MAX_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
@@ -433,7 +435,7 @@ fn render_mentions(text: &str, mentions: &[Value]) -> String {
             Some((start, length.max(1), format!("@{identifier}")))
         })
         .collect();
-    ordered.sort_by(|a, b| b.0.cmp(&a.0));
+    ordered.sort_by_key(|item| std::cmp::Reverse(item.0));
     for (start, length, replacement) in ordered {
         if start >= chars.len() {
             continue;
@@ -860,7 +862,7 @@ pub struct SignalPlatform {
     profile: Option<PathBuf>,
     media_policy: Option<MediaPolicy>,
     allow_private_urls: bool,
-    authz_env: Option<Arc<dyn Fn(&str) -> Option<String> + Send + Sync>>,
+    authz_env: Option<AuthzEnv>,
     seen: Mutex<SeenKeys>,
     sent_timestamps: Mutex<VecDeque<(i64, Instant)>>,
     sent_message_timestamps: Mutex<VecDeque<String>>,
@@ -931,7 +933,7 @@ impl SignalPlatform {
     }
 
     #[must_use]
-    pub fn with_env(mut self, env: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>) -> Self {
+    pub fn with_env(mut self, env: AuthzEnv) -> Self {
         self.authz_env = Some(env);
         self
     }
@@ -1495,21 +1497,15 @@ impl SignalPlatform {
 
     fn bot_sender(&self, sender: &str) -> bool {
         if let Some(value) = self.platform_config.extra.get("bot_users") {
-            match value {
-                Value::Array(items) => {
-                    if items.iter().any(|item| item.as_str() == Some(sender)) {
-                        return true;
-                    }
-                }
-                Value::String(text) => {
-                    if crate::authz::allow_set(text)
-                        .iter()
-                        .any(|item| item == sender)
-                    {
-                        return true;
-                    }
-                }
-                _ => {}
+            let listed = match value {
+                Value::Array(items) => items.iter().any(|item| item.as_str() == Some(sender)),
+                Value::String(text) => crate::authz::allow_set(text)
+                    .iter()
+                    .any(|item| item == sender),
+                _ => false,
+            };
+            if listed {
+                return true;
             }
         }
         self.env_value("SIGNAL_BOT_USERS").is_some_and(|text| {
