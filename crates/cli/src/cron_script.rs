@@ -189,10 +189,12 @@ fn script_working_dir(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let text = parent.to_string_lossy();
-        return PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text));
+        PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text))
     }
     #[cfg(not(windows))]
-    parent.to_path_buf()
+    {
+        parent.to_path_buf()
+    }
 }
 
 fn script_command(path: &Path, interpreter: Option<&str>) -> std::result::Result<Command, String> {
