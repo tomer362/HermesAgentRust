@@ -197,7 +197,102 @@ fn script_working_dir(path: &Path) -> PathBuf {
     }
 }
 
-fn script_command(path: &Path, interpreter: Option<&str>) -> std::result::Result<Command, String> {
+fn python_name_ok(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    name == "python"
+        || name == "python3"
+        || (name.starts_with("python3.") && name[8..].chars().all(|c| c.is_ascii_digit()))
+        || name == "python.exe"
+        || name == "python3.exe"
+}
+
+/// Bounded managed-Python selection: explicit job interpreter wins; then operator env
+/// (`HERMES_MANAGED_PYTHON` / `HERMES_PYTHON`); then profile-local virtualenv candidates. Only a
+/// regular file whose name looks like CPython is accepted, so a stray file cannot become the
+/// script runner. Falls back to PATH `python3` on Unix / `python` on Windows.
+fn python_executable(
+    root: &Path,
+    interpreter: Option<&str>,
+) -> std::result::Result<String, String> {
+    if let Some(interpreter) = interpreter.filter(|value| !value.trim().is_empty()) {
+        return validate_python_interpreter(interpreter);
+    }
+    let env = hermes_config::credentials::ProfileEnv::load(root);
+    for name in ["HERMES_MANAGED_PYTHON", "HERMES_PYTHON"] {
+        let Some(raw) = env
+            .resolve(name, |key| std::env::var(key).ok())
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        if let Ok(validated) = validate_python_interpreter(&raw) {
+            return Ok(validated);
+        }
+    }
+    let candidates = if cfg!(windows) {
+        vec![
+            root.join("venv").join("Scripts").join("python.exe"),
+            root.join(".venv").join("Scripts").join("python.exe"),
+            root.join("python").join("python.exe"),
+        ]
+    } else {
+        vec![
+            root.join("venv").join("bin").join("python"),
+            root.join(".venv").join("bin").join("python"),
+            root.join("python").join("bin").join("python3"),
+        ]
+    };
+    for candidate in candidates {
+        if candidate.is_file()
+            && python_name_ok(&candidate)
+            && let Ok(validated) = validate_python_interpreter(&candidate.to_string_lossy())
+        {
+            return Ok(validated);
+        }
+    }
+    Ok(if cfg!(windows) { "python" } else { "python3" }.to_owned())
+}
+
+/// `terminal.env_passthrough`: operator-listed names forwarded even when the default child-env
+/// scrub would drop them. Hermes provider credentials stay refused (fail closed) as upstream's
+/// `_is_hermes_provider_credential`.
+fn passthrough_names(root: &Path) -> Vec<String> {
+    let Ok(source) = hermes_config::profile_config::read_config(root) else {
+        return Vec::new();
+    };
+    let Ok(document) = hermes_config::document::parse_document(&source) else {
+        return Vec::new();
+    };
+    document
+        .get("terminal")
+        .and_then(|terminal| terminal.get("env_passthrough"))
+        .and_then(|value| value.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str())
+                .map(str::trim)
+                .filter(|name| {
+                    !name.is_empty()
+                        && !name.starts_with("HERMES_")
+                        && !BLOCKED_ENV.contains(&name.to_ascii_uppercase().as_str())
+                })
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn script_command(
+    root: &Path,
+    path: &Path,
+    interpreter: Option<&str>,
+) -> std::result::Result<Command, String> {
     let ext = path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -221,13 +316,8 @@ fn script_command(path: &Path, interpreter: Option<&str>) -> std::result::Result
         };
         command.arg(script_arg);
         command
-    } else if let Some(interpreter) = interpreter.filter(|value| !value.trim().is_empty()) {
-        let python = validate_python_interpreter(interpreter)?;
-        let mut command = Command::new(python);
-        command.arg(path);
-        command
     } else {
-        let python = if cfg!(windows) { "python" } else { "python3" };
+        let python = python_executable(root, interpreter)?;
         let mut command = Command::new(python);
         command.arg(path);
         command
@@ -244,6 +334,18 @@ fn script_command(path: &Path, interpreter: Option<&str>) -> std::result::Result
     for (key, value) in std::env::vars() {
         if !blocked_env(&key) {
             command.env(key, value);
+        }
+    }
+    // Bridge the owning profile home and apply its explicit `terminal.env_passthrough` overlay
+    // from the profile dotenv scope (values are resolved per profile, never another profile's).
+    command.env("HERMES_HOME", root);
+    let profile_env = hermes_config::credentials::ProfileEnv::load(root);
+    for name in passthrough_names(root) {
+        if let Some(value) = profile_env
+            .resolve(&name, |key| std::env::var(key).ok())
+            .or_else(|| std::env::var(&name).ok())
+        {
+            command.env(name, value);
         }
     }
     Ok(command)
@@ -304,7 +406,7 @@ pub async fn run_script(
         Ok(path) => path,
         Err(error) => return (false, error),
     };
-    let mut command = match script_command(&path, interpreter) {
+    let mut command = match script_command(root, &path, interpreter) {
         Ok(command) => command,
         Err(error) => return (false, error),
     };
@@ -484,6 +586,76 @@ mod tests {
         assert!(!ok);
         assert!(output.contains("code 3"), "{output}");
         assert!(output.contains("stderr"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn profile_env_passthrough_forwards_lists_and_refuses_provider_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::write(
+            root.join("config.yaml"),
+            "terminal:\n  env_passthrough: [CRON_TEST_PASSTHROUGH, OPENAI_API_KEY]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".env"),
+            "CRON_TEST_PASSTHROUGH=allowed-value\nOPENAI_API_KEY=sk-secret\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("scripts/env.sh"),
+            "echo \"${CRON_TEST_PASSTHROUGH:-}:${OPENAI_API_KEY:-}:${HERMES_HOME:-}\"\n",
+        )
+        .unwrap();
+        let (ok, output) = run_script(
+            root,
+            "env.sh",
+            None,
+            None,
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(ok, "{output}");
+        let expected_home = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let prefix = format!("allowed-value::");
+        assert!(
+            output.starts_with(&prefix)
+                && (output.contains(&expected_home.display().to_string())
+                    || output.contains(&root.display().to_string())),
+            "{output}"
+        );
+        assert!(!output.contains("sk-secret"), "{output}");
+    }
+
+    #[test]
+    fn managed_python_selection_prefers_profile_candidate_then_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(
+            python_executable(root, None).unwrap(),
+            if cfg!(windows) { "python" } else { "python3" }
+        );
+        let candidate = if cfg!(windows) {
+            root.join("venv").join("Scripts").join("python.exe")
+        } else {
+            root.join("venv").join("bin").join("python")
+        };
+        std::fs::create_dir_all(candidate.parent().unwrap()).unwrap();
+        std::fs::write(&candidate, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&candidate).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&candidate, permissions).unwrap();
+        }
+        assert_eq!(
+            python_executable(root, None).unwrap(),
+            candidate.display().to_string()
+        );
+        assert!(python_executable(root, Some("python3")).is_err());
     }
 
     #[tokio::test]

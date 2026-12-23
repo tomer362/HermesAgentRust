@@ -16,7 +16,7 @@ pub enum ReasoningConfig {
 const VALID_EFFORTS: [&str; 7] = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 
 /// `compression.*` settings of the pinned `DEFAULT_CONFIG`; `None` keeps the upstream default.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct CompressionConfig {
     pub enabled: Option<bool>,
     pub threshold: Option<f64>,
@@ -101,7 +101,7 @@ pub enum CacheTtl {
 /// `None`, matching upstream's rule that a matching but invalid override suppresses profile data.
 pub type CacheTtlCeilings = BTreeMap<String, Option<CacheTtl>>;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ModelConfig {
     /// `prompt_caching.cache_ttl`.
     pub cache_ttl: CacheTtl,
@@ -116,6 +116,10 @@ pub struct ModelConfig {
     pub cron_catch_up_missed: Option<bool>,
     /// `cron.retry_unreachable`; `None` keeps upstream's default of `true`.
     pub cron_retry_unreachable: Option<bool>,
+    /// `cron.model`: cron-wide default model for unpinned jobs.
+    pub cron_model: Option<String>,
+    /// `cron.model_provider`: cron-wide default provider for unpinned jobs.
+    pub cron_model_provider: Option<String>,
     /// Selected-profile turn budget, where `usize::MAX` represents unlimited.
     pub max_turns: Option<usize>,
     /// `None` keeps the transport default (enabled, medium).
@@ -423,6 +427,12 @@ impl ModelConfig {
                     Scalar::Boolean(value) => Some(value),
                     _ => None,
                 }),
+            cron_model: field(&root, "cron")
+                .and_then(|section| field(section, "model"))
+                .and_then(text),
+            cron_model_provider: field(&root, "cron")
+                .and_then(|section| field(section, "model_provider"))
+                .and_then(text),
             max_turns,
             reasoning,
             reasoning_overrides,

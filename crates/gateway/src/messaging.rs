@@ -7,6 +7,7 @@
 //! closed with a structured error rather than falling back to another chat.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
@@ -16,6 +17,7 @@ use hermes_tools::messaging::{
 use serde_json::Value;
 
 use crate::chunking::chunk_markdown_message_with;
+use crate::delivery::{DeliveryResult, DeliveryTarget, OUTBOUND_DISABLED};
 use crate::platform::{MediaAttachment, MessageType, Platform, PlatformId};
 
 type ReactionKey = (String, String, String);
@@ -62,6 +64,114 @@ impl GatewayMessenger {
             .get(&id)
             .cloned()
             .ok_or_else(|| format!("platform {name:?} is not connected to this gateway"))
+    }
+
+    /// Send one cron delivery target (text plus optional media attachments) through the
+    /// connected platform adapters. This is the live bridge used by the standalone daemon and
+    /// the delivery queue drain: it reuses the same chunking, thread metadata and media
+    /// capability checks as the agent messaging tools, and fails closed on unknown platforms,
+    /// missing chat ids, unusable targets and media rejections.
+    pub async fn send_delivery(
+        &self,
+        target: &DeliveryTarget,
+        content: &str,
+        media: &[PathBuf],
+    ) -> DeliveryResult {
+        let target_string = target.to_target_string();
+        let fail = |error: String| DeliveryResult {
+            target: target_string.clone(),
+            success: false,
+            message_id: None,
+            error: Some(error),
+        };
+        if let Some(raw) = &target.unknown_platform {
+            return fail(format!("unknown_platform: {raw}"));
+        }
+        let platform_name = target.platform.as_str().to_ascii_lowercase();
+        if platform_name == "local" {
+            return fail(OUTBOUND_DISABLED.to_owned());
+        }
+        if platform_name == "bot-chat" {
+            return fail(
+                "unsupported_target: bot-chat delivery is machine-local and not wired in this port"
+                    .to_owned(),
+            );
+        }
+        let Some(chat_id) = target
+            .chat_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return fail(format!(
+                "unsupported_target: no home channel configured for platform {platform_name:?}"
+            ));
+        };
+        if content.trim().is_empty() && media.is_empty() {
+            return fail("delivery content is empty".to_owned());
+        }
+        let platform = match self.platform(&platform_name) {
+            Ok(platform) => platform,
+            Err(error) => return fail(error),
+        };
+        let capabilities = platform.capabilities();
+        let mut message_id = None;
+        let mut errors = Vec::new();
+        if !content.trim().is_empty() {
+            let chunks = match capabilities.max_message_length {
+                Some(limit) => chunk_markdown_message_with(content, limit, |part| {
+                    capabilities.length_unit.measure(part)
+                }),
+                None => vec![content.to_owned()],
+            };
+            let metadata = target
+                .thread_id
+                .as_ref()
+                .map(|thread| serde_json::json!({"thread_id": thread, "notify": true}));
+            for chunk in &chunks {
+                let result = platform.send(chat_id, chunk, None, metadata.as_ref()).await;
+                if !result.success {
+                    errors.push(format!(
+                        "{} rejected the message: {}",
+                        platform.id(),
+                        result.error.as_deref().unwrap_or("unknown error")
+                    ));
+                    break;
+                }
+                if let Some(id) = result.message_id {
+                    message_id = Some(id);
+                }
+            }
+        }
+        for path in media {
+            match self
+                .upload_artifact(
+                    &platform_name,
+                    chat_id,
+                    target.thread_id.as_deref(),
+                    path,
+                    None,
+                )
+                .await
+            {
+                Ok(delivery) => {
+                    if let Some(id) = delivery.message_id {
+                        message_id = Some(id);
+                    }
+                }
+                Err(error) => errors.push(error),
+            }
+        }
+        if errors.is_empty() {
+            DeliveryResult {
+                target: target_string,
+                success: true,
+                message_id,
+                error: None,
+            }
+        } else {
+            fail(errors.join("; "))
+        }
     }
 }
 
@@ -387,6 +497,7 @@ mod tests {
         fn capabilities(&self) -> PlatformCapabilities {
             PlatformCapabilities {
                 supports_reactions: self.supports_reactions,
+                supports_media: true,
                 max_message_length: Some(2_000),
                 ..PlatformCapabilities::default()
             }
@@ -413,6 +524,14 @@ mod tests {
                 metadata.cloned(),
             ));
             SendResult::ok(Some("m-1".to_owned()))
+        }
+        async fn send_media(
+            &self,
+            _chat_id: &str,
+            _media: &MediaAttachment,
+            _caption: Option<&str>,
+        ) -> SendResult {
+            SendResult::ok(Some("m-media".to_owned()))
         }
         async fn react(&self, chat_id: &str, message_id: &str, emoji: &str) -> SendResult {
             if self.fail {
@@ -441,6 +560,44 @@ mod tests {
             ));
             SendResult::ok(Some(message_id.to_owned()))
         }
+    }
+
+    #[tokio::test]
+    async fn delivery_bridge_sends_text_media_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("report.txt");
+        std::fs::write(&file, "hello").unwrap();
+        let messenger = GatewayMessenger::new();
+        let fake = Arc::new(FakePlatform::new("telegram", true));
+        messenger.register(fake.clone());
+        let target = DeliveryTarget::parse("telegram:42:7", None, |name| name == "telegram");
+        let result = messenger
+            .send_delivery(&target, "report", std::slice::from_ref(&file))
+            .await;
+        assert!(result.success, "{result:?}");
+        assert_eq!(result.message_id.as_deref(), Some("m-media"));
+        let sent = fake.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "42");
+        assert_eq!(
+            sent[0].2,
+            Some(serde_json::json!({"thread_id": "7", "notify": true}))
+        );
+
+        let unknown = DeliveryTarget::parse("nope:1", None, |_| false);
+        let failed = messenger.send_delivery(&unknown, "x", &[]).await;
+        assert!(!failed.success);
+        assert!(
+            failed
+                .error
+                .as_deref()
+                .unwrap()
+                .starts_with("unknown_platform:")
+        );
+        let missing = DeliveryTarget::parse("discord:1", None, |_| true);
+        let failed = messenger.send_delivery(&missing, "x", &[]).await;
+        assert!(!failed.success);
+        assert!(failed.error.unwrap().contains("not connected"));
     }
 
     #[tokio::test]

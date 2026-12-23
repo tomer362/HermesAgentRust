@@ -5,6 +5,8 @@
 //! policy (markers, flood waits, reconnect-only rows, dead-target filtering and backoff tiers).
 
 use std::collections::{BTreeMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 
 use hermes_config::gateway_pid;
 use hermes_runtime::AdapterError;
@@ -618,6 +620,46 @@ impl DeliveryRouter {
         self.deliver_with(targets, refused, now())
     }
 
+    /// Record the durable obligation and move it to `attempting` before a cron target send.
+    /// Returns the stable `cron:<execution_id>:<index>` obligation id.
+    pub fn begin_cron_attempt(
+        &self,
+        request: &CronDeliveryRequest<'_>,
+        index: usize,
+        target: &DeliveryTarget,
+        now: f64,
+    ) -> String {
+        let obligation_id = cron_obligation_id(request.execution_id, index);
+        let target_string = target.to_target_string();
+        if let Some(ledger) = &self.ledger {
+            let _ = ledger.record_obligation(
+                &NewObligation {
+                    obligation_id: &obligation_id,
+                    target: &target_string,
+                    job_id: Some(request.job_id),
+                    session_key: request.session_key,
+                    platform: target.platform.as_str(),
+                    chat_id: target.chat_id.as_deref().unwrap_or(""),
+                    thread_id: target.thread_id.as_deref(),
+                    content: request.content,
+                    adapter_profile: request.adapter_profile,
+                    owner: owner_stamp(),
+                },
+                now,
+            );
+            let _ = ledger.mark_attempting(&obligation_id, now);
+        }
+        obligation_id
+    }
+
+    /// Record the outcome of one cron target attempt in the ledger (success, retry backoff or
+    /// dead-target abandonment).
+    pub fn finish_cron_attempt(&self, obligation_id: &str, result: &DeliveryResult, now: f64) {
+        if let Some(ledger) = &self.ledger {
+            record_cron_ledger_outcome(ledger, obligation_id, result, now);
+        }
+    }
+
     /// Deliver one cron job's content through `send`, recording a full ledger obligation per
     /// target (job id, execution-derived stable id, platform/chat/thread and content). Failures
     /// carry the same retry/backoff or dead-target disposition as `retry_not_before`.
@@ -632,36 +674,43 @@ impl DeliveryRouter {
             .iter()
             .enumerate()
             .map(|(index, target)| {
-                let obligation_id = cron_obligation_id(request.execution_id, index);
-                let target_string = target.to_target_string();
-                if let Some(ledger) = &self.ledger {
-                    let _ = ledger.record_obligation(
-                        &NewObligation {
-                            obligation_id: &obligation_id,
-                            target: &target_string,
-                            job_id: Some(request.job_id),
-                            session_key: request.session_key,
-                            platform: target.platform.as_str(),
-                            chat_id: target.chat_id.as_deref().unwrap_or(""),
-                            thread_id: target.thread_id.as_deref(),
-                            content: request.content,
-                            adapter_profile: request.adapter_profile,
-                            owner: owner_stamp(),
-                        },
-                        now,
-                    );
-                    let _ = ledger.mark_attempting(&obligation_id, now);
-                }
+                let obligation_id = self.begin_cron_attempt(request, index, target, now);
                 let result = send(target, request.content);
-                if let Some(ledger) = &self.ledger {
-                    record_cron_ledger_outcome(ledger, &obligation_id, &result, now);
-                }
+                self.finish_cron_attempt(&obligation_id, &result, now);
                 CronDeliveryResult {
                     obligation_id,
                     result,
                 }
             })
             .collect()
+    }
+
+    /// Async counterpart of [`Self::deliver_cron`] for live gateway/platform adapters. The send
+    /// closure receives owned target/content so it can be awaited directly on the caller's
+    /// runtime.
+    pub async fn deliver_cron_async<F>(
+        &self,
+        request: &CronDeliveryRequest<'_>,
+        mut send: F,
+        now: f64,
+    ) -> Vec<CronDeliveryResult>
+    where
+        F: FnMut(
+            DeliveryTarget,
+            String,
+        ) -> Pin<Box<dyn Future<Output = DeliveryResult> + Send + 'static>>,
+    {
+        let mut results = Vec::with_capacity(request.targets.len());
+        for (index, target) in request.targets.iter().enumerate() {
+            let obligation_id = self.begin_cron_attempt(request, index, target, now);
+            let result = send(target.clone(), request.content.to_owned()).await;
+            self.finish_cron_attempt(&obligation_id, &result, now);
+            results.push(CronDeliveryResult {
+                obligation_id,
+                result,
+            });
+        }
+        results
     }
 
     /// Retry due cron ledger obligations (failed rows whose backoff elapsed). Non-cron ledger
@@ -690,6 +739,41 @@ impl DeliveryRouter {
                 }
             })
             .collect()
+    }
+
+    /// Async counterpart of [`Self::retry_cron_due`] for live gateway/platform adapters.
+    pub async fn retry_cron_due_async<F>(
+        &self,
+        limit: u32,
+        mut send: F,
+        now: f64,
+    ) -> Vec<CronDeliveryResult>
+    where
+        F: FnMut(
+            DeliveryTarget,
+            String,
+        ) -> Pin<Box<dyn Future<Output = DeliveryResult> + Send + 'static>>,
+    {
+        let Some(ledger) = &self.ledger else {
+            return Vec::new();
+        };
+        let due = ledger.due(now, limit).unwrap_or_default();
+        let mut results = Vec::new();
+        for record in due
+            .into_iter()
+            .filter(|record| record.id.starts_with("cron:"))
+        {
+            let target = target_from_record(&record);
+            let content = record.content.clone().unwrap_or_default();
+            let _ = ledger.mark_attempting(&record.id, now);
+            let result = send(target, content).await;
+            record_cron_ledger_outcome(ledger, &record.id, &result, now);
+            results.push(CronDeliveryResult {
+                obligation_id: record.id,
+                result,
+            });
+        }
+        results
     }
 
     /// Deliver through `send`, recording the obligation, attempt and outcome transitions.
@@ -778,7 +862,9 @@ fn record_cron_ledger_outcome(
         return;
     }
     let error = result.error.as_deref().unwrap_or("delivery failed");
-    if error.trim_start().starts_with("unknown_platform:") {
+    if error.trim_start().starts_with("unknown_platform:")
+        || error.trim_start().starts_with("unsupported_target:")
+    {
         let _ = ledger.mark_failed(obligation_id, error, None, now);
         let _ = ledger.mark_abandoned(obligation_id, now);
         return;

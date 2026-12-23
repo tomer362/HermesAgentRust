@@ -10,6 +10,7 @@
 //! iteration count, and a profile daemon lock. Gaps relative to the pinned Python scheduler are
 //! documented in `PORT_SPEC/parity.md` and in `docs/cron-scheduler.md`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,21 +27,28 @@ use hermes_config::model::ModelConfig;
 use hermes_gateway::delivery::{
     CronDeliveryRequest, DeliveryResult, DeliveryRouter, DeliveryTarget, refused_send,
 };
+use hermes_gateway::messaging::GatewayMessenger;
 use hermes_gateway::platform::{PlatformId, SessionSource};
+use hermes_gateway::settings::{GatewaySettings, HomeChannel};
 use hermes_runtime::cron_expression::CronExpression;
 use hermes_runtime::cron_planning::{
     CronDueInput, DueInput, DuePlan, MissingNextRunPlan, MissingNextRunSchedule, Schedule,
     cron_grace_seconds, dispatch_lateness, interval_grace_seconds, plan_cron_due, plan_due,
     recover_missing_next_run,
 };
-use hermes_sqlite::{CronExecutions, CronOutcome, SqliteCronClaims, SqliteDeliveryLedger};
+use hermes_sqlite::{
+    CronExecutions, CronOutcome, DeliveryQueue, DeliveryQueueStatus, QueuedDelivery,
+    SqliteCronClaims, SqliteDeliveryLedger, file_cron_inbox,
+};
 use hermes_tools::mcp::McpSelection;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::cron_incidents_cmd;
-use crate::cron_run::{self, Cancelled};
+use crate::cron_monitor;
+use crate::cron_output;
+use crate::cron_run::{self, Cancelled, ModelPins};
 use crate::cron_script;
 use crate::{ChatModel, Tools, Toolset, cron_list, profiles};
 
@@ -49,9 +57,12 @@ pub const DEFAULT_SCRIPT_TIMEOUT_SECONDS: u64 = 120;
 pub const DEFAULT_MAX_JOBS_PER_TICK: usize = 30;
 
 type SenderFn = Arc<dyn Fn(&DeliveryTarget, &str) -> DeliveryResult + Send + Sync>;
+type MediaSenderFn = Arc<dyn Fn(&DeliveryTarget, &Path) -> DeliveryResult + Send + Sync>;
 
 /// Runtime scheduler configuration. The default sender refuses outbound targets and records the
-/// refusal in the delivery ledger, matching the port's delivery contract.
+/// refusal in the delivery ledger, matching the port's delivery contract. Supplying a configured
+/// [`GatewayMessenger`] installs the live platform bridge; the CLI daemon discovers configured
+/// profile platforms automatically.
 #[derive(Clone)]
 pub struct SchedulerConfig {
     pub root: PathBuf,
@@ -60,6 +71,8 @@ pub struct SchedulerConfig {
     pub script_timeout: Duration,
     pub max_jobs_per_tick: usize,
     pub sender: SenderFn,
+    pub media_sender: Option<MediaSenderFn>,
+    pub messenger: Option<Arc<GatewayMessenger>>,
 }
 
 impl SchedulerConfig {
@@ -71,6 +84,8 @@ impl SchedulerConfig {
             script_timeout: Duration::from_secs(DEFAULT_SCRIPT_TIMEOUT_SECONDS),
             max_jobs_per_tick: DEFAULT_MAX_JOBS_PER_TICK,
             sender: Arc::new(refused_send),
+            media_sender: None,
+            messenger: None,
         }
     }
 
@@ -100,6 +115,22 @@ impl SchedulerConfig {
         sender: impl Fn(&DeliveryTarget, &str) -> DeliveryResult + Send + Sync + 'static,
     ) -> Self {
         self.sender = Arc::new(sender);
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn with_media_sender(
+        mut self,
+        sender: impl Fn(&DeliveryTarget, &Path) -> DeliveryResult + Send + Sync + 'static,
+    ) -> Self {
+        self.media_sender = Some(Arc::new(sender));
+        self
+    }
+
+    /// Install the live platform bridge. The daemon uses the configured platform adapters from
+    /// the profile's config instead of the refusal sender.
+    pub fn with_messenger(mut self, messenger: Arc<GatewayMessenger>) -> Self {
+        self.messenger = Some(messenger);
         self
     }
 }
@@ -163,6 +194,10 @@ struct Spec {
     deliver: String,
     failure_deliver: Option<String>,
     origin: Option<SessionSource>,
+    model: Option<String>,
+    provider: Option<String>,
+    base_url: Option<String>,
+    reasoning_effort: Option<String>,
 }
 
 struct Ctx {
@@ -175,6 +210,9 @@ struct Ctx {
     claims: SqliteCronClaims,
     executions: CronExecutions,
     router: DeliveryRouter,
+    ledger: SqliteDeliveryLedger,
+    queue: DeliveryQueue,
+    delivery_env: DeliveryEnv,
 }
 
 impl Ctx {
@@ -240,16 +278,6 @@ fn parse_instant(value: &Value, field: &str) -> Result<DateTime<Utc>> {
     .with_timezone(&Utc))
 }
 
-fn is_blank(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) => true,
-        Some(Value::String(text)) => text.trim().is_empty(),
-        Some(Value::Array(items)) => items.is_empty(),
-        Some(Value::Bool(flag)) => !flag,
-        Some(_) => false,
-    }
-}
-
 fn verify_fields(object: &Map<String, Value>) -> Result<()> {
     const EXTRA_FIELDS: &[&str] = &[
         "quota_hold_until",
@@ -268,20 +296,6 @@ fn verify_fields(object: &Map<String, Value>) -> Result<()> {
             "unsupported job field: {key}"
         );
     }
-    for (key, what) in [
-        ("monitor_script", "has a monitor script"),
-        ("monitor_url", "has a monitor URL"),
-        ("context_from", "uses context_from continuity"),
-        ("model", "pins a model"),
-        ("provider", "pins a provider"),
-        ("base_url", "pins a base URL"),
-        ("reasoning_effort", "pins a reasoning effort"),
-    ] {
-        ensure!(
-            is_blank(object.get(key)),
-            "job {what}, which the scheduler daemon does not support; clear it before enabling the daemon"
-        );
-    }
     Ok(())
 }
 
@@ -289,7 +303,7 @@ fn parse_origin(value: Option<&Value>) -> Option<SessionSource> {
     let object = value?.as_object()?;
     let platform = object.get("platform")?.as_str()?.trim();
     let chat_id = object.get("chat_id")?.as_str()?.trim();
-    if platform.is_empty() || chat_id.is_empty() {
+    if platform.is_empty() || chat_id.is_empty() || platform.eq_ignore_ascii_case("api_server") {
         return None;
     }
     let mut source = SessionSource::new(PlatformId::new(platform), chat_id);
@@ -455,6 +469,53 @@ fn spec(ctx: &Ctx, object: &Map<String, Value>) -> Result<Spec> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned);
+    let monitor_script = object
+        .get("monitor_script")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let monitor_url = object
+        .get("monitor_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    ensure!(
+        !(monitor_script.is_some() && monitor_url.is_some()),
+        "monitor_script and monitor_url are mutually exclusive — a job can only have one monitor source."
+    );
+    ensure!(
+        !(no_agent && (monitor_script.is_some() || monitor_url.is_some())),
+        "monitor_script/monitor_url cannot be combined with no_agent=True — the whole point of a monitor job is to suppress or wake the AGENT based on source changes. Use a plain no_agent script job instead."
+    );
+    let text_pin = |key: &str| {
+        object
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let model = text_pin("model");
+    let provider = text_pin("provider");
+    let base_url = text_pin("base_url");
+    let reasoning_effort = text_pin("reasoning_effort");
+    if let Some(url) = &base_url {
+        if let Some(error) = hermes_tools::cronjob_manage::validate_cron_base_url(
+            &ctx.root,
+            provider.as_deref(),
+            Some(url),
+        ) {
+            bail!("{error}");
+        }
+    }
+    // Validate context_from shape now; injection filters unsafe ids at read time.
+    match object.get("context_from") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(_)) | Some(Value::Array(_)) => {}
+        _ => bail!("context_from must be a job id string or list of job ids"),
+    }
     Ok(Spec {
         prompt,
         kind,
@@ -471,6 +532,10 @@ fn spec(ctx: &Ctx, object: &Map<String, Value>) -> Result<Spec> {
         deliver,
         failure_deliver,
         origin: parse_origin(object.get("origin")),
+        model,
+        provider,
+        base_url,
+        reasoning_effort,
     })
 }
 
@@ -600,15 +665,148 @@ fn platform_known(name: &str) -> bool {
     )
 }
 
+const HOME_PLATFORMS: &[&str] = &[
+    "matrix",
+    "telegram",
+    "discord",
+    "slack",
+    "signal",
+    "mattermost",
+    "sms",
+    "email",
+    "teams",
+    "whatsapp_cloud",
+];
+
+/// Home channels resolved from the owning profile's `.env`/process env and `config.yaml`
+/// `platforms.<name>.home_channel`. Built once per scheduler pass so `deliver=all`,
+/// `deliver=origin` fallback and bare-platform targets use the same addresses.
+#[derive(Clone, Debug, Default)]
+struct DeliveryEnv {
+    homes: BTreeMap<String, HomeChannel>,
+    order: Vec<String>,
+}
+
+impl DeliveryEnv {
+    fn home(&self, platform: &str) -> Option<&HomeChannel> {
+        self.homes.get(&platform.to_ascii_lowercase())
+    }
+}
+
+fn home_env_var(platform: &str) -> String {
+    let mut name = String::new();
+    for ch in platform.chars() {
+        if ch.is_ascii_alphanumeric() {
+            name.push(ch.to_ascii_uppercase());
+        } else {
+            name.push('_');
+        }
+    }
+    name.push_str("_HOME_CHANNEL");
+    name
+}
+
+fn build_delivery_env(root: &Path, config_source: &str) -> DeliveryEnv {
+    let profile_env = hermes_config::credentials::ProfileEnv::load(root);
+    let lookup = |name: &str| profile_env.resolve(name, |key| std::env::var(key).ok());
+    build_delivery_env_with(config_source, &lookup)
+}
+
+fn build_delivery_env_with(
+    config_source: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> DeliveryEnv {
+    let settings = hermes_config::document::parse_document(config_source)
+        .ok()
+        .map(|document| GatewaySettings::from_config(&document, lookup));
+    let mut homes = BTreeMap::new();
+    for platform in HOME_PLATFORMS {
+        let env_var = home_env_var(platform);
+        let env_chat = lookup(&env_var)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        let config_home = settings
+            .as_ref()
+            .and_then(|settings| settings.home_channel(platform));
+        let chat_id = env_chat
+            .clone()
+            .or_else(|| config_home.as_ref().map(|home| home.chat_id.clone()));
+        let Some(chat_id) = chat_id else {
+            continue;
+        };
+        let mut thread_id = if *platform == "telegram" {
+            lookup("TELEGRAM_CRON_THREAD_ID")
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        } else {
+            None
+        };
+        if thread_id.is_none() {
+            thread_id = lookup(&format!("{env_var}_THREAD_ID"))
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty());
+        }
+        if thread_id.is_none() && env_chat.is_none() {
+            thread_id = config_home.and_then(|home| home.thread_id);
+        }
+        homes.insert((*platform).to_owned(), HomeChannel { chat_id, thread_id });
+    }
+    let mut order: Vec<String> = HOME_PLATFORMS
+        .iter()
+        .filter(|platform| homes.contains_key(**platform))
+        .map(|platform| (*platform).to_owned())
+        .collect();
+    for platform in homes.keys() {
+        if !order.contains(platform) {
+            order.push(platform.clone());
+        }
+    }
+    DeliveryEnv { homes, order }
+}
+
+fn home_target(platform: &str, home: &HomeChannel) -> DeliveryTarget {
+    DeliveryTarget {
+        platform: PlatformId::new(platform),
+        chat_id: Some(home.chat_id.clone()),
+        thread_id: home.thread_id.clone(),
+        is_origin: false,
+        is_explicit: false,
+        unknown_platform: None,
+    }
+}
+
 enum DeliveryMode {
     Suppressed,
     NotConfigured,
     Targets(Vec<DeliveryTarget>),
 }
 
+#[cfg(test)]
 fn resolve_delivery(raw: &str, origin: &Option<SessionSource>) -> DeliveryMode {
-    let mut targets = Vec::new();
-    let mut unresolved_origin = false;
+    resolve_delivery_with(raw, origin, &DeliveryEnv::default())
+}
+
+fn resolve_delivery_with(
+    raw: &str,
+    origin: &Option<SessionSource>,
+    env: &DeliveryEnv,
+) -> DeliveryMode {
+    let origin = origin
+        .as_ref()
+        .filter(|source| !source.platform.as_str().eq_ignore_ascii_case("api_server"));
+    let mut targets: Vec<DeliveryTarget> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut unresolved = false;
+    let mut push = |target: DeliveryTarget| {
+        let key = (
+            target.platform.as_str().to_ascii_lowercase(),
+            target.chat_id.clone(),
+            target.thread_id.clone(),
+        );
+        if seen.insert(key) {
+            targets.push(target);
+        }
+    };
     for part in raw
         .split(',')
         .map(str::trim)
@@ -618,22 +816,87 @@ fn resolve_delivery(raw: &str, origin: &Option<SessionSource>) -> DeliveryMode {
         if lower == "local" {
             continue;
         }
+        if lower == "inbox" {
+            push(DeliveryTarget {
+                platform: PlatformId::new("inbox"),
+                chat_id: Some("inbox".to_owned()),
+                thread_id: None,
+                is_origin: false,
+                is_explicit: false,
+                unknown_platform: None,
+            });
+            continue;
+        }
+        if lower == "bot-chat" || lower.starts_with("bot-chat:") {
+            let profile = part
+                .split_once(':')
+                .map(|(_, name)| name.trim())
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned);
+            push(DeliveryTarget {
+                platform: PlatformId::new("bot-chat"),
+                chat_id: profile,
+                thread_id: None,
+                is_origin: false,
+                is_explicit: true,
+                unknown_platform: None,
+            });
+            continue;
+        }
+        if lower == "all" {
+            let mut added = false;
+            for platform in &env.order {
+                if let Some(home) = env.home(platform) {
+                    push(home_target(platform, home));
+                    added = true;
+                }
+            }
+            if !added {
+                unresolved = true;
+            }
+            continue;
+        }
         if lower == "origin" {
             if let Some(origin) = origin {
-                targets.push(DeliveryTarget::parse(
+                push(DeliveryTarget::parse(
+                    "origin",
+                    Some(origin),
+                    platform_known,
+                ));
+            } else if let Some(platform) = env.order.first()
+                && let Some(home) = env.home(platform)
+            {
+                push(home_target(platform, home));
+            } else {
+                unresolved = true;
+            }
+            continue;
+        }
+        if part.contains(':') {
+            push(DeliveryTarget::parse(part, origin, platform_known));
+            continue;
+        }
+        let platform = lower.as_str();
+        if platform_known(platform) {
+            if let Some(home) = env.home(platform) {
+                push(home_target(platform, home));
+            } else if let Some(origin) = origin
+                && origin.platform.as_str().eq_ignore_ascii_case(platform)
+            {
+                push(DeliveryTarget::parse(
                     "origin",
                     Some(origin),
                     platform_known,
                 ));
             } else {
-                unresolved_origin = true;
+                unresolved = true;
             }
-            continue;
+        } else {
+            push(DeliveryTarget::parse(part, origin, platform_known));
         }
-        targets.push(DeliveryTarget::parse(part, origin.as_ref(), platform_known));
     }
     if targets.is_empty() {
-        if unresolved_origin {
+        if unresolved {
             DeliveryMode::NotConfigured
         } else {
             DeliveryMode::Suppressed
@@ -668,12 +931,323 @@ impl Disposition {
     }
 }
 
+fn media_regex() -> &'static Regex {
+    static MEDIA: OnceLock<Regex> = OnceLock::new();
+    MEDIA.get_or_init(|| {
+        Regex::new(r#"(?i)MEDIA:\s*(?:"([^"\n]+)"|'([^'\n]+)'|`([^`\n]+)`|([^\s`'"<>]+))"#)
+            .expect("media regex")
+    })
+}
+
+fn expand_home(raw: &str) -> Option<PathBuf> {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+        return Some(PathBuf::from(home).join(rest));
+    }
+    if raw == "~" {
+        return None;
+    }
+    Some(PathBuf::from(raw))
+}
+
+/// Extract `MEDIA:<path>` directives, strip them (and `[[audio_as_voice]]`/`[[as_document]]`)
+/// from the outgoing text, and validate the files exist as regular files. Dropped paths are
+/// returned as per-file errors so a missing attachment surfaces in run status.
+fn extract_media(content: &str) -> (String, Vec<PathBuf>, Vec<String>) {
+    let mut cleaned = content
+        .replace("[[audio_as_voice]]", "")
+        .replace("[[as_document]]", "");
+    let regex = media_regex();
+    let mut spans = Vec::new();
+    let mut media = Vec::new();
+    let mut errors = Vec::new();
+    for captures in regex.captures_iter(&cleaned) {
+        let Some(full) = captures.get(0) else {
+            continue;
+        };
+        spans.push(full.range());
+        let raw = (1..=4)
+            .find_map(|index| captures.get(index).map(|value| value.as_str()))
+            .unwrap_or("")
+            .trim();
+        if raw.contains('\0') {
+            errors.push("attachment dropped by media path policy: path contains NUL".to_owned());
+            continue;
+        }
+        let Some(candidate) = expand_home(raw) else {
+            errors.push(format!("attachment dropped by media path policy: {raw}"));
+            continue;
+        };
+        if !candidate.is_absolute() {
+            errors.push(format!("attachment dropped by media path policy: {raw}"));
+            continue;
+        }
+        let resolved = std::fs::canonicalize(&candidate).ok();
+        let regular = resolved
+            .as_ref()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .is_some_and(|metadata| metadata.is_file());
+        if !regular {
+            errors.push(format!("attachment dropped by media path policy: {raw}"));
+            continue;
+        }
+        let path = resolved.unwrap_or(candidate);
+        if !media.contains(&path) {
+            media.push(path);
+        }
+    }
+    if !spans.is_empty() {
+        let mut out = String::new();
+        let mut cursor = 0;
+        for range in spans {
+            if range.start >= cursor {
+                out.push_str(&cleaned[cursor..range.start]);
+                cursor = range.end;
+            }
+        }
+        out.push_str(&cleaned[cursor..]);
+        cleaned = out;
+    }
+    while cleaned.contains("\n\n\n") {
+        cleaned = cleaned.replace("\n\n\n", "\n\n");
+    }
+    (cleaned.trim().to_owned(), media, errors)
+}
+
+fn delivery_job_snapshot(job: &Map<String, Value>, session_id: Option<&str>) -> Value {
+    let mut snapshot = job.clone();
+    if let Some(session_id) = session_id {
+        snapshot.insert(
+            "_cron_session_id".to_owned(),
+            Value::String(session_id.to_owned()),
+        );
+    }
+    Value::Object(snapshot)
+}
+
+fn queued_delivery_fields(
+    job: &Value,
+) -> (
+    String,
+    Option<String>,
+    Option<SessionSource>,
+    Option<String>,
+    String,
+) {
+    let object = job.as_object();
+    let deliver = match object.and_then(|object| object.get("deliver")) {
+        Some(Value::String(value)) if !value.trim().is_empty() => value.trim().to_owned(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .collect::<Vec<_>>()
+            .join(","),
+        _ => "local".to_owned(),
+    };
+    let failure_deliver = object
+        .and_then(|object| object.get("failure_deliver"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let origin = parse_origin(object.and_then(|object| object.get("origin")));
+    let session_id = object
+        .and_then(|object| object.get("_cron_session_id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let name = object
+        .and_then(|object| object.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("cron")
+        .to_owned();
+    (deliver, failure_deliver, origin, session_id, name)
+}
+
+fn result_from_sync_sender(
+    ctx: &Ctx,
+    target: &DeliveryTarget,
+    content: &str,
+    media: &[PathBuf],
+) -> DeliveryResult {
+    let target_string = target.to_target_string();
+    let fail = |error: String| DeliveryResult {
+        target: target_string.clone(),
+        success: false,
+        message_id: None,
+        error: Some(error),
+    };
+    if target.platform.as_str() == "bot-chat" {
+        return fail(
+            "unsupported_target: bot-chat delivery is machine-local and not wired in this port"
+                .to_owned(),
+        );
+    }
+    let mut message_id = None;
+    let mut errors = Vec::new();
+    if !content.trim().is_empty() {
+        let result = (ctx.config.sender)(target, content);
+        if result.success {
+            message_id = result.message_id.clone();
+        } else {
+            errors.push(result.error.unwrap_or_else(|| "delivery failed".to_owned()));
+        }
+    } else if media.is_empty() {
+        errors.push("delivery content is empty".to_owned());
+    }
+    if errors.is_empty() {
+        for path in media {
+            let Some(sender) = &ctx.config.media_sender else {
+                errors.push(format!(
+                    "media delivery is not configured for {}",
+                    target_string
+                ));
+                break;
+            };
+            let result = sender(target, path);
+            if result.success {
+                if result.message_id.is_some() {
+                    message_id = result.message_id;
+                }
+            } else {
+                errors.push(format!(
+                    "{}: {}",
+                    path.display(),
+                    result.error.as_deref().unwrap_or("media delivery failed")
+                ));
+            }
+        }
+    }
+    if errors.is_empty() {
+        DeliveryResult {
+            target: target_string,
+            success: true,
+            message_id,
+            error: None,
+        }
+    } else {
+        fail(errors.join("; "))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn deliver_content(
+async fn send_delivery_targets(
     ctx: &Ctx,
     job_id: &str,
+    job_name: &str,
     execution_id: &str,
-    spec: &Spec,
+    session_id: Option<&str>,
+    content: &str,
+    media: &[PathBuf],
+    targets: &[DeliveryTarget],
+    media_errors: Vec<String>,
+    now: f64,
+) -> Disposition {
+    let mut errors = media_errors;
+    let mut adapter_targets = Vec::new();
+    let mut inbox_targets = Vec::new();
+    for target in targets {
+        if target.platform.as_str() == "inbox" {
+            inbox_targets.push(target.clone());
+        } else {
+            adapter_targets.push(target.clone());
+        }
+    }
+    for _target in &inbox_targets {
+        let Some(session_id) = session_id else {
+            errors.push("inbox: this run has no session to file".to_owned());
+            continue;
+        };
+        match file_cron_inbox(&ctx.root, session_id, job_id, job_name, content, now) {
+            Ok(true) => {}
+            Ok(false) => errors.push("inbox: this run has no session to file".to_owned()),
+            Err(error) => errors.push(format!("inbox: file run failed: {error}")),
+        }
+    }
+    let mut delivered_any = !inbox_targets.is_empty() && errors.is_empty();
+    if !adapter_targets.is_empty() {
+        let request = CronDeliveryRequest {
+            execution_id,
+            job_id,
+            session_key: &format!("cron:{job_id}"),
+            content,
+            adapter_profile: None,
+            targets: &adapter_targets,
+        };
+        let results = if let Some(messenger) = ctx.config.messenger.clone() {
+            let media = Arc::new(media.to_vec());
+            ctx.router
+                .deliver_cron_async(
+                    &request,
+                    move |target, body| {
+                        let messenger = messenger.clone();
+                        let media = media.clone();
+                        Box::pin(async move {
+                            messenger
+                                .send_delivery(&target, &body, media.as_slice())
+                                .await
+                        })
+                    },
+                    now,
+                )
+                .await
+        } else {
+            ctx.router.deliver_cron(
+                &request,
+                |target, body| result_from_sync_sender(ctx, target, body, media),
+                now,
+            )
+        };
+        for entry in results {
+            if entry.result.success {
+                delivered_any = true;
+            } else {
+                errors.push(format!(
+                    "{}: {}",
+                    entry.result.target,
+                    entry.result.error.as_deref().unwrap_or("delivery failed")
+                ));
+            }
+        }
+    }
+    if errors.is_empty() && delivered_any {
+        Disposition::Delivered
+    } else if errors.is_empty() {
+        Disposition::Suppressed
+    } else {
+        Disposition::Failed(errors.join("; "))
+    }
+}
+
+fn disposition_from_queue(row: &QueuedDelivery) -> Disposition {
+    match row.status {
+        DeliveryQueueStatus::Delivered => Disposition::Delivered,
+        DeliveryQueueStatus::Suppressed => Disposition::Suppressed,
+        DeliveryQueueStatus::Failed | DeliveryQueueStatus::Unknown => Disposition::Failed(
+            row.error
+                .clone()
+                .unwrap_or_else(|| format!("delivery {}", row.status.as_str())),
+        ),
+        DeliveryQueueStatus::Pending | DeliveryQueueStatus::Delivering => {
+            Disposition::Failed(format!("delivery {}", row.status.as_str()))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn deliver_content(
+    ctx: &Ctx,
+    job_id: &str,
+    job_snapshot: &Value,
+    job_name: &str,
+    execution_id: &str,
+    session_id: Option<&str>,
+    deliver: &str,
+    failure_deliver: Option<&str>,
+    origin: Option<&SessionSource>,
     content: &str,
     failed: bool,
     silent: bool,
@@ -683,47 +1257,337 @@ fn deliver_content(
         return Disposition::Suppressed;
     }
     let raw = if failed {
-        spec.failure_deliver.as_deref().unwrap_or(&spec.deliver)
+        failure_deliver.unwrap_or(deliver)
     } else {
-        spec.deliver.as_str()
+        deliver
     };
-    match resolve_delivery(raw, &spec.origin) {
+    let origin = origin.cloned();
+    match resolve_delivery_with(raw, &origin, &ctx.delivery_env) {
         DeliveryMode::Suppressed => Disposition::Suppressed,
         DeliveryMode::NotConfigured => Disposition::NotConfigured,
         DeliveryMode::Targets(targets) => {
             let now =
                 ctx.now.timestamp() as f64 + f64::from(ctx.now.timestamp_subsec_millis()) / 1000.0;
-            let request = CronDeliveryRequest {
-                execution_id,
-                job_id,
-                session_key: &format!("cron:{job_id}"),
-                content,
-                adapter_profile: None,
-                targets: &targets,
-            };
-            let results = ctx.router.deliver_cron(
-                &request,
-                |target, body| (ctx.config.sender)(target, body),
-                now,
-            );
-            let errors: Vec<String> = results
-                .iter()
-                .filter(|entry| !entry.result.success)
-                .map(|entry| {
-                    format!(
-                        "{}: {}",
-                        entry.result.target,
-                        entry.result.error.as_deref().unwrap_or("delivery failed")
-                    )
-                })
-                .collect();
-            if errors.is_empty() {
-                Disposition::Delivered
-            } else {
-                Disposition::Failed(errors.join("; "))
+            let now_iso = ctx.now.to_rfc3339_opts(SecondsFormat::Micros, true);
+            let queued =
+                match ctx
+                    .queue
+                    .enqueue(execution_id, job_snapshot, content, failed, &now_iso)
+                {
+                    Ok(queued) => queued,
+                    Err(error) => {
+                        return Disposition::Failed(format!(
+                            "delivery queue enqueue failed: {error}"
+                        ));
+                    }
+                };
+            if queued.status.is_terminal() {
+                return disposition_from_queue(&queued);
             }
+            let pid = i64::from(std::process::id());
+            let claimed = match ctx.queue.claim_specific(
+                execution_id,
+                process_id(),
+                pid,
+                process_start_time(pid),
+            ) {
+                Ok(Some(claimed)) => claimed,
+                Ok(None) => {
+                    return Disposition::Failed(
+                        "delivery queue row was already claimed".to_owned(),
+                    );
+                }
+                Err(error) => {
+                    return Disposition::Failed(format!("delivery queue claim failed: {error}"));
+                }
+            };
+            let _ = claimed;
+            let (cleaned, media, media_errors) = extract_media(content);
+            let cleaned = hermes_tools::redact::redact_sensitive_text(&cleaned, true);
+            let disposition = send_delivery_targets(
+                ctx,
+                job_id,
+                job_name,
+                execution_id,
+                session_id,
+                &cleaned,
+                &media,
+                &targets,
+                media_errors,
+                now,
+            )
+            .await;
+            let queue_error = disposition.error().map(sanitize_error);
+            let suppressed = matches!(disposition, Disposition::Suppressed);
+            let _ = ctx.queue.finish(
+                execution_id,
+                process_id(),
+                pid,
+                queue_error.as_deref(),
+                suppressed,
+                &now_iso,
+            );
+            disposition
         }
     }
+}
+
+fn execution_from_obligation(obligation_id: &str) -> Option<&str> {
+    obligation_id
+        .strip_prefix("cron:")?
+        .rsplit_once(':')
+        .map(|(execution_id, _)| execution_id)
+}
+
+fn update_optional(
+    ctx: &Ctx,
+    id: &str,
+    f: impl FnOnce(&mut Map<String, Value>) -> bool,
+) -> Result<()> {
+    cron_list::with_jobs_lock(&ctx.root, || {
+        let mut doc = read_doc(&ctx.root)?;
+        let Some(job) = jobs_mut(&mut doc)?
+            .iter_mut()
+            .filter_map(Value::as_object_mut)
+            .find(|job| job.get("id").and_then(Value::as_str) == Some(id))
+        else {
+            return Ok(());
+        };
+        if f(job)
+            && let Value::Object(map) = &mut doc
+        {
+            map.insert("updated_at".into(), Value::String(ctx.now_iso()));
+            cron_list::write_jobs(&ctx.root, &doc)?;
+        }
+        Ok(())
+    })
+}
+
+fn settle_job_delivery_outcome(
+    ctx: &Ctx,
+    job_id: Option<&str>,
+    execution_id: &str,
+    success: bool,
+    error: Option<&str>,
+) {
+    let Some(job_id) = job_id.filter(|id| !id.is_empty()) else {
+        return;
+    };
+    let latest = ctx
+        .executions
+        .latest(job_id)
+        .ok()
+        .flatten()
+        .map(|row| row.id);
+    if latest.as_deref() != Some(execution_id) {
+        return;
+    }
+    let sanitized = error.map(sanitize_error);
+    let _ = update_optional(ctx, job_id, |job| {
+        let matches_completion = job
+            .get("canonical_completions")
+            .and_then(Value::as_array)
+            .and_then(|items| items.last())
+            .and_then(Value::as_str)
+            == Some(execution_id);
+        if !matches_completion {
+            return false;
+        }
+        let current = job
+            .get("last_status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if success {
+            if matches!(current.as_str(), "delivery_queued" | "delivery_failed") {
+                job.insert("last_status".into(), json!("ok"));
+            }
+            job.insert("last_delivery_error".into(), Value::Null);
+        } else {
+            if current == "delivery_queued" {
+                job.insert("last_status".into(), json!("delivery_failed"));
+            }
+            job.insert("last_delivery_error".into(), json!(sanitized));
+        }
+        job.remove("last_delivery_queued");
+        true
+    });
+}
+
+fn settle_queue_row(ctx: &Ctx, row: &QueuedDelivery, job: &Value) {
+    let job_id = job.get("id").and_then(Value::as_str).map(str::to_owned);
+    let success = matches!(
+        row.status,
+        DeliveryQueueStatus::Delivered | DeliveryQueueStatus::Suppressed
+    );
+    let outcome = match row.status {
+        DeliveryQueueStatus::Delivered => "delivered",
+        DeliveryQueueStatus::Suppressed => "suppressed",
+        DeliveryQueueStatus::Failed | DeliveryQueueStatus::Unknown => "failed",
+        DeliveryQueueStatus::Pending | DeliveryQueueStatus::Delivering => "queued",
+    };
+    let _ = ctx
+        .executions
+        .settle_delivery_outcome(&row.execution_id, outcome);
+    settle_job_delivery_outcome(
+        ctx,
+        job_id.as_deref(),
+        &row.execution_id,
+        success,
+        row.error.as_deref(),
+    );
+}
+
+fn recover_abandoned_deliveries(ctx: &Ctx) -> Vec<String> {
+    let mut lines = Vec::new();
+    let pid = i64::from(std::process::id());
+    let current_pid = pid;
+    let Ok(rows) = ctx.queue.delivering() else {
+        return lines;
+    };
+    for row in rows {
+        let same_process = row.owner_process_id.as_deref() == Some(process_id())
+            && row.owner_pid == Some(current_pid);
+        let owner_live = !same_process
+            && row
+                .owner_pid
+                .is_some_and(|owner_pid| owner_alive(owner_pid, row.owner_started_at));
+        if owner_live {
+            continue;
+        }
+        let error = if same_process {
+            "Gateway finished delivery but could not persist its outcome; send was not retried."
+        } else {
+            "Gateway exited during delivery; send outcome is unknown and was not retried."
+        };
+        if ctx
+            .queue
+            .fence_unknown(&row.execution_id, error, &ctx.now_iso())
+            .unwrap_or(false)
+        {
+            let job_id = row
+                .job()
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let _ = ctx
+                .executions
+                .settle_delivery_outcome(&row.execution_id, "failed");
+            settle_job_delivery_outcome(
+                ctx,
+                job_id.as_deref(),
+                &row.execution_id,
+                false,
+                Some(error),
+            );
+            lines.push(format!(
+                "delivery {}: fenced unknown ({}); outcome written back",
+                row.execution_id, error
+            ));
+        }
+    }
+    lines
+}
+
+async fn deliver_claimed_queue_row(ctx: &Ctx, row: &QueuedDelivery) -> QueuedDelivery {
+    let job = row.job();
+    let object = job.as_object();
+    let job_id = object
+        .and_then(|object| object.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let (mut deliver, failure_deliver, origin, session_id, job_name) = queued_delivery_fields(&job);
+    if row.for_failure
+        && let Some(failure) = failure_deliver
+    {
+        deliver = failure;
+    }
+    let disposition = match resolve_delivery_with(&deliver, &origin, &ctx.delivery_env) {
+        DeliveryMode::Suppressed | DeliveryMode::NotConfigured => Disposition::Suppressed,
+        DeliveryMode::Targets(targets) => {
+            let now =
+                ctx.now.timestamp() as f64 + f64::from(ctx.now.timestamp_subsec_millis()) / 1000.0;
+            let (cleaned, media, media_errors) = extract_media(&row.content);
+            let cleaned = hermes_tools::redact::redact_sensitive_text(&cleaned, true);
+            send_delivery_targets(
+                ctx,
+                &job_id,
+                &job_name,
+                &row.execution_id,
+                session_id.as_deref(),
+                &cleaned,
+                &media,
+                &targets,
+                media_errors,
+                now,
+            )
+            .await
+        }
+    };
+    let pid = i64::from(std::process::id());
+    let error = disposition.error().map(sanitize_error);
+    let suppressed = matches!(disposition, Disposition::Suppressed);
+    let _ = ctx.queue.finish(
+        &row.execution_id,
+        process_id(),
+        pid,
+        error.as_deref(),
+        suppressed,
+        &ctx.now_iso(),
+    );
+    ctx.queue
+        .get_status(&row.execution_id)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| row.clone())
+}
+
+async fn drain_delivery_queue(ctx: &Ctx, limit: u32) -> Vec<String> {
+    let mut lines = recover_abandoned_deliveries(ctx);
+    let pid = i64::from(std::process::id());
+    for _ in 0..limit {
+        let Some(row) = ctx
+            .queue
+            .claim_next(process_id(), pid, process_start_time(pid), &ctx.now_iso())
+            .ok()
+            .flatten()
+        else {
+            break;
+        };
+        let queued_job = row.job();
+        let finished = deliver_claimed_queue_row(ctx, &row).await;
+        settle_queue_row(ctx, &finished, &queued_job);
+        lines.push(format!(
+            "delivery queue {}: {}",
+            finished.execution_id,
+            match finished.status {
+                DeliveryQueueStatus::Delivered => "delivered".to_owned(),
+                DeliveryQueueStatus::Suppressed => "suppressed".to_owned(),
+                _ => finished
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| finished.status.as_str().to_owned()),
+            }
+        ));
+    }
+    lines
+}
+
+fn writeback_ledger_retry_success(ctx: &Ctx, obligation_id: &str) {
+    let Some(execution_id) = execution_from_obligation(obligation_id) else {
+        return;
+    };
+    let job_id = ctx
+        .ledger
+        .get(obligation_id)
+        .ok()
+        .flatten()
+        .and_then(|row| row.job_id);
+    let _ = ctx
+        .executions
+        .settle_delivery_retry_outcome(execution_id, "delivered");
+    settle_job_delivery_outcome(ctx, job_id.as_deref(), execution_id, true, None);
 }
 
 /// Unreachable/storage-busy/model-reached failure classification, kept pure for tests.
@@ -957,9 +1821,14 @@ fn build_prompt(
     id: &str,
     spec: &Spec,
     script_result: Option<(bool, String)>,
+    monitor_context: Option<&str>,
+    job_object: &Map<String, Value>,
 ) -> PromptPlan {
     const CRON_HINT: &str = "[IMPORTANT: You are running as a scheduled cron job. DELIVERY: Your final response will be automatically delivered to the user — do NOT use send_message or try to deliver the output yourself. Just produce your report/output as your final response and the system handles the rest. SILENT: If there is genuinely nothing new to report, respond with exactly \"[SILENT]\" (nothing else) to suppress delivery. [SILENT] is a literal ASCII control token — never translate or rephrase it, whatever language the rest of your answer uses. Never combine [SILENT] with content — either report your findings normally, or say [SILENT] and nothing more.]\n\n";
     let mut prompt = spec.prompt.clone();
+    if let Some(monitor_context) = monitor_context {
+        prompt = format!("{prompt}\n\n## Run Context\n{monitor_context}");
+    }
     if let Some((ok, output)) = script_result {
         if ok && output.trim().is_empty() {
             return PromptPlan::Silent;
@@ -980,7 +1849,8 @@ fn build_prompt(
         };
         prompt = format!("## {heading}\n{intro}\n\n```\n{output}\n```\n\n{prompt}");
     }
-    prompt = cron_run::notepad_prompt(&ctx.root, id, prompt);
+    let (context_prompt, _) = cron_output::inject_context_from(&ctx.root, id, job_object, prompt);
+    prompt = cron_run::notepad_prompt(&ctx.root, id, context_prompt);
     let base = format!("{CRON_HINT}{}{prompt}", run_time_line(ctx, spec));
     let assembled = if spec.skills.is_empty() {
         base
@@ -1083,7 +1953,10 @@ pub async fn tick(
         .await
         .map_err(cron_run::adapter)?;
     let executions = CronExecutions::open(config.root.clone()).map_err(cron_run::adapter)?;
-    let router = DeliveryRouter::with_ledger(SqliteDeliveryLedger::open(config.root.clone()));
+    let ledger = SqliteDeliveryLedger::open(config.root.clone());
+    let router = DeliveryRouter::with_ledger(ledger.clone());
+    let queue = DeliveryQueue::open(config.root.clone());
+    let delivery_env = build_delivery_env(&config.root, &config_source);
     let ctx = Ctx {
         config: config.clone(),
         root: config.root.clone(),
@@ -1094,26 +1967,48 @@ pub async fn tick(
         claims,
         executions,
         router,
+        ledger,
+        queue,
+        delivery_env,
     };
 
     report.lines.append(&mut recover_stale_executions(&ctx)?);
+    report.lines.extend(drain_delivery_queue(&ctx, 20).await);
 
     // Drain due cron delivery retries (failed ledger rows whose backoff elapsed).
     let epoch = now.timestamp() as f64 + f64::from(now.timestamp_subsec_millis()) / 1000.0;
-    for entry in ctx.router.retry_cron_due(
-        20,
-        |target, content| (ctx.config.sender)(target, content),
-        epoch,
-    ) {
+    let retries = if let Some(messenger) = ctx.config.messenger.clone() {
+        ctx.router
+            .retry_cron_due_async(
+                20,
+                move |target, content| {
+                    let messenger = messenger.clone();
+                    Box::pin(async move { messenger.send_delivery(&target, &content, &[]).await })
+                },
+                epoch,
+            )
+            .await
+    } else {
+        ctx.router.retry_cron_due(
+            20,
+            |target, content| (ctx.config.sender)(target, content),
+            epoch,
+        )
+    };
+    for entry in retries {
+        let delivered = entry.result.success;
         report.lines.push(format!(
             "delivery retry {}: {}",
             entry.obligation_id,
-            if entry.result.success {
+            if delivered {
                 "delivered".to_owned()
             } else {
                 entry.result.error.unwrap_or_else(|| "failed".to_owned())
             }
         ));
+        if delivered {
+            writeback_ledger_retry_success(&ctx, &entry.obligation_id);
+        }
     }
 
     let ids: Vec<String> = cron_list::read_jobs(&ctx.root)?
@@ -1469,20 +2364,72 @@ async fn job(
         }
     }
 
+    // Monitor gate: runs the cheap source before any model machinery; unchanged output suppresses
+    // the agent (silent no_change tick), source failure is an error that leaves state untouched.
+    let mut monitor_context: Option<String> = None;
+    let mut monitor_unchanged = false;
+    let mut early_verdict: Option<Verdict> = None;
+    if cron_monitor::job_has_monitor(&object) {
+        let outcome = cron_monitor::check_monitor(
+            &ctx.root,
+            id,
+            &object,
+            &ctx.now_iso(),
+            ctx.config.script_timeout,
+            shutdown,
+        )
+        .await;
+        if !outcome.ok {
+            let error = outcome
+                .error
+                .unwrap_or_else(|| "monitor source failed".to_owned());
+            let name = object.get("name").and_then(Value::as_str).unwrap_or(id);
+            let alert = format!(
+                "\u{26a0} Cron monitor '{name}' source failed\n\n{error}\n\nTime: {}",
+                ctx.now_local().to_rfc3339()
+            );
+            early_verdict = Some(Verdict::Failed {
+                error,
+                alert: Some(alert),
+            });
+        } else if !outcome.changed {
+            monitor_unchanged = true;
+            early_verdict = Some(Verdict::Success {
+                response: String::new(),
+                silent: true,
+            });
+            out.push(format!("{id}: monitor unchanged; agent run suppressed"));
+        } else {
+            if let Some(state) = outcome.new_state {
+                update(ctx, id, |job| {
+                    job.insert("monitor_state".into(), state);
+                })?;
+            }
+            monitor_context = outcome.context_block;
+        }
+    }
+
     // Build tools/model before claiming so configuration errors leave nothing to recover.
-    let mut tools = if spec.no_agent {
+    let skip_agent = spec.no_agent || early_verdict.is_some();
+    let mut tools = if skip_agent {
         Tools::new(false, &[], None, &ctx.root).in_cron()
     } else {
         build_tools(ctx, &spec).await?
     };
-    let mut model = if spec.no_agent {
+    let mut model = if skip_agent {
         None
     } else {
-        Some(cron_run::build_model(
+        Some(cron_run::build_model_with_pins(
             &ctx.root,
             &ctx.model_config,
             &mut tools,
             ctx.config.fixture.as_deref(),
+            &ModelPins {
+                model: spec.model.clone(),
+                provider: spec.provider.clone(),
+                base_url: spec.base_url.clone(),
+                reasoning_effort: spec.reasoning_effort.clone(),
+            },
         )?)
     };
 
@@ -1552,10 +2499,25 @@ async fn job(
         cancel.clone(),
     );
 
-    let verdict = execute_job(
-        ctx, id, &spec, &claim, &mut model, &tools, &cancel, shutdown,
-    )
-    .await;
+    let mut prompt_used: Option<String> = None;
+    let verdict = if let Some(verdict) = early_verdict {
+        verdict
+    } else {
+        execute_job(
+            ctx,
+            id,
+            &spec,
+            &claim,
+            &mut model,
+            &tools,
+            &cancel,
+            shutdown,
+            monitor_context.as_deref(),
+            &object,
+            &mut prompt_used,
+        )
+        .await
+    };
 
     watcher.abort();
 
@@ -1618,24 +2580,60 @@ async fn job(
         Verdict::Cancelled => (String::new(), false, true),
     };
 
+    let archive_status = if monitor_unchanged {
+        Some("no_change (agent run suppressed)")
+    } else if silent {
+        Some("silent")
+    } else {
+        None
+    };
+    let archive_response = match &verdict {
+        Verdict::Success { response, .. } if response.trim().is_empty() => "[SILENT]".to_owned(),
+        Verdict::Success { response, .. } => response.clone(),
+        Verdict::Failed { error, .. } => error.clone(),
+        Verdict::Cancelled => "[SILENT]".to_owned(),
+    };
+    if !verdict.cancelled() {
+        let document_prompt = prompt_used.unwrap_or_else(|| spec.prompt.clone());
+        let _ = cron_output::save_run_document(
+            &ctx.root,
+            &object,
+            id,
+            &document_prompt,
+            &archive_response,
+            &ctx.now_iso(),
+            archive_status,
+        );
+    }
+
+    let session_id = format!("cron-{}", claim.token);
+    let job_snapshot = delivery_job_snapshot(&object, Some(&session_id));
+    let job_name = object.get("name").and_then(Value::as_str).unwrap_or(id);
     let disposition = if verdict.cancelled() {
         Disposition::Suppressed
     } else {
         deliver_content(
             ctx,
             id,
+            &job_snapshot,
+            job_name,
             &execution.id,
-            &spec,
+            Some(&session_id),
+            &spec.deliver,
+            spec.failure_deliver.as_deref(),
+            spec.origin.as_ref(),
             &content,
             failed,
             silent || withheld,
             withheld,
         )
+        .await
     };
 
     record_run(
         ctx,
         id,
+        &execution.id,
         &spec,
         &verdict,
         &disposition,
@@ -1730,6 +2728,9 @@ async fn execute_job(
     tools: &Tools,
     cancel: &CancellationToken,
     shutdown: &CancellationToken,
+    monitor_context: Option<&str>,
+    job_object: &Map<String, Value>,
+    prompt_used: &mut Option<String>,
 ) -> Verdict {
     if spec.no_agent {
         let Some(script) = spec.script.as_deref() else {
@@ -1805,7 +2806,7 @@ async fn execute_job(
         script_result = Some((ok, output));
     }
 
-    let prompt = match build_prompt(ctx, id, spec, script_result) {
+    let prompt = match build_prompt(ctx, id, spec, script_result, monitor_context, job_object) {
         PromptPlan::Run(prompt) => prompt,
         PromptPlan::Silent => {
             return Verdict::Success {
@@ -1820,6 +2821,7 @@ async fn execute_job(
             };
         }
     };
+    *prompt_used = Some(prompt.clone());
     let Some(model) = model.as_mut() else {
         return Verdict::Failed {
             error: "model was not built for agent job".to_owned(),
@@ -1884,6 +2886,7 @@ async fn execute_job(
 fn record_run(
     ctx: &Ctx,
     id: &str,
+    execution_id: &str,
     spec: &Spec,
     verdict: &Verdict,
     disposition: &Disposition,
@@ -1908,6 +2911,20 @@ fn record_run(
         job.remove("manual_run_prompt");
         job.remove("last_delivery_unverified");
         job.insert("last_delivery_error".into(), json!(delivery_error));
+        job.remove("last_delivery_queued");
+        {
+            let mut completions = job
+                .get("canonical_completions")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            completions.push(Value::String(execution_id.to_owned()));
+            let len = completions.len();
+            if len > 20 {
+                completions.drain(..len - 20);
+            }
+            job.insert("canonical_completions".into(), Value::Array(completions));
+        }
         job.remove("fire_claim");
         job.remove("pending_slot");
         job.remove("run_claim");
@@ -2351,5 +3368,629 @@ mod tests {
             .unwrap();
         assert_eq!(row.state, hermes_sqlite::DeliveryState::Delivered);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // Retry success retroactively writes the real outcome back onto the job/execution.
+        let stored: Value =
+            serde_json::from_slice(&std::fs::read(root.join("cron/jobs.json")).unwrap()).unwrap();
+        assert_eq!(stored["jobs"][0]["last_status"], "ok");
+        assert!(stored["jobs"][0]["last_delivery_error"].is_null());
+        let execution = executions.latest("j").unwrap().unwrap();
+        assert_eq!(execution.delivery_outcome.as_deref(), Some("delivered"));
+    }
+
+    struct RecordingPlatform {
+        id: PlatformId,
+        fail: Arc<std::sync::atomic::AtomicBool>,
+        sent: Arc<std::sync::Mutex<Vec<(String, String, Option<Value>)>>>,
+        media: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl hermes_gateway::platform::Platform for RecordingPlatform {
+        fn id(&self) -> PlatformId {
+            self.id.clone()
+        }
+        fn capabilities(&self) -> hermes_gateway::platform::PlatformCapabilities {
+            hermes_gateway::platform::PlatformCapabilities {
+                supports_media: true,
+                max_message_length: Some(2_000),
+                ..hermes_gateway::platform::PlatformCapabilities::default()
+            }
+        }
+        async fn connect(&self) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+        async fn disconnect(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn send(
+            &self,
+            chat_id: &str,
+            content: &str,
+            _reply_to: Option<&str>,
+            metadata: Option<&Value>,
+        ) -> hermes_gateway::platform::SendResult {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return hermes_gateway::platform::SendResult::failed(
+                    "temporary network error",
+                    hermes_gateway::platform::SendErrorKind::Transient,
+                );
+            }
+            self.sent.lock().unwrap().push((
+                chat_id.to_owned(),
+                content.to_owned(),
+                metadata.cloned(),
+            ));
+            hermes_gateway::platform::SendResult::ok(Some("m-1".to_owned()))
+        }
+        async fn send_media(
+            &self,
+            _chat_id: &str,
+            media: &hermes_gateway::platform::MediaAttachment,
+            _caption: Option<&str>,
+        ) -> hermes_gateway::platform::SendResult {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return hermes_gateway::platform::SendResult::failed(
+                    "temporary network error",
+                    hermes_gateway::platform::SendErrorKind::Transient,
+                );
+            }
+            self.media.lock().unwrap().push(media.location.clone());
+            hermes_gateway::platform::SendResult::ok(Some("m-media".to_owned()))
+        }
+    }
+
+    fn profile_with_jobs(root: &Path, jobs: Vec<Value>, replies: &[String]) -> PathBuf {
+        std::fs::create_dir_all(root.join("cron")).unwrap();
+        std::fs::write(root.join("config.yaml"), "timezone: UTC\n").unwrap();
+        std::fs::write(
+            root.join("cron/jobs.json"),
+            json!({"jobs": jobs}).to_string(),
+        )
+        .unwrap();
+        let fixture = root.join("fixture.json");
+        let payload: Vec<Value> = replies
+            .iter()
+            .map(|reply| json!({"reply": {"type": "text", "chunks": [reply]}}))
+            .collect();
+        std::fs::write(&fixture, serde_json::to_string(&payload).unwrap()).unwrap();
+        fixture
+    }
+
+    fn recording_messenger(
+        fail: Arc<std::sync::atomic::AtomicBool>,
+        sent: Arc<std::sync::Mutex<Vec<(String, String, Option<Value>)>>>,
+        media: Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> Arc<GatewayMessenger> {
+        let platform = Arc::new(RecordingPlatform {
+            id: PlatformId::new("telegram"),
+            fail,
+            sent,
+            media,
+        });
+        let messenger = GatewayMessenger::new();
+        messenger.register(platform);
+        Arc::new(messenger)
+    }
+
+    #[tokio::test]
+    async fn live_messenger_delivers_text_and_media_through_router_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("profile");
+        let media_file = root.join("report.txt");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&media_file, "attachment").unwrap();
+        let canonical_media = std::fs::canonicalize(&media_file).unwrap();
+        let reply = format!("report\nMEDIA:{}", media_file.display());
+        let fixture = profile_with_jobs(
+            &root,
+            vec![json!({
+                "id": "j", "prompt": "hi", "enabled": true, "state": "scheduled",
+                "deliver": "telegram:42:7",
+                "schedule": {"kind": "interval", "minutes": 60},
+                "next_run_at": "2030-01-01T10:00:00+00:00"
+            })],
+            &[reply],
+        );
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let media = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let messenger = recording_messenger(fail, sent.clone(), media.clone());
+        let config = SchedulerConfig::new(root.clone())
+            .with_fixture(Some(fixture))
+            .with_messenger(messenger);
+        let now = DateTime::parse_from_rfc3339("2030-01-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let report = tick(&config, now, &CancellationToken::new()).await.unwrap();
+        assert!(
+            report
+                .lines
+                .iter()
+                .any(|line| line.contains("succeeded (delivered)")),
+            "{:?}",
+            report.lines
+        );
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "42");
+        assert_eq!(sent[0].1, "report");
+        assert_eq!(sent[0].2, Some(json!({"thread_id": "7", "notify": true})));
+        assert_eq!(
+            *media.lock().unwrap(),
+            vec![canonical_media.display().to_string()]
+        );
+        let stored: Value =
+            serde_json::from_slice(&std::fs::read(root.join("cron/jobs.json")).unwrap()).unwrap();
+        assert_eq!(stored["jobs"][0]["last_status"], "ok");
+        let executions = CronExecutions::open(root.clone()).unwrap();
+        let execution = executions.latest("j").unwrap().unwrap();
+        assert_eq!(execution.delivery_outcome.as_deref(), Some("delivered"));
+        let ledger = SqliteDeliveryLedger::open(root.clone());
+        let row = ledger
+            .get(&format!("cron:{}:0", execution.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, hermes_sqlite::DeliveryState::Delivered);
+        assert_eq!(row.content.as_deref(), Some("report"));
+        let queue = DeliveryQueue::open(root);
+        let row = queue.get_status(&execution.id).unwrap().unwrap();
+        assert_eq!(row.status, DeliveryQueueStatus::Delivered);
+    }
+
+    #[tokio::test]
+    async fn live_failed_delivery_retries_and_writes_back_job_and_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("profile");
+        let fixture = profile_with_jobs(
+            &root,
+            vec![json!({
+                "id": "j", "prompt": "hi", "enabled": true, "state": "scheduled",
+                "deliver": "telegram:42",
+                "schedule": {"kind": "interval", "minutes": 60},
+                "next_run_at": "2030-01-01T10:00:00+00:00"
+            })],
+            &["done".to_owned()],
+        );
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let media = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let messenger = recording_messenger(fail.clone(), sent.clone(), media);
+        let config = SchedulerConfig::new(root.clone())
+            .with_fixture(Some(fixture))
+            .with_messenger(messenger);
+        let now = DateTime::parse_from_rfc3339("2030-01-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        tick(&config, now, &CancellationToken::new()).await.unwrap();
+        let stored: Value =
+            serde_json::from_slice(&std::fs::read(root.join("cron/jobs.json")).unwrap()).unwrap();
+        assert_eq!(stored["jobs"][0]["last_status"], "delivery_failed");
+        let executions = CronExecutions::open(root.clone()).unwrap();
+        let execution = executions.latest("j").unwrap().unwrap();
+        assert_eq!(execution.delivery_outcome.as_deref(), Some("failed"));
+
+        fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        let report = tick(
+            &config,
+            now + ChronoDuration::seconds(121),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            report
+                .lines
+                .iter()
+                .any(|line| line.contains("delivery retry") && line.contains("delivered")),
+            "{:?}",
+            report.lines
+        );
+        let stored: Value =
+            serde_json::from_slice(&std::fs::read(root.join("cron/jobs.json")).unwrap()).unwrap();
+        assert_eq!(stored["jobs"][0]["last_status"], "ok");
+        assert!(stored["jobs"][0]["last_delivery_error"].is_null());
+        let execution = executions.latest("j").unwrap().unwrap();
+        assert_eq!(execution.delivery_outcome.as_deref(), Some("delivered"));
+        assert_eq!(sent.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn queued_handoff_drains_and_dead_owner_is_fenced_unknown_without_resend() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("profile");
+        let job = |id: &str| {
+            json!({
+                "id": id, "name": id, "prompt": "hi", "enabled": true, "state": "scheduled",
+                "deliver": "telegram:42",
+                "schedule": {"kind": "interval", "minutes": 60},
+                "next_run_at": "2031-01-01T10:00:00+00:00",
+                "last_status": "delivery_queued",
+                "last_delivery_queued": {"canonical": {"status": "pending"}},
+                "canonical_completions": ["exec-queued"],
+            })
+        };
+        let mut dead_job = job("dead");
+        dead_job["canonical_completions"] = json!(["exec-dead"]);
+        profile_with_jobs(&root, vec![job("queued"), dead_job], &["unused".to_owned()]);
+        let executions = CronExecutions::open(root.clone()).unwrap();
+        let queued_exec = executions
+            .create(
+                "queued",
+                "scheduler",
+                None,
+                "proc",
+                42,
+                None,
+                "2030-01-01T09:00:00Z",
+            )
+            .unwrap();
+        executions
+            .finish(
+                &queued_exec.id,
+                "proc",
+                42,
+                true,
+                None,
+                false,
+                Some("queued"),
+                "2030-01-01T09:00:01Z",
+            )
+            .unwrap();
+        let dead_exec = executions
+            .create(
+                "dead",
+                "scheduler",
+                None,
+                "dead-proc",
+                999_999_999,
+                Some(1),
+                "2030-01-01T09:00:00Z",
+            )
+            .unwrap();
+        executions
+            .finish(
+                &dead_exec.id,
+                "dead-proc",
+                999_999_999,
+                true,
+                None,
+                false,
+                Some("queued"),
+                "2030-01-01T09:00:01Z",
+            )
+            .unwrap();
+        // The stored job snapshots must reference the actual random execution ids.
+        let doc: Value =
+            serde_json::from_slice(&std::fs::read(root.join("cron/jobs.json")).unwrap()).unwrap();
+        let mut jobs = doc["jobs"].as_array().unwrap().clone();
+        jobs[0]["canonical_completions"] = json!([queued_exec.id]);
+        jobs[1]["canonical_completions"] = json!([dead_exec.id]);
+        std::fs::write(
+            root.join("cron/jobs.json"),
+            json!({"jobs": jobs}).to_string(),
+        )
+        .unwrap();
+
+        let queue = DeliveryQueue::open(root.clone());
+        queue
+            .enqueue(
+                &queued_exec.id,
+                &jobs[0],
+                "handoff report",
+                false,
+                "2030-01-01T09:00:00Z",
+            )
+            .unwrap();
+        queue
+            .enqueue(
+                &dead_exec.id,
+                &jobs[1],
+                "never resend",
+                false,
+                "2030-01-01T09:00:00Z",
+            )
+            .unwrap();
+        queue
+            .claim_specific(&dead_exec.id, "dead-proc", 999_999_999, Some(1))
+            .unwrap()
+            .unwrap();
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let media = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let messenger = recording_messenger(fail, sent.clone(), media);
+        let fixture = root.join("fixture.json");
+        let config = SchedulerConfig::new(root.clone())
+            .with_fixture(Some(fixture))
+            .with_messenger(messenger);
+        let now = DateTime::parse_from_rfc3339("2030-01-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let report = tick(&config, now, &CancellationToken::new()).await.unwrap();
+        assert!(
+            report
+                .lines
+                .iter()
+                .any(|line| line.contains(&queued_exec.id) && line.contains("delivered")),
+            "{:?}",
+            report.lines
+        );
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1, "unknown-fenced row must never be resent");
+        assert_eq!(sent[0].1, "handoff report");
+
+        let queued_row = queue.get_status(&queued_exec.id).unwrap().unwrap();
+        assert_eq!(queued_row.status, DeliveryQueueStatus::Delivered);
+        let dead_row = queue.get_status(&dead_exec.id).unwrap().unwrap();
+        assert_eq!(dead_row.status, DeliveryQueueStatus::Unknown);
+
+        let executions = CronExecutions::open(root.clone()).unwrap();
+        assert_eq!(
+            executions
+                .get(&queued_exec.id)
+                .unwrap()
+                .unwrap()
+                .delivery_outcome
+                .as_deref(),
+            Some("delivered")
+        );
+        assert_eq!(
+            executions
+                .get(&dead_exec.id)
+                .unwrap()
+                .unwrap()
+                .delivery_outcome
+                .as_deref(),
+            Some("failed")
+        );
+        let stored: Value =
+            serde_json::from_slice(&std::fs::read(root.join("cron/jobs.json")).unwrap()).unwrap();
+        let jobs = stored["jobs"].as_array().unwrap();
+        assert_eq!(jobs[0]["last_status"], "ok");
+        assert!(jobs[0]["last_delivery_queued"].is_null());
+        assert_eq!(jobs[1]["last_status"], "delivery_failed");
+        assert!(
+            jobs[1]["last_delivery_error"]
+                .as_str()
+                .unwrap()
+                .contains("unknown")
+        );
+    }
+
+    #[tokio::test]
+    async fn tombstoned_execution_id_skips_resend() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("profile");
+        let _ = profile_with_jobs(&root, vec![], &[]);
+        let queue = DeliveryQueue::open_with_max_terminal(root.clone(), 1);
+        for id in ["t1", "t2"] {
+            queue
+                .enqueue(
+                    id,
+                    &json!({"id": "j", "deliver": "telegram:42"}),
+                    "payload",
+                    false,
+                    "2030-01-01T09:00:00Z",
+                )
+                .unwrap();
+            queue
+                .claim_specific(id, "proc", 42, Some(99))
+                .unwrap()
+                .unwrap();
+            queue
+                .finish(id, "proc", 42, None, false, "2030-01-01T09:00:01Z")
+                .unwrap();
+        }
+        let tomb = queue.get_status("t1").unwrap().unwrap();
+        assert!(tomb.tombstone && tomb.status == DeliveryQueueStatus::Delivered);
+
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let media = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let messenger = recording_messenger(fail, sent.clone(), media);
+        let now = DateTime::parse_from_rfc3339("2030-01-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let ctx = Ctx {
+            config: SchedulerConfig::new(root.clone()).with_messenger(messenger),
+            root: root.clone(),
+            now,
+            profile_zone: None,
+            model_config: ModelConfig::default(),
+            config_source: String::new(),
+            claims: SqliteCronClaims::open(root.clone()).await.unwrap(),
+            executions: CronExecutions::open(root.clone()).unwrap(),
+            ledger: SqliteDeliveryLedger::open(root.clone()),
+            router: DeliveryRouter::with_ledger(SqliteDeliveryLedger::open(root.clone())),
+            queue: DeliveryQueue::open(root.clone()),
+            delivery_env: DeliveryEnv::default(),
+        };
+        let disposition = deliver_content(
+            &ctx,
+            "j",
+            &json!({"id": "j", "deliver": "telegram:42"}),
+            "j",
+            "t1",
+            None,
+            "telegram:42",
+            None,
+            None,
+            "payload",
+            false,
+            false,
+            false,
+        )
+        .await;
+        assert_eq!(disposition, Disposition::Delivered);
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "a tombstoned execution id must never resend"
+        );
+        let queue = DeliveryQueue::open(root);
+        assert_eq!(
+            queue.get_status("t1").unwrap().unwrap().status,
+            DeliveryQueueStatus::Delivered
+        );
+    }
+
+    #[test]
+    fn home_channels_all_inbox_bot_chat_and_origin_fallback_resolve() {
+        let homes = BTreeMap::from([
+            (
+                "telegram".to_owned(),
+                HomeChannel {
+                    chat_id: "555".to_owned(),
+                    thread_id: Some("9".to_owned()),
+                },
+            ),
+            (
+                "slack".to_owned(),
+                HomeChannel {
+                    chat_id: "C1".to_owned(),
+                    thread_id: None,
+                },
+            ),
+        ]);
+        let env = DeliveryEnv {
+            homes,
+            order: vec!["telegram".to_owned(), "slack".to_owned()],
+        };
+        match resolve_delivery_with("telegram", &None, &env) {
+            DeliveryMode::Targets(targets) => {
+                assert_eq!(targets.len(), 1);
+                assert_eq!(targets[0].to_target_string(), "telegram:555:9");
+            }
+            _ => panic!("expected home target"),
+        }
+        match resolve_delivery_with("all", &None, &env) {
+            DeliveryMode::Targets(targets) => {
+                assert_eq!(targets.len(), 2);
+                assert_eq!(targets[0].to_target_string(), "telegram:555:9");
+                assert_eq!(targets[1].to_target_string(), "slack:C1");
+            }
+            _ => panic!("expected broadcast targets"),
+        }
+        match resolve_delivery_with("origin", &None, &env) {
+            DeliveryMode::Targets(targets) => {
+                assert_eq!(targets.len(), 1);
+                assert_eq!(targets[0].to_target_string(), "telegram:555:9");
+            }
+            _ => panic!("expected origin home fallback"),
+        }
+        match resolve_delivery_with("inbox, bot-chat:work", &None, &env) {
+            DeliveryMode::Targets(targets) => {
+                assert_eq!(targets.len(), 2);
+                assert_eq!(targets[0].platform.as_str(), "inbox");
+                assert_eq!(targets[1].platform.as_str(), "bot-chat");
+                assert_eq!(targets[1].to_target_string(), "bot-chat:work");
+            }
+            _ => panic!("expected inbox and bot-chat targets"),
+        }
+        // `origin` with no home stays not_configured, not a failure.
+        assert!(matches!(
+            resolve_delivery_with("origin", &None, &DeliveryEnv::default()),
+            DeliveryMode::NotConfigured
+        ));
+    }
+
+    #[test]
+    fn delivery_env_reads_profile_env_and_config_home_channels() {
+        let source = "timezone: UTC\nplatforms:\n  telegram:\n    home_channel:\n      chat_id: '42'\n      thread_id: '7'\n";
+        let lookup = |name: &str| match name {
+            "SLACK_HOME_CHANNEL" => Some("C-from-env".to_owned()),
+            "SLACK_HOME_CHANNEL_THREAD_ID" => Some("77".to_owned()),
+            _ => None,
+        };
+        let env = build_delivery_env_with(source, &lookup);
+        assert_eq!(env.home("slack").unwrap().chat_id, "C-from-env");
+        assert_eq!(env.home("slack").unwrap().thread_id.as_deref(), Some("77"));
+        assert_eq!(env.home("telegram").unwrap().chat_id, "42");
+        assert_eq!(
+            env.home("telegram").unwrap().thread_id.as_deref(),
+            Some("7")
+        );
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".env"),
+            "SLACK_HOME_CHANNEL=C-from-profile\n",
+        )
+        .unwrap();
+        let loaded = build_delivery_env(dir.path(), source);
+        assert_eq!(loaded.home("slack").unwrap().chat_id, "C-from-profile");
+    }
+
+    #[test]
+    fn media_extraction_strips_directives_and_reports_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("chart.png");
+        std::fs::write(&file, "png").unwrap();
+        let content = format!(
+            "summary [[as_document]] MEDIA:{} and MEDIA:{}",
+            file.display(),
+            dir.path().join("missing.png").display()
+        );
+        let (cleaned, media, errors) = extract_media(&content);
+        assert_eq!(cleaned, "summary   and");
+        assert_eq!(media.len(), 1);
+        assert_eq!(media[0], std::fs::canonicalize(&file).unwrap());
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("media path policy"));
+    }
+
+    #[tokio::test]
+    async fn sync_media_sender_hook_receives_attachments() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("profile");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("report.txt");
+        std::fs::write(&file, "attachment").unwrap();
+        let fixture = profile_with_jobs(
+            &root,
+            vec![json!({
+                "id": "j", "prompt": "hi", "enabled": true, "state": "scheduled",
+                "deliver": "telegram:42",
+                "schedule": {"kind": "interval", "minutes": 60},
+                "next_run_at": "2030-01-01T10:00:00+00:00"
+            })],
+            &[format!("report MEDIA:{}", file.display())],
+        );
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let media = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let bodies_sender = bodies.clone();
+        let media_sender = media.clone();
+        let config = SchedulerConfig::new(root.clone())
+            .with_fixture(Some(fixture))
+            .with_sender(move |target, body| {
+                bodies_sender
+                    .lock()
+                    .unwrap()
+                    .push((target.to_target_string(), body.to_owned()));
+                DeliveryResult {
+                    target: target.to_target_string(),
+                    success: true,
+                    message_id: Some("m".into()),
+                    error: None,
+                }
+            })
+            .with_media_sender(move |target, path| {
+                media_sender
+                    .lock()
+                    .unwrap()
+                    .push((target.to_target_string(), path.to_path_buf()));
+                DeliveryResult {
+                    target: target.to_target_string(),
+                    success: true,
+                    message_id: Some("m-media".into()),
+                    error: None,
+                }
+            });
+        let now = DateTime::parse_from_rfc3339("2030-01-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        tick(&config, now, &CancellationToken::new()).await.unwrap();
+        assert_eq!(bodies.lock().unwrap()[0].1, "report");
+        assert_eq!(media.lock().unwrap()[0].0, "telegram:42");
+        let stored: Value =
+            serde_json::from_slice(&std::fs::read(root.join("cron/jobs.json")).unwrap()).unwrap();
+        assert_eq!(stored["jobs"][0]["last_status"], "ok");
     }
 }
