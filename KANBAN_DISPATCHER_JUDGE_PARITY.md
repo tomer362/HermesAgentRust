@@ -66,8 +66,13 @@ Branch: `feat/kanban-dispatcher-judge`. Upstream pinned at
   assembly from `build_worker_context`, `HERMES_KANBAN_*` / `TERMINAL_CWD` env
   pins, goal-mode env flags, and an injectable async `KanbanWorkerRunner`.
   `LocalCommandWorkerRunner` launches the current Hermes binary (or configured
-  `kanban.worker_command`) as `chat -q <prompt> --toolset kanban` with stdin/out/err
-  detached and the task workspace as cwd; `UnavailableWorkerRunner` fails closed.
+  `kanban.worker_command`) as `--state-dir <root> --profile <assignee> chat -q <prompt>`
+  with the assignee's CLI toolsets plus `kanban` (minus `clarify`) and the task workspace
+  as `--workspace` and cwd. Output is appended to `kanban/logs/<task>.log`, the worker gets
+  its own process group on Unix and is reaped on exit. An assignee without a profile is a
+  recorded spawn failure. `UnavailableWorkerRunner` fails closed.
+- Scratch workspaces live inside Hermes state, which `Workspace::open` refuses. A worker may
+  open only the managed scratch directory recorded for its own `HERMES_KANBAN_TASK`.
 - `kanban_notify`: notifier tick claiming terminal events per subscription, formatting
   event pings, delivering through `PlatformMessenger::send_notification`, uploading
   completed/review artifacts through `PlatformMessenger::upload_artifact`, ping
@@ -121,7 +126,8 @@ Branch: `feat/kanban-dispatcher-judge`. Upstream pinned at
   platform messenger notification + artifact upload/cursor, failure rewind/drop,
   archived unsubscribe, and `GatewayMessenger` platform-level send/upload.
 - `crates/cli/tests/kanban_cli.rs`: explicit opt-in refusal, fake-clock tick
-  claim/spawn/reclaim, bounded fake-clock daemon passes and iteration validation.
+  claim/spawn/reclaim, a real dispatched worker editing a file and completing its card
+  against a loopback model, unknown-assignee failure, scratch scope refusal, bounded fake-clock daemon passes and iteration validation.
 
 ## Known gaps / intentional deviations
 
@@ -141,9 +147,9 @@ Branch: `feat/kanban-dispatcher-judge`. Upstream pinned at
   board.
 - **Dispatcher supervision gaps**: no PID fingerprint/liveness checks, crash
   detection from worker exit trailers, live-worker claim extension, `max_runtime`
-  enforcement, zombie reaping, tmux teardown, worker log rotation, lifecycle hook
+  enforcement, tmux teardown, worker log rotation, lifecycle hook
   firing, protocol-violation streak, respawn guard, memory-pressure concurrency
-  caps, profile allowlist/existence preflight, auto-decompose loop, review-lane
+  caps, profile allowlist preflight, auto-decompose loop, review-lane
   forced `sdlc-review` skill, or per-board corrupt-DB quarantine. The gateway
   dispatcher runs one tick for the default board per interval; CLI tick runs one
   explicitly named board. `max_in_progress` is used as a `max_spawn` fallback.
@@ -158,7 +164,10 @@ Branch: `feat/kanban-dispatcher-judge`. Upstream pinned at
 - **Worker runner** launches a detached subprocess (`chat -q`) and records its pid;
   it does not speak the upstream worker admission/handshake protocol, goal
   continuation loop, remote profile env overlay, secret scrubbing, or restart-safe
-  cgroup scope. Tests inject `KanbanWorkerRunner` directly.
+  cgroup scope. Approvals follow the assignee's `approvals.single_query_mode`: with the
+  default (deny), file writes and terminal commands are refused, so an unattended worker
+  needs that set to `approve`. Subagents delegated by a worker in a scratch workspace get no
+  file or terminal tools, because the scratch exception applies only to the worker itself.
 - **Gateway opt-in defaults**: upstream config defaults `dispatch_in_gateway` and
   `notify_in_gateway` to true; this bounded port leaves the new watcher loops off
   unless explicitly enabled via config or env to avoid changing existing gateway

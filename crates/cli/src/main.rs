@@ -96,9 +96,7 @@ use hermes_runtime::{Session, TurnInput, TurnLimits, run_turn};
 use hermes_sqlite::{
     SqliteApprovalGrants, SqliteSession, import_python_session, import_python_sessions,
 };
-use hermes_tools::{
-    PromptIdentity, Tools, Toolset, skill_manage, skills_list, workspace::Workspace,
-};
+use hermes_tools::{PromptIdentity, Tools, Toolset, skill_manage, skills_list};
 use profiles::Profiles;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -1849,7 +1847,7 @@ async fn run() -> Result<()> {
                 "--workspace must be specified together with --toolset file, terminal or code_execution"
             );
             let workspace = workspace
-                .map(|path| Workspace::open(&path, profiles.state_root()))
+                .map(|path| kanban_cmd::open_chat_workspace(&path, profiles.state_root()))
                 .transpose()
                 .context("open tool workspace")?;
             let interactive_chat = query.is_none() && !retry;

@@ -8,7 +8,7 @@
 //! platforms the API server runs when `platforms.api_server.enabled` says so or, without that,
 //! when `API_SERVER_KEY` is set.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -233,11 +233,14 @@ async fn run_serving(profile_name: Option<&str>, profile_root: PathBuf) -> Resul
     result
 }
 
-fn worker_runner(settings: &crate::settings::KanbanRuntimeSettings) -> Arc<dyn KanbanWorkerRunner> {
+fn worker_runner(
+    settings: &crate::settings::KanbanRuntimeSettings,
+    profile_root: &Path,
+) -> Arc<dyn KanbanWorkerRunner> {
     let configured = settings.worker_program.clone();
     match configured {
-        Some(program) => Arc::new(LocalCommandWorkerRunner::new(program)),
-        None => match LocalCommandWorkerRunner::current_exe() {
+        Some(program) => Arc::new(LocalCommandWorkerRunner::new(program, profile_root)),
+        None => match LocalCommandWorkerRunner::current_exe(profile_root) {
             Ok(runner) => Arc::new(runner),
             Err(error) => {
                 eprintln!("[gateway] kanban dispatcher worker runner unavailable: {error}");
@@ -270,7 +273,7 @@ fn spawn_kanban_watchers(
             dry_run: false,
         };
         let interval = Duration::from_secs(settings.dispatch_interval_seconds.max(1));
-        let runner = worker_runner(settings);
+        let runner = worker_runner(settings, &profile_root);
         let root = profile_root.clone();
         let stop = shutdown.clone();
         tokio::spawn(async move {

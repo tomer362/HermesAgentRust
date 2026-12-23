@@ -13,6 +13,7 @@ use hermes_gateway::kanban_dispatch::{
     UnavailableWorkerRunner, dispatch_tick,
 };
 use hermes_sqlite::KanbanStore;
+use hermes_tools::workspace::Workspace;
 
 #[derive(Debug, Clone)]
 pub struct TickOptions {
@@ -60,11 +61,46 @@ pub fn parse_now(raw: Option<&str>) -> Result<i64> {
         .timestamp())
 }
 
-fn runner_for(program: Option<&Path>) -> std::sync::Arc<dyn KanbanWorkerRunner> {
-    if let Some(program) = program {
-        return std::sync::Arc::new(LocalCommandWorkerRunner::new(program));
+/// Open a chat workspace. Hermes state is never a workspace, except that a dispatched worker
+/// may use the scratch directory recorded for the very task it was assigned.
+pub fn open_chat_workspace(path: &Path, state_root: &Path) -> std::io::Result<Workspace> {
+    let error = match Workspace::open(path, state_root) {
+        Ok(workspace) => return Ok(workspace),
+        Err(error) => error,
+    };
+    let pinned = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    let (Some(task_id), Some(db_path)) = (pinned("HERMES_KANBAN_TASK"), pinned("HERMES_KANBAN_DB"))
+    else {
+        return Err(error);
+    };
+    let board =
+        pinned("HERMES_KANBAN_BOARD").unwrap_or_else(|| hermes_sqlite::DEFAULT_BOARD.to_owned());
+    let db_path = PathBuf::from(db_path);
+    let assigned = KanbanStore::open_at(&db_path)
+        .and_then(|store| store.task_for_dispatch(&board, &task_id))
+        .ok()
+        .filter(|task| task.workspace_kind == "scratch")
+        .and_then(|task| task.workspace_path)
+        .and_then(|assigned| Path::new(&assigned).canonicalize().ok());
+    if assigned.is_none() || assigned != path.canonicalize().ok() {
+        return Err(error);
     }
-    match LocalCommandWorkerRunner::current_exe() {
+    Workspace::open_managed_scratch(
+        path,
+        &hermes_sqlite::managed_workspace_roots(&db_path, &board),
+    )
+}
+
+fn runner_for(program: Option<&Path>, root: &Path) -> std::sync::Arc<dyn KanbanWorkerRunner> {
+    if let Some(program) = program {
+        return std::sync::Arc::new(LocalCommandWorkerRunner::new(program, root));
+    }
+    match LocalCommandWorkerRunner::current_exe(root) {
         Ok(runner) => std::sync::Arc::new(runner),
         Err(_) => std::sync::Arc::new(UnavailableWorkerRunner),
     }
@@ -88,7 +124,7 @@ fn dispatch_settings(options: &TickOptions) -> DispatchSettings {
 pub async fn run_tick(root: &Path, options: &TickOptions) -> Result<DispatchReport> {
     let store = KanbanStore::open(root).context("open Kanban store")?;
     let now = parse_now(options.now.as_deref())?;
-    let runner = runner_for(options.worker_program.as_deref());
+    let runner = runner_for(options.worker_program.as_deref(), root);
     let settings = dispatch_settings(options);
     dispatch_tick(&store, runner.as_ref(), &settings, now)
         .await
@@ -106,7 +142,7 @@ pub async fn run_daemon(
         "--max-iterations must be at least 1 for a bounded daemon"
     );
     let store = KanbanStore::open(root).context("open Kanban store")?;
-    let runner = runner_for(options.worker_program.as_deref());
+    let runner = runner_for(options.worker_program.as_deref(), root);
     let settings = dispatch_settings(options);
     let step = i64::try_from(interval_seconds.max(1)).unwrap_or(i64::MAX);
     let base_now = options

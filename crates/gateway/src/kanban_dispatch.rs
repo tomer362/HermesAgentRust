@@ -11,7 +11,9 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
+use hermes_config::profiles::Profiles;
 use hermes_sqlite::{KanbanActor, KanbanStore, Task, TaskQuery};
+use hermes_tools::Toolset;
 
 pub const DEFAULT_CLAIM_TTL_SECONDS: i64 = 1800;
 pub const DEFAULT_FAILURE_LIMIT: i64 = 2;
@@ -50,54 +52,155 @@ impl KanbanWorkerRunner for UnavailableWorkerRunner {
     }
 }
 
-/// Bounded subprocess worker runner: launches the current Hermes binary in `chat -q`
-/// mode with the Kanban toolset and the task's workspace/env pins, returning its pid.
+/// Bounded subprocess worker runner: launches the Hermes binary in `chat -q` mode as the
+/// assigned profile, with that profile's CLI toolsets plus Kanban and the task's
+/// workspace/env pins, returning its pid. Output goes to the task's worker log.
 #[derive(Debug, Clone)]
 pub struct LocalCommandWorkerRunner {
-    pub program: PathBuf,
-    pub extra_args: Vec<String>,
+    program: PathBuf,
+    /// The dispatching profile's directory; workers resolve their own profile beside it.
+    profile_root: PathBuf,
 }
 
 impl LocalCommandWorkerRunner {
-    pub fn new(program: impl Into<PathBuf>) -> Self {
+    pub fn new(program: impl Into<PathBuf>, profile_root: &Path) -> Self {
         Self {
             program: program.into(),
-            extra_args: Vec::new(),
+            profile_root: profile_root.to_owned(),
         }
     }
 
-    pub fn current_exe() -> Result<Self, String> {
+    pub fn current_exe(profile_root: &Path) -> Result<Self, String> {
         std::env::current_exe()
-            .map(Self::new)
+            .map(|program| Self::new(program, profile_root))
             .map_err(|error| format!("resolve current executable: {error}"))
     }
+}
+
+/// The assigned profile's CLI toolsets plus the Kanban lifecycle tools (upstream
+/// `_resolve_worker_cli_toolsets`). `clarify` is left out: nobody can answer a worker.
+fn worker_toolsets(config: &str) -> Result<Vec<Toolset>, String> {
+    let mut toolsets = hermes_tools::cli_default_toolsets(config)
+        .map_err(|error| format!("read assignee toolsets: {error}"))?;
+    let selected = hermes_config::toolsets::platform_toolsets(config, "cli")
+        .map_err(|error| format!("read assignee toolsets: {error}"))?;
+    match &selected {
+        Some(names) => {
+            toolsets.extend(names.iter().filter_map(|name| Toolset::from_name(name)));
+            if names
+                .iter()
+                .any(|name| matches!(name.as_str(), "hermes" | "hermes-cli"))
+            {
+                toolsets.extend(WORKER_DEFAULT_TOOLSETS);
+            }
+        }
+        None => toolsets.extend(WORKER_DEFAULT_TOOLSETS),
+    }
+    toolsets.push(Toolset::KANBAN);
+    let mut unique: Vec<Toolset> = Vec::new();
+    for toolset in toolsets {
+        if toolset != Toolset::CLARIFY && !unique.contains(&toolset) {
+            unique.push(toolset);
+        }
+    }
+    Ok(unique)
+}
+
+/// Default CLI toolsets that `cli_default_toolsets` omits because they need a workspace.
+const WORKER_DEFAULT_TOOLSETS: [Toolset; 3] =
+    [Toolset::FILE, Toolset::TERMINAL, Toolset::CODE_EXECUTION];
+
+/// Append-only worker log at `<kanban home>/kanban[/boards/<board>]/logs/<task>.log`.
+fn open_worker_log(request: &WorkerSpawnRequest) -> Result<File, String> {
+    let db_path = request
+        .env
+        .get("HERMES_KANBAN_DB")
+        .map(Path::new)
+        .ok_or("worker request has no Kanban database")?;
+    let mut logs = db_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("kanban");
+    if request.board != hermes_sqlite::DEFAULT_BOARD {
+        logs = logs.join("boards").join(&request.board);
+    }
+    let logs = logs.join("logs");
+    std::fs::create_dir_all(&logs).map_err(|error| format!("create worker logs: {error}"))?;
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(logs.join(format!("{}.log", request.task.id)))
+        .map_err(|error| format!("open worker log: {error}"))
 }
 
 #[async_trait]
 impl KanbanWorkerRunner for LocalCommandWorkerRunner {
     async fn spawn(&self, request: WorkerSpawnRequest) -> Result<WorkerSpawnOutcome, String> {
+        // The worker runs in the task workspace, so no path may depend on this process's cwd.
+        let profile_root = std::path::absolute(&self.profile_root)
+            .map_err(|error| format!("resolve state directory: {error}"))?;
+        let profiles = Profiles::at(profile_root)
+            .map_err(|error| format!("resolve state directory: {error:#}"))?;
+        let profile = profiles
+            .show_details(&request.task.assignee)
+            .map_err(|error| format!("assignee profile: {error:#}"))?;
+        let config = hermes_config::profiles::read_config(&profile.path)
+            .map_err(|error| format!("read assignee config: {error:#}"))?;
+        let toolsets = worker_toolsets(&config)?;
+        let log = open_worker_log(&request)?;
+        let errors = log
+            .try_clone()
+            .map_err(|error| format!("open worker log: {error}"))?;
+
         let mut command = std::process::Command::new(&self.program);
         command
+            .arg("--state-dir")
+            .arg(profiles.state_root())
+            .arg("--profile")
+            .arg(&profile.name)
             .arg("chat")
             .arg("-q")
-            .arg(&request.prompt)
-            .arg("--toolset")
-            .arg("kanban")
-            .args(&self.extra_args);
+            .arg(&request.prompt);
+        for toolset in &toolsets {
+            command.arg("--toolset").arg(toolset.name());
+        }
+        // The CLI accepts a workspace only together with a toolset that uses it.
+        if toolsets
+            .iter()
+            .any(|toolset| WORKER_DEFAULT_TOOLSETS.contains(toolset))
+        {
+            command.arg("--workspace").arg(&request.workspace);
+        }
         if request.workspace.is_dir() {
             command.current_dir(&request.workspace);
         }
-        command.envs(&request.env);
         command
+            .env_remove("HERMES_DELEGATED_CHILD_CONTEXT")
+            .env_remove("HERMES_DELEGATED_CHILD_PROCESS_CONTEXT")
+            .envs(&request.env)
             .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let child = command
+            .stdout(log)
+            .stderr(errors);
+        // Interrupting the dispatcher must not take down the workers it handed off to.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let mut child = command
             .spawn()
             .map_err(|error| format!("spawn worker {}: {error}", self.program.display()))?;
-        Ok(WorkerSpawnOutcome {
-            pid: Some(child.id() as i64),
-        })
+        let pid = i64::from(child.id());
+        // Reap the worker when it exits so a long-lived gateway does not collect zombies.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(WorkerSpawnOutcome { pid: Some(pid) })
     }
 }
 
@@ -249,7 +352,10 @@ fn worker_env(
     env.insert("HERMES_PROFILE".to_owned(), task.assignee.clone());
     env.insert(
         "HERMES_KANBAN_DB".to_owned(),
-        store.path().to_string_lossy().into_owned(),
+        std::path::absolute(store.path())
+            .unwrap_or_else(|_| store.path().to_owned())
+            .to_string_lossy()
+            .into_owned(),
     );
     if let Some(run_id) = run_id {
         env.insert("HERMES_KANBAN_RUN_ID".to_owned(), run_id.to_string());

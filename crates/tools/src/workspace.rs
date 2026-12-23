@@ -137,6 +137,22 @@ impl Workspace {
         if overlaps(&workspace, &state) {
             return Err(scope_error("workspace and Hermes state must be separate"));
         }
+        Self::open_canonical(workspace)
+    }
+
+    /// Open a dispatched Kanban task's scratch directory, which upstream keeps inside the
+    /// profile. Only a strict descendant of a managed scratch root is accepted, so profile
+    /// configuration, credentials and databases stay out of scope.
+    pub fn open_managed_scratch(path: &Path, managed_roots: &[PathBuf]) -> io::Result<Self> {
+        if !hermes_sqlite::is_managed_scratch_path(path, managed_roots) {
+            return Err(scope_error(
+                "workspace is not a managed Kanban scratch directory",
+            ));
+        }
+        Self::open_canonical(path.canonicalize()?)
+    }
+
+    fn open_canonical(workspace: PathBuf) -> io::Result<Self> {
         Ok(Self {
             root: Dir::open_ambient_dir(&workspace, ambient_authority())?,
             path: workspace,
