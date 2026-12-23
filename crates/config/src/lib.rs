@@ -4,6 +4,7 @@ pub mod approval;
 pub mod auxiliary_task;
 pub mod browser;
 pub mod code_execution;
+pub mod completion_notices;
 pub mod credentials;
 pub mod delegation;
 pub mod document;

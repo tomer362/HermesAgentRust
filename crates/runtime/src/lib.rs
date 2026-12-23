@@ -2,8 +2,10 @@
 
 pub mod approval;
 pub mod compaction;
+pub mod completion_notices;
 pub mod cron_expression;
 pub mod cron_planning;
+pub mod monitoring;
 pub mod pricing;
 pub mod subagent;
 

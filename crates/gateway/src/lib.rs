@@ -23,6 +23,7 @@ pub mod matrix;
 pub mod mattermost;
 pub mod media;
 pub mod messaging;
+pub mod monitoring;
 pub mod ntfy;
 pub mod pairing;
 pub mod platform;
