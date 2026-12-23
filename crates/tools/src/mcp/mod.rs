@@ -7,7 +7,8 @@
 //! fail-closed validation, reconnect/retry policy, `initialize` / `tools/list` pagination /
 //! `tools/call`, resources/prompts discovery and utility tools, server notification refresh,
 //! injectable sampling/elicitation handlers, interactive OAuth (PKCE loopback, DCR, device flow),
-//! schema caching and a bounded multi-server supervisor.
+//! schema caching, a bounded multi-server supervisor and the shared per-profile connections that
+//! CLI, gateway, RPC and cron sessions draw their tools from.
 
 pub mod cache;
 pub mod client;
@@ -17,6 +18,7 @@ pub mod interactive;
 pub mod oauth;
 pub mod registry;
 pub mod schema;
+pub mod session;
 pub mod supervisor;
 pub mod transport;
 
@@ -57,6 +59,7 @@ pub use schema::{
     AdaptedTool, adapt_server_tools, adapt_tool, adapt_utility_tool, normalize_input_schema,
     utility_tool_specs,
 };
+pub use session::{McpSelection, SessionTools, server_name, session_tools, shutdown_sessions};
 pub use supervisor::{
     McpSupervisor, SupervisedServer, SupervisedServerSnapshot, SupervisorState,
     supervised_from_client,

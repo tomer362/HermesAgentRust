@@ -745,6 +745,17 @@ impl Tools {
         self
     }
 
+    /// The attached MCP tools, for handing to delegated children.
+    pub fn mcp_tools(&self) -> Vec<crate::mcp::McpTool> {
+        self.tools
+            .iter()
+            .filter_map(|tool| match tool {
+                Tool::Mcp(tool) => Some(tool.as_ref().clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Attach every registered tool from an [`crate::mcp::McpToolSet`].
     pub fn with_mcp_toolset(self, toolset: crate::mcp::McpToolSet) -> Self {
         self.with_mcp_tools(toolset.into_tools())

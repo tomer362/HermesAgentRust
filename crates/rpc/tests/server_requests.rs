@@ -730,3 +730,51 @@ async fn websocket_real_clarify_round_trip_uses_clarify_lock() {
     let _ = ws.close(None).await;
     let _ = task.await;
 }
+
+#[tokio::test]
+async fn rpc_turns_call_configured_mcp_tools() {
+    let Some(python) = ["python3", "python"].into_iter().find_map(|name| {
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|dir| dir.join(name))
+            .find(|candidate| candidate.is_file())
+    }) else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tools/tests/fake_mcp_server.py");
+    let trace = dir.path().join("trace.jsonl");
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        format!(
+            "mcp_servers:\n  fake:\n    command: {}\n    args: [{}]\n    env:\n      FAKE_MCP_TRACE: {}\n",
+            json!(python),
+            json!(script),
+            json!(trace)
+        ),
+    )
+    .unwrap();
+    let fixture = write_fixture(
+        &dir,
+        r#"[
+            {"reply": {"type": "tool_calls", "calls": [
+                {"id": "call-1", "name": "mcp__fake__echo", "arguments": {"text": "over mcp"}}
+            ]}},
+            {"reply": {"type": "text", "chunks": ["Done"]}}
+        ]"#,
+    );
+    let mut wire = Wire::connect(RpcServer::with_fixture(dir.path().to_path_buf(), fixture)).await;
+    wire.capabilities().await;
+    let sid = wire.create_session(json!({})).await;
+    wire.request("prompt.submit", json!({"session_id": sid, "text": "go"}))
+        .await;
+    let completion = wire.wait_for_event("message.complete").await;
+    assert_eq!(completion["params"]["payload"]["text"], "Done");
+    let calls = std::fs::read_to_string(&trace)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|message| message["method"] == "tools/call")
+        .count();
+    assert_eq!(calls, 1);
+}

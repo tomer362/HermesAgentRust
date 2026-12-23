@@ -1463,11 +1463,18 @@ async fn prepare_gateway_turn(
         .or_else(|| custom.as_ref().and_then(|route| route.model.clone()))
         .context("model.default is required for the gateway")?;
     let served_model = model_name.clone();
-    let tools = gateway_tools(
+    let tools_source = profiles::read_config(profile_root)?;
+    let mcp = hermes_tools::mcp::session_tools(
         profile_root,
-        &profiles::read_config(profile_root)?,
-        platform,
-    )?;
+        &hermes_tools::mcp::McpSelection::Configured(
+            platform_toolsets(&tools_source, platform).context("read selected profile toolsets")?,
+        ),
+    )
+    .await;
+    for problem in &mcp.problems {
+        eprintln!("warning: {problem}");
+    }
+    let tools = gateway_tools(profile_root, &tools_source, platform)?.with_mcp_tools(mcp.tools);
     let max_model_calls = config.max_turns.unwrap_or(usize::MAX);
     let mode = match &custom {
         Some(route) => route.mode,
@@ -1557,6 +1564,7 @@ async fn prepare_gateway_turn(
             workspace_root: tools.workspace_root().map(PathBuf::from),
             workspace_state: profile_root.to_path_buf(),
             toolsets: tools.selected_toolsets(),
+            mcp_tools: tools.mcp_tools(),
             depth: 0,
             parent_session_id: Some(session_id.clone()),
             parent_model: model_name.clone(),
