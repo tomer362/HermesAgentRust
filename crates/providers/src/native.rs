@@ -178,10 +178,11 @@ pub fn resolve_aws_auth(
                 .and_then(|value| clean(Some(value)))
         })
         .or_else(|| credentials::secret("AWS_BEARER_TOKEN_BEDROCK"));
-    if let Some(token) = bearer {
-        if token != "aws-sdk" && token != "no-key-required" {
-            return Ok(AwsAuth::Bearer(token));
-        }
+    if let Some(token) = bearer
+        && token != "aws-sdk"
+        && token != "no-key-required"
+    {
+        return Ok(AwsAuth::Bearer(token));
     }
     if let (Some(access), Some(secret)) = (
         clean(credentials::secret("AWS_ACCESS_KEY_ID")),
@@ -414,10 +415,8 @@ pub fn resolve_gemini_auth(
                     false
                 } else if key_looks_oauth {
                     true
-                } else if key_looks_express {
-                    false
                 } else {
-                    true
+                    !key_looks_express
                 }
             } else {
                 false

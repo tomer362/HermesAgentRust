@@ -423,13 +423,6 @@ pub fn builtin_route(name: &str) -> Result<Option<Route>, String> {
         }
     };
     let mode = crate::registry::declared_api_mode(profile)
-        .or_else(|| {
-            if canonical == "azure-foundry" {
-                None
-            } else {
-                None
-            }
-        })
         .unwrap_or_else(|| ApiMode::infer_from_url(&base_url));
     Ok(Some(Route {
         provider: canonical.to_owned(),

@@ -213,7 +213,7 @@ impl Bedrock {
         key: Option<String>,
     ) -> Result<RequestBuilder, AdapterError> {
         let auth = resolve_aws_auth(&self.native, key.as_deref(), &self.base_url)
-            .map_err(|message| io::Error::other(message))?;
+            .map_err(io::Error::other)?;
         match auth {
             AwsAuth::Bearer(token) => Ok(request.bearer_auth(token)),
             AwsAuth::SigV4 {
@@ -655,11 +655,10 @@ fn convert_messages(
         }
         if let Some(last) = messages.last_mut()
             && last["role"] == role
+            && let Some(content) = last["content"].as_array_mut()
         {
-            if let Some(content) = last["content"].as_array_mut() {
-                content.extend(blocks);
-                return;
-            }
+            content.extend(blocks);
+            return;
         }
         messages.push(json!({"role": role, "content": blocks}));
     }
@@ -1016,7 +1015,7 @@ async fn read_stream(
                 break;
             }
             let total = u32::from_be_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]) as usize;
-            if total < 16 || total > super::MAX_RESPONSE_BYTES {
+            if !(16..=super::MAX_RESPONSE_BYTES).contains(&total) {
                 return Err(io::Error::other("invalid Bedrock event frame length").into());
             }
             if buffer.len() < total {

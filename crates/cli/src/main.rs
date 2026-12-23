@@ -1815,7 +1815,7 @@ async fn run() -> Result<()> {
                         custom
                             .as_ref()
                             .map(|route| route.provider.as_str())
-                            .or_else(|| config.provider.as_deref()),
+                            .or(config.provider.as_deref()),
                         api_mode_arg,
                         config.api_mode.as_deref(),
                         &base_url,

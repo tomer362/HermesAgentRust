@@ -222,7 +222,7 @@ impl Gemini {
             &self.native,
             key.as_deref(),
         )
-        .map_err(|message| io::Error::other(message))?;
+        .map_err(io::Error::other)?;
         let request = match auth {
             GeminiAuth::ApiKey(key) => request.header("x-goog-api-key", key),
             GeminiAuth::Bearer(token) => request.bearer_auth(token),
@@ -809,7 +809,7 @@ fn gemini_version(model: &str) -> (u64, u64) {
     let Some(rest) = bare.strip_prefix("gemini-") else {
         return (0, 0);
     };
-    let mut parts = rest.splitn(2, |c| c == '-' || c == '.');
+    let mut parts = rest.splitn(2, ['-', '.']);
     let major = parts
         .next()
         .and_then(|value| value.parse::<u64>().ok())
@@ -883,13 +883,7 @@ fn gemini_thinking_config(model: &str, reasoning: Option<&ReasoningConfig>) -> O
     if uses_thinking_level(&bare) {
         let level = match effort.as_str() {
             "minimal" | "low" => "low",
-            "high" | "xhigh" | "max" | "ultra" => {
-                if bare.contains("pro") {
-                    "high"
-                } else {
-                    "high"
-                }
-            }
+            "high" | "xhigh" | "max" | "ultra" => "high",
             _ => {
                 if bare.contains("pro") {
                     "low"
@@ -907,10 +901,9 @@ fn function_call_signature(reasoning: &[Value], name: &str) -> Option<String> {
     for item in reasoning {
         if item.get("type").and_then(Value::as_str) == Some("google_tool_signature")
             && item.get("name").and_then(Value::as_str) == Some(name)
+            && let Some(signature) = item.get("thought_signature").and_then(Value::as_str)
         {
-            if let Some(signature) = item.get("thought_signature").and_then(Value::as_str) {
-                return Some(signature.to_owned());
-            }
+            return Some(signature.to_owned());
         }
     }
     None
