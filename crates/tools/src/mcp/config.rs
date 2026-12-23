@@ -109,6 +109,18 @@ pub struct OAuthConfig {
     pub client_secret: Option<String>,
     pub scope: Option<String>,
     pub token_endpoint: Option<String>,
+    /// Injectable authorization endpoint (overrides metadata discovery).
+    pub authorization_endpoint: Option<String>,
+    /// Injectable RFC 7591 dynamic client registration endpoint.
+    pub registration_endpoint: Option<String>,
+    /// Injectable RFC 8628 device authorization endpoint.
+    pub device_authorization_endpoint: Option<String>,
+    pub client_name: Option<String>,
+    pub redirect_host: Option<String>,
+    pub redirect_uri: Option<String>,
+    pub redirect_port: Option<u16>,
+    /// `browser` (default) or `device`.
+    pub flow: Option<String>,
     pub user_agent: Option<String>,
     pub timeout: Option<Duration>,
 }
@@ -125,6 +137,10 @@ pub struct ServerConfig {
     pub tool_timeout: Duration,
     pub connect_timeout: Duration,
     pub tool_filter: ToolFilter,
+    /// Generated resource utility tools (`tools.resources`, default on).
+    pub resources_enabled: bool,
+    /// Generated prompt utility tools (`tools.prompts`, default on).
+    pub prompts_enabled: bool,
     pub trust: TrustTier,
     /// `transport: sse` selects the legacy SSE transport; absent/`http`/`streamable-http`
     /// selects Streamable HTTP. Unknown values fail closed when connecting.
@@ -159,6 +175,8 @@ impl ServerConfig {
             tool_timeout: Duration::from_secs_f64(DEFAULT_TOOL_TIMEOUT_SECS),
             connect_timeout: Duration::from_secs_f64(DEFAULT_CONNECT_TIMEOUT_SECS),
             tool_filter: ToolFilter::default(),
+            resources_enabled: true,
+            prompts_enabled: true,
             trust: TrustTier::Full,
             transport: None,
             auth: None,
@@ -298,6 +316,7 @@ fn parse_server(
         .and_then(numeric_positive)
         .unwrap_or(DEFAULT_CONNECT_TIMEOUT_SECS);
     let tool_filter = parse_tool_filter(map.get("tools"));
+    let (resources_enabled, prompts_enabled) = parse_utility_flags(map.get("tools"));
     let trust = TrustTier::parse(map.get("trust"));
     let transport = text("transport")
         .map(|value| value.trim().to_owned())
@@ -333,6 +352,8 @@ fn parse_server(
         tool_timeout: Duration::from_secs_f64(tool_timeout),
         connect_timeout: Duration::from_secs_f64(connect_timeout),
         tool_filter,
+        resources_enabled,
+        prompts_enabled,
         trust,
         transport,
         auth,
@@ -380,6 +401,16 @@ fn parse_string_maps(
     (parsed_env, headers)
 }
 
+fn parse_utility_flags(tools: Option<&SchemaValue>) -> (bool, bool) {
+    let Some(SchemaValue::Map(filter)) = tools else {
+        return (true, true);
+    };
+    (
+        boolish(filter.get("resources"), true),
+        boolish(filter.get("prompts"), true),
+    )
+}
+
 fn parse_oauth(
     value: Option<&SchemaValue>,
     env: &dyn Fn(&str) -> Option<String>,
@@ -396,11 +427,24 @@ fn parse_oauth(
         .get("timeout")
         .and_then(numeric_positive)
         .map(Duration::from_secs_f64);
+    let redirect_port = text("redirect_port")
+        .and_then(|raw| raw.trim().parse::<f64>().ok())
+        .filter(|port| port.is_finite() && *port >= 0.0 && *port <= 65535.0)
+        .map(|port| port as u16);
     OAuthConfig {
         client_id: text("client_id").filter(|value| !value.is_empty()),
         client_secret: text("client_secret").filter(|value| !value.is_empty()),
         scope: text("scope").filter(|value| !value.is_empty()),
         token_endpoint: text("token_endpoint").filter(|value| !value.is_empty()),
+        authorization_endpoint: text("authorization_endpoint").filter(|value| !value.is_empty()),
+        registration_endpoint: text("registration_endpoint").filter(|value| !value.is_empty()),
+        device_authorization_endpoint: text("device_authorization_endpoint")
+            .filter(|value| !value.is_empty()),
+        client_name: text("client_name").filter(|value| !value.is_empty()),
+        redirect_host: text("redirect_host").filter(|value| !value.is_empty()),
+        redirect_uri: text("redirect_uri").filter(|value| !value.is_empty()),
+        redirect_port,
+        flow: text("flow").filter(|value| !value.is_empty()),
         user_agent: text("user_agent").filter(|value| !value.is_empty()),
         timeout,
     }
