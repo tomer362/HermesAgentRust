@@ -353,12 +353,31 @@ impl CronExecutions {
         Ok(changed == 1)
     }
 
-    /// Replace a terminal attempt's `queued` delivery outcome with the real result.
+    /// Replace a terminal attempt's `queued` delivery outcome with the real result. A crashed
+    /// attempt terminalized as `unknown` with no outcome also accepts the queue's failed result.
     pub fn settle_delivery_outcome(&self, id: &str, outcome: &str) -> Result<bool, AdapterError> {
         let connection = open_conn(&self.root)?;
         let changed = connection.execute(
             "UPDATE executions SET delivery_outcome=?
-             WHERE id=? AND delivery_outcome='queued'
+             WHERE id=? AND (delivery_outcome='queued'
+                              OR (delivery_outcome IS NULL AND status='unknown'))
+               AND status IN ('completed','failed','unknown')",
+            params![outcome, id],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Rewrite an earlier inline delivery failure when a ledger retry later succeeds (or fails
+    /// terminally). Only `queued`/`failed` outcomes of a terminal attempt are eligible.
+    pub fn settle_delivery_retry_outcome(
+        &self,
+        id: &str,
+        outcome: &str,
+    ) -> Result<bool, AdapterError> {
+        let connection = open_conn(&self.root)?;
+        let changed = connection.execute(
+            "UPDATE executions SET delivery_outcome=?
+             WHERE id=? AND delivery_outcome IN ('queued','failed')
                AND status IN ('completed','failed','unknown')",
             params![outcome, id],
         )?;
