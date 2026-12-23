@@ -221,8 +221,14 @@ async fn posts_responses_request_with_filters_and_extracts_text_and_citations() 
     assert_eq!(result["credential_source"], "xai");
     assert_eq!(result["tool"], "x_search");
     assert_eq!(result["model"], "grok-4.5");
-    assert_eq!(result["answer"], "People on X are discussing xAI's latest launch.");
-    assert_eq!(result["citations"][0]["url"], "https://x.com/example/status/1");
+    assert_eq!(
+        result["answer"],
+        "People on X are discussing xAI's latest launch."
+    );
+    assert_eq!(
+        result["citations"][0]["url"],
+        "https://x.com/example/status/1"
+    );
     assert_eq!(result["inline_citations"], json!([]));
     assert_eq!(result["degraded"], false);
     assert_eq!(result["degraded_reason"], Value::Null);
@@ -294,8 +300,7 @@ async fn returns_structured_http_errors_and_retries_server_failures_and_timeouts
     let (base, calls, responses) = serve().await;
     responses.lock().unwrap().push_back((
         403,
-        json!({"code": "forbidden", "error": "x_search is not enabled for this model"})
-            .to_string(),
+        json!({"code": "forbidden", "error": "x_search is not enabled for this model"}).to_string(),
     ));
     let result = parse(
         &tool(&fixture.profile, &base)
@@ -306,11 +311,17 @@ async fn returns_structured_http_errors_and_retries_server_failures_and_timeouts
     assert_eq!(result["provider"], "xai");
     assert_eq!(result["tool"], "x_search");
     assert_eq!(result["error_type"], "HTTPError");
-    assert_eq!(result["error"], "forbidden: x_search is not enabled for this model");
+    assert_eq!(
+        result["error"],
+        "forbidden: x_search is not enabled for this model"
+    );
     assert_eq!(calls.lock().unwrap().len(), 1);
 
     // 500 then 200: retried (config retries defaults to 2) and the second answer is returned.
-    responses.lock().unwrap().push_back((500, "upstream exploded".to_owned()));
+    responses
+        .lock()
+        .unwrap()
+        .push_back((500, "upstream exploded".to_owned()));
     responses
         .lock()
         .unwrap()
@@ -326,7 +337,10 @@ async fn returns_structured_http_errors_and_retries_server_failures_and_timeouts
 
     // Four 500s exceed the two retries (three attempts total).
     for _ in 0..3 {
-        responses.lock().unwrap().push_back((502, "bad gateway".to_owned()));
+        responses
+            .lock()
+            .unwrap()
+            .push_back((502, "bad gateway".to_owned()));
     }
     let exhausted = parse(
         &tool(&fixture.profile, &base)
@@ -362,7 +376,9 @@ async fn validates_arguments_before_spending_a_call() {
     ] {
         let result = parse(&search.invoke(&arguments).await);
         assert!(
-            result["error"].as_str().is_some_and(|error| error.contains(needle)),
+            result["error"]
+                .as_str()
+                .is_some_and(|error| error.contains(needle)),
             "{arguments}: {result}"
         );
     }
@@ -373,7 +389,9 @@ async fn validates_arguments_before_spending_a_call() {
 async fn prefers_api_key_over_oauth_and_falls_back_to_oauth_store() {
     let fixture = Fixture::new();
     let (base, calls, responses) = serve().await;
-    fixture.config(&format!("x_search:\n  base_url: {base}\n  model: custom-model\n  reasoning_effort: high\n"));
+    fixture.config(&format!(
+        "x_search:\n  base_url: {base}\n  model: custom-model\n  reasoning_effort: high\n"
+    ));
     std::fs::write(
         fixture.profile.join("auth.json"),
         json!({

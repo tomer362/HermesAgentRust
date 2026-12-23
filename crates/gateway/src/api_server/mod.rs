@@ -1,17 +1,17 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fmt;
 use std::future::Future;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use axum::ServiceExt;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -35,7 +35,7 @@ use hermes_tools::profile_config as profiles;
 use hermes_tools::workspace::Workspace;
 use hermes_tools::{Tools, Toolset};
 use messages::{ChatRequestError, ChatTurn, coerce_request_bool, parse_chat_messages};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::convert::Infallible;
 use subtle::ConstantTimeEq;
@@ -153,6 +153,133 @@ fn derive_chat_session_id(
         .expect("derived session IDs are valid")
 }
 
+/// Bounded in-process API metrics for `/health/detailed` (upstream adapter counters).
+#[derive(Default)]
+struct ApiMetrics {
+    inner: Mutex<ApiMetricsInner>,
+}
+
+#[derive(Default)]
+struct ApiMetricsInner {
+    day: String,
+    requests: u64,
+    messages: u64,
+    tokens: u64,
+    last_request_at: Option<f64>,
+    latency_ms: VecDeque<f64>,
+}
+
+const METRICS_LATENCY_SAMPLES: usize = 256;
+
+impl ApiMetrics {
+    fn today() -> String {
+        chrono::Utc::now().format("%Y-%m-%d").to_string()
+    }
+
+    fn record(&self, usage: TokenUsage, latency_seconds: f64) {
+        let day = Self::today();
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.day != day {
+            inner.day = day.clone();
+            inner.requests = 0;
+            inner.messages = 0;
+            inner.tokens = 0;
+            inner.last_request_at = None;
+            inner.latency_ms.clear();
+        }
+        inner.day = day;
+        inner.requests = inner.requests.saturating_add(1);
+        inner.messages = inner.messages.saturating_add(1);
+        inner.tokens = inner.tokens.saturating_add(
+            usage
+                .input_tokens
+                .saturating_add(usage.output_tokens)
+                .saturating_add(usage.cache_read_tokens)
+                .saturating_add(usage.cache_write_tokens),
+        );
+        inner.last_request_at = Some(now_secs_f64());
+        inner
+            .latency_ms
+            .push_back((latency_seconds * 1000.0).max(0.0));
+        while inner.latency_ms.len() > METRICS_LATENCY_SAMPLES {
+            inner.latency_ms.pop_front();
+        }
+    }
+
+    fn snapshot(&self, active_runs: usize, stored_runs: usize) -> Value {
+        let day = Self::today();
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.day != day {
+            inner.day = day.clone();
+            inner.requests = 0;
+            inner.messages = 0;
+            inner.tokens = 0;
+            inner.last_request_at = None;
+            inner.latency_ms.clear();
+        }
+        inner.day = day.clone();
+        let latency_p95_ms = if inner.latency_ms.is_empty() {
+            Value::Null
+        } else {
+            let mut sorted: Vec<f64> = inner.latency_ms.iter().copied().collect();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            let index = (((sorted.len() as f64) * 0.95).ceil() as usize)
+                .saturating_sub(1)
+                .min(sorted.len() - 1);
+            json!(sorted[index])
+        };
+        let host = env::var("API_SERVER_HOST")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_HOST.to_owned());
+        let port = env::var("API_SERVER_PORT")
+            .ok()
+            .and_then(|value| value.parse::<u16>().ok())
+            .unwrap_or(DEFAULT_PORT);
+        let heartbeat = iso_now();
+        let iso = |stamp: Option<f64>| -> Value {
+            stamp
+                .and_then(|seconds| {
+                    chrono::DateTime::<chrono::Utc>::from_timestamp(seconds as i64, 0)
+                        .map(|value| value.to_rfc3339())
+                })
+                .map_or(Value::Null, Value::String)
+        };
+        json!({
+            "host": host,
+            "port": port,
+            "active_runs": active_runs,
+            "stored_runs": stored_runs,
+            "last_request_at": iso(inner.last_request_at),
+            "last_heartbeat": heartbeat,
+            "metrics_today": {
+                "day": day,
+                "requests": inner.requests,
+                "messages": inner.messages,
+                "tokens": inner.tokens,
+                "latency_p95_ms": latency_p95_ms,
+            },
+        })
+    }
+}
+
+fn now_secs_f64() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+
+fn iso_now() -> String {
+    chrono::Utc::now().to_rfc3339()
+}
+
 #[derive(Clone)]
 struct GatewayState {
     api_key: Arc<str>,
@@ -181,6 +308,8 @@ struct GatewayState {
     reviews: Arc<GatewayReviews>,
     /// Dashboard authentication state, session cookies, WS tickets and bound-host guard.
     dashboard: Arc<dashboard::DashboardState>,
+    /// Lightweight API-server metrics surfaced by `/health/detailed`.
+    metrics: Arc<ApiMetrics>,
     /// JSON-RPC chat server shared by authenticated dashboard `/api/ws` connections.
     ws_chat: Arc<hermes_rpc::RpcServer>,
 }
@@ -229,6 +358,7 @@ impl GatewayState {
                 dashboard::DashboardState::from_environment()
                     .context("initialize dashboard authentication")?,
             ),
+            metrics: Arc::new(ApiMetrics::default()),
             ws_chat: Arc::new(hermes_rpc::RpcServer::with_profile_backend(profile_root)),
         })
     }
@@ -334,8 +464,12 @@ fn router(state: GatewayState) -> Router {
     let gateway = Router::new()
         .route("/health", get(health))
         .route("/v1/health", get(health))
+        .route("/health/detailed", get(health_detailed))
         .route("/v1/models", get(models))
+        .route("/api/model/options", get(dashboard::compat_model_options))
         .route("/v1/capabilities", get(capabilities))
+        .route("/v1/skills", get(skills))
+        .route("/v1/toolsets", get(toolsets))
         .route(
             "/api/sessions",
             get(dashboard::compat_sessions_list)
@@ -547,6 +681,10 @@ async fn chat_completions(
     if !authorized(&headers, &state.api_key) {
         return auth_error();
     }
+    if let Some(response) = drain_refusal(&state.profile_root) {
+        return response;
+    }
+    let started_at = Instant::now();
     // Chat Completions turns share `max_concurrent_runs` with `/v1/runs`, as upstream's
     // `active_agent_work_count` counts every live API turn.
     let Some(slot) = state.runs.begin_turn() else {
@@ -670,6 +808,9 @@ async fn chat_completions(
     };
     match outcome {
         Ok(completed) => {
+            state
+                .metrics
+                .record(completed.usage, started_at.elapsed().as_secs_f64());
             let mut response = Json(json!({
             "id": format!("chatcmpl-{}", completed.session_id),
             "object": "chat.completion",
@@ -2015,6 +2156,336 @@ async fn health() -> Json<Value> {
         "platform": "hermes-agent",
         "version": VERSION,
     }))
+}
+
+const DRAIN_REQUEST_FILE: &str = ".drain_request.json";
+const DRAIN_REQUEST_MAX_AGE_SECONDS: f64 = 3600.0;
+
+/// Upstream `current_instantiation_epoch`: `<boot_id>:<pid1_start>` when readable, else "".
+/// Non-Linux hosts return "" so the epoch staleness check is disabled (never fail-closed).
+fn current_instantiation_epoch() -> String {
+    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map(|value| value.trim().to_owned())
+        .unwrap_or_default();
+    let pid1_start = std::fs::read_to_string("/proc/1/stat")
+        .ok()
+        .and_then(|stat| {
+            let tail = stat.rsplit_once(')')?.1;
+            tail.split_whitespace().nth(19).map(str::to_owned)
+        })
+        .unwrap_or_default();
+    if boot_id.is_empty() && pid1_start.is_empty() {
+        String::new()
+    } else {
+        format!("{boot_id}:{pid1_start}")
+    }
+}
+
+/// A present marker reads as draining unless it carries a definite staleness signal (a
+/// different instantiation epoch or a `requested_at` older than one hour). Malformed or
+/// unparseable bodies stay drain-active, matching upstream's fail-safe quiescing rule.
+fn drain_marker_active(path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(body) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else {
+        return true;
+    };
+    let Some(object) = body.as_object() else {
+        return true;
+    };
+    let current = current_instantiation_epoch();
+    if let Some(epoch) = object.get("epoch").and_then(Value::as_str)
+        && !current.is_empty()
+        && !epoch.is_empty()
+        && epoch != current
+    {
+        return false;
+    }
+    if let Some(requested_at) = object.get("requested_at").and_then(Value::as_str)
+        && let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(requested_at)
+    {
+        let age = (chrono::Utc::now() - parsed.with_timezone(&chrono::Utc)).num_seconds() as f64;
+        if age > DRAIN_REQUEST_MAX_AGE_SECONDS {
+            return false;
+        }
+    }
+    true
+}
+
+fn drain_launch_home(profile_root: &Path) -> Option<PathBuf> {
+    if profile_root
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        == Some("profiles")
+    {
+        return profile_root
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+    }
+    None
+}
+
+fn drain_requested(profile_root: &Path) -> bool {
+    if drain_marker_active(&profile_root.join(DRAIN_REQUEST_FILE)) {
+        return true;
+    }
+    drain_launch_home(profile_root)
+        .filter(|home| home != profile_root)
+        .is_some_and(|home| drain_marker_active(&home.join(DRAIN_REQUEST_FILE)))
+}
+
+fn drain_refusal(profile_root: &Path) -> Option<Response> {
+    if !drain_requested(profile_root) {
+        return None;
+    }
+    let mut response = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "error": {
+                "message": "Gateway is draining existing work; retry shortly.",
+                "type": "server_error",
+                "code": "gateway_draining",
+            }
+        })),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    Some(response)
+}
+
+fn readiness_check(status: &str, detail: Option<String>, extra: Value) -> Value {
+    let mut object = Map::new();
+    object.insert("status".to_owned(), json!(status));
+    if let Some(detail) = detail {
+        object.insert("detail".to_owned(), json!(detail));
+    }
+    if let (Some(extra), Some(map)) = (extra.as_object(), Some(&mut object)) {
+        for (key, value) in extra {
+            map.insert(key.clone(), value.clone());
+        }
+    }
+    Value::Object(object)
+}
+
+/// `GET /health/detailed` — authenticated gateway state, platforms, readiness and metrics.
+async fn health_detailed(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state.api_key) {
+        return auth_error();
+    }
+    let root = state.profile_root.clone();
+    let (state_db, config_check) = tokio::task::spawn_blocking(move || {
+        let db_path = root.join("sessions.sqlite3");
+        let state_db = if !db_path.exists() {
+            readiness_check("ok", None, json!({}))
+        } else {
+            match hermes_sqlite::session_store_health(&db_path) {
+                Ok(None) => readiness_check("ok", None, json!({})),
+                Ok(Some(_)) => {
+                    readiness_check("unavailable", Some("corrupt".to_owned()), json!({}))
+                }
+                Err(_) => readiness_check("unavailable", Some("unreadable".to_owned()), json!({})),
+            }
+        };
+        let config_path = root.join("config.yaml");
+        let config_check = match std::fs::read_to_string(&config_path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                readiness_check("ok", Some("using defaults".to_owned()), json!({}))
+            }
+            Err(_) => readiness_check(
+                "degraded",
+                Some("config backend unavailable".to_owned()),
+                json!({}),
+            ),
+            Ok(source) => match hermes_config::document::merged_config(&source) {
+                Ok(Value::Object(_)) => readiness_check("ok", None, json!({})),
+                Ok(_) => readiness_check(
+                    "degraded",
+                    Some("top level is not a mapping".to_owned()),
+                    json!({}),
+                ),
+                Err(_) => readiness_check("degraded", Some("invalid config".to_owned()), json!({})),
+            },
+        };
+        (state_db, config_check)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        (
+            readiness_check("unavailable", Some("probe failed".to_owned()), json!({})),
+            readiness_check("degraded", Some("probe failed".to_owned()), json!({})),
+        )
+    });
+    let draining = drain_requested(&state.profile_root);
+    let gateway_state = if draining { "draining" } else { "running" };
+    let (active_runs, stored_runs) = state.runs.counts();
+    let processes = state
+        .processes
+        .list()
+        .get("processes")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| row.get("status").and_then(Value::as_str) == Some("running"))
+                .count()
+        })
+        .unwrap_or(0);
+    let readiness_checks = json!({
+        "state_db": state_db,
+        "session_store": state_db,
+        "config": config_check,
+        "model": readiness_check(
+            if state.model_name.trim().is_empty() { "degraded" } else { "ok" },
+            None,
+            json!({}),
+        ),
+        "disk": readiness_check("ok", Some("disk probe not ported".to_owned()), json!({})),
+        "gateway": readiness_check(
+            "ok",
+            None,
+            json!({"state": gateway_state, "connected_platforms": 1, "platforms": 1}),
+        ),
+        "background_queues": readiness_check(
+            "ok",
+            None,
+            json!({
+                "active_api_runs": active_runs,
+                "process_completions": 0,
+                "active_delegations": 0,
+                "active_background_processes": processes,
+            }),
+        ),
+    });
+    let all_ok = readiness_checks.as_object().is_some_and(|checks| {
+        checks
+            .values()
+            .all(|check| check.get("status").and_then(Value::as_str) == Some("ok"))
+    });
+    let readiness_status = if all_ok { "ok" } else { "degraded" };
+    let readiness = json!({
+        "status": readiness_status,
+        "checks": readiness_checks,
+    });
+    let api_status = state.metrics.snapshot(active_runs, stored_runs);
+    let metrics_today = api_status
+        .get("metrics_today")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let last_heartbeat = api_status
+        .get("last_heartbeat")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let gateway_running = true;
+    let drainable_state = matches!(gateway_state, "running" | "degraded");
+    let gateway_drainable = gateway_running && drainable_state;
+    let active_agents = active_runs;
+    let gateway_busy = gateway_drainable && active_agents > 0;
+    Json(json!({
+        "status": readiness_status,
+        "readiness": readiness,
+        "platform": "hermes-agent",
+        "version": VERSION,
+        "gateway_state": gateway_state,
+        "platforms": {
+            "api_server": {
+                "state": "connected",
+                "metrics": api_status,
+            },
+        },
+        "api_server": api_status,
+        "metrics_today": metrics_today,
+        "last_heartbeat": last_heartbeat,
+        "active_agents": active_agents,
+        "gateway_busy": gateway_busy,
+        "gateway_drainable": gateway_drainable,
+        "exit_reason": null,
+        "updated_at": iso_now(),
+        "pid": std::process::id(),
+    }))
+    .into_response()
+}
+
+fn query_flag(query: &HashMap<String, String>, key: &str, default: bool) -> bool {
+    match query
+        .get(key)
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("1" | "true" | "yes" | "on") => true,
+        Some("0" | "false" | "no" | "off") => false,
+        _ => default,
+    }
+}
+
+/// `GET /api/model/options` — authenticated API-server model inventory. The dashboard route
+/// uses the same path through its own auth gate; compat dispatch in `dashboard` selects this
+/// handler for API_SERVER_KEY callers, matching upstream's native route.
+async fn model_options(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if !authorized(&headers, &state.api_key) {
+        return auth_error();
+    }
+    let include_unconfigured = query_flag(&query, "include_unconfigured", true);
+    let explicit_only = query_flag(&query, "explicit_only", false);
+    Json(dashboard::model_options_payload(
+        &state,
+        include_unconfigured,
+        explicit_only,
+    ))
+    .into_response()
+}
+
+/// `GET /v1/skills` — deterministic name/description/category listing of profile skills.
+async fn skills(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state.api_key) {
+        return auth_error();
+    }
+    let root = state.profile_root.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        hermes_tools::skills_list::catalog_for_dashboard(&root)
+    })
+    .await;
+    match result {
+        Ok(Ok(rows)) => {
+            let data: Vec<Value> = rows
+                .into_iter()
+                .map(|row| {
+                    json!({
+                        "name": row.get("name").cloned().unwrap_or(Value::Null),
+                        "description": row.get("description").cloned().unwrap_or(Value::Null),
+                        "category": row.get("category").cloned().unwrap_or(Value::Null),
+                    })
+                })
+                .collect();
+            Json(json!({"object": "list", "data": data})).into_response()
+        }
+        _ => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to enumerate skills",
+            "server_error",
+        ),
+    }
+}
+
+/// `GET /v1/toolsets` — api_server toolsets with enabled/configured state and tool names.
+async fn toolsets(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state.api_key) {
+        return auth_error();
+    }
+    let rows = dashboard::toolset_rows(&state);
+    Json(json!({
+        "object": "list",
+        "platform": "api_server",
+        "data": rows,
+    }))
+    .into_response()
 }
 
 async fn models(State(state): State<GatewayState>, headers: HeaderMap) -> Response {

@@ -210,7 +210,10 @@ impl DesktopProjectTool {
             if name.is_empty() {
                 return Ok(json!({"success": false, "error": "name is required"}));
             }
-            let folder = path.map(str::trim).filter(|path| !path.is_empty()).map(normalize_path);
+            let folder = path
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(normalize_path);
             let mut connection = self.connect()?;
             if let Some(folder) = folder.as_deref()
                 && let Some(existing) = find_by_primary_path(&connection, folder)?
@@ -266,7 +269,9 @@ impl DesktopProjectTool {
             let token = token.trim();
             let connection = self.connect()?;
             let Some(project) = resolve_project(&connection, token)? else {
-                return Ok(json!({"success": false, "error": format!("no project matching '{token}'")}));
+                return Ok(
+                    json!({"success": false, "error": format!("no project matching '{token}'")}),
+                );
             };
             let primary = project_primary(&connection, &project.id, project.primary_path.clone())?;
             let (moved, reason) = self.apply_workspace(&primary, &project.name);
@@ -469,10 +474,7 @@ fn project_primary(
     }
 }
 
-fn find_by_primary_path(
-    connection: &Connection,
-    path: &str,
-) -> Result<Option<ProjectRow>, String> {
+fn find_by_primary_path(connection: &Connection, path: &str) -> Result<Option<ProjectRow>, String> {
     let mut statement = connection
         .prepare(
             "SELECT id, slug, name, primary_path FROM projects WHERE archived = 0 ORDER BY created_at ASC",
@@ -500,10 +502,7 @@ fn find_by_primary_path(
     Ok(None)
 }
 
-fn resolve_project(
-    connection: &Connection,
-    token: &str,
-) -> Result<Option<ProjectRow>, String> {
+fn resolve_project(connection: &Connection, token: &str) -> Result<Option<ProjectRow>, String> {
     if token.is_empty() {
         return Ok(None);
     }
@@ -535,9 +534,9 @@ fn resolve_project(
         }));
     }
     let lower = token.to_lowercase();
-    Ok(projects
-        .into_iter()
-        .find(|project| project.slug.to_lowercase() == lower || project.name.to_lowercase() == lower))
+    Ok(projects.into_iter().find(|project| {
+        project.slug.to_lowercase() == lower || project.name.to_lowercase() == lower
+    }))
 }
 
 #[cfg(test)]

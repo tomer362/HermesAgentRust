@@ -10,10 +10,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
-use hermes_tools::messaging::{AgentDelivery, PlatformMessenger, ReactionReceipt};
+use hermes_tools::messaging::{
+    AgentDelivery, ArtifactDelivery, PlatformMessenger, ReactionReceipt,
+};
+use serde_json::Value;
 
 use crate::chunking::chunk_markdown_message_with;
-use crate::platform::{Platform, PlatformId};
+use crate::platform::{MediaAttachment, MessageType, Platform, PlatformId};
 
 type ReactionKey = (String, String, String);
 
@@ -210,6 +213,140 @@ impl PlatformMessenger for GatewayMessenger {
             message_id: message_id.to_owned(),
             emoji: emoji.to_owned(),
             removed: false,
+        })
+    }
+    async fn send_notification(
+        &self,
+        platform_name: &str,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        body: &str,
+        metadata: Option<&Value>,
+    ) -> Result<AgentDelivery, String> {
+        if body.trim().is_empty() {
+            return Err("notification body is empty".to_owned());
+        }
+        let platform_name = platform_name.trim().to_ascii_lowercase();
+        let chat_id = chat_id.trim();
+        if platform_name.is_empty() || chat_id.is_empty() {
+            return Err("send_notification requires a platform and chat_id".to_owned());
+        }
+        if platform_name == "local" {
+            return Err("target 'local' is not a platform chat and cannot be messaged".to_owned());
+        }
+        let platform = self.platform(&platform_name)?;
+        let capabilities = platform.capabilities();
+        let chunks = match capabilities.max_message_length {
+            Some(limit) => chunk_markdown_message_with(body, limit, |part| {
+                capabilities.length_unit.measure(part)
+            }),
+            None => vec![body.to_owned()],
+        };
+        let mut merged = metadata
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(thread_id) = thread_id.map(str::trim).filter(|value| !value.is_empty()) {
+            merged
+                .entry("thread_id".to_owned())
+                .or_insert_with(|| Value::String(thread_id.to_owned()));
+        }
+        let metadata_value = (!merged.is_empty()).then_some(Value::Object(merged));
+        let mut final_message_id = None;
+        for chunk in &chunks {
+            let result = platform
+                .send(chat_id, chunk, None, metadata_value.as_ref())
+                .await;
+            if !result.success {
+                return Err(format!(
+                    "{} rejected the notification: {}",
+                    platform.id(),
+                    result.error.as_deref().unwrap_or("unknown error")
+                ));
+            }
+            if result.message_id.is_some() {
+                final_message_id = result.message_id;
+            }
+        }
+        Ok(AgentDelivery {
+            target: format!("{platform_name}:{chat_id}"),
+            platform: Some(platform.id().to_string()),
+            chat_id: Some(chat_id.to_owned()),
+            message_id: final_message_id,
+        })
+    }
+
+    async fn upload_artifact(
+        &self,
+        platform_name: &str,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        path: &std::path::Path,
+        _metadata: Option<&Value>,
+    ) -> Result<ArtifactDelivery, String> {
+        let platform_name = platform_name.trim().to_ascii_lowercase();
+        let chat_id = chat_id.trim();
+        if platform_name.is_empty() || chat_id.is_empty() {
+            return Err("upload_artifact requires a platform and chat_id".to_owned());
+        }
+        let platform = self.platform(&platform_name)?;
+        if !platform.capabilities().supports_media {
+            return Err(format!(
+                "platform {platform_name:?} does not support artifact uploads"
+            ));
+        }
+        let metadata = std::fs::symlink_metadata(path)
+            .map_err(|_| format!("artifact file is unavailable: {}", path.display()))?;
+        if !metadata.is_file() {
+            return Err(format!(
+                "artifact path is not a regular file: {}",
+                path.display()
+            ));
+        }
+        let location = std::fs::canonicalize(path)
+            .map_err(|error| format!("resolve artifact path: {error}"))?
+            .to_string_lossy()
+            .into_owned();
+        let extension = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let kind = match extension.as_str() {
+            "png" | "jpg" | "jpeg" | "gif" | "webp" => MessageType::Photo,
+            "mp4" | "mov" | "avi" | "mkv" | "webm" | "3gp" => MessageType::Video,
+            "ogg" | "opus" | "mp3" | "wav" | "m4a" | "flac" => MessageType::Audio,
+            _ => MessageType::Document,
+        };
+        let attachment = MediaAttachment {
+            kind,
+            location: location.clone(),
+            mime_type: None,
+            file_name: path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .map(str::to_owned),
+        };
+        let result = platform.send_media(chat_id, &attachment, None).await;
+        if !result.success {
+            return Err(format!(
+                "{} rejected artifact upload {}: {}",
+                platform.id(),
+                path.display(),
+                result.error.as_deref().unwrap_or("unknown error")
+            ));
+        }
+        let mut target = format!("{platform_name}:{chat_id}");
+        if let Some(thread_id) = thread_id.map(str::trim).filter(|value| !value.is_empty()) {
+            target.push(':');
+            target.push_str(thread_id);
+        }
+        Ok(ArtifactDelivery {
+            target,
+            platform: Some(platform.id().to_string()),
+            chat_id: Some(chat_id.to_owned()),
+            path: location,
+            message_id: result.message_id,
         })
     }
 }

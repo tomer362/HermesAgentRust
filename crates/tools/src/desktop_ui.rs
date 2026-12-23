@@ -37,16 +37,7 @@ pub const TOUR_SURFACES: [&str; 2] = ["app", "preview"];
 pub const TOUR_SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
 pub const TOUR_PRESETS: [&str; 2] = ["quick", "full"];
 pub const DRIVE_ACTIONS: [&str; 10] = [
-    "elements",
-    "click",
-    "hover",
-    "type",
-    "scroll",
-    "press",
-    "strobe",
-    "back",
-    "forward",
-    "reload",
+    "elements", "click", "hover", "type", "scroll", "press", "strobe", "back", "forward", "reload",
 ];
 pub const SCROLL_TO: [&str; 2] = ["top", "bottom"];
 pub const ANNOTATE_ACTIONS: [&str; 4] = ["add", "hold", "remove", "clear"];
@@ -58,8 +49,7 @@ pub const THEME_MODES: [&str; 3] = ["light", "dark", "system"];
 pub const THEME_PICKERS: [&str; 2] = ["accent", "layout"];
 
 pub(crate) const PREVIEW_EMPTY_ERROR: &str = "No GUI window answered with a page: no preview tab is open. Open a page with open_preview first. If the pane IS open, the desktop app may be older than this backend — its bridge-unavailable error names that case.";
-const READ_PREVIEW_DESKTOP_ONLY: &str =
-    "read_preview is only available in the Hermes desktop app.";
+const READ_PREVIEW_DESKTOP_ONLY: &str = "read_preview is only available in the Hermes desktop app.";
 const READ_PREVIEW_EMPTY_ERROR: &str = "No preview tab answered: no page is loaded (call open_preview first), or the bridge timed out. If the pane IS open, the desktop app may be older than this backend — update it and retry.";
 const READ_WINDOW_EMPTY_ERROR: &str = "Could not determine the window underneath (the desktop app did not answer, or window enumeration is unavailable on this system).";
 
@@ -97,11 +87,7 @@ pub trait DesktopBackend: Send + Sync {
     }
 
     /// `preview.read` round-trip used by `desktop_preview` action `read`.
-    fn read_preview(
-        &self,
-        start: Option<i64>,
-        count: Option<i64>,
-    ) -> Result<Value, String> {
+    fn read_preview(&self, start: Option<i64>, count: Option<i64>) -> Result<Value, String> {
         let mut payload = Map::new();
         if let Some(start) = start {
             payload.insert("start".to_owned(), json!(start));
@@ -262,14 +248,23 @@ impl DesktopKind {
         match self {
             Self::ReadWindowBelow => false,
             Self::DrivePreview => {
-                let action = string_arg(args, "action").unwrap_or("").trim().to_ascii_lowercase();
+                let action = string_arg(args, "action")
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
                 action != "elements"
             }
             Self::DesktopPreview => {
-                let action = string_arg(args, "action").unwrap_or("").trim().to_ascii_lowercase();
+                let action = string_arg(args, "action")
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
                 action != "read"
             }
-            Self::AnnotatePreview | Self::FocusPane | Self::GuiTour | Self::SetTheme
+            Self::AnnotatePreview
+            | Self::FocusPane
+            | Self::GuiTour
+            | Self::SetTheme
             | Self::ShowTip => true,
         }
     }
@@ -314,7 +309,10 @@ impl DesktopTool {
     }
 
     fn desktop_preview(&self, args: &Value) -> String {
-        let action = string_arg(args, "action").unwrap_or("").trim().to_ascii_lowercase();
+        let action = string_arg(args, "action")
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
         match action.as_str() {
             "open" => {
                 let target = normalize_target(string_arg(args, "url").unwrap_or(""));
@@ -332,9 +330,9 @@ impl DesktopTool {
                 let payload = json!({"url": target, "label": label});
                 match self.backend.emit("preview.open", payload) {
                     Err(error) => tool_error(format!("Failed to open the preview pane: {error}")),
-                    Ok(false) => tool_error(
-                        "The preview pane is only available in the Hermes desktop app.",
-                    ),
+                    Ok(false) => {
+                        tool_error("The preview pane is only available in the Hermes desktop app.")
+                    }
                     Ok(true) => json!({"success": true, "url": target, "label": label}).to_string(),
                 }
             }
@@ -343,11 +341,15 @@ impl DesktopTool {
                 let payload = json!({"url": target});
                 match self.backend.emit("preview.close", payload) {
                     Err(error) => tool_error(format!("Failed to close the preview: {error}")),
-                    Ok(false) => tool_error(
-                        "The preview pane is only available in the Hermes desktop app.",
-                    ),
+                    Ok(false) => {
+                        tool_error("The preview pane is only available in the Hermes desktop app.")
+                    }
                     Ok(true) => {
-                        let closed = if target.is_empty() { "all" } else { target.as_str() };
+                        let closed = if target.is_empty() {
+                            "all"
+                        } else {
+                            target.as_str()
+                        };
                         json!({"success": true, "closed": closed}).to_string()
                     }
                 }
@@ -371,11 +373,9 @@ impl DesktopTool {
                     }
                 }
                 match self.backend.read_preview(start, count) {
-                    Err(error) => {
-                        redact_preview(tool_error(format!(
-                            "Failed to read the preview pane: {error}"
-                        )))
-                    }
+                    Err(error) => redact_preview(tool_error(format!(
+                        "Failed to read the preview pane: {error}"
+                    ))),
                     Ok(value) if empty_answer(&value) => tool_error(READ_PREVIEW_EMPTY_ERROR),
                     Ok(value) => redact_preview(passthrough_json(value)),
                 }
@@ -388,7 +388,10 @@ impl DesktopTool {
         if !self.backend.available() {
             return tool_error("drive_preview is only available in the Hermes desktop app.");
         }
-        let action = string_arg(args, "action").unwrap_or("").trim().to_ascii_lowercase();
+        let action = string_arg(args, "action")
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
         if !DRIVE_ACTIONS.contains(&action.as_str()) {
             return tool_error(format!(
                 "action must be one of: {}.",
@@ -485,7 +488,11 @@ impl DesktopTool {
             .unwrap_or("add")
             .trim()
             .to_ascii_lowercase();
-        let verb = if verb.is_empty() { "add".to_owned() } else { verb };
+        let verb = if verb.is_empty() {
+            "add".to_owned()
+        } else {
+            verb
+        };
         if !ANNOTATE_ACTIONS.contains(&verb.as_str()) {
             return tool_error(format!(
                 "action must be one of: {}.",
@@ -541,9 +548,7 @@ impl DesktopTool {
         let payload = json!({"pane": pane});
         match self.backend.emit("pane.reveal", payload) {
             Err(error) => tool_error(format!("Failed to focus the {pane} pane: {error}")),
-            Ok(false) => {
-                tool_error("Pane focus is only available in the Hermes desktop app.")
-            }
+            Ok(false) => tool_error("Pane focus is only available in the Hermes desktop app."),
             Ok(true) => json!({"success": true, "pane": pane}).to_string(),
         }
     }
@@ -576,18 +581,12 @@ impl DesktopTool {
             None | Some(Value::Null) => None,
             Some(Value::String(value)) => {
                 if !TOUR_SIDES.contains(&value.as_str()) {
-                    return tool_error(format!(
-                        "side must be one of: {}.",
-                        TOUR_SIDES.join(", ")
-                    ));
+                    return tool_error(format!("side must be one of: {}.", TOUR_SIDES.join(", ")));
                 }
                 Some(value.as_str())
             }
             Some(_) => {
-                return tool_error(format!(
-                    "side must be one of: {}.",
-                    TOUR_SIDES.join(", ")
-                ));
+                return tool_error(format!("side must be one of: {}.", TOUR_SIDES.join(", ")));
             }
         };
         let preset = match args.get("preset") {
@@ -686,10 +685,7 @@ impl DesktopTool {
         if let Some(value) = preset {
             payload.insert("preset".to_owned(), json!(value));
         }
-        match self
-            .backend
-            .request("tour", Value::Object(payload))
-        {
+        match self.backend.request("tour", Value::Object(payload)) {
             Err(error) => tool_error(format!("Tour action failed: {error}")),
             Ok(None) => tool_error(
                 "The tour request timed out, or no GUI window answered. For surface='preview' open a page in the preview pane first.",
@@ -746,14 +742,11 @@ impl DesktopTool {
                     "picker shows a card for the user to choose; pass picker alone, without values.",
                 );
             }
-            return match self
-                .backend
-                .request("set_theme", json!({"picker": picker}))
-            {
+            return match self.backend.request("set_theme", json!({"picker": picker})) {
                 Err(error) => tool_error(error),
-                Ok(None) => {
-                    tool_error("The theme picker closed without an answer, or no GUI window answered.")
-                }
+                Ok(None) => tool_error(
+                    "The theme picker closed without an answer, or no GUI window answered.",
+                ),
                 Ok(Some(value)) => value.to_string(),
             };
         }
@@ -777,10 +770,7 @@ impl DesktopTool {
         {
             return error;
         }
-        match self
-            .backend
-            .request("set_theme", Value::Object(values))
-        {
+        match self.backend.request("set_theme", Value::Object(values)) {
             Err(error) => tool_error(error),
             Ok(None) => tool_error("The theme card timed out, or no GUI window answered."),
             Ok(Some(value)) => value.to_string(),
@@ -878,10 +868,9 @@ pub fn normalize_target(raw: &str) -> String {
         let after_ok = after.is_empty()
             || after.starts_with('/')
             || (after.starts_with(':')
-                && after[1..]
-                    .split('/')
-                    .next()
-                    .is_some_and(|port| !port.is_empty() && port.chars().all(|ch| ch.is_ascii_digit())));
+                && after[1..].split('/').next().is_some_and(|port| {
+                    !port.is_empty() && port.chars().all(|ch| ch.is_ascii_digit())
+                }));
         if after_ok {
             return format!("http://{value}");
         }
@@ -892,7 +881,8 @@ pub fn normalize_target(raw: &str) -> String {
         Some((host, port)) => (host, Some(port)),
         None => (host_part, None),
     };
-    let port_ok = port.is_none_or(|port| !port.is_empty() && port.chars().all(|ch| ch.is_ascii_digit()));
+    let port_ok =
+        port.is_none_or(|port| !port.is_empty() && port.chars().all(|ch| ch.is_ascii_digit()));
     let labels: Vec<&str> = host.split('.').collect();
     if labels.len() >= 2
         && port_ok
@@ -902,9 +892,9 @@ pub fn normalize_target(raw: &str) -> String {
                     .chars()
                     .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
         })
-        && labels.last().is_some_and(|tld| {
-            tld.len() >= 2 && tld.chars().all(|ch| ch.is_ascii_alphabetic())
-        })
+        && labels
+            .last()
+            .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|ch| ch.is_ascii_alphabetic()))
     {
         return format!("https://{value}");
     }
@@ -1145,7 +1135,9 @@ mod tests {
         let uri = format!("file://{}", raw.replace(' ', "%20"));
         assert!(is_existing_directory(&uri));
         assert!(!is_existing_directory("https://example.com/docs"));
-        assert!(!is_existing_directory(&temp.path().join("missing").to_string_lossy()));
+        assert!(!is_existing_directory(
+            &temp.path().join("missing").to_string_lossy()
+        ));
     }
 
     #[test]

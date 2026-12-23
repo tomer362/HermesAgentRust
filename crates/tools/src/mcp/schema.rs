@@ -8,7 +8,7 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::client::ListedTool;
+use super::client::{ListedTool, UtilityKind};
 
 pub const MCP_TOOL_NAME_PREFIX: &str = "mcp__";
 pub const MCP_TOOL_NAME_MAX_LENGTH: usize = 64;
@@ -516,6 +516,82 @@ pub fn strip_schema_annotations(node: &Value, contract: bool, names: bool, data:
                 .collect(),
         ),
         other => other.clone(),
+    }
+}
+
+/// Upstream `_UTILITY_TOOL_SPECS` row: `(kind, description, properties, required)`.
+pub type UtilityToolSpec = (UtilityKind, String, Map<String, Value>, Option<Vec<String>>);
+
+/// Upstream `_UTILITY_TOOL_SPECS` for the four resource/prompt utilities.
+pub fn utility_tool_specs() -> Vec<UtilityToolSpec> {
+    let mut get_prompt_props = Map::new();
+    get_prompt_props.insert(
+        "name".to_owned(),
+        json!({"type": "string", "description": "Name of the prompt to retrieve"}),
+    );
+    get_prompt_props.insert(
+        "arguments".to_owned(),
+        json!({
+            "type": "object",
+            "description": "Optional arguments to pass to the prompt",
+            "properties": {},
+            "additionalProperties": true
+        }),
+    );
+    vec![
+        (
+            UtilityKind::ListResources,
+            "List available resources from MCP server '{server}'".to_owned(),
+            Map::new(),
+            None,
+        ),
+        (
+            UtilityKind::ReadResource,
+            "Read a resource by URI from MCP server '{server}'".to_owned(),
+            Map::from_iter([(
+                "uri".to_owned(),
+                json!({"type": "string", "description": "URI of the resource to read"}),
+            )]),
+            Some(vec!["uri".to_owned()]),
+        ),
+        (
+            UtilityKind::ListPrompts,
+            "List available prompts from MCP server '{server}'".to_owned(),
+            Map::new(),
+            None,
+        ),
+        (
+            UtilityKind::GetPrompt,
+            "Get a prompt by name from MCP server '{server}'".to_owned(),
+            get_prompt_props,
+            Some(vec!["name".to_owned()]),
+        ),
+    ]
+}
+
+/// Convert one utility spec into an [`AdaptedTool`] with the upstream name, description and
+/// schema shape (`list_resources`, `read_resource`, `list_prompts`, `get_prompt`).
+pub fn adapt_utility_tool(server_name: &str, kind: UtilityKind) -> AdaptedTool {
+    let (kind, description, properties, required) = utility_tool_specs()
+        .into_iter()
+        .find(|(candidate, ..)| *candidate == kind)
+        .expect("all utility kinds are specified");
+    let mut parameters = Map::new();
+    parameters.insert("type".to_owned(), Value::String("object".to_owned()));
+    parameters.insert("properties".to_owned(), Value::Object(properties));
+    if let Some(required) = required {
+        parameters.insert(
+            "required".to_owned(),
+            Value::Array(required.into_iter().map(Value::String).collect()),
+        );
+    }
+    AdaptedTool {
+        server_name: server_name.to_owned(),
+        raw_name: kind.tool_name().to_owned(),
+        registry_name: prefixed_tool_name(server_name, kind.tool_name()),
+        description: description.replace("{server}", server_name),
+        parameters: Value::Object(parameters),
+        read_only_hint: true,
     }
 }
 

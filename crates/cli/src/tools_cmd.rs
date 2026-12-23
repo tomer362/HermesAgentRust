@@ -97,8 +97,14 @@ fn list(root: &Path, platform: &str) -> Result<()> {
 fn not_offered_from_config(platform: &str, name: &str) -> bool {
     if matches!(
         name,
-        "kanban" | "messaging" | "x_search" | "desktop_ui" | "project" | "catalog"
-            | "connections" | "onboarding"
+        "kanban"
+            | "messaging"
+            | "x_search"
+            | "desktop_ui"
+            | "project"
+            | "catalog"
+            | "connections"
+            | "onboarding"
     ) {
         // Explicit workflow opt-ins: both runtimes honor `platform_toolsets.<platform>`
         // entries for them, but the default bundles never turn them on.
@@ -161,6 +167,10 @@ fn label(toolset: Toolset) -> &'static str {
         "session_search" => "Past conversation search",
         "cronjob" => "Cron job management",
         "delegation" => "Task delegation (subagents)",
+        "browser" => "Vault-backed browser autofill",
+        "browser-cdp" => "Raw CDP commands and native JS dialogs",
+        "browser-use" => "Bounded CDP browser helper scripts",
+        "computer_use" => "Desktop screen capture and input control",
         "kanban" => "Kanban board workflow tools",
         "messaging" => "Agent messaging and platform reactions",
         "x_search" => "X (Twitter) Search via xAI",

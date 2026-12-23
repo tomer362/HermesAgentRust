@@ -76,7 +76,7 @@ impl From<Box<dyn std::error::Error + Send + Sync>> for KanbanError {
 
 pub type KanbanResult<T> = Result<T, KanbanError>;
 
-fn now_secs() -> i64 {
+pub(crate) fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
@@ -271,7 +271,7 @@ pub struct Comment {
     pub created_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
     pub id: i64,
     pub task_id: String,
@@ -429,7 +429,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     creator_task_id TEXT,
     last_failure_error TEXT,
     project_id TEXT,
-    max_runtime_seconds INTEGER
+    max_runtime_seconds INTEGER,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    worker_pid INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_kanban_tasks_board_status ON tasks(board, status);
 CREATE INDEX IF NOT EXISTS idx_kanban_tasks_board_assignee ON tasks(board, assignee);
@@ -488,9 +490,26 @@ CREATE TABLE IF NOT EXISTS task_attachments (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_kanban_attachments_task ON task_attachments(task_id, id);
+CREATE TABLE IF NOT EXISTS kanban_notify_subs (
+    task_id TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL DEFAULT '',
+    user_id TEXT,
+    user_id_alt TEXT,
+    chat_type TEXT NOT NULL DEFAULT 'dm',
+    notifier_profile TEXT,
+    delivery_mode TEXT NOT NULL DEFAULT 'notify',
+    delivery_metadata TEXT,
+    created_at INTEGER NOT NULL,
+    last_event_id INTEGER NOT NULL DEFAULT 0,
+    last_ping_event_id INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (task_id, platform, chat_id, thread_id)
+);
+CREATE INDEX IF NOT EXISTS idx_kanban_notify_task ON kanban_notify_subs(task_id);
 "#;
 
-fn validate_board_slug(slug: &str) -> KanbanResult<String> {
+pub(crate) fn validate_board_slug(slug: &str) -> KanbanResult<String> {
     let trimmed = slug.trim();
     if trimmed.is_empty()
         || trimmed.len() > 64
@@ -506,7 +525,7 @@ fn validate_board_slug(slug: &str) -> KanbanResult<String> {
     Ok(trimmed.to_owned())
 }
 
-fn safe_attachment_name(raw: &str) -> KanbanResult<String> {
+pub(crate) fn safe_attachment_name(raw: &str) -> KanbanResult<String> {
     let leaf = raw
         .replace('\\', "/")
         .rsplit('/')
@@ -525,7 +544,7 @@ fn safe_attachment_name(raw: &str) -> KanbanResult<String> {
     Ok(leaf.chars().take(200).collect())
 }
 
-fn collision_free_path(directory: &Path, name: &str) -> PathBuf {
+pub(crate) fn collision_free_path(directory: &Path, name: &str) -> PathBuf {
     let mut candidate = directory.join(name);
     let mut index = 1;
     while candidate.exists() {
@@ -545,7 +564,7 @@ fn collision_free_path(directory: &Path, name: &str) -> PathBuf {
     candidate
 }
 
-fn json_text(value: &Option<Value>) -> Option<String> {
+pub(crate) fn json_text(value: &Option<Value>) -> Option<String> {
     value.as_ref().map(Value::to_string)
 }
 
@@ -553,7 +572,7 @@ fn parse_json(text: Option<String>) -> Option<Value> {
     text.and_then(|raw| serde_json::from_str(&raw).ok())
 }
 
-fn append_event(
+pub(crate) fn append_event(
     transaction: &rusqlite::Transaction<'_>,
     board: &str,
     task_id: &str,
@@ -602,6 +621,13 @@ impl KanbanStore {
         connection.execute_batch(SCHEMA)?;
         Self::ensure_column(&connection, "tasks", "project_id", "TEXT")?;
         Self::ensure_column(&connection, "tasks", "max_runtime_seconds", "INTEGER")?;
+        Self::ensure_column(
+            &connection,
+            "tasks",
+            "consecutive_failures",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        Self::ensure_column(&connection, "tasks", "worker_pid", "INTEGER")?;
         connection.execute(
             "INSERT OR IGNORE INTO boards(slug, title, created_at) VALUES (?1, ?2, ?3)",
             params![DEFAULT_BOARD, "Kanban", now_secs()],
@@ -633,11 +659,11 @@ impl KanbanStore {
         &self.path
     }
 
-    fn connection(&self) -> KanbanResult<Connection> {
+    pub(crate) fn connection(&self) -> KanbanResult<Connection> {
         Ok(connect(&self.path)?)
     }
 
-    fn transaction(&self) -> KanbanResult<Connection> {
+    pub(crate) fn transaction(&self) -> KanbanResult<Connection> {
         let connection = self.connection()?;
         connection.busy_timeout(std::time::Duration::from_secs(10))?;
         Ok(connection)
@@ -688,7 +714,7 @@ impl KanbanStore {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
-    fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
+    pub(crate) fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         let skills: Option<String> = row.get("skills")?;
         Ok(Task {
             id: row.get("id")?,
@@ -729,7 +755,7 @@ impl KanbanStore {
         })
     }
 
-    fn get_task_in_board(
+    pub(crate) fn get_task_in_board(
         connection: &Connection,
         board: &str,
         task_id: &str,
@@ -1234,7 +1260,7 @@ impl KanbanStore {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
-    fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
+    pub(crate) fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         let metadata: Option<String> = row.get("metadata")?;
         Ok(Run {
             id: row.get("id")?,
@@ -1408,92 +1434,7 @@ impl KanbanStore {
         claim_lock: &str,
         ttl_seconds: Option<i64>,
     ) -> KanbanResult<Run> {
-        let board = validate_board_slug(board)?;
-        let mut connection = self.transaction()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let task = Self::get_task_in_board(&transaction, &board, task_id)?;
-        let unsatisfied: bool = {
-            let mut statement = transaction.prepare(
-                "SELECT t.id FROM task_links l JOIN tasks t ON t.board = l.board AND t.id = l.parent_id \
-                 WHERE l.board = ?1 AND l.child_id = ?2 AND t.status NOT IN ('done', 'archived') LIMIT 1",
-            )?;
-            let mut rows = statement.query(params![board, task_id])?;
-            rows.next()?.is_some()
-        };
-        if unsatisfied && matches!(task.status.as_str(), "ready" | "review") {
-            if task.status == "ready" {
-                transaction.execute(
-                    "UPDATE tasks SET status = 'todo' WHERE board = ?1 AND id = ?2 AND status = 'ready'",
-                    params![board, task_id],
-                )?;
-                append_event(
-                    &transaction,
-                    &board,
-                    task_id,
-                    None,
-                    "claim_rejected",
-                    Some(json!({"reason": "parents_not_done"})),
-                )?;
-            } else if task.claim_lock.is_none() {
-                transaction.execute(
-                    "UPDATE tasks SET status = 'todo' WHERE board = ?1 AND id = ?2 AND status = 'review' AND claim_lock IS NULL",
-                    params![board, task_id],
-                )?;
-                append_event(
-                    &transaction,
-                    &board,
-                    task_id,
-                    None,
-                    "dependency_wait",
-                    Some(json!({"reason": "parent_reopened", "source_status": "review"})),
-                )?;
-            }
-            transaction.commit()?;
-            return Err(KanbanError::Conflict(format!(
-                "could not claim {task_id}: parent dependencies are not satisfied"
-            )));
-        }
-        if !matches!(task.status.as_str(), "ready" | "review") {
-            return Err(KanbanError::Conflict(format!(
-                "could not claim {task_id}: status is {} (must be ready or review)",
-                task.status
-            )));
-        }
-        let source_status = task.status.clone();
-        let now = now_secs();
-        let ttl = ttl_seconds.unwrap_or(DEFAULT_CLAIM_TTL_SECONDS).max(1);
-        let expires = now + ttl;
-        transaction.execute(
-            "INSERT INTO task_runs(board, task_id, profile, status, started_at, claim_lock, claim_expires) \
-             VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?6)",
-            params![board, task_id, profile, now, claim_lock, expires],
-        )?;
-        let run_id = transaction.last_insert_rowid();
-        transaction.execute(
-            "UPDATE tasks SET status = 'running', assignee = ?1, started_at = COALESCE(started_at, ?2), \
-             current_run_id = ?3, claim_lock = ?4, claim_expires = ?5 WHERE board = ?6 AND id = ?7",
-            params![profile, now, run_id, claim_lock, expires, board, task_id],
-        )?;
-        append_event(
-            &transaction,
-            &board,
-            task_id,
-            Some(run_id),
-            "claimed",
-            Some(json!({
-                "profile": profile,
-                "source_status": source_status,
-                "claim_lock": claim_lock,
-                "claim_expires": expires,
-            })),
-        )?;
-        let run = transaction.query_row(
-            "SELECT * FROM task_runs WHERE id = ?1",
-            [run_id],
-            Self::run_from_row,
-        )?;
-        transaction.commit()?;
-        Ok(run)
+        self.claim_task_at(board, task_id, profile, claim_lock, ttl_seconds, now_secs())
     }
 
     pub fn heartbeat(
@@ -1561,7 +1502,7 @@ impl KanbanStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn end_run(
+    pub(crate) fn end_run(
         transaction: &rusqlite::Transaction<'_>,
         board: &str,
         task_id: &str,
@@ -1602,56 +1543,6 @@ impl KanbanStore {
             return Ok(Some(id));
         }
         Ok(None)
-    }
-
-    fn validate_artifact_paths(
-        metadata: Option<&Value>,
-    ) -> KanbanResult<Vec<(String, PathBuf, u64)>> {
-        let Some(artifacts) = metadata
-            .and_then(|value| value.get("artifacts"))
-            .and_then(Value::as_array)
-        else {
-            return Ok(Vec::new());
-        };
-        let mut validated = Vec::new();
-        for item in artifacts {
-            let Some(raw) = item
-                .as_str()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            else {
-                return Err(KanbanError::Invalid(
-                    "artifacts must be a list of non-empty file paths".to_owned(),
-                ));
-            };
-            let path = PathBuf::from(raw);
-            if !path.is_absolute() {
-                return Err(KanbanError::Invalid(format!(
-                    "artifact path must be absolute: {raw}"
-                )));
-            }
-            let metadata = fs::metadata(&path).map_err(|_| {
-                KanbanError::Invalid(format!("artifact path does not exist: {raw}"))
-            })?;
-            if !metadata.is_file() {
-                return Err(KanbanError::Invalid(format!(
-                    "artifact path is not a regular file: {raw}"
-                )));
-            }
-            if metadata.len() as usize > MAX_ATTACHMENT_BYTES {
-                return Err(KanbanError::Invalid(format!(
-                    "artifact exceeds {} MB limit: {raw}",
-                    MAX_ATTACHMENT_BYTES / (1024 * 1024)
-                )));
-            }
-            let filename = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("artifact")
-                .to_owned();
-            validated.push((filename, path, metadata.len()));
-        }
-        Ok(validated)
     }
 
     fn insert_artifact_rows(
@@ -1713,13 +1604,12 @@ impl KanbanStore {
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty());
-        let metadata = input.metadata.clone();
+        let mut metadata = input.metadata.clone();
         if metadata.as_ref().is_some_and(|value| !value.is_object()) {
             return Err(KanbanError::Invalid(
                 "metadata must be an object/dict".to_owned(),
             ));
         }
-        let artifacts = Self::validate_artifact_paths(metadata.as_ref())?;
         let mut connection = self.transaction()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let task = Self::get_task_in_board(&transaction, &board, task_id)?;
@@ -1833,6 +1723,11 @@ impl KanbanStore {
                 "could not complete {task_id}: run id mismatch"
             )));
         }
+        let mut prepared =
+            self.prepare_artifacts_for_handoff(&board, &task, metadata.as_ref(), None)?;
+        metadata = prepared.metadata.take();
+        let artifacts = prepared.rows.clone();
+        let artifact_paths = prepared.artifact_paths.clone();
         let updated = transaction.execute(
             "UPDATE tasks SET status = 'done', result = ?1, completed_at = ?2, claim_lock = NULL, \
              claim_expires = NULL, block_kind = NULL, block_recurrences = 0, last_failure_error = NULL \
@@ -1865,23 +1760,29 @@ impl KanbanStore {
             "kanban_complete",
             now,
         )?;
+        let mut completed_payload = json!({
+            "result": result,
+            "summary": handoff_summary,
+            "metadata": metadata,
+            "created_cards": input.created_cards,
+            "status": "done",
+        });
+        if !artifact_paths.is_empty() {
+            completed_payload["artifacts"] = json!(artifact_paths);
+        }
         append_event(
             &transaction,
             &board,
             task_id,
             run_id,
             "completed",
-            Some(json!({
-                "result": result,
-                "summary": handoff_summary,
-                "metadata": metadata,
-                "created_cards": input.created_cards,
-                "status": "done",
-            })),
+            Some(completed_payload),
         )?;
         let task = Self::get_task_in_board(&transaction, &board, task_id)?;
         transaction.commit()?;
+        prepared.guard.disarm();
         self.recompute_ready(&board)?;
+        let _ = self.cleanup_workspace_after_terminal(&board, task_id);
         let attachments = self.list_attachments_for_board(&board, task_id)?;
         Ok(CompleteOutcome {
             task,
@@ -2164,7 +2065,7 @@ impl KanbanStore {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
-        let artifacts = Self::validate_artifact_paths(input.metadata.as_ref())?;
+        let mut metadata = input.metadata.clone();
         let mut connection = self.transaction()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let task = Self::get_task_in_board(&transaction, &board, task_id)?;
@@ -2267,6 +2168,11 @@ impl KanbanStore {
         }
         let new_assignee = reviewer.clone().unwrap_or_else(|| task.assignee.clone());
         let now = now_secs();
+        let mut prepared =
+            self.prepare_artifacts_for_handoff(&board, &task, metadata.as_ref(), None)?;
+        metadata = prepared.metadata.take();
+        let artifacts = prepared.rows.clone();
+        let artifact_paths = prepared.artifact_paths.clone();
         let changed = transaction.execute(
             "UPDATE tasks SET status = 'review', assignee = ?1, claim_lock = NULL, claim_expires = NULL \
              WHERE board = ?2 AND id = ?3 AND status IN ('running', 'ready')",
@@ -2285,7 +2191,7 @@ impl KanbanStore {
             "review",
             "review_requested",
             Some(summary),
-            input.metadata.as_ref(),
+            metadata.as_ref(),
             implementer.as_deref().or(Some(actor.name.as_str())),
             now,
         )?;
@@ -2297,22 +2203,27 @@ impl KanbanStore {
             "kanban_request_review",
             now,
         )?;
+        let mut review_payload = json!({
+            "summary": summary,
+            "implementer": implementer,
+            "reviewer": reviewer,
+            "metadata": metadata,
+            "actor": actor.name,
+        });
+        if !artifact_paths.is_empty() {
+            review_payload["artifacts"] = json!(artifact_paths);
+        }
         append_event(
             &transaction,
             &board,
             task_id,
             run_id,
             "review_requested",
-            Some(json!({
-                "summary": summary,
-                "implementer": implementer,
-                "reviewer": reviewer,
-                "metadata": input.metadata,
-                "actor": actor.name,
-            })),
+            Some(review_payload),
         )?;
         let updated = Self::get_task_in_board(&transaction, &board, task_id)?;
         transaction.commit()?;
+        prepared.guard.disarm();
         Ok(updated)
     }
 
@@ -2524,7 +2435,7 @@ impl KanbanStore {
         Ok(updated)
     }
 
-    fn attachments_root_for(path: &Path) -> PathBuf {
+    pub(crate) fn attachments_root_for(path: &Path) -> PathBuf {
         path.parent()
             .unwrap_or_else(|| Path::new("."))
             .join("kanban")

@@ -29,9 +29,25 @@ use crate::desktop_ui::{DesktopBackend, NoDesktop};
 use crate::profile_store;
 
 pub const TOOL: &str = "setup_beat";
-pub const BEAT_IDS: [&str; 7] = ["name", "theme", "layout", "connectors", "plugins", "tour", "build"];
+pub const BEAT_IDS: [&str; 7] = [
+    "name",
+    "theme",
+    "layout",
+    "connectors",
+    "plugins",
+    "tour",
+    "build",
+];
 pub const BEATS: [&str; 9] = [
-    "next", "name", "theme", "layout", "connectors", "plugins", "tour", "build", "done",
+    "next",
+    "name",
+    "theme",
+    "layout",
+    "connectors",
+    "plugins",
+    "tour",
+    "build",
+    "done",
 ];
 pub const PENDING: &str = "pending";
 pub const SHOWN: &str = "shown";
@@ -408,7 +424,11 @@ fn build_values(facts: &Facts, picks: &Picks) -> Vec<String> {
     values
 }
 
-fn option_error(option: &Value, eligible: &HashSet<String>, seen: &mut HashSet<String>) -> Option<String> {
+fn option_error(
+    option: &Value,
+    eligible: &HashSet<String>,
+    seen: &mut HashSet<String>,
+) -> Option<String> {
     let Some(object) = option.as_object() else {
         return Some("each option is {\"id\": ..., \"label\": ...}".to_owned());
     };
@@ -416,7 +436,9 @@ fn option_error(option: &Value, eligible: &HashSet<String>, seen: &mut HashSet<S
         return Some("each option is {\"id\": ..., \"label\": ...}".to_owned());
     };
     if id == FIXED_ID {
-        return Some(format!("{FIXED_ID} is added last by itself; do not pick it"));
+        return Some(format!(
+            "{FIXED_ID} is added last by itself; do not pick it"
+        ));
     }
     if !eligible.contains(id) {
         return Some(format!("'{id}' is not an eligible id"));
@@ -470,7 +492,12 @@ fn pick_error(options: Option<&Value>, facts: &Facts, picks: &Picks) -> Option<S
     ))
 }
 
-fn valid_answer(beat: &str, answer: &serde_json::Map<String, Value>, facts: &Facts, picks: &Picks) -> bool {
+fn valid_answer(
+    beat: &str,
+    answer: &serde_json::Map<String, Value>,
+    facts: &Facts,
+    picks: &Picks,
+) -> bool {
     if let Some(label) = answer.get("label")
         && !label.is_string()
     {
@@ -507,7 +534,11 @@ fn valid_answer(beat: &str, answer: &serde_json::Map<String, Value>, facts: &Fac
         "build" => filtered
             .get("build")
             .and_then(Value::as_str)
-            .is_some_and(|value| build_values(facts, picks).iter().any(|candidate| candidate == value)),
+            .is_some_and(|value| {
+                build_values(facts, picks)
+                    .iter()
+                    .any(|candidate| candidate == value)
+            }),
         "plugins" => filtered
             .get("installed")
             .and_then(Value::as_array)
@@ -548,13 +579,19 @@ fn settle(record: &mut OnboardingRecord, beat: &str, patch: &serde_json::Map<Str
             }
         }
         "layout" => {
-            record.picks.layout = patch.get("layout").and_then(Value::as_str).map(str::to_owned);
+            record.picks.layout = patch
+                .get("layout")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
         }
         "tour" => {
             record.picks.tour = patch.get("tour").and_then(Value::as_str).map(str::to_owned);
         }
         "build" => {
-            record.picks.build = patch.get("build").and_then(Value::as_str).map(str::to_owned);
+            record.picks.build = patch
+                .get("build")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
         }
         "connectors" => {
             if let Some(Value::Array(items)) = patch.get("connected") {
@@ -600,7 +637,11 @@ fn present_values(beat: &str, present: Option<Value>) -> serde_json::Map<String,
     out
 }
 
-fn note_present(record: &mut OnboardingRecord, beat: &str, present: Option<Value>) -> serde_json::Map<String, Value> {
+fn note_present(
+    record: &mut OnboardingRecord,
+    beat: &str,
+    present: Option<Value>,
+) -> serde_json::Map<String, Value> {
     let values = present_values(beat, present);
     match beat {
         "connectors" => {
@@ -671,9 +712,10 @@ fn apply(record: &mut OnboardingRecord, event: Event, now: f64) -> Step {
                     reminder("moved_on", record),
                 )
             } else if beat == "build" {
-                let reuse = options.as_ref().is_none_or(|value| {
-                    value.as_array().is_none_or(Vec::is_empty)
-                }) && !record.picks.build_options.is_empty();
+                let reuse = options
+                    .as_ref()
+                    .is_none_or(|value| value.as_array().is_none_or(Vec::is_empty))
+                    && !record.picks.build_options.is_empty();
                 if !reuse {
                     if let Some(error) = pick_error(options.as_ref(), &facts, &record.picks) {
                         return Step {
@@ -696,11 +738,15 @@ fn apply(record: &mut OnboardingRecord, event: Event, now: f64) -> Step {
                 (json!({}), String::new())
             } else if beat == "connectors" && record.look_around == "not_offered" {
                 record.look_around = "offered".to_owned();
-                let has_suggestions = suggest.as_ref().and_then(Value::as_array).is_some_and(|items| {
-                    items.iter().any(|item| {
-                        item.as_str().is_some_and(|text| !text.trim().is_empty())
-                    })
-                });
+                let has_suggestions =
+                    suggest
+                        .as_ref()
+                        .and_then(Value::as_array)
+                        .is_some_and(|items| {
+                            items.iter().any(|item| {
+                                item.as_str().is_some_and(|text| !text.trim().is_empty())
+                            })
+                        });
                 if !has_suggestions {
                     (
                         json!({"error": "offer first"}),
@@ -715,11 +761,7 @@ fn apply(record: &mut OnboardingRecord, event: Event, now: f64) -> Step {
                 (json!({}), String::new())
             }
         }
-        Event::Answered {
-            beat,
-            answer,
-            said,
-        } => {
+        Event::Answered { beat, answer, said } => {
             record.waiting = None;
             if !valid_answer(&beat, &answer, &facts, &record.picks) {
                 (
@@ -774,7 +816,11 @@ fn apply(record: &mut OnboardingRecord, event: Event, now: f64) -> Step {
             }
             (Value::Object(result), reminder("timed_out", record))
         }
-        Event::Recorded { beat, value, present } => {
+        Event::Recorded {
+            beat,
+            value,
+            present,
+        } => {
             if matches!(beat.as_str(), "theme" | "layout") {
                 (
                     json!({
@@ -1065,7 +1111,9 @@ fn default_question(beat: &str) -> &'static str {
 fn card_for(record: &OnboardingRecord, beat: &str, args: &Value) -> Value {
     match beat {
         "theme" => json!({"picker": "accent"}),
-        "layout" => json!({"options": LAYOUT_OPTIONS.iter().map(|(id, label)| json!({"id": id, "label": label})).collect::<Vec<_>>()}),
+        "layout" => {
+            json!({"options": LAYOUT_OPTIONS.iter().map(|(id, label)| json!({"id": id, "label": label})).collect::<Vec<_>>()})
+        }
         "connectors" => {
             let suggested: Vec<String> = args
                 .get("suggest")
@@ -1091,7 +1139,9 @@ fn card_for(record: &OnboardingRecord, beat: &str, args: &Value) -> Value {
                 .cloned()
                 .collect::<Vec<_>>(),
         }),
-        "tour" => json!({"options": TOUR_OPTIONS.iter().map(|(id, label)| json!({"id": id, "label": label})).collect::<Vec<_>>()}),
+        "tour" => {
+            json!({"options": TOUR_OPTIONS.iter().map(|(id, label)| json!({"id": id, "label": label})).collect::<Vec<_>>()})
+        }
         "build" => {
             let mut options: Vec<Value> = record
                 .picks
@@ -1142,11 +1192,8 @@ pub fn start_onboarding(
     session_id: &str,
     facts: Facts,
 ) -> Result<OnboardingRecord, String> {
-    let record = OnboardingRecord::new(
-        facts,
-        now_secs(),
-        uuid::Uuid::new_v4().simple().to_string(),
-    );
+    let record =
+        OnboardingRecord::new(facts, now_secs(), uuid::Uuid::new_v4().simple().to_string());
     save_record(profile, session_id, &record)?;
     Ok(record)
 }
@@ -1166,11 +1213,7 @@ pub fn end_onboarding(profile: &Path, session_id: &str) -> Result<OnboardingReco
     Ok(record)
 }
 
-fn save_record(
-    profile: &Path,
-    session_id: &str,
-    record: &OnboardingRecord,
-) -> Result<(), String> {
+fn save_record(profile: &Path, session_id: &str, record: &OnboardingRecord) -> Result<(), String> {
     let value = serde_json::to_value(record).map_err(|error| error.to_string())?;
     profile_store::write_private_json(&record_path(profile, session_id), &value)
         .map_err(|error| error.to_string())
@@ -1560,7 +1603,10 @@ mod tests {
     fn new_record_settles_unfit_beats_and_orders_beats() {
         let record = OnboardingRecord::new(facts(), 1.0, "r".to_owned());
         assert_eq!(record.next_beat(), Some("name"));
-        assert_eq!(record.beats.get("plugins").map(String::as_str), Some(PENDING));
+        assert_eq!(
+            record.beats.get("plugins").map(String::as_str),
+            Some(PENDING)
+        );
         let no_plugins = OnboardingRecord::new(
             Facts {
                 plugins: Vec::new(),
@@ -1570,8 +1616,14 @@ mod tests {
             1.0,
             "r".to_owned(),
         );
-        assert_eq!(no_plugins.beats.get("plugins").map(String::as_str), Some(SKIPPED));
-        assert_eq!(no_plugins.beats.get("tour").map(String::as_str), Some(SKIPPED));
+        assert_eq!(
+            no_plugins.beats.get("plugins").map(String::as_str),
+            Some(SKIPPED)
+        );
+        assert_eq!(
+            no_plugins.beats.get("tour").map(String::as_str),
+            Some(SKIPPED)
+        );
     }
 
     #[test]
@@ -1579,7 +1631,10 @@ mod tests {
         let facts = facts();
         let picks = Picks::default();
         let error = pick_error(None, &facts, &picks).unwrap();
-        assert!(error.contains("options is required") && error.contains("notes"), "{error}");
+        assert!(
+            error.contains("options is required") && error.contains("notes"),
+            "{error}"
+        );
         let error = pick_error(
             Some(&json!([{"id": "notes", "label": "Notes to wiki"}])),
             &facts,
@@ -1627,7 +1682,10 @@ mod tests {
             2.0,
         );
         assert!(shown.result.get("error").is_none());
-        assert_eq!(record.waiting.as_ref().map(|waiting| waiting.beat.as_str()), Some("name"));
+        assert_eq!(
+            record.waiting.as_ref().map(|waiting| waiting.beat.as_str()),
+            Some("name")
+        );
         let mut answer = serde_json::Map::new();
         answer.insert("name".to_owned(), json!("Ada"));
         let step = apply(
@@ -1642,14 +1700,23 @@ mod tests {
         assert_eq!(step.result["answer"]["name"], "Ada");
         assert_eq!(step.result["said"], "Ada");
         assert_eq!(step.result["next"], "theme");
-        assert!(step.reminder.contains("They go by Ada"), "{}", step.reminder);
+        assert!(
+            step.reminder.contains("They go by Ada"),
+            "{}",
+            step.reminder
+        );
     }
 
     #[test]
     fn done_waits_for_build_and_connectors_offer_comes_once() {
         let mut record = OnboardingRecord::new(facts(), 1.0, "r".to_owned());
         let refused = apply(&mut record, Event::Done, 2.0);
-        assert!(refused.result["error"].as_str().unwrap().contains("Skip setup"));
+        assert!(
+            refused.result["error"]
+                .as_str()
+                .unwrap()
+                .contains("Skip setup")
+        );
         for beat in ["name", "theme", "layout"] {
             let _ = apply(
                 &mut record,

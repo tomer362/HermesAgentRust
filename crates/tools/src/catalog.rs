@@ -102,10 +102,7 @@ impl CatalogTool {
             .unwrap_or("")
             .trim();
         if action == "search" {
-            let query = arguments
-                .get("query")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let query = arguments.get("query").and_then(Value::as_str).unwrap_or("");
             let kind = arguments.get("kind").and_then(Value::as_str);
             return search(&self.profile, query, kind).to_string();
         }
@@ -198,7 +195,11 @@ impl CatalogTool {
                 entries
                     .iter()
                     .filter_map(|entry| {
-                        let name = entry.get("name").and_then(Value::as_str)?.trim().to_lowercase();
+                        let name = entry
+                            .get("name")
+                            .and_then(Value::as_str)?
+                            .trim()
+                            .to_lowercase();
                         Some((name, entry.clone()))
                     })
                     .collect()
@@ -281,9 +282,13 @@ fn check_args(args: &Value) -> Option<String> {
         return None;
     }
     let items = object.get("items");
-    let Some(items) = items.and_then(Value::as_array).filter(|items| !items.is_empty()) else {
+    let Some(items) = items
+        .and_then(Value::as_array)
+        .filter(|items| !items.is_empty())
+    else {
         return Some(
-            "install needs 'items': [{\"kind\": \"plugin\", \"id\": \"<catalog id>\"}, ...].".to_owned(),
+            "install needs 'items': [{\"kind\": \"plugin\", \"id\": \"<catalog id>\"}, ...]."
+                .to_owned(),
         );
     };
     for item in items {
@@ -545,11 +550,7 @@ fn resolve_item(profile: &Path, kind: &str, id: &str) -> Resolved {
     ))
 }
 
-fn install_approved(
-    profile: &Path,
-    kind: &str,
-    id: &str,
-) -> Result<(String, Vec<String>), String> {
+fn install_approved(profile: &Path, kind: &str, id: &str) -> Result<(String, Vec<String>), String> {
     if kind == "skill" {
         return Ok(("already installed".to_owned(), Vec::new()));
     }
@@ -593,20 +594,23 @@ fn install_approved(
             if !enabled.iter().any(|entry| entry == &key || entry == &name) {
                 enabled.push(key.clone());
             }
-            let enabled_value =
-                Value::Array(enabled.into_iter().map(Value::String).collect());
+            let enabled_value = Value::Array(enabled.into_iter().map(Value::String).collect());
             let mut text = doc::set_text(source, "plugins.enabled", &enabled_value, false)?;
             if let Ok(config) = doc::parse_document(&text)
                 && let Some(Value::Array(disabled)) =
                     doc::get_path(&config, "plugins.disabled").ok().flatten()
                 && disabled.iter().any(|entry| {
-                    entry.as_str().is_some_and(|entry| entry == key || entry == name)
+                    entry
+                        .as_str()
+                        .is_some_and(|entry| entry == key || entry == name)
                 })
             {
                 let remaining: Vec<Value> = disabled
                     .iter()
                     .filter(|entry| {
-                        !entry.as_str().is_some_and(|entry| entry == key || entry == name)
+                        !entry
+                            .as_str()
+                            .is_some_and(|entry| entry == key || entry == name)
                     })
                     .cloned()
                     .collect();
@@ -637,16 +641,27 @@ mod tests {
     #[test]
     fn argument_validation_matches_upstream_contract() {
         assert!(check_args(&json!({"action": "search"})).is_none());
-        assert!(check_args(&json!({"action": "install", "items": [{"kind": "plugin", "id": "x"}]})).is_none());
+        assert!(
+            check_args(&json!({"action": "install", "items": [{"kind": "plugin", "id": "x"}]}))
+                .is_none()
+        );
         let error = check_args(&json!({"action": "install", "items": [{"kind": "plugin", "id": "x"}], "profile": "work"})).unwrap();
         assert!(error.contains("unknown parameter(s) profile"), "{error}");
-        let error = check_args(&json!({"action": "install", "items": [{"kind": "plugin", "id": "x", "sha": "x"}]})).unwrap();
+        let error = check_args(
+            &json!({"action": "install", "items": [{"kind": "plugin", "id": "x", "sha": "x"}]}),
+        )
+        .unwrap();
         assert!(error.contains("unknown item field(s) sha"), "{error}");
         let error = check_args(&json!({"action": "install"})).unwrap();
         assert!(error.contains("install needs 'items'"), "{error}");
-        let error = check_args(&json!({"action": "install", "items": [{"kind": "plugin", "id": " "}]})).unwrap();
+        let error =
+            check_args(&json!({"action": "install", "items": [{"kind": "plugin", "id": " "}]}))
+                .unwrap();
         assert!(error.contains("every item needs kind"), "{error}");
         let error = check_args(&json!({"action": "browse"})).unwrap();
-        assert!(error.contains("action must be one of search, install."), "{error}");
+        assert!(
+            error.contains("action must be one of search, install."),
+            "{error}"
+        );
     }
 }

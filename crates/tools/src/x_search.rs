@@ -186,8 +186,7 @@ fn validate_base_url(candidate: &str) -> Option<String> {
     let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
     let loopback = matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "0.0.0.0")
         || host.starts_with("127.");
-    let https_xai = parsed.scheme() == "https"
-        && (host == "x.ai" || host.ends_with(".x.ai"));
+    let https_xai = parsed.scheme() == "https" && (host == "x.ai" || host.ends_with(".x.ai"));
     let loopback_ok = loopback && matches!(parsed.scheme(), "http" | "https");
     (https_xai || loopback_ok).then(|| candidate.to_owned())
 }
@@ -259,11 +258,15 @@ fn resolve_bearer(
     };
     let env_base = media::profile_env(profile, "HERMES_XAI_BASE_URL")
         .or_else(|| media::profile_env(profile, "XAI_BASE_URL"));
-    let base = [endpoint_override.map(str::to_owned), env_base, Some(configured_base.to_owned())]
-        .into_iter()
-        .flatten()
-        .find_map(|candidate| validate_base_url(&candidate))
-        .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned());
+    let base = [
+        endpoint_override.map(str::to_owned),
+        env_base,
+        Some(configured_base.to_owned()),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|candidate| validate_base_url(&candidate))
+    .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned());
     Ok((api_key, base, source.to_owned()))
 }
 
@@ -354,9 +357,7 @@ fn validate_date_range(from_date: &str, to_date: &str) -> std::result::Result<()
     Ok(())
 }
 
-fn build_tool_def(
-    arguments: &Value,
-) -> std::result::Result<(Value, Vec<String>), String> {
+fn build_tool_def(arguments: &Value) -> std::result::Result<(Value, Vec<String>), String> {
     let allowed = normalize_handles(arguments.get("allowed_x_handles"), "allowed_x_handles")?;
     let excluded = normalize_handles(arguments.get("excluded_x_handles"), "excluded_x_handles")?;
     if !allowed.is_empty() && !excluded.is_empty() {
@@ -399,7 +400,10 @@ fn build_tool_def(
         active.push("from_date".to_owned());
     }
     if !to_date.trim().is_empty() {
-        tool_def.insert("to_date".to_owned(), Value::String(to_date.trim().to_owned()));
+        tool_def.insert(
+            "to_date".to_owned(),
+            Value::String(to_date.trim().to_owned()),
+        );
         active.push("to_date".to_owned());
     }
     if arguments
@@ -407,20 +411,14 @@ fn build_tool_def(
         .and_then(Value::as_bool)
         .unwrap_or(false)
     {
-        tool_def.insert(
-            "enable_image_understanding".to_owned(),
-            Value::Bool(true),
-        );
+        tool_def.insert("enable_image_understanding".to_owned(), Value::Bool(true));
     }
     if arguments
         .get("enable_video_understanding")
         .and_then(Value::as_bool)
         .unwrap_or(false)
     {
-        tool_def.insert(
-            "enable_video_understanding".to_owned(),
-            Value::Bool(true),
-        );
+        tool_def.insert("enable_video_understanding".to_owned(), Value::Bool(true));
     }
     Ok((Value::Object(tool_def), active))
 }
@@ -716,7 +714,8 @@ fn success_envelope(
         .cloned()
         .unwrap_or_default();
     let inline_citations = extract_inline_citations(data);
-    let degraded = !active_filters.is_empty() && citations.is_empty() && inline_citations.is_empty();
+    let degraded =
+        !active_filters.is_empty() && citations.is_empty() && inline_citations.is_empty();
     let degraded_reason = degraded.then(|| {
         format!(
             "no citations returned despite filters: {}",
@@ -773,10 +772,7 @@ mod tests {
         assert_eq!(built.0["from_date"], "2024-01-01");
         assert_eq!(built.0["enable_image_understanding"], true);
         assert!(built.0.get("excluded_x_handles").is_none());
-        assert_eq!(
-            built.1,
-            ["allowed_x_handles", "from_date", "to_date"]
-        );
+        assert_eq!(built.1, ["allowed_x_handles", "from_date", "to_date"]);
         let error = build_tool_def(&json!({
             "allowed_x_handles": ["a"],
             "excluded_x_handles": ["b"]
@@ -818,7 +814,10 @@ mod tests {
                 }]
             }]}]
         });
-        assert_eq!(extract_response_text(&payload), "xAI posted an update on X.");
+        assert_eq!(
+            extract_response_text(&payload),
+            "xAI posted an update on X."
+        );
         let citations = extract_inline_citations(&payload);
         assert_eq!(citations.len(), 1);
         assert_eq!(citations[0]["url"], "https://x.com/xai/status/123");
@@ -846,6 +845,9 @@ mod tests {
         )
         .unwrap();
         let error = SearchSettings::load(profile).unwrap_err();
-        assert!(error.contains("must be one of: low, medium, high, xhigh"), "{error}");
+        assert!(
+            error.contains("must be one of: low, medium, high, xhigh"),
+            "{error}"
+        );
     }
 }

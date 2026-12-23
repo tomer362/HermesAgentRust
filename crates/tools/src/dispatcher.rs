@@ -11,8 +11,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
+use crate::browser::{self, Browser};
 use crate::catalog::CatalogTool;
 use crate::clarify::{Clarify, ClarifyPrompt};
+use crate::computer_use::{self, ComputerUse};
 use crate::connections::{ConnectionsTool, HostedConnectors, NoHostedConnectors};
 use crate::cronjob_manage::CronjobManage;
 use crate::delegate_task::DelegateTask;
@@ -21,6 +23,7 @@ use crate::desktop_ui::{DesktopBackend, DesktopTool, NoDesktop};
 use crate::execute_code::ExecuteCode;
 use crate::image_generate::ImageGenerate;
 use crate::kanban::{KanbanContext, KanbanKind, KanbanTool};
+use crate::kanban_goal::GoalJudge;
 use crate::lsp::LspService;
 use crate::memory_tool::{self, MemoryStore, Target};
 use crate::messaging::{MessageAgentTool, MessagingContext, PlatformMessenger, ReactToMessageTool};
@@ -138,6 +141,11 @@ pub enum Tool {
     SkillView(Arc<SkillsTool>),
     SkillManage(Arc<SkillManage>),
     DelegateTask(Arc<DelegateTask>),
+    BrowserCdp(Arc<Browser>),
+    BrowserExec(Arc<Browser>),
+    BrowserDialog(Arc<Browser>),
+    BrowserVault(Arc<Browser>),
+    ComputerUse(Arc<ComputerUse>),
     Mcp(Arc<crate::mcp::McpTool>),
     Plugin(Arc<crate::plugins::PluginTool>),
     Kanban(Arc<KanbanTool>),
@@ -180,6 +188,11 @@ impl Tool {
             Self::SkillView(_) => skills_tool::VIEW_TOOL,
             Self::SkillManage(_) => skill_manage::TOOL,
             Self::DelegateTask(_) => crate::delegate_task::TOOL,
+            Self::BrowserCdp(_) => browser::BROWSER_CDP_TOOL,
+            Self::BrowserExec(_) => browser::BROWSER_EXEC_TOOL,
+            Self::BrowserDialog(_) => browser::BROWSER_DIALOG_TOOL,
+            Self::BrowserVault(_) => browser::BROWSER_VAULT_TOOL,
+            Self::ComputerUse(_) => computer_use::TOOL,
             Self::Mcp(tool) => tool.name(),
             Self::Plugin(tool) => tool.name(),
             Self::Kanban(tool) => tool.kind.name(),
@@ -211,6 +224,11 @@ impl Tool {
             Self::SkillView(_) => skills_tool::view_definition(),
             Self::SkillManage(manage) => manage.definition(),
             Self::DelegateTask(task) => task.definition(),
+            Self::BrowserCdp(_) => browser::cdp_definition(),
+            Self::BrowserExec(_) => browser::exec_definition(),
+            Self::BrowserDialog(_) => browser::dialog_definition(),
+            Self::BrowserVault(_) => browser::vault_definition(),
+            Self::ComputerUse(_) => computer_use::definition(),
             Self::FixtureEcho => json!({
                 "name": self.name(),
                 "description": "Return the supplied text unchanged.",
@@ -354,6 +372,7 @@ pub struct Tools {
     /// Live turn cancellation token, attached by `run_turn`.
     cancel: Arc<Mutex<CancellationToken>>,
     kanban_context: KanbanContext,
+    kanban_goal_judge: Option<Arc<dyn GoalJudge>>,
     messaging_context: MessagingContext,
     platform_messenger: Option<Arc<dyn PlatformMessenger>>,
     desktop_backend: Arc<dyn DesktopBackend>,
@@ -391,6 +410,7 @@ impl Tools {
             toolsets.to_vec()
         };
         let kanban_context = env.kanban.clone();
+        let kanban_goal_judge = env.kanban_goal_judge.take();
         let messaging_context = env.messaging.clone();
         let tools = registry::resolve(fixture_echo, &selected_toolsets, &mut env);
         let process_registry_root = env.process_registry.take();
@@ -408,6 +428,7 @@ impl Tools {
             delegation_host: None,
             cancel: Arc::new(Mutex::new(CancellationToken::new())),
             kanban_context,
+            kanban_goal_judge,
             messaging_context,
             platform_messenger: None,
             desktop_backend: Arc::new(NoDesktop),
@@ -442,6 +463,20 @@ impl Tools {
         self.sync_context_visibility();
         self.refresh_context_tools();
         self
+    }
+
+    /// Attach an injectable goal-mode judge used by `kanban_complete` and
+    /// `kanban_request_review` (fail-closed when absent or erroring).
+    pub fn with_kanban_goal_judge(mut self, judge: Arc<dyn GoalJudge>) -> Self {
+        self.kanban_goal_judge = Some(judge);
+        self.refresh_context_tools();
+        self
+    }
+
+    /// Mutating form of [`Self::with_kanban_goal_judge`].
+    pub fn set_kanban_goal_judge(&mut self, judge: Arc<dyn GoalJudge>) {
+        self.kanban_goal_judge = Some(judge);
+        self.refresh_context_tools();
     }
 
     /// Hide orchestrator-only Kanban tools from workers and hide both Kanban and messaging
@@ -488,11 +523,12 @@ impl Tools {
                     .iter()
                     .any(|tool| matches!(tool, Tool::Kanban(existing) if existing.kind == kind))
                 {
-                    self.tools.push(Tool::Kanban(Arc::new(KanbanTool::new(
-                        kind,
-                        self.profile.clone(),
-                        self.kanban_context.clone(),
-                    ))));
+                    let mut tool =
+                        KanbanTool::new(kind, self.profile.clone(), self.kanban_context.clone());
+                    if let Some(judge) = self.kanban_goal_judge.clone() {
+                        tool.goal_judge = judge;
+                    }
+                    self.tools.push(Tool::Kanban(Arc::new(tool)));
                 }
             }
         }
@@ -563,6 +599,9 @@ impl Tools {
                 Tool::Kanban(current) => {
                     let mut next = (**current).clone();
                     next.context = self.kanban_context.clone();
+                    if let Some(judge) = self.kanban_goal_judge.clone() {
+                        next.goal_judge = judge;
+                    }
                     *current = Arc::new(next);
                 }
                 Tool::MessageAgent(current) => {
@@ -736,6 +775,20 @@ impl Tools {
         self
     }
 
+    /// Inject a computer-use backend (tests/hosts without the cua-driver transport).
+    pub fn with_computer_use_backend(
+        mut self,
+        backend: Arc<dyn computer_use::ComputerUseBackend>,
+    ) -> Self {
+        for tool in &mut self.tools {
+            if let Tool::ComputerUse(current) = tool {
+                let profile = current.profile().to_path_buf();
+                *current = Arc::new(ComputerUse::with_backend(&profile, Arc::clone(&backend)));
+            }
+        }
+        self
+    }
+
     /// Let the terminal guard honor the interactive session's `/yolo` flag.
     pub fn use_session_yolo(&mut self, flag: Arc<std::sync::atomic::AtomicBool>) {
         for tool in &mut self.tools {
@@ -773,6 +826,7 @@ impl Tools {
             }
             Some(Tool::Terminal(terminal)) => Some(terminal.profile.clone()),
             Some(Tool::ExecuteCode(execute)) => Some(execute.profile.clone()),
+            Some(Tool::ComputerUse(tool)) => Some(tool.profile().to_path_buf()),
             _ => None,
         }
     }
@@ -785,6 +839,16 @@ impl Tools {
             let (description, rule) = ExecuteCode::approval_request(&call.arguments)?;
             return Some(ExternalRequest {
                 tool: crate::execute_code::TOOL.to_owned(),
+                description,
+                rule,
+            });
+        }
+        if let Tool::ComputerUse(tool) = tool
+            && let Some((description, rule)) = computer_use::approval_request(&call.arguments)
+        {
+            let _ = tool;
+            return Some(ExternalRequest {
+                tool: computer_use::TOOL.to_owned(),
                 description,
                 rule,
             });
@@ -1110,6 +1174,15 @@ impl Tools {
         root.map(|root| (root, definitions))
     }
 
+    fn cancel_token(&self) -> Option<CancellationToken> {
+        let token = self
+            .cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        (!token.is_cancelled()).then_some(token)
+    }
+
     /// Whether this tool set offers the tool `name`.
     pub fn has_tool(&self, name: &str) -> bool {
         self.selected(name).is_some()
@@ -1216,6 +1289,30 @@ impl ToolDispatcher for Tools {
             Tool::Plugin(tool) => {
                 return Ok(ToolPreparation::Ready(tool.effect().runtime_effect()));
             }
+            Tool::ComputerUse(_) => {
+                let action = call
+                    .arguments
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                return Ok(ToolPreparation::Ready(
+                    if computer_use::is_destructive_action(&action) {
+                        ToolEffect::External
+                    } else {
+                        ToolEffect::ReplaySafe
+                    },
+                ));
+            }
+            // Browser actions own their URL/origin/vault/dialog guards inside the tool; checkpoint
+            // them as external so a crash mid-call is not replayed blindly.
+            Tool::BrowserCdp(_)
+            | Tool::BrowserExec(_)
+            | Tool::BrowserDialog(_)
+            | Tool::BrowserVault(_) => {
+                return Ok(ToolPreparation::Ready(ToolEffect::External));
+            }
             Tool::Kanban(tool) => {
                 return Ok(ToolPreparation::Ready(if tool.kind.is_read_only() {
                     ToolEffect::ReplaySafe
@@ -1229,11 +1326,13 @@ impl ToolDispatcher for Tools {
             // x_search is a read-only network query like web_search.
             Tool::XSearch(_) => Ok(()),
             Tool::Desktop(tool) => {
-                return Ok(ToolPreparation::Ready(if tool.kind.requests_effect(&call.arguments) {
-                    ToolEffect::External
-                } else {
-                    ToolEffect::ReplaySafe
-                }));
+                return Ok(ToolPreparation::Ready(
+                    if tool.kind.requests_effect(&call.arguments) {
+                        ToolEffect::External
+                    } else {
+                        ToolEffect::ReplaySafe
+                    },
+                ));
             }
             Tool::DesktopProject(_) => {
                 let action = call
@@ -1249,18 +1348,22 @@ impl ToolDispatcher for Tools {
                 }));
             }
             Tool::ManageCatalog(tool) => {
-                return Ok(ToolPreparation::Ready(if tool.requests_effect(&call.arguments) {
-                    ToolEffect::External
-                } else {
-                    ToolEffect::ReplaySafe
-                }));
+                return Ok(ToolPreparation::Ready(
+                    if tool.requests_effect(&call.arguments) {
+                        ToolEffect::External
+                    } else {
+                        ToolEffect::ReplaySafe
+                    },
+                ));
             }
             Tool::ManageConnections(tool) => {
-                return Ok(ToolPreparation::Ready(if tool.requests_effect(&call.arguments) {
-                    ToolEffect::External
-                } else {
-                    ToolEffect::ReplaySafe
-                }));
+                return Ok(ToolPreparation::Ready(
+                    if tool.requests_effect(&call.arguments) {
+                        ToolEffect::External
+                    } else {
+                        ToolEffect::ReplaySafe
+                    },
+                ));
             }
             Tool::SetupBeat(_) => {
                 return Ok(ToolPreparation::Ready(ToolEffect::External));
@@ -1311,6 +1414,28 @@ impl ToolDispatcher for Tools {
                     // Approval-required plugin tools fail closed until a trusted prompt
                     // surface for them is ported.
                     ApprovalDecision::Unavailable
+                } else {
+                    ApprovalDecision::Approved
+                }
+            }
+            Some(
+                Tool::BrowserCdp(_)
+                | Tool::BrowserExec(_)
+                | Tool::BrowserDialog(_)
+                | Tool::BrowserVault(_),
+            ) => ApprovalDecision::Approved,
+            Some(Tool::ComputerUse(tool)) => {
+                let action = call
+                    .arguments
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if computer_use::is_destructive_action(&action) {
+                    // Destructive desktop input shares the workspace approval bypass /
+                    // unattended-mode resolution and fails closed when nobody can approve.
+                    write_file::approval(tool.profile().to_path_buf(), self.context).await
                 } else {
                     ApprovalDecision::Approved
                 }
@@ -1439,6 +1564,17 @@ impl Tools {
                     .clone();
                 Ok(task.invoke(&call.arguments, cancel).await)
             }
+            Some(Tool::BrowserCdp(browser)) => {
+                let cancel = self.cancel_token();
+                Ok(browser.browser_cdp(&call.arguments, cancel.as_ref()).await)
+            }
+            Some(Tool::BrowserExec(browser)) => {
+                let cancel = self.cancel_token();
+                Ok(browser.browser_exec(&call.arguments, cancel.as_ref()).await)
+            }
+            Some(Tool::BrowserDialog(browser)) => Ok(browser.browser_dialog(&call.arguments).await),
+            Some(Tool::BrowserVault(browser)) => Ok(browser.browser_vault(&call.arguments).await),
+            Some(Tool::ComputerUse(tool)) => Ok(tool.invoke(&call.arguments)),
             Some(Tool::Mcp(tool)) => Ok(tool.call_for_model(&call.arguments).await),
             Some(Tool::Plugin(tool)) => Ok(tool.call_for_model(&call.arguments).await),
             Some(Tool::Kanban(tool)) => Ok(tool.invoke(&call.arguments).await),

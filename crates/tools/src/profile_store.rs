@@ -13,10 +13,7 @@ use anyhow::{Context, Result, ensure};
 use crate::profile_config;
 
 /// Read-modify-write the profile's `config.yaml` through a closure over its text.
-pub fn edit_config(
-    profile: &Path,
-    edit: impl FnOnce(&str) -> Result<String>,
-) -> Result<String> {
+pub fn edit_config(profile: &Path, edit: impl FnOnce(&str) -> Result<String>) -> Result<String> {
     let current = profile_config::read_config(profile).context("read profile config")?;
     let updated = edit(&current)?;
     write_config(profile, &updated)?;

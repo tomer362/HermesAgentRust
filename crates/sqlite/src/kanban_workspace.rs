@@ -1,0 +1,560 @@
+//! Scratch/dir workspace resolution, completion artifact preservation and post-completion
+//! cleanup with containment guards (upstream `hermes_cli/kanban_db_workspace.py` and the
+//! artifact staging subset of `hermes_cli/kanban_db.py`).
+
+use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+
+use rusqlite::TransactionBehavior;
+use serde_json::{Value, json};
+
+use crate::kanban::{
+    DEFAULT_BOARD, KanbanError, KanbanResult, KanbanStore, MAX_ATTACHMENT_BYTES, Task,
+    append_event, validate_board_slug,
+};
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::RootDir | Component::Prefix(_) | Component::Normal(_) => {
+                out.push(component.as_os_str());
+            }
+        }
+    }
+    out
+}
+
+fn absolute_lexical(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        lexical_normalize(path)
+    } else {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        lexical_normalize(&cwd.join(path))
+    }
+}
+
+fn canonical_loose(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| absolute_lexical(path))
+}
+
+/// Managed scratch workspace roots for this store/board. `HERMES_KANBAN_WORKSPACES_ROOT`
+/// overrides the default profile layout.
+pub fn managed_workspace_roots(db_path: &Path, board: &str) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(override_root) = std::env::var("HERMES_KANBAN_WORKSPACES_ROOT")
+        && !override_root.trim().is_empty()
+    {
+        roots.push(PathBuf::from(override_root));
+    }
+    let home = db_path.parent().unwrap_or_else(|| Path::new("."));
+    roots.push(home.join("kanban").join("workspaces"));
+    if board != DEFAULT_BOARD {
+        roots.push(
+            home.join("kanban")
+                .join("boards")
+                .join(board)
+                .join("workspaces"),
+        );
+    }
+    roots
+}
+
+/// True iff `path` is a STRICT descendant of a managed root on both resolved and lexical
+/// spellings. A root itself is never managed (deleting it would wipe every task's scratch).
+pub fn is_managed_scratch_path(path: &Path, roots: &[PathBuf]) -> bool {
+    let candidate_resolved = canonical_loose(path);
+    let candidate_lexical = absolute_lexical(path);
+    for root in roots {
+        let root_resolved = canonical_loose(root);
+        let root_lexical = absolute_lexical(root);
+        if candidate_resolved == root_resolved || candidate_lexical == root_lexical {
+            continue;
+        }
+        if candidate_resolved.starts_with(&root_resolved)
+            && candidate_lexical.starts_with(&root_lexical)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn unique_destination(directory: &Path, name: &str, reserved: &mut HashSet<PathBuf>) -> PathBuf {
+    let safe = Path::new(name)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("artifact");
+    let direct = directory.join(safe);
+    if !direct.exists() && !reserved.contains(&direct) {
+        reserved.insert(direct.clone());
+        return direct;
+    }
+    let path = Path::new(safe);
+    let stem = path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or(safe);
+    let extension = path.extension().and_then(|value| value.to_str());
+    let mut index = 1usize;
+    loop {
+        let next = match extension {
+            Some(extension) => format!("{stem} ({index}).{extension}"),
+            None => format!("{stem} ({index})"),
+        };
+        let candidate = directory.join(next);
+        if !candidate.exists() && !reserved.contains(&candidate) {
+            reserved.insert(candidate.clone());
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
+fn copy_capped(source: &Path, destination: &Path, raw: &str) -> KanbanResult<()> {
+    let mut source_file = fs::File::open(source)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut destination_file = options.open(destination)?;
+    let mut copied: usize = 0;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = source_file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        copied = copied.saturating_add(read);
+        if copied > MAX_ATTACHMENT_BYTES {
+            drop(destination_file);
+            let _ = fs::remove_file(destination);
+            return Err(KanbanError::Invalid(format!(
+                "declared scratch artifact grew beyond the {} MB limit: {raw}",
+                MAX_ATTACHMENT_BYTES / (1024 * 1024)
+            )));
+        }
+        destination_file.write_all(&buffer[..read])?;
+    }
+    Ok(())
+}
+
+/// Guard that removes staged artifact copies on drop unless disarmed after the DB commit.
+pub(crate) struct StagedCopiesGuard {
+    copies: Vec<PathBuf>,
+    armed: bool,
+}
+
+impl StagedCopiesGuard {
+    fn new() -> Self {
+        Self {
+            copies: Vec::new(),
+            armed: true,
+        }
+    }
+
+    fn track(&mut self, path: PathBuf) {
+        self.copies.push(path);
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagedCopiesGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut parents = HashSet::new();
+        for copy in &self.copies {
+            let _ = fs::remove_file(copy);
+            if let Some(parent) = copy.parent() {
+                parents.insert(parent.to_path_buf());
+            }
+        }
+        for parent in parents {
+            let _ = fs::remove_dir(&parent);
+        }
+    }
+}
+
+pub(crate) struct PreparedArtifacts {
+    pub metadata: Option<Value>,
+    pub rows: Vec<(String, PathBuf, u64)>,
+    pub artifact_paths: Vec<String>,
+    pub guard: StagedCopiesGuard,
+}
+
+impl KanbanStore {
+    fn workspaces_root_default(&self, board: &str) -> PathBuf {
+        if let Ok(override_root) = std::env::var("HERMES_KANBAN_WORKSPACES_ROOT")
+            && !override_root.trim().is_empty()
+        {
+            return PathBuf::from(override_root);
+        }
+        let home = self.path().parent().unwrap_or_else(|| Path::new("."));
+        if board == DEFAULT_BOARD {
+            home.join("kanban").join("workspaces")
+        } else {
+            home.join("kanban")
+                .join("boards")
+                .join(board)
+                .join("workspaces")
+        }
+    }
+
+    /// Resolve (and materialize) a task's workspace, persisting `workspace_path` on change.
+    /// `scratch` creates `<workspaces-root>/<task-id>/`; `dir` requires an absolute path.
+    pub fn resolve_task_workspace(&self, board: &str, task_id: &str) -> KanbanResult<PathBuf> {
+        self.resolve_task_workspace_with_root(board, task_id, None)
+    }
+
+    pub fn resolve_task_workspace_with_root(
+        &self,
+        board: &str,
+        task_id: &str,
+        root_override: Option<&Path>,
+    ) -> KanbanResult<PathBuf> {
+        let board = validate_board_slug(board)?;
+        let task = self.task_for_dispatch(&board, task_id)?;
+        let kind = task.workspace_kind.as_str();
+        let path = match kind {
+            "scratch" => {
+                let path = match task.workspace_path.as_deref() {
+                    Some(raw) if !raw.trim().is_empty() => {
+                        let candidate = PathBuf::from(raw.trim());
+                        if !candidate.is_absolute() {
+                            return Err(KanbanError::Invalid(format!(
+                                "task {task_id} has non-absolute workspace_path {raw:?}; workspace paths must be absolute"
+                            )));
+                        }
+                        candidate
+                    }
+                    _ => {
+                        let root = root_override
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(|| self.workspaces_root_default(&board));
+                        root.join(task_id)
+                    }
+                };
+                fs::create_dir_all(&path)?;
+                if !fs::metadata(&path)?.is_dir() {
+                    return Err(KanbanError::Invalid(format!(
+                        "workspace path {} is not a directory",
+                        path.display()
+                    )));
+                }
+                path
+            }
+            "dir" => {
+                let Some(raw) = task.workspace_path.as_deref() else {
+                    return Err(KanbanError::Invalid(format!(
+                        "task {task_id} has workspace_kind=dir but no workspace_path"
+                    )));
+                };
+                let candidate = PathBuf::from(raw.trim());
+                if !candidate.is_absolute() {
+                    return Err(KanbanError::Invalid(format!(
+                        "task {task_id} has non-absolute workspace_path {raw:?}; use an absolute path"
+                    )));
+                }
+                fs::create_dir_all(&candidate)?;
+                if !fs::metadata(&candidate)?.is_dir() {
+                    return Err(KanbanError::Invalid(format!(
+                        "workspace path {} is not a directory",
+                        candidate.display()
+                    )));
+                }
+                candidate
+            }
+            "worktree" => {
+                return Err(KanbanError::Invalid(format!(
+                    "task {task_id} uses workspace_kind=worktree, which this bounded port does not create; use scratch or dir"
+                )));
+            }
+            other => {
+                return Err(KanbanError::Invalid(format!(
+                    "unknown workspace_kind: {other}"
+                )));
+            }
+        };
+        let stored = path.to_string_lossy().into_owned();
+        if task.workspace_path.as_deref() != Some(stored.as_str()) {
+            self.set_workspace_path(&board, task_id, &stored)?;
+        }
+        Ok(path)
+    }
+
+    /// Validate declared artifacts and copy any that live inside a managed scratch workspace
+    /// into the durable attachments directory before workspace cleanup. Returns the rewritten
+    /// metadata, attachment rows and cleaned artifact path list. Copies are removed on drop
+    /// unless the caller disarms the guard after committing the DB transaction.
+    pub(crate) fn prepare_artifacts_for_handoff(
+        &self,
+        board: &str,
+        task: &Task,
+        metadata: Option<&Value>,
+        attachments_root: Option<&Path>,
+    ) -> KanbanResult<PreparedArtifacts> {
+        let mut guard = StagedCopiesGuard::new();
+        let Some(raw_artifacts) = metadata
+            .and_then(|value| value.get("artifacts"))
+            .and_then(Value::as_array)
+        else {
+            return Ok(PreparedArtifacts {
+                metadata: metadata.cloned(),
+                rows: Vec::new(),
+                artifact_paths: Vec::new(),
+                guard,
+            });
+        };
+        let mut updated_metadata = metadata.cloned();
+        let roots = managed_workspace_roots(self.path(), board);
+        let scratch_workspace = if task.workspace_kind == "scratch" {
+            task.workspace_path
+                .as_deref()
+                .map(Path::new)
+                .filter(|workspace| is_managed_scratch_path(workspace, &roots))
+                .map(canonical_loose)
+        } else {
+            None
+        };
+        let root_dir = attachments_root
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| Self::attachments_root_for(self.path()))
+            .join(board)
+            .join(&task.id);
+        let mut rows = Vec::new();
+        let mut artifact_paths = Vec::new();
+        let mut rewritten: Vec<Value> = Vec::new();
+        let mut reserved: HashSet<PathBuf> = HashSet::new();
+        for item in raw_artifacts {
+            let Some(raw) = item
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            else {
+                return Err(KanbanError::Invalid(
+                    "artifacts must be a list of non-empty file paths".to_owned(),
+                ));
+            };
+            let path = PathBuf::from(raw);
+            if !path.is_absolute() {
+                return Err(KanbanError::Invalid(format!(
+                    "artifact path must be absolute: {raw}"
+                )));
+            }
+            let metadata_info = fs::metadata(&path).map_err(|_| {
+                KanbanError::Invalid(format!("artifact path does not exist: {raw}"))
+            })?;
+            if !metadata_info.is_file() {
+                return Err(KanbanError::Invalid(format!(
+                    "artifact path is not a regular file: {raw}"
+                )));
+            }
+            if metadata_info.len() as usize > MAX_ATTACHMENT_BYTES {
+                return Err(KanbanError::Invalid(format!(
+                    "artifact exceeds {} MB limit: {raw}",
+                    MAX_ATTACHMENT_BYTES / (1024 * 1024)
+                )));
+            }
+            let resolved_source = canonical_loose(&path);
+            let in_scratch = scratch_workspace
+                .as_ref()
+                .is_some_and(|workspace| resolved_source.starts_with(workspace));
+            let (record_path, artifact_string) = if in_scratch {
+                fs::create_dir_all(&root_dir)?;
+                let filename = resolved_source
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("artifact");
+                let destination = unique_destination(&root_dir, filename, &mut reserved);
+                copy_capped(&resolved_source, &destination, raw).inspect_err(|_| {
+                    let _ = fs::remove_file(&destination);
+                })?;
+                guard.track(destination.clone());
+                let stored = canonical_loose(&destination);
+                (
+                    (filename.to_owned(), stored.clone(), metadata_info.len()),
+                    stored.to_string_lossy().into_owned(),
+                )
+            } else {
+                (
+                    (
+                        resolved_source
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("artifact")
+                            .to_owned(),
+                        resolved_source.clone(),
+                        metadata_info.len(),
+                    ),
+                    resolved_source.to_string_lossy().into_owned(),
+                )
+            };
+            rows.push(record_path);
+            artifact_paths.push(artifact_string.clone());
+            rewritten.push(json!(artifact_string));
+        }
+        if let Some(Value::Object(map)) = updated_metadata.as_mut() {
+            map.insert("artifacts".to_owned(), Value::Array(rewritten));
+        }
+        Ok(PreparedArtifacts {
+            metadata: updated_metadata,
+            rows,
+            artifact_paths,
+            guard,
+        })
+    }
+
+    fn has_active_children(&self, board: &str, task_id: &str) -> KanbanResult<bool> {
+        let connection = self.connection()?;
+        let active: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_links l JOIN tasks t ON t.id = l.child_id \
+             WHERE l.board = ?1 AND l.parent_id = ?2 AND t.status NOT IN ('done', 'archived', 'failed', 'cancelled'))",
+            rusqlite::params![board, task_id],
+            |row| row.get(0),
+        )?;
+        Ok(active)
+    }
+
+    fn workspace_shared(&self, board: &str, task_id: &str, workspace: &Path) -> KanbanResult<bool> {
+        let connection = self.connection()?;
+        let key = canonical_loose(workspace);
+        let mut statement = connection.prepare(
+            "SELECT id, workspace_path FROM tasks WHERE board = ?1 AND id != ?2 \
+             AND workspace_path IS NOT NULL AND status NOT IN ('done', 'archived', 'failed', 'cancelled')",
+        )?;
+        let rows = statement.query_map(rusqlite::params![board, task_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (_id, raw) = row?;
+            if canonical_loose(Path::new(&raw)) == key {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn remove_managed_scratch(
+        &self,
+        board: &str,
+        task_id: &str,
+        workspace: &Path,
+        roots: &[PathBuf],
+    ) -> KanbanResult<bool> {
+        if !is_managed_scratch_path(workspace, roots) {
+            return Ok(false);
+        }
+        if self.has_active_children(board, task_id)? {
+            return Ok(false);
+        }
+        if self.workspace_shared(board, task_id, workspace)? {
+            let mut connection = self.transaction()?;
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            append_event(
+                &transaction,
+                board,
+                task_id,
+                None,
+                "workspace_cleanup_deferred_shared",
+                Some(json!({"path": workspace.to_string_lossy(), "reason": "shared"})),
+            )?;
+            transaction.commit()?;
+            return Ok(false);
+        }
+        let Ok(meta) = fs::symlink_metadata(workspace) else {
+            return Ok(false);
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Ok(false);
+        }
+        fs::remove_dir_all(workspace)?;
+        Ok(true)
+    }
+
+    /// Best-effort post-completion scratch workspace cleanup with containment and sharing
+    /// guards, plus deferred parent cleanup when all children are terminal.
+    pub fn cleanup_workspace_after_terminal(
+        &self,
+        board: &str,
+        task_id: &str,
+    ) -> KanbanResult<bool> {
+        let board = validate_board_slug(board)?;
+        let task = match self.task_for_dispatch(&board, task_id) {
+            Ok(task) => task,
+            Err(_) => return Ok(false),
+        };
+        let roots = managed_workspace_roots(self.path(), &board);
+        let mut removed = false;
+        if matches!(
+            task.status.as_str(),
+            "done" | "archived" | "failed" | "cancelled"
+        ) && task.workspace_kind == "scratch"
+            && let Some(raw) = task.workspace_path.as_deref()
+            && !raw.trim().is_empty()
+        {
+            let workspace = PathBuf::from(raw.trim());
+            removed = self
+                .remove_managed_scratch(&board, task_id, &workspace, &roots)
+                .unwrap_or(false);
+        }
+        if let Ok(parents) = self.parent_ids(&board, task_id) {
+            for parent_id in parents {
+                let Ok(parent) = self.task_for_dispatch(&board, &parent_id) else {
+                    continue;
+                };
+                if !matches!(parent.status.as_str(), "done" | "archived")
+                    || parent.workspace_kind != "scratch"
+                {
+                    continue;
+                }
+                let Some(raw) = parent.workspace_path.as_deref() else {
+                    continue;
+                };
+                if raw.trim().is_empty() {
+                    continue;
+                }
+                let workspace = PathBuf::from(raw.trim());
+                if self
+                    .remove_managed_scratch(&board, &parent_id, &workspace, &roots)
+                    .unwrap_or(false)
+                {
+                    removed = true;
+                }
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Test/ops helper: append an arbitrary lifecycle event.
+    pub fn emit_event(
+        &self,
+        board: &str,
+        task_id: &str,
+        run_id: Option<i64>,
+        kind: &str,
+        payload: Option<Value>,
+    ) -> KanbanResult<i64> {
+        let board = validate_board_slug(board)?;
+        let mut connection = self.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = append_event(&transaction, &board, task_id, run_id, kind, payload)?;
+        transaction.commit()?;
+        Ok(id)
+    }
+}

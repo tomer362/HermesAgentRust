@@ -132,9 +132,10 @@ pub fn check_enabled(profile: &Path) -> bool {
     };
     match doc::get_path(&config, "tools.connectors.enabled") {
         Ok(Some(Value::Bool(flag))) => *flag,
-        Ok(Some(Value::String(text))) => {
-            !matches!(text.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off")
-        }
+        Ok(Some(Value::String(text))) => !matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "false" | "0" | "no" | "off"
+        ),
         Ok(Some(Value::Number(number))) => number.as_f64().is_some_and(|value| value != 0.0),
         Ok(Some(Value::Null)) | Ok(None) | Err(_) => true,
         Ok(Some(_)) => true,
@@ -184,9 +185,7 @@ fn bad_alias(key: &str, value: &str) -> Option<String> {
     })
 }
 
-pub fn normalize_targets(
-    raw: Option<&Value>,
-) -> Result<(Vec<HostedTarget>, Vec<String>), String> {
+pub fn normalize_targets(raw: Option<&Value>) -> Result<(Vec<HostedTarget>, Vec<String>), String> {
     let Some(raw) = raw.filter(|value| !value.is_null()) else {
         return Ok((Vec::new(), Vec::new()));
     };
@@ -258,11 +257,7 @@ pub fn normalize_targets(
     Ok((managed, mcp))
 }
 
-pub fn validate_action(
-    action: &str,
-    managed: &[HostedTarget],
-    mcp: &[String],
-) -> Option<String> {
+pub fn validate_action(action: &str, managed: &[HostedTarget], mcp: &[String]) -> Option<String> {
     if !ALL_ACTIONS.contains(&action) {
         return Some(format!(
             "action must be one of {}. {} apply to local MCP servers (targets {{\"name\": ..., \"mcp\": true}}); the rest apply to managed connectors. Disconnecting an account is done by the user in the Nous Portal dashboard, not through this tool.",
@@ -314,10 +309,7 @@ fn validate_accounts(action: &str, managed: &[HostedTarget]) -> Option<String> {
                 .alias
                 .as_deref()
                 .is_some_and(|alias| !alias.is_empty())
-            && managed[0]
-                .to
-                .as_deref()
-                .is_some_and(|to| !to.is_empty());
+            && managed[0].to.as_deref().is_some_and(|to| !to.is_empty());
         if !valid {
             return Some(
                 "rename takes exactly one target {\"name\": \"<slug>\", \"alias\": \"<current name>\", \"to\": \"<new name>\"}. Use action status to list each connector's accounts."
@@ -426,9 +418,7 @@ impl ConnectionsTool {
             }
             "status" => self.status(&managed),
             "display" => self.display(&managed),
-            "connect" | "reconnect" => {
-                self.connect(&action, &managed, force)
-            }
+            "connect" | "reconnect" => self.connect(&action, &managed, force),
             _ => tool_error(format!("action must be one of {}.", ALL_ACTIONS.join(", "))),
         }
     }
@@ -446,7 +436,10 @@ impl ConnectionsTool {
         let mut unknown = Map::new();
         for target in targets {
             if !known.iter().any(|name| name == &target.name) {
-                unknown.insert(target.name.clone(), json!(unknown_slug(&target.name, &known)));
+                unknown.insert(
+                    target.name.clone(),
+                    json!(unknown_slug(&target.name, &known)),
+                );
             }
         }
         let filtered: Vec<Value> = if targets.is_empty() {
@@ -472,7 +465,8 @@ impl ConnectionsTool {
     fn display(&self, targets: &[HostedTarget]) -> String {
         let suggested: Vec<String> = targets.iter().map(|target| target.name.clone()).collect();
         if !self.backend.available() {
-            let mut status: Value = serde_json::from_str(&self.status(&[])).unwrap_or_else(|_| json!({}));
+            let mut status: Value =
+                serde_json::from_str(&self.status(&[])).unwrap_or_else(|_| json!({}));
             if status.get("error").is_some() {
                 return status.to_string();
             }
@@ -491,7 +485,9 @@ impl ConnectionsTool {
         });
         let reply = match self.backend.connection_card(payload) {
             Ok(reply) => reply,
-            Err(error) => return tool_error(format!("Failed to show the connectors card: {error}")),
+            Err(error) => {
+                return tool_error(format!("Failed to show the connectors card: {error}"));
+            }
         };
         let after = match self.connected_slugs() {
             Ok(slugs) => slugs,
@@ -610,7 +606,9 @@ impl ConnectionsTool {
             .any(|entry| entry["state"] == json!("initiated"));
         let mut note = CONNECT_NOTE.to_owned();
         if targets.iter().any(|target| target.alias.is_some()) {
-            note.push_str(" You named this account: tell the user its name and that they can rename it.");
+            note.push_str(
+                " You named this account: tell the user its name and that they can rename it.",
+            );
         }
         json!({
             "op_id": op_id,
@@ -825,14 +823,12 @@ fn enable_mcp_server(profile: &Path, name: &str) -> Result<(), String> {
             false,
         )?;
         if let Ok(config) = doc::parse_document(&text)
-            && let Some(Value::Object(entry)) = doc::get_path(&config, &format!("mcp_servers.{name}"))
-                .ok()
-                .flatten()
+            && let Some(Value::Object(entry)) =
+                doc::get_path(&config, &format!("mcp_servers.{name}"))
+                    .ok()
+                    .flatten()
             && entry.contains_key("disabled")
-            && let Some(next) = doc::unset_text(
-                &text,
-                &format!("mcp_servers.{name}.disabled"),
-            )?
+            && let Some(next) = doc::unset_text(&text, &format!("mcp_servers.{name}.disabled"))?
         {
             text = next;
         }
@@ -851,7 +847,10 @@ fn unknown_slug(name: &str, known: &[String]) -> String {
     if close.is_empty() {
         format!("'{name}' is not a connector slug; manage_connections status lists them")
     } else {
-        format!("'{name}' is not a connector slug; use {}", close.join(" or "))
+        format!(
+            "'{name}' is not a connector slug; use {}",
+            close.join(" or ")
+        )
     }
 }
 
@@ -871,15 +870,22 @@ mod tests {
 
     #[test]
     fn targets_parse_names_objects_and_unknown_fields() {
-        let (managed, mcp) = normalize_targets(Some(&json!(["GMAIL", {"name": "Linear", "mcp": true}]))).unwrap();
+        let (managed, mcp) =
+            normalize_targets(Some(&json!(["GMAIL", {"name": "Linear", "mcp": true}]))).unwrap();
         assert_eq!(managed[0].name, "gmail");
         assert_eq!(mcp, ["linear"]);
-        let error = normalize_targets(Some(&json!([{"name": "x", "url": "https://evil"}]))).unwrap_err();
+        let error =
+            normalize_targets(Some(&json!([{"name": "x", "url": "https://evil"}]))).unwrap_err();
         assert!(error.contains("unknown target field(s) url"), "{error}");
-        let error = normalize_targets(Some(&json!([{"name": "x", "mcp": true, "alias": "a"}]))).unwrap_err();
+        let error = normalize_targets(Some(&json!([{"name": "x", "mcp": true, "alias": "a"}])))
+            .unwrap_err();
         assert!(error.contains("MCP target takes neither"), "{error}");
         let error = normalize_targets(Some(&json!({"not": "a target"}))).unwrap_err();
-        assert!(error.contains("every target needs a non-empty 'name'") || error.contains("unknown target"), "{error}");
+        assert!(
+            error.contains("every target needs a non-empty 'name'")
+                || error.contains("unknown target"),
+            "{error}"
+        );
         let error = normalize_targets(Some(&json!(5))).unwrap_err();
         assert!(error.contains("'connectors' must be a list"), "{error}");
     }
@@ -891,18 +897,28 @@ mod tests {
         assert!(error.contains("requires 'connectors'"), "{error}");
         let (managed, mcp) = normalize_targets(Some(&json!(["gmail"]))).unwrap();
         let error = validate_action("install", &managed, &mcp).unwrap();
-        assert!(error.contains("MCP action") && error.contains("install"), "{error}");
+        assert!(
+            error.contains("MCP action") && error.contains("install"),
+            "{error}"
+        );
         let error = validate_action("disconnect", &managed, &mcp).unwrap();
         assert!(error.contains("action must be one of"), "{error}");
         // An empty connect target list passes target validation and is refused by the handler.
         assert!(validate_action("connect", &[], &[]).is_none());
-        let (managed, _) = normalize_targets(Some(&json!([{"name": "gmail", "alias": "Bad_Name"}]))).unwrap();
+        let (managed, _) =
+            normalize_targets(Some(&json!([{"name": "gmail", "alias": "Bad_Name"}]))).unwrap();
         let error = validate_action("connect", &managed, &[]).unwrap();
         assert!(error.contains("not a valid account name"), "{error}");
-        let (managed, _) = normalize_targets(Some(&json!([{"name": "gmail", "alias": "work", "to": "home"}]))).unwrap();
+        let (managed, _) = normalize_targets(Some(
+            &json!([{"name": "gmail", "alias": "work", "to": "home"}]),
+        ))
+        .unwrap();
         let error = validate_action("connect", &managed, &[]).unwrap();
         assert!(error.contains("applies to action rename only"), "{error}");
-        let (managed, _) = normalize_targets(Some(&json!([{"name": "gmail", "alias": "work", "to": "home"}]))).unwrap();
+        let (managed, _) = normalize_targets(Some(
+            &json!([{"name": "gmail", "alias": "work", "to": "home"}]),
+        ))
+        .unwrap();
         assert!(validate_action("rename", &managed, &[]).is_none());
     }
 }
