@@ -80,10 +80,9 @@ pub(crate) fn read_secret_input(
     let value = if generate {
         generate_secret(32).map_err(|error| anyhow::anyhow!(error))?
     } else if let Some(name) = value_env {
-        let value = credentials::get(name)
+        credentials::get(name)
             .or_else(|| std::env::var(name).ok())
-            .ok_or_else(|| anyhow::anyhow!("environment variable '{name}' is not set"))?;
-        value
+            .ok_or_else(|| anyhow::anyhow!("environment variable '{name}' is not set"))?
     } else if stdin || (positional.is_none() && flag.is_none() && !std::io::stdin().is_terminal()) {
         let mut buffer = String::new();
         std::io::stdin()

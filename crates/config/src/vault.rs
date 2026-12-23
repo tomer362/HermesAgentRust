@@ -250,7 +250,7 @@ impl VaultStore {
         let key_present = key_meta
             .as_ref()
             .is_some_and(|meta| meta.file_type().is_file());
-        let key_mode = key_meta.as_ref().and_then(|meta| mode_of(meta));
+        let key_mode = key_meta.as_ref().and_then(mode_of);
         let vault_exists = self.has_ciphertext()?;
         let initialized = key_present || vault_exists || fs::symlink_metadata(&self.base).is_ok();
         let locked = self.is_locked();
