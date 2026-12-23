@@ -97,13 +97,9 @@ fn provider_authenticated(root: &Path, slug: &str) -> bool {
                 .is_some_and(|token| !token.trim().is_empty());
         }
     }
-    if slug == "anthropic"
+    slug == "anthropic"
         && hermes_providers::oauth::anthropic::read_claude_code_credentials()
             .is_some_and(|credentials| credentials.is_valid())
-    {
-        return true;
-    }
-    false
 }
 
 fn default_base_url(root: &Path, slug: &str, config: &ModelConfig) -> Option<String> {
