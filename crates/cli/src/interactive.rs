@@ -363,6 +363,8 @@ pub struct Setup {
     pub reviewer: Option<crate::background_review::Reviewer>,
     /// Optional plugin host for plugin-registered slash commands.
     pub plugin_host: Option<Arc<hermes_tools::plugins::PluginHost>>,
+    /// Prompt-cache clock/route recorder and warmer timer for this chat.
+    pub prompt_cache: Option<hermes_providers::prompt_cache_lifecycle::PromptCacheHost>,
 }
 
 /// Slash command output goes to stdout like upstream's `print`, or to stderr under
@@ -410,6 +412,8 @@ struct Repl {
     pending_note: Option<String>,
     /// The post-turn background review; its main route follows `/model`.
     reviewer: Option<crate::background_review::Reviewer>,
+    /// Prompt-cache clock/route recorder and warmer timer (dropped on session reset).
+    prompt_cache: Option<hermes_providers::prompt_cache_lifecycle::PromptCacheHost>,
     /// `/model --once`: the reviewer's main route to put back with `restore`.
     review_restore: Option<crate::background_review::MainRoute>,
     /// Bare `/resume` arms a one-shot numbered picker over these rows.
@@ -2009,6 +2013,8 @@ impl Repl {
         self.tools.approvals =
             SessionApprovals::with_shared_grants(id, self.timeout, Arc::clone(&self.grants) as _);
         self.session = session;
+        self.prompt_cache = None;
+        self.model.set_request_trace(None);
         self.pending_title = None;
         self.reasoning_override = None;
         self.started = Instant::now();
@@ -2326,6 +2332,8 @@ impl Repl {
             Arc::clone(&self.grants) as _,
         );
         self.session = session;
+        self.prompt_cache = None;
+        self.model.set_request_trace(None);
         self.pending_title = None;
         self.reasoning_override = None;
         self.started = Instant::now();
@@ -4352,6 +4360,7 @@ pub async fn run(setup: Setup) -> Result<()> {
         stream,
         reviewer,
         plugin_host,
+        prompt_cache,
     } = setup;
     let timeout = hermes_tools::write_file::prompt_timeout(root.clone()).await;
     let grants = Arc::new(
@@ -4400,6 +4409,7 @@ pub async fn run(setup: Setup) -> Result<()> {
         reasoning_override: None,
         pending_note: None,
         reviewer,
+        prompt_cache,
         review_restore: None,
         pending_resume: None,
         pending_picker: None,
@@ -4508,18 +4518,31 @@ pub async fn run(setup: Setup) -> Result<()> {
         repl.model.set_api_note(repl.pending_note.take());
         repl.agent_started = true;
         repl.upgrade_cache_tier_if_paused();
-        let result = crate::run_one_turn(
-            &repl.root,
-            &mut repl.session,
-            &mut repl.model,
-            &repl.tools,
-            hermes_runtime::TurnInput::New(text.to_owned()),
-            repl.max_model_calls,
-            TURN_TIMEOUT,
-            repl.compaction.clone(),
-            repl.json,
-        )
-        .await;
+        let result = {
+            let mut tracked =
+                hermes_providers::prompt_cache_lifecycle::PromptCacheTrackingSession::new(
+                    &mut repl.session,
+                    repl.prompt_cache.as_ref(),
+                );
+            crate::run_one_turn(
+                &repl.root,
+                &mut tracked,
+                &mut repl.model,
+                &repl.tools,
+                hermes_runtime::TurnInput::New(text.to_owned()),
+                repl.max_model_calls,
+                TURN_TIMEOUT,
+                repl.compaction.clone(),
+                repl.json,
+            )
+            .await
+        };
+        if let Some(host) = &repl.prompt_cache
+            && let Some(event) = host.clock_event()
+        {
+            let raw = hermes_providers::prompt_cache_lifecycle::clock::event_to_json(&event);
+            let _ = repl.session.set_prompt_cache_clock(Some(&raw)).await;
+        }
         if result.is_ok() {
             repl.last_reply_at = Some(std::time::SystemTime::now());
         }

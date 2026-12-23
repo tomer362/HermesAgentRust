@@ -343,7 +343,7 @@ mod tests {
                 .is_err()
         );
         assert!(
-            check_url_allowed("https://example.com/", &PolicyContext::default())
+            check_url_allowed("https://1.1.1.1/", &PolicyContext::default())
                 .await
                 .is_ok()
         );
@@ -361,7 +361,7 @@ mod tests {
         assert!(nav.unwrap().contains("Page.navigate"));
         let eval = cdp_guard(
             "Runtime.evaluate",
-            &json!({"expression": "fetch('https://example.com/')"}),
+            &json!({"expression": "fetch('https://1.1.1.1/')"}),
             &PolicyContext::default(),
             None,
         )

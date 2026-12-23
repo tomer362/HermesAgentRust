@@ -2177,6 +2177,12 @@ async fn run() -> Result<()> {
                     .filter(|key| !key.is_empty());
                 (model_name, provider, base_url, mode, api_key)
             };
+            let cache_route = (
+                host_model.clone(),
+                host_provider.clone(),
+                host_base_url.clone(),
+                host_mode,
+            );
             let host = std::sync::Arc::new(hermes_tools::delegation::DelegationHost::new(
                 hermes_tools::delegation::DelegationHostOptions {
                     profile: root.clone(),
@@ -2360,6 +2366,37 @@ async fn run() -> Result<()> {
                 .await
                 .map_err(anyhow::Error::from_boxed)
                 .context("open session")?;
+            let session_id = session.id().to_string();
+            let clock_store = std::sync::Arc::new(
+                hermes_providers::prompt_cache_lifecycle::MemoryClockStore::new(),
+            );
+            if let Ok(Some(stored)) = session.prompt_cache_clock().await {
+                hermes_providers::prompt_cache_lifecycle::ClockStore::save(
+                    &*clock_store,
+                    &session_id,
+                    &stored,
+                );
+            }
+            let cache_generation = session.prompt_cache_generation().await.ok();
+            let mut warm_config = hermes_providers::prompt_cache_lifecycle::host_warm_config(
+                cache_route.1.as_deref(),
+                &cache_route.2,
+                &cache_route.0,
+                cache_route.3.wire_name(),
+                &session_id,
+                Some(if interactive_chat { "cli" } else { "oneshot" }),
+                cache_generation,
+                Some(root.join("cache").join("prompt_cache_routes.json")),
+            );
+            warm_config.use_prompt_caching = cache_ttl != hermes_config::model::CacheTtl::Disabled;
+            warm_config.cache_disabled = cache_ttl == hermes_config::model::CacheTtl::Disabled;
+            let prompt_cache = hermes_providers::prompt_cache_lifecycle::PromptCacheHost::new(
+                warm_config,
+                clock_store,
+                std::sync::Arc::new(hermes_providers::prompt_cache_lifecycle::ThreadScheduler),
+                None,
+            );
+            model.set_request_trace(Some(prompt_cache.request_trace()));
             if interactive_chat {
                 let reviewer = review_main.map(|main| {
                     background_review::Reviewer::new(
@@ -2385,22 +2422,36 @@ async fn run() -> Result<()> {
                     stream,
                     reviewer,
                     plugin_host: plugin_host.clone(),
+                    prompt_cache: Some(prompt_cache),
                 })
                 .await?;
             } else {
                 let input = query.map_or(TurnInput::Retry, TurnInput::New);
-                run_one_turn(
-                    &root,
-                    &mut session,
-                    &mut model,
-                    &tools,
-                    input,
-                    max_model_calls,
-                    Duration::from_secs(60),
-                    compaction,
-                    json,
-                )
-                .await?;
+                let result = {
+                    let mut tracked =
+                        hermes_providers::prompt_cache_lifecycle::PromptCacheTrackingSession::new(
+                            &mut session,
+                            Some(&prompt_cache),
+                        );
+                    run_one_turn(
+                        &root,
+                        &mut tracked,
+                        &mut model,
+                        &tools,
+                        input,
+                        max_model_calls,
+                        Duration::from_secs(60),
+                        compaction,
+                        json,
+                    )
+                    .await
+                };
+                if let Some(event) = prompt_cache.clock_event() {
+                    let raw =
+                        hermes_providers::prompt_cache_lifecycle::clock::event_to_json(&event);
+                    let _ = session.set_prompt_cache_clock(Some(&raw)).await;
+                }
+                result?;
             }
             if let Some(host) = &plugin_host {
                 host.shutdown().await;
@@ -3909,7 +3960,7 @@ async fn run() -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 async fn run_one_turn(
     root: &std::path::Path,
-    session: &mut SqliteSession,
+    session: &mut (impl Session + ?Sized),
     model: &mut ChatModel,
     tools: &impl hermes_runtime::ToolDispatcher,
     input: TurnInput,

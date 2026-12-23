@@ -21,11 +21,13 @@
 //! offers them. The summary goes to stderr only; nothing is delivered to a chat.
 
 use std::collections::HashSet;
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures_util::FutureExt;
 use hermes_config::memory::MemoryConfig;
 use hermes_config::model::{CacheTtl, CacheTtlCeilings, ReasoningConfig};
 use hermes_config::providers::CustomProviders;
@@ -754,6 +756,129 @@ struct Pending {
     parent: SessionId,
 }
 
+/// Lifecycle events emitted by [`Reviewer`] to an injected [`ReviewHooks`] sink.
+///
+/// Events are content-free apart from the human-facing action summary lines (`Summary` /
+/// `Completed`), which carry the same text the stderr line already shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReviewLifecycleEvent {
+    /// A due review passed the per-session admission gate and will be spawned.
+    Scheduled {
+        session_id: String,
+        memory: bool,
+        skills: bool,
+    },
+    /// A due review was dropped because another review is already running for the session.
+    Skipped { session_id: String, reason: String },
+    /// The background task started (before building the fork/model route).
+    Started {
+        session_id: String,
+        memory: bool,
+        skills: bool,
+    },
+    /// The review produced human-facing action lines.
+    Summary { session_id: String, text: String },
+    /// The review task finished, with or without writes.
+    Completed {
+        session_id: String,
+        actions: Vec<String>,
+    },
+    /// The review task failed or panicked; the failure never reaches the live turn.
+    Failed { session_id: String, message: String },
+}
+
+impl ReviewLifecycleEvent {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Scheduled { .. } => "scheduled",
+            Self::Skipped { .. } => "skipped",
+            Self::Started { .. } => "started",
+            Self::Summary { .. } => "summary",
+            Self::Completed { .. } => "completed",
+            Self::Failed { .. } => "failed",
+        }
+    }
+
+    /// Stable JSON shape for hook sinks (monitoring, tests); no prompt or transcript content.
+    pub fn to_value(&self) -> Value {
+        match self {
+            Self::Scheduled {
+                session_id,
+                memory,
+                skills,
+            } => json!({
+                "event": "scheduled",
+                "session_id": session_id,
+                "memory": memory,
+                "skills": skills,
+            }),
+            Self::Skipped { session_id, reason } => json!({
+                "event": "skipped",
+                "session_id": session_id,
+                "reason": reason,
+            }),
+            Self::Started {
+                session_id,
+                memory,
+                skills,
+            } => json!({
+                "event": "started",
+                "session_id": session_id,
+                "memory": memory,
+                "skills": skills,
+            }),
+            Self::Summary { session_id, text } => json!({
+                "event": "summary",
+                "session_id": session_id,
+                "text": text,
+            }),
+            Self::Completed {
+                session_id,
+                actions,
+            } => json!({
+                "event": "completed",
+                "session_id": session_id,
+                "actions": actions,
+                "action_count": actions.len(),
+            }),
+            Self::Failed {
+                session_id,
+                message,
+            } => json!({
+                "event": "failed",
+                "session_id": session_id,
+                "message": message,
+            }),
+        }
+    }
+}
+
+/// Injectable review lifecycle hook sink. A panicking implementation is isolated by
+/// [`emit_review_hook`] and can never fail or cancel a review or the live turn.
+pub trait ReviewHooks: Send + Sync {
+    fn on_event(&self, event: &ReviewLifecycleEvent);
+}
+
+impl<F> ReviewHooks for F
+where
+    F: Fn(&ReviewLifecycleEvent) + Send + Sync,
+{
+    fn on_event(&self, event: &ReviewLifecycleEvent) {
+        self(event);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoopReviewHooks;
+
+impl ReviewHooks for NoopReviewHooks {
+    fn on_event(&self, _event: &ReviewLifecycleEvent) {}
+}
+
+fn emit_review_hook(hooks: &Arc<dyn ReviewHooks>, event: &ReviewLifecycleEvent) {
+    let _ = std::panic::catch_unwind(AssertUnwindSafe(|| hooks.on_event(event)));
+}
+
 fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -777,6 +902,7 @@ pub struct Reviewer {
     /// A review task is live (`prepare_background_review_run` admits one per session).
     running: Arc<Mutex<bool>>,
     task: Option<tokio::task::JoinHandle<()>>,
+    hooks: Arc<dyn ReviewHooks>,
 }
 
 impl Reviewer {
@@ -788,7 +914,18 @@ impl Reviewer {
             seen: None,
             running: Arc::default(),
             task: None,
+            hooks: Arc::new(NoopReviewHooks),
         }
+    }
+
+    /// Attach a lifecycle hook sink; hook panics are isolated.
+    pub fn with_hooks(mut self, hooks: Arc<dyn ReviewHooks>) -> Self {
+        self.hooks = hooks;
+        self
+    }
+
+    pub fn set_hooks(&mut self, hooks: Arc<dyn ReviewHooks>) {
+        self.hooks = hooks;
     }
 
     /// The route a review that has no route of its own would use now.
@@ -854,6 +991,7 @@ impl Reviewer {
         if !config.enabled || (!due.memory && !due.skills) {
             return;
         }
+        let (due_memory, due_skills) = (due.memory, due.skills);
         let job = Pending {
             history: messages.to_vec(),
             system_prompt,
@@ -866,25 +1004,89 @@ impl Reviewer {
             if *running {
                 // Upstream admits one run per session and drops a review that comes due
                 // meanwhile; the next due turn tries again.
+                emit_review_hook(
+                    &self.hooks,
+                    &ReviewLifecycleEvent::Skipped {
+                        session_id: parent.to_string(),
+                        reason: "review already running".to_owned(),
+                    },
+                );
                 return;
             }
             *running = true;
         }
+        let session_id = parent.to_string();
+        emit_review_hook(
+            &self.hooks,
+            &ReviewLifecycleEvent::Scheduled {
+                session_id: session_id.clone(),
+                memory: due_memory,
+                skills: due_skills,
+            },
+        );
         let setup = Arc::clone(&self.setup);
         let main = Arc::clone(&self.main);
         let running = Arc::clone(&self.running);
+        let hooks = Arc::clone(&self.hooks);
         self.task = Some(tokio::spawn(async move {
             let _guard = SlotGuard(running);
             let route = locked(&main).clone();
-            match run_review(&setup, &route, job).await {
-                Ok(lines) if !lines.is_empty() => {
-                    eprintln!(
-                        "  \u{1F4BE} Self-improvement review: {}",
-                        lines.join(" \u{b7} ")
+            emit_review_hook(
+                &hooks,
+                &ReviewLifecycleEvent::Started {
+                    session_id: session_id.clone(),
+                    memory: due_memory,
+                    skills: due_skills,
+                },
+            );
+            let outcome = AssertUnwindSafe(run_review(&setup, &route, job))
+                .catch_unwind()
+                .await;
+            match outcome {
+                Ok(Ok(lines)) => {
+                    if !lines.is_empty() {
+                        let summary = format!(
+                            "\u{1F4BE} Self-improvement review: {}",
+                            lines.join(" \u{b7} ")
+                        );
+                        eprintln!("  {summary}");
+                        emit_review_hook(
+                            &hooks,
+                            &ReviewLifecycleEvent::Summary {
+                                session_id: session_id.clone(),
+                                text: summary,
+                            },
+                        );
+                    }
+                    emit_review_hook(
+                        &hooks,
+                        &ReviewLifecycleEvent::Completed {
+                            session_id,
+                            actions: lines,
+                        },
                     );
                 }
-                Ok(_) => {}
-                Err(error) => eprintln!("\u{26A0} background review failed: {error}"),
+                Ok(Err(error)) => {
+                    eprintln!("\u{26A0} background review failed: {error}");
+                    emit_review_hook(
+                        &hooks,
+                        &ReviewLifecycleEvent::Failed {
+                            session_id,
+                            message: error.to_string(),
+                        },
+                    );
+                }
+                Err(_) => {
+                    let message = "background review task panicked".to_owned();
+                    eprintln!("\u{26A0} background review failed: {message}");
+                    emit_review_hook(
+                        &hooks,
+                        &ReviewLifecycleEvent::Failed {
+                            session_id,
+                            message,
+                        },
+                    );
+                }
             }
         }));
     }
@@ -1220,5 +1422,116 @@ mod tests {
                 .starts_with("Review the conversation above and update two things")
         );
         assert!(prompt_for(false, false).contains("update the skill library"));
+    }
+
+    fn test_reviewer(hooks: Arc<dyn ReviewHooks>) -> (Reviewer, tempfile::TempDir) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("config.yaml"),
+            "memory:\n  nudge_interval: 1\nskills:\n  creation_nudge_interval: 0\n",
+        )
+        .unwrap();
+        let setup = ReviewSetup {
+            root: root.path().to_path_buf(),
+            custom_providers: Default::default(),
+            memory_available: true,
+            skills_available: false,
+            files: None,
+        };
+        let main = MainRoute {
+            base_url: "not-a-valid-url".into(),
+            model: "test-model".into(),
+            mode: ApiMode::ChatCompletions,
+            provider: None,
+            cache_ttl: CacheTtl::FiveMinutes,
+            route_ttl_ceilings: CacheTtlCeilings::default(),
+            reasoning: None,
+            custom: None,
+            default_headers: Vec::new(),
+            session_scope: None,
+            native: Default::default(),
+        };
+        (Reviewer::new(setup, main).with_hooks(hooks), root)
+    }
+
+    #[test]
+    fn due_review_emits_skipped_when_another_run_is_live() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen);
+        let hooks: Arc<dyn ReviewHooks> = Arc::new(move |event: &ReviewLifecycleEvent| {
+            seen_clone.lock().unwrap().push(event.clone());
+        });
+        let (mut reviewer, _root) = test_reviewer(hooks);
+        *locked(&reviewer.running) = true;
+        let parent: SessionId = "s1".parse().unwrap();
+        reviewer.after_turn(&[user("hi")], None, &parent);
+        let events = seen.lock().unwrap();
+        assert_eq!(
+            &*events,
+            &[ReviewLifecycleEvent::Skipped {
+                session_id: "s1".into(),
+                reason: "review already running".into(),
+            }]
+        );
+        assert_eq!(events[0].kind(), "skipped");
+        assert_eq!(events[0].to_value()["reason"], "review already running");
+    }
+
+    #[test]
+    fn panicking_hook_is_isolated() {
+        let panicking: Arc<dyn ReviewHooks> = Arc::new(|_event: &ReviewLifecycleEvent| {
+            panic!("hook exploded");
+        });
+        emit_review_hook(
+            &panicking,
+            &ReviewLifecycleEvent::Failed {
+                session_id: "s1".into(),
+                message: "boom".into(),
+            },
+        );
+        let seen = Arc::new(Mutex::new(0usize));
+        let seen_clone = Arc::clone(&seen);
+        let counting: Arc<dyn ReviewHooks> = Arc::new(move |_event: &ReviewLifecycleEvent| {
+            *seen_clone.lock().unwrap() += 1;
+        });
+        emit_review_hook(
+            &counting,
+            &ReviewLifecycleEvent::Started {
+                session_id: "s1".into(),
+                memory: true,
+                skills: false,
+            },
+        );
+        assert_eq!(*seen.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_review_emits_scheduled_started_and_failed_without_raising() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen);
+        let hooks: Arc<dyn ReviewHooks> = Arc::new(move |event: &ReviewLifecycleEvent| {
+            seen_clone.lock().unwrap().push(event.clone());
+        });
+        let (mut reviewer, _root) = test_reviewer(hooks);
+        let parent: SessionId = "s1".parse().unwrap();
+        reviewer.after_turn(&[user("hi")], None, &parent);
+        reviewer.finish().await;
+        let events = seen.lock().unwrap().clone();
+        let kinds: Vec<&str> = events.iter().map(ReviewLifecycleEvent::kind).collect();
+        assert_eq!(kinds.first(), Some(&"scheduled"), "{kinds:?}");
+        assert_eq!(kinds.get(1), Some(&"started"), "{kinds:?}");
+        assert_eq!(kinds.last(), Some(&"failed"), "{kinds:?}");
+        assert_eq!(events[0].to_value()["memory"], true);
+        assert_eq!(events[0].to_value()["skills"], false);
+        assert!(matches!(
+            &events[1],
+            ReviewLifecycleEvent::Started {
+                memory: true,
+                skills: false,
+                ..
+            }
+        ));
+        assert!(matches!(&events[2], ReviewLifecycleEvent::Failed { .. }));
+        assert!(!*locked(&reviewer.running));
     }
 }
