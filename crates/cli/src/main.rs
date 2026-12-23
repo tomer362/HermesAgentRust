@@ -1049,6 +1049,30 @@ enum McpAction {
     Test { name: String },
     /// Re-probe a configured MCP server and update its enabled tools.
     Configure { name: String },
+    /// Authorize an OAuth MCP server (browser PKCE or device flow).
+    Login {
+        name: String,
+        /// OAuth flow: browser (default) or device.
+        #[arg(long, value_parser = ["browser", "device"])]
+        flow: Option<String>,
+    },
+    /// Re-authenticate one OAuth MCP server, or every OAuth server with --all.
+    Reauth {
+        name: Option<String>,
+        /// Re-authenticate every OAuth-configured server sequentially.
+        #[arg(long)]
+        all: bool,
+        /// OAuth flow: browser (default) or device.
+        #[arg(long, value_parser = ["browser", "device"])]
+        flow: Option<String>,
+    },
+    /// Remove stored OAuth tokens for one server (or all with --all).
+    Logout {
+        name: Option<String>,
+        /// Remove stored OAuth state for every configured OAuth server.
+        #[arg(long)]
+        all: bool,
+    },
     /// List configured MCP servers using safe summary fields.
     #[command(visible_alias = "ls")]
     List {
@@ -2798,6 +2822,27 @@ async fn run() -> Result<()> {
             McpAction::Configure { name } => {
                 let root = profiles.select(cli.profile.as_deref())?;
                 mcp_cmd::configure(&root, &name)?;
+            }
+            McpAction::Login { name, flow } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                let code = mcp_cmd::login(&root, &name, flow.as_deref()).await?;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+            }
+            McpAction::Reauth { name, all, flow } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                let code = mcp_cmd::reauth(&root, name.as_deref(), all, flow.as_deref()).await?;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+            }
+            McpAction::Logout { name, all } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                let code = mcp_cmd::logout(&root, name.as_deref(), all)?;
+                if code != 0 {
+                    std::process::exit(code);
+                }
             }
         },
         Action::Webhook { action } => {
