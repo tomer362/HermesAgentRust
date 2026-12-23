@@ -1270,47 +1270,54 @@ pub async fn test(
         }
     }
     if !specs.is_empty() {
-    let payload = wire_payload(event, &kwargs, root);
-    println!("Firing {} hook(s) for event '{event}':\n", specs.len());
-    for hook in specs {
-        println!("  \u{2192} {}", hook.command);
-        let result = run_once(&hook, &payload).await;
-        if let Some(error) = &result.error {
-            println!("      \u{2717} error: {error}");
-        } else if result.timed_out {
-            println!(
-                "      \u{2717} timed out after {}s",
-                py_seconds(result.elapsed)
-            );
-        } else {
-            println!(
-                "      exit={}  elapsed={}s",
-                result
-                    .returncode
-                    .map_or("None".to_owned(), |code| code.to_string()),
-                py_seconds(result.elapsed)
-            );
-            for (stream, text) in [("stdout", &result.stdout), ("stderr", &result.stderr)] {
-                let text = text.trim();
-                if !text.is_empty() {
-                    println!("      {stream}: {}", truncate(text, 400));
+        let payload = wire_payload(event, &kwargs, root);
+        println!("Firing {} hook(s) for event '{event}':\n", specs.len());
+        for hook in specs {
+            println!("  \u{2192} {}", hook.command);
+            let result = run_once(&hook, &payload).await;
+            if let Some(error) = &result.error {
+                println!("      \u{2717} error: {error}");
+            } else if result.timed_out {
+                println!(
+                    "      \u{2717} timed out after {}s",
+                    py_seconds(result.elapsed)
+                );
+            } else {
+                println!(
+                    "      exit={}  elapsed={}s",
+                    result
+                        .returncode
+                        .map_or("None".to_owned(), |code| code.to_string()),
+                    py_seconds(result.elapsed)
+                );
+                for (stream, text) in [("stdout", &result.stdout), ("stderr", &result.stderr)] {
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        println!("      {stream}: {}", truncate(text, 400));
+                    }
                 }
             }
-        }
-        match &result.parsed {
-            Some(parsed) => println!("      parsed (Hermes wire shape): {parsed}"),
-            None => {
-                println!("      parsed: <none \u{2014} hook contributed nothing to the dispatcher>")
+            match &result.parsed {
+                Some(parsed) => println!("      parsed (Hermes wire shape): {parsed}"),
+                None => {
+                    println!(
+                        "      parsed: <none \u{2014} hook contributed nothing to the dispatcher>"
+                    )
+                }
             }
+            println!();
         }
-        println!();
-    }
     }
     if !outbound_targets.is_empty() {
         let profile = root
             .file_name()
             .and_then(|name| name.to_str())
-            .filter(|_| root.parent().and_then(|parent| parent.file_name()).and_then(|name| name.to_str()) == Some("profiles"))
+            .filter(|_| {
+                root.parent()
+                    .and_then(|parent| parent.file_name())
+                    .and_then(|name| name.to_str())
+                    == Some("profiles")
+            })
             .unwrap_or("default")
             .to_owned();
         let safe_mode = hermes_gateway::webhook::safe_mode_enabled(&env);
@@ -1330,7 +1337,10 @@ pub async fn test(
         }
         for outcome in outcomes {
             if outcome.success {
-                println!("  \u{2713} {} ({}) HTTP {:?}", outcome.label, outcome.event, outcome.status);
+                println!(
+                    "  \u{2713} {} ({}) HTTP {:?}",
+                    outcome.label, outcome.event, outcome.status
+                );
             } else {
                 println!(
                     "  \u{2717} {} ({}) failed after {} attempt(s): {}",

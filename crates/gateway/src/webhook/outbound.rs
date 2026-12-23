@@ -357,12 +357,9 @@ impl OutboundWebhookDispatcher {
         let worker_notify = Arc::clone(&notify);
         tokio::spawn(async move {
             while let Some(queued) = receiver.recv().await {
-                let _ = deliver_with_client(
-                    &worker_client,
-                    &queued.delivery,
-                    queued.secret.as_deref(),
-                )
-                .await;
+                let _ =
+                    deliver_with_client(&worker_client, &queued.delivery, queued.secret.as_deref())
+                        .await;
                 worker_pending.fetch_sub(1, Ordering::SeqCst);
                 worker_notify.notify_waiters();
             }
@@ -464,9 +461,8 @@ impl OutboundWebhookDispatcher {
             let delivery_id = uuid::Uuid::new_v4().simple().to_string();
             let body = serialize_payload(event, kwargs, &delivery_id, &self.profile, &timestamp);
             let delivery = build_delivery(event, target, body);
-            outcomes.push(
-                deliver_with_client(&self.client, &delivery, target.secret.as_deref()).await,
-            );
+            outcomes
+                .push(deliver_with_client(&self.client, &delivery, target.secret.as_deref()).await);
         }
         outcomes
     }

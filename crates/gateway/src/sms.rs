@@ -115,7 +115,8 @@ impl TwilioConfig {
     ) -> Self {
         let defaults = Self::default();
         Self {
-            account_sid: extra_text(extra, "account_sid", "TWILIO_ACCOUNT_SID", env).unwrap_or_default(),
+            account_sid: extra_text(extra, "account_sid", "TWILIO_ACCOUNT_SID", env)
+                .unwrap_or_default(),
             auth_token: extra_text(extra, "auth_token", "TWILIO_AUTH_TOKEN", env)
                 .unwrap_or_default()
                 .trim()
@@ -128,11 +129,14 @@ impl TwilioConfig {
             webhook_port: extra_text(extra, "webhook_port", "SMS_WEBHOOK_PORT", env)
                 .and_then(|raw| raw.parse::<u16>().ok())
                 .unwrap_or(defaults.webhook_port),
-            webhook_url: extra_text(extra, "webhook_url", "SMS_WEBHOOK_URL", env).unwrap_or_default(),
-            insecure_no_signature: extra.get("insecure_no_signature").is_some_and(|value| match value {
-                Value::Bool(flag) => *flag,
-                Value::String(text) => truthy(Some(text.clone())),
-                _ => false,
+            webhook_url: extra_text(extra, "webhook_url", "SMS_WEBHOOK_URL", env)
+                .unwrap_or_default(),
+            insecure_no_signature: extra.get("insecure_no_signature").is_some_and(|value| {
+                match value {
+                    Value::Bool(flag) => *flag,
+                    Value::String(text) => truthy(Some(text.clone())),
+                    _ => false,
+                }
             }) || truthy(env("SMS_INSECURE_NO_SIGNATURE")),
             api_base: extra_text(extra, "api_base", "TWILIO_API_BASE", env)
                 .or_else(|| extra_text(extra, "base_url", "TWILIO_API_BASE", env))
@@ -140,7 +144,11 @@ impl TwilioConfig {
         }
     }
 
-    pub fn new(account_sid: impl Into<String>, auth_token: impl Into<String>, from_number: impl Into<String>) -> Self {
+    pub fn new(
+        account_sid: impl Into<String>,
+        auth_token: impl Into<String>,
+        from_number: impl Into<String>,
+    ) -> Self {
         Self {
             account_sid: account_sid.into(),
             auth_token: auth_token.into(),
@@ -373,7 +381,11 @@ async fn handle_webhook(
             return twiml_response(StatusCode::FORBIDDEN);
         }
     }
-    let get = |key: &str| form.get(key).map(|value| value.trim().to_owned()).unwrap_or_default();
+    let get = |key: &str| {
+        form.get(key)
+            .map(|value| value.trim().to_owned())
+            .unwrap_or_default()
+    };
     let from_number = get("From");
     let text = get("Body");
     let message_sid = get("MessageSid");
@@ -477,7 +489,10 @@ impl SmsPlatform {
         let response = match response {
             Ok(response) => response,
             Err(error) => {
-                return SendResult::failed(format!("Twilio send error: {error}"), SendErrorKind::Transient);
+                return SendResult::failed(
+                    format!("Twilio send error: {error}"),
+                    SendErrorKind::Transient,
+                );
             }
         };
         let status = response.status().as_u16();
@@ -509,11 +524,7 @@ impl SmsPlatform {
             failed.retry_after_secs = retry_after;
             return failed;
         }
-        SendResult::ok(
-            body.get("sid")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-        )
+        SendResult::ok(body.get("sid").and_then(Value::as_str).map(str::to_owned))
     }
 }
 
@@ -555,10 +566,19 @@ impl Platform for SmsPlatform {
             );
         }
         let host = self.inner.config.webhook_host.trim();
-        let bind_host = if host.is_empty() { DEFAULT_WEBHOOK_HOST } else { host };
+        let bind_host = if host.is_empty() {
+            DEFAULT_WEBHOOK_HOST
+        } else {
+            host
+        };
         let listener = TcpListener::bind((bind_host, self.inner.config.webhook_port))
             .await
-            .with_context(|| format!("bind the Twilio webhook on {bind_host}:{}", self.inner.config.webhook_port))?;
+            .with_context(|| {
+                format!(
+                    "bind the Twilio webhook on {bind_host}:{}",
+                    self.inner.config.webhook_port
+                )
+            })?;
         *self
             .bound_addr
             .lock()
@@ -609,7 +629,11 @@ impl Platform for SmsPlatform {
             Some(listener) => listener,
             None => {
                 let host = self.inner.config.webhook_host.trim();
-                let bind_host = if host.is_empty() { DEFAULT_WEBHOOK_HOST } else { host };
+                let bind_host = if host.is_empty() {
+                    DEFAULT_WEBHOOK_HOST
+                } else {
+                    host
+                };
                 TcpListener::bind((bind_host, self.inner.config.webhook_port))
                     .await
                     .context("bind the Twilio webhook")?
@@ -660,7 +684,8 @@ impl Platform for SmsPlatform {
             return SendResult::ok(None);
         }
         let formatted = strip_markdown(content);
-        let chunks = chunk_markdown_message_with(&formatted, MAX_SMS_LENGTH, |part| part.chars().count());
+        let chunks =
+            chunk_markdown_message_with(&formatted, MAX_SMS_LENGTH, |part| part.chars().count());
         if chunks.is_empty() {
             return SendResult::ok(None);
         }
@@ -711,7 +736,11 @@ pub fn entry() -> PlatformEntry {
         "sms",
         "SMS (Twilio)",
         PlatformSource::Builtin,
-        &["TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_PHONE_NUMBER"],
+        &[
+            "TWILIO_ACCOUNT_SID",
+            "TWILIO_AUTH_TOKEN",
+            "TWILIO_PHONE_NUMBER",
+        ],
         |config: &PlatformConfig| {
             let env = |name: &str| hermes_config::credentials::get(name);
             let parsed = TwilioConfig::from_extra(&config.extra, &env);

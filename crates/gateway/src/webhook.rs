@@ -33,15 +33,17 @@ use serde_json::{Value, json};
 use crate::authz::AuthzNames;
 use crate::codec::{base64_url_safe_no_pad, constant_time_eq, hex, hmac_sha256};
 use crate::messaging::GatewayMessenger;
-use hermes_tools::messaging::PlatformMessenger;
 use crate::platform::{
     ChatType, InboundSender, LengthUnit, MessageEvent, Platform, PlatformCapabilities,
     PlatformConfig, PlatformId, SendErrorKind, SendResult, SessionSource,
 };
 use crate::registry::{PlatformEntry, PlatformSource};
+use hermes_tools::messaging::PlatformMessenger;
 
 use coalesce::{Coalescer, SettledEvent};
-use filters::{render_delivery_extra, render_prompt, route_filters_match, validate_coalesce_config};
+use filters::{
+    render_delivery_extra, render_prompt, route_filters_match, validate_coalesce_config,
+};
 
 pub use outbound::{
     DeliveryOutcome, OutboundDelivery, OutboundWebhookDispatcher, OutboundWebhookTarget,
@@ -130,7 +132,12 @@ fn route_bool(route: &Value, key: &str, default: bool) -> bool {
     }
 }
 
-fn validate_route(name: &str, route: &Value, global_secret: &str, host: &str) -> Result<(), String> {
+fn validate_route(
+    name: &str,
+    route: &Value,
+    global_secret: &str,
+    host: &str,
+) -> Result<(), String> {
     let secret = route_secret(route, global_secret);
     if !usable_secret(secret.map(|s| Value::String(s.to_owned())).as_ref()) {
         return Err(format!(
@@ -319,12 +326,7 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
 }
 
 fn delivery_id_from_headers(headers: &HeaderMap) -> String {
-    for name in [
-        "X-GitHub-Delivery",
-        "svix-id",
-        "webhook-id",
-        "X-Request-ID",
-    ] {
+    for name in ["X-GitHub-Delivery", "svix-id", "webhook-id", "X-Request-ID"] {
         let value = header_str(headers, name).trim();
         if !value.is_empty() {
             return value.to_owned();
@@ -363,13 +365,19 @@ fn mcp_event_delivery_id(route: &Value, payload: &Value) -> Option<String> {
     (!event_id.is_empty()).then(|| format!("mcp-event:{event_id}"))
 }
 
-fn render_mcp_event_prompt(route: &Value, payload: &Value, event_type: &str, route_name: &str) -> Option<String> {
+fn render_mcp_event_prompt(
+    route: &Value,
+    payload: &Value,
+    event_type: &str,
+    route_name: &str,
+) -> Option<String> {
     mcp_event_block(route)?;
     let template = route_string(route, "prompt")?;
     if !template.contains("{data}") {
         return None;
     }
-    let mut data = serde_json::to_string_pretty(payload.get("data").unwrap_or(&Value::Null)).unwrap_or_default();
+    let mut data = serde_json::to_string_pretty(payload.get("data").unwrap_or(&Value::Null))
+        .unwrap_or_default();
     if data.chars().count() > MAX_EVENT_DATA_CHARS {
         let head: String = data.chars().take(MAX_EVENT_DATA_CHARS).collect();
         data = format!(
@@ -454,7 +462,10 @@ pub fn validate_signature(
     }
     match family {
         "standard" => validate_svix(body, secret, &svix),
-        "linear" => constant_time_eq(linear.as_bytes(), hex(&hmac_sha256(secret.as_bytes(), body)).as_bytes()),
+        "linear" => constant_time_eq(
+            linear.as_bytes(),
+            hex(&hmac_sha256(secret.as_bytes(), body)).as_bytes(),
+        ),
         "github" => {
             let expected = format!("sha256={}", hex(&hmac_sha256(secret.as_bytes(), body)));
             constant_time_eq(github.as_bytes(), expected.as_bytes())
@@ -484,14 +495,21 @@ fn timestamp_fresh(raw: &str) -> bool {
 
 fn validate_svix(body: &[u8], secret: &str, headers: &[&str; 3]) -> bool {
     let (msg_id, timestamp, signature_header) = (headers[0], headers[1], headers[2]);
-    if msg_id.is_empty() || timestamp.is_empty() || signature_header.is_empty() || !timestamp_fresh(timestamp) {
+    if msg_id.is_empty()
+        || timestamp.is_empty()
+        || signature_header.is_empty()
+        || !timestamp_fresh(timestamp)
+    {
         return false;
     }
     let key = if let Some(rest) = secret.strip_prefix("whsec_") {
         let Ok(decoded) = crate::codec::base64_decode(rest) else {
             return false;
         };
-        if decoded.iter().all(|byte| byte.is_ascii_whitespace() || *byte == 0) {
+        if decoded
+            .iter()
+            .all(|byte| byte.is_ascii_whitespace() || *byte == 0)
+        {
             return false;
         }
         decoded
@@ -537,7 +555,9 @@ impl Inner {
                 .clear();
             return;
         };
-        let Ok(Value::Object(entries)) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else {
+        let Ok(Value::Object(entries)) =
+            serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
+        else {
             return;
         };
         let mut allowed = BTreeMap::new();
@@ -552,12 +572,16 @@ impl Inner {
                 None => !global.trim().is_empty(),
             };
             if !effective_ok {
-                eprintln!("[webhook] Dynamic route '{name}' skipped: secret is missing, blank, or not a string");
+                eprintln!(
+                    "[webhook] Dynamic route '{name}' skipped: secret is missing, blank, or not a string"
+                );
                 continue;
             }
             let secret = route_secret(&route, &global).unwrap_or_default();
             if secret == INSECURE_NO_AUTH && !is_loopback_host(&self.config.host) {
-                eprintln!("[webhook] Dynamic route '{name}' skipped: INSECURE_NO_AUTH is only allowed on loopback hosts");
+                eprintln!(
+                    "[webhook] Dynamic route '{name}' skipped: INSECURE_NO_AUTH is only allowed on loopback hosts"
+                );
                 continue;
             }
             if signature_pin_error(&route).is_some()
@@ -642,7 +666,12 @@ impl Inner {
         info.retain(|_, entry| now.duration_since(entry.created_at) < ttl);
     }
 
-    async fn deliver_message(&self, deliver: &str, extra: &BTreeMap<String, String>, content: &str) -> SendResult {
+    async fn deliver_message(
+        &self,
+        deliver: &str,
+        extra: &BTreeMap<String, String>,
+        content: &str,
+    ) -> SendResult {
         match deliver {
             "log" => {
                 eprintln!("[webhook] Response ({} chars)", content.len());
@@ -653,7 +682,10 @@ impl Inner {
                 SendErrorKind::Unknown,
             ),
             other => {
-                let Some(chat_id) = extra.get("chat_id").filter(|value| !value.trim().is_empty()) else {
+                let Some(chat_id) = extra
+                    .get("chat_id")
+                    .filter(|value| !value.trim().is_empty())
+                else {
                     return SendResult::failed(
                         format!("No chat_id or home channel for {other}"),
                         SendErrorKind::NotFound,
@@ -696,8 +728,14 @@ impl Inner {
         event_type: &str,
         delivery_id: &str,
     ) -> Result<()> {
-        let identity = session_chat_id(profile.as_deref().unwrap_or("default"), route_name, delivery_id);
-        let deliver = route_string(route_config, "deliver").unwrap_or("log").to_owned();
+        let identity = session_chat_id(
+            profile.as_deref().unwrap_or("default"),
+            route_name,
+            delivery_id,
+        );
+        let deliver = route_string(route_config, "deliver")
+            .unwrap_or("log")
+            .to_owned();
         let extra = render_delivery_extra(route_config.get("deliver_extra"), payload);
         let now = Instant::now();
         {
@@ -805,7 +843,10 @@ fn store_mcp_cursor(root: &Path, route_name: &str, cursor: &str) {
         state = json!({});
     }
     state[route_name] = json!({"cursor": cursor});
-    let _ = std::fs::write(path, serde_json::to_string_pretty(&state).unwrap_or_default());
+    let _ = std::fs::write(
+        path,
+        serde_json::to_string_pretty(&state).unwrap_or_default(),
+    );
 }
 
 fn remove_mcp_route(root: &Path, route_name: &str) {
@@ -819,13 +860,19 @@ fn remove_mcp_route(root: &Path, route_name: &str) {
         };
         if let Some(map) = value.as_object_mut() {
             map.remove(route_name);
-            let _ = std::fs::write(path, serde_json::to_string_pretty(&value).unwrap_or_default());
+            let _ = std::fs::write(
+                path,
+                serde_json::to_string_pretty(&value).unwrap_or_default(),
+            );
         }
     }
 }
 
 async fn health_handler() -> Response {
-    json_response(StatusCode::OK, json!({"status": "ok", "platform": "webhook"}))
+    json_response(
+        StatusCode::OK,
+        json!({"status": "ok", "platform": "webhook"}),
+    )
 }
 
 async fn webhook_handler(
@@ -854,13 +901,22 @@ async fn handle_webhook(
     body: Bytes,
 ) -> Response {
     let Some(route_config) = inner.route(&route_name) else {
-        return error_response(StatusCode::NOT_FOUND, &format!("Unknown route: {route_name}"));
+        return error_response(
+            StatusCode::NOT_FOUND,
+            &format!("Unknown route: {route_name}"),
+        );
     };
     if !route_matches_profile(&route_config, request_profile.as_deref()) {
-        return error_response(StatusCode::NOT_FOUND, &format!("Unknown route: {route_name}"));
+        return error_response(
+            StatusCode::NOT_FOUND,
+            &format!("Unknown route: {route_name}"),
+        );
     }
     if route_config.get("enabled") == Some(&Value::Bool(false)) {
-        return error_response(StatusCode::FORBIDDEN, &format!("Route disabled: {route_name}"));
+        return error_response(
+            StatusCode::FORBIDDEN,
+            &format!("Route disabled: {route_name}"),
+        );
     }
     if body.len() > inner.config.max_body_bytes
         || headers
@@ -894,7 +950,10 @@ async fn handle_webhook(
         )
     {
         eprintln!("[webhook] Invalid signature for route {route_name}");
-        return error_response(StatusCode::NOT_FOUND, &format!("Unknown route: {route_name}"));
+        return error_response(
+            StatusCode::NOT_FOUND,
+            &format!("Unknown route: {route_name}"),
+        );
     }
     let now_instant = Instant::now();
     if !inner.record_rate_limit_hit(&route_name, now_instant) {
@@ -908,9 +967,15 @@ async fn handle_webhook(
         if let Some(kind) = payload.get("type").and_then(Value::as_str) {
             match kind {
                 "verification" => {
-                    let challenge = payload.get("challenge").and_then(Value::as_str).unwrap_or("");
+                    let challenge = payload
+                        .get("challenge")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
                     if challenge.is_empty() || challenge.chars().count() > MAX_CHALLENGE_CHARS {
-                        return error_response(StatusCode::BAD_REQUEST, "Invalid verification challenge");
+                        return error_response(
+                            StatusCode::BAD_REQUEST,
+                            "Invalid verification challenge",
+                        );
                     }
                     return json_response(StatusCode::OK, json!({"challenge": challenge}));
                 }
@@ -928,20 +993,29 @@ async fn handle_webhook(
                 "gap" => {
                     if let (Some(root), Some(cursor)) = (
                         inner.profile_root(),
-                        payload.get("cursor").and_then(Value::as_str).filter(|c| !c.is_empty()),
+                        payload
+                            .get("cursor")
+                            .and_then(Value::as_str)
+                            .filter(|c| !c.is_empty()),
                     ) {
                         store_mcp_cursor(root, &route_name, cursor);
                     }
                     return json_response(StatusCode::OK, json!({"status": "gap"}));
                 }
                 other => {
-                    return json_response(StatusCode::OK, json!({"status": "ignored", "type": other}));
+                    return json_response(
+                        StatusCode::OK,
+                        json!({"status": "ignored", "type": other}),
+                    );
                 }
             }
         }
         if let (Some(root), Some(cursor)) = (
             inner.profile_root(),
-            payload.get("cursor").and_then(Value::as_str).filter(|c| !c.is_empty()),
+            payload
+                .get("cursor")
+                .and_then(Value::as_str)
+                .filter(|c| !c.is_empty()),
         ) {
             store_mcp_cursor(root, &route_name, cursor);
         }
@@ -950,20 +1024,38 @@ async fn handle_webhook(
         .unwrap_or_else(|| delivery_id_from_headers(&headers));
     let _ = &mut delivery_id;
     let event_type = {
-        let from_header = [header_str(&headers, "X-GitHub-Event"), header_str(&headers, "X-GitLab-Event")]
-            .into_iter()
-            .find(|value| !value.trim().is_empty())
-            .map(str::to_owned);
+        let from_header = [
+            header_str(&headers, "X-GitHub-Event"),
+            header_str(&headers, "X-GitLab-Event"),
+        ]
+        .into_iter()
+        .find(|value| !value.trim().is_empty())
+        .map(str::to_owned);
         from_header
-            .or_else(|| payload.get("event_type").and_then(Value::as_str).map(str::to_owned))
-            .or_else(|| payload.get("type").and_then(Value::as_str).map(str::to_owned))
+            .or_else(|| {
+                payload
+                    .get("event_type")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                payload
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
             .unwrap_or_else(|| "unknown".to_owned())
     };
     if let Some(allowed) = route_config.get("events").and_then(Value::as_array)
         && !allowed.is_empty()
-        && !allowed.iter().any(|event| event.as_str() == Some(event_type.as_str()))
+        && !allowed
+            .iter()
+            .any(|event| event.as_str() == Some(event_type.as_str()))
     {
-        return json_response(StatusCode::OK, json!({"status": "ignored", "event": event_type}));
+        return json_response(
+            StatusCode::OK,
+            json!({"status": "ignored", "event": event_type}),
+        );
     }
     if !route_filters_match(
         &route_config,
@@ -982,7 +1074,9 @@ async fn handle_webhook(
         .and_then(Value::as_str)
         .is_some_and(|script| !script.trim().is_empty())
     {
-        eprintln!("[webhook] Route '{route_name}' configures a script; route script transforms are not supported in this port — ignoring event");
+        eprintln!(
+            "[webhook] Route '{route_name}' configures a script; route script transforms are not supported in this port — ignoring event"
+        );
         return json_response(
             StatusCode::OK,
             json!({"status": "ignored", "reason": "script", "route": route_name}),
@@ -1038,7 +1132,10 @@ async fn handle_webhook(
             json!({"status": "error", "error": "Delivery failed", "delivery_id": delivery_id}),
         );
     }
-    if let Some(coalesce) = route_config.get("coalesce").filter(|value| value.is_object()) {
+    if let Some(coalesce) = route_config
+        .get("coalesce")
+        .filter(|value| value.is_object())
+    {
         let Some(engine) = inner.coalescer.get() else {
             return error_response(StatusCode::SERVICE_UNAVAILABLE, "Coalescer unavailable");
         };
@@ -1149,8 +1246,13 @@ impl WebhookPlatform {
 
     fn validate_all(&self) -> Result<()> {
         for (name, route) in &self.inner.config.routes {
-            validate_route(name, route, &self.inner.config.secret, &self.inner.config.host)
-                .map_err(anyhow::Error::msg)?;
+            validate_route(
+                name,
+                route,
+                &self.inner.config.secret,
+                &self.inner.config.host,
+            )
+            .map_err(anyhow::Error::msg)?;
         }
         Ok(())
     }
@@ -1189,7 +1291,12 @@ impl Platform for WebhookPlatform {
         };
         let listener = tokio::net::TcpListener::bind((host, self.inner.config.port))
             .await
-            .with_context(|| format!("bind the webhook server on {host}:{}", self.inner.config.port))?;
+            .with_context(|| {
+                format!(
+                    "bind the webhook server on {host}:{}",
+                    self.inner.config.port
+                )
+            })?;
         *self
             .bound_addr
             .lock()
@@ -1231,7 +1338,11 @@ impl Platform for WebhookPlatform {
         Ok(())
     }
 
-    async fn listen(&self, inbound: InboundSender, shutdown: tokio_util::sync::CancellationToken) -> Result<()> {
+    async fn listen(
+        &self,
+        inbound: InboundSender,
+        shutdown: tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
         let listener = {
             let mut slot = self
                 .listener
@@ -1265,7 +1376,10 @@ impl Platform for WebhookPlatform {
         let app = Router::new()
             .route("/health", get(health_handler))
             .route("/webhooks/{route_name}", post(webhook_handler))
-            .route("/p/{profile}/webhooks/{route_name}", post(profile_webhook_handler))
+            .route(
+                "/p/{profile}/webhooks/{route_name}",
+                post(profile_webhook_handler),
+            )
             .with_state(WebhookAppState {
                 inner: Arc::clone(&self.inner),
             })

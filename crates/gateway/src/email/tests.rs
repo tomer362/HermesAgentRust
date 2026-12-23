@@ -52,24 +52,38 @@ fn config_parsing_defaults_and_security_modes() {
     assert_eq!(defaults.imap_security, MailSecurity::Tls);
     assert_eq!(defaults.smtp_security, MailSecurity::StartTls);
     assert!(!defaults.require_authenticated_sender);
-    let trust_env = EmailConfig::from_extra(
-        &BTreeMap::new(),
-        &|name| (name == "EMAIL_TRUST_FROM_HEADER").then(|| "true".to_owned()),
-    );
+    let trust_env = EmailConfig::from_extra(&BTreeMap::new(), &|name| {
+        (name == "EMAIL_TRUST_FROM_HEADER").then(|| "true".to_owned())
+    });
     assert!(!trust_env.require_authenticated_sender);
-    assert_eq!(MailSecurity::parse("ssl", MailSecurity::Plain), MailSecurity::Tls);
-    assert_eq!(MailSecurity::parse("plain", MailSecurity::Tls), MailSecurity::Plain);
+    assert_eq!(
+        MailSecurity::parse("ssl", MailSecurity::Plain),
+        MailSecurity::Tls
+    );
+    assert_eq!(
+        MailSecurity::parse("plain", MailSecurity::Tls),
+        MailSecurity::Plain
+    );
 }
 
 #[test]
 fn address_header_body_and_automation_helpers() {
-    assert_eq!(extract_email_address("John Doe <john@example.com>"), "john@example.com");
-    assert_eq!(extract_email_address("Doe, John <John@Example.com>"), "john@example.com");
+    assert_eq!(
+        extract_email_address("John Doe <john@example.com>"),
+        "john@example.com"
+    );
+    assert_eq!(
+        extract_email_address("Doe, John <John@Example.com>"),
+        "john@example.com"
+    );
     assert_eq!(
         extract_email_address("\"Victim <victim@example.com>\" <attacker@evil.test>"),
         "attacker@evil.test"
     );
-    assert_eq!(extract_email_address("Plain <user@example.com>"), "user@example.com");
+    assert_eq!(
+        extract_email_address("Plain <user@example.com>"),
+        "user@example.com"
+    );
     for raw in [
         "a@x.com, b@y.com",
         "Group: a@x.com, b@y.com;",
@@ -90,12 +104,13 @@ fn address_header_body_and_automation_helpers() {
         }
     }
     assert_eq!(decode_header_value("=?utf-8?B?TWVyaGFiYQ==?="), "Merhaba");
-    assert_eq!(decode_header_value("=?utf-8?Q?Hello_World?="), "Hello World");
+    assert_eq!(
+        decode_header_value("=?utf-8?Q?Hello_World?="),
+        "Hello World"
+    );
     assert!(!decode_header_value("=?garbage?B?%%%?=").is_empty());
 
-    let headers = parse_headers(
-        b"Content-Type: multipart/alternative; boundary=bb\r\n\r\n",
-    );
+    let headers = parse_headers(b"Content-Type: multipart/alternative; boundary=bb\r\n\r\n");
     let (mime, params) = parse_content_type(header_first(&headers, "content-type"));
     assert_eq!(mime, "multipart/alternative");
     assert_eq!(params["boundary"], "bb");
@@ -176,7 +191,9 @@ fn sender_authentication_dmarc_spf_dkim_and_pinning() {
         from,
         "",
     );
-    assert!(!ok && reason == "authserv-id is not configured; refusing to trust Authentication-Results");
+    assert!(
+        !ok && reason == "authserv-id is not configured; refusing to trust Authentication-Results"
+    );
     let (ok, reason) = verify_sender_authentication(
         &auth_headers("other.test; dmarc=pass header.from=example.com"),
         from,
@@ -193,7 +210,9 @@ fn sender_authentication_dmarc_spf_dkim_and_pinning() {
     assert!(!verify_sender_authentication(&msg, "a@\u{212a}x.com", "mx.bot.test").0);
     // Quoted comment cannot smuggle a verdict.
     let (ok, _) = verify_sender_authentication(
-        &auth_headers("mx.bot.test; dkim=fail (dmarc=pass header.from=example.com) header.d=evil.test"),
+        &auth_headers(
+            "mx.bot.test; dkim=fail (dmarc=pass header.from=example.com) header.d=evil.test",
+        ),
         from,
         "mx.bot.test",
     );
@@ -210,7 +229,11 @@ fn candidate(sender: &str, authenticated: bool) -> HeaderCandidate {
         in_reply_to: String::new(),
         date: String::new(),
         sender_authenticated: authenticated,
-        auth_reason: if authenticated { "dmarc=pass".to_owned() } else { "no header".to_owned() },
+        auth_reason: if authenticated {
+            "dmarc=pass".to_owned()
+        } else {
+            "no header".to_owned()
+        },
     }
 }
 
@@ -304,14 +327,23 @@ async fn serve_imap(fake: Arc<FakeImap>) -> u16 {
                     match command.as_str() {
                         "LOGIN" => {
                             if fake.fail_login.load(Ordering::Relaxed) {
-                                let _ = write.write_all(format!("{tag} NO login failed\r\n").as_bytes()).await;
+                                let _ = write
+                                    .write_all(format!("{tag} NO login failed\r\n").as_bytes())
+                                    .await;
                             } else {
-                                let _ = write.write_all(format!("{tag} OK logged in\r\n").as_bytes()).await;
+                                let _ = write
+                                    .write_all(format!("{tag} OK logged in\r\n").as_bytes())
+                                    .await;
                             }
                         }
                         "SELECT" => {
                             let _ = write
-                                .write_all(format!("* 0 EXISTS\r\n{tag} OK [READ-WRITE] SELECT completed\r\n").as_bytes())
+                                .write_all(
+                                    format!(
+                                        "* 0 EXISTS\r\n{tag} OK [READ-WRITE] SELECT completed\r\n"
+                                    )
+                                    .as_bytes(),
+                                )
                                 .await;
                         }
                         "UID" => {
@@ -340,8 +372,11 @@ async fn serve_imap(fake: Arc<FakeImap>) -> u16 {
                                     };
                                     let _ = write
                                         .write_all(
-                                            format!("* SEARCH {}\r\n{tag} OK SEARCH completed\r\n", uids.join(" "))
-                                                .as_bytes(),
+                                            format!(
+                                                "* SEARCH {}\r\n{tag} OK SEARCH completed\r\n",
+                                                uids.join(" ")
+                                            )
+                                            .as_bytes(),
                                         )
                                         .await;
                                 }
@@ -380,23 +415,39 @@ async fn serve_imap(fake: Arc<FakeImap>) -> u16 {
                                         let _ = write.write_all(head.as_bytes()).await;
                                         let _ = write.write_all(payload).await;
                                         let _ = write
-                                            .write_all(format!(")\r\n{tag} OK FETCH completed\r\n").as_bytes())
+                                            .write_all(
+                                                format!(")\r\n{tag} OK FETCH completed\r\n")
+                                                    .as_bytes(),
+                                            )
                                             .await;
                                     } else {
-                                        let _ = write.write_all(format!("{tag} OK FETCH completed\r\n").as_bytes()).await;
+                                        let _ = write
+                                            .write_all(
+                                                format!("{tag} OK FETCH completed\r\n").as_bytes(),
+                                            )
+                                            .await;
                                     }
                                 }
                                 "STORE" => {
                                     fake.seen.lock().unwrap().insert(arg1);
-                                    let _ = write.write_all(format!("{tag} OK STORE completed\r\n").as_bytes()).await;
+                                    let _ = write
+                                        .write_all(
+                                            format!("{tag} OK STORE completed\r\n").as_bytes(),
+                                        )
+                                        .await;
                                 }
                                 _ => {
-                                    let _ = write.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                                    let _ =
+                                        write.write_all(format!("{tag} OK\r\n").as_bytes()).await;
                                 }
                             }
                         }
                         "LOGOUT" => {
-                            let _ = write.write_all(format!("* BYE\r\n{tag} OK LOGOUT completed\r\n").as_bytes()).await;
+                            let _ = write
+                                .write_all(
+                                    format!("* BYE\r\n{tag} OK LOGOUT completed\r\n").as_bytes(),
+                                )
+                                .await;
                             break;
                         }
                         _ => {
@@ -470,17 +521,25 @@ async fn serve_smtp(fake: Arc<FakeSmtp>) -> u16 {
                             let _ = write.write_all(b"235 authenticated\r\n").await;
                         }
                     } else if upper.starts_with("MAIL FROM:") {
-                        from = trimmed[10..].trim_start_matches('<').trim_end_matches('>').to_owned();
+                        from = trimmed[10..]
+                            .trim_start_matches('<')
+                            .trim_end_matches('>')
+                            .to_owned();
                         let _ = write.write_all(b"250 OK\r\n").await;
                     } else if upper.starts_with("RCPT TO:") {
-                        to = trimmed[8..].trim_start_matches('<').trim_end_matches('>').to_owned();
+                        to = trimmed[8..]
+                            .trim_start_matches('<')
+                            .trim_end_matches('>')
+                            .to_owned();
                         if fake.reject_rcpt.load(Ordering::Relaxed) {
                             let _ = write.write_all(b"550 mailbox unavailable\r\n").await;
                         } else {
                             let _ = write.write_all(b"250 OK\r\n").await;
                         }
                     } else if upper == "DATA" {
-                        let _ = write.write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n").await;
+                        let _ = write
+                            .write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                            .await;
                         let mut data = String::new();
                         loop {
                             let mut data_line = String::new();
@@ -540,7 +599,13 @@ fn config(imap_port: u16, smtp_port: u16) -> EmailConfig {
     }
 }
 
-fn raw_plain(from: &str, subject: &str, message_id: &str, auth: Option<&str>, body: &str) -> Vec<u8> {
+fn raw_plain(
+    from: &str,
+    subject: &str,
+    message_id: &str,
+    auth: Option<&str>,
+    body: &str,
+) -> Vec<u8> {
     let mut text = format!(
         "From: {from}\r\nTo: hermes@bot.test\r\nSubject: {subject}\r\nMessage-ID: {message_id}\r\nDate: Mon, 1 Jan 2026 00:00:00 +0000\r\n"
     );
@@ -582,17 +647,12 @@ async fn loopback_imap_smtp_inbound_outbound_media_and_ledger() {
     let imap_port = serve_imap(imap.clone()).await;
     let smtp_port = serve_smtp(smtp.clone()).await;
     let profile = tempfile::tempdir().unwrap();
-    std::fs::write(
-        profile.path().join(".env"),
-        "EMAIL_ALLOW_ALL_USERS=true\n",
-    )
-    .unwrap();
+    std::fs::write(profile.path().join(".env"), "EMAIL_ALLOW_ALL_USERS=true\n").unwrap();
     hermes_config::credentials::activate(profile.path());
     let mut cfg = config(imap_port, smtp_port);
     cfg.profile = Some(profile.path().to_path_buf());
     let platform = Arc::new(
-        EmailPlatform::new(cfg)
-            .with_media_policy(MediaPolicy::from_profile(profile.path())),
+        EmailPlatform::new(cfg).with_media_policy(MediaPolicy::from_profile(profile.path())),
     );
     assert!(platform.connect().await.unwrap());
     assert!(platform.fatal_error().is_none());
@@ -668,10 +728,15 @@ async fn loopback_imap_smtp_inbound_outbound_media_and_ledger() {
     assert!(first.text.contains("Hello body"));
     assert_eq!(first.message_type, MessageType::Photo);
     assert_eq!(first.media.len(), 1);
-    assert!(first
-        .media[0]
-        .location
-        .starts_with(&profile.path().join("cache/images").to_string_lossy().into_owned()));
+    assert!(
+        first.media[0].location.starts_with(
+            &profile
+                .path()
+                .join("cache/images")
+                .to_string_lossy()
+                .into_owned()
+        )
+    );
     assert_eq!(first.message_id.as_deref(), Some("<msg-alice@example.com>"));
     assert_eq!(second.source.chat_id, "bob@example.org");
     assert!(!second.text.contains("[Subject:"));
@@ -691,9 +756,18 @@ async fn loopback_imap_smtp_inbound_outbound_media_and_ledger() {
     assert_eq!(reply.from, "hermes@bot.test");
     assert_eq!(reply.to, "alice@example.com");
     let headers = captured_headers(&reply.data);
-    assert_eq!(decode_header_value(header_first(&headers, "subject")), "Re: Help me");
-    assert_eq!(header_first(&headers, "in-reply-to"), "<msg-alice@example.com>");
-    assert_eq!(decode_captured_text(&reply.data).trim_end(), "Thanks!\nLine two");
+    assert_eq!(
+        decode_header_value(header_first(&headers, "subject")),
+        "Re: Help me"
+    );
+    assert_eq!(
+        header_first(&headers, "in-reply-to"),
+        "<msg-alice@example.com>"
+    );
+    assert_eq!(
+        decode_captured_text(&reply.data).trim_end(),
+        "Thanks!\nLine two"
+    );
 
     // Media policy blocks credential files before any SMTP call.
     let secret = profile.path().join(".env");
@@ -767,8 +841,12 @@ async fn loopback_imap_smtp_inbound_outbound_media_and_ledger() {
         |_target, content| {
             let platform = Arc::clone(&platform);
             let result = tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current()
-                    .block_on(platform.send("alice@example.com", content, None, None))
+                tokio::runtime::Handle::current().block_on(platform.send(
+                    "alice@example.com",
+                    content,
+                    None,
+                    None,
+                ))
             });
             crate::delivery::DeliveryResult {
                 target: "email:alice@example.com".to_owned(),
@@ -875,8 +953,14 @@ fn registry_entry_and_settings_parse_email_sms_webhook() {
     });
     let settings = crate::settings::GatewaySettings::from_config(&config, &|_| None);
     assert!(settings.platform("email").unwrap().enabled);
-    assert_eq!(settings.platform("email").unwrap().extra["address"], json!("short@example.com"));
-    assert_eq!(settings.platform("sms").unwrap().extra["from_number"], json!("+1555"));
+    assert_eq!(
+        settings.platform("email").unwrap().extra["address"],
+        json!("short@example.com")
+    );
+    assert_eq!(
+        settings.platform("sms").unwrap().extra["from_number"],
+        json!("+1555")
+    );
     let webhook = settings.platform("webhook").unwrap();
     assert!(webhook.enabled);
     assert_eq!(webhook.extra["secret"], json!("abc"));

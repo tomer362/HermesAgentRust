@@ -100,7 +100,10 @@ fn signature_families_verify_and_reject_legacy_v1() {
         "r"
     ));
     assert!(!validate_signature(
-        &headers_with(&[("X-Webhook-Signature-V2", &v2), ("X-Webhook-Signature", &v1)]),
+        &headers_with(&[
+            ("X-Webhook-Signature-V2", &v2),
+            ("X-Webhook-Signature", &v1)
+        ]),
         body,
         secret,
         None,
@@ -132,10 +135,7 @@ fn signature_families_verify_and_reject_legacy_v1() {
     s.extend_from_slice(timestamp.as_bytes());
     s.push(b'.');
     s.extend_from_slice(body);
-    let signature = format!(
-        "v1,{}",
-        base64_encode(&hmac_sha256(&raw_key, &s))
-    );
+    let signature = format!("v1,{}", base64_encode(&hmac_sha256(&raw_key, &s)));
     assert!(validate_signature(
         &headers_with(&[
             ("svix-id", msg_id),
@@ -167,7 +167,13 @@ fn signature_families_verify_and_reject_legacy_v1() {
         "r"
     ));
     // No signature header with a configured secret fails closed.
-    assert!(!validate_signature(&HeaderMap::new(), body, secret, None, "r"));
+    assert!(!validate_signature(
+        &HeaderMap::new(),
+        body,
+        secret,
+        None,
+        "r"
+    ));
 }
 
 #[test]
@@ -190,11 +196,17 @@ fn declarative_filters_and_prompt_rendering() {
             {"field": "headers.X-Trace", "equals": "abc"}
         ]}
     ]});
-    assert!(route_filters_match(&route, &payload, "push", &headers, None));
+    assert!(route_filters_match(
+        &route, &payload, "push", &headers, None
+    ));
     let failing = json!({"filters": {"field": "action", "equals": "closed"}});
-    assert!(!route_filters_match(&failing, &payload, "push", &headers, None));
+    assert!(!route_filters_match(
+        &failing, &payload, "push", &headers, None
+    ));
     let missing = json!({"filters": [{"field": "nested.missing", "missing": true}]});
-    assert!(route_filters_match(&missing, &payload, "push", &headers, None));
+    assert!(route_filters_match(
+        &missing, &payload, "push", &headers, None
+    ));
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("values.json"), r#"["bug","other"]"#).unwrap();
     let in_file = json!({"filters": {"field": "labels.0", "in_file": "values.json"}});
@@ -213,11 +225,25 @@ fn declarative_filters_and_prompt_rendering() {
     );
     assert!(rendered.starts_with("PR 7: opened event=push missing={nope} raw={"));
     assert!(rendered.contains("\"action\": \"opened\""));
-    assert!(render_prompt("", &payload, "push", "route").starts_with("Webhook event 'push' on route 'route'"));
+    assert!(
+        render_prompt("", &payload, "push", "route")
+            .starts_with("Webhook event 'push' on route 'route'")
+    );
     // Coalesce validation.
-    assert!(validate_coalesce_config("r", &json!({"coalesce": {"key": "pull_request.number"}})).is_ok());
-    assert!(validate_coalesce_config("r", &json!({"coalesce": {"key": "x", "window_seconds": 0}})).is_err());
-    assert!(validate_coalesce_config("r", &json!({"coalesce": {"key": "x"}, "deliver_only": true})).is_err());
+    assert!(
+        validate_coalesce_config("r", &json!({"coalesce": {"key": "pull_request.number"}})).is_ok()
+    );
+    assert!(
+        validate_coalesce_config("r", &json!({"coalesce": {"key": "x", "window_seconds": 0}}))
+            .is_err()
+    );
+    assert!(
+        validate_coalesce_config(
+            "r",
+            &json!({"coalesce": {"key": "x"}, "deliver_only": true})
+        )
+        .is_err()
+    );
     assert!(validate_coalesce_config("r", &json!({"coalesce": "x"})).is_err());
 }
 
@@ -268,7 +294,10 @@ async fn wait_bound(platform: &Arc<WebhookPlatform>) -> SocketAddr {
     panic!("webhook server did not bind");
 }
 
-async fn start_router(platform: Arc<WebhookPlatform>, runner: Arc<CollectRunner>) -> (SocketAddr, tokio::task::JoinHandle<()>, CancellationToken) {
+async fn start_router(
+    platform: Arc<WebhookPlatform>,
+    runner: Arc<CollectRunner>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>, CancellationToken) {
     let dir = tempfile::tempdir().unwrap();
     let routes = RouteIndex::open(dir.path()).unwrap();
     std::mem::forget(dir);
@@ -306,8 +335,11 @@ async fn loopback_ingress_auth_filter_dedupe_and_rate_limit() {
             "deliver": "log"
         }
     });
-    let platform = Arc::new(WebhookPlatform::new(webhook_config(routes, json!({"rate_limit": 5}))).unwrap());
-    let runner = Arc::new(CollectRunner { prompts: Mutex::default() });
+    let platform =
+        Arc::new(WebhookPlatform::new(webhook_config(routes, json!({"rate_limit": 5}))).unwrap());
+    let runner = Arc::new(CollectRunner {
+        prompts: Mutex::default(),
+    });
     let (addr, task, shutdown) = start_router(platform.clone(), runner.clone()).await;
     let client = reqwest::Client::new();
     let url = format!("http://{addr}/webhooks/pr");
@@ -324,7 +356,10 @@ async fn loopback_ingress_auth_filter_dedupe_and_rate_limit() {
         .await
         .unwrap();
     assert_eq!(response.status(), 404);
-    assert_eq!(response.json::<Value>().await.unwrap()["error"], "Unknown route: pr");
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"],
+        "Unknown route: pr"
+    );
 
     // Event filter ignores unknown event types.
     let response = client
@@ -363,7 +398,10 @@ async fn loopback_ingress_auth_filter_dedupe_and_rate_limit() {
         .await
         .unwrap();
     assert_eq!(response.status(), 202);
-    assert_eq!(response.json::<Value>().await.unwrap()["status"], "accepted");
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["status"],
+        "accepted"
+    );
     for _ in 0..100 {
         if !runner.prompts.lock().unwrap().is_empty() {
             break;
@@ -382,7 +420,10 @@ async fn loopback_ingress_auth_filter_dedupe_and_rate_limit() {
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
-    assert_eq!(response.json::<Value>().await.unwrap()["status"], "duplicate");
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["status"],
+        "duplicate"
+    );
     // Next valid event is within the limit.
     let mut body2 = body.to_vec();
     body2.extend_from_slice(b" ");
@@ -429,7 +470,9 @@ async fn coalescing_supersedes_latest_event_and_flushes_on_disconnect() {
         }
     });
     let platform = Arc::new(WebhookPlatform::new(webhook_config(routes, json!({}))).unwrap());
-    let runner = Arc::new(CollectRunner { prompts: Mutex::default() });
+    let runner = Arc::new(CollectRunner {
+        prompts: Mutex::default(),
+    });
     let (addr, task, shutdown) = start_router(platform.clone(), runner.clone()).await;
     let client = reqwest::Client::new();
     let url = format!("http://{addr}/webhooks/deploy");
@@ -438,9 +481,20 @@ async fn coalescing_supersedes_latest_event_and_flushes_on_disconnect() {
         let url = url.clone();
         async move {
             let bytes = body.clone().into_bytes();
-            let mut headers = headers_with(&v2_headers("sec", &bytes).iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>());
+            let mut headers = headers_with(
+                &v2_headers("sec", &bytes)
+                    .iter()
+                    .map(|(k, v)| (*k, v.as_str()))
+                    .collect::<Vec<_>>(),
+            );
             headers.insert("X-Request-ID", delivery.parse().unwrap());
-            let response = client.post(&url).headers(headers).body(bytes).send().await.unwrap();
+            let response = client
+                .post(&url)
+                .headers(headers)
+                .body(bytes)
+                .send()
+                .await
+                .unwrap();
             let status = response.status().as_u16();
             (status, response.json::<Value>().await.unwrap())
         }
@@ -472,7 +526,11 @@ async fn coalescing_supersedes_latest_event_and_flushes_on_disconnect() {
     assert!(prompts[1].contains("3 webhook events"));
     // Buffered events are flushed on disconnect.
     platform.inner.release_delivery_id("default|deploy|flush-1");
-    let (status, _) = send(json!({"service": "web", "state": "one"}).to_string(), "flush-1").await;
+    let (status, _) = send(
+        json!({"service": "web", "state": "one"}).to_string(),
+        "flush-1",
+    )
+    .await;
     assert_eq!(status, 202);
     platform.disconnect().await.unwrap();
     for _ in 0..100 {
@@ -481,7 +539,14 @@ async fn coalescing_supersedes_latest_event_and_flushes_on_disconnect() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(runner.prompts.lock().unwrap().iter().any(|p| p.contains("Deploy web: one")));
+    assert!(
+        runner
+            .prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.contains("Deploy web: one"))
+    );
     shutdown.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
 }
@@ -505,8 +570,17 @@ impl Platform for RecordingPlatform {
     async fn disconnect(&self) -> anyhow::Result<()> {
         Ok(())
     }
-    async fn send(&self, chat_id: &str, content: &str, _reply_to: Option<&str>, _metadata: Option<&Value>) -> SendResult {
-        self.sent.lock().unwrap().push((chat_id.to_owned(), content.to_owned()));
+    async fn send(
+        &self,
+        chat_id: &str,
+        content: &str,
+        _reply_to: Option<&str>,
+        _metadata: Option<&Value>,
+    ) -> SendResult {
+        self.sent
+            .lock()
+            .unwrap()
+            .push((chat_id.to_owned(), content.to_owned()));
         SendResult::ok(Some("m1".to_owned()))
     }
 }
@@ -524,7 +598,10 @@ async fn deliver_only_routes_to_cross_platform_messenger() {
     });
     let platform = Arc::new(WebhookPlatform::new(webhook_config(routes, json!({}))).unwrap());
     let messenger = Arc::new(GatewayMessenger::new());
-    let telegram = Arc::new(RecordingPlatform { id: PlatformId::new("telegram"), sent: Mutex::default() });
+    let telegram = Arc::new(RecordingPlatform {
+        id: PlatformId::new("telegram"),
+        sent: Mutex::default(),
+    });
     messenger.register(telegram.clone());
     platform.attach_messenger(messenger);
     assert!(platform.connect().await.unwrap());
@@ -552,7 +629,10 @@ async fn deliver_only_routes_to_cross_platform_messenger() {
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
-    assert_eq!(response.json::<Value>().await.unwrap()["status"], "delivered");
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["status"],
+        "delivered"
+    );
     assert_eq!(
         telegram.sent.lock().unwrap().as_slice(),
         [("42".to_owned(), "Alert: disk full".to_owned())]
@@ -578,7 +658,11 @@ async fn mcp_event_control_and_dynamic_routes() {
         .to_string(),
     )
     .unwrap();
-    let platform = WebhookPlatform::new(webhook_config(json!({}), json!({"profile_root": dir.path()}))).unwrap();
+    let platform = WebhookPlatform::new(webhook_config(
+        json!({}),
+        json!({"profile_root": dir.path()}),
+    ))
+    .unwrap();
     let inner = Arc::clone(&platform.inner);
     let post = |payload: Value| {
         let inner = Arc::clone(&inner);
@@ -587,7 +671,8 @@ async fn mcp_event_control_and_dynamic_routes() {
             let body = payload.to_string();
             let mut headers = HeaderMap::new();
             headers.insert("X-Request-ID", "del-1".parse().unwrap());
-            let response = handle_webhook(inner, None, route_name, headers, Bytes::from(body)).await;
+            let response =
+                handle_webhook(inner, None, route_name, headers, Bytes::from(body)).await;
             (response.status(), response_body(response).await)
         }
     };
@@ -621,7 +706,8 @@ async fn mcp_event_control_and_dynamic_routes() {
     // No inbound listener in this unit test -> admission 503, but prompt renders and control paths work.
     assert_eq!(status, 503, "{body}");
     assert_eq!(body["error"], "Admission unavailable; retry this delivery");
-    let (status, body) = post(json!({"type": "terminated", "error": {"code": -1, "message": "bye"}})).await;
+    let (status, body) =
+        post(json!({"type": "terminated", "error": {"code": -1, "message": "bye"}})).await;
     assert_eq!(status, 200);
     assert_eq!(body["status"], "terminated");
     let routes: Value = serde_json::from_str(
@@ -632,7 +718,9 @@ async fn mcp_event_control_and_dynamic_routes() {
 }
 
 async fn response_body(response: Response) -> Value {
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
     serde_json::from_slice(&bytes).unwrap_or(Value::Null)
 }
 
@@ -680,16 +768,17 @@ async fn outbound_server(
             Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
         })
         .collect();
-    capture.calls.lock().unwrap().push(("POST".to_owned(), header_map, body.to_vec()));
-    let status = capture
-        .statuses
+    capture
+        .calls
         .lock()
         .unwrap()
-        .pop_front()
-        .unwrap_or(200);
+        .push(("POST".to_owned(), header_map, body.to_vec()));
+    let status = capture.statuses.lock().unwrap().pop_front().unwrap_or(200);
     let mut response = StatusCode::from_u16(status).unwrap().into_response();
     if (300..400).contains(&status) {
-        response.headers_mut().insert("location", "/elsewhere".parse().unwrap());
+        response
+            .headers_mut()
+            .insert("location", "/elsewhere".parse().unwrap());
     }
     response
 }
@@ -717,7 +806,10 @@ async fn outbound_webhooks_sign_payload_and_retry_rules() {
     let targets = iter_configured_targets(&config, &|_| None);
     let dispatcher = OutboundWebhookDispatcher::new(targets, "default", false);
     let mut kwargs = Map::new();
-    kwargs.insert("tool_name".to_owned(), Value::String("web_search".to_owned()));
+    kwargs.insert(
+        "tool_name".to_owned(),
+        Value::String("web_search".to_owned()),
+    );
     kwargs.insert("args".to_owned(), json!({"query": "x"}));
     kwargs.insert("session_id".to_owned(), Value::String("sess-1".to_owned()));
     kwargs.insert("status".to_owned(), Value::String("ok".to_owned()));
@@ -743,7 +835,10 @@ async fn outbound_webhooks_sign_payload_and_retry_rules() {
     assert_eq!(payload["session_id"], "sess-1");
     assert_eq!(payload["extra"]["status"], "ok");
     let expected = format!("sha256={}", hex(&hmac_sha256(b"s3cret", body)));
-    assert_eq!(find("X-Hermes-Signature-256").as_deref(), Some(expected.as_str()));
+    assert_eq!(
+        find("X-Hermes-Signature-256").as_deref(),
+        Some(expected.as_str())
+    );
 
     // 4xx is final; 5xx retries once; 3xx is not followed.
     capture.calls.lock().unwrap().clear();
@@ -779,7 +874,11 @@ async fn outbound_webhooks_sign_payload_and_retry_rules() {
         "default",
         true,
     );
-    assert!(safe.dispatch_now("on_session_end", &Map::new()).await.is_empty());
+    assert!(
+        safe.dispatch_now("on_session_end", &Map::new())
+            .await
+            .is_empty()
+    );
 }
 
 #[test]
@@ -787,15 +886,42 @@ fn route_profile_matching_and_validation() {
     let route = json!({"secret": "s", "profile": "alpha", "deliver": "log"});
     assert!(route_matches_profile(&route, Some("alpha")));
     assert!(!route_matches_profile(&route, None));
-    assert!(!route_matches_profile(&json!({"secret": "s", "profile": ""}), None));
+    assert!(!route_matches_profile(
+        &json!({"secret": "s", "profile": ""}),
+        None
+    ));
     assert!(route_matches_profile(&json!({"secret": "s"}), None));
     assert!(validate_route("r", &json!({"secret": "s"}), "", "0.0.0.0").is_ok());
     assert!(validate_route("r", &json!({"secret": "   "}), "", "0.0.0.0").is_err());
     assert!(validate_route("r", &json!({"secret": INSECURE_NO_AUTH}), "", "0.0.0.0").is_err());
     assert!(validate_route("r", &json!({"secret": INSECURE_NO_AUTH}), "", "127.0.0.1").is_ok());
-    assert!(validate_route("r", &json!({"secret": "s", "signature": "bogus"}), "", "127.0.0.1").is_err());
-    assert!(validate_route("r", &json!({"secret": "s", "deliver_only": true, "deliver": "log"}), "", "127.0.0.1").is_err());
-    assert!(validate_route("r", &json!({"secret": "s", "deliver": "nope"}), "", "127.0.0.1").is_err());
+    assert!(
+        validate_route(
+            "r",
+            &json!({"secret": "s", "signature": "bogus"}),
+            "",
+            "127.0.0.1"
+        )
+        .is_err()
+    );
+    assert!(
+        validate_route(
+            "r",
+            &json!({"secret": "s", "deliver_only": true, "deliver": "log"}),
+            "",
+            "127.0.0.1"
+        )
+        .is_err()
+    );
+    assert!(
+        validate_route(
+            "r",
+            &json!({"secret": "s", "deliver": "nope"}),
+            "",
+            "127.0.0.1"
+        )
+        .is_err()
+    );
 }
 
 #[allow(dead_code)]

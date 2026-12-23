@@ -168,10 +168,7 @@ pub fn parse_form(input: &str) -> Vec<(String, String)> {
             continue;
         }
         let (key, value) = part.split_once('=').unwrap_or((part, ""));
-        pairs.push((
-            percent_decode(key, true),
-            percent_decode(value, true),
-        ));
+        pairs.push((percent_decode(key, true), percent_decode(value, true)));
     }
     pairs
 }
@@ -183,7 +180,10 @@ mod tests {
     #[test]
     fn hmac_vectors_and_base64_round_trip() {
         assert_eq!(
-            hex(&hmac_sha256(b"key", b"The quick brown fox jumps over the lazy dog")),
+            hex(&hmac_sha256(
+                b"key",
+                b"The quick brown fox jumps over the lazy dog"
+            )),
             "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
         );
         let encoded = base64_encode(b"merhaba");

@@ -80,7 +80,12 @@ pub enum MailSecurity {
 
 impl MailSecurity {
     pub fn parse(raw: &str, default: Self) -> Self {
-        match raw.trim().to_ascii_lowercase().replace(['-', '_'], "").as_str() {
+        match raw
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['-', '_'], "")
+            .as_str()
+        {
             "tls" | "ssl" | "implicit" => Self::Tls,
             "starttls" => Self::StartTls,
             "plain" | "none" => Self::Plain,
@@ -200,7 +205,13 @@ impl EmailConfig {
         let require_authenticated_sender = if extra.contains_key("require_authenticated_sender") {
             extra_bool(extra, "require_authenticated_sender", "", true, env)
         } else {
-            !extra_bool(extra, "trust_from_header", "EMAIL_TRUST_FROM_HEADER", false, env)
+            !extra_bool(
+                extra,
+                "trust_from_header",
+                "EMAIL_TRUST_FROM_HEADER",
+                false,
+                env,
+            )
         };
         let profile = extra
             .get("profile_root")
@@ -215,27 +226,50 @@ impl EmailConfig {
                 &extra_text(extra, "imap_security", "EMAIL_IMAP_SECURITY", env).unwrap_or_default(),
                 defaults.imap_security,
             ),
-            imap_tls_verify: extra_bool(extra, "imap_tls_verify", "EMAIL_IMAP_TLS_VERIFY", true, env),
+            imap_tls_verify: extra_bool(
+                extra,
+                "imap_tls_verify",
+                "EMAIL_IMAP_TLS_VERIFY",
+                true,
+                env,
+            ),
             smtp_host: extra_text(extra, "smtp_host", "EMAIL_SMTP_HOST", env).unwrap_or_default(),
             smtp_port,
             smtp_security: MailSecurity::parse(
                 &extra_text(extra, "smtp_security", "EMAIL_SMTP_SECURITY", env).unwrap_or_default(),
                 smtp_default,
             ),
-            smtp_tls_verify: extra_bool(extra, "smtp_tls_verify", "EMAIL_SMTP_TLS_VERIFY", true, env),
+            smtp_tls_verify: extra_bool(
+                extra,
+                "smtp_tls_verify",
+                "EMAIL_SMTP_TLS_VERIFY",
+                true,
+                env,
+            ),
             poll_interval_secs: extra_text(extra, "poll_interval", "EMAIL_POLL_INTERVAL", env)
                 .and_then(|raw| raw.parse::<u64>().ok())
                 .unwrap_or(defaults.poll_interval_secs)
                 .max(1),
-            skip_attachments: extra_bool(extra, "skip_attachments", "EMAIL_SKIP_ATTACHMENTS", false, env),
+            skip_attachments: extra_bool(
+                extra,
+                "skip_attachments",
+                "EMAIL_SKIP_ATTACHMENTS",
+                false,
+                env,
+            ),
             require_authenticated_sender,
             authserv_id: extra_text(extra, "authserv_id", "EMAIL_AUTHSERV_ID", env)
                 .unwrap_or_default()
                 .to_ascii_lowercase(),
-            max_message_length: extra_text(extra, "max_message_length", "EMAIL_MAX_MESSAGE_LENGTH", env)
-                .and_then(|raw| raw.parse::<usize>().ok())
-                .unwrap_or(defaults.max_message_length)
-                .max(1),
+            max_message_length: extra_text(
+                extra,
+                "max_message_length",
+                "EMAIL_MAX_MESSAGE_LENGTH",
+                env,
+            )
+            .and_then(|raw| raw.parse::<usize>().ok())
+            .unwrap_or(defaults.max_message_length)
+            .max(1),
             profile,
         }
     }
@@ -351,7 +385,12 @@ impl LineStream {
         let connection = if security == MailSecurity::Tls {
             let connector = tls_connector(host, verify)?;
             let name = ServerName::try_from(host.to_owned()).context("server name")?;
-            Connection::Tls(Box::new(connector.connect(name, tcp).await.context("TLS handshake")?))
+            Connection::Tls(Box::new(
+                connector
+                    .connect(name, tcp)
+                    .await
+                    .context("TLS handshake")?,
+            ))
         } else {
             Connection::Plain(tcp)
         };
@@ -370,7 +409,12 @@ impl LineStream {
         }
         let connector = tls_connector(host, verify)?;
         let name = ServerName::try_from(host.to_owned()).context("server name")?;
-        self.connection = Connection::Tls(Box::new(connector.connect(name, tcp).await.context("TLS handshake")?));
+        self.connection = Connection::Tls(Box::new(
+            connector
+                .connect(name, tcp)
+                .await
+                .context("TLS handshake")?,
+        ));
         Ok(self)
     }
 
@@ -416,7 +460,10 @@ impl LineStream {
         loop {
             if let Some(index) = self.buffer.iter().position(|byte| *byte == b'\n') {
                 let mut line: Vec<u8> = self.buffer.drain(..=index).collect();
-                while line.last().is_some_and(|byte| *byte == b'\n' || *byte == b'\r') {
+                while line
+                    .last()
+                    .is_some_and(|byte| *byte == b'\n' || *byte == b'\r')
+                {
                     line.pop();
                 }
                 return Ok(String::from_utf8_lossy(&line).into_owned());
@@ -497,7 +544,11 @@ fn header_first<'a>(headers: &'a BTreeMap<String, Vec<String>>, name: &str) -> &
 }
 
 fn decode_charset(payload: &[u8], charset: &str, errors_replace: bool) -> String {
-    let label = charset.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase();
+    let label = charset
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .to_ascii_lowercase();
     let label = match label.as_str() {
         "" => "utf-8",
         "unknown-8bit" | "unknown" | "x-unknown" | "default" => "utf-8",
@@ -522,7 +573,10 @@ fn decode_quoted_printable_bytes(input: &[u8]) -> Vec<u8> {
     let mut index = 0;
     while index < input.len() {
         match input[index] {
-            b'=' if index + 2 < input.len() && input[index + 1] == b'\r' && input[index + 2] == b'\n' => {
+            b'=' if index + 2 < input.len()
+                && input[index + 1] == b'\r'
+                && input[index + 2] == b'\n' =>
+            {
                 index += 3;
             }
             b'=' if index + 1 < input.len() && input[index + 1] == b'\n' => {
@@ -633,14 +687,17 @@ fn single_addr_spec(value: &str) -> Option<String> {
     let (local, domain) = (local_and_domain[0], local_and_domain[1]);
     if local.is_empty()
         || domain.is_empty()
-        || local.chars().any(|ch| ch.is_whitespace() || ",;:\"()\\<>[]".contains(ch))
-        || domain.chars().any(|ch| ch.is_whitespace() || ",;:\"()\\<>@[]".contains(ch))
+        || local
+            .chars()
+            .any(|ch| ch.is_whitespace() || ",;:\"()\\<>[]".contains(ch))
+        || domain
+            .chars()
+            .any(|ch| ch.is_whitespace() || ",;:\"()\\<>@[]".contains(ch))
     {
         return None;
     }
     Some(format!("{local}@{domain}"))
 }
-
 
 fn remove_quoted_segments(text: &str) -> String {
     let mut out = String::new();
@@ -673,8 +730,14 @@ pub fn extract_email_address(raw: &str) -> String {
         while let Some(ch) = chars.next() {
             if ch == '\r' || ch == '\n' {
                 let mut lookahead = chars.clone();
-                if lookahead.next().is_some_and(|next| next == ' ' || next == '\t') {
-                    while chars.peek().is_some_and(|next| *next == ' ' || *next == '\t') {
+                if lookahead
+                    .next()
+                    .is_some_and(|next| next == ' ' || next == '\t')
+                {
+                    while chars
+                        .peek()
+                        .is_some_and(|next| *next == ' ' || *next == '\t')
+                    {
                         chars.next();
                     }
                     folded.push(' ');
@@ -744,7 +807,11 @@ pub fn extract_email_address(raw: &str) -> String {
     } else {
         let stripped = strip_comments(&value);
         let stripped = stripped.trim().trim_matches('"');
-        if stripped.contains(',') || stripped.contains(';') || stripped.contains('<') || stripped.contains('>') {
+        if stripped.contains(',')
+            || stripped.contains(';')
+            || stripped.contains('<')
+            || stripped.contains('>')
+        {
             return String::new();
         }
         let Some(spec) = single_addr_spec(stripped) else {
@@ -860,10 +927,7 @@ fn parse_content_type(value: &str) -> (String, BTreeMap<String, String>) {
     (mime, params)
 }
 
-fn extract_text_from_entity(
-    headers: &BTreeMap<String, Vec<String>>,
-    body: &[u8],
-) -> String {
+fn extract_text_from_entity(headers: &BTreeMap<String, Vec<String>>, body: &[u8]) -> String {
     let content_type = header_first(headers, "content-type");
     let (mime, params) = parse_content_type(content_type);
     if mime.starts_with("multipart/") {
@@ -875,15 +939,20 @@ fn extract_text_from_entity(
         let mut plain = None;
         let mut html = None;
         for part in text_bytes.split(&marker).skip(1) {
-            let part = part.strip_prefix("\r\n").or_else(|| part.strip_prefix('\n')).unwrap_or(part);
+            let part = part
+                .strip_prefix("\r\n")
+                .or_else(|| part.strip_prefix('\n'))
+                .unwrap_or(part);
             let part = part.strip_suffix("--").unwrap_or(part);
             let (part_headers_raw, part_body) = split_headers_body(part.as_bytes());
             let part_headers = parse_headers(part_headers_raw);
-            let disposition = header_first(&part_headers, "content-disposition").to_ascii_lowercase();
+            let disposition =
+                header_first(&part_headers, "content-disposition").to_ascii_lowercase();
             if disposition.contains("attachment") {
                 continue;
             }
-            let (part_mime, part_params) = parse_content_type(header_first(&part_headers, "content-type"));
+            let (part_mime, part_params) =
+                parse_content_type(header_first(&part_headers, "content-type"));
             let decoded = decode_transfer_body(&part_headers, part_body);
             let decoded_text = decode_charset(
                 &decoded,
@@ -946,12 +1015,16 @@ fn extract_attachments(
     let text_bytes = String::from_utf8_lossy(body).into_owned();
     let mut attachments = Vec::new();
     for part in text_bytes.split(&marker).skip(1) {
-        let part = part.strip_prefix("\r\n").or_else(|| part.strip_prefix('\n')).unwrap_or(part);
+        let part = part
+            .strip_prefix("\r\n")
+            .or_else(|| part.strip_prefix('\n'))
+            .unwrap_or(part);
         let part = part.strip_suffix("--").unwrap_or(part);
         let (part_headers_raw, part_body) = split_headers_body(part.as_bytes());
         let part_headers = parse_headers(part_headers_raw);
         let disposition = header_first(&part_headers, "content-disposition").to_ascii_lowercase();
-        let (part_mime, part_params) = parse_content_type(header_first(&part_headers, "content-type"));
+        let (part_mime, part_params) =
+            parse_content_type(header_first(&part_headers, "content-type"));
         let is_inline_text = part_mime == "text/plain" || part_mime == "text/html";
         if !disposition.contains("attachment")
             && !(disposition.contains("inline") && !is_inline_text)
@@ -962,11 +1035,19 @@ fn extract_attachments(
         if payload.is_empty() {
             continue;
         }
-        let filename = disposition_filename(&disposition, header_first(&part_headers, "content-disposition"))
-            .or_else(|| part_params.get("name").cloned())
-            .map(|name| decode_header_value(&name))
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| format!("attachment.{}", part_mime.rsplit('/').next().unwrap_or("bin")));
+        let filename = disposition_filename(
+            &disposition,
+            header_first(&part_headers, "content-disposition"),
+        )
+        .or_else(|| part_params.get("name").cloned())
+        .map(|name| decode_header_value(&name))
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| {
+            format!(
+                "attachment.{}",
+                part_mime.rsplit('/').next().unwrap_or("bin")
+            )
+        });
         let extension = Path::new(&filename)
             .extension()
             .and_then(|ext| ext.to_str())
@@ -1162,12 +1243,18 @@ pub fn verify_sender_authentication(
     if from_domain.is_empty() {
         return (false, "missing From domain".to_owned());
     }
-    let Some(raw) = headers.get("authentication-results").and_then(|v| v.first()) else {
+    let Some(raw) = headers
+        .get("authentication-results")
+        .and_then(|v| v.first())
+    else {
         return (false, "no Authentication-Results header".to_owned());
     };
     let trusted: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let Some(clauses) = split_auth_clauses(&trusted) else {
-        return (false, "unbalanced quote or comment in Authentication-Results".to_owned());
+        return (
+            false,
+            "unbalanced quote or comment in Authentication-Results".to_owned(),
+        );
     };
     if authserv_id.is_empty() {
         return (
@@ -1179,7 +1266,10 @@ pub fn verify_sender_authentication(
         .first()
         .is_none_or(|clause| clause.trim().to_ascii_lowercase() != authserv_id)
     {
-        return (false, "no Authentication-Results from trusted authserv-id".to_owned());
+        return (
+            false,
+            "no Authentication-Results from trusted authserv-id".to_owned(),
+        );
     }
     let mut dmarc = Vec::new();
     let mut spf = Vec::new();
@@ -1207,19 +1297,27 @@ pub fn verify_sender_authentication(
             .filter(|(key, _)| names.contains(&key.as_str()))
             .map(|(_, value)| domain_of(value))
             .collect();
-        (bool::from(!domains.is_empty()) || !required) && domains.iter().all(|domain| domains_aligned(domain, &from_domain))
+        (bool::from(!domains.is_empty()) || !required)
+            && domains
+                .iter()
+                .all(|domain| domains_aligned(domain, &from_domain))
     };
     if dmarc.len() > 1 {
         return (false, "ambiguous dmarc result".to_owned());
     }
-    if dmarc.iter().any(|(verdict, props)| {
-        verdict == "pass" && aligned(props, &["header.from"], false)
-    }) {
+    if dmarc
+        .iter()
+        .any(|(verdict, props)| verdict == "pass" && aligned(props, &["header.from"], false))
+    {
         return (true, "dmarc=pass".to_owned());
     }
     if spf.len() == 1
         && spf[0].0 == "pass"
-        && aligned(&spf[0].1, &["smtp.mailfrom", "smtp.from", "envelope-from"], true)
+        && aligned(
+            &spf[0].1,
+            &["smtp.mailfrom", "smtp.from", "envelope-from"],
+            true,
+        )
     {
         return (true, "spf=pass aligned".to_owned());
     }
@@ -1240,7 +1338,13 @@ pub fn verify_sender_authentication(
     }) {
         return (true, "dkim=pass aligned".to_owned());
     }
-    (false, format!("authentication failed ({})", trusted.chars().take(120).collect::<String>()))
+    (
+        false,
+        format!(
+            "authentication failed ({})",
+            trusted.chars().take(120).collect::<String>()
+        ),
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -1390,7 +1494,10 @@ impl ImapClient {
         }
         let mut client = Self { stream, tag: 1 };
         let (ok, _) = client
-            .command("LOGIN", &[imap_quote(&config.address), imap_quote(&config.password)])
+            .command(
+                "LOGIN",
+                &[imap_quote(&config.address), imap_quote(&config.password)],
+            )
             .await?;
         if !ok {
             bail!("IMAP login failed");
@@ -1490,7 +1597,14 @@ impl ImapClient {
 
     async fn mark_seen(&mut self, uid: &str) -> Result<()> {
         let _ = self
-            .command("UID STORE", &[uid.to_owned(), "+FLAGS.SILENT".to_owned(), "(\\Seen)".to_owned()])
+            .command(
+                "UID STORE",
+                &[
+                    uid.to_owned(),
+                    "+FLAGS.SILENT".to_owned(),
+                    "(\\Seen)".to_owned(),
+                ],
+            )
             .await?;
         Ok(())
     }
@@ -1516,7 +1630,11 @@ async fn smtp_read_response(stream: &mut LineStream) -> Result<(u16, String)> {
     }
 }
 
-async fn smtp_send_command(stream: &mut LineStream, expected: &[u16], command: &str) -> Result<String> {
+async fn smtp_send_command(
+    stream: &mut LineStream,
+    expected: &[u16],
+    command: &str,
+) -> Result<String> {
     stream.write_line(command).await?;
     let (code, line) = smtp_read_response(stream).await?;
     if !expected.contains(&code) {
@@ -1551,7 +1669,9 @@ impl SmtpClient {
             smtp_send_command(&mut stream, &[250], "EHLO localhost").await?;
         }
         let mut client = Self { stream };
-        client.authenticate(&config.address, &config.password).await?;
+        client
+            .authenticate(&config.address, &config.password)
+            .await?;
         Ok(client)
     }
 
@@ -1780,7 +1900,11 @@ impl EmailPlatform {
         if self.inner.config.smtp_host.is_empty() {
             missing.push("EMAIL_SMTP_HOST");
         }
-        if missing.is_empty() { None } else { Some("missing email configuration") }
+        if missing.is_empty() {
+            None
+        } else {
+            Some("missing email configuration")
+        }
     }
 
     async fn probe_imap(&self, is_reconnect: bool) -> Result<()> {
@@ -1862,7 +1986,8 @@ impl EmailPlatform {
                 continue;
             }
             let headers = parse_headers(raw_headers);
-            let candidate = parse_header_candidate(uid.clone(), &headers, &self.inner.config.authserv_id);
+            let candidate =
+                parse_header_candidate(uid.clone(), &headers, &self.inner.config.authserv_id);
             let accepted = candidate
                 .as_ref()
                 .is_some_and(|candidate| self.sender_accepted(candidate));
@@ -1993,7 +2118,10 @@ impl EmailPlatform {
         let env = |name: &str| hermes_config::credentials::get(name);
         let allowed_raw = env("EMAIL_ALLOWED_USERS").unwrap_or_default();
         let mut listed: HashSet<String> = HashSet::new();
-        for raw in [allowed_raw.clone(), env("GATEWAY_ALLOWED_USERS").unwrap_or_default()] {
+        for raw in [
+            allowed_raw.clone(),
+            env("GATEWAY_ALLOWED_USERS").unwrap_or_default(),
+        ] {
             for entry in allow_set(&raw) {
                 listed.insert(ascii_lower(entry.trim()));
             }
@@ -2058,10 +2186,20 @@ impl EmailPlatform {
         let original = reply_to
             .filter(|value| !value.trim().is_empty())
             .map(str::to_owned)
-            .or_else(|| context.as_ref().map(|(_, id)| id.clone()).filter(|id| !id.is_empty()));
+            .or_else(|| {
+                context
+                    .as_ref()
+                    .map(|(_, id)| id.clone())
+                    .filter(|id| !id.is_empty())
+            });
         let message_id = format!(
             "<hermes-{}@{}>",
-            uuid::Uuid::new_v4().simple().to_string().chars().take(12).collect::<String>(),
+            uuid::Uuid::new_v4()
+                .simple()
+                .to_string()
+                .chars()
+                .take(12)
+                .collect::<String>(),
             self.message_id_domain()
         );
         let date = chrono::Utc::now().to_rfc2822();
@@ -2086,7 +2224,9 @@ impl EmailPlatform {
         attachments: &[(String, Vec<u8>)],
     ) -> SendResult {
         let to = match extract_email_address(chat_id) {
-            address if address == ascii_lower(chat_id.trim()) && !address.is_empty() => chat_id.trim().to_owned(),
+            address if address == ascii_lower(chat_id.trim()) && !address.is_empty() => {
+                chat_id.trim().to_owned()
+            }
             _ => {
                 return SendResult::failed(
                     format!("invalid email recipient: {chat_id}"),
@@ -2199,7 +2339,9 @@ impl Platform for EmailPlatform {
             );
             return Ok(self.set_fatal("email_smtp_connect_error", &detail, true));
         }
-        if self.inner.config.require_authenticated_sender && self.inner.config.authserv_id.is_empty() {
+        if self.inner.config.require_authenticated_sender
+            && self.inner.config.authserv_id.is_empty()
+        {
             eprintln!(
                 "[Email] authserv-id is not configured; refusing to trust Authentication-Results. Set EMAIL_AUTHSERV_ID or platforms.email.authserv_id, or set EMAIL_TRUST_FROM_HEADER=true / require_authenticated_sender: false."
             );
@@ -2305,7 +2447,11 @@ impl Platform for EmailPlatform {
         let filename = media
             .file_name
             .clone()
-            .or_else(|| path.file_name().and_then(|name| name.to_str()).map(str::to_owned))
+            .or_else(|| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_owned)
+            })
             .unwrap_or_else(|| "attachment".to_owned());
         self.send_email(chat_id, caption.unwrap_or(""), None, &[(filename, bytes)])
             .await

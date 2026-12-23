@@ -2,12 +2,12 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use axum::Router as AxumRouter;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
-use axum::Router as AxumRouter;
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -139,7 +139,10 @@ fn config_parsing_markdown_and_signature() {
     assert_eq!(parsed.webhook_url, "https://example.test/hook");
     assert!(parsed.insecure_no_signature);
     assert_eq!(parsed.api_base, "http://127.0.0.1:1234/api");
-    assert_eq!(parsed.messages_url(), "http://127.0.0.1:1234/api/ACextra/Messages.json");
+    assert_eq!(
+        parsed.messages_url(),
+        "http://127.0.0.1:1234/api/ACextra/Messages.json"
+    );
 
     assert_eq!(strip_markdown("**bold** and `code`"), "bold and code");
     assert_eq!(strip_markdown("```python\nprint('hi')\n```"), "print('hi')");
@@ -156,13 +159,19 @@ fn config_parsing_markdown_and_signature() {
     assert!(validate_twilio_signature(
         "test_token_secret",
         url,
-        &params.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect(),
+        &params
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
         &signature
     ));
     assert!(!validate_twilio_signature(
         "wrong",
         url,
-        &params.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect(),
+        &params
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
         &signature
     ));
     let explicit_443 = "https://example.test:443/webhooks/twilio";
@@ -170,13 +179,19 @@ fn config_parsing_markdown_and_signature() {
     assert!(validate_twilio_signature(
         "test_token_secret",
         explicit_443,
-        &params.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect(),
+        &params
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
         &signed_443
     ));
     assert!(validate_twilio_signature(
         "test_token_secret",
         url,
-        &params.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect(),
+        &params
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
         &signed_443
     ));
     // Blank token fails closed.
@@ -184,7 +199,10 @@ fn config_parsing_markdown_and_signature() {
     assert!(!validate_twilio_signature(
         "   ",
         url,
-        &params.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect(),
+        &params
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
         &empty
     ));
 }
@@ -245,12 +263,14 @@ async fn loopback_inbound_signature_dedupe_echo_and_authz() {
     let signature = sign("token", &webhook_url, &params);
     let response = post_form(&url, &params, Some(&signature)).await;
     assert_eq!(response.status(), 200);
-    assert!(response
-        .headers()
-        .get("content-type")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .contains("xml"));
+    assert!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .contains("xml")
+    );
     assert!(response.text().await.unwrap().contains("<Response>"));
     let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
         .await
@@ -265,14 +285,22 @@ async fn loopback_inbound_signature_dedupe_echo_and_authz() {
     // Replayed signed webhook is acknowledged but not dispatched twice.
     let response = post_form(&url, &params, Some(&signature)).await;
     assert_eq!(response.status(), 200);
-    assert!(tokio::time::timeout(Duration::from_millis(100), rx.recv()).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .is_err()
+    );
 
     // Missing / invalid signature is rejected before dispatch.
     let response = post_form(&url, &params, None).await;
     assert_eq!(response.status(), 403);
     let response = post_form(&url, &params, Some("bogus")).await;
     assert_eq!(response.status(), 403);
-    assert!(tokio::time::timeout(Duration::from_millis(100), rx.recv()).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .is_err()
+    );
 
     // Echo from the bot's own number is ignored.
     let echo = [
@@ -284,7 +312,11 @@ async fn loopback_inbound_signature_dedupe_echo_and_authz() {
     let echo_sig = sign("token", &webhook_url, &echo);
     let response = post_form(&url, &echo, Some(&echo_sig)).await;
     assert_eq!(response.status(), 200);
-    assert!(tokio::time::timeout(Duration::from_millis(100), rx.recv()).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .is_err()
+    );
 
     // Oversized body is rejected with 413.
     let huge = "x".repeat(WEBHOOK_MAX_BODY_BYTES + 10);
@@ -365,13 +397,23 @@ async fn outbound_send_chunks_authenticates_and_maps_errors() {
     let calls = fake.calls.lock().unwrap().clone();
     assert!(calls.len() >= 3);
     assert!(calls.iter().all(|call| call.authorized));
-    assert!(calls.iter().all(|call| call.content_type.starts_with("application/x-www-form-urlencoded")));
+    assert!(calls.iter().all(|call| {
+        call.content_type
+            .starts_with("application/x-www-form-urlencoded")
+    }));
     assert!(calls.iter().all(|call| call.form["From"] == "+15550001111"));
     assert!(calls.iter().all(|call| call.form["To"] == "+15559876543"));
     assert!(calls.iter().all(|call| !call.form["Body"].contains('*')));
-    assert!(calls.iter().all(|call| call.form["Body"].chars().count() <= MAX_SMS_LENGTH));
+    assert!(
+        calls
+            .iter()
+            .all(|call| call.form["Body"].chars().count() <= MAX_SMS_LENGTH)
+    );
     assert_eq!(result.continuation_message_ids.len(), calls.len() - 1);
-    assert_eq!(result.message_id.as_deref(), Some(format!("SM{}", calls.len() - 1).as_str()));
+    assert_eq!(
+        result.message_id.as_deref(),
+        Some(format!("SM{}", calls.len() - 1).as_str())
+    );
 
     // Failure after a delivered chunk reports the sent continuation and never resends the whole text.
     let (fake_fail, base_fail) = start_fake_twilio().await;
@@ -392,7 +434,11 @@ async fn outbound_send_chunks_authenticates_and_maps_errors() {
     // 401 maps to Forbidden (non-retryable); 429 maps to RateLimited with retry-after.
     let (fake_errors, base_errors) = start_fake_twilio().await;
     fake_errors.statuses.lock().unwrap().push_back((401, None));
-    fake_errors.statuses.lock().unwrap().push_back((429, Some("7".to_owned())));
+    fake_errors
+        .statuses
+        .lock()
+        .unwrap()
+        .push_back((429, Some("7".to_owned())));
     let errors = SmsPlatform::new(config(&base_errors)).unwrap();
     let forbidden = errors.send("+15559876543", "hi", None, None).await;
     assert_eq!(forbidden.error_kind, Some(SendErrorKind::Forbidden));
@@ -441,7 +487,12 @@ async fn sms_delivery_ledger_integration_and_registry() {
         |_target, content| {
             let platform = Arc::clone(&platform);
             let result = tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(platform.send("+15551234567", content, None, None))
+                tokio::runtime::Handle::current().block_on(platform.send(
+                    "+15551234567",
+                    content,
+                    None,
+                    None,
+                ))
             });
             crate::delivery::DeliveryResult {
                 target: "sms:+15551234567".to_owned(),

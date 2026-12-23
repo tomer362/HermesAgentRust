@@ -113,7 +113,8 @@ impl Coalescer {
             .get("key")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let Some(group_key) = Self::group_key(route_name, key_template, &payload, event_type) else {
+        let Some(group_key) = Self::group_key(route_name, key_template, &payload, event_type)
+        else {
             return false;
         };
         let window = coalesce

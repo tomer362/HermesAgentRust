@@ -635,7 +635,8 @@ fn test_fires_configured_outbound_webhooks() {
                     }
                 }
             }
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         }
     });
 
@@ -652,13 +653,27 @@ fn test_fires_configured_outbound_webhooks() {
         String::from_utf8_lossy(&output.stderr)
     );
     let text = stdout(&output);
-    assert!(text.contains("Firing outbound webhook(s) for event 'on_session_end'"), "{text}");
-    assert!(text.contains("audit (on_session_end) HTTP Some(200)"), "{text}");
+    assert!(
+        text.contains("Firing outbound webhook(s) for event 'on_session_end'"),
+        "{text}"
+    );
+    assert!(
+        text.contains("audit (on_session_end) HTTP Some(200)"),
+        "{text}"
+    );
     let (head, body) = receiver
         .recv_timeout(std::time::Duration::from_secs(5))
         .expect("webhook request");
-    assert!(head.to_ascii_lowercase().contains("x-hermes-event: on_session_end"), "{head}");
-    assert!(head.to_ascii_lowercase().contains("x-hermes-signature-256: sha256="), "{head}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("x-hermes-event: on_session_end"),
+        "{head}"
+    );
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("x-hermes-signature-256: sha256="),
+        "{head}"
+    );
     let payload: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(payload["hook_event_name"], "on_session_end");
     assert_eq!(payload["profile"], "coder");

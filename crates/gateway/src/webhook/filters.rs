@@ -184,9 +184,7 @@ fn filter_matches(
         .and_then(Value::as_str)
         .unwrap_or_default();
     let value = resolve_field(field, payload, event_type, headers);
-    if !spec.contains_key("exists")
-        && spec.get("missing").and_then(Value::as_bool) == Some(true)
-    {
+    if !spec.contains_key("exists") && spec.get("missing").and_then(Value::as_bool) == Some(true) {
         return value.is_none();
     }
     if let Some(exists) = spec.get("exists") {
@@ -280,7 +278,12 @@ fn resolve_template_key(key: &str, payload: &Value, event_type: &str) -> String 
 }
 
 /// Render a prompt template with dot-notation payload access and payload truncation.
-pub fn render_prompt(template: &str, payload: &Value, event_type: &str, route_name: &str) -> String {
+pub fn render_prompt(
+    template: &str,
+    payload: &Value,
+    event_type: &str,
+    route_name: &str,
+) -> String {
     if template.is_empty() {
         let truncated: String = serde_json::to_string_pretty(payload)
             .unwrap_or_default()
