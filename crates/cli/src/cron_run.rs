@@ -7,7 +7,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use clap::ValueEnum;
-use hermes_config::model::ModelConfig;
+use hermes_config::model::{ModelConfig, ReasoningConfig, parse_reasoning_effort_value};
 use hermes_contracts::SessionId;
 use hermes_runtime::{Session, TurnInput, TurnLimits, run_turn};
 use hermes_sqlite::{CronOutcome, SqliteCronClaims, SqliteSession};
@@ -102,6 +102,7 @@ pub(crate) const KNOWN_FIELDS: &[&str] = &[
     "last_fire_error",
     "pending_slot",
     "manual_run_at",
+    "canonical_completions",
 ];
 
 fn is_blank(value: Option<&Value>) -> bool {
@@ -219,16 +220,80 @@ pub(crate) fn adapter(error: hermes_runtime::AdapterError) -> anyhow::Error {
     anyhow::Error::from_boxed(error)
 }
 
-pub(crate) fn build_model(
+/// Per-job model route pins accepted by the scheduler daemon (`cron/jobs.py` job fields).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ModelPins {
+    pub model: Option<String>,
+    pub provider: Option<String>,
+    pub base_url: Option<String>,
+    pub reasoning_effort: Option<String>,
+}
+
+/// Apply job pins over the profile config (`per-job pin > cron.model[_provider] > profile`).
+/// Returns the effective config and the parsed reasoning pin when one is valid; an unparseable
+/// stored pin is ignored so config resolution still applies (upstream warns and falls back).
+pub(crate) fn apply_model_pins(
+    config: &ModelConfig,
+    pins: &ModelPins,
+) -> (ModelConfig, Option<ReasoningConfig>) {
+    let mut effective = config.clone();
+    if let Some(model) = pins
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        effective.model = Some(model.to_owned());
+    } else if let Some(model) = config
+        .cron_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        effective.model = Some(model.to_owned());
+    }
+    if let Some(provider) = pins
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        effective.provider = Some(provider.to_owned());
+    } else if let Some(provider) = config
+        .cron_model_provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        effective.provider = Some(provider.to_owned());
+    }
+    if let Some(base_url) = pins
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+    {
+        effective.base_url = Some(base_url.to_owned());
+    }
+    let reasoning = pins
+        .reasoning_effort
+        .as_deref()
+        .and_then(parse_reasoning_effort_value);
+    (effective, reasoning)
+}
+
+pub(crate) fn build_model_with_pins(
     root: &std::path::Path,
     config: &ModelConfig,
     tools: &mut Tools,
     fixture: Option<&std::path::Path>,
+    pins: &ModelPins,
 ) -> Result<ChatModel> {
     if let Some(path) = fixture {
         return Ok(ChatModel::Fixture(FixtureModel::open(path)?));
     }
-    let custom = crate::providers::main_route(config, None, None);
+    let (config, pinned_reasoning) = apply_model_pins(config, pins);
+    let custom = crate::providers::main_route(&config, pins.base_url.as_deref(), None);
     let base_url = custom
         .as_ref()
         .map(|route| route.base_url.as_str())
@@ -239,7 +304,7 @@ pub(crate) fn build_model(
         .clone()
         .or_else(|| custom.as_ref().and_then(|route| route.model.clone()))
         .context("set model.default in profile")?;
-    let reasoning = config.reasoning_for_model(&model);
+    let reasoning = pinned_reasoning.or_else(|| config.reasoning_for_model(&model));
     let provider = custom
         .as_ref()
         .map(|route| route.provider.clone())
@@ -312,6 +377,15 @@ pub(crate) fn build_model(
         &config.custom_providers,
         &config.native,
     ))
+}
+
+pub(crate) fn build_model(
+    root: &std::path::Path,
+    config: &ModelConfig,
+    tools: &mut Tools,
+    fixture: Option<&std::path::Path>,
+) -> Result<ChatModel> {
+    build_model_with_pins(root, config, tools, fixture, &ModelPins::default())
 }
 
 /// Run one prompt turn under an already-held claim. The outer error means the turn never
@@ -524,6 +598,50 @@ pub async fn resolve(root: PathBuf, id: &str, token: &str, resolution: Resolutio
 #[cfg(test)]
 mod notepad_tests {
     use super::*;
+
+    #[test]
+    fn model_pins_override_profile_and_fall_back_to_cron_defaults() {
+        let config = hermes_config::model::ModelConfig::parse(
+            "model:\n  default: main-model\n  provider: openrouter\n  base_url: https://openrouter.ai/api/v1\ncron:\n  model: cron-default\n  model_provider: openrouter\nagent:\n  reasoning_effort: low\n",
+        )
+        .unwrap();
+        let pinned = apply_model_pins(
+            &config,
+            &ModelPins {
+                model: Some("pinned-model".into()),
+                provider: Some("custombox".into()),
+                base_url: Some("https://box.example/v1".into()),
+                reasoning_effort: Some("high".into()),
+            },
+        )
+        .0;
+        assert_eq!(pinned.model.as_deref(), Some("pinned-model"));
+        assert_eq!(pinned.provider.as_deref(), Some("custombox"));
+        assert_eq!(pinned.base_url.as_deref(), Some("https://box.example/v1"));
+        let (_, reasoning) = apply_model_pins(
+            &config,
+            &ModelPins {
+                reasoning_effort: Some("high".into()),
+                ..ModelPins::default()
+            },
+        );
+        assert_eq!(
+            reasoning,
+            Some(hermes_config::model::ReasoningConfig::Effort("high".into()))
+        );
+        let (defaults, no_reasoning) = apply_model_pins(&config, &ModelPins::default());
+        assert_eq!(defaults.model.as_deref(), Some("cron-default"));
+        assert_eq!(defaults.provider.as_deref(), Some("openrouter"));
+        assert_eq!(no_reasoning, None);
+        let (_, invalid) = apply_model_pins(
+            &config,
+            &ModelPins {
+                reasoning_effort: Some("bogus".into()),
+                ..ModelPins::default()
+            },
+        );
+        assert_eq!(invalid, None, "invalid pin falls back to config resolution");
+    }
 
     #[test]
     fn prepends_non_empty_notepads_and_leaves_empty_ones_alone() {

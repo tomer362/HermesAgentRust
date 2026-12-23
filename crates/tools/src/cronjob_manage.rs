@@ -7,9 +7,9 @@
 //! (`.jobs.lock`) with atomic replacement.
 //!
 //! Gaps specific to this port: manual `run` queues the job for the Rust scheduler's next tick
-//! instead of firing an in-process agent turn, delivery targets are stored/validated but the Rust
-//! scheduler still refuses non-local delivery, and session-context features (origin capture from
-//! chat contextvars, Bot Chat/Inbox routing) only see process environment variables.
+//! instead of firing an in-process agent turn, and session-context features (origin capture from
+//! chat contextvars, Bot Chat/Inbox routing) only see process environment variables. The opt-in
+//! `hermes cron daemon` executes non-local targets through the configured platform bridge.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -1786,7 +1786,7 @@ fn normalize_opt_str(value: Option<&str>, strip_trailing_slash: bool) -> Option<
     (!text.is_empty()).then_some(text)
 }
 
-fn validate_cron_base_url(
+pub fn validate_cron_base_url(
     root: &Path,
     provider: Option<&str>,
     base_url: Option<&str>,

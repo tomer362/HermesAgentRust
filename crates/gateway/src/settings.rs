@@ -139,6 +139,13 @@ fn positive_i64(value: Option<&Value>, default: i64) -> i64 {
         .unwrap_or(default)
 }
 
+/// Persisted home channel address for one platform (upstream `HomeChannel` in gateway config).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeChannel {
+    pub chat_id: String,
+    pub thread_id: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct GatewaySettings {
     pub unauthorized_dm_behavior: DmBehavior,
@@ -331,6 +338,52 @@ impl GatewaySettings {
         self.platforms.get(name)
     }
 
+    /// The platform's persisted home channel from `platforms.<name>.home_channel`
+    /// (`{chat_id, thread_id}` or a bare chat-id string) or the flat `home_chat_id` key.
+    pub fn home_channel(&self, name: &str) -> Option<HomeChannel> {
+        let platform = self.platforms.get(&name.trim().to_ascii_lowercase())?;
+        let extra = &platform.extra;
+        let chat = |value: &Value| match value {
+            Value::String(text) => {
+                let text = text.trim();
+                (!text.is_empty()).then(|| text.to_owned())
+            }
+            Value::Number(number) => Some(number.to_string()),
+            _ => None,
+        };
+        let thread = |value: &Value| {
+            value
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+        };
+        if let Some(home) = extra.get("home_channel").filter(|value| !value.is_null()) {
+            if let Some(chat_id) = chat(home) {
+                return Some(HomeChannel {
+                    chat_id,
+                    thread_id: None,
+                });
+            }
+            if let Some(object) = home.as_object() {
+                let chat_id = ["chat_id", "id", "chat"]
+                    .iter()
+                    .find_map(|key| object.get(*key).and_then(&chat))?;
+                let thread_id = ["thread_id", "thread"]
+                    .iter()
+                    .find_map(|key| object.get(*key).and_then(&thread));
+                return Some(HomeChannel { chat_id, thread_id });
+            }
+        }
+        let chat_id = ["home_chat_id", "home_channel_id", "home_channel"]
+            .iter()
+            .find_map(|key| extra.get(*key).and_then(&chat))?;
+        let thread_id = ["home_thread_id", "home_channel_thread_id"]
+            .iter()
+            .find_map(|key| extra.get(*key).and_then(&thread));
+        Some(HomeChannel { chat_id, thread_id })
+    }
+
     /// The decline text, or upstream's default when none is configured.
     pub fn decline_message(&self) -> &str {
         if self.unauthorized_dm_decline_message.is_empty() {
@@ -511,6 +564,28 @@ mod tests {
         assert_eq!(matrix.extra["homeserver"], json!("https://matrix.example"));
         assert_eq!(matrix.extra["user_id"], json!("@bot:example.org"));
     }
+    #[test]
+    fn home_channel_parses_config_object_and_flat_keys() {
+        let config = json!({
+            "platforms": {
+                "telegram": {"home_channel": {"chat_id": 42, "thread_id": "7"}},
+                "slack": {"home_channel": "C123"},
+                "discord": {"home_chat_id": "D1", "home_thread_id": "9"},
+            }
+        });
+        let settings = GatewaySettings::from_config(&config, &no_env);
+        let telegram = settings.home_channel("telegram").unwrap();
+        assert_eq!(telegram.chat_id, "42");
+        assert_eq!(telegram.thread_id.as_deref(), Some("7"));
+        let slack = settings.home_channel("slack").unwrap();
+        assert_eq!(slack.chat_id, "C123");
+        assert_eq!(slack.thread_id, None);
+        let discord = settings.home_channel("discord").unwrap();
+        assert_eq!(discord.chat_id, "D1");
+        assert_eq!(discord.thread_id.as_deref(), Some("9"));
+        assert!(settings.home_channel("matrix").is_none());
+    }
+
     #[test]
     fn kanban_watchers_are_explicit_opt_in_and_env_can_override() {
         let defaults = GatewaySettings::from_config(&json!({}), &no_env);

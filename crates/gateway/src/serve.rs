@@ -126,6 +126,25 @@ fn api_server_wanted(settings: &GatewaySettings, env: &dyn Fn(&str) -> Option<St
     }
 }
 
+/// Build a messenger containing the profile's configured/enabled platform adapters. Unlike
+/// [`run`], this does not start listeners or connect adapters; it is the standalone cron
+/// daemon's live delivery bridge.
+pub fn configured_messenger(
+    profile_root: &Path,
+) -> Result<Arc<crate::messaging::GatewayMessenger>> {
+    let env: SharedEnv = Arc::new(hermes_config::credentials::get);
+    let settings = GatewaySettings::load(profile_root, &*env)?;
+    let registry = PlatformRegistry::with_builtin();
+    let platforms =
+        messaging_platforms_for_profile(&registry, &settings, &*env, Some(profile_root));
+    let messenger = Arc::new(crate::messaging::GatewayMessenger::default());
+    for (platform, _) in platforms {
+        platform.attach_messenger(messenger.clone());
+        messenger.register(platform);
+    }
+    Ok(messenger)
+}
+
 pub async fn run(profile_name: Option<&str>, profile_root: PathBuf) -> Result<()> {
     // Upstream `_guard_existing_gateway_process_conflict` (hermes_cli/gateway.py:4278-4311): a
     // live pid-file record means a gateway already serves this profile.
