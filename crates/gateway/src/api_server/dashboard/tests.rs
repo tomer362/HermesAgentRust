@@ -895,6 +895,7 @@ async fn ws_chat_streams_replays_and_resumes() {
     ws.close(None).await.unwrap();
 }
 
+#[cfg(unix)]
 async fn ws_read_pty_until<S>(ws: &mut WebSocketStream<S>, needle: &str) -> String
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -924,6 +925,7 @@ where
     }
 }
 
+#[cfg(unix)]
 fn process_alive(pid: &str) -> bool {
     std::process::Command::new("kill")
         .args(["-0", pid])
@@ -934,6 +936,7 @@ fn process_alive(pid: &str) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn pty_ws_auth_io_limits_and_cancel() {
     let (_dir, root) = test_root();
@@ -1033,6 +1036,7 @@ async fn pty_ws_auth_io_limits_and_cancel() {
     assert!(dead, "PTY child {pid} survived disconnect");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn console_ws_ready_commands_and_cancel() {
     let (_dir, root) = test_root();
