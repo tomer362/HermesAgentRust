@@ -21,6 +21,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
+
 use hermes_config::credentials::ProfileEnv;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -184,6 +186,15 @@ impl WorkerError {
     pub fn is_restart_refused(&self) -> bool {
         matches!(self, Self::RestartRefused { .. })
     }
+}
+
+/// Host-side request handler for nested worker->host requests (`ctx.dispatch_tool`, config
+/// facade). The worker protocol allows a plugin callback to call back into the host while the
+/// host waits for its own response; the host serves those requests concurrently on the same
+/// connection. Implementations must be bounded and fail closed.
+#[async_trait]
+pub trait HostRequestHandler: Send + Sync {
+    async fn handle_host_request(&self, method: &str, params: Value) -> Result<Value, WorkerError>;
 }
 
 /// Configuration for the external worker process.
@@ -389,7 +400,7 @@ fn fail_pending(pending: &Pending, closed: &StdMutex<Option<WorkerError>>, error
 /// One live worker subprocess and its request multiplexer.
 pub(crate) struct WorkerConnection {
     pid: Option<u32>,
-    stdin: AsyncMutex<ChildStdin>,
+    stdin: Arc<AsyncMutex<ChildStdin>>,
     child: AsyncMutex<Child>,
     pending: Arc<Pending>,
     closed: Arc<StdMutex<Option<WorkerError>>>,
@@ -399,8 +410,58 @@ pub(crate) struct WorkerConnection {
     stderr_task: JoinHandle<()>,
 }
 
+async fn write_worker_message(
+    stdin: &Arc<AsyncMutex<ChildStdin>>,
+    pending: &Pending,
+    closed: &StdMutex<Option<WorkerError>>,
+    message: &Value,
+) -> Result<(), WorkerError> {
+    if closed
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some()
+    {
+        return Err(closed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| WorkerError::Closed("plugin worker is not running".to_owned())));
+    }
+    let mut line = serde_json::to_vec(message)
+        .map_err(|error| WorkerError::Protocol(format!("encode worker frame: {error}")))?;
+    line.push(b'\n');
+    if line.len() > MAX_WORKER_FRAME_BYTES {
+        return Err(WorkerError::PayloadTooLarge { bytes: line.len() });
+    }
+    let mut stdin = stdin.lock().await;
+    if let Err(error) = stdin.write_all(&line).await {
+        fail_pending(
+            pending,
+            closed,
+            WorkerError::Closed(format!("plugin worker stdin write failed: {error}")),
+        );
+        return Err(WorkerError::Closed(
+            "plugin worker stdin write failed".to_owned(),
+        ));
+    }
+    if let Err(error) = stdin.flush().await {
+        fail_pending(
+            pending,
+            closed,
+            WorkerError::Closed(format!("plugin worker stdin flush failed: {error}")),
+        );
+        return Err(WorkerError::Closed(
+            "plugin worker stdin flush failed".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 impl WorkerConnection {
-    async fn spawn(config: &WorkerConfig) -> Result<Arc<Self>, WorkerError> {
+    async fn spawn(
+        config: &WorkerConfig,
+        host_handler: Arc<StdMutex<Option<Arc<dyn HostRequestHandler>>>>,
+    ) -> Result<Arc<Self>, WorkerError> {
         let argv = config.argv()?;
         let env = build_worker_env(config);
         let mut command = Command::new(&argv[0]);
@@ -437,8 +498,10 @@ impl WorkerConnection {
                 "plugin worker has no stderr pipe".to_owned(),
             ));
         };
+        let stdin = Arc::new(AsyncMutex::new(stdin));
         let pending: Arc<Pending> = Arc::new(StdMutex::new(HashMap::new()));
         let closed: Arc<StdMutex<Option<WorkerError>>> = Arc::new(StdMutex::new(None));
+        let reader_stdin = Arc::clone(&stdin);
 
         let stderr_task = tokio::spawn(async move {
             let mut reader = stderr;
@@ -490,6 +553,56 @@ impl WorkerConnection {
                                 break;
                             }
                         };
+                        if let Some(host_id) = message.get("host_id").cloned() {
+                            let method = message
+                                .get("method")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            let params = message.get("params").cloned().unwrap_or(Value::Null);
+                            let handler = host_handler
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .clone();
+                            let response_stdin = Arc::clone(&reader_stdin);
+                            let response_pending = Arc::clone(&reader_pending);
+                            let response_closed = Arc::clone(&reader_closed);
+                            // Handle off the reader task so the nested host request may itself
+                            // call back into the worker without deadlocking frame delivery.
+                            tokio::spawn(async move {
+                                let body = if let Some(handler) = handler {
+                                    match handler.handle_host_request(&method, params).await {
+                                        Ok(result) => {
+                                            json!({"host_response": host_id, "result": result})
+                                        }
+                                        Err(error) => {
+                                            let message: String =
+                                                error.to_string().chars().take(512).collect();
+                                            json!({
+                                                "host_response": host_id,
+                                                "error": {"type": "HostError", "message": message},
+                                            })
+                                        }
+                                    }
+                                } else {
+                                    json!({
+                                        "host_response": host_id,
+                                        "error": {
+                                            "type": "HostError",
+                                            "message": "host request handler is not available",
+                                        },
+                                    })
+                                };
+                                let _ = write_worker_message(
+                                    &response_stdin,
+                                    &response_pending,
+                                    &response_closed,
+                                    &body,
+                                )
+                                .await;
+                            });
+                            continue;
+                        }
                         let Some(id) = message.get("id").and_then(Value::as_u64) else {
                             continue;
                         };
@@ -530,7 +643,7 @@ impl WorkerConnection {
 
         Ok(Arc::new(Self {
             pid,
-            stdin: AsyncMutex::new(stdin),
+            stdin,
             child: AsyncMutex::new(child),
             pending,
             closed,
@@ -556,39 +669,7 @@ impl WorkerConnection {
     }
 
     async fn send_value(&self, message: &Value) -> Result<(), WorkerError> {
-        if self.is_closed() {
-            return Err(self.closed_error().unwrap_or_else(|| {
-                WorkerError::Closed("plugin worker is not running".to_owned())
-            }));
-        }
-        let mut line = serde_json::to_vec(message)
-            .map_err(|error| WorkerError::Protocol(format!("encode worker frame: {error}")))?;
-        line.push(b'\n');
-        if line.len() > MAX_WORKER_FRAME_BYTES {
-            return Err(WorkerError::PayloadTooLarge { bytes: line.len() });
-        }
-        let mut stdin = self.stdin.lock().await;
-        if let Err(error) = stdin.write_all(&line).await {
-            fail_pending(
-                &self.pending,
-                &self.closed,
-                WorkerError::Closed(format!("plugin worker stdin write failed: {error}")),
-            );
-            return Err(WorkerError::Closed(
-                "plugin worker stdin write failed".to_owned(),
-            ));
-        }
-        if let Err(error) = stdin.flush().await {
-            fail_pending(
-                &self.pending,
-                &self.closed,
-                WorkerError::Closed(format!("plugin worker stdin flush failed: {error}")),
-            );
-            return Err(WorkerError::Closed(
-                "plugin worker stdin flush failed".to_owned(),
-            ));
-        }
-        Ok(())
+        write_worker_message(&self.stdin, &self.pending, &self.closed, message).await
     }
 
     async fn notify(&self, method: &str, params: Value) {
@@ -703,6 +784,7 @@ pub struct WorkerClient {
     connection: AsyncMutex<Option<Arc<WorkerConnection>>>,
     deaths: StdMutex<Vec<Instant>>,
     generation: AtomicU64,
+    host_handler: Arc<StdMutex<Option<Arc<dyn HostRequestHandler>>>>,
 }
 
 impl WorkerClient {
@@ -712,7 +794,16 @@ impl WorkerClient {
             connection: AsyncMutex::new(None),
             deaths: StdMutex::new(Vec::new()),
             generation: AtomicU64::new(0),
+            host_handler: Arc::new(StdMutex::new(None)),
         }
+    }
+
+    /// Install (or clear) the host request handler used for nested worker->host calls.
+    pub fn set_host_handler(&self, handler: Option<Arc<dyn HostRequestHandler>>) {
+        *self
+            .host_handler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = handler;
     }
 
     pub fn config(&self) -> &WorkerConfig {
@@ -776,19 +867,20 @@ impl WorkerClient {
         if let Some(refusal) = self.restart_refused() {
             return Err(refusal);
         }
-        let connection = match WorkerConnection::spawn(&self.config).await {
-            Ok(connection) => connection,
-            Err(error) => {
-                let mut deaths = self
-                    .deaths
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let now = Instant::now();
-                deaths.retain(|time| now.duration_since(*time) < self.config.restart_window);
-                deaths.push(now);
-                return Err(error);
-            }
-        };
+        let connection =
+            match WorkerConnection::spawn(&self.config, Arc::clone(&self.host_handler)).await {
+                Ok(connection) => connection,
+                Err(error) => {
+                    let mut deaths = self
+                        .deaths
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let now = Instant::now();
+                    deaths.retain(|time| now.duration_since(*time) < self.config.restart_window);
+                    deaths.push(now);
+                    return Err(error);
+                }
+            };
         let hello = connection
             .request(
                 "hello",

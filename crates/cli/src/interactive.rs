@@ -306,6 +306,10 @@ impl ToolDispatcher for InteractiveTools {
         self.inner.set_cancel(cancel);
     }
 
+    fn turn_hooks(&self) -> Option<&dyn hermes_runtime::TurnHooks> {
+        self.inner.turn_hooks()
+    }
+
     async fn invoke(&self, call: &ToolCall, history: &[Message]) -> Result<String, AdapterError> {
         self.inner.invoke(call, history).await
     }
@@ -357,6 +361,8 @@ pub struct Setup {
     pub stream: bool,
     /// The post-turn background review (`auxiliary.background_review`).
     pub reviewer: Option<crate::background_review::Reviewer>,
+    /// Optional plugin host for plugin-registered slash commands.
+    pub plugin_host: Option<Arc<hermes_tools::plugins::PluginHost>>,
 }
 
 /// Slash command output goes to stdout like upstream's `print`, or to stderr under
@@ -412,6 +418,8 @@ struct Repl {
     pending_picker: Option<ModelPicker>,
     /// Completion time of the last model reply, for the adaptive `auto` 1h upgrade.
     last_reply_at: Option<std::time::SystemTime>,
+    /// Optional plugin host for plugin-registered slash commands.
+    plugin_host: Option<Arc<hermes_tools::plugins::PluginHost>>,
 }
 
 struct PickerProvider {
@@ -4343,6 +4351,7 @@ pub async fn run(setup: Setup) -> Result<()> {
         provider,
         stream,
         reviewer,
+        plugin_host,
     } = setup;
     let timeout = hermes_tools::write_file::prompt_timeout(root.clone()).await;
     let grants = Arc::new(
@@ -4395,6 +4404,7 @@ pub async fn run(setup: Setup) -> Result<()> {
         pending_resume: None,
         pending_picker: None,
         last_reply_at: None,
+        plugin_host,
     };
     let tty = io::stdin().is_terminal();
     let mut delete = false;
@@ -4435,6 +4445,35 @@ pub async fn run(setup: Setup) -> Result<()> {
                 .next()
                 .is_some_and(|word| word.len() > 1 && !word[1..].contains('/'));
         if is_command {
+            let typed = text
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_start_matches('/')
+                .to_lowercase();
+            if crate::slash::resolve(&typed).is_none()
+                && let Some(host) = &repl.plugin_host
+            {
+                let plugin_command = host
+                    .command_registrations()
+                    .await
+                    .into_iter()
+                    .find(|command| command.name == typed.replace(' ', "-"));
+                if let Some(command) = plugin_command {
+                    let raw_args = text
+                        .split_once(char::is_whitespace)
+                        .map(|(_, rest)| rest.trim())
+                        .unwrap_or("");
+                    match host.execute_command(&command.name, raw_args).await {
+                        Ok(Some(output)) => say(repl.json, &output),
+                        Ok(None) => {}
+                        Err(error) => {
+                            say(repl.json, &format!("Plugin command failed: {error}"));
+                        }
+                    }
+                    continue;
+                }
+            }
             let (def, line) = match crate::slash::route(text) {
                 crate::slash::Resolution::Run(def, line) => (def, line),
                 crate::slash::Resolution::Notice(notice) => {

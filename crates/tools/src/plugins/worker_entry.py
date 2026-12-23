@@ -13,11 +13,14 @@ than silently pretending to work.
 from __future__ import annotations
 
 import asyncio
+import importlib
 import importlib.util
 import inspect
+import itertools
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import types
@@ -29,6 +32,11 @@ MAX_FRAME_BYTES = 1024 * 1024
 MAX_ACTIVE = 16
 MAX_ERROR_CHARS = 512
 VALID_EFFECTS = {"read_only", "readonly", "read-only", "workspace_write", "external", "write", "workspace-write"}
+VALID_MIDDLEWARE = {"tool_request", "tool_execution", "llm_request", "llm_execution"}
+COMMAND_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+SKILL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+PROVIDER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+SECTION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
 
 
 class PluginHostUnsupported(RuntimeError):
@@ -127,6 +135,15 @@ class PluginState:
         self.tools: Dict[str, Dict[str, Any]] = {}
         self.tool_order: List[str] = []
         self.hooks: Dict[str, List[Callable[..., Any]]] = {}
+        self.middleware: Dict[str, List[Callable[..., Any]]] = {}
+        self.commands: Dict[str, Dict[str, Any]] = {}
+        self.command_order: List[str] = []
+        self.skills: Dict[str, Dict[str, Any]] = {}
+        self.skill_order: List[str] = []
+        self.providers: Dict[str, Dict[str, Any]] = {}
+        self.provider_order: List[str] = []
+        self.sections: Dict[str, Dict[str, Any]] = {}
+        self.section_order: List[str] = []
         self.unload: List[Callable[[], Any]] = []
 
 
@@ -232,6 +249,214 @@ class RemotePluginContext:
 
         return Registration("on_unload", getattr(callback, "__name__", "callback"), dispose)
 
+    def _host_call(self, method: str, params: Dict[str, Any]) -> Any:
+        return self._runtime.host_call(method, params)
+
+    def register_middleware(self, kind: str, callback: Callable[..., Any]) -> Registration:
+        if not isinstance(kind, str) or kind.strip() not in VALID_MIDDLEWARE:
+            raise self._refuse(f"middleware of unknown kind {kind!r}")
+        if not callable(callback):
+            raise self._refuse(f"middleware {kind!r} with a non-callable callback")
+        clean = kind.strip()
+        self._state.middleware.setdefault(clean, []).append(callback)
+
+        def dispose() -> None:
+            callbacks = self._state.middleware.get(clean)
+            if callbacks and callback in callbacks:
+                callbacks.remove(callback)
+                if not callbacks:
+                    self._state.middleware.pop(clean, None)
+
+        return Registration("middleware", clean, dispose)
+
+    def register_command(
+        self,
+        name: str,
+        handler: Callable[..., Any],
+        description: str = "",
+        args_hint: str = "",
+        argument_mode: Optional[str] = None,
+        busy_policy: Optional[str] = None,
+    ) -> Registration:
+        if not isinstance(name, str):
+            raise self._refuse("a command with a non-string name")
+        clean = name.strip().lower().lstrip("/").replace(" ", "-")
+        if not COMMAND_NAME_RE.match(clean):
+            raise self._refuse(f"command with invalid name {name!r}")
+        if not callable(handler):
+            raise self._refuse(f"command {clean!r} without a callable handler")
+        hint = str(args_hint or "").strip()
+        mode = argument_mode if argument_mode in {"options", "text", "mixed"} else ("text" if hint else None)
+        meta = {
+            "name": clean,
+            "description": str(description or "Plugin command"),
+            "args_hint": hint,
+            "argument_mode": mode,
+            "busy_policy": "dispatch" if busy_policy == "dispatch" else None,
+        }
+        self._state.commands[clean] = {"meta": meta, "handler": handler}
+        if clean not in self._state.command_order:
+            self._state.command_order.append(clean)
+
+        def dispose() -> None:
+            current = self._state.commands.get(clean)
+            if current is not None and current["handler"] is handler:
+                self._state.commands.pop(clean, None)
+                if clean in self._state.command_order:
+                    self._state.command_order.remove(clean)
+
+        return Registration("command", clean, dispose)
+
+    def register_skill(
+        self,
+        name: str,
+        path: Any,
+        description: str = "",
+        frontmatter: Optional[Dict[str, Any]] = None,
+    ) -> Registration:
+        if not isinstance(name, str) or ":" in name or not SKILL_NAME_RE.match(name):
+            raise self._refuse(f"skill with invalid name {name!r}")
+        if frontmatter is not None and not isinstance(frontmatter, dict):
+            raise self._refuse(f"skill {name!r} with non-mapping frontmatter")
+        candidate = Path(str(path))
+        if not candidate.is_absolute():
+            candidate = self._state.path / candidate
+        if not candidate.is_file():
+            raise FileNotFoundError(f"SKILL.md not found at {candidate}")
+        meta = {
+            "name": name,
+            "namespace": str(getattr(self.manifest, "name", self._state.plugin_key)),
+            "path": str(candidate),
+            "description": str(description or ""),
+            "frontmatter": _json_safe(dict(frontmatter or {})),
+        }
+        self._state.skills[name] = meta
+        if name not in self._state.skill_order:
+            self._state.skill_order.append(name)
+
+        def dispose() -> None:
+            current = self._state.skills.get(name)
+            if current is not None and current["path"] == meta["path"]:
+                self._state.skills.pop(name, None)
+                if name in self._state.skill_order:
+                    self._state.skill_order.remove(name)
+
+        return Registration("skill", name, dispose)
+
+    def register_provider(
+        self,
+        name: str,
+        base_url: str,
+        key_env: str = "",
+        aliases: Any = (),
+        api_mode: Optional[str] = None,
+        display_name: str = "",
+        model: Optional[str] = None,
+    ) -> Registration:
+        clean = name.strip().lower() if isinstance(name, str) else ""
+        if not PROVIDER_NAME_RE.match(clean):
+            raise self._refuse(f"provider with invalid name {name!r}")
+        url = base_url.strip() if isinstance(base_url, str) else ""
+        if not url.startswith(("https://", "http://")):
+            raise self._refuse(f"provider {clean!r} with non-http(s) base_url")
+        alias_list = []
+        if isinstance(aliases, (list, tuple)):
+            for alias in aliases:
+                text = str(alias).strip().lower()
+                if text and text not in alias_list:
+                    alias_list.append(text)
+        env_name = str(key_env or "").strip()
+        if env_name and not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", env_name):
+            raise self._refuse(f"provider {clean!r} with invalid key_env {key_env!r}")
+        meta = {
+            "name": clean,
+            "base_url": url,
+            "key_env": env_name,
+            "aliases": alias_list,
+            "api_mode": str(api_mode).strip() if api_mode is not None else None,
+            "display_name": str(display_name or ""),
+            "model": str(model).strip() if model else None,
+        }
+        self._state.providers[clean] = meta
+        if clean not in self._state.provider_order:
+            self._state.provider_order.append(clean)
+
+        def dispose() -> None:
+            current = self._state.providers.get(clean)
+            if current is not None and current["base_url"] == url:
+                self._state.providers.pop(clean, None)
+                if clean in self._state.provider_order:
+                    self._state.provider_order.remove(clean)
+
+        return Registration("provider", clean, dispose)
+
+    register_model_provider = register_provider
+
+    def register_system_prompt_section(
+        self,
+        id: str,
+        content: Any,
+        *,
+        position: str = "after_memory",
+        max_chars: int = 4000,
+    ) -> Registration:
+        if not isinstance(id, str) or not SECTION_ID_RE.match(id):
+            raise self._refuse(f"system prompt section with invalid id {id!r}")
+        if position != "after_memory":
+            raise ValueError("system prompt section position must be one of: after_memory")
+        if isinstance(max_chars, bool) or not isinstance(max_chars, int) or not 0 < max_chars <= 4000:
+            raise ValueError("system prompt section max_chars must be between 1 and 4000")
+        if callable(content):
+            content = _await_if_needed(content({}))
+        if not isinstance(content, str):
+            raise TypeError("system prompt section content must be a string (or callable returning one)")
+        if id in self._state.sections:
+            raise ValueError(f"system prompt section {id!r} is already registered")
+        meta = {
+            "id": id,
+            "content": content,
+            "position": position,
+            "max_chars": int(max_chars),
+        }
+        self._state.sections[id] = meta
+        self._state.section_order.append(id)
+
+        def dispose() -> None:
+            current = self._state.sections.get(id)
+            if current is not None and current["content"] == meta["content"]:
+                self._state.sections.pop(id, None)
+                if id in self._state.section_order:
+                    self._state.section_order.remove(id)
+
+        return Registration("system_prompt_section", id, dispose)
+
+    def dispatch_tool(self, tool_name: str, args: Optional[Dict[str, Any]] = None, **kwargs: Any) -> str:
+        del kwargs
+        if not isinstance(tool_name, str) or not tool_name.strip():
+            raise self._refuse("a tool dispatch with an empty name")
+        arguments = args if isinstance(args, dict) else {}
+        result = self._host_call(
+            "dispatch_tool",
+            {
+                "plugin": self._state.plugin_key,
+                "tool": tool_name.strip(),
+                "args": _json_safe(arguments),
+            },
+        )
+        if result is None:
+            return ""
+        if isinstance(result, str):
+            return result
+        return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+
+    def get_config(self, key: str, default: Any = None) -> Any:
+        if not isinstance(key, str) or not key.strip():
+            raise self._refuse("a config lookup with an empty key")
+        return self._host_call(
+            "get_config",
+            {"plugin": self._state.plugin_key, "key": key.strip(), "default": _json_safe(default)},
+        )
+
     def has_plugin(self, plugin_id: str) -> bool:
         return self._runtime.has_plugin(plugin_id)
 
@@ -255,6 +480,9 @@ class HostRuntime:
         self.active_lock = threading.Lock()
         self.cancelled: set = set()
         self.cancelled_lock = threading.Lock()
+        self.host_pending: Dict[int, Any] = {}
+        self.host_lock = threading.Lock()
+        self.host_ids = itertools.count(1)
         self.stopped = threading.Event()
         self.pid = os.getpid()
 
@@ -294,6 +522,44 @@ class HostRuntime:
         with self.state_lock:
             return any(key == plugin_id or state.plugin_key == plugin_id for key, state in self.plugins.items())
 
+    def host_call(self, method: str, params: Dict[str, Any], timeout: float = 30.0) -> Any:
+        """Send a nested worker->host request and wait for the host's response."""
+        host_id = next(self.host_ids)
+        done = threading.Event()
+        box: Dict[str, Any] = {}
+        with self.host_lock:
+            self.host_pending[host_id] = (done, box)
+        try:
+            self.send({"host_id": host_id, "method": method, "params": params})
+            if not done.wait(timeout):
+                raise PluginHostError(f"host request {method!r} timed out")
+        finally:
+            with self.host_lock:
+                self.host_pending.pop(host_id, None)
+        if "error" in box and box["error"] is not None:
+            error = box["error"]
+            if isinstance(error, dict):
+                raise PluginHostError(str(error.get("message") or "host request failed"))
+            raise PluginHostError(str(error))
+        return box.get("result")
+
+    def resolve_host_response(self, message: Dict[str, Any]) -> None:
+        host_id = message.get("host_response")
+        try:
+            host_id = int(host_id)
+        except (TypeError, ValueError):
+            return
+        with self.host_lock:
+            entry = self.host_pending.get(host_id)
+        if entry is None:
+            return
+        done, box = entry
+        if "error" in message and message["error"] is not None:
+            box["error"] = message["error"]
+        else:
+            box["result"] = message.get("result")
+        done.set()
+
     def note_cancel(self, request_id: Any) -> None:
         with self.cancelled_lock:
             self.cancelled.add(request_id)
@@ -320,6 +586,10 @@ class HostRuntime:
                 result = self.op_invoke(params, request_id)
             elif method == "hook":
                 result = self.op_hook(params, request_id)
+            elif method == "command":
+                result = self.op_command(params, request_id)
+            elif method == "middleware":
+                result = self.op_middleware(params, request_id)
             elif method == "load":
                 result = self.op_load(params)
             elif method == "unload":
@@ -349,6 +619,9 @@ class HostRuntime:
             return
         if not isinstance(message, dict):
             return
+        if "host_response" in message:
+            self.resolve_host_response(message)
+            return
         method = message.get("method")
         if not isinstance(method, str):
             return
@@ -357,7 +630,7 @@ class HostRuntime:
                 params = message.get("params") or {}
                 self.note_cancel(params.get("id"))
             return
-        if method in {"hello", "load", "unload", "shutdown"}:
+        if method in {"hello", "unload", "shutdown"}:
             try:
                 self._serve_thread(message)
             except Exception as exc:
@@ -412,6 +685,25 @@ class HostRuntime:
                     pass
         return module
 
+    def _import_entrypoint(self, path: Path, entrypoint: str) -> Any:
+        module_name, _, attr = entrypoint.partition(":")
+        module_name = module_name.strip()
+        attr = attr.strip()
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9_.]*$", module_name):
+            raise ImportError(f"invalid entry point {entrypoint!r}")
+        if path.is_dir() and str(path) not in sys.path:
+            sys.path.insert(0, str(path))
+        module = importlib.import_module(module_name)
+        if attr:
+            target = getattr(module, attr)
+            if not callable(target):
+                register = getattr(target, "register", None)
+                if not callable(register):
+                    raise AttributeError(f"Entry point {entrypoint!r} has no callable register()")
+                return register
+            return target
+        return module
+
     def op_load(self, params: Dict[str, Any]) -> Dict[str, Any]:
         plugin_key = str(params.get("plugin_key") or "")
         if not plugin_key:
@@ -420,29 +712,43 @@ class HostRuntime:
         manifest = params.get("manifest") or {}
         if not isinstance(manifest, dict):
             manifest = {}
+        entrypoint = params.get("entrypoint")
         # Reloading a key replaces the previous load cleanly.
         if plugin_key in self.plugins:
             self.op_unload({"plugin_key": plugin_key})
         module_name = f"_hermes_plugin_{abs(hash((plugin_key, str(path)))) % (10**12):012d}"
         state = PluginState(plugin_key, path, module_name)
-        module = self._import_plugin(path, module_name)
-        register = getattr(module, "register", None)
-        if not callable(register):
-            self._evict_module(module_name)
-            raise AttributeError(f"Plugin '{manifest.get('name', plugin_key)}' has no register() function")
+        if isinstance(entrypoint, str) and entrypoint.strip():
+            module = None
+            register = self._import_entrypoint(path, entrypoint.strip())
+            if not callable(register):
+                raise AttributeError(f"Entry point {entrypoint!r} is not callable")
+            module_name = entrypoint.split(":", 1)[0].strip()
+        else:
+            module = self._import_plugin(path, module_name)
+            register = getattr(module, "register", None)
+            if not callable(register):
+                self._evict_module(module_name)
+                raise AttributeError(f"Plugin '{manifest.get('name', plugin_key)}' has no register() function")
         ctx = RemotePluginContext(self, state, manifest)
         try:
             _await_if_needed(register(ctx))
         except BaseException:
-            self._evict_module(module_name)
+            if module is not None:
+                self._evict_module(module_name)
             raise
         state.module = module
         with self.state_lock:
             self.plugins[plugin_key] = state
         return {
-            "module": getattr(module, "__name__", module_name),
+            "module": getattr(module, "__name__", module_name) if module is not None else module_name,
             "tools": [state.tools[name]["meta"] for name in state.tool_order if name in state.tools],
             "hooks": sorted(state.hooks),
+            "middleware": sorted(state.middleware),
+            "commands": [state.commands[name]["meta"] for name in state.command_order if name in state.commands],
+            "skills": [state.skills[name] for name in state.skill_order if name in state.skills],
+            "providers": [state.providers[name] for name in state.provider_order if name in state.providers],
+            "sections": [state.sections[name] for name in state.section_order if name in state.sections],
         }
 
     def op_invoke(self, params: Dict[str, Any], request_id: Any) -> Any:
@@ -489,6 +795,70 @@ class HostRuntime:
             except BaseException as exc:  # noqa: BLE001
                 errors.append(_error_payload(exc))
         return {"results": results, "errors": errors}
+
+    def op_command(self, params: Dict[str, Any], request_id: Any) -> Any:
+        if self.was_cancelled(request_id):
+            raise PluginHostError("cancelled")
+        plugin_key = str(params.get("plugin") or "")
+        command_name = str(params.get("command") or "")
+        raw_args = params.get("raw_args")
+        if raw_args is None:
+            raw_args = ""
+        raw_args = str(raw_args)
+        with self.state_lock:
+            state = self.plugins.get(plugin_key)
+            entry = None if state is None else state.commands.get(command_name)
+        if state is None:
+            raise PluginHostError(f"plugin {plugin_key!r} is not loaded")
+        if entry is None:
+            raise PluginHostError(f"plugin command {command_name!r} is not registered")
+        try:
+            handler = entry["handler"]
+            try:
+                value = handler(raw_args)
+            except TypeError:
+                value = handler(args=raw_args)
+            value = _await_if_needed(value)
+        except BaseException as exc:  # noqa: BLE001
+            raise PluginHostError(f"Command execution failed: {type(exc).__name__}: {_bound(str(exc))}") from exc
+        if value is None:
+            return None
+        if isinstance(value, str):
+            return value
+        return _json_safe(value)
+
+    def op_middleware(self, params: Dict[str, Any], request_id: Any) -> Any:
+        if self.was_cancelled(request_id):
+            raise PluginHostError("cancelled")
+        plugin_key = str(params.get("plugin") or "")
+        kind = str(params.get("kind") or "")
+        payload = params.get("payload")
+        payload_key = params.get("payload_key")
+        if not isinstance(payload, dict):
+            payload = {}
+        with self.state_lock:
+            state = self.plugins.get(plugin_key)
+            callbacks = [] if state is None else list(state.middleware.get(kind, ()))
+        if state is None:
+            raise PluginHostError(f"plugin {plugin_key!r} is not loaded")
+        current = dict(payload)
+        results: List[Any] = []
+        errors: List[Dict[str, Any]] = []
+        for callback in callbacks:
+            working = dict(current)
+            if payload_key:
+                working[payload_key] = _json_safe(current.get(payload_key))
+                working["original_" + payload_key] = _json_safe(current.get("original_" + payload_key))
+            try:
+                value = _await_if_needed(callback(**_callback_kwargs(callback, working)))
+                if value is not None:
+                    safe = _json_safe(value)
+                    results.append(safe)
+                    if payload_key and isinstance(safe, dict) and isinstance(safe.get(payload_key), dict):
+                        current[payload_key] = safe[payload_key]
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(_error_payload(exc))
+        return {"payload": _json_safe(current), "results": results, "errors": errors}
 
     def op_unload(self, params: Dict[str, Any]) -> Dict[str, Any]:
         plugin_key = str(params.get("plugin_key") or "")

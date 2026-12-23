@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use hermes_contracts::{Message, SessionId, ToolCall};
 use hermes_runtime::subagent::SubagentHost;
-use hermes_runtime::{AdapterError, ApprovalDecision, ToolDispatcher, ToolEffect, ToolPreparation};
+use hermes_runtime::{
+    AdapterError, ApprovalDecision, ToolDispatcher, ToolEffect, ToolPreparation, TurnHooks,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -393,6 +395,8 @@ pub struct Tools {
     desktop_backend: Arc<dyn DesktopBackend>,
     hosted_connectors: Arc<dyn HostedConnectors>,
     session_id: Option<String>,
+    /// Optional lifecycle hooks wired into the native turn loop (plugin host).
+    turn_hooks: Option<Arc<dyn TurnHooks>>,
 }
 
 /// What a trusted prompt shows for one external call, and its grant identity.
@@ -449,6 +453,7 @@ impl Tools {
             desktop_backend: Arc::new(NoDesktop),
             hosted_connectors: Arc::new(NoHostedConnectors),
             session_id: None,
+            turn_hooks: None,
         }
     }
 
@@ -801,6 +806,27 @@ impl Tools {
         self
     }
 
+    /// Attach read-only skills registered by the plugin host to the skills tools.
+    pub fn with_plugin_skills(
+        mut self,
+        skills: impl IntoIterator<Item = crate::skills_tool::PluginSkill>,
+    ) -> Self {
+        let skills: Vec<_> = skills.into_iter().collect();
+        if skills.is_empty() {
+            return self;
+        }
+        for tool in &mut self.tools {
+            match tool {
+                Tool::SkillsList(current) | Tool::SkillView(current) => {
+                    let updated = current.as_ref().clone().with_plugin_skills(skills.clone());
+                    *current = Arc::new(updated);
+                }
+                _ => {}
+            }
+        }
+        self
+    }
+
     /// Inject a computer-use backend (tests/hosts without the cua-driver transport).
     pub fn with_computer_use_backend(
         mut self,
@@ -812,6 +838,12 @@ impl Tools {
                 *current = Arc::new(ComputerUse::with_backend(&profile, Arc::clone(&backend)));
             }
         }
+        self
+    }
+
+    /// Attach lifecycle hooks (typically the plugin host) to the native turn loop.
+    pub fn with_turn_hooks(mut self, hooks: Arc<dyn TurnHooks>) -> Self {
+        self.turn_hooks = Some(hooks);
         self
     }
 
@@ -1226,6 +1258,10 @@ impl Tools {
 impl ToolDispatcher for Tools {
     fn rebuild_system_prompt(&self) -> Option<String> {
         self.rebuilt_system_prompt()
+    }
+
+    fn turn_hooks(&self) -> Option<&dyn TurnHooks> {
+        self.turn_hooks.as_deref()
     }
 
     fn set_cancel(&self, cancel: CancellationToken) {

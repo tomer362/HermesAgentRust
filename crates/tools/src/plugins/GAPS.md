@@ -2,8 +2,9 @@
 
 This module is a bounded Rust port of the plugin host/runtime parts of the pinned upstream
 (`hermes_cli/plugins.py`, `plugins_discovery.py`, `plugins_manifest.py`, `plugins_loader.py`,
-`plugins_dispatch.py`, `plugins_context.py`, `plugin_host.py`, `plugin_host_wire.py`,
-`plugin_host_child.py`, `plugin_capabilities.py`, and `plugin_events.py`).
+`plugins_dispatch.py`, `plugins_context.py`, `plugins_content.py`, `plugin_host.py`,
+`plugin_host_wire.py`, `plugin_host_child.py`, `plugin_capabilities.py`, and
+`plugin_events.py`).
 
 ## Ported in this slice
 
@@ -12,13 +13,21 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   skips and identity aliases as the existing `hermes plugins list` CLI discovery. Unknown fields
   warn and are tolerated; newer `manifest_version` warns; static `validate_plugin_dir` covers the
   CLI validation checks plus `manifest_version`, `python_runtime` and runtime license.
+- **Discovery seams for project and entry-point plugins**: opt-in project plugins
+  (`.hermes/plugins` with `HERMES_ENABLE_PROJECT_PLUGINS`, project > user override on key
+  collision) and Python entry-point metadata discovery from `*.dist-info` / `*.egg-info`
+  `entry_points.txt` in the `hermes_agent.plugins` group (plus companion
+  `hermes_agent.plugin_capabilities` declarations). Entry-point discovery is metadata-only and
+  never imports plugin code in the host process. Under `plugins.isolation: host` an entry point
+  (`module:attr`) loads in the external Python worker; `PluginHost::discovered_plugins()` exposes
+  discovered manifests for the in-process seam without spawning a worker.
 - **Selection and ordering**: `plugins.enabled` / `plugins.disabled` (disabled wins), manifest
   name/key/leaf aliases, advisory `requires_plugins` dependency order with missing-dependency
   warnings and cycle fallback to alphabetical order.
 - **Explicit enablement**: only `plugins.isolation: host` starts a worker. `in_process` (the
   default) and profiles with no enabled plugins never spawn a process; `PluginHost` reports empty
-  tools/hooks and preserves the empty-plugin behavior. `plugins.host.launcher` is applied as an
-  argv prefix.
+  tools/hooks and preserves the empty-plugin behavior while still recording discovered manifests.
+  `plugins.host.launcher` is applied as an argv prefix.
 - **External Python worker protocol**: newline-delimited JSON frames capped at 1 MiB,
   protocol-v1 `hello` handshake with start timeout, per-request timeouts, `cancel` notification
   plus `CancellationToken` cancellation, termination of stalled/timed-out workers, lazy restart
@@ -31,11 +40,41 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   `requires_env` / `optional_env` / `config_schema` secret `env` names resolved from the profile
   `.env` layers (ambient fallback only for those explicit names). Ambient credentials are not
   inherited wholesale.
-- **PluginContext bridge**: `register_tool`, `register_hook`, `on_unload`, `has_plugin`,
-  `plugin_id`, `manifest` in the embedded Python worker. Tools/hooks are collected by `load` and
-  callbacks stay in the worker; the host calls them by plugin/tool/hook name. Callback payload
-  filtering matches upstream signature adaptation (declared kwargs only, `**kwargs` gets all);
-  async callbacks/handlers are awaited with `asyncio.run`.
+- **PluginContext bridge**: `register_tool`, `register_hook`, `register_middleware`,
+  `register_command`, `register_skill`, `register_provider`, `register_system_prompt_section`,
+  `on_unload`, `has_plugin`, `plugin_id`, `manifest` in the embedded Python worker. Tools/hooks
+  and registrations are collected by `load` and callbacks stay in the worker; the host calls them
+  by plugin/tool/hook/command name. Callback payload filtering matches upstream signature
+  adaptation (declared kwargs only, `**kwargs` gets all); async callbacks/handlers are awaited
+  with `asyncio.run`.
+- **Bidirectional host requests / facades**: the worker protocol supports nested worker->host
+  requests while the host waits on a worker response. `ctx.dispatch_tool(tool_name, args)` calls
+  back into the host: the default host dispatcher routes to hosted plugin tools (with a recursion
+  limit and an optional per-plugin `plugins.entries.<key>.dispatch_tools` allowlist), and a
+  public `HostToolDispatch` seam can supply a native tool dispatcher. `ctx.get_config(key,
+  default)` is a read-only host facade over `plugins.entries.<key>.settings` (legacy `config`
+  fallback); malformed paths fail closed to the default.
+- **Other registration surfaces (host validated)**:
+  - `register_middleware(kind, callback)` accepts `tool_request`, `tool_execution`,
+    `llm_request`, `llm_execution`; `PluginHost::apply_middleware` chains request middleware across
+    loaded plugins (updating `args` / `request` as upstream) and isolates callback failures. The
+    native turn loop applies `tool_request` middleware before `pre_tool_call`.
+  - `register_command(name, handler, description, args_hint, argument_mode, busy_policy)`
+    normalizes and validates slash names, rejects duplicate names across plugins, and
+    `PluginHost::execute_command` runs the callback in the worker. The CLI interactive loop
+    dispatches plugin commands when no built-in slash command claims the name.
+  - `register_skill(name, path, description, frontmatter)` produces a read-only
+    `<plugin-name>:<name>` skill. The host canonicalizes the path, requires `SKILL.md`, requires
+    it to stay inside the plugin directory (symlink escapes are rejected) and bounds size; the
+    CLI attaches plugin skills to `skills_list`/`skill_view` and the skills index.
+  - `register_provider(name, base_url, key_env, aliases, api_mode, display_name, model)` (and the
+    `register_model_provider` alias) registers a data-only provider profile. Profiles are
+    validated (http(s) URL, safe name/key env/api mode, unique across owners) and never shadow
+    built-ins; the CLI registers them into the provider registry before route resolution and the
+    provider registry consults them after configured `custom_providers`.
+  - `register_system_prompt_section(id, content, position, max_chars)` validates ids, position,
+    and bounded content (32 sections / 8000 chars total); the CLI appends the rendered
+    length-framed sections to a new session prompt.
 - **Tool registration policy and dispatcher bridge**: provider-safe names, built-in name/alias
   reservation with `override=True` + `tools.override` capability grant (or legacy
   `allow_tool_override: true`), optional per-plugin allowlist, duplicate/cross-plugin collision
@@ -44,46 +83,76 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   `Tools` through `with_plugin_tools`, appears in definitions, participates in `prepare`,
   `approve_external` (fail-closed when approval-required) and `invoke`, and can replace a
   built-in slot only when the override was granted.
-- **Lifecycle hook dispatch**: `invoke_hook` / `invoke_hook_with_cancel` iterate plugins that
-  registered a hook in load order, isolate callback failures per plugin, treat `post_tool_call`
-  and other observer hooks fail-open, and fail closed (`{"action":"block",...}`) for
-  `pre_tool_call` on callback error, timeout or cancellation.
+- **Lifecycle hook dispatch and native turn-loop wiring**: `invoke_hook` /
+  `invoke_hook_with_cancel` iterate plugins that registered a hook in load order, isolate
+  callback failures per plugin, treat observer hooks fail-open, and fail closed
+  (`{"action":"block",...}`) for `pre_tool_call` on callback error, timeout or cancellation.
+  `PluginHost` implements `hermes_runtime::TurnHooks`; `Tools::with_turn_hooks` attaches it so the
+  native `run_turn` loop fires `on_session_start` (first turn), `pre_llm_call` (context injection
+  and block), `pre_tool_call` (modify/block/approve directives), `post_tool_call`,
+  `transform_tool_result`, `post_llm_call`, and `on_session_end`. `pre_tool_call` blocks become a
+  normal tool error result and `pre_llm_call` blocks end the turn with `TurnError::Blocked`.
+- **CLI package basics**: `hermes plugins install <local-path|file:// URL>` stages and copies a
+  local plugin directory safely (symlink rejection, file/size caps, atomic rename, `--force`
+  replacement, example-file copying, install metadata), `--enable`/`--no-enable`, and the
+  catalog removed-plugin blocklist (`--allow-removed` bypass). `hermes plugins update <name>`
+  re-stages a plugin installed from a recorded local source. `hermes plugins search [term]
+  [--json]`, `browse`, and `info` (via `show`) read local `plugin-catalog/*.yaml` entries
+  (validated name/repo/sha/tier/category/version/docs), and `plugins list` includes entry-point
+  metadata discovered from the environment. `hermes plugins remove` also drops install metadata
+  and refuses pip entry-point plugins.
 
 ## Port-specific policy extensions
 
 - `plugins.entries.<key>.allowed_tools` (list): when present, only listed plugin tools register;
   an empty or malformed list is default-deny. Upstream has no equivalent per-plugin tool
   allowlist (only `mcp_allowlist` for plugin-to-MCP calls).
+- `plugins.entries.<key>.dispatch_tools` (list): optional allowlist for `ctx.dispatch_tool`; when
+  present only listed tool names may be invoked, malformed values deny every dispatch.
 - `plugins.entries.<key>.trust: untrusted`: marks non-read-only plugin tools approval-required.
   Upstream plugins are full-trust unless the user/operator grants capabilities; this is a
   conservative port policy for the bounded host.
 - Tool metadata `effect`, `read_only`, `requires_approval`, `override` are accepted as additive
   keyword arguments by the worker's `register_tool` wrapper; upstream's existing `register_tool`
   arguments are accepted/ignored where they do not apply out of process.
+- Plugin provider registration is a data-only `ctx.register_provider(...)` shim rather than
+  upstream's Python `providers.register_provider(ProviderProfile)` object flow. Built-in provider
+  names/aliases are reserved and plugin profiles cannot shadow them.
+- Plugin skills are read-only and constrained to the plugin directory's `SKILL.md`; upstream
+  accepts any readable path and plugin skills are not editable with `skill_manage`.
 
 ## Gaps (not ported / intentionally bounded)
 
 - **In-process Python plugins**: no Python embedding in the Rust process. `plugins.isolation:
-  in_process` does not execute Python plugins; only `host` does. Bundled Python plugins and
-  their Rust equivalents are not loaded through this runtime.
-- **Entry-point plugins** (`importlib.metadata` group `hermes_agent.plugins`) and project
-  plugins (`HERMES_ENABLE_PROJECT_PLUGINS`); only user directory plugins under
-  `<profile>/plugins` are discovered.
-- **Full bidirectional host protocol**: nested `ctx.dispatch_tool`, host-owned LLM/state/event
-  facades, provider object proxies, class/ABC adaptation and `spawn_task` are not implemented.
-  The worker rejects their `ctx` attributes with a clear error (plugin load fails closed).
-- **Other PluginContext registration surfaces**: skills, slash commands, CLI commands,
-  middleware, system prompt sections, session env resolvers, redaction patterns, locales,
-  event bus `emit`/`subscribe`, auxiliary tasks, provider registrars (image/video/web/browser/
-  TTS/STT/memory/context engine/delegation/secret source/terminal env), dashboard APIs,
-  `call_mcp`, message injection, cards and approval transports.
-- **Hook integration into the native turn loop**: the host can dispatch any lifecycle hook and
-  the host/worker adapters are tested, but the CLI/API turn executor does not yet call
-  `pre_tool_call`/`post_tool_call`/LLM/session hooks. Only plugin tools are attached in the CLI
-  chat path.
-- **Python dependency installation/admission and package manager** (`pm/*`), install/update/
-  remove/catalog/doctor/validate-probe/pack commands, provenance pins, capability consent UI
-  and managed-scope pinning (`plugins.isolation`/`host.launcher` managed overlay).
+  in_process` records discovered manifests but does not execute Python plugins; only `host` does.
+  Bundled Python plugins and their Rust equivalents are not loaded through this runtime. Project
+  and entry-point discovery seams exist in the host; `hermes plugins list` includes entry-point
+  metadata but not project plugins.
+- **Full bidirectional host protocol**: provider object proxies, class/ABC adaptation, callable
+  references, `ctx.state`, `ctx.llm`, session RPC, `spawn_task`, `call_mcp`, message injection,
+  cards and approval transports are not implemented; the worker rejects their `ctx` attributes
+  with a clear error. `ctx.dispatch_tool` supports hosted plugin tools or an injected host
+  dispatcher; the CLI leaves native tool dispatch to that seam (not wired to the live `Tools`
+  instance yet), and `tool_execution`/`llm_execution` middleware plus `llm_request` middleware
+  application to provider request bodies are host APIs without a native provider call site.
+- **Other PluginContext registration surfaces**: system prompt callable session-info evaluation
+  (callables are evaluated at load with an empty mapping), session env resolvers, redaction
+  patterns, locales, event bus `emit`/`subscribe`, auxiliary tasks, object-taking provider
+  registrars (image/video/web/browser/TTS/STT/memory/context engine/delegation/secret source/
+  terminal env), dashboard APIs, CLI commands (`register_cli_command`), portable package
+  skills/MCP adaptation, `register_automation_blueprint`.
+- **Hook integration coverage**: the native `run_turn` loop fires the documented pre/post tool,
+  pre/post LLM-turn and session hooks through `TurnHooks`, and the CLI chat path loads the host
+  and attaches it to `Tools`. The gateway/RPC/desktop hosts do not yet load a plugin host into
+  their model routes, and hooks such as API-request, streaming, gateway-dispatch, approval,
+  kanban, cron and auxiliary-call hooks are not wired (host dispatch can be called directly).
+- **Python dependency installation/admission and package manager** (`pm/*`), security scan,
+  capability consent UI, provenance pins/adopt/trust-update-url, `plugins doctor`, pack
+  install, auto-update/check-updates remote feeds, and live remote catalog fetch are not ported.
+  `plugins install --ref/--yes-deps/remote Git or catalog names`, `plugins update` without a name
+  or for Git-sourced plugins, and `plugins check-updates` return explicit parity errors instead
+  of pretending to succeed. Local install does not execute a security scan beyond static
+  manifest parsing and the catalog removed-plugin blocklist.
 - **Manifest gates not enforced at runtime**: `requires_hermes` syntax is validated but not
   version-gated (the port's version axis differs); `python_dependencies` are surfaced only and
   never installed; `kind` special discovery (`model-provider`, `exclusive`, `platform`) is not
@@ -96,8 +165,8 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   (upstream disable/thread-bypass semantics) fall back to bounded defaults instead of becoming
   unbounded.
 - **CLI presentation**: existing `hermes plugins` list/show/enable/disable/config/capabilities/
-  validate/idle-tasks behavior is preserved unchanged; this module does not add `plugins doctor`,
-  install/update/search/browse, host status reporting or `Runs in:` lines to `plugins show`.
+  validate/idle-tasks behavior is preserved; host status reporting and `Runs in:` lines are not
+  added to `plugins show`.
 - **Tool result normalization**: model-facing results are bounded to 2M chars and errors are
   sanitized; upstream's argument validation/unknown-arg flags and per-tool `deadline_floor` /
   `max_result_size_chars` metadata are not bridged.

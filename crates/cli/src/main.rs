@@ -48,6 +48,7 @@ mod model_cmd;
 mod monitoring_cmd;
 mod pairing_cmd;
 mod peer_cmd;
+mod plugin_catalog;
 mod plugins_cmd;
 mod profile_alias;
 mod profile_cmd;
@@ -1503,6 +1504,55 @@ enum PluginsAction {
         #[arg(long, conflicts_with = "pause")]
         resume: Option<String>,
     },
+    /// Install a plugin from a local directory or file:// URL (remote Git/catalog installs are
+    /// not ported yet and report an explicit parity error).
+    Install {
+        /// Local plugin directory path / file:// URL, catalog name, or owner/repo.
+        identifier: String,
+        /// Reinstall over an existing plugin (replaces its tree).
+        #[arg(long, short = 'f')]
+        force: bool,
+        /// Exact commit pin (remote Git installs only; not ported yet).
+        #[arg(long = "ref", value_name = "COMMIT_SHA")]
+        reference: Option<String>,
+        /// DANGEROUS: bypass the catalog removed-plugin blocklist check.
+        #[arg(long)]
+        allow_removed: bool,
+        /// Skip dependency consent (installs disabled).
+        #[arg(long, conflicts_with = "yes_deps")]
+        no_deps: bool,
+        /// Answer Python dependency consent yourself (remote deps not ported yet).
+        #[arg(long, conflicts_with = "no_deps")]
+        yes_deps: bool,
+        /// Enable the plugin after install.
+        #[arg(long, conflicts_with = "no_enable")]
+        enable: bool,
+        /// Install disabled.
+        #[arg(long, conflicts_with = "enable")]
+        no_enable: bool,
+    },
+    /// Update an installed plugin from its recorded local source (remote updates report an
+    /// explicit parity error).
+    Update {
+        /// Plugin name to update (omit to check all; remote update-all not ported yet).
+        name: Option<String>,
+        /// Update all listed plugins without confirmation (remote flow; not ported yet).
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Apply even when a security scan returns a caution verdict.
+        #[arg(long, short = 'f')]
+        force: bool,
+    },
+    /// Search the local curated plugin catalog (the live remote catalog is not ported yet).
+    Search {
+        /// Query matched against names, descriptions and declared tools.
+        term: Option<String>,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List every entry in the local curated plugin catalog.
+    Browse,
 }
 
 #[derive(Subcommand)]
@@ -1983,18 +2033,65 @@ async fn run() -> Result<()> {
             tools = tools.with_mcp_tools(mcp.tools);
             // Only `plugins.isolation: host` starts the external Python worker; the default
             // in-process runtime remains Python-free and profiles with no enabled plugins
-            // spawn nothing. Hook dispatch is exposed by the host runtime but not yet wired
-            // into the native turn loop (see crates/tools/src/plugins/GAPS.md).
-            let _plugin_host = match hermes_tools::plugins::PluginHost::load_profile(&root).await {
+            // spawn nothing. The host is always attached to the native turn loop as the
+            // lifecycle-hook seam; without a host every hook call is a no-op.
+            let plugin_host = match hermes_tools::plugins::PluginHost::load_profile(&root).await {
                 Ok(host) => {
                     let host = Arc::new(host);
                     let plugin_tools = host.plugin_tools().await;
                     if !plugin_tools.is_empty() {
                         tools = tools.with_plugin_tools(plugin_tools);
                     }
+                    let plugin_skills: Vec<hermes_tools::skills_tool::PluginSkill> = host
+                        .skill_registrations()
+                        .await
+                        .into_iter()
+                        .map(|skill| hermes_tools::skills_tool::PluginSkill {
+                            qualified_name: skill.qualified_name,
+                            namespace: skill.namespace,
+                            name: skill.name,
+                            path: skill.path,
+                            description: skill.description,
+                            frontmatter: skill.frontmatter.as_object().cloned().unwrap_or_default(),
+                        })
+                        .collect();
+                    if !plugin_skills.is_empty() {
+                        tools = tools.with_plugin_skills(plugin_skills);
+                    }
+                    let mut providers_by_owner: std::collections::BTreeMap<
+                        String,
+                        Vec<hermes_providers::registry::PluginProviderProfile>,
+                    > = std::collections::BTreeMap::new();
+                    for provider in host.provider_registrations().await {
+                        providers_by_owner
+                            .entry(provider.plugin_key.clone())
+                            .or_default()
+                            .push(hermes_providers::registry::PluginProviderProfile {
+                                owner: provider.plugin_key,
+                                name: provider.name,
+                                base_url: provider.base_url,
+                                key_env: provider.key_env,
+                                aliases: provider.aliases,
+                                api_mode: provider.api_mode,
+                                display_name: provider.display_name,
+                                model: provider.model,
+                            });
+                    }
+                    for (owner, profiles) in providers_by_owner {
+                        if let Err(error) =
+                            hermes_providers::registry::register_plugin_profiles(&owner, profiles)
+                        {
+                            eprintln!("warning: plugin provider registration skipped: {error}");
+                        }
+                    }
+                    tools =
+                        tools.with_turn_hooks(host.clone() as Arc<dyn hermes_runtime::TurnHooks>);
                     Some(host)
                 }
-                Err(_) => None,
+                Err(error) => {
+                    eprintln!("warning: plugin host discovery failed: {error}");
+                    None
+                }
             };
             let is_resume = resume.is_some();
             let id = resume.unwrap_or_else(SessionId::new_interactive);
@@ -2125,7 +2222,17 @@ async fn run() -> Result<()> {
                     });
                 PromptIdentity::new(identity_model, identity_provider, "cli")
             };
-            let soul = profiles::read_soul(&root)?;
+            let mut soul = profiles::read_soul(&root)?;
+            if let Some(plugin_host) = &plugin_host
+                && let Some(sections) = plugin_host.system_prompt_sections_text().await
+            {
+                soul = Some(match soul {
+                    Some(existing) if !existing.trim().is_empty() => {
+                        format!("{existing}\n\n{sections}")
+                    }
+                    _ => sections,
+                });
+            }
             let static_system_prefix = tools.static_system_prefix(soul.as_deref());
             // A session keeps the system prompt it started with; a new one assembles it fresh.
             let system_prompt = session_prompt::resolve_with_identity(
@@ -2275,6 +2382,7 @@ async fn run() -> Result<()> {
                     provider: provider_name,
                     stream,
                     reviewer,
+                    plugin_host: plugin_host.clone(),
                 })
                 .await?;
             } else {
@@ -2291,6 +2399,9 @@ async fn run() -> Result<()> {
                     json,
                 )
                 .await?;
+            }
+            if let Some(host) = &plugin_host {
+                host.shutdown().await;
             }
         }
         Action::Compaction {
@@ -3370,6 +3481,38 @@ async fn run() -> Result<()> {
                     pause.as_deref(),
                     resume.as_deref(),
                 )?,
+                PluginsAction::Install {
+                    identifier,
+                    force,
+                    reference,
+                    allow_removed,
+                    no_deps,
+                    yes_deps,
+                    enable,
+                    no_enable,
+                } => plugins_cmd::install(
+                    &root,
+                    &identifier,
+                    force,
+                    reference.as_deref(),
+                    allow_removed,
+                    if enable {
+                        Some(true)
+                    } else if no_enable {
+                        Some(false)
+                    } else {
+                        None
+                    },
+                    no_deps,
+                    yes_deps,
+                )?,
+                PluginsAction::Update { name, yes, force } => {
+                    plugins_cmd::update(&root, name.as_deref(), yes, force)?
+                }
+                PluginsAction::Search { term, json } => {
+                    plugins_cmd::search(&root, term.as_deref().unwrap_or(""), json)?
+                }
+                PluginsAction::Browse => plugins_cmd::browse(&root)?,
             }
         }
         Action::Peer { action } => {
