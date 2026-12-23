@@ -326,12 +326,14 @@ pub fn parse_dotenv_map(stdout: &str) -> BTreeMap<String, String> {
 /// User-configured helper command as a **bulk** source.
 pub struct CommandSource {
     runner: Arc<dyn CommandRunner>,
+    native_posix_only: bool,
 }
 
 impl Default for CommandSource {
     fn default() -> Self {
         Self {
             runner: Arc::new(SystemCommandRunner),
+            native_posix_only: true,
         }
     }
 }
@@ -344,11 +346,14 @@ impl std::fmt::Debug for CommandSource {
 
 impl CommandSource {
     pub fn with_runner(runner: Arc<dyn CommandRunner>) -> Self {
-        Self { runner }
+        Self {
+            runner,
+            native_posix_only: false,
+        }
     }
 
     fn run_helper(&self, cfg: &Value, key: &str, ctx: &FetchContext) -> Result<String, String> {
-        if cfg!(windows) {
+        if cfg!(windows) && self.native_posix_only {
             return Err("the 'command' provider is POSIX-only (needs /bin/sh)".to_owned());
         }
         let command = cfg
@@ -429,7 +434,7 @@ impl SecretSource for CommandSource {
                 ErrorKind::NotConfigured,
             );
         }
-        if cfg!(windows) {
+        if cfg!(windows) && self.native_posix_only {
             return result.fail(
                 "the 'command' secret source is POSIX-only (needs /bin/sh); skipping on Windows",
                 ErrorKind::NotConfigured,
