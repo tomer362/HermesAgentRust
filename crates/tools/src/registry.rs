@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 
 use hermes_runtime::ToolEffect;
 
+use crate::browser::{self, Browser};
 use crate::clarify::{self, Clarify};
+use crate::computer_use::{self, ComputerUse};
 use crate::cronjob_manage;
 use crate::delegate_task;
 use crate::dispatcher::Tool;
@@ -56,6 +58,10 @@ impl Toolset {
     pub const SKILLS: Self = Self("skills");
     pub const CRONJOB: Self = Self("cronjob");
     pub const DELEGATION: Self = Self("delegation");
+    pub const BROWSER: Self = Self("browser");
+    pub const BROWSER_CDP: Self = Self("browser-cdp");
+    pub const BROWSER_USE: Self = Self("browser-use");
+    pub const COMPUTER_USE: Self = Self("computer_use");
     pub const KANBAN: Self = Self("kanban");
     pub const MESSAGING: Self = Self("messaging");
 
@@ -88,6 +94,10 @@ pub const TOOLSETS: &[Toolset] = &[
     Toolset::SKILLS,
     Toolset::CRONJOB,
     Toolset::DELEGATION,
+    Toolset::BROWSER,
+    Toolset::BROWSER_CDP,
+    Toolset::BROWSER_USE,
+    Toolset::COMPUTER_USE,
     Toolset::KANBAN,
     Toolset::MESSAGING,
 ];
@@ -151,6 +161,7 @@ pub struct BuildEnv {
     pub memory: Option<Arc<Mutex<MemoryStore>>>,
     skills: Option<Arc<SkillsTool>>,
     web: Option<Arc<Web>>,
+    browser: Option<Arc<Browser>>,
     pub(crate) lsp: Arc<LspService>,
     pub(crate) process_registry: Option<Arc<Registry>>,
     pub kanban: KanbanContext,
@@ -171,6 +182,7 @@ impl BuildEnv {
             memory,
             skills: None,
             web: None,
+            browser: None,
             lsp: LspService::for_profile(Some(profile)),
             process_registry: None,
             kanban: KanbanContext::from_env(profile),
@@ -191,6 +203,14 @@ impl BuildEnv {
     fn web(&mut self) -> Arc<Web> {
         let profile = &self.profile;
         Arc::clone(self.web.get_or_insert_with(|| Arc::new(Web::new(profile))))
+    }
+
+    fn browser(&mut self) -> Arc<Browser> {
+        let profile = &self.profile;
+        Arc::clone(
+            self.browser
+                .get_or_insert_with(|| Arc::new(Browser::new(profile))),
+        )
     }
 
     fn workspace(&self) -> Arc<Workspace> {
@@ -506,6 +526,41 @@ pub static ALL: &[ToolEntry] = &[
                 env.workspace().root_path().to_owned(),
             ))
         },
+    ),
+    entry(
+        browser::BROWSER_CDP_TOOL,
+        Some(Toolset::BROWSER_CDP),
+        EffectClass::External,
+        |env| browser::cdp_available(&env.profile),
+        |env| Tool::BrowserCdp(env.browser()),
+    ),
+    entry(
+        browser::BROWSER_DIALOG_TOOL,
+        Some(Toolset::BROWSER_CDP),
+        EffectClass::External,
+        |env| browser::cdp_available(&env.profile),
+        |env| Tool::BrowserDialog(env.browser()),
+    ),
+    entry(
+        browser::BROWSER_EXEC_TOOL,
+        Some(Toolset::BROWSER_USE),
+        EffectClass::External,
+        always,
+        |env| Tool::BrowserExec(env.browser()),
+    ),
+    entry(
+        browser::BROWSER_VAULT_TOOL,
+        Some(Toolset::BROWSER),
+        EffectClass::External,
+        |env| browser::vault_available(&env.profile),
+        |env| Tool::BrowserVault(env.browser()),
+    ),
+    entry(
+        computer_use::TOOL,
+        Some(Toolset::COMPUTER_USE),
+        EffectClass::External,
+        |env| ComputerUse::available(&env.profile),
+        |env| Tool::ComputerUse(Arc::new(ComputerUse::new(&env.profile))),
     ),
     entry(
         delegate_task::TOOL,

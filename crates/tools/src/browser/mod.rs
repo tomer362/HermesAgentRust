@@ -1,0 +1,1682 @@
+//! Bounded browser tool surface: `browser_cdp`, `browser_exec`, `browser_dialog` and
+//! `browser_vault` over a real loopback CDP WebSocket client (`cdp`).
+//!
+//! Upstream's full browser stack (packaged Chromium launcher, Lightpanda, cloud providers,
+//! Browser Use Python harness, real-profile copies, OAuth/vault keychains) is intentionally not
+//! ported. This slice drives an operator-configured CDP endpoint, with fail-closed URL/SSRF,
+//! origin, credential and dialog policy guards plus timeouts and cancellation.
+
+pub mod cdp;
+pub mod policy;
+pub mod vault;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use hermes_config::browser::BrowserSettings;
+use hermes_config::web::PrivateUrlPolicy;
+use serde_json::{Map, Value, json};
+use tokio_util::sync::CancellationToken;
+
+use crate::browser::cdp::{CdpClient, redact_cdp_result, redact_cdp_url};
+use crate::browser::policy::PolicyContext;
+use crate::browser::vault::handle_vault;
+use crate::redact::redact_sensitive_text;
+
+pub const BROWSER_CDP_TOOL: &str = "browser_cdp";
+pub const BROWSER_EXEC_TOOL: &str = "browser_exec";
+pub const BROWSER_DIALOG_TOOL: &str = "browser_dialog";
+pub const BROWSER_VAULT_TOOL: &str = "browser_vault";
+pub const CDP_DOCS_URL: &str = "https://chromedevtools.github.io/devtools-protocol/";
+
+const MAX_TIMEOUT_SECS: f64 = 300.0;
+const MAX_EXEC_OUTPUT: usize = 100_000;
+
+pub fn cdp_definition() -> Value {
+    json!({
+        "name": BROWSER_CDP_TOOL,
+        "description": concat!(
+            "Send a raw Chrome DevTools Protocol (CDP) command to a configured CDP endpoint ",
+            "(BROWSER_CDP_URL or browser.cdp_url). Escape hatch for tab, page, network and runtime ",
+            "operations the dedicated browser tools do not cover. Private/internal and cloud-metadata ",
+            "targets are blocked unless browser.allow_private_urls is enabled (metadata is always refused). ",
+            "Common patterns: Target.getTargets, Page.navigate with target_id, Runtime.evaluate, ",
+            "Page.captureScreenshot, Network.setBlockedURLs. Each stateless call attaches a fresh session."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "method": {"type": "string", "description": "CDP method name, e.g. 'Target.getTargets', 'Runtime.evaluate', 'Page.navigate'."},
+                "params": {"type": "object", "properties": {}, "additionalProperties": true, "description": "Method-specific parameters as a JSON object."},
+                "target_id": {"type": "string", "description": "Optional page/tab target id from Target.getTargets for page-level methods."},
+                "frame_id": {"type": "string", "description": "Optional OOPIF frame target id; routed as a target attachment in this bounded slice."},
+                "timeout": {"type": "number", "default": 30, "description": "Timeout in seconds (max 300).", "maximum": 300}
+            },
+            "required": ["method"]
+        }
+    })
+}
+
+pub fn exec_definition() -> Value {
+    json!({
+        "name": BROWSER_EXEC_TOOL,
+        "description": concat!(
+            "Drive the configured CDP browser with a bounded helper script (one helper call per line). ",
+            "Available helpers: new_tab(url), goto_url(url), wait_for_load(), page_info(), js(expr), ",
+            "fill_input(selector, text), click_at_xy(x, y), capture_screenshot(), cdp('Domain.method', key=value), ",
+            "and print(...) to return values. Example: new_tab(\"https://example.com\")\\nprint(page_info()). ",
+            "The browser session persists across calls; Python variables do not. URLs are screened by the ",
+            "browser SSRF/credential/website policy before any navigation."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "code": {"type": "string", "description": "Bounded helper script using the pre-imported helpers."},
+                "session": {"type": "string", "description": "Optional isolated browser session name (1-64 letters, digits, dashes, underscores)."},
+                "timeout_s": {"type": "integer", "default": 300, "description": "Max seconds to wait for the script to finish.", "maximum": 1800}
+            },
+            "required": ["code"]
+        }
+    })
+}
+
+pub fn dialog_definition() -> Value {
+    json!({
+        "name": BROWSER_DIALOG_TOOL,
+        "description": concat!(
+            "Accept or dismiss a native JS dialog (alert/confirm/prompt) captured by the CDP supervisor. ",
+            "Pass action='accept' or 'dismiss'; prompt_text supplies the response for prompt() dialogs. ",
+            "When several dialogs are queued, pass dialog_id from the candidate ids reported by the error."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["accept", "dismiss"], "description": "Accept/OK or dismiss/Cancel the dialog."},
+                "prompt_text": {"type": "string", "description": "Response string for a prompt() dialog. Ignored for other types.", "default": ""},
+                "dialog_id": {"type": "string", "description": "Specific queued dialog id when multiple dialogs are pending."}
+            },
+            "required": ["action"]
+        }
+    })
+}
+
+pub fn vault_definition() -> Value {
+    json!({
+        "name": BROWSER_VAULT_TOOL,
+        "description": concat!(
+            "Fill saved logins on the CURRENT browser page without exposing secrets to the conversation. ",
+            "Actions: list (handles and metadata; never passwords), fill (handle; refused unless the page ",
+            "origin exactly matches the item's bound origin), save_login / enter_code / unlock (report ",
+            "prompt/unsupported in this bounded slice). Never type, ask for or repeat a password yourself."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "fill", "save_login", "enter_code", "unlock"]},
+                "handle": {"type": "string", "description": "fill / enter_code: opaque handle from list."},
+                "backend": {"type": "string", "enum": ["onepassword", "bitwarden"], "description": "unlock only."},
+                "label": {"type": "string", "description": "save_login only: short site label."},
+                "target": {"type": "string", "enum": ["browser", "preview"], "description": "Page target (only browser is ported)."}
+            },
+            "required": ["action"]
+        }
+    })
+}
+
+/// Whether a configured CDP override exists without doing network I/O.
+pub fn configured_cdp_url(profile: &Path) -> Option<String> {
+    if let Some(value) = crate::media::profile_env(profile, "BROWSER_CDP_URL") {
+        return Some(value);
+    }
+    let source = crate::profile_config::read_config(profile).unwrap_or_default();
+    let settings = BrowserSettings::parse(&source).unwrap_or_default();
+    let value = settings.cdp_url.trim().to_owned();
+    (!value.is_empty()).then_some(value)
+}
+
+pub fn cdp_available(profile: &Path) -> bool {
+    configured_cdp_url(profile).is_some()
+}
+
+pub fn vault_available(profile: &Path) -> bool {
+    configured_cdp_url(profile).is_some() || vault::VaultStore::new(profile).store_path().exists()
+}
+
+#[derive(Clone)]
+struct Runtime {
+    profile: PathBuf,
+    settings: BrowserSettings,
+    policy: PolicyContext,
+}
+
+impl Runtime {
+    fn load(profile: &Path) -> Self {
+        let source = crate::profile_config::read_config(profile).unwrap_or_default();
+        let settings = BrowserSettings::parse(&source).unwrap_or_default();
+        let mut allow_private = settings.allow_private_urls;
+        let private = PrivateUrlPolicy::parse(&source);
+        allow_private |= private.allow_private;
+        if let Some(env) = crate::media::profile_env(profile, "HERMES_ALLOW_PRIVATE_URLS") {
+            let lower = env.to_ascii_lowercase();
+            if matches!(lower.as_str(), "1" | "true" | "yes" | "on") {
+                allow_private = true;
+            } else if matches!(lower.as_str(), "0" | "false" | "no" | "off") {
+                allow_private = false;
+            }
+        }
+        let website = crate::web::policy::Policy::load(profile);
+        Self {
+            profile: profile.to_owned(),
+            settings,
+            policy: PolicyContext {
+                allow_private,
+                website,
+            },
+        }
+    }
+
+    fn timeout(&self) -> Duration {
+        // Keep per-call defaults bounded; explicit tool timeouts clamp to 300s.
+        Duration::from_secs(self.settings.command_timeout.clamp(5, 300) as u64)
+    }
+
+    async fn endpoint(&self) -> Result<String, String> {
+        let raw = configured_cdp_url(&self.profile).unwrap_or_default();
+        if raw.trim().is_empty() {
+            return Err(
+                "No CDP endpoint is available. Run `/browser connect` to attach a running Chromium-family browser, or set `browser.cdp_url` / `BROWSER_CDP_URL`."
+                    .to_owned(),
+            );
+        }
+        resolve_endpoint(&raw).await
+    }
+}
+
+/// Normalize a configured CDP endpoint: full ws URLs pass through; HTTP discovery roots and bare
+/// `ws://host:port` roots resolve through `/json/version`.
+pub async fn resolve_endpoint(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("No CDP endpoint is configured".to_owned());
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("/devtools/browser/") {
+        if !cdp::is_supported_ws_url(raw) {
+            return Err(format!(
+                "CDP endpoint is not a supported ws:// URL: {}",
+                redact_cdp_url(raw)
+            ));
+        }
+        return Ok(raw.to_owned());
+    }
+    let (discovery_base, was_ws) = if lower.starts_with("ws://") {
+        let after = &raw["ws://".len()..];
+        if let Some((authority, path)) = after.split_once('/') {
+            if !path.is_empty() && !path.starts_with("/json/version") {
+                return Ok(raw.to_owned());
+            }
+            (format!("http://{authority}"), true)
+        } else {
+            (format!("http://{after}"), true)
+        }
+    } else if lower.starts_with("http://") || lower.starts_with("https://") {
+        (raw.trim_end_matches('/').to_owned(), false)
+    } else {
+        return Err(format!(
+            "CDP endpoint is not a WebSocket/HTTP URL: {}",
+            redact_cdp_url(raw)
+        ));
+    };
+    let version_url = if discovery_base.ends_with("/json/version") {
+        discovery_base
+    } else {
+        format!("{discovery_base}/json/version")
+    };
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|error| format!("Could not build CDP discovery client: {error}"))?;
+    let response = client.get(&version_url).send().await.map_err(|error| {
+        redact_cdp_url(&format!(
+            "Failed to resolve CDP endpoint {} via {}: {error}",
+            redact_cdp_url(raw),
+            redact_cdp_url(&version_url)
+        ))
+    })?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "CDP discovery at {} returned HTTP {}",
+            redact_cdp_url(&version_url),
+            response.status()
+        ));
+    }
+    let payload: Value = response
+        .json()
+        .await
+        .map_err(|error| format!("CDP discovery returned invalid JSON: {error}"))?;
+    if let Some(ws_url) = payload.get("webSocketDebuggerUrl").and_then(Value::as_str) {
+        if !cdp::is_supported_ws_url(ws_url) {
+            return Err(format!(
+                "CDP discovery returned an unsupported endpoint: {}",
+                redact_cdp_url(ws_url)
+            ));
+        }
+        return Ok(ws_url.to_owned());
+    }
+    if was_ws {
+        Ok(raw.to_owned())
+    } else {
+        Err(format!(
+            "CDP discovery at {} did not return webSocketDebuggerUrl",
+            redact_cdp_url(&version_url)
+        ))
+    }
+}
+
+fn clamp_timeout(value: Option<&Value>, default: f64) -> Duration {
+    let parsed = value
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite())
+        .unwrap_or(default);
+    Duration::from_secs_f64(parsed.clamp(1.0, MAX_TIMEOUT_SECS))
+}
+
+fn bounded_redact(text: &str) -> String {
+    let redacted = redact_sensitive_text(text, true);
+    if redacted.chars().count() <= 4096 {
+        redacted
+    } else {
+        let head: String = redacted.chars().take(4096).collect();
+        format!("{head}… [truncated]")
+    }
+}
+
+fn error_json(message: &str, extra: Value) -> String {
+    let mut value = json!({"success": false, "error": bounded_redact(message)});
+    if let Value::Object(extra) = extra {
+        for (key, item) in extra {
+            value[key] = item;
+        }
+    }
+    value.to_string()
+}
+
+#[derive(Clone, Debug)]
+struct PendingDialog {
+    id: String,
+    kind: String,
+    message: String,
+    session_id: Option<String>,
+    opened_at: Instant,
+}
+
+struct Supervisor {
+    endpoint: String,
+    client: Arc<CdpClient>,
+    pending: Arc<Mutex<Vec<PendingDialog>>>,
+}
+
+pub struct Browser {
+    profile: PathBuf,
+    supervisors: Mutex<HashMap<String, Arc<Supervisor>>>,
+    session_targets: Mutex<HashMap<String, String>>,
+    screenshot_sequence: AtomicU64,
+}
+
+impl Browser {
+    pub fn new(profile: &Path) -> Self {
+        Self {
+            profile: profile.to_owned(),
+            supervisors: Mutex::new(HashMap::new()),
+            session_targets: Mutex::new(HashMap::new()),
+            screenshot_sequence: AtomicU64::new(1),
+        }
+    }
+
+    pub fn profile(&self) -> &Path {
+        &self.profile
+    }
+
+    fn runtime(&self) -> Runtime {
+        Runtime::load(&self.profile)
+    }
+
+    pub async fn browser_cdp(
+        &self,
+        arguments: &Value,
+        cancel: Option<&CancellationToken>,
+    ) -> String {
+        let runtime = self.runtime();
+        let method = arguments
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if method.is_empty() {
+            return error_json(
+                "'method' is required (e.g. 'Target.getTargets')",
+                json!({"cdp_docs": CDP_DOCS_URL}),
+            );
+        }
+        let params = match arguments.get("params") {
+            None | Some(Value::Null) => json!({}),
+            Some(Value::Object(map)) => Value::Object(map.clone()),
+            Some(_) => {
+                return error_json("'params' must be an object/dict", json!({"method": method}));
+            }
+        };
+        if arguments.get("target_id").is_some() && arguments.get("frame_id").is_some() {
+            return error_json(
+                "target_id and frame_id are mutually exclusive",
+                json!({"method": method}),
+            );
+        }
+        let target_id = arguments
+            .get("target_id")
+            .or_else(|| arguments.get("frame_id"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty());
+        let endpoint = match runtime.endpoint().await {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                return error_json(&error, json!({"method": method, "cdp_docs": CDP_DOCS_URL}));
+            }
+        };
+        if let Some(blocked) = policy::cdp_guard(method, &params, &runtime.policy, target_id).await
+        {
+            return error_json(
+                &blocked,
+                json!({"method": method, "cdp_docs": CDP_DOCS_URL}),
+            );
+        }
+        let timeout = clamp_timeout(arguments.get("timeout"), 30.0);
+        let client = match CdpClient::connect(&endpoint, timeout).await {
+            Ok(client) => client,
+            Err(error) => {
+                return error_json(
+                    &format!(
+                        "Could not connect to CDP endpoint {}: {}",
+                        redact_cdp_url(&endpoint),
+                        redact_cdp_url(&error)
+                    ),
+                    json!({"method": method}),
+                );
+            }
+        };
+        // A navigating call can open a native dialog before the stateless call returns; make sure
+        // a supervisor is attached best-effort so `browser_dialog` can answer it.
+        if matches!(method, "Page.navigate" | "Page.reload") {
+            let _ = self
+                .ensure_supervisor(
+                    "default",
+                    &endpoint,
+                    &runtime,
+                    timeout.min(Duration::from_secs(3)),
+                )
+                .await;
+        }
+        match client
+            .call(method, params, target_id, timeout, cancel)
+            .await
+        {
+            Ok(result) => {
+                let mut payload = json!({
+                    "success": true,
+                    "method": method,
+                    "result": redact_cdp_result(method, &result),
+                });
+                if let Some(target_id) = target_id {
+                    payload["target_id"] = json!(target_id);
+                }
+                payload.to_string()
+            }
+            Err(error) => error_json(&redact_cdp_url(&error), json!({"method": method})),
+        }
+    }
+
+    pub async fn browser_exec(
+        &self,
+        arguments: &Value,
+        cancel: Option<&CancellationToken>,
+    ) -> String {
+        let runtime = self.runtime();
+        let code = arguments.get("code").and_then(Value::as_str).unwrap_or("");
+        if code.trim().is_empty() {
+            return error_json(
+                "No code provided. Pass a bounded helper script, e.g. new_tab(\"https://example.com\") then print(page_info()).",
+                json!({}),
+            );
+        }
+        let session = arguments
+            .get("session")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if !session.is_empty()
+            && (session.len() > 64
+                || !session
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+                || !session
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+        {
+            return error_json(
+                &format!(
+                    "Invalid session name {session:?}: use 1-64 letters, digits, dashes, or underscores."
+                ),
+                json!({}),
+            );
+        }
+        if let Some(blocked) = policy::check_text_literals(code, &runtime.policy, true).await {
+            return error_json(&blocked, json!({}));
+        }
+        let endpoint = match runtime.endpoint().await {
+            Ok(endpoint) => endpoint,
+            Err(error) => return error_json(&error, json!({})),
+        };
+        let timeout = clamp_timeout(
+            arguments
+                .get("timeout_s")
+                .and_then(|value| value.as_f64().map(|v| json!(v)))
+                .as_ref(),
+            300.0,
+        )
+        .min(Duration::from_secs(300));
+        let client = match CdpClient::connect(&endpoint, timeout.min(Duration::from_secs(30))).await
+        {
+            Ok(client) => client,
+            Err(error) => {
+                return error_json(
+                    &format!(
+                        "Could not connect to CDP endpoint {}: {}",
+                        redact_cdp_url(&endpoint),
+                        redact_cdp_url(&error)
+                    ),
+                    json!({}),
+                );
+            }
+        };
+        let mut output = Vec::new();
+        let mut last_value = Value::Null;
+        let mut target: Option<String> = None;
+        for raw_line in code.lines() {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return error_json(
+                    "browser_exec cancelled",
+                    json!({"output": output.join("\n")}),
+                );
+            }
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (print_line, statement) = if let Some(inner) = line
+                .strip_prefix("print(")
+                .and_then(|rest| rest.strip_suffix(')'))
+            {
+                (true, inner.trim())
+            } else {
+                (false, line)
+            };
+            match self
+                .exec_statement(
+                    &runtime,
+                    &client,
+                    &session,
+                    &mut target,
+                    statement,
+                    &timeout,
+                    cancel,
+                )
+                .await
+            {
+                Ok(value) => {
+                    last_value = value.clone();
+                    if print_line {
+                        match value {
+                            Value::String(text) => output.push(text),
+                            other => output.push(other.to_string()),
+                        }
+                    }
+                }
+                Err(error) => {
+                    return error_json(
+                        &error,
+                        json!({
+                            "line": line,
+                            "output": output.join("\n"),
+                        }),
+                    );
+                }
+            }
+        }
+        let mut payload = json!({
+            "success": true,
+            "exit_code": 0,
+            "output": truncated(output.join("\n")),
+        });
+        if !last_value.is_null() {
+            payload["result"] = last_value;
+        }
+        if !session.is_empty() {
+            payload["session"] = json!(session);
+        }
+        if let Some(workspace) = self.workspace_dir(&session) {
+            payload["workspace"] = json!(workspace.display().to_string());
+        }
+        payload.to_string()
+    }
+
+    fn workspace_dir(&self, session: &str) -> Option<PathBuf> {
+        let safe: String = session
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let path = self
+            .profile
+            .join("cache")
+            .join("browser-use")
+            .join("workspace")
+            .join(if safe.is_empty() { "default" } else { &safe });
+        std::fs::create_dir_all(&path).ok()?;
+        Some(path)
+    }
+
+    async fn current_target(
+        &self,
+        client: &CdpClient,
+        session: &str,
+        timeout: &Duration,
+    ) -> Result<String, String> {
+        if let Some(target) = self
+            .session_targets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session)
+            .cloned()
+        {
+            return Ok(target);
+        }
+        let targets = client
+            .request("Target.getTargets", json!({}), None, *timeout, None)
+            .await?;
+        let target = targets
+            .get("targetInfos")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|target| target.get("type").and_then(Value::as_str) == Some("page"))
+            .and_then(|target| target.get("targetId").and_then(Value::as_str))
+            .ok_or_else(|| "No browser page is open; call new_tab(url) first.".to_owned())?
+            .to_owned();
+        self.session_targets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session.to_owned(), target.clone());
+        Ok(target)
+    }
+
+    async fn eval(
+        &self,
+        client: &CdpClient,
+        target: &str,
+        expression: &str,
+        timeout: &Duration,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Value, String> {
+        let result = client
+            .call(
+                "Runtime.evaluate",
+                json!({"expression": expression, "returnByValue": true, "awaitPromise": false}),
+                Some(target),
+                *timeout,
+                cancel,
+            )
+            .await?;
+        if let Some(exception) = result
+            .pointer("/exceptionDetails/text")
+            .and_then(Value::as_str)
+        {
+            return Err(bounded_redact(&format!("JavaScript error: {exception}")));
+        }
+        let inner = result.get("result").cloned().unwrap_or(Value::Null);
+        if let Some(value) = inner.get("value") {
+            return Ok(value.clone());
+        }
+        Ok(inner.get("description").cloned().unwrap_or(Value::Null))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn exec_statement(
+        &self,
+        runtime: &Runtime,
+        client: &CdpClient,
+        session: &str,
+        target: &mut Option<String>,
+        statement: &str,
+        timeout: &Duration,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Value, String> {
+        let (name, raw_args) = parse_call(statement).ok_or_else(|| {
+            format!("Unsupported helper statement: {statement}. Use a documented helper call.")
+        })?;
+        let args = parse_args(raw_args)?;
+        match name.as_str() {
+            "new_tab" => {
+                let url = string_arg(&args, 0, "new_tab requires a URL string")?;
+                policy::check_url_allowed(&url, &runtime.policy).await?;
+                let result = client
+                    .request(
+                        "Target.createTarget",
+                        json!({"url": url}),
+                        None,
+                        *timeout,
+                        cancel,
+                    )
+                    .await?;
+                let target_id = result
+                    .get("targetId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Target.createTarget did not return a targetId".to_owned())?
+                    .to_owned();
+                self.session_targets
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(session.to_owned(), target_id.clone());
+                *target = Some(target_id.clone());
+                Ok(json!({"target_id": target_id}))
+            }
+            "goto_url" => {
+                let url = string_arg(&args, 0, "goto_url requires a URL string")?;
+                policy::check_url_allowed(&url, &runtime.policy).await?;
+                let target_id = match target.clone() {
+                    Some(id) => id,
+                    None => self.current_target(client, session, timeout).await?,
+                };
+                *target = Some(target_id.clone());
+                let result = client
+                    .call(
+                        "Page.navigate",
+                        json!({"url": url}),
+                        Some(&target_id),
+                        *timeout,
+                        cancel,
+                    )
+                    .await?;
+                Ok(redact_cdp_result("Page.navigate", &result))
+            }
+            "wait_for_load" => {
+                let target_id = self.current_target(client, session, timeout).await?;
+                self.eval(client, &target_id, "document.readyState", timeout, cancel)
+                    .await
+            }
+            "page_info" => {
+                let target_id = self.current_target(client, session, timeout).await?;
+                self.eval(
+                    client,
+                    &target_id,
+                    "JSON.stringify({url: location.href, title: document.title, readyState: document.readyState})",
+                    timeout,
+                    cancel,
+                )
+                .await
+                .and_then(|value| {
+                    if let Some(text) = value.as_str() {
+                        serde_json::from_str::<Value>(text).map_err(|_| "page_info returned invalid JSON".to_owned())
+                    } else {
+                        Ok(value)
+                    }
+                })
+            }
+            "js" => {
+                let expression = string_arg(&args, 0, "js requires an expression string")?;
+                if let Some(blocked) =
+                    policy::check_text_literals(&expression, &runtime.policy, false).await
+                {
+                    return Err(blocked);
+                }
+                let target_id = self.current_target(client, session, timeout).await?;
+                self.eval(client, &target_id, &expression, timeout, cancel)
+                    .await
+                    .map(|value| redact_cdp_result("Runtime.evaluate", &value))
+            }
+            "fill_input" => {
+                let selector = string_arg(&args, 0, "fill_input requires a CSS selector and text")?;
+                let text = string_arg(&args, 1, "fill_input requires a CSS selector and text")?;
+                let target_id = self.current_target(client, session, timeout).await?;
+                let expression = format!(
+                    "(() => {{ const el = document.querySelector({selector}); if (!el) return false; \
+                     const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; \
+                     Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, {text}); \
+                     el.dispatchEvent(new Event('input', {{bubbles: true}})); \
+                     el.dispatchEvent(new Event('change', {{bubbles: true}})); return true; }})()",
+                    selector =
+                        serde_json::to_string(&selector).unwrap_or_else(|_| "\"\"".to_owned()),
+                    text = serde_json::to_string(&text).unwrap_or_else(|_| "\"\"".to_owned()),
+                );
+                self.eval(client, &target_id, &expression, timeout, cancel)
+                    .await
+            }
+            "click_at_xy" => {
+                let x = number_arg(&args, 0, "click_at_xy requires numeric x and y")?;
+                let y = number_arg(&args, 1, "click_at_xy requires numeric x and y")?;
+                let target_id = self.current_target(client, session, timeout).await?;
+                client
+                    .call(
+                        "Input.dispatchMouseEvent",
+                        json!({"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1}),
+                        Some(&target_id),
+                        *timeout,
+                        cancel,
+                    )
+                    .await?;
+                client
+                    .call(
+                        "Input.dispatchMouseEvent",
+                        json!({"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1}),
+                        Some(&target_id),
+                        *timeout,
+                        cancel,
+                    )
+                    .await?;
+                Ok(json!({"clicked": [x, y]}))
+            }
+            "capture_screenshot" => {
+                let target_id = self.current_target(client, session, timeout).await?;
+                let result = client
+                    .call(
+                        "Page.captureScreenshot",
+                        json!({"format": "png"}),
+                        Some(&target_id),
+                        *timeout,
+                        cancel,
+                    )
+                    .await?;
+                let data = result
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Page.captureScreenshot returned no data".to_owned())?;
+                let bytes = BASE64
+                    .decode(data)
+                    .map_err(|_| "Page.captureScreenshot returned invalid base64".to_owned())?;
+                let workspace = self
+                    .workspace_dir(session)
+                    .ok_or_else(|| "Could not create browser workspace directory".to_owned())?;
+                let sequence = self.screenshot_sequence.fetch_add(1, Ordering::Relaxed);
+                let path = workspace.join(format!("screenshot-{sequence}.png"));
+                std::fs::write(&path, &bytes).map_err(|error| error.to_string())?;
+                Ok(json!({"screenshot_path": path.display().to_string(), "bytes": bytes.len()}))
+            }
+            "cdp" => {
+                let method = string_arg(&args, 0, "cdp requires a CDP method string")?;
+                let mut params = Map::new();
+                for arg in args.iter().skip(1) {
+                    let Arg::Keyword(key, value) = arg else {
+                        return Err(
+                            "cdp helper accepts key=value keyword arguments only".to_owned()
+                        );
+                    };
+                    params.insert(key.clone(), value.clone());
+                }
+                let params = Value::Object(params);
+                let target_id = target.clone();
+                if let Some(blocked) =
+                    policy::cdp_guard(&method, &params, &runtime.policy, target_id.as_deref()).await
+                {
+                    return Err(blocked);
+                }
+                let result = client
+                    .call(&method, params, target_id.as_deref(), *timeout, cancel)
+                    .await?;
+                Ok(redact_cdp_result(&method, &result))
+            }
+            other => Err(format!(
+                "Unknown browser helper {other:?}. Available: new_tab, goto_url, wait_for_load, page_info, js, fill_input, click_at_xy, capture_screenshot, cdp."
+            )),
+        }
+    }
+
+    async fn ensure_supervisor(
+        &self,
+        task_id: &str,
+        endpoint: &str,
+        runtime: &Runtime,
+        timeout: Duration,
+    ) -> Result<Arc<Supervisor>, String> {
+        if let Some(existing) = self
+            .supervisors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(task_id)
+            .cloned()
+            && existing.endpoint == endpoint
+        {
+            return Ok(existing);
+        }
+        let client = Arc::new(CdpClient::connect(endpoint, timeout).await?);
+        let mut events = client.subscribe();
+        let pending = Arc::new(Mutex::new(Vec::new()));
+        let sequence = Arc::new(AtomicU64::new(1));
+        let supervisor = Arc::new(Supervisor {
+            endpoint: endpoint.to_owned(),
+            client: Arc::clone(&client),
+            pending: Arc::clone(&pending),
+        });
+        // Attach to the first page target (if any) and enable Page events.
+        let mut page_session: Option<String> = None;
+        if let Ok(targets) = client
+            .request("Target.getTargets", json!({}), None, timeout, None)
+            .await
+            && let Some(target_id) = targets
+                .get("targetInfos")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .find(|target| target.get("type").and_then(Value::as_str) == Some("page"))
+                .and_then(|target| target.get("targetId").and_then(Value::as_str))
+            && let Ok(attached) = client
+                .request(
+                    "Target.attachToTarget",
+                    json!({"targetId": target_id, "flatten": true}),
+                    None,
+                    timeout,
+                    None,
+                )
+                .await
+        {
+            page_session = attached
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+        if let Some(session_id) = page_session.clone() {
+            let _ = client
+                .request("Page.enable", json!({}), Some(&session_id), timeout, None)
+                .await;
+        }
+        let dialog_policy = runtime.settings.dialog_policy.clone();
+        let dialog_timeout = Duration::from_secs_f64(runtime.settings.dialog_timeout_s.max(1.0));
+        let event_client = Arc::clone(&client);
+        let event_pending = Arc::clone(&pending);
+        let event_sequence = Arc::clone(&sequence);
+        let event_session = page_session;
+        tokio::spawn(async move {
+            let respond =
+                |accept: bool, prompt_text: Option<String>, session_id: Option<String>| {
+                    let event_client = Arc::clone(&event_client);
+                    async move {
+                        let mut params = json!({"accept": accept});
+                        if let Some(text) = prompt_text {
+                            params["promptText"] = json!(text);
+                        }
+                        let _ = event_client
+                            .request(
+                                "Page.handleJavaScriptDialog",
+                                params,
+                                session_id.as_deref(),
+                                Duration::from_secs(5),
+                                None,
+                            )
+                            .await;
+                    }
+                };
+            let mut ticker = tokio::time::interval(Duration::from_millis(250));
+            loop {
+                tokio::select! {
+                    event = events.recv() => {
+                        let Ok(message) = event else { break; };
+                        if message.get("method").and_then(Value::as_str) != Some("Page.javascriptDialogOpening") {
+                            continue;
+                        }
+                        let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
+                        let kind = params.get("type").and_then(Value::as_str).unwrap_or("alert").to_owned();
+                        let text = crate::redact::redact_sensitive_text(
+                            params.get("message").and_then(Value::as_str).unwrap_or(""),
+                            true,
+                        );
+                        let default_prompt = params
+                            .get("defaultPrompt")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let _ = &default_prompt;
+                        let session_id = message
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .or_else(|| event_session.clone());
+                        match dialog_policy.as_str() {
+                            "auto_accept" => {
+                                respond(true, (kind == "prompt").then(|| default_prompt.clone()), session_id).await;
+                            }
+                            "auto_dismiss" => {
+                                respond(false, None, session_id).await;
+                            }
+                            _ => {
+                                let id = format!("d-{}", event_sequence.fetch_add(1, Ordering::Relaxed));
+                                event_pending.lock().unwrap_or_else(|p| p.into_inner()).push(PendingDialog {
+                                    id,
+                                    kind,
+                                    message: text,
+                                    session_id,
+                                    opened_at: Instant::now(),
+                                });
+                            }
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let expired: Vec<PendingDialog> = {
+                            let mut queue = event_pending.lock().unwrap_or_else(|p| p.into_inner());
+                            let now = Instant::now();
+                            let mut keep = Vec::new();
+                            let mut expired = Vec::new();
+                            for dialog in queue.drain(..) {
+                                if now.duration_since(dialog.opened_at) >= dialog_timeout {
+                                    expired.push(dialog);
+                                } else {
+                                    keep.push(dialog);
+                                }
+                            }
+                            *queue = keep;
+                            expired
+                        };
+                        for dialog in expired {
+                            respond(false, None, dialog.session_id).await;
+                        }
+                    }
+                }
+            }
+        });
+        self.supervisors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(task_id.to_owned(), Arc::clone(&supervisor));
+        Ok(supervisor)
+    }
+
+    pub async fn browser_dialog(&self, arguments: &Value) -> String {
+        let runtime = self.runtime();
+        let action = arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !matches!(action.as_str(), "accept" | "dismiss") {
+            return error_json("action must be 'accept' or 'dismiss'", json!({}));
+        }
+        let endpoint = match runtime.endpoint().await {
+            Ok(endpoint) => endpoint,
+            Err(error) => return error_json(&error, json!({})),
+        };
+        let supervisor = match self
+            .ensure_supervisor("default", &endpoint, &runtime, Duration::from_secs(5))
+            .await
+        {
+            Ok(supervisor) => supervisor,
+            Err(error) => {
+                return error_json(
+                    &format!(
+                        "CDP supervisor is not available: {}",
+                        redact_cdp_url(&error)
+                    ),
+                    json!({}),
+                );
+            }
+        };
+        // Give a freshly attached supervisor a brief moment to receive any already-emitted event.
+        if supervisor
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        let wanted = arguments
+            .get("dialog_id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty());
+        let selected = {
+            let queue = supervisor.pending.lock().unwrap_or_else(|p| p.into_inner());
+            if queue.is_empty() {
+                None
+            } else if let Some(id) = wanted {
+                queue.iter().find(|dialog| dialog.id == id).cloned()
+            } else if queue.len() == 1 {
+                queue.first().cloned()
+            } else {
+                let ids: Vec<String> = queue.iter().map(|dialog| dialog.id.clone()).collect();
+                drop(queue);
+                return json!({
+                    "success": false,
+                    "error": format!("Multiple dialogs are pending ({}); pass dialog_id to choose one.", ids.join(", ")),
+                    "dialog_ids": ids,
+                })
+                .to_string();
+            }
+        };
+        let Some(dialog) = selected else {
+            return error_json(
+                "No pending JS dialog. If the page is blocked, call browser_cdp with Page.handleJavaScriptDialog directly.",
+                json!({}),
+            );
+        };
+        let accept = action == "accept";
+        let mut params = json!({"accept": accept});
+        if dialog.kind == "prompt"
+            && let Some(text) = arguments.get("prompt_text").and_then(Value::as_str)
+        {
+            params["promptText"] = json!(text);
+        }
+        let response = supervisor
+            .client
+            .request(
+                "Page.handleJavaScriptDialog",
+                params,
+                dialog.session_id.as_deref(),
+                Duration::from_secs(5),
+                None,
+            )
+            .await;
+        supervisor
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|candidate| candidate.id != dialog.id);
+        match response {
+            Ok(_) => json!({
+                "success": true,
+                "action": action,
+                "dialog": {
+                    "id": dialog.id,
+                    "type": dialog.kind,
+                    "message": dialog.message,
+                }
+            })
+            .to_string(),
+            Err(error) => error_json(&redact_cdp_url(&error), json!({})),
+        }
+    }
+
+    pub async fn browser_vault(&self, arguments: &Value) -> String {
+        let runtime = self.runtime();
+        let target = arguments
+            .get("target")
+            .and_then(Value::as_str)
+            .unwrap_or("browser");
+        if target == "preview" {
+            return error_json(
+                "target='preview' is not ported in this bounded slice; use target='browser'.",
+                json!({}),
+            );
+        }
+        if target != "browser" {
+            return error_json("target must be 'browser' or 'preview'", json!({}));
+        }
+        let action = arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if action == "list" {
+            return handle_vault(&runtime.profile, arguments, None, runtime.timeout()).await;
+        }
+        let endpoint = match runtime.endpoint().await {
+            Ok(endpoint) => Some(endpoint),
+            Err(error) => {
+                if action == "fill" {
+                    return json!({
+                        "success": false,
+                        "error_type": "supervisor_required",
+                        "error": format!("Vault fill requires a reachable CDP endpoint: {error}")
+                    })
+                    .to_string();
+                }
+                None
+            }
+        };
+        handle_vault(
+            &runtime.profile,
+            arguments,
+            endpoint.as_deref(),
+            runtime.timeout(),
+        )
+        .await
+    }
+}
+
+fn truncated(text: String) -> String {
+    let redacted = redact_sensitive_text(&text, true);
+    if redacted.chars().count() <= MAX_EXEC_OUTPUT {
+        redacted
+    } else {
+        let head: String = redacted.chars().take(MAX_EXEC_OUTPUT).collect();
+        format!("{head}\n… (output truncated)")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Arg {
+    Value(Value),
+    Keyword(String, Value),
+}
+
+fn parse_args(raw: &str) -> Result<Vec<Arg>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    let mut depth = 0i32;
+    for character in raw.chars() {
+        if escape {
+            current.push(character);
+            escape = false;
+            continue;
+        }
+        if quote.is_some() && character == '\\' {
+            current.push(character);
+            escape = true;
+            continue;
+        }
+        if let Some(active) = quote {
+            current.push(character);
+            if character == active {
+                quote = None;
+            }
+            continue;
+        }
+        match character {
+            '\'' | '"' | '`' => {
+                quote = Some(if character == '`' { '"' } else { character });
+                current.push(character);
+            }
+            '(' | '[' | '{' => {
+                depth += 1;
+                current.push(character);
+            }
+            ')' | ']' | '}' => {
+                depth -= 1;
+                current.push(character);
+            }
+            ',' if depth == 0 => {
+                parts.push(std::mem::take(&mut current));
+            }
+            _ => current.push(character),
+        }
+    }
+    if !current.trim().is_empty() {
+        parts.push(current);
+    }
+    parts
+        .into_iter()
+        .map(|part| {
+            let part = part.trim();
+            if let Some((key, value)) = part.split_once('=')
+                && !key.trim().is_empty()
+                && key
+                    .trim()
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return Ok(Arg::Keyword(
+                    key.trim().to_owned(),
+                    parse_value(value.trim())?,
+                ));
+            }
+            Ok(Arg::Value(parse_value(part)?))
+        })
+        .collect()
+}
+
+fn parse_value(raw: &str) -> Result<Value, String> {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
+            || (trimmed.starts_with('`') && trimmed.ends_with('`')))
+    {
+        let quote = trimmed.chars().next().unwrap_or('"');
+        let inner = &trimmed[1..trimmed.len() - 1];
+        if quote == '"' {
+            return serde_json::from_str::<String>(trimmed)
+                .map(Value::String)
+                .map_err(|_| "Invalid double-quoted string argument".to_owned());
+        }
+        let mut out = String::new();
+        let mut chars = inner.chars();
+        while let Some(character) = chars.next() {
+            if character == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('r') => out.push('\r'),
+                    Some(other) => out.push(other),
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(character);
+            }
+        }
+        return Ok(Value::String(out));
+    }
+    match trimmed {
+        "true" | "True" => return Ok(Value::Bool(true)),
+        "false" | "False" => return Ok(Value::Bool(false)),
+        "None" | "null" | "nil" => return Ok(Value::Null),
+        _ => {}
+    }
+    if let Ok(number) = trimmed.parse::<i64>() {
+        return Ok(json!(number));
+    }
+    if let Ok(number) = trimmed.parse::<f64>() {
+        return Ok(json!(number));
+    }
+    if trimmed.starts_with('[') || trimmed.starts_with('{') {
+        let normalized = trimmed.replace('\'', "\"");
+        if let Ok(value) = serde_json::from_str::<Value>(&normalized) {
+            return Ok(value);
+        }
+    }
+    Err(format!("Unsupported argument literal: {trimmed}"))
+}
+
+fn parse_call(statement: &str) -> Option<(String, &str)> {
+    let open = statement.find('(')?;
+    let name = statement[..open].trim();
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let rest = statement[open + 1..].trim_end();
+    let inner = rest.strip_suffix(')')?;
+    Some((name.to_owned(), inner))
+}
+
+fn string_arg(args: &[Arg], index: usize, error: &str) -> Result<String, String> {
+    match args.get(index) {
+        Some(Arg::Value(Value::String(text))) => Ok(text.clone()),
+        _ => Err(error.to_owned()),
+    }
+}
+
+fn number_arg(args: &[Arg], index: usize, error: &str) -> Result<f64, String> {
+    match args.get(index) {
+        Some(Arg::Value(Value::Number(number))) => number.as_f64().ok_or_else(|| error.to_owned()),
+        _ => Err(error.to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helper_parser_handles_strings_keywords_and_commas() {
+        let (name, raw) = parse_call("new_tab(\"https://example.com/a,b\")").unwrap();
+        assert_eq!(name, "new_tab");
+        let args = parse_args(raw).unwrap();
+        assert_eq!(
+            string_arg(&args, 0, "x").unwrap(),
+            "https://example.com/a,b"
+        );
+
+        let (name, raw) =
+            parse_call("cdp('Network.setBlockedURLs', urls=['http://x/a', 'http://x/b'])").unwrap();
+        assert_eq!(name, "cdp");
+        let args = parse_args(raw).unwrap();
+        assert_eq!(string_arg(&args, 0, "x").unwrap(), "Network.setBlockedURLs");
+        match &args[1] {
+            Arg::Keyword(key, Value::Array(items)) => {
+                assert_eq!(key, "urls");
+                assert_eq!(items.len(), 2);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_endpoint_passes_through_full_devtools_ws() {
+        let resolved = resolve_endpoint("ws://127.0.0.1:9222/devtools/browser/abc")
+            .await
+            .unwrap();
+        assert_eq!(resolved, "ws://127.0.0.1:9222/devtools/browser/abc");
+        assert!(
+            resolve_endpoint("wss://example.com/devtools/browser/abc")
+                .await
+                .is_err()
+        );
+    }
+
+    mod loopback {
+        use super::*;
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        type Handler = Arc<dyn Fn(&Value) -> (Value, Vec<Value>) + Send + Sync>;
+
+        async fn spawn(handler: Handler) -> (String, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let handler = Arc::clone(&handler);
+                    tokio::spawn(async move {
+                        let mut request = Vec::new();
+                        let mut byte = [0u8; 1];
+                        while !request.ends_with(b"\r\n\r\n") {
+                            if stream.read_exact(&mut byte).await.is_err() {
+                                return;
+                            }
+                            request.push(byte[0]);
+                        }
+                        let text = String::from_utf8_lossy(&request);
+                        let Some(key) = text.lines().find_map(|line| {
+                            line.split_once(':').and_then(|(name, value)| {
+                                name.eq_ignore_ascii_case("sec-websocket-key")
+                                    .then(|| value.trim().to_owned())
+                            })
+                        }) else {
+                            return;
+                        };
+                        let response = format!(
+                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                            cdp::accept_key(&key)
+                        );
+                        if stream.write_all(response.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        while let Ok(Some(frame)) = cdp::read_frame(&mut stream).await {
+                            if frame.opcode == 0x8 {
+                                break;
+                            }
+                            if frame.opcode != 0x1 {
+                                continue;
+                            }
+                            let Ok(message) = serde_json::from_slice::<Value>(&frame.payload)
+                            else {
+                                continue;
+                            };
+                            let id = message.get("id").cloned().unwrap_or(Value::Null);
+                            let (mut reply, events) = handler(&message);
+                            reply["id"] = id;
+                            for event in events {
+                                let _ = stream
+                                    .write_all(&cdp::encode_frame(
+                                        0x1,
+                                        event.to_string().as_bytes(),
+                                        false,
+                                    ))
+                                    .await;
+                            }
+                            let _ = stream
+                                .write_all(&cdp::encode_frame(
+                                    0x1,
+                                    reply.to_string().as_bytes(),
+                                    false,
+                                ))
+                                .await;
+                        }
+                    });
+                }
+            });
+            (format!("ws://{address}/devtools/browser/test"), task)
+        }
+
+        fn fixture(config: &str) -> (tempfile::TempDir, PathBuf) {
+            let temp = tempfile::tempdir().unwrap();
+            let profile = temp.path().join("profile");
+            std::fs::create_dir_all(&profile).unwrap();
+            std::fs::write(profile.join("config.yaml"), config).unwrap();
+            (temp, profile)
+        }
+
+        #[tokio::test]
+        async fn browser_cdp_calls_loopback_fake_cdp_and_blocks_private_navigation() {
+            let (endpoint, server) = spawn(Arc::new(|message| {
+                let method = message["method"].as_str().unwrap_or("");
+                let result = match method {
+                    "Target.getTargets" => json!({"targetInfos": [{"targetId": "t1", "type": "page", "url": "https://example.com/"}]}),
+                    "Target.attachToTarget" => json!({"sessionId": "s1"}),
+                    "Runtime.evaluate" => json!({"result": {"value": "ok", "type": "string"}}),
+                    "Page.navigate" => json!({"frameId": "f1"}),
+                    _ => json!({}),
+                };
+                (json!({"result": result}), Vec::new())
+            }))
+            .await;
+            let (temp, profile) = fixture(&format!(
+                "browser:\n  cdp_url: {endpoint}\n  allow_private_urls: false\n"
+            ));
+            let browser = Browser::new(&profile);
+            let targets: Value = serde_json::from_str(
+                &browser
+                    .browser_cdp(&json!({"method": "Target.getTargets", "params": {}}), None)
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(targets["success"], true);
+            assert_eq!(targets["result"]["targetInfos"][0]["targetId"], "t1");
+
+            let blocked: Value = serde_json::from_str(
+                &browser
+                    .browser_cdp(
+                        &json!({"method": "Page.navigate", "params": {"url": "http://127.0.0.1/"}}),
+                        None,
+                    )
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(blocked["success"], false);
+            assert!(blocked["error"].as_str().unwrap().contains("Blocked"));
+
+            let metadata: Value = serde_json::from_str(
+                &browser
+                    .browser_cdp(
+                        &json!({"method": "Runtime.evaluate", "params": {"expression": "fetch('http://169.254.169.254/')"}}),
+                        None,
+                    )
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(metadata["success"], false);
+            drop(temp);
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn browser_exec_runs_bounded_helpers_against_loopback_cdp() {
+            let (endpoint, server) = spawn(Arc::new(|message| {
+                let method = message["method"].as_str().unwrap_or("");
+                let result = match method {
+                    "Target.getTargets" => json!({"targetInfos": [{"targetId": "t1", "type": "page", "url": "https://example.com/"}]}),
+                    "Target.createTarget" => json!({"targetId": "t2"}),
+                    "Target.attachToTarget" => json!({"sessionId": "s1"}),
+                    "Runtime.evaluate" => json!({"result": {"value": "{\"url\":\"https://example.com/\",\"title\":\"Example\"}"}}),
+                    "Page.captureScreenshot" => json!({"data": "iVBORw0KGgo="}),
+                    _ => json!({}),
+                };
+                (json!({"result": result}), Vec::new())
+            }))
+            .await;
+            let (temp, profile) = fixture(&format!(
+                "browser:\n  cdp_url: {endpoint}\n  allow_private_urls: true\n"
+            ));
+            let browser = Browser::new(&profile);
+            let result: Value = serde_json::from_str(
+                &browser
+                    .browser_exec(
+                        &json!({"code": "# open\nnew_tab(\"https://example.com\")\nprint(page_info())\nprint(capture_screenshot())", "session": "s1"}),
+                        None,
+                    )
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(result["success"], true, "{result}");
+            let output = result["output"].as_str().unwrap();
+            assert!(output.contains("https://example.com"));
+            assert!(output.contains("screenshot_path"));
+            assert!(
+                profile
+                    .join("cache/browser-use/workspace/s1/screenshot-1.png")
+                    .exists()
+            );
+
+            let blocked: Value = serde_json::from_str(
+                &browser
+                    .browser_exec(
+                        &json!({"code": "new_tab(\"http://169.254.169.254/\")"}),
+                        None,
+                    )
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(blocked["success"], false);
+            drop(temp);
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn browser_vault_enforces_exact_origin_and_fills_login() {
+            let (endpoint, server) = spawn(Arc::new(|message| {
+                let method = message["method"].as_str().unwrap_or("");
+                if method == "Runtime.evaluate" {
+                    let expression = message["params"]["expression"].as_str().unwrap_or("");
+                    if expression == "window.location.href" {
+                        return (
+                            json!({"result": {"result": {"value": "https://example.com/login"}}}),
+                            Vec::new(),
+                        );
+                    }
+                    if expression.contains("setValue") {
+                        return (
+                            json!({"result": {"result": {"value": "{\"origin\":\"https://example.com\",\"filled_fields\":[\"identifier\",\"password\"],\"identifier_filled\":true}"}}}),
+                            Vec::new(),
+                        );
+                    }
+                    return (
+                        json!({"result": {"result": {"value": "https://evil.example/"}}}),
+                        Vec::new(),
+                    );
+                }
+                let result = match method {
+                    "Target.getTargets" => json!({"targetInfos": [{"targetId": "t1", "type": "page", "url": "https://example.com/login"}]}),
+                    "Target.attachToTarget" => json!({"sessionId": "s1"}),
+                    _ => json!({}),
+                };
+                (json!({"result": result}), Vec::new())
+            }))
+            .await;
+            let (temp, profile) = fixture(&format!(
+                "browser:\n  cdp_url: {endpoint}\n  allow_private_urls: true\n"
+            ));
+            vault::VaultStore::new(&profile)
+                .add_login(
+                    "login-1",
+                    "Example",
+                    "https://example.com",
+                    "me@example.com",
+                    "hunter2-secret",
+                )
+                .unwrap();
+            let browser = Browser::new(&profile);
+            let listed = browser.browser_vault(&json!({"action": "list"})).await;
+            assert!(listed.contains("login-1"));
+            assert!(!listed.contains("hunter2-secret"));
+            let filled: Value = serde_json::from_str(
+                &browser
+                    .browser_vault(&json!({"action": "fill", "handle": "login-1"}))
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(filled["success"], true, "{filled}");
+            assert_eq!(filled["origin"], "https://example.com");
+            assert_eq!(filled["filled_fields"], json!(["identifier", "password"]));
+            assert!(!filled.to_string().contains("hunter2-secret"));
+            drop(temp);
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn browser_dialog_accepts_captured_native_dialog() {
+            let handled = Arc::new(Mutex::new(Vec::new()));
+            let handled_for_server = Arc::clone(&handled);
+            let (endpoint, server) = spawn(Arc::new(move |message| {
+                let method = message["method"].as_str().unwrap_or("");
+                if method == "Page.enable" {
+                    return (
+                        json!({"result": {}}),
+                        vec![json!({
+                            "method": "Page.javascriptDialogOpening",
+                            "params": {"type": "alert", "message": "hello", "defaultPrompt": ""}
+                        })],
+                    );
+                }
+                if method == "Page.handleJavaScriptDialog" {
+                    handled_for_server
+                        .lock()
+                        .unwrap()
+                        .push(message["params"].clone());
+                    return (json!({"result": {}}), Vec::new());
+                }
+                let result = match method {
+                    "Target.getTargets" => json!({"targetInfos": [{"targetId": "t1", "type": "page", "url": "https://example.com/"}]}),
+                    "Target.attachToTarget" => json!({"sessionId": "s1"}),
+                    _ => json!({}),
+                };
+                (json!({"result": result}), Vec::new())
+            }))
+            .await;
+            let (temp, profile) = fixture(&format!(
+                "browser:\n  cdp_url: {endpoint}\n  dialog_policy: must_respond\n  dialog_timeout_s: 30\n"
+            ));
+            let browser = Browser::new(&profile);
+            let response: Value = serde_json::from_str(
+                &browser
+                    .browser_dialog(&json!({"action": "accept", "prompt_text": "yes"}))
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(response["success"], true, "{response}");
+            assert_eq!(response["dialog"]["type"], "alert");
+            let handled = handled.lock().unwrap();
+            assert_eq!(handled.len(), 1);
+            assert_eq!(handled[0]["accept"], true);
+            drop(temp);
+            server.abort();
+        }
+    }
+
+    #[test]
+    fn timeout_is_clamped() {
+        assert_eq!(
+            clamp_timeout(Some(&json!(0.1)), 30.0),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            clamp_timeout(Some(&json!(900)), 30.0),
+            Duration::from_secs(300)
+        );
+        assert_eq!(clamp_timeout(None, 30.0), Duration::from_secs(30));
+    }
+}
