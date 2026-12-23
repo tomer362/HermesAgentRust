@@ -2365,6 +2365,161 @@
       "category": "messaging",
       "advanced": true
     },
+    "IRC_PORT": {
+      "description": "IRC server port (default: 6697)",
+      "prompt": "IRC port",
+      "url": null,
+      "password": false,
+      "category": "messaging"
+    },
+    "IRC_USE_TLS": {
+      "description": "Use TLS for the IRC connection (true/false, default: true)",
+      "prompt": "Use TLS? (true/false)",
+      "url": null,
+      "password": false,
+      "category": "messaging"
+    },
+    "IRC_ALLOWED_USERS": {
+      "description": "Comma-separated IRC nicks allowed to talk to the bot",
+      "prompt": "Allowed IRC nicks (comma-separated)",
+      "url": null,
+      "password": false,
+      "category": "messaging"
+    },
+    "IRC_ALLOW_ALL_USERS": {
+      "description": "Allow any IRC nick in the channel to talk to the bot (dev only)",
+      "prompt": "Allow all IRC users? (true/false)",
+      "url": null,
+      "password": false,
+      "category": "messaging",
+      "advanced": true
+    },
+    "IRC_HOME_CHANNEL": {
+      "description": "Channel for cron / notification delivery (defaults to IRC_CHANNEL)",
+      "prompt": "IRC home channel",
+      "url": null,
+      "password": false,
+      "category": "messaging",
+      "advanced": true
+    },
+    "GOOGLE_CHAT_SERVICE_ACCOUNT_JSON": {
+      "description": "Path to a Google service-account JSON key (or inline JSON) for Google Chat",
+      "prompt": "Google Chat service account JSON path (or inline JSON)",
+      "url": "https://console.cloud.google.com/iam-admin/serviceaccounts",
+      "password": true,
+      "category": "messaging"
+    },
+    "GOOGLE_CHAT_HTTP_EVENTS_URL": {
+      "description": "Authenticated HTTP callback URL for Google Chat message events",
+      "prompt": "Google Chat HTTP events callback URL",
+      "url": null,
+      "password": false,
+      "category": "messaging"
+    },
+    "GOOGLE_CHAT_HTTP_EVENTS_AUDIENCE": {
+      "description": "Expected audience for Google-signed HTTP event bearer tokens (defaults to the callback URL)",
+      "prompt": "Google Chat HTTP events audience",
+      "url": null,
+      "password": false,
+      "category": "messaging",
+      "advanced": true
+    },
+    "GOOGLE_CHAT_HTTP_EVENTS_SERVICE_ACCOUNT_EMAIL": {
+      "description": "Expected Google service-account email for HTTP event bearer tokens",
+      "prompt": "Google Chat HTTP events service account email",
+      "url": null,
+      "password": false,
+      "category": "messaging",
+      "advanced": true
+    },
+    "GOOGLE_CHAT_PROJECT_ID": {
+      "description": "GCP project ID for Google Chat Pub/Sub configuration",
+      "prompt": "Google Chat GCP project ID",
+      "url": null,
+      "password": false,
+      "category": "messaging"
+    },
+    "GOOGLE_CHAT_SUBSCRIPTION_NAME": {
+      "description": "Pub/Sub subscription path (projects/<project>/subscriptions/<subscription>)",
+      "prompt": "Google Chat Pub/Sub subscription",
+      "url": null,
+      "password": false,
+      "category": "messaging"
+    },
+    "GOOGLE_CHAT_ALLOWED_USERS": {
+      "description": "Comma-separated Google Chat user emails allowed to use the bot",
+      "prompt": "Allowed Google Chat emails (comma-separated)",
+      "url": null,
+      "password": false,
+      "category": "messaging"
+    },
+    "GOOGLE_CHAT_HOME_CHANNEL": {
+      "description": "Default Google Chat space for cron / notification delivery (e.g. spaces/AAAA)",
+      "prompt": "Google Chat home space",
+      "url": null,
+      "password": false,
+      "category": "messaging",
+      "advanced": true
+    },
+    "NTFY_TOPIC": {
+      "description": "ntfy topic to subscribe to for inbound messages",
+      "prompt": "ntfy subscribe topic",
+      "url": "https://ntfy.sh/",
+      "password": false,
+      "category": "messaging"
+    },
+    "NTFY_SERVER_URL": {
+      "description": "ntfy server URL (default: https://ntfy.sh)",
+      "prompt": "ntfy server URL",
+      "url": null,
+      "password": false,
+      "category": "messaging"
+    },
+    "NTFY_TOKEN": {
+      "description": "ntfy authorization token (Bearer token or user:pass for Basic auth)",
+      "prompt": "ntfy auth token (or empty)",
+      "url": null,
+      "password": true,
+      "category": "messaging"
+    },
+    "NTFY_PUBLISH_TOPIC": {
+      "description": "ntfy topic to publish replies to (defaults to NTFY_TOPIC)",
+      "prompt": "ntfy publish topic (or empty)",
+      "url": null,
+      "password": false,
+      "category": "messaging"
+    },
+    "NTFY_MARKDOWN": {
+      "description": "Send ntfy replies with X-Markdown: true (true/false, default: false)",
+      "prompt": "Enable ntfy markdown? (true/false)",
+      "url": null,
+      "password": false,
+      "category": "messaging",
+      "advanced": true
+    },
+    "NTFY_ALLOWED_USERS": {
+      "description": "Comma-separated ntfy topic names allowed to talk to the bot",
+      "prompt": "Allowed ntfy topics (comma-separated)",
+      "url": null,
+      "password": false,
+      "category": "messaging"
+    },
+    "NTFY_ALLOW_ALL_USERS": {
+      "description": "Allow any ntfy publisher to talk to the bot (dev only)",
+      "prompt": "Allow all ntfy topics? (true/false)",
+      "url": null,
+      "password": false,
+      "category": "messaging",
+      "advanced": true
+    },
+    "NTFY_HOME_CHANNEL": {
+      "description": "Default ntfy topic for cron / notification delivery",
+      "prompt": "ntfy home topic",
+      "url": null,
+      "password": false,
+      "category": "messaging",
+      "advanced": true
+    },
     "GATEWAY_ALLOW_ALL_USERS": {
       "description": "Allow all users to interact with messaging bots (true/false). Default: false.",
       "prompt": "Allow all users (true/false)",

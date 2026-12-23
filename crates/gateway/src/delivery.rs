@@ -943,6 +943,36 @@ mod tests {
     }
 
     #[test]
+    fn irc_google_chat_and_ntfy_targets_parse_and_round_trip() {
+        let known = |name: &str| matches!(name, "irc" | "google_chat" | "ntfy" | "telegram");
+        let irc = DeliveryTarget::parse("irc:#hermes", None, known);
+        assert_eq!(irc.platform.as_str(), "irc");
+        assert_eq!(irc.chat_id.as_deref(), Some("#hermes"));
+        assert_eq!(irc.to_target_string(), "irc:#hermes");
+        let google = DeliveryTarget::parse("google_chat:spaces/AAAA", None, known);
+        assert_eq!(google.chat_id.as_deref(), Some("spaces/AAAA"));
+        assert_eq!(google.to_target_string(), "google_chat:spaces/AAAA");
+        let threaded = DeliveryTarget::parse(
+            "google_chat:spaces/AAAA:spaces/AAAA/threads/T1",
+            None,
+            known,
+        );
+        assert_eq!(threaded.chat_id.as_deref(), Some("spaces/AAAA"));
+        assert_eq!(
+            threaded.thread_id.as_deref(),
+            Some("spaces/AAAA/threads/T1")
+        );
+        assert_eq!(
+            threaded.to_target_string(),
+            "google_chat:spaces/AAAA:spaces/AAAA/threads/T1"
+        );
+        let ntfy = DeliveryTarget::parse("ntfy:alerts", None, known);
+        assert_eq!(ntfy.platform.as_str(), "ntfy");
+        assert_eq!(ntfy.chat_id.as_deref(), Some("alerts"));
+        assert_eq!(ntfy.to_target_string(), "ntfy:alerts");
+    }
+
+    #[test]
     fn bare_platform_is_home_channel() {
         let target = DeliveryTarget::parse("telegram", None, known);
         assert!(target.chat_id.is_none() && !target.is_explicit);
