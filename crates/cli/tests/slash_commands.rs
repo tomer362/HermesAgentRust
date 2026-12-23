@@ -125,10 +125,10 @@ fn stderr(output: &Output) -> String {
 fn unported_slash_commands_are_not_sent_to_the_model() {
     let fixture = Fixture::new("{}\n");
     let replies = fixture.replies(&[text("ok")]);
-    let output = fixture.run(&replies, false, "/branch\n/rewind 2\nreal\n");
+    let output = fixture.run(&replies, false, "/handoff telegram\n/plan demo\nreal\n");
     let err = stderr(&output);
-    assert!(err.contains("/branch is not supported"), "{err}");
-    assert!(err.contains("/rewind is not supported"), "{err}");
+    assert!(err.contains("/handoff is not supported"), "{err}");
+    assert!(err.contains("/plan is not supported"), "{err}");
     let messages = fixture.transcript(&Fixture::sessions(&output)[0]);
     assert_eq!(messages[0]["content"], "real");
     assert_eq!(messages.len(), 2);
@@ -207,8 +207,19 @@ fn help_lists_the_ported_commands_in_upstream_layout() {
     );
     assert!(out.contains("/exit"), "{out}");
     assert!(out.contains("/version"), "{out}");
+    // Commands this port now runs are advertised, including aliases.
+    assert!(out.contains("/branch"), "{out}");
+    assert!(out.contains("/fork"), "{out}");
+    assert!(out.contains("/rewind"), "{out}");
+    assert!(out.contains("/reasoning"), "{out}");
+    assert!(out.contains("/profile"), "{out}");
+    assert!(out.contains("/config"), "{out}");
+    assert!(out.contains("/tools"), "{out}");
+    assert!(out.contains("/toolsets"), "{out}");
+    assert!(out.contains("/goal"), "{out}");
+    assert!(out.contains("/cron"), "{out}");
     // Commands this port does not run are not advertised.
-    assert!(!out.contains("/branch"), "{out}");
+    assert!(!out.contains("/handoff"), "{out}");
     assert!(out.contains("/retry") && out.contains("/undo"), "{out}");
     let out = stdout(&fixture.run(&replies, false, "/help skills\n/help compact\n"));
     assert!(out.contains("No skill commands installed."), "{out}");

@@ -55,6 +55,15 @@ const PORTED: &[&str] = &[
     "retry",
     "undo",
     "skills",
+    "branch",
+    "rewind",
+    "reasoning",
+    "profile",
+    "config",
+    "tools",
+    "toolsets",
+    "goal",
+    "cron",
 ];
 
 pub fn is_ported(def: &CommandDef) -> bool {

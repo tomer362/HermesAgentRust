@@ -1887,7 +1887,14 @@ impl RpcServer {
                 .filter(|text| !text.trim().is_empty())
                 .unwrap_or("(no output)")
                 .to_owned();
-            return Ok(json!({"output": output}));
+            let mut payload = Map::new();
+            payload.insert("output".to_owned(), json!(output));
+            for key in ["branched_session_id", "branched_from"] {
+                if let Some(value) = result.get(key).filter(|value| !value.is_null()) {
+                    payload.insert(key.to_owned(), value.clone());
+                }
+            }
+            return Ok(Value::Object(payload));
         }
         Ok(result)
     }
@@ -1897,7 +1904,7 @@ impl RpcServer {
         raw_name: &str,
         arg: &str,
         params: &Map<String, Value>,
-        _peer: Option<&Peer>,
+        peer: Option<&Peer>,
         strict: bool,
     ) -> Result<Value, RpcError> {
         let name = raw_name.trim().trim_start_matches('/').to_ascii_lowercase();
@@ -1995,6 +2002,19 @@ impl RpcServer {
                 exec(format_history_text(&history))
             }
             "tools" => {
+                let first = arg
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(first.as_str(), "enable" | "disable") {
+                    return exec(
+                        "Changing toolsets from /tools is not supported by this backend yet; use `hermes tools enable|disable <name>` in a terminal.".to_owned(),
+                    );
+                }
+                if !first.is_empty() && first != "list" {
+                    return exec("Usage: /tools [list]".to_owned());
+                }
                 let result = self.tools_list(params, true).await?;
                 exec(format_toolsets_text(&result))
             }
@@ -2177,10 +2197,75 @@ impl RpcServer {
                     .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?;
                     return exec(output);
                 }
+                let first = arg
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !first.is_empty() && first != "list" && first != "show" {
+                    return exec(
+                        "Unknown /skills subcommand on this platform. Use pending, approve, reject, diff, approval, or list.".to_owned(),
+                    );
+                }
                 let rows = self.profile_skill_rows().await?;
                 exec(format_skills_list_text(&rows))
             }
             "goal" => self.slash_goal(arg, &live).await,
+            "branch" => {
+                let session = require_live()?;
+                self.slash_branch(&session.id, arg, peer).await
+            }
+            "rewind" => {
+                let session = require_live()?;
+                self.slash_rewind(&session, arg, peer).await
+            }
+            "compress" => exec(
+                "Compression is not supported by this backend yet: manual /compress requires the classic CLI runtime. Run `hermes chat` and use `/compress` there.".to_owned(),
+            ),
+            "cron" => self.slash_cron(arg).await,
+            "approvals" => {
+                let trimmed = arg.trim().to_ascii_lowercase();
+                let root = self.inner.profile_root.clone();
+                if trimmed.is_empty() {
+                    let mode = tokio::task::spawn_blocking(move || {
+                        let raw =
+                            hermes_config::profile_config::read_config(&root).unwrap_or_default();
+                        let merged =
+                            hermes_config::document::merged_config(&raw).unwrap_or(Value::Null);
+                        hermes_config::document::get_path(&merged, "approvals.mode")
+                            .ok()
+                            .flatten()
+                            .and_then(|value| value.as_str().map(str::to_owned))
+                            .unwrap_or_else(|| "manual".to_owned())
+                    })
+                    .await
+                    .map_err(|error| {
+                        RpcError::new(SESSION_OPERATION_FAILED, error.to_string())
+                    })?;
+                    return exec(format!(
+                        "Approval mode: {mode} (persistent profile setting)."
+                    ));
+                }
+                if !matches!(trimmed.as_str(), "manual" | "smart" | "off") {
+                    return exec("Usage: /approvals [manual|smart|off]".to_owned());
+                }
+                let mode = trimmed.clone();
+                tokio::task::spawn_blocking(move || {
+                    hermes_config::profile_config::set_approval_mode(&root, &mode)
+                })
+                .await
+                .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?
+                .map_err(|error| {
+                    RpcError::new(
+                        SESSION_OPERATION_FAILED,
+                        format!("Failed to save approval mode: {error}"),
+                    )
+                })?;
+                exec(format!(
+                    "Approval mode: {trimmed} (persistent profile setting)."
+                ))
+            }
+            "quit" => exec("Use /quit in the client to exit the session.".to_owned()),
             other => Err(RpcError::new(
                 4018,
                 format!("not a quick/plugin/bundle/skill command: {other}"),
@@ -2330,6 +2415,235 @@ impl RpcServer {
             }
             "done" => format!("✓ Goal done ({meta}): {goal}"),
             other => format!("Goal ({other}, {meta}): {goal}"),
+        }
+    }
+
+    async fn slash_branch(
+        &self,
+        session_id: &str,
+        arg: &str,
+        peer: Option<&Peer>,
+    ) -> Result<Value, RpcError> {
+        let (_, name) = parse_branch_args(arg);
+        let mut scoped = Map::new();
+        scoped.insert("session_id".to_owned(), json!(session_id));
+        if !name.is_empty() {
+            scoped.insert("name".to_owned(), json!(name));
+        }
+        let result = self.session_branch(&scoped, peer, false).await?;
+        let child = result
+            .get("session_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let title = result
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("branch");
+        let count = result
+            .get("message_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let noun = if count == 1 {
+            "message copied"
+        } else {
+            "messages copied"
+        };
+        let output = format!(
+            "\u{2442} Branched to {title} ({count} {noun})\nOriginal: {session_id}\nBranch: {child}\nUse /resume to switch back to the original."
+        );
+        Ok(json!({
+            "type": "exec",
+            "output": output,
+            "branched_session_id": child,
+            "branched_from": session_id,
+        }))
+    }
+
+    async fn slash_rewind(
+        &self,
+        session: &Arc<LiveSession>,
+        arg: &str,
+        peer: Option<&Peer>,
+    ) -> Result<Value, RpcError> {
+        if lock(&session.state).running {
+            return Err(RpcError::new(SESSION_BUSY, "session busy"));
+        }
+        let tokens: Vec<&str> = arg.split_whitespace().collect();
+        let fork = tokens
+            .first()
+            .is_some_and(|token| token.eq_ignore_ascii_case("fork"));
+        let rest = if fork { &tokens[1..] } else { &tokens[..] };
+        let messages = lock(&session.state).messages.clone();
+        let visible = visible_branch_history(&messages);
+        let prompts: Vec<(usize, String)> = visible
+            .iter()
+            .enumerate()
+            .filter_map(|(index, message)| match message {
+                Message::User { content } if !content.trim().is_empty() => {
+                    Some((index, content.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        let exec = |output: String| Ok(json!({"type": "exec", "output": output}));
+        if !fork && rest.is_empty() {
+            if prompts.is_empty() {
+                return exec("(._.) No earlier prompts to rewind to.".to_owned());
+            }
+            let mut lines = vec!["\u{21ba} Transcript \u{2014} pick a prompt to edit".to_owned()];
+            for (index, (_, prompt)) in prompts.iter().enumerate() {
+                let preview: String = prompt.chars().take(80).collect();
+                lines.push(format!("  {}. {preview}", index + 1));
+            }
+            lines.push("Usage: /rewind [N | fork N]".to_owned());
+            return exec(lines.join("\n"));
+        }
+        if rest.len() != 1
+            || rest[0]
+                .parse::<usize>()
+                .ok()
+                .filter(|number| *number > 0)
+                .is_none()
+        {
+            return exec("Usage: /rewind [N | fork N]".to_owned());
+        }
+        let number = rest[0].parse::<usize>().unwrap_or(0);
+        if prompts.is_empty() {
+            return exec("(._.) No earlier prompts to rewind to.".to_owned());
+        }
+        if number == 0 || number > prompts.len() {
+            return exec(format!(
+                "(._.) No prompt {number} \u{2014} pick 1 to {}.",
+                prompts.len()
+            ));
+        }
+        let (message_index, prompt_text) = prompts[number - 1].clone();
+        if fork {
+            if message_index == 0 {
+                return exec(
+                    "Cannot fork before the first prompt: the branch would be empty.".to_owned(),
+                );
+            }
+            let parent = session.id.clone();
+            let mut scoped = Map::new();
+            scoped.insert("session_id".to_owned(), json!(parent));
+            scoped.insert("count".to_owned(), json!(message_index));
+            let result = self.session_branch(&scoped, peer, false).await?;
+            let child = result
+                .get("session_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let notice = format!(
+                "\u{2442} Forked before prompt {number}; the original session {parent} is unchanged. Edit the prompt below and press Enter to send."
+            );
+            return Ok(json!({
+                "type": "prefill",
+                "message": prompt_text,
+                "notice": notice,
+                "branched_session_id": child,
+                "branched_from": parent,
+            }));
+        }
+        let turns = prompts.len() - number + 1;
+        let (removed, prefill) = self.undo_turns(session, turns).await?;
+        let notice = format!(
+            "\u{21ba} Rewound to prompt {number} ({removed} message(s) archived). Edit and resubmit, or send a new message."
+        );
+        Ok(json!({
+            "type": "prefill",
+            "message": prefill.unwrap_or(prompt_text),
+            "notice": notice,
+        }))
+    }
+
+    async fn slash_cron(&self, arg: &str) -> Result<Value, RpcError> {
+        let tokens: Vec<&str> = arg.split_whitespace().collect();
+        let verb = tokens.first().copied().unwrap_or("").to_ascii_lowercase();
+        let exec = |output: String| Ok(json!({"type": "exec", "output": output}));
+        match verb.as_str() {
+            "" | "list" | "ls" => {
+                let include_all = tokens.iter().any(|token| *token == "--all" || *token == "-a");
+                let root = self.inner.profile_root.clone();
+                let output = tokio::task::spawn_blocking(move || -> Result<String, String> {
+                    let path = root.join("cron").join("jobs.json");
+                    let raw = match std::fs::read_to_string(&path) {
+                        Ok(raw) => raw,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            return Ok("(._.) No scheduled jobs.".to_owned());
+                        }
+                        Err(error) => return Err(error.to_string()),
+                    };
+                    let value: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                    let jobs = value
+                        .get("jobs")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .or_else(|| value.as_array().cloned())
+                        .unwrap_or_default();
+                    let jobs: Vec<Value> = jobs
+                        .into_iter()
+                        .filter(|job| {
+                            include_all
+                                || job.get("enabled").and_then(Value::as_bool) == Some(true)
+                                || job.get("state").and_then(Value::as_str) == Some("paused")
+                        })
+                        .collect();
+                    if jobs.is_empty() {
+                        return Ok("(._.) No scheduled jobs.".to_owned());
+                    }
+                    let mut lines = vec!["Scheduled Jobs:".to_owned(), "\u{2500}".repeat(80)];
+                    for job in jobs {
+                        let text = |key: &str| {
+                            job.get(key)
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned()
+                        };
+                        lines.push(format!("ID: {}", text("id")));
+                        lines.push(format!("Name: {}", text("name")));
+                        lines.push(format!(
+                            "State: {}",
+                            job.get("state")
+                                .and_then(Value::as_str)
+                                .unwrap_or("scheduled")
+                        ));
+                        let schedule = job
+                            .get("schedule_display")
+                            .and_then(Value::as_str)
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                job.get("schedule").map(|value| match value {
+                                    Value::String(text) => text.clone(),
+                                    other => other.to_string(),
+                                })
+                            })
+                            .unwrap_or_default();
+                        lines.push(format!("Schedule: {schedule}"));
+                        if let Some(next) = job.get("next_run_at").and_then(Value::as_str) {
+                            lines.push(format!("Next run: {next}"));
+                        }
+                        let prompt: String = text("prompt").chars().take(200).collect();
+                        lines.push(format!("Prompt: {prompt}"));
+                        lines.push(String::new());
+                    }
+                    Ok(lines.join("\n"))
+                })
+                .await
+                .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?
+                .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error))?;
+                exec(output)
+            }
+            "add" | "create" | "edit" | "pause" | "resume" | "run" | "remove" | "rm"
+            | "delete" => exec(
+                "Managing cron jobs from /cron is not supported by this backend yet; use `hermes cron ...` in a terminal."
+                    .to_owned(),
+            ),
+            other => exec(format!(
+                "(._.) Unknown cron command: {other}\n  Available: list"
+            )),
         }
     }
 
@@ -4536,6 +4850,18 @@ fn create_reasoning_effort(params: &Map<String, Value>) -> String {
             hermes_config::model::ReasoningConfig::Effort(level) => level.to_ascii_lowercase(),
         })
         .unwrap_or_default()
+}
+
+fn parse_branch_args(raw: &str) -> (bool, String) {
+    let text = raw.trim();
+    let (head, rest) = text
+        .split_once(char::is_whitespace)
+        .map_or((text, ""), |(head, rest)| (head, rest.trim()));
+    if head.eq_ignore_ascii_case("--here") {
+        (true, rest.to_owned())
+    } else {
+        (false, text.to_owned())
+    }
 }
 
 fn visible_branch_history(messages: &[Message]) -> Vec<Message> {
