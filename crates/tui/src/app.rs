@@ -1969,7 +1969,7 @@ impl App {
                     self.append_system("Usage: /queue edit <N> <text>");
                     return Vec::new();
                 }
-                if let Some(slot) = self.queued.iter_mut().nth(index) {
+                if let Some(slot) = self.queued.get_mut(index) {
                     *slot = text.to_owned();
                 }
                 self.set_notice(format!("Edited queued message {}", index + 1));

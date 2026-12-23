@@ -276,6 +276,7 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     lines
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_markdown_prefixed(
     lines: &mut Vec<Line<'static>>,
     text: &str,

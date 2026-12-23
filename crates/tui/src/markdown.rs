@@ -89,14 +89,13 @@ pub fn inline_spans(text: &str, palette: &Palette, base: Style) -> Vec<Span<'sta
         };
         if let Some(marker) = bold
             && let Some(end) = find_unescaped(&chars, index + 2, marker)
+            && end > index + 2
         {
-            if end > index + 2 {
-                flush(&mut plain, &mut spans);
-                let inner: String = chars[index + 2..end].iter().collect();
-                spans.push(Span::styled(inner, base.add_modifier(Modifier::BOLD)));
-                index = end + 2;
-                continue;
-            }
+            flush(&mut plain, &mut spans);
+            let inner: String = chars[index + 2..end].iter().collect();
+            spans.push(Span::styled(inner, base.add_modifier(Modifier::BOLD)));
+            index = end + 2;
+            continue;
         }
         if chars[index..].starts_with(&['~', '~'])
             && let Some(end) = find_unescaped(&chars, index + 2, "~~")
