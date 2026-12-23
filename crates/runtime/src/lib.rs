@@ -1,12 +1,17 @@
 #![forbid(unsafe_code)]
 
 pub mod approval;
+pub mod clock;
 pub mod compaction;
 pub mod completion_notices;
 pub mod cron_expression;
 pub mod cron_planning;
+pub mod goal;
+pub mod heartbeat;
 pub mod monitoring;
 pub mod pricing;
+pub mod reliability;
+pub mod state_meta;
 pub mod subagent;
 
 use std::collections::HashSet;
@@ -22,6 +27,8 @@ use hermes_contracts::{
 use tokio::sync::{Notify, mpsc};
 use tokio::time::Sleep;
 use tokio_util::sync::CancellationToken;
+
+use crate::reliability::{empty, prompts, repetition, truncation};
 
 pub type AdapterError = Box<dyn Error + Send + Sync>;
 
@@ -78,6 +85,10 @@ pub trait Model: Send {
     fn billing_route(&self) -> Option<pricing::BillingRoute> {
         None
     }
+
+    /// Override the output token cap (`max_tokens`) for the next reply, or clear it with
+    /// `None`. Used by the truncation ladder when retrying a cut-off tool call. Default: no-op.
+    fn set_max_output_tokens(&mut self, _cap: Option<u64>) {}
 }
 
 /// Which model answers a compaction summary request.
@@ -505,6 +516,25 @@ pub async fn run_turn(
     run_turn_steered(session, model, tools, input, events, cancel, limits, None).await
 }
 
+/// `run_turn` with an explicit response-reliability policy (repetition guard, truncation
+/// continuation ladder, empty-response retries and injectable retry clock).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_turn_with_policy(
+    session: &mut (impl Session + ?Sized),
+    model: &mut (impl Model + ?Sized),
+    tools: &(impl ToolDispatcher + ?Sized),
+    input: TurnInput,
+    events: mpsc::Sender<TurnEvent>,
+    cancel: CancellationToken,
+    limits: TurnLimits,
+    policy: reliability::ReliabilityPolicy,
+) -> Result<CommittedTurn, TurnError> {
+    run_turn_steered_with_policy(
+        session, model, tools, input, events, cancel, limits, None, policy,
+    )
+    .await
+}
+
 /// `run_turn` that also delivers queued steer guidance after each tool batch and before each
 /// model call that follows a tool result.
 #[allow(clippy::too_many_arguments)]
@@ -518,6 +548,33 @@ pub async fn run_turn_steered(
     limits: TurnLimits,
     steer: Option<&SteerQueue>,
 ) -> Result<CommittedTurn, TurnError> {
+    run_turn_steered_with_policy(
+        session,
+        model,
+        tools,
+        input,
+        events,
+        cancel,
+        limits,
+        steer,
+        reliability::ReliabilityPolicy::legacy(),
+    )
+    .await
+}
+
+/// `run_turn_steered` with an explicit response-reliability policy.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_turn_steered_with_policy(
+    session: &mut (impl Session + ?Sized),
+    model: &mut (impl Model + ?Sized),
+    tools: &(impl ToolDispatcher + ?Sized),
+    input: TurnInput,
+    events: mpsc::Sender<TurnEvent>,
+    cancel: CancellationToken,
+    limits: TurnLimits,
+    steer: Option<&SteerQueue>,
+    policy: reliability::ReliabilityPolicy,
+) -> Result<CommittedTurn, TurnError> {
     let hooks = tools.turn_hooks();
     let session_id = session.id().as_str().to_owned();
     let result = run_turn_core(
@@ -530,6 +587,7 @@ pub async fn run_turn_steered(
         limits,
         steer,
         hooks,
+        &policy,
     )
     .await;
     if let Some(hooks) = hooks {
@@ -581,6 +639,7 @@ async fn run_turn_core(
     limits: TurnLimits,
     steer: Option<&SteerQueue>,
     hooks: Option<&dyn TurnHooks>,
+    policy: &reliability::ReliabilityPolicy,
 ) -> Result<CommittedTurn, TurnError> {
     let deadline = tokio::time::sleep(limits.timeout);
     tokio::pin!(deadline);
@@ -600,6 +659,12 @@ async fn run_turn_core(
     transcript = compaction::apply(transcript, persisted.as_ref());
     let mut view_base = transcript.len();
     let mut compaction_tried = false;
+    let mut last_prompt_tokens: Option<u64> = None;
+    let mut empty_ladder = empty::EmptyResponseLadder::new(policy.empty.clone());
+    let mut truncation_ladder: Option<truncation::TruncationLadder> = None;
+    let mut request_tail: Vec<Message> = Vec::new();
+    let mut pending_hint: Option<&'static str> = None;
+    let mut output_cap: Option<u64> = None;
     let mut guard = session
         .compaction_guard()
         .await
@@ -745,7 +810,7 @@ async fn run_turn_core(
     for _ in 0..limits.max_model_calls {
         if let Some(policy) = &limits.compaction
             && !compaction_tried
-            && policy.should_compact(&transcript)
+            && policy.should_compact_with_prompt(&transcript, last_prompt_tokens)
         {
             // One attempt per turn: a failed or ineffective compaction must not repeat every call.
             compaction_tried = true;
@@ -931,66 +996,235 @@ async fn run_turn_core(
         if matches!(transcript.last(), Some(Message::Tool { .. })) {
             deliver_steer(session, steer, &mut transcript).await?;
         }
-        let step = async {
+        let context_length = limits
+            .compaction
+            .as_ref()
+            .map_or(0, |policy| policy.context_length);
+        let (outcome, prompt_tokens, usage) = loop {
+            let mut request = transcript.clone();
+            request.extend(request_tail.iter().cloned());
+            let request = empty::apply_request_hint(&request, pending_hint);
+            pending_hint = None;
+            model.set_max_output_tokens(output_cap);
             let mut output = TextOutput {
                 events: &events,
                 response: String::new(),
                 prompt_tokens: None,
                 usage: None,
             };
-            let reply = model
-                .reply(&transcript, &mut output)
-                .await
-                .map_err(adapter("model"))?;
+            let reply = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(TurnError::Cancelled),
+                () = &mut deadline => return Err(TurnError::Deadline),
+                result = model.reply(&request, &mut output) => result.map_err(adapter("model"))?,
+            };
             match reply {
                 ModelReply::Text { chunks, reasoning } => {
-                    if output.response.trim().is_empty()
-                        && chunks.iter().all(|chunk| chunk.trim().is_empty())
+                    let chunk_text = chunks.concat();
+                    let has_streamed = !output.response.trim().is_empty();
+                    let visible = if output.response.is_empty() {
+                        chunk_text.clone()
+                    } else if chunk_text.is_empty() {
+                        output.response.clone()
+                    } else {
+                        format!("{}{}", output.response, chunk_text)
+                    };
+                    let inline_thinking = empty::has_inline_thinking(&visible);
+                    if visible.trim().is_empty() {
+                        let route = model.billing_route();
+                        let observation = empty::EmptyObservation {
+                            model: route
+                                .as_ref()
+                                .map(|route| route.model.clone())
+                                .unwrap_or_default(),
+                            provider: route
+                                .as_ref()
+                                .map(|route| {
+                                    if route.provider.is_empty() {
+                                        route.base_url.clone()
+                                    } else {
+                                        route.provider.clone()
+                                    }
+                                })
+                                .unwrap_or_default(),
+                            finish_reason: "stop".to_owned(),
+                            usage: output.usage,
+                            estimated_cost_usd: empty::estimate_attempt_cost(
+                                route.as_ref(),
+                                output.usage.as_ref(),
+                            ),
+                            reasoning_only: !reasoning.is_empty(),
+                            inline_thinking,
+                            after_tool: transcript
+                                .iter()
+                                .rev()
+                                .take(5)
+                                .any(|message| matches!(message, Message::Tool { .. })),
+                        };
+                        match empty_ladder.observe(observation) {
+                            empty::EmptyAction::Retry { hint, delay, .. } => {
+                                if !delay.is_zero() {
+                                    let slept = policy.clock.sleep(delay);
+                                    tokio::pin!(slept);
+                                    tokio::select! {
+                                        biased;
+                                        () = cancel.cancelled() => return Err(TurnError::Cancelled),
+                                        () = &mut deadline => return Err(TurnError::Deadline),
+                                        () = &mut slept => {}
+                                    }
+                                }
+                                pending_hint = hint;
+                                continue;
+                            }
+                            empty::EmptyAction::Terminal { .. } => return Err(TurnError::Empty),
+                        }
+                    }
+                    empty_ladder.reset();
+                    let mut final_response = visible.clone();
+                    let stripped = truncation::strip_think_blocks(&final_response);
+                    let stripped = stripped.trim();
+                    if policy.repetition_guard
+                        && !final_response.contains("Repetition Detected")
+                        && stripped.chars().count() >= repetition::STOP_PATH_MIN_CHARS
+                        && repetition::is_runaway_repetition(stripped)
                     {
-                        return Err(TurnError::Empty);
+                        final_response = prompts::repetition_stopped();
                     }
-                    for delta in chunks {
-                        output.push(delta).await?;
+                    if let Some(ladder) = truncation_ladder.as_ref()
+                        && ladder.has_partial()
+                    {
+                        final_response = ladder.stitch(&final_response);
                     }
-                    Ok((
-                        ModelStep::Text(output.response, reasoning),
-                        output.prompt_tokens,
-                        output.usage,
-                    ))
+                    let changed = final_response != visible;
+                    if !has_streamed {
+                        if changed {
+                            if !final_response.is_empty() {
+                                output.push(final_response.clone()).await?;
+                            }
+                        } else {
+                            for delta in chunks {
+                                output.push(delta).await?;
+                            }
+                        }
+                    }
+                    let prompt_tokens = output.prompt_tokens;
+                    let usage = output.usage;
+                    truncation_ladder = None;
+                    request_tail.clear();
+                    output_cap = None;
+                    model.set_max_output_tokens(None);
+                    break (
+                        ModelStep::Text(final_response, reasoning),
+                        prompt_tokens,
+                        usage,
+                    );
                 }
                 ModelReply::ToolCalls {
                     calls,
                     content,
                     reasoning,
                 } => {
-                    if let Some(content) = content.filter(|text| !text.trim().is_empty()) {
-                        output.push(content).await?;
+                    let has_streamed = !output.response.trim().is_empty();
+                    let reply_content = content.filter(|text| !text.trim().is_empty());
+                    let stitched = truncation_ladder
+                        .as_ref()
+                        .filter(|ladder| ladder.has_partial())
+                        .map(|ladder| {
+                            let base = if has_streamed {
+                                output.response.clone()
+                            } else {
+                                reply_content.clone().unwrap_or_default()
+                            };
+                            ladder.stitch(&base)
+                        });
+                    let final_content = stitched.clone().or(reply_content);
+                    if let Some(content) = final_content.as_deref()
+                        && !has_streamed
+                    {
+                        output.push(content.to_owned()).await?;
                     }
+                    let visible_content = if !output.response.trim().is_empty() {
+                        Some(output.response)
+                    } else {
+                        final_content
+                    };
                     let prompt_tokens = output.prompt_tokens;
                     let usage = output.usage;
-                    Ok((
+                    empty_ladder.reset();
+                    truncation_ladder = None;
+                    request_tail.clear();
+                    output_cap = None;
+                    model.set_max_output_tokens(None);
+                    break (
                         ModelStep::Tools {
                             calls,
-                            content: (!output.response.trim().is_empty())
-                                .then_some(output.response),
+                            content: visible_content,
                             reasoning,
                         },
                         prompt_tokens,
                         usage,
-                    ))
+                    );
+                }
+                ModelReply::Truncated {
+                    text,
+                    tool_calls,
+                    reasoning,
+                } => {
+                    let fragment = text.clone();
+                    let ladder = truncation_ladder.get_or_insert_with(|| {
+                        truncation::TruncationLadder::new(policy.truncation.clone())
+                    });
+                    let action = ladder.handle(
+                        truncation::TruncatedReply {
+                            text,
+                            tool_calls,
+                            reasoning,
+                        },
+                        output.prompt_tokens,
+                        context_length,
+                    );
+                    match action {
+                        truncation::TruncationAction::ContinueText { nudge } => {
+                            if !fragment.trim().is_empty() {
+                                request_tail.push(Message::Assistant {
+                                    content: fragment,
+                                    reasoning: Vec::new(),
+                                });
+                            }
+                            request_tail.push(Message::User {
+                                content: nudge.to_owned(),
+                            });
+                            continue;
+                        }
+                        truncation::TruncationAction::RetryToolCall { output_cap: cap } => {
+                            output_cap = Some(cap);
+                            continue;
+                        }
+                        truncation::TruncationAction::Finish { response } => {
+                            let has_streamed = !output.response.trim().is_empty();
+                            if !has_streamed && !response.is_empty() {
+                                output.push(response.clone()).await?;
+                            }
+                            let prompt_tokens = output.prompt_tokens;
+                            let usage = output.usage;
+                            empty_ladder.reset();
+                            truncation_ladder = None;
+                            request_tail.clear();
+                            output_cap = None;
+                            model.set_max_output_tokens(None);
+                            break (ModelStep::Text(response, Vec::new()), prompt_tokens, usage);
+                        }
+                    }
                 }
             }
-        };
-        let (outcome, prompt_tokens, usage) = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(TurnError::Cancelled),
-            () = &mut deadline => return Err(TurnError::Deadline),
-            result = step => result?,
         };
         if let Some(usage) = usage {
             let record = pricing::usage_record(model.billing_route().as_ref(), usage);
             // Durable accounting must not fail an otherwise complete model call.
             let _ = session.record_usage(&record).await;
+        }
+        if let Some(prompt_tokens) = prompt_tokens {
+            last_prompt_tokens = Some(prompt_tokens);
         }
         // The provider's real prompt size judges whether the last compaction was effective.
         if let (Some(policy), Some(prompt_tokens)) = (&limits.compaction, prompt_tokens) {

@@ -194,6 +194,8 @@ pub struct SessionRow {
     pub started_at: f64,
     pub message_count: usize,
     pub source: String,
+    pub pinned: bool,
+    pub archived: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -286,6 +288,11 @@ pub fn parse_session_list(value: &Value) -> Vec<SessionRow> {
                         .and_then(Value::as_u64)
                         .unwrap_or(0) as usize,
                     source: string_field(row, "source"),
+                    pinned: row.get("pinned").and_then(Value::as_bool).unwrap_or(false),
+                    archived: row
+                        .get("archived")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                 })
                 .collect()
         })

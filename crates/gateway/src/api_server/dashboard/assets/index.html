@@ -57,6 +57,7 @@
         <div class="panel-head">
           <input id="sessions-filter" type="search" placeholder="Filter by title or id">
           <button type="button" id="sessions-reload" class="secondary">Reload</button>
+          <button type="button" id="sessions-new" class="secondary">New session</button>
         </div>
         <ul id="sessions-list" class="list"></ul>
       </div>
@@ -92,6 +93,16 @@
       <p class="muted">Configured model route, providers and curated model catalogs.</p>
     </div>
     <div id="models-summary" class="card"></div>
+    <form id="model-set-form" class="card inline-form">
+      <h2>Set main model</h2>
+      <div class="form-row">
+        <label>Provider <input id="model-provider" type="text" placeholder="openrouter"></label>
+        <label>Model <input id="model-name" type="text" placeholder="model-id"></label>
+        <label>Base URL <input id="model-base-url" type="text" placeholder="optional"></label>
+      </div>
+      <button type="submit">Save model</button>
+      <span id="model-set-status" class="muted small"></span>
+    </form>
     <div id="models-list" class="grid"></div>
   </section>
 

@@ -9,8 +9,10 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{
-    App, ClarifyUi, ConnectionState, PendingPrompt, PromptKind, Role, SessionPickerState, short_id,
+    App, ClarifyUi, ConnectionState, ModelPickerState, PanelState, PendingPrompt, PromptKind, Role,
+    SessionPickerState, short_id,
 };
+use crate::markdown;
 use crate::protocol::{ToolStatus, ToolTrace, truncate_chars};
 
 const MAX_INPUT_LINES: usize = 5;
@@ -21,9 +23,11 @@ pub fn render_app(frame: &mut Frame, app: &App) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let picker_active = app.overlay.is_some() && app.visible_prompt_index().is_none();
+    let panel_active = app.panel.is_some() && app.visible_prompt_index().is_none();
+    let picker_active =
+        app.overlay.is_some() && app.visible_prompt_index().is_none() && !panel_active;
     let prompt_index = app.visible_prompt_index();
-    let palette = if prompt_index.is_none() && !picker_active {
+    let palette = if prompt_index.is_none() && !picker_active && !panel_active {
         app.palette_matches()
     } else {
         Vec::new()
@@ -38,6 +42,20 @@ pub fn render_app(frame: &mut Frame, app: &App) {
         height: footer_height,
     };
 
+    if panel_active {
+        let body = Rect {
+            x: area.x,
+            y: area.y,
+            width: area.width,
+            height: body_height,
+        };
+        if let Some(PanelState::ModelPicker(picker)) = app.panel.as_ref() {
+            render_model_picker(frame, body, picker, app);
+        }
+        render_footer(frame, footer_area, app, FooterMode::Panel);
+        return;
+    }
+
     if picker_active {
         let body = Rect {
             x: area.x,
@@ -46,7 +64,7 @@ pub fn render_app(frame: &mut Frame, app: &App) {
             height: body_height,
         };
         if let Some(picker) = app.overlay.as_ref() {
-            render_picker(frame, body, picker);
+            render_picker(frame, body, picker, app);
         }
         render_footer(frame, footer_area, app, FooterMode::Picker);
         return;
@@ -133,6 +151,7 @@ fn render_transcript(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+    let palette = &app.theme.palette;
     let mut lines = Vec::new();
     for entry in &app.transcript {
         match entry.role {
@@ -144,24 +163,25 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
                     "      ",
                     width,
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(palette.user)
                         .add_modifier(Modifier::BOLD),
                     Style::default(),
                 );
             }
             Role::Assistant => {
-                push_tool_lines(&mut lines, &entry.tools, width);
+                push_tool_lines(&mut lines, &entry.tools, width, palette);
                 if !entry.text.is_empty() {
-                    push_prefixed(
+                    push_markdown_prefixed(
                         &mut lines,
                         &entry.text,
                         "hermes › ",
                         "         ",
                         width,
                         Style::default()
-                            .fg(Color::Green)
+                            .fg(palette.assistant)
                             .add_modifier(Modifier::BOLD),
                         Style::default(),
+                        palette,
                     );
                 }
             }
@@ -172,15 +192,15 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
                     "• ",
                     "  ",
                     width,
-                    Style::default().fg(Color::Yellow),
-                    Style::default().fg(Color::Gray),
+                    Style::default().fg(palette.system),
+                    Style::default().fg(palette.system_text),
                 );
             }
             Role::Tool => {
                 for line in wrap_text(&entry.text, width.saturating_sub(4).max(1)) {
                     lines.push(Line::from(Span::styled(
                         format!("  ⚒ {line}"),
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(palette.tool),
                     )));
                 }
             }
@@ -191,35 +211,38 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
                     "✕ ",
                     "  ",
                     width,
-                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                    Style::default().fg(Color::Red),
+                    Style::default()
+                        .fg(palette.error)
+                        .add_modifier(Modifier::BOLD),
+                    Style::default().fg(palette.error),
                 );
             }
         }
     }
     if let Some(streaming) = &app.streaming {
-        push_tool_lines(&mut lines, &streaming.tools, width);
+        push_tool_lines(&mut lines, &streaming.tools, width, palette);
         if streaming.text.is_empty() && app.running {
             lines.push(Line::from(vec![
                 Span::styled(
                     "hermes › ",
                     Style::default()
-                        .fg(Color::Green)
+                        .fg(palette.assistant)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled("…", Style::default().fg(Color::DarkGray)),
+                Span::styled("…", Style::default().fg(palette.muted)),
             ]));
         } else if !streaming.text.is_empty() {
-            push_prefixed(
+            push_markdown_prefixed(
                 &mut lines,
                 &streaming.text,
                 "hermes › ",
                 "         ",
                 width,
                 Style::default()
-                    .fg(Color::Green)
+                    .fg(palette.assistant)
                     .add_modifier(Modifier::BOLD),
                 Style::default(),
+                palette,
             );
         }
     } else if app.running {
@@ -227,17 +250,17 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
             Span::styled(
                 "hermes › ",
                 Style::default()
-                    .fg(Color::Green)
+                    .fg(palette.assistant)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("…", Style::default().fg(Color::DarkGray)),
+            Span::styled("…", Style::default().fg(palette.muted)),
         ]));
     }
     if lines.is_empty() {
         lines.push(Line::from(Span::styled(
             "Hermes TUI",
             Style::default()
-                .fg(Color::Cyan)
+                .fg(palette.accent)
                 .add_modifier(Modifier::BOLD),
         )));
         for line in wrap_text(
@@ -246,14 +269,48 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         ) {
             lines.push(Line::from(Span::styled(
                 line,
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(palette.muted),
             )));
         }
     }
     lines
 }
 
-fn push_tool_lines(lines: &mut Vec<Line<'static>>, tools: &[ToolTrace], width: usize) {
+#[allow(clippy::too_many_arguments)]
+fn push_markdown_prefixed(
+    lines: &mut Vec<Line<'static>>,
+    text: &str,
+    first_prefix: &str,
+    continuation_prefix: &str,
+    width: usize,
+    prefix_style: Style,
+    base_style: Style,
+    palette: &crate::theme::Palette,
+) {
+    let width = width.max(1);
+    let cont_width = UnicodeWidthStr::width(continuation_prefix);
+    let content_width = width.saturating_sub(cont_width).max(1);
+    let rendered = markdown::markdown_lines(text, content_width, palette, base_style);
+    for (index, line) in rendered.into_iter().enumerate() {
+        let mut spans = vec![Span::styled(
+            if index == 0 {
+                first_prefix.to_owned()
+            } else {
+                continuation_prefix.to_owned()
+            },
+            prefix_style,
+        )];
+        spans.extend(line.spans);
+        lines.push(Line::from(spans));
+    }
+}
+
+fn push_tool_lines(
+    lines: &mut Vec<Line<'static>>,
+    tools: &[ToolTrace],
+    width: usize,
+    palette: &crate::theme::Palette,
+) {
     for tool in tools {
         let glyph = match tool.status {
             ToolStatus::Running => "…",
@@ -270,9 +327,9 @@ fn push_tool_lines(lines: &mut Vec<Line<'static>>, tools: &[ToolTrace], width: u
             text.push_str(&truncate_chars(detail.trim(), 80));
         }
         let style = if tool.status == ToolStatus::Blocked {
-            Style::default().fg(Color::Red)
+            Style::default().fg(palette.error)
         } else {
-            Style::default().fg(Color::DarkGray)
+            Style::default().fg(palette.tool)
         };
         for line in wrap_text(&text, width.max(1)) {
             lines.push(Line::from(Span::styled(line, style)));
@@ -390,13 +447,29 @@ fn render_palette(
         } else {
             format!(" {}", command.args_hint)
         };
-        let text = format!("{marker}/{}{hint} — {}", command.name, command.description);
+        let aliases = if command.aliases.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " ({})",
+                command
+                    .aliases
+                    .iter()
+                    .map(|alias| format!("/{alias}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        let text = format!(
+            "{marker}/{}{hint}{aliases} — {}",
+            command.name, command.description
+        );
         let style = if index == selected {
             Style::default()
-                .fg(Color::Cyan)
+                .fg(app.theme.palette.accent)
                 .add_modifier(Modifier::BOLD | Modifier::REVERSED)
         } else {
-            Style::default().fg(Color::Gray)
+            Style::default().fg(app.theme.palette.system_text)
         };
         lines.push(Line::from(Span::styled(text, style)));
     }
@@ -683,17 +756,18 @@ fn clarify_content(clarify: &ClarifyUi, width: usize) -> (String, Vec<Line<'stat
     (title, lines)
 }
 
-fn render_picker(frame: &mut Frame, area: Rect, picker: &SessionPickerState) {
+fn render_picker(frame: &mut Frame, area: Rect, picker: &SessionPickerState, app: &App) {
     if area.width == 0 || area.height == 0 {
         return;
     }
+    let palette = &app.theme.palette;
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan))
+        .border_style(Style::default().fg(palette.accent))
         .title(Span::styled(
             " Sessions ",
             Style::default()
-                .fg(Color::Cyan)
+                .fg(palette.accent)
                 .add_modifier(Modifier::BOLD),
         ));
     let inner_width = area.width.saturating_sub(2).max(1) as usize;
@@ -736,7 +810,78 @@ fn render_picker(frame: &mut Frame, area: Rect, picker: &SessionPickerState) {
             let text = truncate_chars(&text, inner_width);
             let style = if offset == selected {
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
+            lines.push(Line::from(Span::styled(text, style)));
+        }
+    }
+    let paragraph = Paragraph::new(Text::from(lines)).block(block);
+    frame.render_widget(paragraph, area);
+}
+
+fn render_model_picker(frame: &mut Frame, area: Rect, picker: &ModelPickerState, app: &App) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let palette = &app.theme.palette;
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.accent))
+        .title(Span::styled(
+            " Models ",
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner_width = area.width.saturating_sub(2).max(1) as usize;
+    let inner_height = area.height.saturating_sub(2).max(1) as usize;
+    let mut lines = Vec::new();
+    let header = if picker.current_model.is_empty() {
+        "current: (not set)".to_owned()
+    } else if picker.current_provider.is_empty() {
+        format!("current: {}", picker.current_model)
+    } else {
+        format!(
+            "current: {} ({})",
+            picker.current_model, picker.current_provider
+        )
+    };
+    lines.push(Line::from(Span::styled(
+        truncate_chars(&header, inner_width),
+        Style::default().fg(palette.muted),
+    )));
+    let available = inner_height.saturating_sub(1).max(1);
+    if picker.rows.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "No configured models. Esc to cancel.",
+            Style::default().fg(palette.system_text),
+        )));
+    } else {
+        let selected = picker.selected.min(picker.rows.len() - 1);
+        let start = (selected + 1)
+            .saturating_sub(available)
+            .min(picker.rows.len().saturating_sub(available));
+        for (offset, row) in picker.rows.iter().enumerate().skip(start).take(available) {
+            let marker = if offset == selected { "▸ " } else { "  " };
+            let current = if row.is_current { " · current" } else { "" };
+            let auth = if row.authenticated {
+                ""
+            } else {
+                " · needs key"
+            };
+            let text = truncate_chars(
+                &format!(
+                    "{marker}{} · {}{current}{auth}",
+                    row.model, row.provider_label
+                ),
+                inner_width,
+            );
+            let style = if offset == selected {
+                Style::default()
+                    .fg(palette.accent)
                     .add_modifier(Modifier::BOLD | Modifier::REVERSED)
             } else {
                 Style::default()
@@ -751,6 +896,7 @@ fn render_picker(frame: &mut Frame, area: Rect, picker: &SessionPickerState) {
 enum FooterMode<'a> {
     Chat,
     Picker,
+    Panel,
     Prompt(&'a PendingPrompt),
 }
 
@@ -829,6 +975,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, mode: FooterMode<'_>)
             FooterMode::Picker => {
                 "↑/↓ select · Enter resume · 1-9 quick pick · n new · Esc cancel".to_owned()
             }
+            FooterMode::Panel => "↑/↓ select model · Enter apply · Esc cancel".to_owned(),
             FooterMode::Prompt(prompt) => match &prompt.kind {
                 PromptKind::Approval(_) => {
                     "↑/↓ select · Enter confirm · 1-N or o/s/a/d quick pick · Esc deny".to_owned()

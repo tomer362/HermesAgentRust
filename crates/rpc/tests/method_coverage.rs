@@ -463,6 +463,18 @@ async fn stdio_session_management_tools_commands_and_goal_methods() {
             .unwrap()
             .contains("Goal (active")
     );
+    let contract = wire
+        .result(
+            "slash.exec",
+            json!({"session_id": sid, "command": "/goal Build coverage\nverify: cargo test passes"}),
+        )
+        .await;
+    let contract_output = contract["output"].as_str().unwrap();
+    assert!(
+        contract_output.contains("Completion contract:"),
+        "{contract}"
+    );
+    assert!(contract_output.contains("- Verification: cargo test passes"));
     let goal_add = wire
         .result(
             "slash.exec",
@@ -475,6 +487,71 @@ async fn stdio_session_management_tools_commands_and_goal_methods() {
             .unwrap()
             .contains("Added subgoal 1")
     );
+    let gate_add = wire
+        .result(
+            "slash.exec",
+            json!({"session_id": sid, "command": "/goal gate add echo ok"}),
+        )
+        .await;
+    assert!(
+        gate_add["output"]
+            .as_str()
+            .unwrap()
+            .contains("Gate added: $ echo ok"),
+        "{gate_add}"
+    );
+    let gate_list = wire
+        .result(
+            "slash.exec",
+            json!({"session_id": sid, "command": "/goal gate list"}),
+        )
+        .await;
+    assert!(
+        gate_list["output"]
+            .as_str()
+            .unwrap()
+            .contains("- 1. $ echo ok"),
+        "{gate_list}"
+    );
+    let waited = wire
+        .result(
+            "slash.exec",
+            json!({"session_id": sid, "command": format!("/goal wait {} CI green", std::process::id())}),
+        )
+        .await;
+    assert!(
+        waited["output"]
+            .as_str()
+            .unwrap()
+            .contains("Goal parked on pid"),
+        "{waited}"
+    );
+    let parked_status = wire
+        .result(
+            "slash.exec",
+            json!({"session_id": sid, "command": "/goal status"}),
+        )
+        .await;
+    assert!(
+        parked_status["output"]
+            .as_str()
+            .unwrap()
+            .contains("Goal (parked"),
+        "{parked_status}"
+    );
+    let unwait = wire
+        .result(
+            "slash.exec",
+            json!({"session_id": sid, "command": "/goal unwait"}),
+        )
+        .await;
+    assert!(
+        unwait["output"]
+            .as_str()
+            .unwrap()
+            .contains("Wait barrier cleared"),
+        "{unwait}"
+    );
     let read_control = wire
         .result("session.control.read", json!({"session_id": sid}))
         .await;
@@ -485,6 +562,32 @@ async fn stdio_session_management_tools_commands_and_goal_methods() {
     );
     assert_eq!(read_control["control"]["loop"], Value::Null);
     assert!(read_control["control"]["revision"].as_str().unwrap().len() == 64);
+    let gate_action = wire
+        .result(
+            "session.control",
+            json!({"session_id": sid, "action": "gate.add", "args": {"command": "true"}}),
+        )
+        .await;
+    assert!(
+        gate_action["dispatch"]["output"]
+            .as_str()
+            .unwrap()
+            .contains("Gate added: $ true"),
+        "{gate_action}"
+    );
+    let gate_remove = wire
+        .result(
+            "session.control",
+            json!({"session_id": sid, "action": "gate.remove", "args": {"index": 1}}),
+        )
+        .await;
+    assert!(
+        gate_remove["dispatch"]["output"]
+            .as_str()
+            .unwrap()
+            .contains("Gate removed: $ echo ok"),
+        "{gate_remove}"
+    );
     let paused = wire
         .result(
             "session.control",

@@ -216,14 +216,91 @@
       meta.textContent = [record.id || id, record.model || "", (record.message_count || 0) + " messages"].join(" · ");
       const actions = document.createElement("div");
       actions.className = "panel-head";
-      const chatButton = document.createElement("button");
-      chatButton.type = "button";
-      chatButton.textContent = "Open in Chat";
-      chatButton.addEventListener("click", () => switchTab("chat"));
+      const actionButton = (label, handler) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = label;
+        button.className = "secondary";
+        button.addEventListener("click", handler);
+        return button;
+      };
+      const chatButton = actionButton("Open in Chat", () => switchTab("chat"));
       actions.append(chatButton);
+      actions.append(actionButton(record.pinned ? "Unpin" : "Pin", async () => {
+        try {
+          await api("/api/sessions/" + encodeURIComponent(id), {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ pinned: !record.pinned }),
+          });
+          await loadSessions();
+          await openSession(id);
+        } catch (err) { detail.textContent = "Pin failed: " + err.message; }
+      }));
+      actions.append(actionButton(record.archived ? "Unarchive" : "Archive", async () => {
+        try {
+          await api("/api/sessions/" + encodeURIComponent(id), {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ archived: !record.archived }),
+          });
+          await loadSessions();
+          await openSession(id);
+        } catch (err) { detail.textContent = "Archive failed: " + err.message; }
+      }));
+      actions.append(actionButton("Rename", async () => {
+        const title = window.prompt("Session title", sessionTitle(record));
+        if (title === null) return;
+        try {
+          await api("/api/sessions/" + encodeURIComponent(id), {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ title }),
+          });
+          await loadSessions();
+          await openSession(id);
+        } catch (err) { detail.textContent = "Rename failed: " + err.message; }
+      }));
+      actions.append(actionButton("Fork", async () => {
+        try {
+          const fork = await api("/api/sessions/" + encodeURIComponent(id) + "/fork", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({}),
+          });
+          const forkId = (fork.session && fork.session.id) || fork.id;
+          await loadSessions();
+          if (forkId) await openSession(forkId);
+        } catch (err) { detail.textContent = "Fork failed: " + err.message; }
+      }));
+      actions.append(actionButton("Export JSON", async () => {
+        try {
+          const exported = await api("/api/sessions/" + encodeURIComponent(id) + "/export");
+          const blob = new Blob([JSON.stringify(exported, null, 2)], { type: "application/json" });
+          const link = document.createElement("a");
+          link.href = URL.createObjectURL(blob);
+          link.download = id + ".json";
+          link.click();
+          URL.revokeObjectURL(link.href);
+        } catch (err) { detail.textContent = "Export failed: " + err.message; }
+      }));
+      actions.append(actionButton("Delete", async () => {
+        if (!window.confirm("Delete session " + id + "?")) return;
+        try {
+          await api("/api/sessions/" + encodeURIComponent(id), { method: "DELETE" });
+          state.selectedSession = null;
+          detail.textContent = "Session deleted.";
+          await loadSessions();
+        } catch (err) { detail.textContent = "Delete failed: " + err.message; }
+      }));
+      const statusLine = document.createElement("p");
+      statusLine.className = "muted small";
+      api("/api/sessions/" + encodeURIComponent(id) + "/status")
+        .then((status) => { statusLine.textContent = "Status: " + (status.status || "unknown"); })
+        .catch(() => {});
       const transcript = document.createElement("div");
       renderTranscript(transcript, messages.messages || messages.data || []);
-      detail.append(heading, meta, actions, transcript);
+      detail.append(heading, meta, actions, statusLine, transcript);
     } catch (err) {
       detail.textContent = "Failed to load session: " + err.message;
     }
@@ -448,6 +525,48 @@
       }
     });
     $("sessions-reload").addEventListener("click", loadSessions);
+    const newSessionButton = $("sessions-new");
+    if (newSessionButton) {
+      newSessionButton.addEventListener("click", async () => {
+        try {
+          const created = await api("/api/sessions", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: newSessionId(), source: "dashboard" }),
+          });
+          const createdId = (created.session && created.session.id) || created.id;
+          await loadSessions();
+          if (createdId) await openSession(createdId);
+        } catch (err) {
+          $("sessions-list").textContent = "Create failed: " + err.message;
+        }
+      });
+    }
+    const modelForm = $("model-set-form");
+    if (modelForm) {
+      modelForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const status = $("model-set-status");
+        try {
+          const body = {
+            scope: "main",
+            provider: $("model-provider").value.trim(),
+            model: $("model-name").value.trim(),
+            base_url: $("model-base-url").value.trim(),
+          };
+          if (!body.model) { status.textContent = "Model is required."; return; }
+          await api("/api/model/set", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          });
+          status.textContent = "Saved " + body.model;
+          await loadModels();
+        } catch (err) {
+          status.textContent = "Save failed: " + err.message;
+        }
+      });
+    }
     $("sessions-filter").addEventListener("input", renderSessions);
     const oidcLink = $("login-oidc");
     if (oidcLink) {

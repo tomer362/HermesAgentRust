@@ -27,6 +27,17 @@ with `include_str!`; CI needs no Node toolchain.
   `Authorization: Bearer`, `X-Hermes-Session-Token`, or a login-minted session
   cookie. Comparisons are constant-time; bearer wins over other credentials.
   Login mints a random 256-bit, 12 h, in-memory session; logout revokes it.
+  Password login is throttled to 10 attempts / 60 s per peer address (in-memory
+  sliding window, 4096-bucket cap, 429 `Too many login attempts`). Auth events
+  append JSON lines to `<profile>/logs/dashboard-auth.log` with token-like fields
+  dropped, values bounded to 256 chars, and 5 MiB x 3 rotation.
+- **OIDC refresh**: an expired opaque OIDC cookie session is transparently
+  refreshed once through the configured provider's `grant_type=refresh_token`
+  endpoint (rotated refresh token persisted, `expires_at`/`expires_in` renewed,
+  cookie re-issued) while the record is within a 30 day refresh grace window.
+  Refresh success/failure is audited; a rotated refresh token is revoked on
+  logout. Refresh failures reject the session (expired) or return 503
+  (provider unreachable) without dropping the cookies.
 - **Cookies / CSRF**: `hermes_session_at` is `HttpOnly`, `SameSite=Lax`,
   `Path=/`, and `Secure` + `__Host-` under HTTPS (`X-Forwarded-Proto: https`).
   Cookie-authenticated unsafe requests require `Origin` to match the listener
@@ -74,6 +85,17 @@ with `include_str!`; CI needs no Node toolchain.
   `GET /api/sessions/{id}/messages` (limit/offset/order validation, normalized
   stored `Message` rows to OpenAI-style wire rows, pagination envelope), and
   `POST /api/sessions/{id}/chat` synchronous completion.
+- **Session mutations**: dashboard-authenticated `POST /api/sessions` (create),
+  `PATCH /api/sessions/{id}` (rename/title, pin, archive, hidden, unread,
+  end_reason), `DELETE /api/sessions/{id}`, `POST /api/sessions/{id}/fork`,
+  `POST /api/sessions/{id}/model` (session model lock), `GET
+  /api/sessions/{id}/export` (session metadata + full message transcript),
+  and `GET /api/sessions/{id}/status` (derived lifecycle/status projection).
+  Dashboard requests reuse the same bounded SQLite session-resource rules as
+  the API-key gateway routes (title conflict validation, deleted-id tombstone
+  fence, orphaned children, on-disk session snapshot cleanup) and resolve
+  exact id / title / unique prefix targets. Gateway API-key callers keep the
+  existing `/api/sessions` behavior.
 - **Chat streaming**: `POST /api/sessions/{id}/chat/stream` emits named SSE
   events (`run.started`, `message.started`, `assistant.delta`,
   `tool.started`, `tool.completed`, `approval.request`, `assistant.completed`,
@@ -89,6 +111,13 @@ with `include_str!`; CI needs no Node toolchain.
   with 16 MiB frame cap, bounded per-connection mailbox, bounded replay ring,
   and a 64-session live-session cap that evicts idle unsubscribed sessions or
   refuses with `SESSION_BUSY`. 32 concurrent dashboard WS connections max.
+- **WebSocket event channels (`/api/pub`, `/api/events`)**: same ticket /
+  token / cookie / bearer auth gate and host guard. `?channel=` must match
+  `A-Za-z0-9._-` (1-128 chars). `/api/pub` accepts bounded text/binary frames
+  (1 MiB) and fans them out over `/api/events` subscribers on the same channel
+  (bounded 64-frame broadcast buffer, 256 channels, 64 subscribers/channel,
+  32 concurrent sidecar sockets; slow subscribers receive a `lagged` JSON
+  frame). Channels are cleaned up when their last subscriber leaves.
 - **WebSocket PTY (`/api/pty`)**: same ticket/cookie/bearer auth gate; bridges
   the local `hermes-exec` PTY backend to binary output frames and text/binary
   input, consumes `\x1b[RESIZE:cols;rows]` and JSON `resize`/`cancel`/`input`
@@ -101,8 +130,13 @@ with `include_str!`; CI needs no Node toolchain.
   per-connection cancellation that kills the process. 4 concurrent consoles.
 - **Models / providers**: `GET /api/model/options` (also `/api/providers` and
   `/api/models`): canonical provider catalog with curated models, credential
-  presence, current flags, configured custom providers and a saved-current-route
-  fallback; `GET /api/model/recommended-default`.
+  presence resolved through the profile's layered `.env` (`ProfileEnv`) plus
+  the process environment, current flags, configured custom providers and a
+  saved-current-route fallback; `GET /api/model/recommended-default`.
+  `POST /api/model/set` supports the `main` scope only: it atomically updates
+  `model.default`, `model.provider` and `model.base_url` in `config.yaml`
+  (comment-preserving dotted edits; rejects `api_key` writes and auxiliary
+  slots).
 - **Config / env redaction**: `GET /api/config` strips top-level `_` keys,
   flattens the model section like upstream `_normalize_config_for_web`, masks
   credential-shaped keys to `***` while preserving `${VAR}` placeholders, and
@@ -119,8 +153,10 @@ with `include_str!`; CI needs no Node toolchain.
   `/assets/dashboard.js`, `/assets/login.js`, `/favicon.svg` / `/favicon.ico`
   implement token login, logout, status cards, session browser with transcript,
   live SSE chat, models, redacted config and tools/skills views without any
-  external asset or network fetch. The login pages reveal a self-hosted OIDC
-  button when `/api/auth/providers` advertises it, and the chat tab has a
+  external asset or network fetch. Session detail exposes create, rename, pin,
+  archive, fork, export, delete and status actions; the Models tab reads live
+  options and saves the main model route. The login pages reveal a self-hosted
+  OIDC button when `/api/auth/providers` advertises it, and the chat tab has a
   `Connect WS` affordance that mints a ticket and opens `/api/ws` (chat
   submission still uses the SSE path).
 
@@ -135,18 +171,22 @@ with `include_str!`; CI needs no Node toolchain.
   512 via JWKS; ES*/PS* algorithms are rejected. If discovery omits `jwks_uri`
   the port requires `userinfo_endpoint` and validates claims there instead of
   a signature (a deliberate bounded fallback for loopback IdPs). No completed-
-  callback replay cache, audit log, body-limit middleware, public-host
-  redirect, password rate limiting, or private-launch refusal. Session expiry
-  uses the token `expires_in` capped at 12 h and there is no silent refresh.
-- **WebSocket chat limits**: `/api/pub` and `/api/events` PTY sidecar
-  broadcast channels are not ported; `/api/ws` always uses the in-process
-  `hermes-rpc` profile backend (`source=tui`, `tui_gateway` method surface)
-  rather than the dashboard's SSE runtime path, and has no profile binding,
-  host-terminal/audio socket ticket scoping, close-time socket revocation on
-  logout for already-open sockets, subprotocol ticket transport
-  (`hermes-gateway-ticket.*`) or `?internal=` server credential. Failure
-  before upgrade returns HTTP 401 rather than Starlette's pre-accept close
-  codes.
+  callback replay cache, auth body-limit middleware, public-host redirect,
+  native RFC 8252 browser flow, refresh single-flight/replay cache, or
+  private-launch refusal. Session expiry uses the token `expires_in` capped at
+  12 h; expired cookie sessions refresh once per request through the OIDC
+  provider (no proactive background refresh and WebSocket cookie upgrades still
+  reject an expired record).
+- **WebSocket chat limits**: `/api/ws` always uses the in-process `hermes-rpc`
+  profile backend (`source=tui`, `tui_gateway` method surface) rather than the
+  dashboard's SSE runtime path, and has no profile binding, host-terminal/audio
+  socket ticket scoping, close-time socket revocation on logout for already-open
+  sockets, subprotocol ticket transport (`hermes-gateway-ticket.*`) or
+  `?internal=` server credential. Failure before upgrade returns HTTP 401
+  rather than Starlette's pre-accept close codes. `/api/pub`/`/api/events` are
+  channel fan-out sidecars only; the PTY child does not yet publish its
+  `tui_gateway` emits into `/api/pub`, and subscriptions are process-local (no
+  cross-gateway relay).
 - **PTY/console limits**: `/api/pty` launches the local shell/`?command=`
   rather than the Node `hermes --tui` child; no keep-alive PTY registry,
   reattach, active-session marker file, workspace picker, terminal-size query
@@ -157,12 +197,16 @@ with `include_str!`; CI needs no Node toolchain.
   emits upstream-shaped ready/output/complete/error frames.
 - **One profile per listener**: no `?profile=` switching; the dashboard reads and
   writes the profile served by this gateway only.
-- **Session mutations**: no create/fork/delete/rename/archive/pin/patch/import/
-  prune/bulk-delete/export/search/timeline/around endpoints. Chat routes accept a
-  new session id and auto-create it (upstream requires an existing row first).
-  Compression-chain projection, hidden/child lineage rules, newest-descendant
-  resolution, active-session lease guards and lifecycle maintenance are not
-  ported.
+- **Session mutations**: create/rename/pin/archive/delete/export/fork/model-lock
+  and status are ported, but there are still no import/prune/bulk-delete/
+  mutation-snapshot/revision-receipt/search/timeline/around routes and no
+  simulated-vs-destructive profile rule (`?profile=` is ignored). Chat routes
+  still accept a new session id and auto-create it (upstream requires an
+  existing row first). Compression-chain projection, hidden/child lineage
+  rules, newest-descendant resolution, active-session lease guards and lifecycle
+  maintenance are not ported; export emits the session row plus active and
+  compacted messages in storage order rather than upstream's streaming
+  keyset-paged JSON encoder.
 - **Message projection**: stored Rust `Message` payloads are normalized to
   OpenAI-style wire rows; upstream display-only projections (compaction summary
   replacement, scaffold hiding, steer/withheld prompt text, tool labels,
@@ -182,9 +226,12 @@ with `include_str!`; CI needs no Node toolchain.
   durable `/v1/runs` status entry.
 - **Models**: offline canonical catalog + profile custom providers only; no live
   provider probes, credential pools/quotas/usage windows, pricing/capability
-  metadata, models.dev merge, model assignment writes (`/api/model/set`), or
-  auxiliary/MoA slot editing.
-- **Config / env writes**: read-only. No `PUT /api/config`, raw YAML editing,
+  metadata, models.dev merge, auxiliary/MoA slot editing, auxiliary scope on
+  `/api/model/set`, or model assignment side effects on live sessions (the
+  saved default applies to new sessions; per-session locks use
+  `/api/sessions/{id}/model`).
+- **Config / env writes**: config/env remain read-only except the bounded
+  main-model assignment route above. No `PUT /api/config`, raw YAML editing,
   env set/delete/reveal, custom endpoint CRUD/validate, provider OAuth, or
   dashboard font/theme/plugin persistence. `/api/env` catalog provider metadata
   is simplified (provider grouping/category metadata are not derived from the
@@ -213,4 +260,4 @@ with `include_str!`; CI needs no Node toolchain.
 - **UI scope**: the embedded client is intentionally lightweight vanilla
   JS/CSS rather than a port of the React `web/` SPA; it does not implement
   theming, i18n, plugin tabs, keyboard shortcuts, attachments/uploads, approvals,
-  session search or config editing.
+  session search, full config editing or the `/api/events` sidebar feed.

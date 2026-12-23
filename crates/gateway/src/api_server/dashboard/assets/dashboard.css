@@ -122,3 +122,9 @@ form button[type="submit"] { margin-top: 0.75rem; width: 100%; padding: 0.65rem 
 .badge.off { color: var(--muted); }
 .footer { text-align: center; padding: 1rem; font-size: 0.78rem; }
 code { font-family: var(--mono); }
+
+.inline-form { margin-bottom: 1rem; }
+.inline-form h2 { margin-top: 0; }
+.form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.6rem; }
+.form-row label { display: grid; gap: 0.25rem; font-size: 0.78rem; color: var(--muted); }
+.inline-form button[type="submit"] { width: auto; margin-top: 0.75rem; }

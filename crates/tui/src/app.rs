@@ -18,6 +18,7 @@ use crate::protocol::{
     parse_events_since, parse_open_requests, parse_server_request, parse_session_create_result,
     parse_session_list, parse_session_snapshot, truncate_chars,
 };
+use crate::theme::{Theme, ThemeName};
 
 pub const RECOVERY_LIMIT: usize = 3;
 pub const RECOVERY_WINDOW_MS: u64 = 60_000;
@@ -176,6 +177,42 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
         description: "show the active profile and path",
     },
     SlashCommandDef {
+        name: "queue",
+        aliases: &["q"],
+        args_hint: "[list|add|edit|remove|move|clear|steer] [args]",
+        description: "inspect or edit queued messages",
+    },
+    SlashCommandDef {
+        name: "steer",
+        aliases: &["s"],
+        args_hint: "<message>",
+        description: "steer the running turn (queues when idle)",
+    },
+    SlashCommandDef {
+        name: "models",
+        aliases: &[],
+        args_hint: "",
+        description: "pick a session model",
+    },
+    SlashCommandDef {
+        name: "theme",
+        aliases: &[],
+        args_hint: "[dark|light|auto]",
+        description: "switch the client color theme",
+    },
+    SlashCommandDef {
+        name: "copy",
+        aliases: &[],
+        args_hint: "[N|all]",
+        description: "copy an assistant reply to the clipboard",
+    },
+    SlashCommandDef {
+        name: "export",
+        aliases: &["save"],
+        args_hint: "[path]",
+        description: "export the transcript as markdown",
+    },
+    SlashCommandDef {
         name: "quit",
         aliases: &["exit"],
         args_hint: "",
@@ -251,6 +288,103 @@ pub struct SessionPickerState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelOptionRow {
+    pub provider: String,
+    pub provider_label: String,
+    pub model: String,
+    pub is_current: bool,
+    pub authenticated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelPickerState {
+    pub rows: Vec<ModelOptionRow>,
+    pub selected: usize,
+    pub current_model: String,
+    pub current_provider: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PanelState {
+    ModelPicker(ModelPickerState),
+}
+
+impl ModelPickerState {
+    pub fn from_value(value: &Value) -> Self {
+        let current_model = value
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let current_provider = value
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let mut rows = Vec::new();
+        if let Some(providers) = value.get("providers").and_then(Value::as_array) {
+            for provider in providers {
+                let slug = provider
+                    .get("slug")
+                    .or_else(|| provider.get("provider"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let label = provider
+                    .get("label")
+                    .or_else(|| provider.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&slug)
+                    .to_owned();
+                let is_current = provider
+                    .get("is_current")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let authenticated = provider
+                    .get("authenticated")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let models = provider
+                    .get("models")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for model in models {
+                    let Some(model) = model.as_str().map(str::trim).filter(|m| !m.is_empty())
+                    else {
+                        continue;
+                    };
+                    rows.push(ModelOptionRow {
+                        provider: slug.clone(),
+                        provider_label: label.clone(),
+                        model: model.to_owned(),
+                        is_current: is_current
+                            && (current_model.is_empty() || model == current_model),
+                        authenticated,
+                    });
+                }
+            }
+        }
+        rows.sort_by_key(|row| {
+            (
+                !row.is_current,
+                !row.authenticated,
+                row.provider_label.clone(),
+                row.model.clone(),
+            )
+        });
+        rows.truncate(200);
+        let selected = rows.iter().position(|row| row.is_current).unwrap_or(0);
+        Self {
+            rows,
+            selected,
+            current_model,
+            current_provider,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovalUi {
     pub prompt: ApprovalPrompt,
     pub selected: usize,
@@ -288,6 +422,12 @@ pub struct PendingPrompt {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalAction {
+    CopyText { text: String },
+    WriteFile { path: String, content: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
     Request {
         tag: RequestTag,
@@ -302,6 +442,9 @@ pub enum Effect {
         id: Value,
         code: i32,
         message: String,
+    },
+    Local {
+        action: LocalAction,
     },
     Quit,
     Reconnect {
@@ -346,6 +489,17 @@ pub enum RequestTag {
     ShellExec {
         session_id: String,
         command: String,
+    },
+    ModelOptions,
+    SetModel {
+        session_id: String,
+        model: String,
+        provider: String,
+    },
+    Steer {
+        session_id: String,
+        text: String,
+        requeue_on_reject: bool,
     },
 }
 
@@ -423,6 +577,8 @@ pub struct App {
     pub scroll_from_bottom: usize,
     pub notice: Option<String>,
     pub overlay: Option<SessionPickerState>,
+    pub panel: Option<PanelState>,
+    pub theme: Theme,
     pub prompts: Vec<PendingPrompt>,
     pub queued: VecDeque<String>,
     pub replay_epoch: Option<String>,
@@ -465,6 +621,8 @@ impl App {
             scroll_from_bottom: 0,
             notice: None,
             overlay: None,
+            panel: None,
+            theme: Theme::default(),
             prompts: Vec::new(),
             queued: VecDeque::new(),
             replay_epoch: None,
@@ -540,16 +698,35 @@ impl App {
             return Vec::new();
         }
         let prefix = rest.to_ascii_lowercase();
-        SLASH_COMMANDS
+        if prefix.is_empty() {
+            return SLASH_COMMANDS.iter().collect();
+        }
+        let mut ranked: Vec<(usize, usize, &'static SlashCommandDef)> = SLASH_COMMANDS
             .iter()
-            .filter(|command| {
-                command.name.starts_with(&prefix)
-                    || command
-                        .aliases
-                        .iter()
-                        .any(|alias| alias.starts_with(&prefix))
+            .enumerate()
+            .filter_map(|(index, command)| {
+                let rank = if command.name.starts_with(&prefix) {
+                    Some(0)
+                } else if command
+                    .aliases
+                    .iter()
+                    .any(|alias| alias.starts_with(&prefix))
+                {
+                    Some(1)
+                } else if prefix.chars().count() >= 2 && command.name.contains(&prefix) {
+                    Some(2)
+                } else if prefix.chars().count() >= 3
+                    && command.description.to_ascii_lowercase().contains(&prefix)
+                {
+                    Some(3)
+                } else {
+                    None
+                };
+                rank.map(|rank| (rank, index, command))
             })
-            .collect()
+            .collect();
+        ranked.sort_by_key(|(rank, index, _)| (*rank, *index));
+        ranked.into_iter().map(|(_, _, command)| command).collect()
     }
 
     pub fn palette_selected_command(&self) -> Option<&'static SlashCommandDef> {
@@ -1172,6 +1349,118 @@ impl App {
                     }
                 }
             }
+            RequestTag::ModelOptions => match result {
+                Ok(value) => {
+                    let picker = ModelPickerState::from_value(&value);
+                    if picker.rows.is_empty() {
+                        self.append_system("No configured models available.");
+                        self.set_notice("No models available");
+                    } else {
+                        self.panel = Some(PanelState::ModelPicker(picker));
+                        self.set_notice("Pick a model (Enter apply · Esc cancel)");
+                    }
+                    Vec::new()
+                }
+                Err(error) => {
+                    self.append_error(format!("model.options failed: {error}"));
+                    self.set_notice("Model list unavailable");
+                    Vec::new()
+                }
+            },
+            RequestTag::SetModel {
+                session_id,
+                model,
+                provider,
+            } => {
+                if self.session_id.as_deref() != Some(session_id.as_str()) {
+                    return Vec::new();
+                }
+                match result {
+                    Ok(value) => {
+                        let model = value
+                            .get("value")
+                            .and_then(Value::as_str)
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or(model);
+                        let provider = value
+                            .get("provider")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .unwrap_or(provider);
+                        if !model.is_empty() {
+                            self.session_info.model = model.clone();
+                        }
+                        if !provider.is_empty() {
+                            self.session_info.provider = provider.clone();
+                        }
+                        let label = if provider.is_empty() {
+                            model
+                        } else {
+                            format!("{model} ({provider})")
+                        };
+                        self.append_system(format!("Model set to {label}."));
+                        self.set_notice(format!("Model: {label}"));
+                        Vec::new()
+                    }
+                    Err(error) => {
+                        self.append_error(format!("config.set model failed: {error}"));
+                        self.set_notice("Model switch failed");
+                        Vec::new()
+                    }
+                }
+            }
+            RequestTag::Steer {
+                session_id,
+                text,
+                requeue_on_reject,
+            } => {
+                if self.session_id.as_deref() != Some(session_id.as_str()) {
+                    return Vec::new();
+                }
+                match result {
+                    Ok(value) => {
+                        let status = value
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("queued");
+                        if status == "queued" || status == "redirected" || status == "steered" {
+                            self.append_system(format!(
+                                "Steer {}: {}",
+                                if status == "queued" { "queued" } else { "sent" },
+                                truncate_chars(&text, 80)
+                            ));
+                            self.set_notice("Steer sent");
+                        } else if requeue_on_reject {
+                            self.queued.push_back(text);
+                            self.append_system(
+                                "Steer rejected (turn ended); message kept in the queue.",
+                            );
+                            self.set_notice(format!(
+                                "Queued message ({} queued)",
+                                self.queued.len()
+                            ));
+                        } else {
+                            self.append_system("Steer rejected (no active turn).");
+                            self.set_notice("Steer rejected");
+                        }
+                        Vec::new()
+                    }
+                    Err(error) => {
+                        if requeue_on_reject {
+                            self.queued.push_back(text);
+                            self.set_notice(format!(
+                                "Steer failed; queued message ({} queued)",
+                                self.queued.len()
+                            ));
+                        } else {
+                            self.set_notice("Steer failed");
+                        }
+                        self.append_error(format!("session.steer failed: {error}"));
+                        Vec::new()
+                    }
+                }
+            }
             RequestTag::ShellExec {
                 session_id,
                 command,
@@ -1218,6 +1507,7 @@ impl App {
         self.usage = None;
         self.queued.clear();
         self.overlay = None;
+        self.panel = None;
         self.recovery_attempts.clear();
         if announce {
             self.append_system(format!("Started session {}", short_id(&created.session_id)));
@@ -1233,6 +1523,7 @@ impl App {
             return Vec::new();
         }
         self.overlay = None;
+        self.panel = None;
         let open_requests = parse_open_requests(value);
         let keep_local_live = recover && snapshot.running && self.running;
         if keep_local_live {
@@ -1435,6 +1726,9 @@ impl App {
         if let Some(index) = self.visible_prompt_index() {
             return self.handle_prompt_key(index, key);
         }
+        if self.panel.is_some() {
+            return self.handle_panel_key(key);
+        }
         if self.overlay.is_some() {
             return self.handle_picker_key(key);
         }
@@ -1520,6 +1814,338 @@ impl App {
         }
     }
 
+    fn handle_panel_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if key.code == KeyCode::Esc || (ctrl && matches!(key.code, KeyCode::Char('c' | 'C'))) {
+            self.panel = None;
+            self.notice = None;
+            return Vec::new();
+        }
+        let Some(PanelState::ModelPicker(picker)) = self.panel.as_mut() else {
+            self.panel = None;
+            return Vec::new();
+        };
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                if picker.selected > 0 {
+                    picker.selected -= 1;
+                }
+                Vec::new()
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if picker.selected + 1 < picker.rows.len() {
+                    picker.selected += 1;
+                }
+                Vec::new()
+            }
+            KeyCode::Home => {
+                picker.selected = 0;
+                Vec::new()
+            }
+            KeyCode::End => {
+                picker.selected = picker.rows.len().saturating_sub(1);
+                Vec::new()
+            }
+            KeyCode::Enter => {
+                let Some(row) = picker.rows.get(picker.selected).cloned() else {
+                    self.panel = None;
+                    return Vec::new();
+                };
+                let Some(session_id) = self.session_id.clone() else {
+                    self.panel = None;
+                    self.append_system("No active session yet; wait for connection or run /new.");
+                    return Vec::new();
+                };
+                self.panel = None;
+                let value = if row.provider.is_empty() {
+                    row.model.clone()
+                } else {
+                    format!("{} --provider {}", row.model, row.provider)
+                };
+                self.set_notice(format!("Switching model to {}…", row.model));
+                vec![Effect::Request {
+                    tag: RequestTag::SetModel {
+                        session_id: session_id.clone(),
+                        model: row.model.clone(),
+                        provider: row.provider.clone(),
+                    },
+                    method: "config.set".to_owned(),
+                    params: json!({
+                        "session_id": session_id,
+                        "key": "model",
+                        "value": value,
+                    }),
+                }]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn open_model_picker(&mut self) -> Vec<Effect> {
+        self.set_notice("Loading models…");
+        let mut params = Map::new();
+        if let Some(session_id) = self.session_id.clone() {
+            params.insert("session_id".to_owned(), json!(session_id));
+        }
+        vec![Effect::Request {
+            tag: RequestTag::ModelOptions,
+            method: "model.options".to_owned(),
+            params: Value::Object(params),
+        }]
+    }
+
+    fn print_queue(&mut self) {
+        if self.queued.is_empty() {
+            self.append_system(
+                "Queue is empty. Usage: /queue [list|add <text>|edit <N> <text>|remove <N>|move <from> <to>|clear|steer <N>]",
+            );
+            return;
+        }
+        let mut lines = vec![format!("Queued messages ({}):", self.queued.len())];
+        for (index, item) in self.queued.iter().enumerate() {
+            lines.push(format!("  {}. {}", index + 1, truncate_chars(item, 80)));
+        }
+        self.append_system(lines.join("\n"));
+    }
+
+    fn queue_index(token: &str, len: usize) -> Option<usize> {
+        token
+            .parse::<usize>()
+            .ok()
+            .filter(|index| *index >= 1 && *index <= len)
+            .map(|index| index - 1)
+    }
+
+    fn enqueue_local(&mut self, text: String) {
+        self.queued.push_back(text);
+        self.set_notice(format!("Queued message ({} queued)", self.queued.len()));
+    }
+
+    fn handle_queue_slash(&mut self, args: &str) -> Vec<Effect> {
+        let trimmed = args.trim();
+        if trimmed.is_empty() {
+            self.print_queue();
+            return Vec::new();
+        }
+        let (verb, rest) = match trimmed.split_once(char::is_whitespace) {
+            Some((verb, rest)) => (verb.to_ascii_lowercase(), rest.trim()),
+            None => (trimmed.to_ascii_lowercase(), ""),
+        };
+        match verb.as_str() {
+            "list" | "ls" | "show" | "status" => {
+                if rest.is_empty() {
+                    self.print_queue();
+                } else {
+                    self.enqueue_local(trimmed.to_owned());
+                }
+                Vec::new()
+            }
+            "add" => {
+                if rest.is_empty() {
+                    self.append_system("Usage: /queue add <text>");
+                } else {
+                    self.enqueue_local(rest.to_owned());
+                    self.append_system(format!(
+                        "Queued message {}: {}",
+                        self.queued.len(),
+                        truncate_chars(rest, 80)
+                    ));
+                }
+                Vec::new()
+            }
+            "edit" | "set" => {
+                let (token, text) = match rest.split_once(char::is_whitespace) {
+                    Some((token, text)) => (token, text.trim()),
+                    None => (rest, ""),
+                };
+                let len = self.queued.len();
+                let Some(index) = Self::queue_index(token, len) else {
+                    self.append_system(format!(
+                        "Queue item not found. Usage: /queue edit <1-{len}> <text>"
+                    ));
+                    return Vec::new();
+                };
+                if text.is_empty() {
+                    self.append_system("Usage: /queue edit <N> <text>");
+                    return Vec::new();
+                }
+                if let Some(slot) = self.queued.get_mut(index) {
+                    *slot = text.to_owned();
+                }
+                self.set_notice(format!("Edited queued message {}", index + 1));
+                self.append_system(format!(
+                    "Edited queued message {}: {}",
+                    index + 1,
+                    truncate_chars(text, 80)
+                ));
+                Vec::new()
+            }
+            "remove" | "rm" | "delete" | "del" | "pop" => {
+                let len = self.queued.len();
+                let Some(index) = Self::queue_index(rest, len) else {
+                    self.append_system(format!(
+                        "Queue item not found. Usage: /queue remove <1-{len}>"
+                    ));
+                    return Vec::new();
+                };
+                if let Some(removed) = self.queued.remove(index) {
+                    self.set_notice(format!("Removed queued message {}", index + 1));
+                    self.append_system(format!(
+                        "Removed queued message {}: {}",
+                        index + 1,
+                        truncate_chars(&removed, 80)
+                    ));
+                }
+                Vec::new()
+            }
+            "move" => {
+                let mut bits = rest.split_whitespace();
+                let from = bits.next().unwrap_or("");
+                let to = bits.next().unwrap_or("");
+                let len = self.queued.len();
+                let (Some(from), Some(to)) =
+                    (Self::queue_index(from, len), Self::queue_index(to, len))
+                else {
+                    self.append_system(format!("Usage: /queue move <1-{len}> <1-{len}>"));
+                    return Vec::new();
+                };
+                if from != to
+                    && let Some(item) = self.queued.remove(from)
+                {
+                    self.queued.insert(to, item);
+                }
+                self.set_notice(format!("Moved queued message {} → {}", from + 1, to + 1));
+                self.append_system(format!("Moved queued message {} to {}", from + 1, to + 1));
+                Vec::new()
+            }
+            "clear" => {
+                let count = self.queued.len();
+                self.queued.clear();
+                self.set_notice("Queue cleared");
+                self.append_system(if count == 1 {
+                    "Cleared 1 queued message.".to_owned()
+                } else {
+                    format!("Cleared {count} queued messages.")
+                });
+                Vec::new()
+            }
+            "steer" => {
+                let len = self.queued.len();
+                let Some(index) = Self::queue_index(rest, len) else {
+                    self.append_system(format!("Usage: /queue steer <1-{len}>"));
+                    return Vec::new();
+                };
+                let Some(session_id) = self.session_id.clone() else {
+                    self.append_system("No active session yet.");
+                    return Vec::new();
+                };
+                if !self.running {
+                    self.append_system("No active turn; queued message left in the queue.");
+                    return Vec::new();
+                }
+                let Some(text) = self.queued.remove(index) else {
+                    return Vec::new();
+                };
+                self.set_notice("Sending steer…");
+                vec![Effect::Request {
+                    tag: RequestTag::Steer {
+                        session_id: session_id.clone(),
+                        text: text.clone(),
+                        requeue_on_reject: true,
+                    },
+                    method: "session.steer".to_owned(),
+                    params: json!({ "session_id": session_id, "text": text }),
+                }]
+            }
+            _ => {
+                self.enqueue_local(trimmed.to_owned());
+                Vec::new()
+            }
+        }
+    }
+
+    pub fn export_markdown(&self) -> String {
+        let mut out = String::new();
+        let title = self
+            .session_title()
+            .unwrap_or("Hermes transcript")
+            .to_owned();
+        out.push_str("# ");
+        out.push_str(&title);
+        out.push_str("\n\n");
+        if let Some(session_id) = self.session_id.as_deref() {
+            out.push_str(&format!("- Session: `{session_id}`\n"));
+        }
+        if !self.session_info.model.is_empty() {
+            let model = if self.session_info.provider.is_empty() {
+                self.session_info.model.clone()
+            } else {
+                format!(
+                    "{} ({})",
+                    self.session_info.model, self.session_info.provider
+                )
+            };
+            out.push_str(&format!("- Model: {model}\n"));
+        }
+        out.push_str("\n---\n\n");
+        for entry in &self.transcript {
+            match entry.role {
+                Role::User => {
+                    out.push_str("## User\n\n");
+                    out.push_str(entry.text.trim_end());
+                    out.push_str("\n\n");
+                }
+                Role::Assistant => {
+                    out.push_str("## Hermes\n\n");
+                    if !entry.tools.is_empty() {
+                        for tool in &entry.tools {
+                            let status = match tool.status {
+                                ToolStatus::Running => "running",
+                                ToolStatus::Complete => "complete",
+                                ToolStatus::Blocked => "blocked",
+                            };
+                            out.push_str(&format!("- `{}` ({status})", tool.name));
+                            if let Some(detail) = tool
+                                .detail
+                                .as_deref()
+                                .filter(|detail| !detail.trim().is_empty())
+                            {
+                                out.push_str(&format!(": {}", truncate_chars(detail.trim(), 120)));
+                            }
+                            out.push('\n');
+                        }
+                        out.push('\n');
+                    }
+                    out.push_str(entry.text.trim_end());
+                    out.push_str("\n\n");
+                }
+                Role::System => {
+                    out.push_str("> ");
+                    out.push_str(&entry.text.replace('\n', "\n> "));
+                    out.push_str("\n\n");
+                }
+                Role::Tool => {
+                    out.push_str("- **Tool:** ");
+                    out.push_str(entry.text.trim());
+                    out.push('\n');
+                }
+                Role::Error => {
+                    out.push_str("**Error:** ");
+                    out.push_str(&entry.text.replace('\n', " "));
+                    out.push_str("\n\n");
+                }
+            }
+        }
+        if let Some(streaming) = &self.streaming
+            && !streaming.text.trim().is_empty()
+        {
+            out.push_str("## Hermes (partial)\n\n");
+            out.push_str(streaming.text.trim_end());
+            out.push_str("\n\n");
+        }
+        out
+    }
+
     fn handle_chat_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -1589,7 +2215,17 @@ impl App {
                 self.submit_input()
             }
             KeyCode::Tab => self.apply_palette_completion(),
-            KeyCode::BackTab => Vec::new(),
+            KeyCode::BackTab => {
+                if !self.palette_matches().is_empty() {
+                    let len = self.palette_matches().len();
+                    self.palette_selected = if self.palette_selected == 0 {
+                        len - 1
+                    } else {
+                        self.palette_selected - 1
+                    };
+                }
+                Vec::new()
+            }
             KeyCode::Up => {
                 if !self.palette_matches().is_empty() {
                     if self.palette_selected > 0 {
@@ -1801,6 +2437,129 @@ impl App {
                     params: json!({ "session_id": session_id }),
                 }]
             }
+            "queue" | "q" => self.handle_queue_slash(&args),
+            "steer" | "s" => {
+                let payload = args.trim();
+                if payload.is_empty() {
+                    self.append_system("Usage: /steer <message>");
+                    return Vec::new();
+                }
+                let Some(session_id) = self.session_id.clone() else {
+                    self.append_system("No active session yet.");
+                    return Vec::new();
+                };
+                if !self.running {
+                    self.enqueue_local(payload.to_owned());
+                    self.append_system("No active turn; queued message for the next turn.");
+                    return Vec::new();
+                }
+                self.set_notice("Sending steer…");
+                vec![Effect::Request {
+                    tag: RequestTag::Steer {
+                        session_id: session_id.clone(),
+                        text: payload.to_owned(),
+                        requeue_on_reject: true,
+                    },
+                    method: "session.steer".to_owned(),
+                    params: json!({ "session_id": session_id, "text": payload }),
+                }]
+            }
+            "models" => self.open_model_picker(),
+            "theme" => {
+                let value = args.trim();
+                if value.is_empty() {
+                    self.append_system(format!(
+                        "Theme: {} (resolved: {})",
+                        self.theme.name.label(),
+                        self.theme.resolved.label()
+                    ));
+                    return Vec::new();
+                }
+                match ThemeName::parse(value) {
+                    Some(name) => {
+                        self.theme = Theme::from_name(name);
+                        let label = self.theme.name.label();
+                        let resolved = self.theme.resolved.label();
+                        self.set_notice(format!("Theme: {label}"));
+                        self.append_system(format!("Theme set to {label} ({resolved})."));
+                    }
+                    None => self.append_system("Usage: /theme [dark|light|auto]"),
+                }
+                Vec::new()
+            }
+            "copy" => {
+                let arg = args.trim();
+                if arg.eq_ignore_ascii_case("all") {
+                    let content = self.export_markdown();
+                    self.set_notice("Copied transcript");
+                    self.append_system(format!(
+                        "Copying transcript ({} chars) to clipboard…",
+                        content.chars().count()
+                    ));
+                    return vec![Effect::Local {
+                        action: LocalAction::CopyText { text: content },
+                    }];
+                }
+                let replies: Vec<&TranscriptEntry> = self
+                    .transcript
+                    .iter()
+                    .filter(|entry| entry.role == Role::Assistant && !entry.text.trim().is_empty())
+                    .collect();
+                if replies.is_empty() {
+                    self.append_system("No assistant reply to copy.");
+                    return Vec::new();
+                }
+                let target = if arg.is_empty() {
+                    replies.last().copied()
+                } else {
+                    match arg.parse::<usize>() {
+                        Ok(number) if number >= 1 => replies.get(number - 1).copied(),
+                        _ => None,
+                    }
+                };
+                let Some(target) = target else {
+                    self.append_system("Usage: /copy [N|all]");
+                    return Vec::new();
+                };
+                let text = target.text.clone();
+                self.set_notice("Copied assistant reply");
+                self.append_system(format!(
+                    "Copying assistant reply ({} chars) to clipboard…",
+                    text.chars().count()
+                ));
+                vec![Effect::Local {
+                    action: LocalAction::CopyText { text },
+                }]
+            }
+            "export" | "save" => {
+                let content = self.export_markdown();
+                let path = if args.trim().is_empty() {
+                    let filename = match self.session_id.as_deref() {
+                        Some(id) => format!("hermes-session-{}.md", short_id(id)),
+                        None => "hermes-transcript.md".to_owned(),
+                    };
+                    if self.session_info.cwd.trim().is_empty() {
+                        filename
+                    } else {
+                        std::path::Path::new(&self.session_info.cwd)
+                            .join(filename)
+                            .to_string_lossy()
+                            .into_owned()
+                    }
+                } else {
+                    args.trim().trim_matches(['"', '\'']).to_owned()
+                };
+                if path.is_empty() {
+                    self.append_system("Usage: /export [path]");
+                    return Vec::new();
+                }
+                self.set_notice(format!("Exporting to {path}…"));
+                self.append_system(format!("Exporting transcript to {path}…"));
+                vec![Effect::Local {
+                    action: LocalAction::WriteFile { path, content },
+                }]
+            }
+            "model" if args.is_empty() => self.open_model_picker(),
             _ => {
                 let Some(session_id) = self.session_id.clone() else {
                     self.append_system("No active session yet.");

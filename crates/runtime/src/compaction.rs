@@ -201,7 +201,25 @@ impl CompactionPolicy {
 
     /// `should_compress`: the transcript estimate reaches the trigger.
     pub fn should_compact(&self, messages: &[Message]) -> bool {
-        self.enabled && estimate_messages_tokens(messages) >= self.threshold_tokens()
+        self.should_compact_with_prompt(messages, None)
+    }
+
+    /// `should_compress` with the provider's real prompt size flooring the rough estimate
+    /// (`_pressure_with_real_floor`): a non-ASCII or provider-tokenized transcript can sit at
+    /// the provider ceiling while the rough estimate is still under the trigger.
+    pub fn should_compact_with_prompt(
+        &self,
+        messages: &[Message],
+        provider_prompt_tokens: Option<u64>,
+    ) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let pressure = crate::reliability::context::pressure_with_real_floor(
+            estimate_messages_tokens(messages),
+            provider_prompt_tokens,
+        );
+        pressure >= self.threshold_tokens()
     }
 }
 

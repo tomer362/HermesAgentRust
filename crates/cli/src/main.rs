@@ -2009,6 +2009,11 @@ async fn run() -> Result<()> {
                 workspace,
                 &root,
             );
+            if let Some(search_config) =
+                hermes_tools::deferral::config_from_yaml(&profiles::read_config(&root)?)
+            {
+                tools = tools.with_tool_search(search_config);
+            }
             // Explicit toolsets are an allowlist, so only named MCP servers join them; otherwise
             // the profile's CLI selection applies, for one-shot queries too.
             let mcp_selection = if explicit_toolsets {
