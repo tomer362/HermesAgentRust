@@ -173,6 +173,9 @@ pub async fn run(profile_name: Option<&str>, profile_root: PathBuf) -> Result<()
 async fn run_serving(profile_name: Option<&str>, profile_root: PathBuf) -> Result<()> {
     let env: SharedEnv = Arc::new(hermes_config::credentials::get);
     let settings = GatewaySettings::load(&profile_root, &*env)?;
+    // Monitoring is opt-in config and fail-open: without an injected OTel exporter this stays
+    // dormant (`otlp_unavailable` when enabled, `disabled` otherwise).
+    let _monitoring = crate::monitoring::start(&profile_root);
     let registry = PlatformRegistry::with_builtin();
     let platforms =
         messaging_platforms_for_profile(&registry, &settings, &*env, Some(&profile_root));
