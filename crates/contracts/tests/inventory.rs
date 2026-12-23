@@ -45,6 +45,16 @@ fn inventory_rows_are_well_formed() {
             if cols[0].is_empty() || cols[1].is_empty() || cols[2].is_empty() {
                 problems.push(format!("{name}:{row}: empty id, kind or upstream_source"));
             }
+            // Code no session can use must not count as ported.
+            if name == "tools.tsv"
+                && matches!(cols[3], "done" | "partial")
+                && !cols[5].contains("reachable from: ")
+            {
+                problems.push(format!(
+                    "{name}:{row}: {} needs a `reachable from: ` note",
+                    cols[0]
+                ));
+            }
             if !seen.insert(cols[0]) {
                 problems.push(format!("{name}:{row}: duplicate id {}", cols[0]));
             }

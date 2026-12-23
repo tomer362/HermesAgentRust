@@ -625,18 +625,18 @@ toolset-tool:web/web_extract	toolset_tool	tools/toolsets.py	partial	crates/tools
 toolset-tool:web/web_search	toolset_tool	tools/toolsets.py	partial	crates/tools/src/web.rs; crates/tools/src/registry.rs	web search backends with memo cache/keyless/managed routes; debug/DNS gaps
 toolset-tool:x_search/x_search	toolset_tool	tools/toolsets.py	none		
 toolset:bot_room	toolset	tools/toolsets.py	none		
-toolset:browser	toolset	tools/toolsets.py	none		
-toolset:catalog	toolset	tools/toolsets.py	none		
+toolset:browser	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs	reachable from: chat, RPC, gateway and cron when the toolset list names `browser`; bundles do not turn it on; gaps in BROWSER_COMPUTER_USE_PARITY.md
+toolset:catalog	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs	reachable from: chat, RPC, gateway and cron when the toolset list names `catalog`; bundles do not turn it on; gaps in AUXILIARY_TOOLS_PARITY.md
 toolset:clarify	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs; crates/tools/src/clarify.rs	clarify toolset; CLI stdin prompt, gateway/TUI transports and server authority open
 toolset:code_execution	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs; crates/tools/src/execute_code.rs	code_execution toolset with execute_code local session kernel; remote backends/AST guard etc open
 toolset:coding	toolset	tools/toolsets.py	none		
-toolset:computer_use	toolset	tools/toolsets.py	none		
-toolset:connections	toolset	tools/toolsets.py	none		
+toolset:computer_use	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs	reachable from: chat, RPC, gateway and cron when the toolset list names `computer_use`; bundles do not turn it on; gaps in BROWSER_COMPUTER_USE_PARITY.md
+toolset:connections	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs	reachable from: chat, RPC, gateway and cron when the toolset list names `connections`; bundles do not turn it on; gaps in AUXILIARY_TOOLS_PARITY.md
 toolset:context_engine	toolset	tools/toolsets.py	none		
 toolset:cronjob	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs; crates/tools/src/cronjob_manage.rs	cronjob toolset with cronjob_manage; manual run queues for scheduler, non-local delivery refused
 toolset:debugging	toolset	tools/toolsets.py	none		
 toolset:delegation	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs; crates/tools/src/delegate_task.rs	delegation toolset with synchronous delegate_task; background/roster actions open
-toolset:desktop_ui	toolset	tools/toolsets.py	none		
+toolset:desktop_ui	toolset	tools/toolsets.py	gap	crates/tools/src/registry.rs	not reachable: registered, but no production `DesktopBackend`
 toolset:discord	toolset	tools/toolsets.py	none		
 toolset:discord_admin	toolset	tools/toolsets.py	none		
 toolset:file	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs	file toolset (read_file/search_files/lsp_diagnostics/write_file/patch); document extraction and remaining read/write modes partial
@@ -656,20 +656,20 @@ toolset:hermes-sms	toolset	tools/toolsets.py	none
 toolset:hermes-telegram	toolset	tools/toolsets.py	none		
 toolset:hermes-webhook	toolset	tools/toolsets.py	none		
 toolset:hermes-whatsapp	toolset	tools/toolsets.py	none		
-toolset:image_gen	toolset	tools/toolsets.py	none		
-toolset:kanban	toolset	tools/toolsets.py	none		
+toolset:image_gen	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs	reachable from: chat, RPC, gateway and cron when the toolset list names `image_gen`; bundles do not turn it on; gaps in MEDIA_SPEECH_PARITY.md
+toolset:kanban	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs	reachable from: chat, RPC, gateway and cron when the toolset list names `kanban`; bundles do not turn it on; gaps in KANBAN_DISPATCHER_JUDGE_PARITY.md
 toolset:memory	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs; crates/tools/src/memory_tool.rs	built-in memory toolset; external memory providers open
-toolset:onboarding	toolset	tools/toolsets.py	none		
-toolset:project	toolset	tools/toolsets.py	none		
+toolset:onboarding	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs	reachable from: chat, RPC, gateway and cron when the toolset list names `onboarding`; bundles do not turn it on; gaps in AUXILIARY_TOOLS_PARITY.md
+toolset:project	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs	reachable from: chat, RPC, gateway and cron when the toolset list names `project`; bundles do not turn it on; gaps in AUXILIARY_TOOLS_PARITY.md
 toolset:safe	toolset	tools/toolsets.py	none		
 toolset:search	toolset	tools/toolsets.py	none		
 toolset:session_search	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs; crates/tools/src/session_search.rs	session_search toolset with all five recall shapes
 toolset:skills	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs	skills toolset (skills_list/skill_view/skill_manage); hub/external roots open
 toolset:terminal	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs; crates/tools/src/terminal.rs	terminal toolset (terminal/process_manage) with local/PTY/Docker backends; non-local backends/notifications open
 toolset:todo	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs; crates/tools/src/todo.rs	todo toolset with todo_list and resume snapshot
-toolset:tts	toolset	tools/toolsets.py	none		
-toolset:video	toolset	tools/toolsets.py	none		
-toolset:video_gen	toolset	tools/toolsets.py	none		
-toolset:vision	toolset	tools/toolsets.py	none		
+toolset:tts	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs	reachable from: chat, RPC, gateway and cron when the toolset list names `tts`; bundles do not turn it on; gaps in MEDIA_SPEECH_PARITY.md
+toolset:video	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs	reachable from: chat, RPC, gateway and cron when the toolset list names `video`; bundles do not turn it on; gaps in MEDIA_SPEECH_PARITY.md
+toolset:video_gen	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs	reachable from: chat, RPC, gateway and cron when the toolset list names `video_gen`; bundles do not turn it on; gaps in MEDIA_SPEECH_PARITY.md
+toolset:vision	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs	reachable from: chat, RPC, gateway and cron when the toolset list names `vision`; bundles do not turn it on; gaps in MEDIA_SPEECH_PARITY.md
 toolset:web	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs; crates/tools/src/web.rs	web toolset with full backend set; extract timeout/limit and debug/DNS gaps open
-toolset:x_search	toolset	tools/toolsets.py	none		
+toolset:x_search	toolset	tools/toolsets.py	partial	crates/tools/src/registry.rs	reachable from: chat, RPC, gateway and cron when the toolset list names `x_search`; bundles do not turn it on; gaps in AUXILIARY_TOOLS_PARITY.md
