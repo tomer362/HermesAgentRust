@@ -699,8 +699,7 @@ fn gemini_generate_content_translates_tools_and_replays_thought_signature() {
     assert_eq!(committed(&output).as_deref(), Some("All done"));
     let first_usage = events(&output)
         .into_iter()
-        .filter(|event| event["type"] == "usage")
-        .next()
+        .find(|event| event["type"] == "usage")
         .unwrap();
     assert_eq!(first_usage["input_tokens"], 80);
     assert_eq!(first_usage["output_tokens"], 7);
