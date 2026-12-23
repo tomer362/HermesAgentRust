@@ -247,32 +247,16 @@ struct LostTurn {
     admission_id: String,
 }
 
+#[derive(Default)]
 struct UnackedState {
     entries: HashMap<String, UnackedPrompt>,
     order: VecDeque<String>,
 }
 
-impl Default for UnackedState {
-    fn default() -> Self {
-        Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-        }
-    }
-}
-
+#[derive(Default)]
 struct LostState {
     entries: HashMap<String, LostTurn>,
     order: VecDeque<String>,
-}
-
-impl Default for LostState {
-    fn default() -> Self {
-        Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -1879,10 +1863,8 @@ impl AcpServer {
             inner.running = false;
             inner.cancel = None;
             inner.active_input_id = None;
-            if was_cancelled {
-                if inner.interrupted_prompt_text.is_empty() {
-                    inner.interrupted_prompt_text = inner.current_prompt_text.clone();
-                }
+            if was_cancelled && inner.interrupted_prompt_text.is_empty() {
+                inner.interrupted_prompt_text = inner.current_prompt_text.clone();
             }
             inner.current_prompt_text.clear();
         }
