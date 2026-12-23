@@ -941,6 +941,7 @@ dependencies = [
  "futures-util",
  "hermes-config",
  "hermes-contracts",
+ "hermes-exec",
  "hermes-gateway",
  "hermes-providers",
  "hermes-runtime",

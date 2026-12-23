@@ -1,20 +1,24 @@
-//! Background processes of `terminal(background=true)`, held in an in-memory registry.
+//! Background processes of `terminal(background=true)`, held in an in-memory registry with
+//! notifications, watch patterns, heartbeats, persistence-on-release, and a crash-recovery
+//! checkpoint (`terminal_backends/process_registry*.py`).
 //!
 //! Ports the behavior of upstream `terminal_backends/process_registry.py` that the
 //! `process_manage` tool exposes: a rolling output buffer, status snapshots, wait, kill, and
 //! pruning. Every process is its own process group, killed through the safe `rustix` API when
 //! the process is killed and when the root registry is dropped (a CLI session's tool set, or
-//! the gateway at shutdown). The gateway shares one root across requests and hands each
-//! request a view scoped to its session, so ids are per-session. Crash recovery checkpoints, retained completed results, notifications and PTYs are gaps recorded
-//! in the parity ledger.
+//! the gateway at shutdown), except `persist_on_release` jobs skipped by agent-lifecycle cleanup.
+//! The gateway shares one root across requests and hands each request a view scoped to its
+//! session, so ids are per-session.
 
+use std::fs;
 use std::io;
-use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hermes_runtime::completion_notices::{
     NoticeLifecycle, drain_notifications as drain_notice_events, format_process_notification,
+    heartbeat_output_tail,
 };
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -36,6 +40,15 @@ const MIN_PREFIX_CHARS: usize = 4;
 const KILL_GRACE: Duration = Duration::from_millis(1000);
 /// How long the pipes drain after the shell exits before group members holding them are cut.
 const DRAIN: Duration = Duration::from_millis(500);
+/// Watch-pattern rate limiting (`WATCH_MIN_INTERVAL_SECONDS` etc.).
+pub const WATCH_MIN_INTERVAL_SECONDS: f64 = 15.0;
+pub const WATCH_STRIKE_LIMIT: u32 = 3;
+pub const WATCH_LIFETIME_MAX_HITS: u64 = 8;
+pub const WATCH_GLOBAL_MAX_PER_WINDOW: u32 = 15;
+pub const WATCH_GLOBAL_WINDOW_SECONDS: f64 = 10.0;
+pub const WATCH_GLOBAL_COOLDOWN_SECONDS: f64 = 30.0;
+/// Heartbeat floor (`HEARTBEAT_MIN_SECONDS`).
+pub const HEARTBEAT_MIN_SECONDS: i64 = 60;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -43,10 +56,67 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn now() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0.0, |elapsed| elapsed.as_secs_f64())
+/// Injectable time source (`now` in epoch seconds) so tests advance time explicitly.
+pub trait Clock: Send + Sync {
+    fn now(&self) -> f64;
+}
+
+/// Wall-clock implementation used by real registries.
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> f64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0.0, |elapsed| elapsed.as_secs_f64())
+    }
+}
+
+/// Deterministic manual clock for tests.
+pub struct ManualClock {
+    now: Mutex<f64>,
+}
+
+impl ManualClock {
+    pub fn new(now: f64) -> Self {
+        Self {
+            now: Mutex::new(now),
+        }
+    }
+
+    pub fn set(&self, now: f64) {
+        *lock(&self.now) = now;
+    }
+
+    pub fn advance(&self, seconds: f64) {
+        *lock(&self.now) += seconds;
+    }
+}
+
+impl Clock for ManualClock {
+    fn now(&self) -> f64 {
+        *lock(&self.now)
+    }
+}
+
+/// Host PID liveness/start-time probe backed by `hermes_config::gateway_pid`.
+pub trait ProcessProbe: Send + Sync {
+    fn is_alive(&self, pid: u32) -> bool;
+    fn start_time(&self, pid: u32) -> Option<i64>;
+}
+
+/// Real host process probe (`/proc`, `ps` or `tasklist`).
+#[derive(Default)]
+pub struct HostProcessProbe;
+
+impl ProcessProbe for HostProcessProbe {
+    fn is_alive(&self, pid: u32) -> bool {
+        hermes_config::gateway_pid::is_alive(pid)
+    }
+
+    fn start_time(&self, pid: u32) -> Option<i64> {
+        hermes_config::gateway_pid::process_start_time(pid)
+    }
 }
 
 /// Masks credentials in text before it leaves the registry (`_redact_process_result`).
@@ -93,6 +163,7 @@ impl Buffer {
 
 struct State {
     buffer: Buffer,
+    total_chars: usize,
     exited: bool,
     exit_code: Option<i64>,
     reason: &'static str,
@@ -104,13 +175,38 @@ struct State {
     orphans: bool,
     /// A `notify_on_complete` completion event was published once (never duplicated).
     completion_published: bool,
+    notify_on_complete: bool,
+    heartbeat_seconds: i64,
+    heartbeat_last: f64,
+    heartbeat_total_at_last: usize,
+    heartbeat_seq: u64,
+    watch_hits: u64,
+    watch_suppressed: u64,
+    watch_disabled: bool,
+    watch_cooldown_until: f64,
+    watch_strike_candidate: bool,
+    watch_consecutive_strikes: u32,
 }
 
 /// Options for starting a tracked background process.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct SpawnOptions {
     /// Publish one completion notice when the process exits (upstream `notify_on_complete`).
     pub notify_on_complete: bool,
+    /// Watch patterns matching output lines (`watch_patterns`).
+    pub watch_patterns: Vec<String>,
+    /// Heartbeat interval seconds; clamped to `HEARTBEAT_MIN_SECONDS` (0 = off).
+    pub heartbeat_seconds: i64,
+    /// Skip agent-lifecycle cleanup (`persist_on_release`).
+    pub persist_on_release: bool,
+}
+
+#[derive(Default)]
+struct GlobalWatch {
+    window_start: f64,
+    window_hits: u32,
+    tripped_until: f64,
+    suppressed_during_trip: u32,
 }
 
 pub struct Process {
@@ -124,21 +220,279 @@ pub struct Process {
     pty: bool,
     control: Mutex<Option<Arc<dyn PtyControl>>>,
     pty_fallback: Option<String>,
-    started: Instant,
     started_at: f64,
-    notify_on_complete: bool,
+    clock: Arc<dyn Clock>,
+    probe: Arc<dyn ProcessProbe>,
     notices: Arc<NoticeLifecycle>,
+    redactor: Redactor,
+    shared: Weak<Shared>,
+    watch_patterns: Vec<String>,
+    global_watch: Arc<Mutex<GlobalWatch>>,
+    persist_on_release: bool,
+    detached: bool,
+    host_start_time: Option<i64>,
     state: Mutex<State>,
     exit: watch::Sender<bool>,
 }
 
 impl Process {
     fn append(&self, text: &str) {
-        let mut state = lock(&self.state);
-        // Once a kill has been requested, its snapshot is final: ignore output that races in.
-        if !state.exited && state.kill_source.is_none() {
+        {
+            let mut state = lock(&self.state);
+            // Once a kill has been requested, its snapshot is final: ignore output that races in.
+            if state.exited || state.kill_source.is_some() {
+                return;
+            }
             state.buffer.push(text);
+            state.total_chars += text.chars().count();
         }
+        if !self.watch_patterns.is_empty() {
+            self.check_watch_patterns(text);
+        }
+    }
+
+    fn enqueue(&self, event: Value) {
+        self.notices.enqueue(redacted(self.redactor, event));
+    }
+
+    fn watch_event_base(&self, kind: &str) -> Value {
+        json!({
+            "event_id": uuid::Uuid::new_v4().simple().to_string(),
+            "type": kind,
+            "started_at": self.started_at,
+            "session_id": self.id,
+            "session_key": "",
+            "task_id": self.owner,
+            "owner_task_id": self.owner,
+            "command": self.command,
+        })
+    }
+
+    fn global_watch_event(
+        &self,
+        kind: &str,
+        message: impl Into<String>,
+        suppressed: Option<u32>,
+    ) -> Value {
+        let mut event = json!({
+            "session_id": "",
+            "session_key": "",
+            "command": "",
+            "type": kind,
+            "message": message.into(),
+            "platform": "",
+            "chat_id": "",
+            "user_id": "",
+            "user_name": "",
+            "thread_id": "",
+        });
+        if let Some(suppressed) = suppressed {
+            event["suppressed"] = json!(suppressed);
+        }
+        redacted(self.redactor, event)
+    }
+
+    fn global_watch_admit(&self, now: f64) -> bool {
+        let mut events = Vec::new();
+        let admit = {
+            let mut global = lock(&self.global_watch);
+            if global.tripped_until > 0.0 && now >= global.tripped_until {
+                let suppressed = global.suppressed_during_trip;
+                global.tripped_until = 0.0;
+                global.suppressed_during_trip = 0;
+                global.window_start = now;
+                global.window_hits = 0;
+                if suppressed > 0 {
+                    events.push(self.global_watch_event(
+                        "watch_overflow_released",
+                        format!(
+                            "Watch-pattern notifications resumed. {suppressed} match event(s) were suppressed during the flood."
+                        ),
+                        Some(suppressed),
+                    ));
+                }
+            }
+            if global.tripped_until > 0.0 && now < global.tripped_until {
+                global.suppressed_during_trip += 1;
+                false
+            } else {
+                if now - global.window_start >= WATCH_GLOBAL_WINDOW_SECONDS {
+                    global.window_start = now;
+                    global.window_hits = 0;
+                }
+                if global.window_hits < WATCH_GLOBAL_MAX_PER_WINDOW {
+                    global.window_hits += 1;
+                    true
+                } else {
+                    global.tripped_until = now + WATCH_GLOBAL_COOLDOWN_SECONDS;
+                    global.suppressed_during_trip += 1;
+                    events.push(self.global_watch_event(
+                        "watch_overflow_tripped",
+                        format!(
+                            "Watch-pattern overflow: >{WATCH_GLOBAL_MAX_PER_WINDOW} notifications in {WATCH_GLOBAL_WINDOW_SECONDS}s across all processes. Suppressing further watch_match events for {WATCH_GLOBAL_COOLDOWN_SECONDS}s."
+                        ),
+                        None,
+                    ));
+                    false
+                }
+            }
+        };
+        for event in events {
+            self.notices.enqueue(event);
+        }
+        admit
+    }
+
+    fn emit_watch_disabled(&self, suppressed: u64, why: &str) {
+        let mut event = self.watch_event_base("watch_disabled");
+        event["suppressed"] = json!(suppressed);
+        event["message"] = json!(format!(
+            "Watch patterns disabled for process {} — {why}Falling back to notify_on_complete semantics; you'll get exactly one notification when the process exits.",
+            self.id
+        ));
+        self.enqueue(event);
+    }
+
+    /// Scan a freshly-read chunk for watch patterns (`_check_watch_patterns`).
+    fn check_watch_patterns(&self, new_text: &str) {
+        if self.watch_patterns.is_empty() {
+            return;
+        }
+        let hits: Vec<(&str, String)> = new_text
+            .lines()
+            .filter_map(|line| {
+                let pattern = self
+                    .watch_patterns
+                    .iter()
+                    .find(|pattern| line.contains(pattern.as_str()))?;
+                Some((pattern.as_str(), line.trim_end().to_owned()))
+            })
+            .collect();
+        if hits.is_empty() {
+            return;
+        }
+        let matched_pattern = hits[0].0.to_owned();
+        let matched_lines: Vec<String> = hits.iter().map(|(_, line)| line.clone()).collect();
+        let now = self.clock.now();
+        let (pending_kind, suppressed_out, why_out): (u8, u64, String) = {
+            let mut state = lock(&self.state);
+            if state.watch_disabled || state.exited {
+                return;
+            }
+            if state.watch_cooldown_until > 0.0 && now < state.watch_cooldown_until {
+                state.watch_suppressed += matched_lines.len() as u64;
+                if state.watch_strike_candidate {
+                    return;
+                }
+                state.watch_strike_candidate = true;
+                state.watch_consecutive_strikes += 1;
+                if state.watch_consecutive_strikes < WATCH_STRIKE_LIMIT {
+                    return;
+                }
+                state.watch_disabled = true;
+                state.notify_on_complete = true;
+                (
+                    2,
+                    state.watch_suppressed,
+                    format!(
+                        "{WATCH_STRIKE_LIMIT} consecutive rate-limit windows triggered (min spacing {WATCH_MIN_INTERVAL_SECONDS}s). "
+                    ),
+                )
+            } else {
+                if state.watch_cooldown_until > 0.0 && !state.watch_strike_candidate {
+                    state.watch_consecutive_strikes = 0;
+                }
+                state.watch_strike_candidate = false;
+                state.watch_cooldown_until = now + WATCH_MIN_INTERVAL_SECONDS;
+                state.watch_hits += 1;
+                let suppressed = state.watch_suppressed;
+                state.watch_suppressed = 0;
+                if state.watch_hits >= WATCH_LIFETIME_MAX_HITS {
+                    state.watch_disabled = true;
+                    state.notify_on_complete = true;
+                }
+                (1, suppressed, String::new())
+            }
+        };
+        if pending_kind == 2 {
+            self.emit_watch_disabled(suppressed_out, &why_out);
+            return;
+        }
+        let mut output = matched_lines[..matched_lines.len().min(20)].join("\n");
+        if output.chars().count() > 2000 {
+            output = format!("{}...", output.chars().take(2000).collect::<String>());
+        }
+        if self.global_watch_admit(now) {
+            let mut event = self.watch_event_base("watch_match");
+            event["pattern"] = json!(matched_pattern);
+            event["output"] = json!(output);
+            event["suppressed"] = json!(suppressed_out);
+            self.enqueue(event);
+        }
+        if lock(&self.state).watch_hits >= WATCH_LIFETIME_MAX_HITS {
+            self.emit_watch_disabled(
+                0,
+                &format!(
+                    "reached the lifetime cap of {WATCH_LIFETIME_MAX_HITS} delivered matches. "
+                ),
+            );
+        }
+    }
+
+    fn arm_heartbeat(&self, seconds: i64) -> i64 {
+        let effective = seconds.max(HEARTBEAT_MIN_SECONDS);
+        let mut state = lock(&self.state);
+        state.heartbeat_seconds = effective;
+        state.heartbeat_last = self.clock.now();
+        // The output baseline stays at spawn (0): output before arming belongs to the first beat.
+        effective
+    }
+
+    fn heartbeat_interval(&self) -> i64 {
+        lock(&self.state).heartbeat_seconds
+    }
+
+    /// Emit one due heartbeat at `now` (`_emit_heartbeat`); empty output skips the tick.
+    fn emit_heartbeat_due(&self, now: f64) -> bool {
+        let (due, delta, output) = {
+            let mut state = lock(&self.state);
+            if state.heartbeat_seconds <= 0
+                || state.exited
+                || now - state.heartbeat_last < state.heartbeat_seconds as f64
+            {
+                return false;
+            }
+            state.heartbeat_last = now;
+            let delta = state
+                .total_chars
+                .saturating_sub(state.heartbeat_total_at_last);
+            let output = if delta > 0 {
+                last_chars(&state.buffer.text, delta).to_owned()
+            } else {
+                String::new()
+            };
+            state.heartbeat_total_at_last = state.total_chars;
+            (true, delta, output)
+        };
+        if !due || delta == 0 || output.is_empty() {
+            return false;
+        }
+        let (output, omitted) = heartbeat_output_tail(&output, 0);
+        let seq = {
+            let mut state = lock(&self.state);
+            state.heartbeat_seq += 1;
+            state.heartbeat_seq
+        };
+        let interval = self.heartbeat_interval();
+        let mut event = self.watch_event_base("heartbeat");
+        event["seq"] = json!(seq);
+        event["interval"] = json!(interval);
+        event["elapsed"] = json!((now - self.started_at).max(0.0) as i64);
+        event["output"] = json!(output);
+        event["omitted"] = json!(omitted);
+        event["started_at"] = json!(self.started_at);
+        self.enqueue(event);
+        true
     }
 
     /// Record an exit unless one is already recorded: the first observer's result stands.
@@ -155,8 +509,8 @@ impl Process {
         state.exit_code = Some(code);
         state.reason = reason;
         state.source = source;
-        state.exited_at = now();
-        let completion = if self.notify_on_complete && !state.completion_published {
+        state.exited_at = self.clock.now();
+        let completion = if state.notify_on_complete && !state.completion_published {
             state.completion_published = true;
             let chars = state.buffer.chars;
             let mut event = json!({
@@ -178,11 +532,32 @@ impl Process {
         };
         drop(state);
         if let Some(event) = completion {
-            self.notices.enqueue(event);
+            self.enqueue(event);
         }
         // Release finished handles now rather than at TTL prune (upstream
         // `_release_finished_handles`): a blocking reader still holding its clone keeps the
         // master open until its read ends.
+        let _ = lock(&self.control).take();
+        self.exit.send_replace(true);
+        if let Some(shared) = self.shared.upgrade() {
+            shared.write_checkpoint();
+        }
+    }
+
+    /// Close a recovered detached entry whose PID belongs to a stranger: no exit was collected,
+    /// no completion is queued, and the stranger is never signalled.
+    fn close_reused_detached(&self) {
+        let mut state = lock(&self.state);
+        if state.exited {
+            return;
+        }
+        state.exited = true;
+        state.exit_code = None;
+        state.reason = "lost";
+        state.source = "backend_lost";
+        state.exited_at = self.clock.now();
+        state.completion_published = true;
+        drop(state);
         let _ = lock(&self.control).take();
         self.exit.send_replace(true);
     }
@@ -224,7 +599,33 @@ impl Process {
     }
 
     fn uptime(&self) -> u64 {
-        self.started.elapsed().as_secs()
+        (self.clock.now() - self.started_at).max(0.0) as u64
+    }
+
+    fn checkpoint_entry(&self) -> Option<Value> {
+        let state = lock(&self.state);
+        if state.exited {
+            return None;
+        }
+        let host_start_time = self
+            .host_start_time
+            .or_else(|| self.probe.start_time(self.pid));
+        Some(json!({
+            "session_id": self.id,
+            "command": (self.redactor)(&self.command),
+            "pid": self.pid,
+            "pid_scope": "host",
+            "host_start_time": host_start_time,
+            "cwd": self.cwd,
+            "started_at": self.started_at,
+            "task_id": self.owner,
+            "owner_task_id": self.owner,
+            "session_key": "",
+            "notify_on_complete": state.notify_on_complete,
+            "watch_patterns": self.watch_patterns,
+            "heartbeat_seconds": state.heartbeat_seconds,
+            "persist_on_release": self.persist_on_release,
+        }))
     }
 
     pub fn id(&self) -> &str {
@@ -240,13 +641,34 @@ impl Process {
     }
 
     pub fn notify_on_complete(&self) -> bool {
-        self.notify_on_complete
+        lock(&self.state).notify_on_complete
+    }
+
+    pub fn persist_on_release(&self) -> bool {
+        self.persist_on_release
+    }
+
+    pub fn detached(&self) -> bool {
+        self.detached
+    }
+
+    pub fn watch_patterns(&self) -> &[String] {
+        &self.watch_patterns
+    }
+
+    pub fn heartbeat_seconds(&self) -> i64 {
+        self.heartbeat_interval()
+    }
+
+    /// Test seam for delivering a chunk without a live pipe.
+    pub fn append_output(&self, text: &str) {
+        self.append(text);
     }
 }
 
 /// `_redact_process_result`: output, preview and command are masked before they leave.
 fn redacted(redact: Redactor, mut result: Value) -> Value {
-    for key in ["output", "output_preview"] {
+    for key in ["output", "output_preview", "message"] {
         if let Some(text) = result.get(key).and_then(Value::as_str)
             && !text.is_empty()
         {
@@ -271,48 +693,238 @@ struct Inner {
     processes: Vec<Arc<Process>>,
 }
 
+#[derive(Clone)]
+struct Settings {
+    clock: Arc<dyn Clock>,
+    probe: Arc<dyn ProcessProbe>,
+    checkpoint: Option<PathBuf>,
+    redactor: Redactor,
+}
+
+struct Shared {
+    inner: Mutex<Inner>,
+    notices: Arc<NoticeLifecycle>,
+    settings: Mutex<Settings>,
+    global_watch: Arc<Mutex<GlobalWatch>>,
+}
+
+impl Shared {
+    fn settings(&self) -> Settings {
+        lock(&self.settings).clone()
+    }
+
+    fn write_checkpoint(&self) {
+        self.write_checkpoint_filtered(false);
+    }
+
+    fn write_checkpoint_filtered(&self, only_persisted: bool) {
+        let settings = self.settings();
+        let Some(path) = settings.checkpoint.clone() else {
+            return;
+        };
+        let entries: Vec<Value> = {
+            let inner = lock(&self.inner);
+            inner
+                .processes
+                .iter()
+                .filter(|process| !only_persisted || process.persist_on_release)
+                .filter_map(|process| process.checkpoint_entry())
+                .collect()
+        };
+        if entries.is_empty() && !path.exists() {
+            return;
+        }
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let lock_path = PathBuf::from(format!("{}.lock", path.display()));
+        let _file_lock = hermes_config::file_lock::FileLock::acquire(&lock_path).ok();
+        let Ok(mut temporary) = tempfile::NamedTempFile::new_in(parent) else {
+            return;
+        };
+        let Ok(body) = serde_json::to_vec(&Value::Array(entries)) else {
+            return;
+        };
+        use std::io::Write;
+        if temporary.write_all(&body).is_err() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = temporary
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        let _ = temporary.persist(&path);
+    }
+}
+
 /// A process registry plus the caller identity it acts for.
 ///
-/// The root registry owns the processes: dropping it kills every group still alive. A
-/// [`Registry::scoped`] view shares them but only sees, polls, waits on and kills processes its
-/// owner started, as upstream's `session_action_allowed` (a caller with no identity, or a
-/// process with none, is trusted). Dropping a view kills nothing.
+/// The root registry owns the processes: dropping it kills every group still alive (except
+/// `persist_on_release` jobs skipped by lifecycle cleanup). A [`Registry::scoped`] view shares
+/// them but only sees, polls, waits on and kills processes its owner started, as upstream's
+/// `session_action_allowed` (a caller with no identity, or a process with none, is trusted).
+/// Dropping a view kills nothing.
 pub struct Registry {
-    inner: Arc<Mutex<Inner>>,
-    notices: Arc<NoticeLifecycle>,
+    shared: Arc<Shared>,
     owner: String,
     kill_on_drop: bool,
-    redactor: Redactor,
 }
 
 impl Default for Registry {
     fn default() -> Self {
         Self {
-            inner: Arc::default(),
-            notices: Arc::new(NoticeLifecycle::new()),
+            shared: Arc::new(Shared {
+                inner: Mutex::default(),
+                notices: Arc::new(NoticeLifecycle::new()),
+                settings: Mutex::new(Settings {
+                    clock: Arc::new(SystemClock),
+                    probe: Arc::new(HostProcessProbe),
+                    checkpoint: None,
+                    redactor: no_redaction,
+                }),
+                global_watch: Arc::new(Mutex::new(GlobalWatch::default())),
+            }),
             owner: String::new(),
             kill_on_drop: true,
-            redactor: no_redaction,
         }
     }
+}
+
+fn spawn_process(seed: ProcessSeed) -> Arc<Process> {
+    let (exit, _) = watch::channel(false);
+    Arc::new(Process {
+        id: seed.id,
+        owner: seed.owner,
+        command: seed.command,
+        cwd: seed.cwd,
+        pid: seed.pid,
+        backend: seed.backend,
+        pty: seed.pty,
+        control: Mutex::new(seed.control),
+        pty_fallback: seed.pty_fallback,
+        started_at: seed.started_at,
+        clock: seed.clock,
+        probe: seed.probe,
+        notices: seed.notices,
+        redactor: seed.redactor,
+        shared: seed.shared,
+        watch_patterns: seed.watch_patterns,
+        global_watch: seed.global_watch,
+        persist_on_release: seed.persist_on_release,
+        detached: seed.detached,
+        host_start_time: seed.host_start_time,
+        state: Mutex::new(State {
+            buffer: Buffer::default(),
+            total_chars: 0,
+            exited: false,
+            exit_code: None,
+            reason: "exited",
+            source: "",
+            exited_at: 0.0,
+            kill_source: None,
+            orphans: false,
+            completion_published: false,
+            notify_on_complete: seed.notify_on_complete,
+            heartbeat_seconds: seed.heartbeat_seconds,
+            heartbeat_last: seed.started_at,
+            heartbeat_total_at_last: 0,
+            heartbeat_seq: 0,
+            watch_hits: 0,
+            watch_suppressed: 0,
+            watch_disabled: false,
+            watch_cooldown_until: 0.0,
+            watch_strike_candidate: false,
+            watch_consecutive_strikes: 0,
+        }),
+        exit,
+    })
+}
+
+struct ProcessSeed {
+    id: String,
+    owner: String,
+    command: String,
+    cwd: String,
+    pid: u32,
+    backend: Arc<dyn ExecBackend>,
+    pty: bool,
+    control: Option<Arc<dyn PtyControl>>,
+    pty_fallback: Option<String>,
+    started_at: f64,
+    clock: Arc<dyn Clock>,
+    probe: Arc<dyn ProcessProbe>,
+    notices: Arc<NoticeLifecycle>,
+    redactor: Redactor,
+    shared: Weak<Shared>,
+    watch_patterns: Vec<String>,
+    global_watch: Arc<Mutex<GlobalWatch>>,
+    persist_on_release: bool,
+    detached: bool,
+    host_start_time: Option<i64>,
+    notify_on_complete: bool,
+    heartbeat_seconds: i64,
 }
 
 impl Registry {
     /// A registry whose results pass through `redactor` before they leave.
     pub fn with_redactor(redactor: Redactor) -> Self {
         let mut registry = Self::default();
-        registry.redactor = redactor;
+        registry.set_redactor(redactor);
         registry
+    }
+
+    pub fn set_redactor(&mut self, redactor: Redactor) {
+        lock(&self.shared.settings).redactor = redactor;
+    }
+
+    pub fn set_clock(&mut self, clock: Arc<dyn Clock>) {
+        lock(&self.shared.settings).clock = clock;
+    }
+
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.set_clock(clock);
+        self
+    }
+
+    pub fn set_process_probe(&mut self, probe: Arc<dyn ProcessProbe>) {
+        lock(&self.shared.settings).probe = probe;
+    }
+
+    pub fn with_process_probe(mut self, probe: Arc<dyn ProcessProbe>) -> Self {
+        self.set_process_probe(probe);
+        self
+    }
+
+    pub fn set_checkpoint(&mut self, path: impl Into<PathBuf>) {
+        lock(&self.shared.settings).checkpoint = Some(path.into());
+    }
+
+    pub fn with_checkpoint(mut self, path: impl Into<PathBuf>) -> Self {
+        self.set_checkpoint(path);
+        self
+    }
+
+    pub fn checkpoint_path(&self) -> Option<PathBuf> {
+        lock(&self.shared.settings).checkpoint.clone()
+    }
+
+    /// Write the crash-recovery checkpoint (`processes.json`) now.
+    pub fn write_checkpoint(&self) {
+        self.shared.write_checkpoint();
     }
 
     /// A view of the same processes acting for `owner` (a gateway session id).
     pub fn scoped(&self, owner: &str) -> Self {
         Self {
-            inner: Arc::clone(&self.inner),
-            notices: Arc::clone(&self.notices),
+            shared: Arc::clone(&self.shared),
             owner: owner.to_owned(),
             kill_on_drop: false,
-            redactor: self.redactor,
         }
     }
 
@@ -341,7 +953,7 @@ impl Registry {
         self.spawn_with_options(backend, command, cwd, pty, SpawnOptions::default())
     }
 
-    /// Start `command` on `backend` with completion-notice options.
+    /// Start `command` on `backend` with notification, watch, heartbeat and persistence options.
     pub fn spawn_with_options(
         &self,
         backend: &Arc<dyn ExecBackend>,
@@ -357,12 +969,20 @@ impl Registry {
             ..CommandSpec::default()
         };
         let mut child = backend.spawn(&spec)?;
-        let (exit, _) = watch::channel(false);
+        let settings = self.shared.settings();
         let pid = child.pid;
         let pty = child.pty;
         let control = child.control.take();
         let pty_fallback = child.pty_fallback.take();
-        let process = Arc::new(Process {
+        let now = settings.clock.now();
+        let host_start_time = settings.probe.start_time(pid);
+        let heartbeat_seconds = if options.heartbeat_seconds > 0 {
+            options.heartbeat_seconds.max(HEARTBEAT_MIN_SECONDS)
+        } else {
+            0
+        };
+        let notify_on_complete = options.notify_on_complete || heartbeat_seconds > 0;
+        let process = spawn_process(ProcessSeed {
             owner: self.owner.clone(),
             id: format!("proc_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
             command: command.to_owned(),
@@ -370,32 +990,234 @@ impl Registry {
             pid,
             backend: Arc::clone(backend),
             pty,
-            control: Mutex::new(control),
+            control,
             pty_fallback,
-            started: Instant::now(),
-            started_at: now(),
-            notify_on_complete: options.notify_on_complete,
-            notices: Arc::clone(&self.notices),
-            state: Mutex::new(State {
-                buffer: Buffer::default(),
-                exited: false,
-                exit_code: None,
-                reason: "exited",
-                source: "",
-                exited_at: 0.0,
-                kill_source: None,
-                orphans: false,
-                completion_published: false,
-            }),
-            exit,
+            started_at: now,
+            clock: Arc::clone(&settings.clock),
+            probe: Arc::clone(&settings.probe),
+            notices: Arc::clone(&self.shared.notices),
+            redactor: settings.redactor,
+            shared: Arc::downgrade(&self.shared),
+            watch_patterns: options.watch_patterns.clone(),
+            global_watch: Arc::clone(&self.shared.global_watch),
+            persist_on_release: options.persist_on_release,
+            detached: false,
+            host_start_time,
+            notify_on_complete,
+            heartbeat_seconds,
         });
         {
-            let mut inner = lock(&self.inner);
-            prune(&mut inner);
+            let mut inner = lock(&self.shared.inner);
+            prune(&mut inner, now);
             inner.processes.push(Arc::clone(&process));
         }
+        self.shared.write_checkpoint();
         supervise(Arc::clone(&process), child);
         Ok(process)
+    }
+
+    /// Arm a heartbeat on an existing process (`arm_heartbeat`); clamps to the 60s floor.
+    pub fn arm_heartbeat(&self, session_id: &str, seconds: i64) -> Option<i64> {
+        let process = self.get(session_id)?;
+        let effective = process.arm_heartbeat(seconds);
+        lock(&process.state).notify_on_complete = true;
+        self.shared.write_checkpoint();
+        Some(effective)
+    }
+
+    /// Advance heartbeat checks at the current clock (`_heartbeat_loop` tick, deterministic seam).
+    pub fn heartbeat_tick(&self) -> usize {
+        let now = self.shared.settings().clock.now();
+        let processes = lock(&self.shared.inner).processes.clone();
+        processes
+            .iter()
+            .filter(|process| process.emit_heartbeat_due(now))
+            .count()
+    }
+
+    /// Refresh detached/recovered sessions and emit due heartbeats.
+    pub fn tick(&self) {
+        self.refresh_detached();
+        self.heartbeat_tick();
+    }
+
+    fn detached_fate(
+        probe: &dyn ProcessProbe,
+        pid: u32,
+        expected_start: Option<i64>,
+    ) -> &'static str {
+        if !probe.is_alive(pid) {
+            return "gone";
+        }
+        let current = probe.start_time(pid);
+        match (expected_start, current) {
+            (Some(expected), Some(current)) if expected != current => "reused",
+            _ => "running",
+        }
+    }
+
+    /// Re-attach, close or prune recovered host-PID sessions (`_refresh_detached_session`).
+    pub fn refresh_detached(&self) -> usize {
+        let processes = lock(&self.shared.inner).processes.clone();
+        let mut changed = false;
+        let mut removed = 0usize;
+        for process in processes {
+            if process.exited() || !process.detached {
+                continue;
+            }
+            let fate =
+                Self::detached_fate(process.probe.as_ref(), process.pid, process.host_start_time);
+            match fate {
+                "running" => {}
+                "gone" => {
+                    let mut inner = lock(&self.shared.inner);
+                    let before = inner.processes.len();
+                    inner.processes.retain(|entry| entry.id != process.id);
+                    if inner.processes.len() != before {
+                        removed += 1;
+                    }
+                    process.exit.send_replace(true);
+                    changed = true;
+                }
+                _ => {
+                    process.close_reused_detached();
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.shared.write_checkpoint();
+        }
+        removed
+    }
+
+    /// Recover running host processes from `processes.json` (`recover_from_checkpoint`).
+    /// Entries whose PID is gone or recycled onto a stranger are skipped (never signalled).
+    pub fn recover_from_checkpoint(&self, backend: &Arc<dyn ExecBackend>) -> usize {
+        let settings = self.shared.settings();
+        let Some(path) = settings.checkpoint.clone() else {
+            return 0;
+        };
+        let Ok(text) = fs::read_to_string(&path) else {
+            return 0;
+        };
+        let Ok(Value::Array(entries)) =
+            serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
+        else {
+            return 0;
+        };
+        let mut recovered = 0usize;
+        for entry in entries {
+            let Some(obj) = entry.as_object() else {
+                continue;
+            };
+            let Some(session_id) = obj.get("session_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(pid) = obj
+                .get("pid")
+                .and_then(Value::as_u64)
+                .and_then(|pid| u32::try_from(pid).ok())
+            else {
+                continue;
+            };
+            let pid_scope = obj
+                .get("pid_scope")
+                .and_then(Value::as_str)
+                .unwrap_or("host");
+            if pid_scope != "host" || pid == 0 {
+                continue;
+            }
+            {
+                let inner = lock(&self.shared.inner);
+                if inner
+                    .processes
+                    .iter()
+                    .any(|process| process.id == session_id)
+                {
+                    continue;
+                }
+            }
+            let expected_start = obj
+                .get("host_start_time")
+                .and_then(Value::as_i64)
+                .or_else(|| {
+                    obj.get("host_start_time")
+                        .and_then(Value::as_f64)
+                        .map(|value| value as i64)
+                });
+            let fate = Self::detached_fate(settings.probe.as_ref(), pid, expected_start);
+            if fate != "running" {
+                continue;
+            }
+            let notify_on_complete = obj
+                .get("notify_on_complete")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let watch_patterns = obj
+                .get("watch_patterns")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let heartbeat_seconds = obj
+                .get("heartbeat_seconds")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let persist_on_release = obj
+                .get("persist_on_release")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let started_at = obj
+                .get("started_at")
+                .and_then(Value::as_f64)
+                .unwrap_or_else(|| settings.clock.now());
+            let process = spawn_process(ProcessSeed {
+                id: session_id.to_owned(),
+                owner: obj
+                    .get("owner_task_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                command: obj
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_owned(),
+                cwd: obj
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                pid,
+                backend: Arc::clone(backend),
+                pty: false,
+                control: None,
+                pty_fallback: None,
+                started_at,
+                clock: Arc::clone(&settings.clock),
+                probe: Arc::clone(&settings.probe),
+                notices: Arc::clone(&self.shared.notices),
+                redactor: settings.redactor,
+                shared: Arc::downgrade(&self.shared),
+                watch_patterns,
+                global_watch: Arc::clone(&self.shared.global_watch),
+                persist_on_release,
+                detached: true,
+                host_start_time: expected_start,
+                notify_on_complete,
+                heartbeat_seconds,
+            });
+            lock(&self.shared.inner).processes.push(process);
+            recovered += 1;
+        }
+        self.shared.write_checkpoint();
+        recovered
     }
 
     /// Exact id, else a unique prefix (`proc_4dae` or bare `4dae`); never a guess.
@@ -403,7 +1225,7 @@ impl Registry {
         if session_id.is_empty() {
             return None;
         }
-        let inner = lock(&self.inner);
+        let inner = lock(&self.shared.inner);
         let visible = |p: &&Arc<Process>| self.allows(p);
         if let Some(found) = inner
             .processes
@@ -432,7 +1254,9 @@ impl Registry {
     }
 
     pub fn list(&self) -> Value {
-        let inner = lock(&self.inner);
+        self.refresh_detached();
+        let redactor = self.shared.settings().redactor;
+        let inner = lock(&self.shared.inner);
         // Finished entries first, then running ones, as upstream merges its two stores.
         let mine = || inner.processes.iter().filter(|p| self.allows(p));
         let ordered = mine()
@@ -460,18 +1284,39 @@ impl Registry {
                     "status": if state.exited { "exited" } else { "running" },
                     "output_preview": last_chars(&state.buffer.text, 200),
                 });
+                if !process.watch_patterns.is_empty() && !state.watch_disabled {
+                    entry["watch_patterns"] = json!(process.watch_patterns);
+                    entry["watch_hit"] = json!(state.watch_hits > 0);
+                }
+                if state.notify_on_complete {
+                    entry["notify_on_complete"] = json!(true);
+                }
+                if process.persist_on_release {
+                    entry["persist_on_release"] = json!(true);
+                }
+                if process.detached {
+                    entry["detached"] = json!(true);
+                }
                 if state.exited {
                     entry["exit_code"] = json!(state.exit_code);
                     entry["exited_at"] = json!(state.exited_at);
                     entry["completion_reason"] = json!(state.reason);
                 }
-                redacted(self.redactor, entry)
+                drop(state);
+                redacted(redactor, entry)
             })
             .collect();
         json!({"processes": entries})
     }
 
+    /// Read-only status poll (`poll(acknowledge=False)`).
     pub fn poll(&self, session_id: &str) -> Value {
+        self.poll_acknowledge(session_id, false)
+    }
+
+    /// Poll a process; `acknowledge` on an exited process consumes its completion notice.
+    pub fn poll_acknowledge(&self, session_id: &str, acknowledge: bool) -> Value {
+        self.refresh_detached();
         let Some(process) = self.get(session_id) else {
             return not_found(session_id);
         };
@@ -481,16 +1326,24 @@ impl Registry {
         result["output_preview"] = json!(process.tail(1000));
         if process.exited() {
             process.exit_fields(&mut result);
+            if acknowledge {
+                self.shared.notices.mark_consumed(process.id());
+            }
         }
-        redacted(self.redactor, result)
+        if process.detached && !process.exited() {
+            result["detached"] = json!(true);
+            result["note"] = json!("Process recovered after restart -- output history unavailable");
+        }
+        redacted(self.shared.settings().redactor, result)
     }
 
     pub fn read_log(&self, session_id: &str, offset: Option<i64>, limit: i64) -> Value {
+        self.refresh_detached();
         let Some(process) = self.get(session_id) else {
             return not_found(session_id);
         };
         if process.exited() {
-            self.notices.mark_consumed(process.id());
+            self.shared.notices.mark_consumed(process.id());
         }
         let full = strip_ansi(&lock(&process.state).buffer.text);
         let lines: Vec<&str> = full.lines().collect();
@@ -506,7 +1359,7 @@ impl Registry {
         result["output"] = json!(selected.join("\n"));
         result["total_lines"] = json!(total);
         result["showing"] = json!(format!("{} lines", selected.len()));
-        redacted(self.redactor, result)
+        redacted(self.shared.settings().redactor, result)
     }
 
     pub async fn wait(&self, session_id: &str, timeout: Option<i64>) -> Value {
@@ -526,35 +1379,66 @@ impl Registry {
                 "Requested wait of {requested}s was clamped to configured limit of {max_timeout}s"
             ));
         }
+        self.refresh_detached();
         let Some(process) = self.get(session_id) else {
             return not_found(session_id);
         };
         let mut exit = process.exit.subscribe();
         let window = Duration::from_secs(u64::try_from(effective).unwrap_or(0));
-        let exited = tokio::time::timeout(window, exit.wait_for(|exited| *exited))
-            .await
-            .is_ok();
+        let exited = if process.detached && !process.exited() {
+            let deadline = tokio::time::Instant::now() + window;
+            loop {
+                self.refresh_detached();
+                if process.exited() {
+                    break true;
+                }
+                if !lock(&self.shared.inner)
+                    .processes
+                    .iter()
+                    .any(|entry| Arc::ptr_eq(entry, &process))
+                {
+                    return not_found(session_id);
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break false;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        } else {
+            tokio::time::timeout(window, exit.wait_for(|exited| *exited))
+                .await
+                .is_ok()
+        };
         if exited {
-            self.notices.mark_consumed(process.id());
+            if process.exited() && lock(&process.state).exit_code.is_none() {
+                return not_found(session_id);
+            }
+            self.shared.notices.mark_consumed(process.id());
             let mut result = process.exit_snapshot("exited");
             if let Some(note) = timeout_note {
                 result["timeout_note"] = json!(note);
             }
-            return redacted(self.redactor, result);
+            return redacted(self.shared.settings().redactor, result);
         }
         let mut base = format!(
             "Wait window of {effective}s elapsed — the process is still running. This is not an error. Uptime: {}s.",
             process.uptime()
         );
-        base.push_str(
-            " Poll again later or use terminal(background=true, notify_on_complete=true) next time for automatic notification.",
-        );
+        if process.notify_on_complete() {
+            base.push_str(
+                " notify_on_complete is set: you will be notified on exit — do more work instead of waiting again.",
+            );
+        } else {
+            base.push_str(
+                " Poll again later or use terminal(background=true, notify_on_complete=true) next time for automatic notification.",
+            );
+        }
         let note = match timeout_note {
             Some(prefix) => format!("{prefix}. {base}"),
             None => base,
         };
         redacted(
-            self.redactor,
+            self.shared.settings().redactor,
             json!({
                 "status": "timeout",
                 "command": process.command,
@@ -566,23 +1450,28 @@ impl Registry {
     }
 
     pub async fn kill(&self, session_id: &str) -> Value {
+        self.kill_with_source(session_id, "process.kill").await
+    }
+
+    pub async fn kill_with_source(&self, session_id: &str, source: &'static str) -> Value {
+        self.refresh_detached();
         let Some(process) = self.get(session_id) else {
             return not_found(session_id);
         };
-        let result = kill_process(&process, "process.kill").await;
+        let result = kill_process(&process, source).await;
         if result.get("status").and_then(Value::as_str) != Some("error") {
-            self.notices.mark_consumed(process.id());
+            self.shared.notices.mark_consumed(process.id());
         }
-        redacted(self.redactor, result)
+        redacted(self.shared.settings().redactor, result)
     }
 
     /// Shared completion-notice lifecycle/queue (queued, in-flight holds and consumed ids).
     pub fn notices(&self) -> Arc<NoticeLifecycle> {
-        Arc::clone(&self.notices)
+        Arc::clone(&self.shared.notices)
     }
 
     pub fn is_completion_consumed(&self, session_id: &str) -> bool {
-        self.notices.is_consumed(session_id)
+        self.shared.notices.is_consumed(session_id)
     }
 
     /// Drain queued notices for `session_key`, formatting them through the shared renderer and
@@ -603,10 +1492,11 @@ impl Registry {
         owns_event: Option<&dyn Fn(&Value) -> bool>,
         surface_child: bool,
     ) -> Vec<(Value, String)> {
-        drain_notice_events(&self.notices, session_key, owns_event, surface_child)
+        let redactor = self.shared.settings().redactor;
+        drain_notice_events(&self.shared.notices, session_key, owns_event, surface_child)
             .into_iter()
             .filter_map(|(event, _)| {
-                let event = redacted(self.redactor, event);
+                let event = redacted(redactor, event);
                 let text = format_process_notification(&event)?;
                 Some((event, text))
             })
@@ -710,12 +1600,34 @@ impl Registry {
 
     /// Kill every process group still alive. Also run when the registry is dropped.
     pub fn kill_all(&self) {
-        for process in lock(&self.inner).processes.iter() {
-            let state = lock(&process.state);
-            if !state.exited || state.orphans {
-                process.backend.signal(process.pid, Signal::Kill);
+        self.kill_all_with_source("kill_all");
+    }
+
+    /// Agent-lifecycle release sweep (`agent_close`): skips `persist_on_release` jobs.
+    pub fn release(&self) {
+        self.kill_all_with_source("agent_close");
+    }
+
+    /// Kill running groups, honoring `persist_on_release` for agent-lifecycle sources.
+    pub fn kill_all_with_source(&self, source: &'static str) -> usize {
+        let lifecycle = matches!(source, "kill_all" | "gateway_turn_timeout" | "agent_close");
+        let processes = lock(&self.shared.inner).processes.clone();
+        let mut stopped = 0usize;
+        for process in processes {
+            if lifecycle && process.persist_on_release {
+                continue;
             }
+            let (exited, orphans) = {
+                let state = lock(&process.state);
+                (state.exited, state.orphans)
+            };
+            if exited && !orphans {
+                continue;
+            }
+            process.backend.signal(process.pid, Signal::Kill);
+            stopped += 1;
         }
+        stopped
     }
 }
 
@@ -723,6 +1635,8 @@ impl Drop for Registry {
     fn drop(&mut self) {
         if self.kill_on_drop {
             self.kill_all();
+            // Persisted jobs survive agent lifecycle and remain for the next host to recover.
+            self.shared.write_checkpoint_filtered(true);
         }
     }
 }
@@ -789,8 +1703,7 @@ fn slice_bounds(len: usize, start: i64, stop: i64) -> (usize, usize) {
 }
 
 /// Drop expired finished entries, then the oldest finished one over the cap (`_prune_if_needed`).
-fn prune(inner: &mut Inner) {
-    let current = now();
+fn prune(inner: &mut Inner, current: f64) {
     let expired: Vec<String> = inner
         .processes
         .iter()
@@ -815,8 +1728,38 @@ async fn kill_process(process: &Arc<Process>, source: &'static str) -> Value {
         kill_orphans(process);
         return process.exit_snapshot("already_exited");
     }
-    lock(&process.state).kill_source = Some(source);
+    {
+        let mut state = lock(&process.state);
+        state.kill_source = Some(source);
+    }
     process.backend.signal(process.pid, Signal::Term);
+    if process.detached {
+        let fate =
+            Registry::detached_fate(process.probe.as_ref(), process.pid, process.host_start_time);
+        if fate != "running" {
+            process.mark_exited(-15);
+            let mut result = json!({
+                "status": "already_exited",
+                "session_id": process.id,
+                "completion_reason": "lost",
+                "termination_source": "backend_lost",
+            });
+            process.completion_output(&mut result);
+            return result;
+        }
+        // A recovered process has no local waitable handle; its identity was proven above, so
+        // signal it and record the deliberate kill.
+        process.mark_exited(-15);
+        kill_orphans(process);
+        let mut result = json!({
+            "status": "killed",
+            "session_id": process.id,
+            "completion_reason": "killed",
+            "termination_source": source,
+        });
+        process.completion_output(&mut result);
+        return result;
+    }
     let mut exit = process.exit.subscribe();
     if tokio::time::timeout(KILL_GRACE, exit.wait_for(|exited| *exited))
         .await
@@ -1070,7 +2013,7 @@ mod tests {
                 first = process.id().to_owned();
             }
         }
-        assert!(lock(&registry.inner).processes.len() <= MAX_PROCESSES);
+        assert!(lock(&registry.shared.inner).processes.len() <= MAX_PROCESSES);
         assert_eq!(registry.poll(&first)["status"], "not_found");
     }
 
@@ -1328,6 +2271,8 @@ mod notification_tests {
                 output: String::new(),
                 exit_code: 0,
                 dropped_chars: 0,
+                full_output_path: None,
+                output_total_chars: 0,
             })
         }
 
@@ -1358,6 +2303,7 @@ mod notification_tests {
                 false,
                 SpawnOptions {
                     notify_on_complete: true,
+                    ..SpawnOptions::default()
                 },
             )
             .unwrap();
@@ -1405,5 +2351,492 @@ mod notification_tests {
             .expect("process exits")
             .unwrap();
         assert!(registry.notices().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+    use crate::backend::RawOutcome;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    struct FakeState {
+        signals: Vec<(u32, Signal)>,
+        exit_tx: Option<tokio::sync::oneshot::Sender<i64>>,
+    }
+
+    struct FakeBackend {
+        name: &'static str,
+        pid: u32,
+        state: Mutex<FakeState>,
+    }
+
+    impl FakeBackend {
+        fn new(name: &'static str, pid: u32) -> Arc<Self> {
+            Arc::new(Self {
+                name,
+                pid,
+                state: Mutex::new(FakeState {
+                    signals: Vec::new(),
+                    exit_tx: None,
+                }),
+            })
+        }
+
+        fn signals(&self) -> Vec<(u32, Signal)> {
+            lock(&self.state).signals.clone()
+        }
+
+        fn exit(&self, code: i64) {
+            if let Some(tx) = lock(&self.state).exit_tx.take() {
+                let _ = tx.send(code);
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ExecBackend for FakeBackend {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        async fn run(&self, _spec: &CommandSpec) -> io::Result<RawOutcome> {
+            Err(io::Error::other("fake backend has no foreground run"))
+        }
+
+        fn spawn(&self, _spec: &CommandSpec) -> io::Result<Spawned> {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            lock(&self.state).exit_tx = Some(tx);
+            let code = self.pid as i64;
+            let _ = code;
+            Ok(Spawned {
+                pid: self.pid,
+                stdout: None,
+                stderr: None,
+                control: None,
+                pty: false,
+                pty_fallback: None,
+                exit: Box::pin(async move { Ok(rx.await.unwrap_or(-1)) }),
+            })
+        }
+
+        fn signal(&self, pid: u32, signal: Signal) {
+            let mut state = lock(&self.state);
+            state.signals.push((pid, signal));
+            if let Some(tx) = state.exit_tx.take() {
+                let _ = tx.send(-15);
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeProbe {
+        processes: Mutex<HashMap<u32, (bool, Option<i64>)>>,
+    }
+
+    impl FakeProbe {
+        fn set(&self, pid: u32, alive: bool, start: Option<i64>) {
+            lock(&self.processes).insert(pid, (alive, start));
+        }
+    }
+
+    impl ProcessProbe for FakeProbe {
+        fn is_alive(&self, pid: u32) -> bool {
+            lock(&self.processes)
+                .get(&pid)
+                .is_some_and(|(alive, _)| *alive)
+        }
+
+        fn start_time(&self, pid: u32) -> Option<i64> {
+            lock(&self.processes)
+                .get(&pid)
+                .and_then(|(_, start)| *start)
+        }
+    }
+
+    async fn wait_exit(process: &Process) {
+        let mut exit = process.exit.subscribe();
+        tokio::time::timeout(Duration::from_secs(2), exit.wait_for(|exited| *exited))
+            .await
+            .expect("exit observed")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn watch_patterns_are_redacted_rate_limited_and_lifetime_capped() {
+        let clock = Arc::new(ManualClock::new(1000.0));
+        let registry = Registry::with_redactor(|text| text.replace("secret-token", "[redacted]"))
+            .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+        let backend = FakeBackend::new("fake", 101);
+        let dyn_backend: Arc<dyn ExecBackend> = backend.clone();
+        let process = registry
+            .spawn_with_options(
+                &dyn_backend,
+                "build",
+                Path::new("/tmp"),
+                false,
+                SpawnOptions {
+                    watch_patterns: vec!["READY".to_owned()],
+                    ..SpawnOptions::default()
+                },
+            )
+            .unwrap();
+
+        process.append_output("READY secret-token\n");
+        let drained = registry.drain_notifications("", false);
+        assert_eq!(drained.len(), 1, "{drained:?}");
+        assert_eq!(drained[0].0["type"], "watch_match");
+        assert_eq!(drained[0].0["pattern"], "READY");
+        assert_eq!(drained[0].0["output"], "READY [redacted]");
+        assert!(!drained[0].1.contains("secret-token"), "{}", drained[0].1);
+
+        // Inside the 15s cooldown: suppressed, no new notification.
+        process.append_output("READY again\n");
+        assert!(registry.drain_notifications("", false).is_empty());
+        clock.advance(WATCH_MIN_INTERVAL_SECONDS);
+        process.append_output("READY third\n");
+        let drained = registry.drain_notifications("", false);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].0["suppressed"], 1);
+
+        // Advance past cooldown until the lifetime cap (8 delivered hits).
+        for _ in 0..6 {
+            clock.advance(WATCH_MIN_INTERVAL_SECONDS);
+            process.append_output("READY more\n");
+        }
+        let drained = registry.drain_notifications("", false);
+        let kinds: Vec<&str> = drained
+            .iter()
+            .filter_map(|(event, _)| event["type"].as_str())
+            .collect();
+        assert!(kinds.contains(&"watch_match"), "{kinds:?}");
+        assert!(kinds.contains(&"watch_disabled"), "{kinds:?}");
+        assert!(process.notify_on_complete());
+        let count_before = drained.len();
+        assert!(count_before >= 2);
+
+        // Watching is permanently disabled; no further matches are queued.
+        clock.advance(WATCH_MIN_INTERVAL_SECONDS);
+        process.append_output("READY after disable\n");
+        assert!(registry.drain_notifications("", false).is_empty());
+
+        backend.exit(0);
+        wait_exit(&process).await;
+        let drained = registry.drain_notifications("", false);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].0["type"], "completion");
+    }
+
+    #[tokio::test]
+    async fn global_watch_breaker_trips_and_releases() {
+        let clock = Arc::new(ManualClock::new(5000.0));
+        let registry = Registry::default().with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+        let mut processes = Vec::new();
+        for index in 0..16u32 {
+            let backend: Arc<dyn ExecBackend> = FakeBackend::new("fake", 1000 + index);
+            let process = registry
+                .spawn_with_options(
+                    &backend,
+                    "watch",
+                    Path::new("/tmp"),
+                    false,
+                    SpawnOptions {
+                        watch_patterns: vec!["PING".to_owned()],
+                        ..SpawnOptions::default()
+                    },
+                )
+                .unwrap();
+            process.append_output("PING\n");
+            processes.push(process);
+        }
+        let drained = registry.drain_notifications("", false);
+        let matches = drained
+            .iter()
+            .filter(|(event, _)| event["type"] == "watch_match")
+            .count();
+        let tripped = drained
+            .iter()
+            .filter(|(event, _)| event["type"] == "watch_overflow_tripped")
+            .count();
+        assert_eq!(matches, WATCH_GLOBAL_MAX_PER_WINDOW as usize, "{drained:?}");
+        assert_eq!(tripped, 1, "{drained:?}");
+
+        // After the global cooldown a match is admitted again and one release summary fires.
+        clock.advance(WATCH_GLOBAL_COOLDOWN_SECONDS + 5.0);
+        processes[0].append_output("PING again\n");
+        let drained = registry.drain_notifications("", false);
+        let kinds: Vec<&str> = drained
+            .iter()
+            .filter_map(|(event, _)| event["type"].as_str())
+            .collect();
+        assert!(kinds.contains(&"watch_overflow_released"), "{kinds:?}");
+        assert!(kinds.contains(&"watch_match"), "{kinds:?}");
+    }
+
+    #[tokio::test]
+    async fn heartbeat_clamps_minimum_carries_only_new_output_and_stops_at_exit() {
+        let clock = Arc::new(ManualClock::new(1000.0));
+        let registry = Registry::default().with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+        let backend = FakeBackend::new("fake", 201);
+        let dyn_backend: Arc<dyn ExecBackend> = backend.clone();
+        let process = registry
+            .spawn_with_options(
+                &dyn_backend,
+                "build",
+                Path::new("/tmp"),
+                false,
+                SpawnOptions {
+                    heartbeat_seconds: 5,
+                    ..SpawnOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(process.heartbeat_seconds(), HEARTBEAT_MIN_SECONDS);
+        assert!(process.notify_on_complete());
+
+        process.append_output("first\n");
+        assert_eq!(registry.heartbeat_tick(), 0);
+        clock.advance(59.0);
+        assert_eq!(registry.heartbeat_tick(), 0);
+        clock.advance(1.0);
+        assert_eq!(registry.heartbeat_tick(), 1);
+        let drained = registry.drain_notifications("", false);
+        assert_eq!(drained.len(), 1, "{drained:?}");
+        let (event, text) = &drained[0];
+        assert_eq!(event["type"], "heartbeat");
+        assert_eq!(event["seq"], 1);
+        assert_eq!(event["interval"], HEARTBEAT_MIN_SECONDS);
+        assert_eq!(event["output"], "first\n");
+        assert!(text.contains("heartbeat #1"), "{text}");
+
+        // Quiet tick queues nothing; new output appears exactly once in the next beat.
+        clock.advance(60.0);
+        assert_eq!(registry.heartbeat_tick(), 0);
+        process.append_output("second\n");
+        clock.advance(60.0);
+        assert_eq!(registry.heartbeat_tick(), 1);
+        let drained = registry.drain_notifications("", false);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].0["seq"], 2);
+        assert_eq!(drained[0].0["output"], "second\n");
+        assert!(!drained[0].0["output"].as_str().unwrap().contains("first"));
+
+        backend.exit(0);
+        wait_exit(&process).await;
+        let drained = registry.drain_notifications("", false);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].0["type"], "completion");
+        clock.advance(120.0);
+        assert_eq!(registry.heartbeat_tick(), 0);
+        assert!(registry.drain_notifications("", false).is_empty());
+    }
+
+    #[tokio::test]
+    async fn persist_on_release_skips_lifecycle_cleanup_but_explicit_kill_reaches() {
+        let registry = Registry::default();
+        let persisted_backend = FakeBackend::new("fake", 301);
+        let persisted: Arc<dyn ExecBackend> = persisted_backend.clone();
+        let persisted_process = registry
+            .spawn_with_options(
+                &persisted,
+                "persisted-job",
+                Path::new("/tmp"),
+                false,
+                SpawnOptions {
+                    persist_on_release: true,
+                    ..SpawnOptions::default()
+                },
+            )
+            .unwrap();
+        assert!(persisted_process.persist_on_release());
+        let plain_backend = FakeBackend::new("fake", 302);
+        let plain: Arc<dyn ExecBackend> = plain_backend.clone();
+        let plain_process = registry
+            .spawn(&plain, "plain-job", Path::new("/tmp"))
+            .unwrap();
+
+        registry.release();
+        assert!(persisted_backend.signals().is_empty());
+        assert_eq!(plain_backend.signals(), vec![(302, Signal::Kill)]);
+        assert!(!persisted_process.exited());
+        wait_exit(&plain_process).await;
+        let listing = registry.list();
+        let entries = listing["processes"].as_array().unwrap();
+        let persisted_entry = entries
+            .iter()
+            .find(|entry| entry["session_id"] == persisted_process.id())
+            .unwrap();
+        assert_eq!(persisted_entry["persist_on_release"], true);
+        assert!(
+            entries
+                .iter()
+                .find(|entry| entry["session_id"] == plain_process.id())
+                .is_none_or(|entry| entry["status"] == "exited")
+        );
+
+        // An explicit kill still reaches a persisted job.
+        let killed = registry.kill(persisted_process.id()).await;
+        assert_eq!(killed["status"], "killed", "{killed}");
+        assert_eq!(killed["termination_source"], "process.kill");
+        assert!(
+            persisted_backend
+                .signals()
+                .iter()
+                .any(|(pid, signal)| *pid == 301 && *signal == Signal::Term)
+        );
+        wait_exit(&persisted_process).await;
+    }
+
+    #[tokio::test]
+    async fn checkpoint_recovers_live_pid_skips_dead_and_reused_and_redacts_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkpoint = dir.path().join("processes.json");
+        let probe = Arc::new(FakeProbe::default());
+        probe.set(4242, true, Some(111));
+        probe.set(4243, false, Some(222));
+        probe.set(4244, true, Some(999));
+        let clock = Arc::new(ManualClock::new(2000.0));
+        let registry = Registry::with_redactor(|text| text.replace("secret-token", "[redacted]"))
+            .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+            .with_process_probe(Arc::clone(&probe) as Arc<dyn ProcessProbe>)
+            .with_checkpoint(&checkpoint);
+        let backend = FakeBackend::new("fake", 4242);
+        let dyn_backend: Arc<dyn ExecBackend> = backend.clone();
+        let process = registry
+            .spawn_with_options(
+                &dyn_backend,
+                "curl -H 'Authorization: Bearer secret-token'",
+                Path::new("/tmp"),
+                false,
+                SpawnOptions {
+                    notify_on_complete: true,
+                    watch_patterns: vec!["READY".to_owned()],
+                    heartbeat_seconds: 60,
+                    persist_on_release: true,
+                },
+            )
+            .unwrap();
+        let stored = fs::read_to_string(&checkpoint).unwrap();
+        assert!(!stored.contains("secret-token"), "{stored}");
+        assert!(stored.contains("[redacted]"), "{stored}");
+        let entries: Vec<Value> = serde_json::from_str(&stored).unwrap();
+        let mut recovered_entries = entries;
+        recovered_entries.push(json!({
+            "session_id": "proc_dead4444",
+            "command": "dead",
+            "pid": 4243,
+            "pid_scope": "host",
+            "host_start_time": 222
+        }));
+        recovered_entries.push(json!({
+            "session_id": "proc_reused555",
+            "command": "reused",
+            "pid": 4244,
+            "pid_scope": "host",
+            "host_start_time": 555
+        }));
+        recovered_entries.push(json!({
+            "session_id": "proc_sandbox666",
+            "command": "sandbox",
+            "pid": 4245,
+            "pid_scope": "sandbox"
+        }));
+        fs::write(
+            &checkpoint,
+            serde_json::to_string(&recovered_entries).unwrap(),
+        )
+        .unwrap();
+
+        let restarted = Registry::with_redactor(|text| text.replace("secret-token", "[redacted]"))
+            .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+            .with_process_probe(Arc::clone(&probe) as Arc<dyn ProcessProbe>)
+            .with_checkpoint(&checkpoint);
+        let recovered = restarted.recover_from_checkpoint(&dyn_backend);
+        assert_eq!(recovered, 1);
+        let listing = restarted.list();
+        let entries = listing["processes"].as_array().unwrap();
+        assert_eq!(entries.len(), 1, "{listing}");
+        assert_eq!(entries[0]["session_id"], process.id());
+        assert_eq!(entries[0]["status"], "running");
+        assert_eq!(entries[0]["detached"], true);
+        assert_eq!(entries[0]["notify_on_complete"], true);
+        assert_eq!(entries[0]["persist_on_release"], true);
+        assert_eq!(entries[0]["watch_patterns"], json!(["READY"]));
+        let polled = restarted.poll(process.id());
+        assert_eq!(polled["status"], "running");
+        assert_eq!(polled["detached"], true);
+        assert!(
+            polled["note"]
+                .as_str()
+                .unwrap()
+                .contains("recovered after restart")
+        );
+        // Rewritten checkpoint keeps only the adopted session.
+        let rewritten: Vec<Value> =
+            serde_json::from_str(&fs::read_to_string(&checkpoint).unwrap()).unwrap();
+        assert_eq!(rewritten.len(), 1);
+        assert_eq!(rewritten[0]["session_id"], process.id());
+
+        // When the process later disappears, poll reports not_found rather than inventing an exit.
+        probe.set(4242, false, Some(111));
+        assert_eq!(restarted.poll(process.id())["status"], "not_found");
+        let after: Vec<Value> =
+            serde_json::from_str(&fs::read_to_string(&checkpoint).unwrap()).unwrap();
+        assert!(after.is_empty());
+    }
+
+    #[tokio::test]
+    async fn recovered_detached_kill_signals_the_verified_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkpoint = dir.path().join("processes.json");
+        fs::write(
+            &checkpoint,
+            r#"[{"session_id":"proc_recovered1","command":"sleep 9","pid":5151,"pid_scope":"host","host_start_time":77,"started_at":1000.0}]"#,
+        )
+        .unwrap();
+        let probe = Arc::new(FakeProbe::default());
+        probe.set(5151, true, Some(77));
+        let clock = Arc::new(ManualClock::new(1500.0));
+        let registry = Registry::default()
+            .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+            .with_process_probe(Arc::clone(&probe) as Arc<dyn ProcessProbe>)
+            .with_checkpoint(&checkpoint);
+        let backend = FakeBackend::new("fake", 5151);
+        let dyn_backend: Arc<dyn ExecBackend> = backend.clone();
+        assert_eq!(registry.recover_from_checkpoint(&dyn_backend), 1);
+        let killed = registry.kill("proc_recovered1").await;
+        assert_eq!(killed["status"], "killed", "{killed}");
+        assert_eq!(backend.signals(), vec![(5151, Signal::Term)]);
+        assert_eq!(registry.poll("proc_recovered1")["status"], "exited");
+    }
+
+    #[tokio::test]
+    async fn poll_acknowledge_consumes_only_when_acknowledged() {
+        let registry = Registry::default();
+        let backend = FakeBackend::new("fake", 601);
+        let dyn_backend: Arc<dyn ExecBackend> = backend.clone();
+        let process = registry
+            .spawn_with_options(
+                &dyn_backend,
+                "echo done",
+                Path::new("/tmp"),
+                false,
+                SpawnOptions {
+                    notify_on_complete: true,
+                    ..SpawnOptions::default()
+                },
+            )
+            .unwrap();
+        process.append_output("DONE\n");
+        backend.exit(0);
+        wait_exit(&process).await;
+        let plain = registry.poll(process.id());
+        assert_eq!(plain["status"], "exited");
+        assert!(!registry.is_completion_consumed(process.id()));
+        let acknowledged = registry.poll_acknowledge(process.id(), true);
+        assert_eq!(acknowledged["status"], "exited");
+        assert!(registry.is_completion_consumed(process.id()));
+        assert!(registry.drain_notifications("", false).is_empty());
     }
 }
