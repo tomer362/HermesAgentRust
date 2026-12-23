@@ -219,7 +219,7 @@ fn worker_prompt(store: &KanbanStore, task: &Task) -> Result<String, String> {
     );
     if task.goal_mode {
         prompt.push_str(
-            "GOAL MODE: keep working until the acceptance criteria are satisfied and include concrete evidence in your final handoff. Completion/review handoffs pass through a fail-closed judge gate.\n",
+            "GOAL MODE: keep working until the acceptance criteria are satisfied and include concrete evidence in your final handoff. Completion and review handoffs are checked by the goal judge when one is available.\n",
         );
     }
     prompt.push_str("\n--- Task ---\n");

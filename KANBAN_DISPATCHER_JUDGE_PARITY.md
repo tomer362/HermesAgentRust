@@ -90,10 +90,10 @@ Branch: `feat/kanban-dispatcher-judge`. Upstream pinned at
   `enforce_goal_gate`.
 - `kanban_complete` and `kanban_request_review` gate `goal_mode` cards before any
   store mutation. `Tools::with_kanban_goal_judge` / `set_kanban_goal_judge` inject a
-  judge (also carried through context refresh). **Policy is fail-closed**: no judge,
-  judge error/transport failure, `continue`, `wait`, or `blocked` all reject with
-  guidance and leave the task untouched; only `done` allows the handoff. Non-goal
-  cards skip the judge unchanged.
+  judge (also carried through context refresh). As upstream, the gate is enforced only
+  when a judge is reachable: no judge or a judge error/transport failure logs a warning
+  and allows the handoff. `continue`, `wait` and `blocked` reject with guidance and leave
+  the task untouched. Non-goal cards skip the judge unchanged.
 - Existing goal-mode block/schedule restrictions are preserved.
 
 ### CLI (`crates/cli`)
@@ -112,8 +112,8 @@ Branch: `feat/kanban-dispatcher-judge`. Upstream pinned at
   notify subscription/cursor CAS/rewind/purge, scratch artifact staging before
   cleanup, review handoff staging, outside-scratch preservation, missing-artifact
   fail-closed rollback, shared workspace deferral, path/worktree policy.
-- `crates/tools/tests/kanban_goal_gate.rs`: no-judge fail-closed completion/review,
-  continue/wait/blocked/error verdicts, injected fake judge goal/evidence capture
+- `crates/tools/tests/kanban_goal_gate.rs`: missing/unreachable judge allows
+  completion/review, continue/wait/blocked verdicts reject, injected fake judge goal/evidence capture
   and `done` allow, non-goal bypass.
 - `crates/gateway/tests/kanban_runtime.rs`: fake worker runner prompt/env/pid
   handoff, concurrency cap, stale reclaim respawn with new run, spawn-failure
@@ -125,9 +125,9 @@ Branch: `feat/kanban-dispatcher-judge`. Upstream pinned at
 
 ## Known gaps / intentional deviations
 
-- **Goal gate fails closed** where upstream logs and fails open when the auxiliary
-  judge is unavailable or transport-failed. No real auxiliary `goal_judge` client is
-  wired in Rust yet; only the injectable trait exists. The full Ralph-style
+- **Goal gate has no production judge**: no real auxiliary `goal_judge` client is wired
+  in Rust yet, only the injectable trait, so production goal-mode handoffs are currently
+  allowed with a warning (upstream's behavior when no judge is configured). The full Ralph-style
   `run_kanban_goal_loop` continuation/finalize/budget/quality-gate loop and session
   `GoalManager` are not ported; only the handoff gate is present.
 - **Notifier wake paths** (`notify+wake`/`wake`, synthetic self-post, session-key

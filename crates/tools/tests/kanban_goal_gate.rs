@@ -72,54 +72,44 @@ fn goal_fixture(judge: Option<Arc<dyn GoalJudge>>) -> Fixture {
     }
 }
 
-#[tokio::test]
-async fn goal_mode_handoffs_fail_closed_without_a_judge() {
-    let fixture = goal_fixture(None);
-    let completed = invoke(
-        &fixture.tools,
-        "kanban_complete",
-        json!({"summary": "all done"}),
-    )
-    .await;
-    let error = completed["error"].as_str().unwrap();
-    assert!(error.contains("fail-closed"), "{completed}");
-    assert!(error.contains("no goal judge"), "{completed}");
-    let task = fixture
-        .store
-        .task_for_dispatch("default", &fixture.task_id)
-        .unwrap();
-    assert_eq!(task.status, "running");
-    assert!(
-        !fixture
-            .store
-            .list_events("default", &fixture.task_id)
-            .unwrap()
-            .iter()
-            .any(|event| event.kind == "completed")
-    );
+struct ErrorJudge;
 
-    let reviewed = invoke(
-        &fixture.tools,
-        "kanban_request_review",
-        json!({"summary": "please review", "reviewer": "rev"}),
-    )
-    .await;
-    assert!(
-        reviewed["error"].as_str().unwrap().contains("fail-closed"),
-        "{reviewed}"
-    );
-    assert_eq!(
-        fixture
-            .store
-            .task_for_dispatch("default", &fixture.task_id)
-            .unwrap()
-            .status,
-        "running"
-    );
+impl GoalJudge for ErrorJudge {
+    fn judge(&self, _goal: &str, _evidence: &str) -> Result<GoalJudgement, String> {
+        Err("judge transport unreachable".to_owned())
+    }
+}
+
+/// Upstream enforces the gate only when a judge is reachable; otherwise the task would wedge.
+#[tokio::test]
+async fn goal_mode_handoffs_are_allowed_when_no_judge_is_reachable() {
+    let unreachable: [Option<Arc<dyn GoalJudge>>; 2] = [None, Some(Arc::new(ErrorJudge))];
+    for judge in unreachable {
+        for (tool, arguments, status) in [
+            ("kanban_complete", json!({"summary": "all done"}), "done"),
+            (
+                "kanban_request_review",
+                json!({"summary": "please review", "reviewer": "rev"}),
+                "review",
+            ),
+        ] {
+            let fixture = goal_fixture(judge.clone());
+            let reply = invoke(&fixture.tools, tool, arguments).await;
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(
+                fixture
+                    .store
+                    .task_for_dispatch("default", &fixture.task_id)
+                    .unwrap()
+                    .status,
+                status
+            );
+        }
+    }
 }
 
 #[tokio::test]
-async fn goal_judge_verdicts_gate_completion_and_review_fail_closed() {
+async fn goal_judge_verdicts_gate_completion_and_review() {
     for verdict in [GoalVerdict::Continue, GoalVerdict::Wait] {
         let fixture = goal_fixture(Some(Arc::new(FnGoalJudge(move |_: &str, _: &str| {
             GoalJudgement::new(verdict, "not enough evidence")
@@ -175,22 +165,6 @@ async fn goal_judge_verdicts_gate_completion_and_review_fail_closed() {
     );
 
     // A judge error also fails closed (unlike upstream's fail-open behavior).
-    struct ErrorJudge;
-    impl GoalJudge for ErrorJudge {
-        fn judge(&self, _goal: &str, _evidence: &str) -> Result<GoalJudgement, String> {
-            Err("judge transport unreachable".to_owned())
-        }
-    }
-    let fixture = goal_fixture(Some(Arc::new(ErrorJudge)));
-    let completed = invoke(
-        &fixture.tools,
-        "kanban_complete",
-        json!({"summary": "done"}),
-    )
-    .await;
-    let error = completed["error"].as_str().unwrap();
-    assert!(error.contains("fail-closed"), "{completed}");
-    assert!(error.contains("judge transport unreachable"), "{completed}");
 }
 
 #[tokio::test]
