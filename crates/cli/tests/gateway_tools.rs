@@ -215,7 +215,7 @@ fn final_text(mode: &str, text: &str) -> Reply {
 
 fn client() -> reqwest::Client {
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
         .build()
         .unwrap()
 }
