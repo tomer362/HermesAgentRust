@@ -1254,13 +1254,22 @@ pub async fn test(
     if let Some(tool) = for_tool {
         specs.retain(|hook| !is_tool_event(&hook.event) || matcher_matches(hook, Some(tool)));
     }
+    let profile_env = hermes_config::credentials::ProfileEnv::load(root);
+    let env = |name: &str| profile_env.resolve(name, |key| std::env::var(key).ok());
+    let outbound_targets = hermes_gateway::webhook::iter_configured_targets(&config, &env)
+        .into_iter()
+        .filter(|target| target.events.iter().any(|name| name == event))
+        .collect::<Vec<_>>();
     if specs.is_empty() {
         println!("No shell hooks configured for event: {event}");
         if let Some(tool) = for_tool {
             println!("(with matcher filter --for-tool={tool})");
         }
-        return Ok(());
+        if outbound_targets.is_empty() {
+            return Ok(());
+        }
     }
+    if !specs.is_empty() {
     let payload = wire_payload(event, &kwargs, root);
     println!("Firing {} hook(s) for event '{event}':\n", specs.len());
     for hook in specs {
@@ -1292,6 +1301,44 @@ pub async fn test(
             Some(parsed) => println!("      parsed (Hermes wire shape): {parsed}"),
             None => {
                 println!("      parsed: <none \u{2014} hook contributed nothing to the dispatcher>")
+            }
+        }
+        println!();
+    }
+    }
+    if !outbound_targets.is_empty() {
+        let profile = root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|_| root.parent().and_then(|parent| parent.file_name()).and_then(|name| name.to_str()) == Some("profiles"))
+            .unwrap_or("default")
+            .to_owned();
+        let safe_mode = hermes_gateway::webhook::safe_mode_enabled(&env);
+        let dispatcher = hermes_gateway::webhook::OutboundWebhookDispatcher::new(
+            outbound_targets.clone(),
+            profile,
+            safe_mode,
+        );
+        println!(
+            "Firing outbound webhook(s) for event '{event}':\n  targets: {}",
+            outbound_targets.len()
+        );
+        let map = kwargs.as_object().cloned().unwrap_or_default();
+        let outcomes = dispatcher.dispatch_now(event, &map).await;
+        if outcomes.is_empty() {
+            println!("  (no outbound webhook matched this event/matcher)");
+        }
+        for outcome in outcomes {
+            if outcome.success {
+                println!("  \u{2713} {} ({}) HTTP {:?}", outcome.label, outcome.event, outcome.status);
+            } else {
+                println!(
+                    "  \u{2717} {} ({}) failed after {} attempt(s): {}",
+                    outcome.label,
+                    outcome.event,
+                    outcome.attempts,
+                    outcome.error.as_deref().unwrap_or("delivery failed")
+                );
             }
         }
         println!();
