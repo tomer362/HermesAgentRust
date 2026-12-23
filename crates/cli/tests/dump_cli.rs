@@ -419,3 +419,20 @@ fn dump_reports_live_pid_gateway_and_stopped_manual_gateway() {
         "{text}"
     );
 }
+
+#[test]
+fn dump_reports_irc_google_chat_and_ntfy_env_platforms() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    let mut env = std::fs::read_to_string(profile.join(".env")).unwrap();
+    env.push_str(
+        "IRC_SERVER=irc.example\nNTFY_TOPIC=alerts\nGOOGLE_CHAT_SERVICE_ACCOUNT_JSON=sa.json\n",
+    );
+    std::fs::write(profile.join(".env"), env).unwrap();
+    let text = stdout(&cli(&state, &["dump"]));
+    assert!(
+        text.contains("platforms:          irc, google_chat, ntfy"),
+        "{text}"
+    );
+}

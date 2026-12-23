@@ -55,6 +55,12 @@ pub fn platform_enabled(
             || (has("http_url") && has("account"))
             || (has("url") && has("token"))
             || (has("client_id") && has("client_secret") && has("tenant_id"))
+            || (has("server") && has("channel"))
+            || has("topic")
+            || ((has("http_events_url") || (has("project_id") && has("subscription_name")))
+                && (has("service_account_json")
+                    || env("GOOGLE_CHAT_SERVICE_ACCOUNT_JSON")
+                        .is_some_and(|value| !value.trim().is_empty())))
     });
     configured_token
         || (!required_env.is_empty()
@@ -404,6 +410,40 @@ mod tests {
         teams.extra.insert("client_secret".into(), json!("sec"));
         teams.extra.insert("tenant_id".into(), json!("tenant"));
         assert!(platform_enabled(Some(&teams), &[], &none));
+        let mut irc = PlatformConfig::default();
+        irc.extra.insert("server".into(), json!("irc.example"));
+        irc.extra.insert("channel".into(), json!("#hermes"));
+        assert!(platform_enabled(Some(&irc), &[], &none));
+        let mut ntfy = PlatformConfig::default();
+        ntfy.extra.insert("topic".into(), json!("alerts"));
+        assert!(platform_enabled(Some(&ntfy), &[], &none));
+        let mut google_chat = PlatformConfig::default();
+        google_chat.extra.insert(
+            "http_events_url".into(),
+            json!("https://bot.example/events"),
+        );
+        google_chat
+            .extra
+            .insert("service_account_json".into(), json!("{}"));
+        assert!(platform_enabled(Some(&google_chat), &[], &none));
+        let mut google_chat_config_only = PlatformConfig::default();
+        google_chat_config_only.extra.insert(
+            "http_events_url".into(),
+            json!("https://bot.example/events"),
+        );
+        assert!(!platform_enabled(
+            Some(&google_chat_config_only),
+            &[],
+            &none
+        ));
+        // Env-only recognition still uses the registry's required env names.
+        let google_chat_env =
+            |name: &str| (name == "GOOGLE_CHAT_SERVICE_ACCOUNT_JSON").then(|| "{}".to_owned());
+        assert!(platform_enabled(
+            None,
+            &["GOOGLE_CHAT_SERVICE_ACCOUNT_JSON".to_owned()],
+            &google_chat_env
+        ));
     }
 
     #[test]

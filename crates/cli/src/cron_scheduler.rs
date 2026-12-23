@@ -657,6 +657,9 @@ fn platform_known(name: &str) -> bool {
             | "signal"
             | "mattermost"
             | "teams"
+            | "irc"
+            | "google_chat"
+            | "ntfy"
             | "email"
             | "sms"
             | "webhook"
@@ -676,6 +679,9 @@ const HOME_PLATFORMS: &[&str] = &[
     "email",
     "teams",
     "whatsapp_cloud",
+    "irc",
+    "google_chat",
+    "ntfy",
 ];
 
 /// Home channels resolved from the owning profile's `.env`/process env and `config.yaml`
@@ -730,7 +736,16 @@ fn build_delivery_env_with(
             .and_then(|settings| settings.home_channel(platform));
         let chat_id = env_chat
             .clone()
-            .or_else(|| config_home.as_ref().map(|home| home.chat_id.clone()));
+            .or_else(|| config_home.as_ref().map(|home| home.chat_id.clone()))
+            .or_else(|| match *platform {
+                "irc" => lookup("IRC_CHANNEL")
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty()),
+                "ntfy" => lookup("NTFY_TOPIC")
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty()),
+                _ => None,
+            });
         let Some(chat_id) = chat_id else {
             continue;
         };
@@ -3918,6 +3933,41 @@ mod tests {
         .unwrap();
         let loaded = build_delivery_env(dir.path(), source);
         assert_eq!(loaded.home("slack").unwrap().chat_id, "C-from-profile");
+    }
+
+    #[test]
+    fn delivery_recognizes_irc_google_chat_and_ntfy_targets_and_homes() {
+        assert!(platform_known("irc"));
+        assert!(platform_known("google_chat"));
+        assert!(platform_known("ntfy"));
+        let lookup = |name: &str| match name {
+            "IRC_CHANNEL" => Some("#hermes".to_owned()),
+            "NTFY_TOPIC" => Some("alerts".to_owned()),
+            "GOOGLE_CHAT_HOME_CHANNEL" => Some("spaces/AAAA".to_owned()),
+            _ => None,
+        };
+        let env = build_delivery_env_with("", &lookup);
+        assert_eq!(env.home("irc").unwrap().chat_id, "#hermes");
+        assert_eq!(env.home("ntfy").unwrap().chat_id, "alerts");
+        assert_eq!(env.home("google_chat").unwrap().chat_id, "spaces/AAAA");
+        match resolve_delivery_with("irc", &None, &env) {
+            DeliveryMode::Targets(targets) => {
+                assert_eq!(targets[0].to_target_string(), "irc:#hermes");
+            }
+            _ => panic!("expected irc home target"),
+        }
+        match resolve_delivery_with("ntfy", &None, &env) {
+            DeliveryMode::Targets(targets) => {
+                assert_eq!(targets[0].to_target_string(), "ntfy:alerts");
+            }
+            _ => panic!("expected ntfy home target"),
+        }
+        match resolve_delivery_with("google_chat", &None, &env) {
+            DeliveryMode::Targets(targets) => {
+                assert_eq!(targets[0].to_target_string(), "google_chat:spaces/AAAA");
+            }
+            _ => panic!("expected google_chat home target"),
+        }
     }
 
     #[test]
