@@ -51,7 +51,7 @@ pub(crate) const API_KEYS: [(&str, &str); 28] = [
     ("GITHUB_TOKEN", "github"),
 ];
 
-pub(crate) const PLATFORM_ENV: [(&str, &str); 11] = [
+pub(crate) const PLATFORM_ENV: [(&str, &str); 12] = [
     ("telegram", "TELEGRAM_BOT_TOKEN"),
     ("discord", "DISCORD_BOT_TOKEN"),
     ("slack", "SLACK_BOT_TOKEN"),
@@ -62,6 +62,7 @@ pub(crate) const PLATFORM_ENV: [(&str, &str); 11] = [
     ("sms", "TWILIO_ACCOUNT_SID"),
     ("matrix", "MATRIX_HOMESERVER"),
     ("mattermost", "MATTERMOST_URL"),
+    ("teams", "TEAMS_CLIENT_ID"),
     ("api_server", "API_SERVER_KEY"),
 ];
 

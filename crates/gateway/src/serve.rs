@@ -42,13 +42,19 @@ pub fn platform_enabled(
         return config.enabled;
     }
     let configured_token = config.is_some_and(|config| {
-        ["token", "bot_token", "access_token"].iter().any(|key| {
+        let has = |key: &str| {
             config
                 .extra
-                .get(*key)
+                .get(key)
                 .and_then(Value::as_str)
                 .is_some_and(|value| !value.trim().is_empty())
-        })
+        };
+        ["token", "bot_token", "access_token"]
+            .iter()
+            .any(|key| has(key))
+            || (has("http_url") && has("account"))
+            || (has("url") && has("token"))
+            || (has("client_id") && has("client_secret") && has("tenant_id"))
     });
     configured_token
         || (!required_env.is_empty()
@@ -355,6 +361,24 @@ mod tests {
         let mut with_token = PlatformConfig::default();
         with_token.extra.insert("token".into(), json!("t"));
         assert!(platform_enabled(Some(&with_token), &required, &none));
+        // Credential-shaped extra blocks enable Signal, Mattermost and Teams without env vars.
+        let mut signal = PlatformConfig::default();
+        signal
+            .extra
+            .insert("http_url".into(), json!("http://127.0.0.1:8080"));
+        signal.extra.insert("account".into(), json!("+15550000001"));
+        assert!(platform_enabled(Some(&signal), &[], &none));
+        let mut mattermost = PlatformConfig::default();
+        mattermost
+            .extra
+            .insert("url".into(), json!("https://mm.example"));
+        mattermost.extra.insert("token".into(), json!("t"));
+        assert!(platform_enabled(Some(&mattermost), &[], &none));
+        let mut teams = PlatformConfig::default();
+        teams.extra.insert("client_id".into(), json!("id"));
+        teams.extra.insert("client_secret".into(), json!("sec"));
+        teams.extra.insert("tenant_id".into(), json!("tenant"));
+        assert!(platform_enabled(Some(&teams), &[], &none));
     }
 
     #[test]
