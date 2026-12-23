@@ -437,12 +437,9 @@ async fn activity_normalization_mentions_threads_attachments_and_conversation_ty
     assert!(event.media.iter().any(|item| {
         std::path::Path::new(&item.location).starts_with(profile.path().join("cache/documents"))
     }));
-    assert!(
-        event
-            .media
-            .iter()
-            .any(|item| item.location.contains("/cache/images/"))
-    );
+    assert!(event.media.iter().any(|item| {
+        std::path::Path::new(&item.location).starts_with(profile.path().join("cache/images"))
+    }));
     assert_eq!(fake.download_hits.load(Ordering::Relaxed), 2);
 
     // Unauthorized sender's attachments are not fetched.
