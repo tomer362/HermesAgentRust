@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::api_server;
@@ -34,7 +35,15 @@ pub fn platform_enabled(
     {
         return config.enabled;
     }
-    let configured_token = config.is_some_and(|config| config.extra.contains_key("token"));
+    let configured_token = config.is_some_and(|config| {
+        ["token", "bot_token", "access_token"].iter().any(|key| {
+            config
+                .extra
+                .get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.trim().is_empty())
+        })
+    });
     configured_token
         || (!required_env.is_empty()
             && required_env
@@ -42,11 +51,21 @@ pub fn platform_enabled(
                 .all(|name| env(name).is_some_and(|value| !value.trim().is_empty())))
 }
 
-/// The messaging platforms to serve, with their authorization names.
+/// The messaging platforms to serve, with their authorization names. `profile_root` is handed to
+/// each adapter so its media policy and cache target the active profile.
 pub fn messaging_platforms(
     registry: &PlatformRegistry,
     settings: &GatewaySettings,
     env: &dyn Fn(&str) -> Option<String>,
+) -> Vec<(Arc<dyn Platform>, AuthzNames)> {
+    messaging_platforms_for_profile(registry, settings, env, None)
+}
+
+fn messaging_platforms_for_profile(
+    registry: &PlatformRegistry,
+    settings: &GatewaySettings,
+    env: &dyn Fn(&str) -> Option<String>,
+    profile_root: Option<&std::path::Path>,
 ) -> Vec<(Arc<dyn Platform>, AuthzNames)> {
     let mut selected = Vec::new();
     for name in registry.registered_names() {
@@ -62,6 +81,12 @@ pub fn messaging_platforms(
         }
         let mut config = config.cloned().unwrap_or_default();
         config.enabled = true;
+        if let Some(root) = profile_root {
+            config
+                .extra
+                .entry("profile_root".to_owned())
+                .or_insert_with(|| Value::String(root.to_string_lossy().into_owned()));
+        }
         match registry.create_adapter(&name, &config) {
             Some(platform) => selected.push((Arc::from(platform), entry.authz.clone())),
             None => eprintln!("[gateway] {name} is enabled but could not be set up; skipping it"),
@@ -106,7 +131,8 @@ async fn run_serving(profile_name: Option<&str>, profile_root: PathBuf) -> Resul
     let env: SharedEnv = Arc::new(hermes_config::credentials::get);
     let settings = GatewaySettings::load(&profile_root, &*env)?;
     let registry = PlatformRegistry::with_builtin();
-    let platforms = messaging_platforms(&registry, &settings, &*env);
+    let platforms =
+        messaging_platforms_for_profile(&registry, &settings, &*env, Some(&profile_root));
     if platforms.is_empty() {
         return api_server::run(profile_name, profile_root).await;
     }
@@ -131,7 +157,11 @@ async fn run_serving(profile_name: Option<&str>, profile_root: PathBuf) -> Resul
     let pairing =
         PairingStore::open(&profile_root, profile_name).context("open the pairing store")?;
     let routes = RouteIndex::open(&profile_root).context("open the gateway session routes")?;
-    let runner = Arc::new(api_server::AgentTurnRunner::new(profile_root.clone()));
+    let messenger = Arc::new(crate::messaging::GatewayMessenger::default());
+    let runner = Arc::new(
+        api_server::AgentTurnRunner::new(profile_root.clone())
+            .with_platform_messenger(messenger.clone()),
+    );
     let mut router = GatewayRouter::new(
         settings,
         profile_name.map(str::to_owned),
@@ -141,6 +171,7 @@ async fn run_serving(profile_name: Option<&str>, profile_root: PathBuf) -> Resul
         env,
     );
     for (platform, authz) in platforms {
+        messenger.register(Arc::clone(&platform));
         router.add_platform(platform, authz);
     }
     let router = Arc::new(router);

@@ -10,6 +10,8 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use hermes_config::credentials::ProfileEnv;
 use hermes_config::document as doc;
+use hermes_config::model::ModelConfig;
+use hermes_providers::fallback;
 use hermes_providers::registry::route_profile;
 use hermes_tools::profile_config::read_config;
 use serde_json::Value;
@@ -186,6 +188,149 @@ pub fn list(root: &Path) -> Result<()> {
     Ok(())
 }
 
+fn primary_entry(config: &Value) -> Option<Value> {
+    let model = config.get("model")?.as_object()?;
+    let provider = model
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    let model_id = model
+        .get("default")
+        .or_else(|| model.get("model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    let mut entry = serde_json::Map::new();
+    entry.insert("provider".into(), Value::String(provider.to_owned()));
+    entry.insert("model".into(), Value::String(model_id.to_owned()));
+    for key in ["base_url", "api_mode"] {
+        if let Some(value) = model
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            entry.insert(key.into(), Value::String(value.to_owned()));
+        }
+    }
+    Some(Value::Object(entry))
+}
+
+fn route_identity(provider: &str, model: &str, base_url: Option<&str>) -> (String, String, String) {
+    (
+        fallback::normalize_fallback_provider(provider),
+        model.trim().to_lowercase(),
+        base_url
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('/')
+            .to_lowercase(),
+    )
+}
+
+/// `hermes fallback add`: launch the model picker and append its selection to the chain.
+pub async fn add(root: &Path, refresh: bool) -> Result<()> {
+    let source = read_config(root)?;
+    let config = doc::merged_config(&source).context("parse profile config")?;
+    let model_config = ModelConfig::parse(&source).unwrap_or_default();
+    let current_model = doc::get_path(&config, "model.default")
+        .ok()
+        .flatten()
+        .and_then(Value::as_str)
+        .or_else(|| {
+            doc::get_path(&config, "model")
+                .ok()
+                .flatten()
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("")
+        .to_owned();
+    let current_provider = doc::get_path(&config, "model.provider")
+        .ok()
+        .flatten()
+        .and_then(Value::as_str)
+        .filter(|provider| !provider.eq_ignore_ascii_case("auto"))
+        .unwrap_or("")
+        .to_owned();
+    println!(
+        "\n  Adding a fallback provider.  The picker below is the same one used by\n  `hermes model` \u{2014} select the provider + model you want as a fallback.\n"
+    );
+    let mut out = std::io::stdout();
+    let selection = crate::model_cmd::select_interactive(
+        root,
+        &source,
+        &model_config,
+        &current_model,
+        &current_provider,
+        refresh,
+        &mut out,
+    )
+    .await?;
+    let Some(selection) = selection else {
+        println!("\n  No fallback added.");
+        return Ok(());
+    };
+    let mut candidate = serde_json::Map::new();
+    candidate.insert("provider".into(), Value::String(selection.provider.clone()));
+    candidate.insert("model".into(), Value::String(selection.model.clone()));
+    if let Some(base_url) = &selection.base_url {
+        candidate.insert("base_url".into(), Value::String(base_url.clone()));
+    }
+    if let Some(api_mode) = &selection.api_mode {
+        candidate.insert("api_mode".into(), Value::String(api_mode.clone()));
+    }
+    let candidate = Value::Object(candidate);
+    let candidate_identity = route_identity(
+        &selection.provider,
+        &selection.model,
+        selection.base_url.as_deref(),
+    );
+    if let Some(primary) = primary_entry(&config) {
+        let identity = route_identity(
+            primary
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            primary.get("model").and_then(Value::as_str).unwrap_or(""),
+            primary.get("base_url").and_then(Value::as_str),
+        );
+        if identity == candidate_identity {
+            println!(
+                "\n  Selected model matches the current primary ({}  (via {})).",
+                selection.model, selection.provider
+            );
+            println!("  A provider cannot be a fallback for itself \u{2014} no change.");
+            return Ok(());
+        }
+    }
+    let existing = fallback::get_fallback_chain(&config);
+    if existing.iter().any(|entry| {
+        route_identity(&entry.provider, &entry.model, entry.base_url.as_deref())
+            == candidate_identity
+    }) {
+        println!(
+            "\n  {}  (via {}) is already in the fallback chain \u{2014} skipped.",
+            selection.model, selection.provider
+        );
+        return Ok(());
+    }
+    let mut remaining: Vec<Value> = existing.into_iter().map(|entry| entry.raw).collect();
+    remaining.push(candidate);
+    write_chain(root, &source, &remaining)?;
+    println!(
+        "\n  Added fallback: {}",
+        describe(&Entry {
+            provider: selection.provider.clone(),
+            model: selection.model.clone(),
+            base_url: selection.base_url.clone(),
+        })
+    );
+    println!("  Chain is now {} long.\n", entries_label(remaining.len()));
+    println!("  Run `hermes fallback list` to view, or `hermes fallback remove` to delete.");
+    Ok(())
+}
+
 /// One-line description of the primary model (upstream `_describe_primary`).
 fn describe_primary(config: &Value) -> Option<String> {
     match doc::get_path(config, "model").ok().flatten()? {
@@ -210,19 +355,34 @@ pub async fn run(root: &Path, json: bool, live: bool) -> Result<bool> {
     let source = read_config(root)?;
     let config = doc::merged_config(&source).context("parse profile config")?;
     let env = ProfileEnv::load(root);
+    let model_config = ModelConfig::parse(&source).unwrap_or_default();
     let mut results = Vec::new();
     let mut probes: Vec<(usize, String, String, String, String)> = Vec::new();
     let mut ok = true;
-    for (item, entry) in chain(&config).iter() {
-        let profile = route_profile(&entry.provider);
-        let inline = item
+    let chain_entries = fallback::get_fallback_chain(&config);
+    for entry in &chain_entries {
+        let normalized = fallback::normalize_fallback_provider(&entry.provider);
+        let profile = route_profile(&normalized);
+        let custom_known =
+            hermes_providers::custom::find(&model_config.custom_providers, &entry.provider)
+                .is_some()
+                || normalized == "custom";
+        let known = profile.is_some()
+            || hermes_providers::registry::is_known_auth_provider(&entry.provider)
+            || custom_known;
+        let resolved = fallback::resolve_entry_route(root, entry, &env);
+        let configured = known;
+        let auth_ready = resolved.is_ok();
+        let inline = entry
+            .raw
             .get("api_key")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|key| !key.is_empty());
-        let key_env = item
+        let key_env = entry
+            .raw
             .get("key_env")
-            .or_else(|| item.get("api_key_env"))
+            .or_else(|| entry.raw.get("api_key_env"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|name| !name.is_empty());
@@ -230,32 +390,35 @@ pub async fn run(root: &Path, json: bool, live: bool) -> Result<bool> {
             env.resolve(name, |name| std::env::var(name).ok())
                 .is_some_and(|value| !value.trim().is_empty())
         };
-        let (auth_ready, auth_source) = if profile.is_none() {
-            (false, "")
+        let auth_source = if resolved.is_err() && !auth_ready {
+            ""
         } else if inline.is_some() {
-            (true, "explicit")
+            "explicit"
         } else if key_env.is_some_and(env_set) {
-            (true, "key_env")
+            "key_env"
+        } else if profile
+            .is_some_and(|profile| !hermes_providers::registry::requires_credential(profile))
+        {
+            "none"
         } else if let Some(profile) = profile {
-            if !hermes_providers::registry::requires_credential(profile) {
-                (true, "none")
+            let mut variables = vec![profile.key_env];
+            variables.extend(
+                hermes_providers::registry::credential_envs(profile)
+                    .iter()
+                    .copied(),
+            );
+            if variables.iter().any(|name| env_set(name)) {
+                "env"
+            } else if resolved.is_ok() {
+                "oauth"
             } else {
-                let mut variables = vec![profile.key_env];
-                variables.extend(
-                    hermes_providers::registry::credential_envs(profile)
-                        .iter()
-                        .copied(),
-                );
-                if variables.iter().any(|name| env_set(name)) {
-                    (true, "env")
-                } else {
-                    (false, "")
-                }
+                ""
             }
+        } else if resolved.is_ok() {
+            "oauth"
         } else {
-            (false, "")
+            ""
         };
-        let configured = profile.is_some();
         let (status, error) = if !configured {
             (
                 "config",
@@ -269,36 +432,46 @@ pub async fn run(root: &Path, json: bool, live: bool) -> Result<bool> {
                 ),
             )
         } else if !auth_ready {
-            (
-                "auth",
-                redacted(
-                    &format!(
-                        "No usable credentials found for {}.{}",
-                        entry.provider.to_lowercase(),
-                        missing_credentials_suffix(&entry.provider.to_lowercase())
-                    ),
-                    &[],
-                    None,
-                ),
-            )
+            let detail = resolved.as_ref().err().cloned().unwrap_or_else(|| {
+                format!(
+                    "No usable credentials found for {}.{}",
+                    entry.provider.to_lowercase(),
+                    missing_credentials_suffix(&entry.provider.to_lowercase())
+                )
+            });
+            ("auth", redacted(&detail, &[], None))
         } else {
             ("ready (static)", String::new())
         };
         let ready = configured && auth_ready;
         ok &= ready;
-        let base = entry
-            .base_url
-            .clone()
-            .or_else(|| profile.map(|profile| profile.base_url.to_owned()))
-            .unwrap_or_default();
-        let (_, api_mode) = api_mode_hint(
-            item,
+        let (base, resolved_mode, resolved_key) = match &resolved {
+            Ok(route) => (
+                route.base_url.clone(),
+                Some(route.mode.wire_name()),
+                Some(route.key.clone()),
+            ),
+            Err(_) => (
+                entry
+                    .base_url
+                    .clone()
+                    .or_else(|| profile.map(|profile| profile.base_url.to_owned()))
+                    .unwrap_or_default(),
+                None,
+                None,
+            ),
+        };
+        let (_, hinted_mode) = api_mode_hint(
+            &entry.raw,
             &entry.provider.to_lowercase(),
             entry.base_url.as_deref().unwrap_or_default(),
         );
+        let api_mode = resolved_mode
+            .map(str::to_owned)
+            .unwrap_or_else(|| hinted_mode.clone());
         if ready && !matches!(entry.provider.to_lowercase().as_str(), "auto" | "moa") {
-            let key = inline
-                .map(str::to_owned)
+            let key = resolved_key
+                .or_else(|| inline.map(str::to_owned))
                 .or_else(|| {
                     key_env.and_then(|name| env.resolve(name, |name| std::env::var(name).ok()))
                 })

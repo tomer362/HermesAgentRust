@@ -85,6 +85,37 @@ impl DeliveryTarget {
         if target.eq_ignore_ascii_case("local") {
             return Self::local();
         }
+        if let Some(rest) = target.strip_prefix("matrix:").or_else(|| {
+            target
+                .get(..7)
+                .filter(|prefix| prefix.eq_ignore_ascii_case("matrix:"))
+                .and_then(|_| target.get(7..))
+        }) {
+            // Matrix room IDs contain `:` (`!opaque:server`), so split the optional thread id
+            // (a `$event_id`) from the right instead of `splitn(3, ':')`.
+            if rest.is_empty() {
+                return Self {
+                    platform: PlatformId::new("matrix"),
+                    chat_id: None,
+                    thread_id: None,
+                    is_origin: false,
+                    is_explicit: false,
+                    unknown_platform: None,
+                };
+            }
+            let (chat_id, thread_id) = match rest.rfind(":$") {
+                Some(index) => (rest[..index].to_owned(), Some(rest[index + 1..].to_owned())),
+                None => (rest.to_owned(), None),
+            };
+            return Self {
+                platform: PlatformId::new("matrix"),
+                chat_id: Some(chat_id),
+                thread_id,
+                is_origin: false,
+                is_explicit: true,
+                unknown_platform: None,
+            };
+        }
         let mut parts = target.splitn(3, ':');
         let name = parts.next().unwrap_or_default().to_ascii_lowercase();
         if !known(&name) {
@@ -783,6 +814,26 @@ mod tests {
         assert_eq!(target.thread_id.as_deref(), Some("9"));
         assert!(target.is_explicit);
         assert_eq!(target.to_target_string(), "telegram:123:9");
+    }
+
+    #[test]
+    fn matrix_targets_preserve_colon_room_ids_and_event_threads() {
+        let known = |name: &str| matches!(name, "matrix" | "telegram");
+        let room = DeliveryTarget::parse("matrix:!room:example.org", None, known);
+        assert_eq!(room.platform.as_str(), "matrix");
+        assert_eq!(room.chat_id.as_deref(), Some("!room:example.org"));
+        assert!(room.thread_id.is_none());
+        assert_eq!(room.to_target_string(), "matrix:!room:example.org");
+        let threaded = DeliveryTarget::parse("matrix:!room:example.org:$root", None, known);
+        assert_eq!(threaded.chat_id.as_deref(), Some("!room:example.org"));
+        assert_eq!(threaded.thread_id.as_deref(), Some("$root"));
+        assert_eq!(
+            threaded.to_target_string(),
+            "matrix:!room:example.org:$root"
+        );
+        let home = DeliveryTarget::parse("matrix", None, known);
+        assert!(home.chat_id.is_none());
+        assert_eq!(home.to_target_string(), "matrix");
     }
 
     #[test]

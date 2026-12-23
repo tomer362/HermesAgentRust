@@ -27,6 +27,7 @@ h2 { margin: 1.5rem 0 0.75rem; font-size: 1.05rem; color: var(--accent); }
 .muted { color: var(--muted); }
 .small { font-size: 0.82rem; }
 .hidden { display: none !important; }
+.button-link { display: inline-block; margin-top: 0.75rem; padding: 0.55rem 0.9rem; border: 1px solid var(--line); border-radius: 0.5rem; color: var(--text); text-decoration: none; font-size: 0.9rem; }
 .topbar {
   display: flex; align-items: center; gap: 1.25rem; flex-wrap: wrap;
   padding: 0.85rem 1.25rem; border-bottom: 1px solid var(--line);

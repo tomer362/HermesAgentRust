@@ -1,32 +1,48 @@
 //! Telegram Bot API platform, the core of upstream `plugins/platforms/telegram/adapter.py`.
 //!
-//! Inbound: `getUpdates` long polling (after `getMe` and `deleteWebhook`), text and captions of
-//! `message` updates, mapped to the gateway's source (`private` → dm, `supergroup` → group or
-//! forum with its topic thread, `channel`). Outbound: `sendMessage` as plain text, split to
-//! 4096 UTF-16 units by the router, replying to the user's message on the first chunk and
-//! keeping the forum topic; `sendChatAction` typing. The bot token comes from
-//! `platforms.telegram.token` or `TELEGRAM_BOT_TOKEN`; `base_url` (python-telegram-bot form,
-//! ending in `/bot`) points at a local Bot API server.
+//! Inbound: `getUpdates` long polling (after `getMe` and `deleteWebhook`), text/captions and media
+//! (photo, document, audio, voice, video, sticker), mapped to the gateway's source (`private` →
+//! dm, `supergroup` → group or forum with its topic thread, `channel`). Media download uses
+//! `getFile` + the file endpoint and caches into `<profile>/cache/...` through the shared SSRF
+//! checked media layer. Group/forum routing honours `require_mention`, reply-to-bot and
+//! free-response chats/topics. Outbound: `sendMessage`/media multipart uploads (policy checked),
+//! `editMessageText` with overflow chunking, `sendMessageDraft` streaming drafts,
+//! `setMessageReaction` (+ lifecycle 👀/👍/👎), `sendChatAction` typing, inline-keyboard
+//! approval/slash-confirm/clarify prompts with authorized callback-query handling.
 //!
-//! Not ported: MarkdownV2 / rich-message formatting (replies are plain text), media in either
-//! direction, edits and streaming drafts, reactions, inline keyboards and approval buttons,
-//! `require_mention` and bot-addressing filters, albums, webhooks, proxies and fallback IPs,
-//! the polling stall watchdog, and DM topic lanes.
+//! Remaining gaps: MarkdownV2/rich-message formatting (replies are plain text), albums/media
+//! groups, webhooks, proxies/fallback IPs, the polling stall watchdog, DM topic lanes, inbound
+//! reaction/edit event triggers, and document text inlining.
 
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use regex::Regex;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::authz::AuthzNames;
+use crate::authz::{AuthzNames, is_authorized_with_config};
+use crate::chunking::chunk_markdown_message_with;
+use crate::media::{self, FetchPolicy, MediaKind, MediaPolicy};
 use crate::platform::{
-    ChatType, InboundSender, LengthUnit, MessageEvent, Platform, PlatformCapabilities,
-    PlatformConfig, PlatformId, SendErrorKind, SendResult, SessionSource,
+    ChatType, InboundSender, LengthUnit, MediaAttachment, MessageEvent, MessageType, Platform,
+    PlatformCapabilities, PlatformConfig, PlatformId, SendErrorKind, SendResult, SessionSource,
 };
 use crate::registry::{PlatformEntry, PlatformSource};
+
+mod interactions;
+pub mod interactions_api {
+    pub use super::interactions::*;
+}
+use interactions::{
+    CallbackAction, CallbackQuery, approval_buttons, clarify_buttons, inline_keyboard,
+    is_stale_query_error, parse_callback_query, slash_confirm_buttons, truncate_utf16,
+};
 
 /// Upstream `TelegramAdapter.MAX_MESSAGE_LENGTH` (UTF-16 code units).
 pub const MAX_MESSAGE_LENGTH: usize = 4096;
@@ -36,6 +52,7 @@ const POLL_TIMEOUT_SECS: u64 = 30;
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// A 429 asking to wait at most this long is retried once inside `send`.
 const MAX_INLINE_RETRY_AFTER: f64 = 10.0;
+const DEFAULT_MAX_DOWNLOAD_BYTES: u64 = 20 * 1024 * 1024;
 
 /// Upstream's Telegram authorization env names (`plugins/platforms/telegram/gateway_env.py`).
 pub fn authz_names() -> AuthzNames {
@@ -55,13 +72,33 @@ pub struct BotInfo {
     pub username: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct PromptState {
+    session_key: String,
+    choices: Vec<String>,
+    resolved: bool,
+}
+
 pub struct TelegramPlatform {
     client: reqwest::Client,
     /// `base_url` with the token appended, without a trailing slash.
     endpoint: String,
+    /// `file/bot<token>` endpoint for `getFile` downloads.
+    file_endpoint: String,
     token: String,
     poll_timeout: u64,
     bot: Mutex<Option<BotInfo>>,
+    config: Option<PlatformConfig>,
+    profile: Option<PathBuf>,
+    media_policy: Option<MediaPolicy>,
+    allow_private_urls: bool,
+    max_download_bytes: u64,
+    callbacks: bool,
+    approval_prompts: Mutex<HashMap<String, PromptState>>,
+    slash_confirms: Mutex<HashMap<String, PromptState>>,
+    clarify_prompts: Mutex<HashMap<String, PromptState>>,
+    interaction_decisions: Mutex<Vec<Value>>,
+    next_prompt_id: AtomicU64,
 }
 
 /// A Bot API failure: `error_code`, `description`, `parameters.retry_after`.
@@ -90,7 +127,9 @@ impl ApiError {
             Some(429) => SendErrorKind::RateLimited,
             Some(403) => SendErrorKind::Forbidden,
             Some(400) if text.contains("too long") => SendErrorKind::TooLong,
-            Some(400) if text.contains("can't parse") => SendErrorKind::BadFormat,
+            Some(400) if text.contains("can't parse") || text.contains("can't find end") => {
+                SendErrorKind::BadFormat
+            }
             Some(400) if text.contains("not found") => SendErrorKind::NotFound,
             Some(code) if code >= 500 => SendErrorKind::Transient,
             None => SendErrorKind::Transient,
@@ -126,12 +165,141 @@ fn id_text(value: Option<&Value>) -> Option<String> {
     }
 }
 
-/// The gateway event for a `message` object, or `None` when it carries no text.
+fn media_kind(attachment_kind: MessageType, mime: Option<&str>) -> MediaKind {
+    match attachment_kind {
+        MessageType::Photo => MediaKind::Image,
+        MessageType::Video | MessageType::Sticker => MediaKind::Video,
+        MessageType::Audio | MessageType::Voice => MediaKind::Audio,
+        _ => mime.map_or(MediaKind::Document, MediaKind::from_mime),
+    }
+}
+
+fn default_extension(kind: MediaKind) -> &'static str {
+    match kind {
+        MediaKind::Image => ".jpg",
+        MediaKind::Audio => ".ogg",
+        MediaKind::Video => ".mp4",
+        MediaKind::Document => ".bin",
+    }
+}
+
+fn file_extension(path: &str) -> Option<String> {
+    Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .filter(|ext| !ext.is_empty())
+        .map(|ext| format!(".{ext}"))
+}
+
+/// Media attachments carried by a Telegram `message` object.
+pub fn message_media(message: &Value) -> Vec<MediaAttachment> {
+    let mut attachments = Vec::new();
+    let mut push = |kind: MessageType,
+                    source: &Value,
+                    default_mime: Option<&str>,
+                    default_name: Option<&str>| {
+        let Some(file_id) = source
+            .get("file_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return;
+        };
+        let mime_type = source
+            .get("mime_type")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| default_mime.map(str::to_owned));
+        let file_name = source
+            .get("file_name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| default_name.map(str::to_owned));
+        attachments.push(MediaAttachment {
+            kind,
+            location: format!("telegram-file:{file_id}"),
+            mime_type,
+            file_name,
+        });
+    };
+    if let Some(photos) = message.get("photo").and_then(Value::as_array)
+        && let Some(largest) = photos
+            .iter()
+            .max_by_key(|photo| photo.get("file_size").and_then(Value::as_u64).unwrap_or(0))
+    {
+        push(
+            MessageType::Photo,
+            largest,
+            Some("image/jpeg"),
+            Some("photo.jpg"),
+        );
+    }
+    if let Some(document) = message.get("document").filter(|value| value.is_object()) {
+        push(MessageType::Document, document, None, None);
+    }
+    if let Some(video) = message.get("video").filter(|value| value.is_object()) {
+        push(
+            MessageType::Video,
+            video,
+            Some("video/mp4"),
+            Some("video.mp4"),
+        );
+    }
+    if let Some(video_note) = message.get("video_note").filter(|value| value.is_object()) {
+        push(
+            MessageType::Video,
+            video_note,
+            Some("video/mp4"),
+            Some("video.mp4"),
+        );
+    }
+    if let Some(animation) = message.get("animation").filter(|value| value.is_object()) {
+        push(MessageType::Video, animation, Some("video/mp4"), None);
+    }
+    if let Some(audio) = message.get("audio").filter(|value| value.is_object()) {
+        push(MessageType::Audio, audio, Some("audio/mpeg"), None);
+    }
+    if let Some(voice) = message.get("voice").filter(|value| value.is_object()) {
+        push(
+            MessageType::Voice,
+            voice,
+            Some("audio/ogg"),
+            Some("voice.ogg"),
+        );
+    }
+    if let Some(sticker) = message.get("sticker").filter(|value| value.is_object()) {
+        push(
+            MessageType::Sticker,
+            sticker,
+            Some("image/webp"),
+            Some("sticker.webp"),
+        );
+    }
+    attachments
+}
+
+fn event_message_type(media: &[MediaAttachment], text_is_command: bool) -> MessageType {
+    if text_is_command {
+        return MessageType::Command;
+    }
+    media
+        .first()
+        .map_or(MessageType::Text, |attachment| attachment.kind)
+}
+
+/// The gateway event for a `message` object, or `None` when it carries neither text nor media.
 pub fn message_event(message: &Value) -> Option<MessageEvent> {
+    let media = message_media(message);
     let text = message
         .get("text")
         .or_else(|| message.get("caption"))
-        .and_then(Value::as_str)?;
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if text.is_empty() && media.is_empty() {
+        return None;
+    }
     let chat = message.get("chat")?;
     let user = message.get("from");
     let mut user_id = user.and_then(|user| id_text(user.get("id")));
@@ -169,12 +337,14 @@ pub fn message_event(message: &Value) -> Option<MessageEvent> {
         chat.get("type")
             .and_then(Value::as_str)
             .unwrap_or("private"),
-        thread_raw.is_some() && (is_topic || forum_chat),
+        forum_chat,
     );
-    let thread_id = thread_raw.filter(|_| {
-        (kind == ChatType::Forum && (is_topic || forum_chat)) || (kind == ChatType::Dm && is_topic)
-    });
-    let mut source = SessionSource::new(PlatformId::new("telegram"), chat_id);
+    let thread_id = if kind == ChatType::Forum {
+        Some(thread_raw.unwrap_or_else(|| "1".to_owned()))
+    } else {
+        thread_raw.filter(|_| kind == ChatType::Dm && is_topic)
+    };
+    let mut source = SessionSource::new(PlatformId::new("telegram"), chat_id.clone());
     source.chat_type = kind;
     source.chat_name = chat
         .get("title")
@@ -184,6 +354,8 @@ pub fn message_event(message: &Value) -> Option<MessageEvent> {
     source.user_id = user_id;
     source.user_name = user_name;
     source.thread_id = thread_id;
+    source.parent_chat_id =
+        (kind == ChatType::Forum || kind == ChatType::Dm && is_topic).then(|| chat_id.clone());
     source.is_bot = user
         .and_then(|user| user.get("is_bot"))
         .and_then(Value::as_bool)
@@ -191,13 +363,15 @@ pub fn message_event(message: &Value) -> Option<MessageEvent> {
     let message_id = id_text(message.get("message_id"));
     source.message_id.clone_from(&message_id);
     let mut event = MessageEvent::text(source, text);
+    event.message_type = event_message_type(&media, event.message_type == MessageType::Command);
+    event.media = media;
     event.message_id = message_id;
     event.reply_to_message_id = message
         .get("reply_to_message")
         .and_then(|reply| id_text(reply.get("message_id")));
     event.reply_to_text = message
         .get("reply_to_message")
-        .and_then(|reply| reply.get("text"))
+        .and_then(|reply| reply.get("text").or_else(|| reply.get("caption")))
         .and_then(Value::as_str)
         .map(str::to_owned);
     #[allow(clippy::cast_precision_loss)]
@@ -208,6 +382,154 @@ pub fn message_event(message: &Value) -> Option<MessageEvent> {
             .map(|at| at as f64);
     }
     Some(event)
+}
+
+fn text_bytes_utf16_slice(text: &str, offset: usize, length: usize) -> Option<String> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let end = offset.checked_add(length)?;
+    if end > units.len() {
+        return None;
+    }
+    String::from_utf16(&units[offset..end]).ok()
+}
+
+/// True when `message` explicitly mentions the bot through Telegram entities (or the narrow
+/// raw-text fallback when Telegram supplied no entities).
+pub fn message_mentions_bot(
+    message: &Value,
+    bot_username: Option<&str>,
+    bot_id: Option<&str>,
+) -> bool {
+    let username = bot_username
+        .map(|name| name.trim().trim_start_matches('@').to_ascii_lowercase())
+        .filter(|name| !name.is_empty());
+    let expected = username.as_ref().map(|name| format!("@{name}"));
+    let sources = [
+        (message.get("text"), message.get("entities")),
+        (message.get("caption"), message.get("caption_entities")),
+    ];
+    for (text, entities) in sources {
+        let Some(text) = text.and_then(Value::as_str) else {
+            continue;
+        };
+        let entities = entities
+            .and_then(Value::as_array)
+            .filter(|array| !array.is_empty());
+        if let Some(entities) = entities {
+            for entity in entities {
+                let kind = entity.get("type").and_then(Value::as_str).unwrap_or("");
+                let offset = entity
+                    .get("offset")
+                    .and_then(Value::as_u64)
+                    .map(|value| value as usize);
+                let length = entity
+                    .get("length")
+                    .and_then(Value::as_u64)
+                    .map(|value| value as usize);
+                let (Some(offset), Some(length)) = (offset, length) else {
+                    continue;
+                };
+                let Some(span) = text_bytes_utf16_slice(text, offset, length) else {
+                    continue;
+                };
+                match kind {
+                    "mention" => {
+                        if let Some(expected) = expected.as_deref()
+                            && span.trim().to_ascii_lowercase() == expected
+                        {
+                            return true;
+                        }
+                    }
+                    "text_mention" => {
+                        let mentioned_id =
+                            entity.get("user").and_then(|user| id_text(user.get("id")));
+                        if mentioned_id.is_some()
+                            && bot_id.is_some()
+                            && mentioned_id.as_deref() == bot_id
+                        {
+                            return true;
+                        }
+                    }
+                    "bot_command" => {
+                        if let Some(expected) = expected.as_deref()
+                            && let Some((_, target)) = span.split_once('@')
+                            && format!("@{}", target.trim().to_ascii_lowercase()) == expected
+                        {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if let Some(username) = username.as_deref() {
+            static FALLBACK: LazyLock<Regex> =
+                LazyLock::new(|| Regex::new(r"(?i)@([A-Za-z0-9_]{2,31})\b").unwrap());
+            if FALLBACK.captures_iter(text).any(|capture| {
+                let Some(full) = capture.get(0) else {
+                    return false;
+                };
+                let preceding = text[..full.start()].chars().next_back();
+                if preceding.is_some_and(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '/')) {
+                    return false;
+                }
+                capture
+                    .get(1)
+                    .is_some_and(|handle| handle.as_str().eq_ignore_ascii_case(username))
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Strip the bot's own `@username` handle (and `/cmd@username` suffix) from a trigger text.
+pub fn clean_trigger_text(text: &str, bot_username: Option<&str>) -> String {
+    let Some(username) = bot_username
+        .map(|name| name.trim().trim_start_matches('@'))
+        .filter(|name| !name.is_empty())
+    else {
+        return text.to_owned();
+    };
+    static SPACING: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[ \t]{2,}").expect("whitespace regex"));
+    let escaped = regex::escape(username);
+    let mention = Regex::new(&format!(r"(?i)(^|[\s(])@{}", escaped)).ok();
+    let mut cleaned = if let Some(mention) = mention {
+        mention
+            .replace_all(text, |captures: &regex::Captures<'_>| {
+                captures
+                    .get(1)
+                    .map_or(String::new(), |m| m.as_str().to_owned())
+            })
+            .into_owned()
+    } else {
+        text.to_owned()
+    };
+    let command = Regex::new(&format!(r"(?i)^(/[A-Za-z0-9_]+)@{}", escaped)).ok();
+    if let Some(command) = command {
+        cleaned = command.replace(&cleaned, "$1").into_owned();
+    }
+    let cleaned = SPACING.replace_all(cleaned.trim(), " ").into_owned();
+    cleaned.trim().to_owned()
+}
+
+fn message_is_reply_to_bot(message: &Value, bot: &BotInfo) -> bool {
+    let Some(reply) = message.get("reply_to_message") else {
+        return false;
+    };
+    // A forum topic's seed message is not a reply to the bot.
+    if reply.get("forum_topic_created").is_some()
+        && message.get("message_thread_id").is_some_and(|thread| {
+            id_text(reply.get("message_id")).as_deref() == id_text(Some(thread)).as_deref()
+        })
+    {
+        return false;
+    }
+    let from_id = reply.get("from").and_then(|user| id_text(user.get("id")));
+    !bot.id.is_empty() && from_id.as_deref() == Some(bot.id.as_str())
 }
 
 impl TelegramPlatform {
@@ -224,13 +546,43 @@ impl TelegramPlatform {
             .connect_timeout(Duration::from_secs(10))
             .build()
             .context("build the Telegram HTTP client")?;
+        let file_base = base.strip_suffix("bot").map_or_else(
+            || format!("{base}file/bot"),
+            |prefix| format!("{prefix}file/bot"),
+        );
         Ok(Self {
             client,
             endpoint: format!("{base}{token}"),
+            file_endpoint: format!("{file_base}{token}"),
             token: token.to_owned(),
             poll_timeout: POLL_TIMEOUT_SECS,
             bot: Mutex::default(),
+            config: None,
+            profile: None,
+            media_policy: None,
+            allow_private_urls: false,
+            max_download_bytes: DEFAULT_MAX_DOWNLOAD_BYTES,
+            callbacks: false,
+            approval_prompts: Mutex::default(),
+            slash_confirms: Mutex::default(),
+            clarify_prompts: Mutex::default(),
+            interaction_decisions: Mutex::default(),
+            next_prompt_id: AtomicU64::new(1),
         })
+    }
+
+    /// Override the file download endpoint (defaults to deriving `file/bot<token>` from `base_url`).
+    #[must_use]
+    pub fn with_file_base_url(mut self, base_file_url: &str) -> Self {
+        let base = base_file_url.trim().trim_end_matches('/');
+        if !base.is_empty() {
+            self.file_endpoint = if base.ends_with("bot") || base.ends_with(&self.token) {
+                base.to_owned()
+            } else {
+                format!("{base}{}", self.token)
+            };
+        }
+        self
     }
 
     /// Shorter long-poll waits, for tests against a local server.
@@ -238,6 +590,170 @@ impl TelegramPlatform {
     pub fn with_poll_timeout(mut self, seconds: u64) -> Self {
         self.poll_timeout = seconds;
         self
+    }
+
+    #[must_use]
+    pub fn with_config(mut self, config: PlatformConfig) -> Self {
+        self.config = Some(config);
+        self
+    }
+
+    #[must_use]
+    pub fn with_allowed_users(mut self, users: impl IntoIterator<Item = String>) -> Self {
+        let joined = users.into_iter().collect::<Vec<_>>().join(",");
+        let mut config = self.config.take().unwrap_or_default();
+        config
+            .extra
+            .insert("allowed_users".to_owned(), Value::String(joined));
+        self.config = Some(config);
+        self
+    }
+
+    #[must_use]
+    pub fn with_callbacks(mut self, enabled: bool) -> Self {
+        self.callbacks = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_profile(mut self, profile: impl Into<PathBuf>) -> Self {
+        self.profile = Some(profile.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_media_policy(mut self, policy: MediaPolicy) -> Self {
+        self.media_policy = Some(policy);
+        self
+    }
+
+    /// Allow private/loopback download URLs (tests only; production SSRF default is strict).
+    #[must_use]
+    pub fn with_allow_private_urls(mut self, allow: bool) -> Self {
+        self.allow_private_urls = allow;
+        self
+    }
+
+    #[must_use]
+    pub fn with_max_download_bytes(mut self, bytes: u64) -> Self {
+        self.max_download_bytes = bytes;
+        self
+    }
+
+    pub fn interaction_decisions(&self) -> Vec<Value> {
+        self.interaction_decisions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn record_decision(&self, decision: Value) {
+        self.interaction_decisions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(decision);
+    }
+
+    fn extra(&self, key: &str) -> Option<&Value> {
+        self.config
+            .as_ref()
+            .and_then(|config| config.extra.get(key))
+    }
+
+    fn extra_str(&self, key: &str, env_name: &str) -> Option<String> {
+        self.extra(key)
+            .and_then(|value| match value {
+                Value::String(text) => Some(text.clone()),
+                Value::Bool(flag) => Some(flag.to_string()),
+                Value::Number(number) => Some(number.to_string()),
+                Value::Array(items) => Some(
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ),
+                _ => None,
+            })
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| {
+                hermes_config::credentials::get(env_name)
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty())
+            })
+    }
+
+    fn extra_bool(&self, key: &str, env_name: &str, default: bool) -> bool {
+        let raw = self.extra_str(key, env_name);
+        match raw {
+            None => default,
+            Some(text) => match text.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" => false,
+                _ => default,
+            },
+        }
+    }
+
+    fn extra_csv(&self, key: &str, env_name: &str) -> HashSet<String> {
+        self.extra_str(key, env_name)
+            .map(|raw| {
+                crate::authz::allow_set(&raw)
+                    .into_iter()
+                    .map(|entry| entry.to_ascii_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn reactions_enabled(&self) -> bool {
+        self.extra_bool("reactions", "TELEGRAM_REACTIONS", true)
+    }
+
+    fn require_mention(&self) -> bool {
+        self.extra_bool("require_mention", "TELEGRAM_REQUIRE_MENTION", false)
+    }
+
+    fn mention_patterns(&self) -> Vec<Regex> {
+        let Some(raw) = self.extra_str("mention_patterns", "TELEGRAM_MENTION_PATTERNS") else {
+            return Vec::new();
+        };
+        let entries: Vec<String> = if raw.trim_start().starts_with('[') {
+            serde_json::from_str::<Vec<String>>(raw.trim()).unwrap_or_else(|_| vec![raw.clone()])
+        } else {
+            raw.split(['\n', ','])
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        entries
+            .into_iter()
+            .filter_map(|pattern| match Regex::new(&pattern) {
+                Ok(regex) => Some(regex),
+                Err(error) => {
+                    eprintln!("[telegram] Invalid mention pattern {pattern:?}: {error}");
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn env_for_authz(&self, name: &str) -> Option<String> {
+        let key = match name {
+            "TELEGRAM_ALLOWED_USERS" => Some("allowed_users"),
+            "TELEGRAM_ALLOW_ALL_USERS" => Some("allow_all_users"),
+            "TELEGRAM_GROUP_ALLOWED_USERS" => Some("group_allowed_users"),
+            "TELEGRAM_GROUP_ALLOWED_CHATS" => Some("group_allowed_chats"),
+            _ => None,
+        };
+        if let Some(value) = key.and_then(|key| self.extra(key))
+            && let Some(text) = value.as_str()
+            && !text.trim().is_empty()
+        {
+            return Some(text.to_owned());
+        }
+        hermes_config::credentials::get(name)
     }
 
     pub fn bot(&self) -> Option<BotInfo> {
@@ -249,6 +765,31 @@ impl TelegramPlatform {
 
     fn token(&self) -> &str {
         &self.token
+    }
+
+    fn download_policy(&self) -> FetchPolicy {
+        FetchPolicy {
+            allow_private: self.allow_private_urls,
+            fake_ip_ranges: Vec::new(),
+            max_bytes: self.max_download_bytes,
+            require_slack_cdn: false,
+            max_redirects: 3,
+        }
+    }
+
+    fn validate_outbound_media(&self, location: &str) -> Option<SendResult> {
+        let policy = self.media_policy.as_ref()?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs_f64())
+            .unwrap_or(0.0);
+        if policy.validate(location, now).is_none() {
+            return Some(SendResult::failed(
+                format!("media delivery blocked by policy: {location}"),
+                SendErrorKind::Forbidden,
+            ));
+        }
+        None
     }
 
     async fn call(&self, method: &str, body: &Value, timeout: Duration) -> Result<Value, ApiError> {
@@ -265,6 +806,32 @@ impl TelegramPlatform {
                 description: redact(&error.to_string(), self.token()),
                 retry_after: None,
             })?;
+        self.parse_response(response).await
+    }
+
+    async fn call_multipart(
+        &self,
+        method: &str,
+        form: reqwest::multipart::Form,
+        timeout: Duration,
+    ) -> Result<Value, ApiError> {
+        let url = format!("{}/{method}", self.endpoint);
+        let response = self
+            .client
+            .post(&url)
+            .multipart(form)
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|error| ApiError {
+                code: None,
+                description: redact(&error.to_string(), self.token()),
+                retry_after: None,
+            })?;
+        self.parse_response(response).await
+    }
+
+    async fn parse_response(&self, response: reqwest::Response) -> Result<Value, ApiError> {
         let status = response.status();
         let payload: Value = response.json().await.map_err(|error| ApiError {
             code: Some(status.as_u16()),
@@ -297,6 +864,699 @@ impl TelegramPlatform {
         self.call("sendMessage", body, Duration::from_secs(30))
             .await
     }
+
+    fn send_result(&self, result: Result<Value, ApiError>) -> SendResult {
+        match result {
+            Ok(message) => result_message_id(message)
+                .map_or_else(|| SendResult::ok(None), |id| SendResult::ok(Some(id))),
+            Err(error) => {
+                let mut failed = SendResult::failed(error.to_string(), error.kind());
+                failed.retry_after_secs = error.retry_after;
+                failed
+            }
+        }
+    }
+
+    fn should_process_message(
+        &self,
+        message: &Value,
+        event: &MessageEvent,
+        bot: Option<&BotInfo>,
+    ) -> bool {
+        if let Some(bot) = bot
+            && let Some(from_id) = event.source.user_id.as_deref()
+            && !bot.id.is_empty()
+            && from_id == bot.id
+        {
+            return false;
+        }
+        if event.source.chat_type == ChatType::Dm {
+            return true;
+        }
+        let chat_id = event.source.chat_id.to_ascii_lowercase();
+        let allowed_chats = self.extra_csv("allowed_chats", "TELEGRAM_ALLOWED_CHATS");
+        if !allowed_chats.is_empty() && !allowed_chats.contains(&chat_id) {
+            return false;
+        }
+        let thread_id = event
+            .source
+            .thread_id
+            .clone()
+            .unwrap_or_else(|| "1".to_owned());
+        let allowed_topics = self.extra_csv("allowed_topics", "TELEGRAM_ALLOWED_TOPICS");
+        if !allowed_topics.is_empty() && !allowed_topics.contains(&thread_id) {
+            return false;
+        }
+        let ignored_threads = self.extra_csv("ignored_threads", "TELEGRAM_IGNORED_THREADS");
+        if ignored_threads.contains(&thread_id) {
+            return false;
+        }
+        if self
+            .extra_csv("free_response_chats", "TELEGRAM_FREE_RESPONSE_CHATS")
+            .contains(&chat_id)
+            || self
+                .extra_csv("free_response_topics", "TELEGRAM_FREE_RESPONSE_TOPICS")
+                .contains(&format!("{chat_id}:{thread_id}"))
+        {
+            return true;
+        }
+        if !self.require_mention() {
+            return true;
+        }
+        if let Some(bot) = bot {
+            if message_is_reply_to_bot(message, bot) {
+                return true;
+            }
+            if self.extra_bool(
+                "bots_require_mention",
+                "TELEGRAM_BOTS_REQUIRE_MENTION",
+                false,
+            ) && event.source.is_bot
+                && !message_mentions_bot(message, bot.username.as_deref(), Some(&bot.id))
+            {
+                return false;
+            }
+            if message_mentions_bot(message, bot.username.as_deref(), Some(&bot.id)) {
+                return true;
+            }
+        }
+        let addressing = message
+            .get("text")
+            .or_else(|| message.get("caption"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        self.mention_patterns()
+            .iter()
+            .any(|pattern| pattern.is_match(addressing))
+    }
+
+    fn callback_authorized(&self, query: &CallbackQuery) -> bool {
+        let source = query.source();
+        if source.user_id.as_deref().is_none_or(str::is_empty) {
+            return false;
+        }
+        is_authorized_with_config(
+            &source,
+            &authz_names(),
+            None,
+            &|name| self.env_for_authz(name),
+            self.config.as_ref(),
+        )
+    }
+
+    fn next_id(&self) -> String {
+        self.next_prompt_id
+            .fetch_add(1, Ordering::Relaxed)
+            .to_string()
+    }
+
+    async fn send_prompt(
+        &self,
+        chat_id: &str,
+        text: &str,
+        keyboard: Option<Value>,
+        metadata: Option<&Value>,
+    ) -> (SendResult, Option<String>) {
+        let mut body = json!({"chat_id": chat_id, "text": text});
+        if let Some(keyboard) = keyboard {
+            body["reply_markup"] = keyboard;
+        }
+        if let Some(thread) = metadata
+            .and_then(|metadata| metadata.get("thread_id"))
+            .and_then(|thread| id_text(Some(thread)))
+            .and_then(|thread| thread.parse::<i64>().ok())
+        {
+            body["message_thread_id"] = json!(thread);
+        }
+        match self.send_once(&body).await {
+            Ok(message) => {
+                let id = result_message_id(message);
+                (SendResult::ok(id.clone()), id)
+            }
+            Err(error) => {
+                let mut failed = SendResult::failed(error.to_string(), error.kind());
+                failed.retry_after_secs = error.retry_after;
+                (failed, None)
+            }
+        }
+    }
+
+    /// Send an exec-approval prompt with inline approval buttons.
+    pub async fn send_exec_approval(
+        &self,
+        chat_id: &str,
+        command: &str,
+        session_key: &str,
+        description: Option<&str>,
+    ) -> SendResult {
+        let prompt_id = self.next_id();
+        let mut text = format!("⚠️ Approval required\n\n{command}");
+        if let Some(description) = description.filter(|value| !value.trim().is_empty()) {
+            text.push_str("\n\n");
+            text.push_str(description);
+        }
+        let keyboard = inline_keyboard(&approval_buttons(&prompt_id));
+        let (result, _message_id) = self.send_prompt(chat_id, &text, Some(keyboard), None).await;
+        if result.success {
+            self.approval_prompts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    prompt_id,
+                    PromptState {
+                        session_key: session_key.to_owned(),
+                        choices: Vec::new(),
+                        resolved: false,
+                    },
+                );
+        }
+        result
+    }
+
+    /// Send a three-button slash-command confirmation prompt.
+    pub async fn send_slash_confirm(
+        &self,
+        chat_id: &str,
+        title: &str,
+        message: &str,
+        session_key: &str,
+        confirm_id: &str,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        let text = format!("{title}\n\n{message}");
+        let keyboard = inline_keyboard(&slash_confirm_buttons(confirm_id));
+        let (result, _message_id) = self
+            .send_prompt(chat_id, &text, Some(keyboard), metadata)
+            .await;
+        if result.success {
+            self.slash_confirms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    confirm_id.to_owned(),
+                    PromptState {
+                        session_key: session_key.to_owned(),
+                        choices: Vec::new(),
+                        resolved: false,
+                    },
+                );
+        }
+        result
+    }
+
+    /// Send a clarify prompt with one button per choice plus "Other".
+    pub async fn send_clarify(
+        &self,
+        chat_id: &str,
+        question: &str,
+        choices: &[String],
+        clarify_id: &str,
+        session_key: &str,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        let mut text = format!("❓ {question}");
+        if !choices.is_empty() {
+            text.push_str("\n\n");
+            text.push_str(
+                &choices
+                    .iter()
+                    .enumerate()
+                    .map(|(index, choice)| format!("{}. {choice}", index + 1))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+        }
+        let keyboard = clarify_buttons(clarify_id, choices)
+            .as_deref()
+            .map(inline_keyboard);
+        let (result, _message_id) = self.send_prompt(chat_id, &text, keyboard, metadata).await;
+        if result.success {
+            self.clarify_prompts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    clarify_id.to_owned(),
+                    PromptState {
+                        session_key: session_key.to_owned(),
+                        choices: choices.to_vec(),
+                        resolved: false,
+                    },
+                );
+        }
+        result
+    }
+
+    /// Answer a callback query. Returns `false` for a stale query (upstream `answer_callback`).
+    pub async fn answer_callback_query(
+        &self,
+        query_id: &str,
+        text: Option<&str>,
+        show_alert: bool,
+    ) -> bool {
+        let mut body = json!({"callback_query_id": query_id});
+        if let Some(text) = text {
+            body["text"] = json!(truncate_utf16(text.to_owned(), interactions::TOAST_LIMIT));
+            if show_alert {
+                body["show_alert"] = json!(true);
+            }
+        }
+        match self
+            .call("answerCallbackQuery", &body, Duration::from_secs(15))
+            .await
+        {
+            Ok(_) => true,
+            Err(error) if is_stale_query_error(&error.description) => {
+                eprintln!("[telegram] callback answer refused for an expired query");
+                false
+            }
+            Err(error) => {
+                eprintln!(
+                    "[telegram] answerCallbackQuery failed: {}",
+                    redact(&error.to_string(), self.token())
+                );
+                false
+            }
+        }
+    }
+
+    async fn edit_prompt_card(&self, query: &CallbackQuery, decision_text: &str) {
+        let Some(message_id) = query.message_id.as_deref() else {
+            return;
+        };
+        let original = query.message_text.as_deref().unwrap_or("").trim_end();
+        let text = if original.is_empty() {
+            decision_text.to_owned()
+        } else {
+            format!("{original}\n\n{decision_text}")
+        };
+        let mut body = json!({
+            "chat_id": query.chat_id,
+            "message_id": message_id,
+            "text": text,
+            "reply_markup": {"inline_keyboard": []},
+        });
+        if let Some(thread) = query
+            .thread_id
+            .as_deref()
+            .and_then(|thread| thread.parse::<i64>().ok())
+        {
+            body["message_thread_id"] = json!(thread);
+        }
+        if let Err(error) = self
+            .call("editMessageText", &body, Duration::from_secs(15))
+            .await
+        {
+            let description = error.description.to_ascii_lowercase();
+            if !description.contains("not modified") {
+                eprintln!(
+                    "[telegram] failed to update prompt card: {}",
+                    redact(&error.to_string(), self.token())
+                );
+            }
+        }
+    }
+
+    /// Handle a `callback_query` update (or bare callback query object): authorize the tapper,
+    /// answer the query, resolve approval/slash-confirm/clarify state, update the card and record
+    /// a decision. Returns `true` when the tap was claimed.
+    pub async fn handle_callback_query(&self, update: &Value) -> bool {
+        let Some(query) = parse_callback_query(update) else {
+            return false;
+        };
+        if !self.callback_authorized(&query) {
+            self.answer_callback_query(
+                &query.id,
+                Some("You are not authorized to answer this prompt."),
+                true,
+            )
+            .await;
+            return true;
+        }
+        let Some(action) = CallbackAction::parse(&query.data) else {
+            self.answer_callback_query(&query.id, None, false).await;
+            return false;
+        };
+        let decision_text: String;
+        let mut decision = json!({
+            "kind": action.kind(),
+            "data": query.data,
+            "user_id": query.user_id,
+            "user_name": query.user_name,
+            "chat_id": query.chat_id,
+            "message_id": query.message_id,
+            "authorized": true,
+        });
+        match action {
+            CallbackAction::Approval { choice, prompt_id } => {
+                let locked = {
+                    let mut prompts = self
+                        .approval_prompts
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match prompts.get_mut(&prompt_id) {
+                        None => Err("This prompt has expired."),
+                        Some(state) if state.resolved => {
+                            Err("This approval has already been resolved.")
+                        }
+                        Some(state) => {
+                            state.resolved = true;
+                            Ok(state.session_key.clone())
+                        }
+                    }
+                };
+                let session_key = match locked {
+                    Ok(key) => key,
+                    Err(message) => {
+                        self.answer_callback_query(&query.id, Some(message), true)
+                            .await;
+                        return true;
+                    }
+                };
+                let label = match choice.as_str() {
+                    "once" => "Approved once",
+                    "session" => "Approved for session",
+                    "always" => "Approved permanently",
+                    _ => "Denied",
+                };
+                decision_text = format!(
+                    "{label} by {}",
+                    query.user_name.as_deref().unwrap_or("unknown")
+                );
+                decision["choice"] = json!(choice);
+                decision["session_key"] = json!(session_key);
+                decision["decision_text"] = json!(decision_text);
+                self.answer_callback_query(&query.id, Some(&decision_text), false)
+                    .await;
+                self.edit_prompt_card(&query, &decision_text).await;
+                self.record_decision(decision);
+            }
+            CallbackAction::SlashConfirm { choice, confirm_id } => {
+                let locked = {
+                    let mut prompts = self
+                        .slash_confirms
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match prompts.get_mut(&confirm_id) {
+                        None => Err("This confirmation has expired."),
+                        Some(state) if state.resolved => {
+                            Err("This confirmation has already been resolved.")
+                        }
+                        Some(state) => {
+                            state.resolved = true;
+                            Ok(state.session_key.clone())
+                        }
+                    }
+                };
+                let session_key = match locked {
+                    Ok(key) => key,
+                    Err(message) => {
+                        self.answer_callback_query(&query.id, Some(message), true)
+                            .await;
+                        return true;
+                    }
+                };
+                let label = match choice.as_str() {
+                    "once" => "Approved once",
+                    "always" => "Always approved",
+                    _ => "Cancelled",
+                };
+                decision_text = format!(
+                    "{label} by {}",
+                    query.user_name.as_deref().unwrap_or("unknown")
+                );
+                decision["confirm_id"] = json!(confirm_id);
+                decision["choice"] = json!(choice);
+                decision["session_key"] = json!(session_key);
+                decision["decision_text"] = json!(decision_text);
+                self.answer_callback_query(&query.id, Some(&decision_text), false)
+                    .await;
+                self.edit_prompt_card(&query, &decision_text).await;
+                self.record_decision(decision);
+            }
+            CallbackAction::Clarify {
+                clarify_id,
+                selection,
+            } => {
+                let locked = {
+                    let mut prompts = self
+                        .clarify_prompts
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match prompts.get_mut(&clarify_id) {
+                        None => Err("This question has expired.".to_owned()),
+                        Some(state) if state.resolved => {
+                            Err("This question has already been answered.".to_owned())
+                        }
+                        Some(state) => {
+                            if selection == "other" {
+                                state.resolved = true;
+                                Ok((state.session_key.clone(), "other".to_owned(), None))
+                            } else if let Ok(index) = selection.parse::<usize>()
+                                && let Some(choice) = state.choices.get(index)
+                            {
+                                state.resolved = true;
+                                Ok((state.session_key.clone(), choice.clone(), Some(index)))
+                            } else {
+                                Err("Invalid choice.".to_owned())
+                            }
+                        }
+                    }
+                };
+                let (session_key, choice, index) = match locked {
+                    Ok(value) => value,
+                    Err(message) => {
+                        self.answer_callback_query(&query.id, Some(&message), true)
+                            .await;
+                        return true;
+                    }
+                };
+                decision_text = if selection == "other" {
+                    "Other (type answer)".to_owned()
+                } else {
+                    format!("Selected: {choice}")
+                };
+                decision["clarify_id"] = json!(clarify_id);
+                decision["selection"] = json!(selection);
+                decision["choice"] = json!(choice);
+                if let Some(index) = index {
+                    decision["index"] = json!(index);
+                }
+                decision["session_key"] = json!(session_key);
+                decision["decision_text"] = json!(decision_text);
+                self.answer_callback_query(&query.id, Some(&decision_text), false)
+                    .await;
+                self.edit_prompt_card(&query, &decision_text).await;
+                self.record_decision(decision);
+            }
+        }
+        true
+    }
+
+    /// Download and cache an event's Telegram attachments into `<profile>/cache/...`, rewriting
+    /// locations to cached paths and prepending an attachment notice on failures.
+    pub async fn cache_event_media(&self, event: &mut MessageEvent) {
+        let Some(profile) = self.profile.clone() else {
+            return;
+        };
+        let mut notices = Vec::new();
+        for attachment in &mut event.media {
+            let Some(file_id) = attachment.location.strip_prefix("telegram-file:") else {
+                continue;
+            };
+            let file_id = file_id.trim().to_owned();
+            let result = self
+                .call(
+                    "getFile",
+                    &json!({"file_id": file_id}),
+                    Duration::from_secs(30),
+                )
+                .await;
+            let file_path = match result {
+                Ok(payload) => payload
+                    .get("file_path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())
+                    .map(str::to_owned),
+                Err(error) => {
+                    notices.push(format!(
+                        "{}: {}",
+                        attachment.file_name.as_deref().unwrap_or("attachment"),
+                        redact(&error.to_string(), self.token())
+                    ));
+                    continue;
+                }
+            };
+            let Some(file_path) = file_path else {
+                notices.push(format!(
+                    "{}: Telegram returned no file_path",
+                    attachment.file_name.as_deref().unwrap_or("attachment")
+                ));
+                continue;
+            };
+            let url = format!(
+                "{}/{}",
+                self.file_endpoint,
+                file_path.trim_start_matches('/')
+            );
+            match media::fetch_media_with_headers(&self.client, &url, &[], &self.download_policy())
+                .await
+            {
+                Ok(fetched) => {
+                    let mime = fetched
+                        .content_type
+                        .as_deref()
+                        .or(attachment.mime_type.as_deref())
+                        .map(str::to_owned);
+                    let kind = media_kind(attachment.kind, mime.as_deref());
+                    let ext = attachment
+                        .file_name
+                        .as_deref()
+                        .and_then(file_extension)
+                        .or_else(|| file_extension(&file_path))
+                        .unwrap_or_else(|| {
+                            media::extension_for_mime(
+                                mime.as_deref().unwrap_or(""),
+                                default_extension(kind),
+                            )
+                        });
+                    match media::cache_media_bytes(&profile, kind, &ext, &fetched.bytes) {
+                        Ok(path) => {
+                            if attachment.file_name.is_none() {
+                                attachment.file_name = Path::new(&file_path)
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                    .map(str::to_owned);
+                            }
+                            attachment.mime_type = mime;
+                            attachment.location = path.to_string_lossy().into_owned();
+                        }
+                        Err(error) => notices.push(format!(
+                            "{}: cache write failed: {error}",
+                            attachment.file_name.as_deref().unwrap_or("attachment")
+                        )),
+                    }
+                }
+                Err(error) => notices.push(format!(
+                    "{}: {error}",
+                    attachment.file_name.as_deref().unwrap_or("attachment")
+                )),
+            }
+        }
+        if !notices.is_empty() {
+            let block = format!(
+                "[Telegram attachment notice]\n{}",
+                notices
+                    .iter()
+                    .map(|notice| format!("- {notice}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            event.text = if event.text.trim().is_empty() {
+                block
+            } else {
+                format!("{block}\n\n{}", event.text)
+            };
+        }
+    }
+
+    /// Upload a media attachment natively via the corresponding Bot API multipart method.
+    pub async fn send_media_with(
+        &self,
+        chat_id: &str,
+        attachment: &MediaAttachment,
+        caption: Option<&str>,
+        reply_to: Option<&str>,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        let location = attachment.location.trim();
+        if location.is_empty() {
+            return SendResult::failed("media location is empty", SendErrorKind::BadFormat);
+        }
+        let (method, field) = match attachment.kind {
+            MessageType::Photo => ("sendPhoto", "photo"),
+            MessageType::Video => ("sendVideo", "video"),
+            MessageType::Audio => ("sendAudio", "audio"),
+            MessageType::Voice => ("sendVoice", "voice"),
+            MessageType::Sticker => ("sendSticker", "sticker"),
+            _ => ("sendDocument", "document"),
+        };
+        let (bytes, file_name, mime) = if location.starts_with("http://")
+            || location.starts_with("https://")
+        {
+            match media::fetch_media(&self.client, location, None, &self.download_policy()).await {
+                Ok(fetched) => {
+                    let mime = fetched
+                        .content_type
+                        .or_else(|| attachment.mime_type.clone());
+                    let name = attachment
+                        .file_name
+                        .clone()
+                        .unwrap_or_else(|| "attachment".to_owned());
+                    (fetched.bytes, name, mime)
+                }
+                Err(error) => return SendResult::failed(error, SendErrorKind::BadFormat),
+            }
+        } else {
+            let path_text = location.strip_prefix("file://").unwrap_or(location);
+            let path = Path::new(path_text);
+            if !path.is_file() {
+                return SendResult::failed(
+                    format!("File not found: {path_text}"),
+                    SendErrorKind::NotFound,
+                );
+            }
+            if let Some(blocked) = self.validate_outbound_media(path_text) {
+                return blocked;
+            }
+            let Ok(bytes) = std::fs::read(path) else {
+                return SendResult::failed(
+                    format!("Cannot read file {path_text}"),
+                    SendErrorKind::Unknown,
+                );
+            };
+            let name = attachment
+                .file_name
+                .clone()
+                .or_else(|| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| "attachment".to_owned());
+            (bytes, name, attachment.mime_type.clone())
+        };
+        let mut form = reqwest::multipart::Form::new().text("chat_id", chat_id.to_owned());
+        if let Some(caption) = caption.filter(|caption| !caption.trim().is_empty()) {
+            form = form.text("caption", truncate_utf16(caption.to_owned(), 1024));
+        }
+        if let Some(reply_to) = reply_to.and_then(|id| id.parse::<i64>().ok()) {
+            form = form.text("reply_to_message_id", reply_to.to_string());
+        }
+        if let Some(thread) = metadata
+            .and_then(|metadata| metadata.get("thread_id"))
+            .and_then(|thread| id_text(Some(thread)))
+            .and_then(|thread| thread.parse::<i64>().ok())
+        {
+            form = form.text("message_thread_id", thread.to_string());
+        }
+        let part = match mime.as_deref().filter(|mime| mime.contains('/')) {
+            Some(mime) => match reqwest::multipart::Part::bytes(bytes.clone())
+                .file_name(file_name.clone())
+                .mime_str(mime)
+            {
+                Ok(part) => part,
+                Err(_) => reqwest::multipart::Part::bytes(bytes).file_name(file_name),
+            },
+            None => reqwest::multipart::Part::bytes(bytes).file_name(file_name),
+        };
+        form = form.part(field, part);
+        let result = self
+            .call_multipart(method, form, Duration::from_secs(60))
+            .await;
+        // Multipart forms cannot be replayed after sending; report the original result.
+        self.send_result(result)
+    }
 }
 
 #[async_trait]
@@ -307,11 +1567,14 @@ impl Platform for TelegramPlatform {
 
     fn capabilities(&self) -> PlatformCapabilities {
         PlatformCapabilities {
+            supports_edit: true,
+            supports_reactions: true,
             supports_typing: true,
             supports_threads: true,
+            supports_media: true,
+            supports_draft_streaming: true,
             max_message_length: Some(MAX_MESSAGE_LENGTH),
             length_unit: LengthUnit::Utf16,
-            ..PlatformCapabilities::default()
         }
     }
 
@@ -351,9 +1614,14 @@ impl Platform for TelegramPlatform {
         let mut backoff = Duration::from_secs(1);
         let request_timeout = Duration::from_secs(self.poll_timeout + 15);
         loop {
+            let allowed_updates = if self.callbacks {
+                json!(["message", "callback_query"])
+            } else {
+                json!(["message"])
+            };
             let mut body = json!({
                 "timeout": self.poll_timeout,
-                "allowed_updates": ["message"],
+                "allowed_updates": allowed_updates,
             });
             if let Some(offset) = offset {
                 body["offset"] = json!(offset);
@@ -389,9 +1657,32 @@ impl Platform for TelegramPlatform {
                 if let Some(id) = update.get("update_id").and_then(Value::as_i64) {
                     offset = Some(offset.map_or(id + 1, |current| current.max(id + 1)));
                 }
-                let Some(event) = update.get("message").and_then(message_event) else {
+                if update.get("callback_query").is_some() {
+                    let _ = self.handle_callback_query(update).await;
+                    continue;
+                }
+                let Some(message) = update.get("message") else {
                     continue;
                 };
+                let Some(mut event) = message_event(message) else {
+                    continue;
+                };
+                let bot = self.bot();
+                if !self.should_process_message(message, &event, bot.as_ref()) {
+                    continue;
+                }
+                if event.source.chat_type != ChatType::Dm {
+                    event.text = clean_trigger_text(
+                        &event.text,
+                        bot.as_ref().and_then(|bot| bot.username.as_deref()),
+                    );
+                }
+                if !event.media.is_empty() {
+                    self.cache_event_media(&mut event).await;
+                }
+                if event.text.trim().is_empty() && event.media.is_empty() {
+                    continue;
+                }
                 if inbound.send(event).await.is_err() {
                     return Ok(());
                 }
@@ -428,8 +1719,145 @@ impl Platform for TelegramPlatform {
             tokio::time::sleep(Duration::from_secs_f64(wait.max(0.0))).await;
             result = self.send_once(&body).await;
         }
-        match result {
-            Ok(message) => SendResult::ok(id_text(message.get("message_id"))),
+        self.send_result(result)
+    }
+
+    async fn edit_message(&self, chat_id: &str, message_id: &str, content: &str) -> SendResult {
+        let chunks = chunk_markdown_message_with(content, MAX_MESSAGE_LENGTH, |part| {
+            LengthUnit::Utf16.measure(part)
+        });
+        let Some((first, rest)) = chunks.split_first() else {
+            return SendResult::ok(None);
+        };
+        let body = json!({
+            "chat_id": chat_id,
+            "message_id": message_id.parse::<i64>().ok().map_or_else(
+                || json!(message_id),
+                |id| json!(id),
+            ),
+            "text": first,
+        });
+        let mut last_id = message_id.to_owned();
+        match self
+            .call("editMessageText", &body, Duration::from_secs(30))
+            .await
+        {
+            Ok(_) => {}
+            Err(error)
+                if error
+                    .description
+                    .to_ascii_lowercase()
+                    .contains("not modified") => {}
+            Err(error) => {
+                let mut failed = SendResult::failed(error.to_string(), error.kind());
+                failed.retry_after_secs = error.retry_after;
+                return failed;
+            }
+        }
+        let mut continuation = Vec::new();
+        for chunk in rest {
+            let result = self.send(chat_id, chunk, None, None).await;
+            if !result.success {
+                return result;
+            }
+            if let Some(id) = &result.message_id {
+                last_id = id.clone();
+                continuation.push(id.clone());
+            }
+        }
+        if continuation.is_empty() {
+            SendResult::ok(Some(last_id))
+        } else {
+            let last = continuation.pop();
+            SendResult {
+                success: true,
+                message_id: last.or(Some(last_id)),
+                continuation_message_ids: continuation,
+                ..SendResult::default()
+            }
+        }
+    }
+
+    async fn react(&self, chat_id: &str, message_id: &str, emoji: &str) -> SendResult {
+        let body = json!({
+            "chat_id": chat_id,
+            "message_id": message_id.parse::<i64>().ok().map_or_else(
+                || json!(message_id),
+                |id| json!(id),
+            ),
+            "reaction": [{"type": "emoji", "emoji": emoji}],
+            "is_big": false,
+        });
+        self.send_result(
+            self.call("setMessageReaction", &body, Duration::from_secs(15))
+                .await
+                .map(|_| json!({"message_id": message_id})),
+        )
+    }
+
+    async fn remove_reaction(&self, chat_id: &str, message_id: &str, _emoji: &str) -> SendResult {
+        let body = json!({
+            "chat_id": chat_id,
+            "message_id": message_id.parse::<i64>().ok().map_or_else(
+                || json!(message_id),
+                |id| json!(id),
+            ),
+            "reaction": [],
+        });
+        self.send_result(
+            self.call("setMessageReaction", &body, Duration::from_secs(15))
+                .await
+                .map(|_| json!({"message_id": message_id})),
+        )
+    }
+
+    async fn delete_message(&self, chat_id: &str, message_id: &str) -> bool {
+        let body = json!({
+            "chat_id": chat_id,
+            "message_id": message_id.parse::<i64>().ok().map_or_else(
+                || json!(message_id),
+                |id| json!(id),
+            ),
+        });
+        self.call("deleteMessage", &body, Duration::from_secs(15))
+            .await
+            .is_ok()
+    }
+
+    async fn send_draft(
+        &self,
+        chat_id: &str,
+        draft_id: i64,
+        content: &str,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        let text = if LengthUnit::Utf16.measure(content) <= MAX_MESSAGE_LENGTH {
+            content.to_owned()
+        } else {
+            chunk_markdown_message_with(content, MAX_MESSAGE_LENGTH, |part| {
+                LengthUnit::Utf16.measure(part)
+            })
+            .into_iter()
+            .next()
+            .unwrap_or_default()
+        };
+        let mut body = json!({
+            "chat_id": chat_id,
+            "draft_id": draft_id,
+            "text": text,
+        });
+        if let Some(thread) = metadata
+            .and_then(|metadata| metadata.get("thread_id"))
+            .and_then(|thread| id_text(Some(thread)))
+            .and_then(|thread| thread.parse::<i64>().ok())
+        {
+            body["message_thread_id"] = json!(thread);
+        }
+        match self
+            .call("sendMessageDraft", &body, Duration::from_secs(30))
+            .await
+        {
+            Ok(_) => SendResult::ok(None),
             Err(error) => {
                 let mut failed = SendResult::failed(error.to_string(), error.kind());
                 failed.retry_after_secs = error.retry_after;
@@ -439,14 +1867,51 @@ impl Platform for TelegramPlatform {
     }
 
     async fn send_typing(&self, chat_id: &str) -> Result<()> {
-        self.call(
-            "sendChatAction",
-            &json!({"chat_id": chat_id, "action": "typing"}),
-            Duration::from_secs(10),
-        )
-        .await
-        .map(|_| ())
-        .map_err(anyhow::Error::new)
+        self.send_typing_in(chat_id, None).await
+    }
+
+    async fn send_typing_in(&self, chat_id: &str, metadata: Option<&Value>) -> Result<()> {
+        let mut body = json!({"chat_id": chat_id, "action": "typing"});
+        if let Some(thread) = metadata
+            .and_then(|metadata| metadata.get("thread_id"))
+            .and_then(|thread| id_text(Some(thread)))
+            .and_then(|thread| thread.parse::<i64>().ok())
+        {
+            body["message_thread_id"] = json!(thread);
+        }
+        self.call("sendChatAction", &body, Duration::from_secs(10))
+            .await
+            .map(|_| ())
+            .map_err(anyhow::Error::new)
+    }
+
+    async fn send_media(
+        &self,
+        chat_id: &str,
+        attachment: &MediaAttachment,
+        caption: Option<&str>,
+    ) -> SendResult {
+        self.send_media_with(chat_id, attachment, caption, None, None)
+            .await
+    }
+
+    async fn on_processing_start(&self, event: &MessageEvent) {
+        if !self.reactions_enabled() {
+            return;
+        }
+        if let Some(message_id) = event.message_id.as_deref() {
+            let _ = self.react(&event.source.chat_id, message_id, "👀").await;
+        }
+    }
+
+    async fn on_processing_complete(&self, event: &MessageEvent, success: bool) {
+        if !self.reactions_enabled() {
+            return;
+        }
+        if let Some(message_id) = event.message_id.as_deref() {
+            let emoji = if success { "👍" } else { "👎" };
+            let _ = self.react(&event.source.chat_id, message_id, emoji).await;
+        }
     }
 }
 
@@ -464,9 +1929,51 @@ pub fn entry() -> PlatformEntry {
                 .and_then(Value::as_str)
                 .map(str::to_owned)
                 .or_else(|| hermes_config::credentials::secret("TELEGRAM_BOT_TOKEN"))?;
-            let base_url = config.extra.get("base_url").and_then(Value::as_str);
-            match TelegramPlatform::new(&token, base_url) {
-                Ok(platform) => Some(Box::new(platform) as Box<dyn Platform>),
+            let base_url = config
+                .extra
+                .get("base_url")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| hermes_config::credentials::secret("TELEGRAM_BASE_URL"));
+            match TelegramPlatform::new(&token, base_url.as_deref()) {
+                Ok(mut platform) => {
+                    let file_base = config
+                        .extra
+                        .get("base_file_url")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| hermes_config::credentials::secret("TELEGRAM_BASE_FILE_URL"));
+                    if let Some(file_base) = file_base {
+                        platform = platform.with_file_base_url(&file_base);
+                    }
+                    let callbacks = config
+                        .extra
+                        .get("callbacks")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    platform = platform.with_callbacks(callbacks);
+                    let allow_private = config
+                        .extra
+                        .get("allow_private_urls")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    platform = platform.with_allow_private_urls(allow_private);
+                    if let Some(max_bytes) = config
+                        .extra
+                        .get("max_attachment_bytes")
+                        .and_then(Value::as_u64)
+                    {
+                        platform = platform.with_max_download_bytes(max_bytes);
+                    }
+                    if let Some(root) = config.extra.get("profile_root").and_then(Value::as_str) {
+                        let root = PathBuf::from(root);
+                        platform = platform
+                            .with_media_policy(MediaPolicy::from_profile(&root))
+                            .with_profile(root);
+                    }
+                    platform = platform.with_config(config.clone());
+                    Some(Box::new(platform) as Box<dyn Platform>)
+                }
                 Err(error) => {
                     eprintln!("[telegram] {error:#}");
                     None
@@ -475,6 +1982,23 @@ pub fn entry() -> PlatformEntry {
         },
     )
     .with_authz(authz_names())
+}
+
+fn result_message_id(message: Value) -> Option<String> {
+    message
+        .get("message_id")
+        .and_then(|id| match id {
+            Value::Number(number) => Some(number.to_string()),
+            Value::String(text) => Some(text.clone()),
+            _ => None,
+        })
+        .or_else(|| {
+            message.get("id").and_then(|id| match id {
+                Value::Number(number) => Some(number.to_string()),
+                Value::String(text) => Some(text.clone()),
+                _ => None,
+            })
+        })
 }
 
 #[cfg(test)]

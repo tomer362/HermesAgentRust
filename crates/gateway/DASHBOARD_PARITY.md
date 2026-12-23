@@ -41,7 +41,27 @@ with `include_str!`; CI needs no Node toolchain.
 - **Auth routes**: `GET /login`, `POST /auth/password-login` (token provider
   `session-token`), `POST /auth/login`, `POST /auth/logout`,
   `GET /api/auth/providers`, `GET /api/auth/me`, `POST /api/auth/ws-ticket`
-  (30 s single-use in-memory ticket with TTL cap).
+  (30 s single-use in-memory ticket with TTL cap, bound to the caller identity).
+- **OAuth/OIDC login**: when `HERMES_DASHBOARD_OIDC_ISSUER` and
+  `HERMES_DASHBOARD_OIDC_CLIENT_ID` are configured (optional
+  `HERMES_DASHBOARD_OIDC_CLIENT_SECRET` / `HERMES_DASHBOARD_OIDC_SCOPES`),
+  `GET /auth/login?provider=self-hosted` discovers
+  `{issuer}/.well-known/openid-configuration` (https or loopback http, origin +
+  advertised issuer pinned), generates S256 PKCE + state + nonce in an
+  HttpOnly 10 min `hermes_session_pkce` cookie (`SameSite=None; Secure` under
+  HTTPS), and redirects to the advertised authorization endpoint.
+  `GET /auth/callback` validates the cookie/state/expiry, exchanges the code at
+  the token endpoint with `code_verifier` (optional confidential-client Basic
+  or `client_secret_post`), validates ID-token `iss`/`aud`/`exp`/`nbf`/`iat`/
+  `nonce` and RS256/384/512 signatures against the discovered JWKS when
+  advertised, fetches `userinfo_endpoint` with the access token to map
+  `sub`/`email`/`name`/`org_id`/`groups` (ID-token claims as fallback; sub must
+  agree), then mints the existing opaque `hermes_session_at` cookie and
+  `/api/auth/me` reports the mapped identity. `/auth/login` also accepts the
+  `oidc` alias; `/api/auth/providers` and `/api/status` advertise the provider
+  when configured. `/auth/logout` revokes the refresh token at the discovered
+  `revocation_endpoint` best-effort, clears session + PKCE cookies, and revokes
+  the in-memory session.`
 - **Status / metadata**: `GET /api/status` (version, gateway state, auth shape,
   active-session count, components; host paths/PID only on loopback, matching
   upstream's gated withholding), `GET /api/health`, `GET /api/config/defaults`,
@@ -60,6 +80,25 @@ with `include_str!`; CI needs no Node toolchain.
   `run.completed`/`error`, `done`) through the existing runtime turn loop and
   session store, with 10 s keepalives, cancellation on disconnect, and the
   existing concurrency-slot limit. Turns stamp `source=api_server`.
+- **WebSocket chat (`/api/ws`)**: upgrades authenticate with a single-use
+  `?ticket=` from `POST /api/auth/ws-ticket` (or `?token=` deployment token /
+  bearer / session cookie fallback). The socket is bridged to the existing
+  `hermes-rpc` JSON-RPC dispatcher (`gateway.ready`, `session.create`,
+  `session.resume`, `prompt.submit` streaming `message.start`/`message.delta`/
+  `message.complete`, `session.events.since` replay, stop/steer, approvals),
+  with 16 MiB frame cap, bounded per-connection mailbox, bounded replay ring,
+  and a 64-session live-session cap that evicts idle unsubscribed sessions or
+  refuses with `SESSION_BUSY`. 32 concurrent dashboard WS connections max.
+- **WebSocket PTY (`/api/pty`)**: same ticket/cookie/bearer auth gate; bridges
+  the local `hermes-exec` PTY backend to binary output frames and text/binary
+  input, consumes `\x1b[RESIZE:cols;rows]` and JSON `resize`/`cancel`/`input`
+  controls, supports optional `?command=` (default interactive shell) and
+  validated `?cwd=`, caps frames (128 KiB), input (64 KiB), output (4 MiB) and
+  concurrent terminals (4), and kills the process group on disconnect/cancel.
+- **WebSocket console (`/api/console`)**: same auth gate; JSON ready/ping/pong/
+  input/command/output/complete/error/cancel frames over the local terminal
+  backend, 60 s command timeout, 4 KiB command cap, 50k output-char cap and
+  per-connection cancellation that kills the process. 4 concurrent consoles.
 - **Models / providers**: `GET /api/model/options` (also `/api/providers` and
   `/api/models`): canonical provider catalog with curated models, credential
   presence, current flags, configured custom providers and a saved-current-route
@@ -80,20 +119,42 @@ with `include_str!`; CI needs no Node toolchain.
   `/assets/dashboard.js`, `/assets/login.js`, `/favicon.svg` / `/favicon.ico`
   implement token login, logout, status cards, session browser with transcript,
   live SSE chat, models, redacted config and tools/skills views without any
-  external asset or network fetch.
+  external asset or network fetch. The login pages reveal a self-hosted OIDC
+  button when `/api/auth/providers` advertises it, and the chat tab has a
+  `Connect WS` affordance that mints a ticket and opens `/api/ws` (chat
+  submission still uses the SSE path).
 
 ## Explicit gaps / bounded behavior
 
-- **Single deployment-token provider**: no OAuth/OIDC/PKCE/portal flow, refresh
-  tokens, password multi-user store, native-app loopback PKCE exchange, native
-  HTTP profile binding, Webapp sign-in binding, or plugin auth providers.
-  `/auth/login` and `/api/auth/providers` present only the bounded
-  `session-token` provider.
-- **No WebSocket chat endpoint**: `/api/ws`, `/api/pub`, `/api/events`,
-  `/api/pty`, `/api/console` and the embedded-TUI PTY are not ported.
-  `/api/auth/ws-ticket` mints and stores 30 s single-use tickets, but no WebSocket
-  route consumes them yet. Live dashboard chat uses SSE with cookie/origin
-  protections instead.
+- **OIDC limits**: one self-hosted provider configured via env only (no
+  `dashboard.oauth.self_hosted` config-file merge, plugin provider registry,
+  multi-provider login chooser, portal/Nous device-code flow, refresh-token
+  rotation, native RFC 8252 loopback PKCE exchange, native HTTP profile
+  binding, Webapp sign-in binding, or opaque bearer verification of OIDC
+  access tokens on REST). ID-token signature verification supports RS256/384/
+  512 via JWKS; ES*/PS* algorithms are rejected. If discovery omits `jwks_uri`
+  the port requires `userinfo_endpoint` and validates claims there instead of
+  a signature (a deliberate bounded fallback for loopback IdPs). No completed-
+  callback replay cache, audit log, body-limit middleware, public-host
+  redirect, password rate limiting, or private-launch refusal. Session expiry
+  uses the token `expires_in` capped at 12 h and there is no silent refresh.
+- **WebSocket chat limits**: `/api/pub` and `/api/events` PTY sidecar
+  broadcast channels are not ported; `/api/ws` always uses the in-process
+  `hermes-rpc` profile backend (`source=tui`, `tui_gateway` method surface)
+  rather than the dashboard's SSE runtime path, and has no profile binding,
+  host-terminal/audio socket ticket scoping, close-time socket revocation on
+  logout for already-open sockets, subprotocol ticket transport
+  (`hermes-gateway-ticket.*`) or `?internal=` server credential. Failure
+  before upgrade returns HTTP 401 rather than Starlette's pre-accept close
+  codes.
+- **PTY/console limits**: `/api/pty` launches the local shell/`?command=`
+  rather than the Node `hermes --tui` child; no keep-alive PTY registry,
+  reattach, active-session marker file, workspace picker, terminal-size query
+  responder configuration, xterm replay ring, or stalled-input takeover.
+  `/api/console` does not port `HermesConsoleEngine`'s curated commands,
+  confirmations, `clear`/`exit` statuses or in-process profile/tool scope; it
+  runs each line as a local shell command through the terminal backend and
+  emits upstream-shaped ready/output/complete/error frames.
 - **One profile per listener**: no `?profile=` switching; the dashboard reads and
   writes the profile served by this gateway only.
 - **Session mutations**: no create/fork/delete/rename/archive/pin/patch/import/

@@ -9,6 +9,7 @@ mod cron_notepad;
 mod delivery_ledger;
 mod hosted_rooms;
 mod insights;
+mod kanban;
 mod prompt_refresh;
 mod response_store;
 mod run_idempotency;
@@ -49,6 +50,12 @@ pub use insights::{
     InsightsActivity, InsightsModel, InsightsOverview, InsightsPlatform, InsightsReport,
     InsightsSkill, InsightsSkills, InsightsTool, InsightsTopSession, day_label,
     format_duration_compact, insights_report, thousands,
+};
+pub use kanban::{
+    Attachment, BLOCK_RECURRENCE_LIMIT, Board, Comment, CompleteInput, CompleteOutcome,
+    CreateOutcome, DEFAULT_BOARD, Event, KanbanActor, KanbanError, KanbanResult, KanbanStore,
+    MAX_ATTACHMENT_BYTES, NewTask, RequestChangesOutcome, ReviewInput, Run, Task, TaskQuery,
+    VALID_BLOCK_KINDS, VALID_STATUSES, VALID_WORKSPACE_KINDS,
 };
 pub use prompt_refresh::{
     applied_prompt_epoch, compression_tip, count_sessions_with_stored_prompt, prompt_refresh_epoch,

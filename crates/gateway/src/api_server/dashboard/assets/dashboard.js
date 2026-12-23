@@ -8,6 +8,7 @@
     selectedSession: null,
     currentChatSession: null,
     chatStreaming: false,
+    wsSocket: null,
   };
 
   async function api(path, options) {
@@ -34,6 +35,10 @@
 
   function showLogin() {
     state.authenticated = false;
+    if (state.wsSocket) {
+      try { state.wsSocket.close(); } catch (_) {}
+      state.wsSocket = null;
+    }
     $("login-view").classList.remove("hidden");
     document.querySelectorAll(".view").forEach((el) => el.classList.add("hidden"));
     $("logout-button").classList.add("hidden");
@@ -444,6 +449,45 @@
     });
     $("sessions-reload").addEventListener("click", loadSessions);
     $("sessions-filter").addEventListener("input", renderSessions);
+    const oidcLink = $("login-oidc");
+    if (oidcLink) {
+      fetch("/api/auth/providers", { credentials: "same-origin" })
+        .then((response) => (response.ok ? response.json() : { providers: [] }))
+        .then((body) => {
+          const providers = Array.isArray(body.providers) ? body.providers : [];
+          if (providers.some((provider) => provider.name === "self-hosted")) {
+            oidcLink.classList.remove("hidden");
+          }
+        })
+        .catch(() => {});
+    }
+    $("chat-ws-connect").addEventListener("click", async () => {
+      const label = $("chat-ws-state");
+      if (state.wsSocket) {
+        try { state.wsSocket.close(); } catch (_) {}
+        state.wsSocket = null;
+        label.textContent = "SSE";
+        return;
+      }
+      try {
+        const ticket = await api("/api/auth/ws-ticket", { method: "POST" });
+        const scheme = window.location.protocol === "https:" ? "wss:" : "ws:";
+        const socket = new WebSocket(scheme + "//" + window.location.host + "/api/ws?ticket=" + encodeURIComponent(ticket.ticket));
+        socket.addEventListener("open", () => {
+          state.wsSocket = socket;
+          label.textContent = "WS connected";
+        });
+        socket.addEventListener("close", () => {
+          if (state.wsSocket === socket) state.wsSocket = null;
+          label.textContent = "SSE";
+        });
+        socket.addEventListener("error", () => {
+          label.textContent = "WS error";
+        });
+      } catch (err) {
+        label.textContent = "WS unavailable";
+      }
+    });
     $("chat-new").addEventListener("click", () => {
       const id = newSessionId();
       $("chat-session").value = id;

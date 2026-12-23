@@ -1,5 +1,6 @@
 //! Embedded web dashboard surface: authentication gate (session cookie + deployment token),
-//! dashboard JSON endpoints, a self-contained static UI, and SSE session chat.
+//! dashboard JSON endpoints, a self-contained static UI, SSE session chat, OAuth/OIDC
+//! login, and ticket-authenticated WebSocket chat / PTY / console endpoints.
 //!
 //! This is a bounded port of upstream `hermes_cli/dashboard_auth/*`,
 //! `hermes_cli/web_routers/{status,sessions,models,config_env,tools,skills,dashboard_ui}.py`,
@@ -48,6 +49,9 @@ use super::{
     TURN_TIMEOUT, chat_usage_payload, gateway_turn_error, merge_usage, runs, validate_session_id,
 };
 
+mod oidc;
+mod ws;
+
 const VERSION: &str = match option_env!("HERMES_VERSION") {
     Some(version) => version,
     None => "unknown",
@@ -57,6 +61,8 @@ const SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 const TICKET_TTL_SECONDS: u64 = 30;
 const MAX_SESSIONS: usize = 128;
 const MAX_TICKETS: usize = 256;
+const MAX_WS_CONNECTIONS: usize = 32;
+const MAX_TERMINAL_CONNECTIONS: usize = 4;
 const KEEPALIVE: Duration = Duration::from_secs(10);
 const INDEX_HTML: &str = include_str!("assets/index.html");
 const LOGIN_HTML: &str = include_str!("assets/login.html");
@@ -78,13 +84,48 @@ const PUBLIC_API_PATHS: [&str; 8] = [
     "/api/cron/fire",
 ];
 
+#[derive(Clone, Debug, Default)]
+pub(super) struct Identity {
+    pub(super) user_id: String,
+    pub(super) email: String,
+    pub(super) display_name: String,
+    pub(super) org_id: String,
+    pub(super) expires_at: i64,
+    #[allow(dead_code)]
+    pub(super) issuer: String,
+}
+
+impl Identity {
+    fn local() -> Self {
+        Self {
+            user_id: "local".to_owned(),
+            email: String::new(),
+            display_name: "Local".to_owned(),
+            org_id: String::new(),
+            expires_at: 0,
+            issuer: String::new(),
+        }
+    }
+}
+
+#[derive(Clone)]
 struct SessionRecord {
     expires_at: Instant,
     created_at: Instant,
+    provider: &'static str,
+    identity: Identity,
+    refresh_token: Option<String>,
+}
+
+#[derive(Clone)]
+struct TicketClaims {
+    provider: &'static str,
+    identity: Identity,
 }
 
 struct TicketRecord {
     expires_at: Instant,
+    claims: TicketClaims,
 }
 
 pub(super) struct DashboardState {
@@ -94,22 +135,49 @@ pub(super) struct DashboardState {
     tickets: Mutex<HashMap<String, TicketRecord>>,
     bound_host: Mutex<Option<String>>,
     auth_required: AtomicBool,
+    oidc: Option<Arc<oidc::OidcClient>>,
+    ws_slots: Arc<tokio::sync::Semaphore>,
+    pty_slots: Arc<tokio::sync::Semaphore>,
+    console_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl DashboardState {
     pub(super) fn from_environment() -> Result<Self> {
+        let oidc = oidc::OidcConfig::from_environment()
+            .context("read dashboard OIDC configuration")?
+            .map(|config| Arc::new(oidc::OidcClient::new(config)));
+        Self::from_oidc(oidc)
+    }
+
+    fn from_oidc(oidc: Option<Arc<oidc::OidcClient>>) -> Result<Self> {
         let explicit_token = std::env::var("HERMES_DASHBOARD_SESSION_TOKEN")
             .ok()
             .is_some_and(|value| !value.is_empty());
         let token = resolve_dashboard_token()?;
-        Ok(Self {
+        Ok(Self::with_token(token, explicit_token, oidc))
+    }
+
+    pub(super) fn with_token(
+        token: String,
+        explicit_token: bool,
+        oidc: Option<Arc<oidc::OidcClient>>,
+    ) -> Self {
+        Self {
             token: Arc::from(token),
             explicit_token,
             sessions: Mutex::default(),
             tickets: Mutex::default(),
             bound_host: Mutex::default(),
             auth_required: AtomicBool::new(false),
-        })
+            oidc,
+            ws_slots: Arc::new(tokio::sync::Semaphore::new(MAX_WS_CONNECTIONS)),
+            pty_slots: Arc::new(tokio::sync::Semaphore::new(MAX_TERMINAL_CONNECTIONS)),
+            console_slots: Arc::new(tokio::sync::Semaphore::new(MAX_TERMINAL_CONNECTIONS)),
+        }
+    }
+
+    pub(super) fn oidc(&self) -> Option<Arc<oidc::OidcClient>> {
+        self.oidc.clone()
     }
 
     pub(super) fn configure_binding(&self, host: &str) {
@@ -139,8 +207,21 @@ impl DashboardState {
     }
 
     fn mint_session(&self) -> String {
+        self.mint_session_for("session-token", Identity::local(), None, None)
+    }
+
+    fn mint_session_for(
+        &self,
+        provider: &'static str,
+        identity: Identity,
+        refresh_token: Option<String>,
+        expires_in: Option<u64>,
+    ) -> String {
         let id = random_secret();
         let now = Instant::now();
+        let ttl = expires_in
+            .map(|seconds| SESSION_TTL.min(Duration::from_secs(seconds.max(1))))
+            .unwrap_or(SESSION_TTL);
         let mut sessions = self
             .sessions
             .lock()
@@ -157,31 +238,41 @@ impl DashboardState {
         sessions.insert(
             id.clone(),
             SessionRecord {
-                expires_at: now + SESSION_TTL,
+                expires_at: now + ttl,
                 created_at: now,
+                provider,
+                identity,
+                refresh_token,
             },
         );
         id
     }
 
-    fn valid_session(&self, id: &str) -> bool {
+    fn session_record(&self, id: &str) -> Option<SessionRecord> {
         let now = Instant::now();
         let mut sessions = self
             .sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         sessions.retain(|_, record| record.expires_at > now);
-        sessions.contains_key(id)
+        sessions.get(id).cloned()
     }
 
-    fn revoke_session(&self, id: &str) {
-        self.sessions
+    fn revoke_session(&self, id: &str) -> Option<SessionRecord> {
+        let now = Instant::now();
+        let mut sessions = self
+            .sessions
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(id);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sessions.retain(|_, record| record.expires_at > now);
+        sessions.remove(id)
     }
 
-    fn mint_ticket(&self) -> String {
+    fn mint_ticket(&self, principal: &Principal) -> String {
+        self.mint_ticket_with_ttl(principal, Duration::from_secs(TICKET_TTL_SECONDS))
+    }
+
+    fn mint_ticket_with_ttl(&self, principal: &Principal, ttl: Duration) -> String {
         let ticket = random_secret();
         let now = Instant::now();
         let mut tickets = self
@@ -197,10 +288,30 @@ impl DashboardState {
         tickets.insert(
             ticket.clone(),
             TicketRecord {
-                expires_at: now + Duration::from_secs(TICKET_TTL_SECONDS),
+                expires_at: now + ttl,
+                claims: TicketClaims {
+                    provider: principal.provider,
+                    identity: principal.identity.clone(),
+                },
             },
         );
         ticket
+    }
+
+    fn consume_ticket(&self, ticket: &str) -> Result<TicketClaims, &'static str> {
+        let now = Instant::now();
+        let mut tickets = self
+            .tickets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tickets.retain(|_, record| record.expires_at > now);
+        let Some(record) = tickets.remove(ticket) else {
+            return Err("ticket_invalid");
+        };
+        if record.expires_at <= now {
+            return Err("ticket_invalid");
+        }
+        Ok(record.claims)
     }
 }
 
@@ -250,6 +361,17 @@ fn is_loopback_host(host: &str) -> bool {
 pub(super) struct Principal {
     pub(super) provider: &'static str,
     pub(super) via_cookie: bool,
+    pub(super) identity: Identity,
+}
+
+impl Principal {
+    pub(super) fn token(via_cookie: bool) -> Self {
+        Self {
+            provider: "session-token",
+            via_cookie,
+            identity: Identity::local(),
+        }
+    }
 }
 
 enum AuthOutcome {
@@ -265,6 +387,7 @@ fn is_public_path(path: &str) -> bool {
                 | "/favicon.ico"
                 | "/favicon.svg"
                 | "/auth/login"
+                | "/auth/callback"
                 | "/auth/password-login"
                 | "/auth/logout"
                 | "/api/auth/providers"
@@ -338,20 +461,18 @@ fn extract_bearer(headers: &HeaderMap) -> Option<String> {
 fn authenticate(state: &DashboardState, headers: &HeaderMap) -> AuthOutcome {
     if let Some(bearer) = extract_bearer(headers) {
         if state.token_matches(&bearer) {
-            return AuthOutcome::Authenticated(Principal {
-                provider: "session-token",
-                via_cookie: false,
-            });
+            return AuthOutcome::Authenticated(Principal::token(false));
         }
         return AuthOutcome::Unauthenticated("invalid_or_expired_session");
     }
     let candidates = session_cookie_candidates(headers);
     if !candidates.is_empty() {
         for candidate in candidates {
-            if state.valid_session(&candidate) {
+            if let Some(record) = state.session_record(&candidate) {
                 return AuthOutcome::Authenticated(Principal {
-                    provider: "session-token",
+                    provider: record.provider,
                     via_cookie: true,
+                    identity: record.identity,
                 });
             }
         }
@@ -364,10 +485,7 @@ fn authenticate(state: &DashboardState, headers: &HeaderMap) -> AuthOutcome {
         .filter(|value| !value.is_empty())
     {
         if state.token_matches(header_token) {
-            return AuthOutcome::Authenticated(Principal {
-                provider: "session-token",
-                via_cookie: false,
-            });
+            return AuthOutcome::Authenticated(Principal::token(false));
         }
         return AuthOutcome::Unauthenticated("no_cookie");
     }
@@ -536,6 +654,9 @@ pub(super) async fn gate(
         )
             .into_response();
         return security_headers(response, &path);
+    }
+    if ws::is_ws_path(&path) {
+        return security_headers(next.run(request).await, &path);
     }
     if is_public_path(&path) {
         return security_headers(next.run(request).await, &path);
@@ -804,9 +925,13 @@ pub(super) fn router(state: GatewayState) -> Router {
         .route("/api/auth/providers", get(auth_providers))
         .route("/api/auth/me", get(auth_me))
         .route("/api/auth/ws-ticket", post(ws_ticket))
-        .route("/auth/login", post(auth_login))
+        .route("/auth/login", get(oidc::auth_login_start).post(auth_login))
+        .route("/auth/callback", get(oidc::auth_callback))
         .route("/auth/password-login", post(auth_password_login))
         .route("/auth/logout", post(auth_logout))
+        .route("/api/ws", get(ws::gateway_ws))
+        .route("/api/pty", get(ws::pty_ws))
+        .route("/api/console", get(ws::console_ws))
         .route("/api/sessions/stats", get(sessions_stats))
         .with_state(state)
 }
@@ -969,39 +1094,58 @@ async fn auth_logout(State(state): State<GatewayState>, headers: HeaderMap) -> R
             "Cookie-authenticated writes must come from this dashboard's own page.",
         );
     }
+    let mut revoked = Vec::new();
     for candidate in session_cookie_candidates(&headers) {
-        state.dashboard.revoke_session(&candidate);
+        if let Some(record) = state.dashboard.revoke_session(&candidate) {
+            revoked.push(record);
+        }
+    }
+    if let Some(client) = state.dashboard.oidc() {
+        for record in revoked {
+            if let Some(refresh_token) = record.refresh_token.as_deref() {
+                client.revoke_session(refresh_token).await;
+            }
+        }
     }
     let mut response = (StatusCode::FOUND, [(header::LOCATION, "/login")]).into_response();
     clear_cookies(&mut response);
+    oidc::clear_pkce_cookie(&mut response);
     response
 }
 
-async fn auth_providers() -> Json<Value> {
-    Json(json!({"providers": [{
+async fn auth_providers(State(state): State<GatewayState>) -> Json<Value> {
+    let mut providers = vec![json!({
         "name": "session-token",
         "display_name": "Session token",
         "supports_password": true,
-    }]}))
+    })];
+    if state.dashboard.oidc().is_some() {
+        providers.push(json!({
+            "name": oidc::OIDC_PROVIDER,
+            "display_name": "Self-Hosted OIDC",
+            "supports_password": false,
+        }));
+    }
+    Json(json!({"providers": providers}))
 }
 
 async fn auth_me(Extension(principal): Extension<Principal>) -> Json<Value> {
     Json(json!({
-        "user_id": "local",
-        "email": "",
-        "display_name": "Local",
-        "org_id": "",
+        "user_id": principal.identity.user_id,
+        "email": principal.identity.email,
+        "display_name": principal.identity.display_name,
+        "org_id": principal.identity.org_id,
         "provider": principal.provider,
-        "expires_at": 0,
+        "expires_at": principal.identity.expires_at,
     }))
 }
 
 async fn ws_ticket(
     State(state): State<GatewayState>,
-    Extension(_principal): Extension<Principal>,
+    Extension(principal): Extension<Principal>,
 ) -> Json<Value> {
     Json(json!({
-        "ticket": state.dashboard.mint_ticket(),
+        "ticket": state.dashboard.mint_ticket(&principal),
         "ttl_seconds": TICKET_TTL_SECONDS,
     }))
 }
@@ -1057,6 +1201,21 @@ async fn api_status(State(state): State<GatewayState>) -> Json<Value> {
     })
     .unwrap_or(0);
     let auth_required = state.dashboard.auth_required();
+    let oidc_enabled = state.dashboard.oidc().is_some();
+    let auth_providers = if oidc_enabled {
+        json!(["session-token", "self-hosted"])
+    } else {
+        json!(["session-token"])
+    };
+    let auth_flows = if auth_required {
+        if oidc_enabled {
+            json!(["cookie", "oidc"])
+        } else {
+            json!(["cookie"])
+        }
+    } else {
+        json!([])
+    };
     let profile = state
         .profile_name
         .clone()
@@ -1081,8 +1240,8 @@ async fn api_status(State(state): State<GatewayState>) -> Json<Value> {
         "restart_drain_timeout": 30,
         "active_sessions": active_sessions,
         "auth_required": auth_required,
-        "auth_providers": ["session-token"],
-        "auth_flows": if auth_required { json!(["cookie"]) } else { json!([]) },
+        "auth_providers": auth_providers,
+        "auth_flows": auth_flows,
         "peer_access": 0,
         "nous_session_valid": "unknown",
         "shared_profile_warning": false,
@@ -2834,3 +2993,6 @@ async fn session_chat_stream(
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     response
 }
+
+#[cfg(test)]
+mod tests;

@@ -13,11 +13,14 @@ mod alibaba_token_plan;
 mod alibaba_token_plan_cn;
 mod anthropic;
 mod arcee;
+mod azure_foundry;
+mod bedrock;
 mod commandcode;
 mod commandcode_anthropic;
 mod deepinfra;
 mod deepseek;
 mod fireworks;
+mod gemini;
 mod gmi;
 mod huggingface;
 mod kilocode;
@@ -42,6 +45,7 @@ mod router;
 mod stepfun;
 mod tencent_tokenhub;
 mod upstage;
+mod vertex;
 mod xai;
 mod xiaomi;
 mod zai;
@@ -89,4 +93,8 @@ pub static ALL: &[&ProviderProfile] = &[
     &kimi_coding::PROFILE,
     &kimi_coding_cn::PROFILE,
     &tencent_tokenhub::PROFILE,
+    &gemini::PROFILE,
+    &vertex::PROFILE,
+    &bedrock::PROFILE,
+    &azure_foundry::PROFILE,
 ];

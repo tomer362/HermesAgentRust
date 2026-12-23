@@ -1,0 +1,1943 @@
+//! The model-facing `text_to_speech` and `transcribe_audio` tools.
+//!
+//! Ports the bounded OpenAI-compatible speech paths of `tools/tts_tool.py` and
+//! `speech/synthesis/*`, plus the cloud transcription pipeline of
+//! `speech/transcription/transcriber.py` and `speech/transcription/cloud.py` at
+//! `403e21026342e4fb5856fee10926213e10b9e678`. Provider endpoints, models, voices and
+//! credentials come from `tts.*` / `stt.*` config and the legacy environment variables, so
+//! loopback fake servers are first-class in tests. Output paths enforce the shared credential,
+//! traversal and `MEDIA:` directive policy; audio files are written atomically.
+
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use hermes_config::media::{SttConfig, TtsConfig};
+use regex::Regex;
+use serde_json::{Map, Value, json};
+
+use crate::media::{self, pretty, tool_error};
+
+pub const TTS_TOOL: &str = "text_to_speech";
+pub const TRANSCRIBE_TOOL: &str = "transcribe_audio";
+pub const DEFAULT_TTS_PROVIDER: &str = "edge";
+const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+const DEFAULT_ELEVENLABS_BASE_URL: &str = "https://api.elevenlabs.io";
+const DEFAULT_XAI_BASE_URL: &str = "https://api.x.ai/v1";
+const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
+const DEFAULT_MINIMAX_GLOBAL_URL: &str = "https://api.minimax.io/v1/t2a_v2";
+const DEFAULT_MINIMAX_CN_URL: &str = "https://api.minimaxi.com/v1/t2a_v2";
+const DEFAULT_GROQ_BASE_URL: &str = "https://api.groq.com/openai/v1";
+const DEFAULT_XAI_STT_BASE_URL: &str = "https://api.x.ai/v1";
+const DEFAULT_ELEVENLABS_STT_BASE_URL: &str = "https://api.elevenlabs.io/v1";
+const DEFAULT_MISTRAL_BASE_URL: &str = "https://api.mistral.ai/v1";
+const TTS_BODY_LIMIT: usize = 16 * 1024 * 1024;
+const MAX_AUDIO_UPLOAD: u64 = 25 * 1024 * 1024;
+
+const SUPPORTED_AUDIO_FORMATS: [&str; 13] = [
+    ".aac", ".caf", ".flac", ".m4a", ".mp3", ".mp4", ".mpeg", ".mpga", ".oga", ".ogg", ".opus",
+    ".wav", ".webm",
+];
+const SUPPORTED_AUDIO_DISPLAY: &str =
+    ".aac, .caf, .flac, .m4a, .mp3, .mp4, .mpeg, .mpga, .oga, .ogg, .opus, .wav, .webm";
+
+static CODE_FENCE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)```.*?```").expect("code fence regex"));
+static THINK_BLOCK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<think>.*?</think>").expect("think regex"));
+static MD_LINK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[([^\]]+)\]\([^)]+\)").expect("markdown link regex"));
+static MD_MARKS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[*_`#>]+").expect("markdown marks regex"));
+static VOICE_ID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9]{8,64}$").expect("voice id regex"));
+static ASR_TEXT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?is)\s*language\s+[\w.-]+(?:\s*<audio_language>[^<]*</audio_language>)?\s*<asr_text>\s*(.*)",
+    )
+    .expect("asr text regex")
+});
+
+fn is_loopback(url: &str) -> bool {
+    reqwest::Url::parse(url).ok().is_some_and(|parsed| {
+        parsed.host_str().is_some_and(|host| {
+            matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]") || host.starts_with("127.")
+        })
+    })
+}
+
+fn error_json(message: &str) -> String {
+    tool_error(message, Some(false))
+}
+
+fn request_error(error: reqwest::Error) -> String {
+    if error.is_timeout() {
+        "request timed out".to_owned()
+    } else {
+        format!("{}", error.without_url())
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| format!("{}", error))?;
+    }
+    let temporary = path.with_file_name(format!(
+        ".{}.{}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("audio"),
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::write(&temporary, bytes).map_err(|error| format!("{}", error))?;
+    std::fs::rename(&temporary, path).map_err(|error| {
+        let _ = std::fs::remove_file(&temporary);
+        format!("{}", error)
+    })
+}
+
+fn clean_spoken_text(text: &str) -> String {
+    let stripped = THINK_BLOCK.replace_all(text, " ");
+    let stripped = CODE_FENCE.replace_all(&stripped, " ");
+    let links = MD_LINK.replace_all(&stripped, "$1");
+    let plain = MD_MARKS.replace_all(&links, " ");
+    let words: Vec<&str> = plain.split_whitespace().collect();
+    words.join(" ")
+}
+
+/// Split normalized text into ordered chunks under `max_chars` without dropping content.
+pub fn split_text_for_tts(text: &str, max_chars: usize) -> Vec<String> {
+    let cap = if max_chars == 0 { 4000 } else { max_chars };
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    if normalized.chars().count() <= cap {
+        return vec![normalized];
+    }
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    for word in normalized.split_whitespace() {
+        let word_chars = word.chars().count();
+        if word_chars > cap {
+            if !current.is_empty() {
+                chunks.push(std::mem::take(&mut current));
+            }
+            let chars: Vec<char> = word.chars().collect();
+            for slice in chars.chunks(cap) {
+                chunks.push(slice.iter().collect());
+            }
+            continue;
+        }
+        let candidate_len = current.chars().count() + usize::from(!current.is_empty()) + word_chars;
+        if !current.is_empty() && candidate_len > cap {
+            chunks.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+pub struct TextToSpeech {
+    profile: PathBuf,
+}
+
+impl TextToSpeech {
+    pub fn new(profile: &Path) -> Self {
+        Self {
+            profile: profile.to_owned(),
+        }
+    }
+
+    pub fn available(profile: &Path) -> bool {
+        let config = media::media_config(profile).tts;
+        let provider = tts_provider(&config).to_ascii_lowercase();
+        if provider != "edge" && !provider.is_empty() {
+            return true;
+        }
+        media::profile_env(profile, "OPENAI_API_KEY").is_some()
+            || media::profile_env(profile, "ELEVENLABS_API_KEY").is_some()
+            || media::profile_env(profile, "XAI_API_KEY").is_some()
+            || media::profile_env(profile, "GEMINI_API_KEY").is_some()
+            || media::profile_env(profile, "GOOGLE_API_KEY").is_some()
+    }
+
+    pub fn definition(&self) -> Value {
+        let config = media::media_config(&self.profile).tts;
+        let provider = tts_provider(&config);
+        let elevenlabs = provider == "elevenlabs";
+        let mut properties = Map::new();
+        properties.insert(
+            "text".to_owned(),
+            json!({
+                "type": "string",
+                "description": "The text to convert to speech. Provider-specific per-request character caps apply automatically (OpenAI 4096, xAI 15000, MiniMax 10000, ElevenLabs 5k-40k depending on model); longer input is split into ordered chunks without silent truncation."
+            }),
+        );
+        properties.insert(
+            "output_path".to_owned(),
+            json!({
+                "type": "string",
+                "description": format!(
+                    "Optional custom file path to save the audio. Defaults to {}/cache/audio/<timestamp>.mp3",
+                    self.profile.display()
+                )
+            }),
+        );
+        properties.insert(
+            "speed".to_owned(),
+            json!({
+                "type": "number",
+                "description": "Playback speed multiplier. 1.0 = normal, 0.5 = very slow (language learning), 2.0 = fast. Overrides the speed configured in config.yaml.",
+                "minimum": 0.25,
+                "maximum": 4.0
+            }),
+        );
+        properties.insert(
+            "instructions".to_owned(),
+            json!({
+                "type": "string",
+                "description": "Optional voice-design guidance: tone, emotion, pacing, accent, whispering, impressions (e.g. 'Speak in a cheerful, excited whisper'). Forwarded to the OpenAI backend (gpt-4o-mini-tts and OpenAI-compatible voice-design servers). Silently ignored by backends that don't support it."
+            }),
+        );
+        let mut description = "Convert text to speech audio. Returns a MEDIA: path that the platform delivers as native audio. Compatible providers render as a voice bubble on Telegram; otherwise audio is sent as a regular attachment. In CLI mode, saves to ~/voice-memos/. ".to_owned();
+        if elevenlabs {
+            properties.insert(
+                "voice_id".to_owned(),
+                json!({
+                    "type": "string",
+                    "description": "ElevenLabs voice for this audio (a voice_id from find_voices). Omit to use the user's configured voice."
+                }),
+            );
+            properties.insert(
+                "find_voices".to_owned(),
+                json!({
+                    "type": "object",
+                    "description": "Search voices instead of speaking (text is then not needed). Returns a page of voices with voice_id, labels, description and preview_url; pass next_page back as page. source 'library' (default) = the public Voice Library, most-used first, usable directly by voice_id; 'account' = the user's own voices. The library search matches words in names and descriptions literally: when a role word finds nothing, describe the sound instead with gender/age and use_case 'characters_animation'. You can't hear voices: choose from labels and description, and give the user preview_url links when the pick matters.",
+                    "properties": {
+                        "query": {"type": "string", "description": "Free-text search, e.g. 'orc' or 'gravelly old'."},
+                        "source": {"type": "string", "enum": ["library", "account"]},
+                        "gender": {"type": "string"},
+                        "age": {"type": "string"},
+                        "accent": {"type": "string"},
+                        "language": {"type": "string"},
+                        "use_case": {"type": "string"},
+                        "sort": {"type": "string", "enum": ["usage_character_count_1y", "trending", "cloned_by_count", "created_date"]},
+                        "page": {"type": "string"},
+                        "page_size": {"type": "integer"}
+                    }
+                }),
+            );
+            description.push_str("The provider is user-configured (ElevenLabs); pick a voice per call with voice_id, found with find_voices (one character per voice, e.g. for game NPCs).");
+        } else {
+            description.push_str("Voice and provider are user-configured (built-in providers like edge/openai or custom command providers under tts.providers.<name>), not model-selected.");
+        }
+        json!({
+            "name": TTS_TOOL,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": Value::Object(properties),
+                "required": if elevenlabs { json!([]) } else { json!(["text"]) }
+            }
+        })
+    }
+
+    pub async fn invoke(&self, arguments: &Value) -> String {
+        if let Some(find) = arguments.get("find_voices")
+            && !find.is_null()
+        {
+            return self.find_voices(find).await;
+        }
+        let text_input = arguments.get("text").and_then(Value::as_str).unwrap_or("");
+        if text_input.trim().is_empty() {
+            return error_json("Text is required");
+        }
+        let text = clean_spoken_text(text_input);
+        if text.is_empty() {
+            return error_json("Text is empty after TTS cleanup");
+        }
+        let config = media::media_config(&self.profile).tts;
+        let mut provider = tts_provider(&config);
+        let output_path = arguments
+            .get("output_path")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned);
+        if let Some(path) = &output_path
+            && let Err(error) = media::validate_audio_output_path(&self.profile, path)
+        {
+            return error_json(&format!("TTS configuration error ({provider}): {error}"));
+        }
+        // Per-call ElevenLabs voice override (ignored on other providers).
+        let mut elevenlabs_voice = config.elevenlabs.voice_id.clone();
+        if let Some(voice_id) = arguments
+            .get("voice_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            && provider == "elevenlabs"
+        {
+            if !VOICE_ID.is_match(voice_id) {
+                return error_json(&format!(
+                    "Invalid ElevenLabs voice_id {voice_id:?}: use a voice_id returned by find_voices."
+                ));
+            }
+            elevenlabs_voice = voice_id.to_owned();
+        }
+        let speed = arguments
+            .get("speed")
+            .and_then(Value::as_f64)
+            .map(|value| value.clamp(0.25, 4.0))
+            .unwrap_or(config.speed.clamp(0.25, 4.0));
+        let instructions = arguments
+            .get("instructions")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        if provider == "nous" {
+            provider = "openai".to_owned();
+        }
+        if provider == "edge" || provider.is_empty() {
+            return error_json(
+                "No TTS provider available. Enable Edge TTS with: pip install edge-tts or run 'hermes setup tts' and choose a local provider; or configure tts.provider: openai/elevenlabs/xai/gemini/minimax.",
+            );
+        }
+        let base_path = match resolve_output_path(&self.profile, output_path.as_deref(), &provider)
+        {
+            Ok(path) => path,
+            Err(error) => return error_json(&error),
+        };
+        let max_len = config.max_text_length(&provider);
+        let chunks = split_text_for_tts(&text, max_len);
+        if chunks.is_empty() {
+            return error_json("Text is required");
+        }
+        let extension = base_path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("mp3")
+            .to_owned();
+        let mut generated = Vec::new();
+        let mut paths = Vec::new();
+        for (index, chunk) in chunks.iter().enumerate() {
+            let target = if chunks.len() > 1 {
+                base_path.with_file_name(format!(
+                    "{}.chunk{:03}.{}",
+                    base_path
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .unwrap_or("tts"),
+                    index + 1,
+                    extension
+                ))
+            } else {
+                base_path.clone()
+            };
+            let result = self
+                .synthesize(
+                    provider.as_str(),
+                    chunk,
+                    &target,
+                    &config,
+                    speed,
+                    instructions.as_deref(),
+                    &elevenlabs_voice,
+                )
+                .await;
+            match result {
+                Ok(()) => {
+                    paths.push(target.display().to_string());
+                    generated.push(target);
+                }
+                Err(error) => {
+                    for path in &generated {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    return error_json(&format!(
+                        "TTS chunk {} failed ({provider}): {error}",
+                        index + 1
+                    ));
+                }
+            }
+        }
+        let media_tag = paths
+            .iter()
+            .map(|path| format!("MEDIA:{path}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut payload = json!({
+            "success": true,
+            "file_path": paths.first().cloned().unwrap_or_default(),
+            "file_paths": paths,
+            "media_tag": media_tag,
+            "provider": provider,
+            "voice_compatible": false,
+            "chunk_count": chunks.len(),
+            "delivery_file_count": paths.len(),
+            "combined_chunks": false,
+            "delivery_profile": {
+                "platform": "default",
+                "max_file_bytes": 10 * 1024 * 1024,
+                "target_file_bytes": 8_912_896
+            }
+        });
+        media::redact_value(&mut payload);
+        pretty(&payload)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn synthesize(
+        &self,
+        provider: &str,
+        text: &str,
+        target: &Path,
+        config: &TtsConfig,
+        speed: f64,
+        instructions: Option<&str>,
+        elevenlabs_voice: &str,
+    ) -> Result<(), String> {
+        let extension = target
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("mp3")
+            .to_ascii_lowercase();
+        let bytes = match provider {
+            "openai" => {
+                self.openai_speech(text, &extension, config, speed, instructions)
+                    .await?
+            }
+            "elevenlabs" => {
+                self.elevenlabs_speech(text, &extension, config, elevenlabs_voice)
+                    .await?
+            }
+            "xai" => self.xai_speech(text, &extension, config, speed).await?,
+            "gemini" => self.gemini_speech(text, config).await?,
+            "minimax" => self.minimax_speech(text, config).await?,
+            "mistral" => {
+                return Err(
+                    "Mistral Voxtral TTS is not ported in this build; configure tts.provider: openai/xai/elevenlabs/gemini/minimax or use the command provider gap note."
+                        .to_owned(),
+                );
+            }
+            other => {
+                return Err(format!(
+                    "TTS provider '{other}' is not available in this port. Configure a built-in provider (openai, elevenlabs, xai, gemini, minimax) via `hermes tools` → TTS."
+                ));
+            }
+        };
+        if bytes.is_empty() {
+            return Err(format!(
+                "TTS generation produced no output (provider: {provider})"
+            ));
+        }
+        write_atomic(target, &bytes)
+    }
+
+    async fn openai_speech(
+        &self,
+        text: &str,
+        extension: &str,
+        config: &TtsConfig,
+        speed: f64,
+        instructions: Option<&str>,
+    ) -> Result<Vec<u8>, String> {
+        let base_url = media::endpoint_override(
+            &self.profile,
+            &config.openai.base_url,
+            &["TTS_OPENAI_BASE_URL", "OPENAI_BASE_URL"],
+            DEFAULT_OPENAI_BASE_URL,
+        );
+        let api_key = media::resolve_secret(
+            &self.profile,
+            &config.openai.api_key,
+            &config.openai.key_env,
+            &["VOICE_TOOLS_OPENAI_KEY", "OPENAI_API_KEY"],
+        )
+        .or_else(|| is_loopback(&base_url).then(|| "not-needed".to_owned()))
+        .ok_or_else(|| {
+            "Neither tts.openai.api_key in config nor VOICE_TOOLS_OPENAI_KEY/OPENAI_API_KEY is set"
+                .to_owned()
+        })?;
+        let response_format = match extension {
+            "ogg" => "opus",
+            "wav" => "wav",
+            "flac" => "flac",
+            _ => "mp3",
+        };
+        let build_body = |format: &str| {
+            let mut body = Map::new();
+            body.insert("model".to_owned(), json!(config.openai.model));
+            body.insert("voice".to_owned(), json!(config.openai.voice));
+            body.insert("input".to_owned(), json!(text));
+            body.insert("response_format".to_owned(), json!(format));
+            if (speed - 1.0).abs() > f64::EPSILON {
+                body.insert("speed".to_owned(), json!(speed));
+            }
+            if let Some(instructions) = instructions {
+                body.insert("instructions".to_owned(), json!(instructions));
+            }
+            Value::Object(body)
+        };
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .map_err(|error| error.to_string())?;
+        let mut current_format = response_format;
+        for attempt in 0..2 {
+            let response = client
+                .post(format!("{base_url}/audio/speech"))
+                .bearer_auth(&api_key)
+                .header("x-idempotency-key", uuid::Uuid::new_v4().to_string())
+                .json(&build_body(current_format))
+                .send()
+                .await
+                .map_err(request_error)?;
+            let status = response.status();
+            let bytes = media::read_body_bounded(response, TTS_BODY_LIMIT).await?;
+            if status.is_success() {
+                return Ok(bytes);
+            }
+            let detail = media::error_detail(&bytes);
+            // Several OpenAI-compatible servers reject opus; retry once as mp3.
+            if attempt == 0
+                && current_format == "opus"
+                && matches!(status.as_u16(), 400 | 422)
+                && detail.to_ascii_lowercase().contains("response_format")
+            {
+                current_format = "mp3";
+                continue;
+            }
+            return Err(format!(
+                "OpenAI TTS failed (HTTP {}): {detail}",
+                status.as_u16()
+            ));
+        }
+        Err("OpenAI TTS failed after response_format fallback".to_owned())
+    }
+
+    async fn elevenlabs_speech(
+        &self,
+        text: &str,
+        extension: &str,
+        config: &TtsConfig,
+        voice: &str,
+    ) -> Result<Vec<u8>, String> {
+        let base_url = media::endpoint_override(
+            &self.profile,
+            &config.elevenlabs.base_url,
+            &["ELEVENLABS_BASE_URL"],
+            DEFAULT_ELEVENLABS_BASE_URL,
+        );
+        let api_key = media::resolve_secret(&self.profile, "", "", &["ELEVENLABS_API_KEY"])
+            .or_else(|| is_loopback(&base_url).then(|| "not-needed".to_owned()))
+            .ok_or_else(|| {
+                "ELEVENLABS_API_KEY not set. Get one at https://elevenlabs.io/".to_owned()
+            })?;
+        let output_format = if extension == "ogg" {
+            "opus_48000_64"
+        } else {
+            "mp3_44100_128"
+        };
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .map_err(|error| error.to_string())?;
+        let response = client
+            .post(format!("{base_url}/v1/text-to-speech/{voice}"))
+            .query(&[("output_format", output_format)])
+            .header("xi-api-key", api_key)
+            .json(&json!({"text": text, "model_id": config.elevenlabs.model_id}))
+            .send()
+            .await
+            .map_err(request_error)?;
+        let status = response.status();
+        let bytes = media::read_body_bounded(response, TTS_BODY_LIMIT).await?;
+        if !status.is_success() {
+            return Err(format!(
+                "ElevenLabs TTS failed (HTTP {}): {}",
+                status.as_u16(),
+                media::error_detail(&bytes)
+            ));
+        }
+        Ok(bytes)
+    }
+
+    async fn xai_speech(
+        &self,
+        text: &str,
+        extension: &str,
+        config: &TtsConfig,
+        speed: f64,
+    ) -> Result<Vec<u8>, String> {
+        let base_url = media::endpoint_override(
+            &self.profile,
+            &config.xai.base_url,
+            &["XAI_BASE_URL"],
+            DEFAULT_XAI_BASE_URL,
+        );
+        let api_key = media::resolve_secret(&self.profile, "", "", &["XAI_API_KEY"])
+            .or_else(|| is_loopback(&base_url).then(|| "not-needed".to_owned()))
+            .ok_or_else(|| {
+                "No xAI credentials found. Configure xAI OAuth in `hermes model` or set XAI_API_KEY."
+                    .to_owned()
+            })?;
+        let codec = if extension == "wav" { "wav" } else { "mp3" };
+        let mut payload = json!({
+            "text": text,
+            "voice_id": config.xai.voice_id,
+            "language": config.xai.language
+        });
+        if codec != "mp3" {
+            payload["output_format"] = json!({"codec": codec, "sample_rate": 24000});
+        }
+        let xai_speed = speed.clamp(0.7, 1.5);
+        if (xai_speed - 1.0).abs() > f64::EPSILON {
+            payload["speed"] = json!(xai_speed);
+        }
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .map_err(|error| error.to_string())?;
+        let response = client
+            .post(format!("{base_url}/tts"))
+            .bearer_auth(api_key)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(request_error)?;
+        let status = response.status();
+        let bytes = media::read_body_bounded(response, TTS_BODY_LIMIT).await?;
+        if !status.is_success() {
+            return Err(format!(
+                "xAI TTS failed (HTTP {}): {}",
+                status.as_u16(),
+                media::error_detail(&bytes)
+            ));
+        }
+        Ok(bytes)
+    }
+
+    async fn gemini_speech(&self, text: &str, config: &TtsConfig) -> Result<Vec<u8>, String> {
+        let base_url = media::endpoint_override(
+            &self.profile,
+            &config.gemini.base_url,
+            &["GEMINI_BASE_URL"],
+            DEFAULT_GEMINI_BASE_URL,
+        );
+        let api_key =
+            media::resolve_secret(&self.profile, "", "", &["GEMINI_API_KEY", "GOOGLE_API_KEY"])
+                .or_else(|| is_loopback(&base_url).then(|| "not-needed".to_owned()))
+                .ok_or_else(|| {
+                    "GEMINI_API_KEY not set. Get one at https://aistudio.google.com/app/apikey"
+                        .to_owned()
+                })?;
+        let model = if config.gemini.model.trim().is_empty() {
+            "gemini-2.5-flash-preview-tts"
+        } else {
+            config.gemini.model.trim()
+        };
+        let payload = json!({
+            "contents": [{"parts": [{"text": text}]}],
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {
+                    "voiceConfig": {
+                        "prebuiltVoiceConfig": {"voiceName": config.gemini.voice_id}
+                    }
+                }
+            }
+        });
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .map_err(|error| error.to_string())?;
+        let response = client
+            .post(format!("{base_url}/models/{model}:generateContent"))
+            .header("x-goog-api-key", api_key)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(request_error)?;
+        let status = response.status();
+        let bytes = media::read_body_bounded(response, TTS_BODY_LIMIT).await?;
+        if !status.is_success() {
+            return Err(format!(
+                "Gemini TTS API error (HTTP {}): {}",
+                status.as_u16(),
+                media::error_detail(&bytes)
+            ));
+        }
+        let parsed: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| "Gemini TTS response was not valid JSON".to_owned())?;
+        let audio_b64 = parsed
+            .pointer("/candidates/0/content/parts")
+            .and_then(Value::as_array)
+            .and_then(|parts| {
+                parts.iter().find_map(|part| {
+                    part.pointer("/inlineData/data")
+                        .or_else(|| part.pointer("/inline_data/data"))
+                        .and_then(Value::as_str)
+                })
+            })
+            .filter(|data| !data.is_empty())
+            .ok_or_else(|| "Gemini TTS returned empty audio data".to_owned())?;
+        let pcm = BASE64
+            .decode(audio_b64)
+            .map_err(|error| format!("Gemini TTS audio base64 failed: {error}"))?;
+        Ok(wrap_pcm_as_wav(&pcm, 24000, 1, 2))
+    }
+
+    async fn minimax_speech(&self, text: &str, config: &TtsConfig) -> Result<Vec<u8>, String> {
+        let endpoint = if !config.minimax.base_url.trim().is_empty() {
+            config
+                .minimax
+                .base_url
+                .trim()
+                .trim_end_matches('/')
+                .to_owned()
+        } else if media::profile_env(&self.profile, "MINIMAX_CN_API_KEY").is_some()
+            && media::profile_env(&self.profile, "MINIMAX_API_KEY").is_none()
+        {
+            DEFAULT_MINIMAX_CN_URL.to_owned()
+        } else {
+            DEFAULT_MINIMAX_GLOBAL_URL.to_owned()
+        };
+        let api_key = media::resolve_secret(
+            &self.profile,
+            "",
+            "",
+            &["MINIMAX_API_KEY", "MINIMAX_CN_API_KEY"],
+        )
+        .or_else(|| is_loopback(&endpoint).then(|| "not-needed".to_owned()))
+        .ok_or_else(|| "MINIMAX_API_KEY not set for MiniMax TTS region 'global'".to_owned())?;
+        let payload = json!({
+            "model": config.minimax.model,
+            "text": text,
+            "voice_setting": {
+                "voice_id": config.minimax.voice_id,
+                "speed": 1.0,
+                "vol": 1.0,
+                "pitch": 0,
+                "emotion": "neutral"
+            },
+            "audio_setting": {
+                "sample_rate": 32000,
+                "bitrate": 128000,
+                "format": "mp3",
+                "channel": 1
+            }
+        });
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .map_err(|error| error.to_string())?;
+        let response = client
+            .post(&endpoint)
+            .bearer_auth(api_key)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(request_error)?;
+        let status = response.status();
+        let bytes = media::read_body_bounded(response, TTS_BODY_LIMIT).await?;
+        if !status.is_success() {
+            return Err(format!(
+                "MiniMax TTS failed (HTTP {}): {}",
+                status.as_u16(),
+                media::error_detail(&bytes)
+            ));
+        }
+        let parsed: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| "MiniMax TTS response was not valid JSON".to_owned())?;
+        let status_code = parsed
+            .pointer("/base_resp/status_code")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        if status_code != 0 {
+            let message = parsed
+                .pointer("/base_resp/status_msg")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            return Err(format!(
+                "MiniMax TTS API error (code {status_code}): {message}"
+            ));
+        }
+        let hex_audio = parsed
+            .pointer("/data/audio")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "MiniMax TTS returned empty audio data".to_owned())?;
+        hex_decode(hex_audio)
+    }
+
+    async fn find_voices(&self, find: &Value) -> String {
+        let config = media::media_config(&self.profile).tts;
+        let provider = tts_provider(&config);
+        if provider != "elevenlabs" {
+            return error_json("find_voices needs tts.provider: elevenlabs");
+        }
+        let Some(find) = find.as_object() else {
+            return error_json("find_voices must be an object, e.g. {\"query\": \"orc\"}");
+        };
+        let base_url = media::endpoint_override(
+            &self.profile,
+            &config.elevenlabs.base_url,
+            &["ELEVENLABS_BASE_URL"],
+            DEFAULT_ELEVENLABS_BASE_URL,
+        );
+        let Some(api_key) = media::resolve_secret(&self.profile, "", "", &["ELEVENLABS_API_KEY"])
+            .or_else(|| is_loopback(&base_url).then(|| "not-needed".to_owned()))
+        else {
+            return error_json("ELEVENLABS_API_KEY not set. Get one at https://elevenlabs.io/");
+        };
+        let source = find
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("library")
+            .trim()
+            .to_ascii_lowercase();
+        if !matches!(source.as_str(), "library" | "account") {
+            return error_json("find_voices.source must be 'library' or 'account'");
+        }
+        let query = find
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let page = find
+            .get("page")
+            .and_then(|value| match value {
+                Value::String(text) => Some(text.trim().to_owned()),
+                Value::Number(number) => Some(number.to_string()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let page_size = find
+            .get("page_size")
+            .and_then(Value::as_i64)
+            .unwrap_or(20)
+            .clamp(1, 100);
+        let mut params: Vec<(String, String)> = Vec::new();
+        params.push(("page_size".to_owned(), page_size.to_string()));
+        for filter in ["gender", "age", "accent", "language"] {
+            if let Some(value) = find
+                .get(filter)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                params.push((filter.to_owned(), value.to_ascii_lowercase()));
+            }
+        }
+        if !query.is_empty() {
+            params.push(("search".to_owned(), query));
+        }
+        let (path, next_cursor_key) = if source == "account" {
+            params.push(("include_total_count".to_owned(), "false".to_owned()));
+            if !page.is_empty() {
+                params.push(("next_page_token".to_owned(), page.clone()));
+            }
+            ("/v2/voices", "next_page_token")
+        } else {
+            let page_number = if page.is_empty() {
+                0
+            } else {
+                match page.parse::<u64>() {
+                    Ok(number) => number,
+                    Err(_) => {
+                        return error_json(&format!(
+                            "Invalid library page {page:?}: pass next_page from the previous result."
+                        ));
+                    }
+                }
+            };
+            let sort = find
+                .get("sort")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("usage_character_count_1y");
+            if ![
+                "usage_character_count_1y",
+                "trending",
+                "cloned_by_count",
+                "created_date",
+            ]
+            .contains(&sort)
+            {
+                return error_json(
+                    "find_voices.sort must be one of usage_character_count_1y, trending, cloned_by_count, created_date",
+                );
+            }
+            params.push(("sort".to_owned(), sort.to_owned()));
+            params.push(("page".to_owned(), page_number.to_string()));
+            if let Some(use_case) = find
+                .get("use_case")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                params.push(("use_cases".to_owned(), use_case.to_owned()));
+            }
+            ("/v1/shared-voices", "has_more")
+        };
+        let client = match reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+        {
+            Ok(client) => client,
+            Err(error) => return error_json(&error.to_string()),
+        };
+        let response = match client
+            .get(format!("{base_url}{path}"))
+            .query(&params)
+            .header("xi-api-key", api_key)
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                return error_json(&format!(
+                    "ElevenLabs voice search failed: {}",
+                    request_error(error)
+                ));
+            }
+        };
+        let status = response.status();
+        let bytes = match media::read_body_bounded(response, media::MAX_RESPONSE_BYTES).await {
+            Ok(bytes) => bytes,
+            Err(error) => return error_json(&error),
+        };
+        if !status.is_success() {
+            return error_json(&format!(
+                "ElevenLabs voice search failed (HTTP {}): {}",
+                status.as_u16(),
+                media::error_detail(&bytes)
+            ));
+        }
+        let body: Value = match serde_json::from_slice(&bytes) {
+            Ok(body) => body,
+            Err(_) => return error_json("ElevenLabs voice search returned invalid JSON"),
+        };
+        let rows: Vec<Value> = body
+            .get("voices")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().map(voice_row).collect())
+            .unwrap_or_default();
+        let next_page = if next_cursor_key == "has_more" {
+            if body.get("has_more").and_then(Value::as_bool) == Some(true) {
+                let current = page.parse::<u64>().unwrap_or(0);
+                Some((current + 1).to_string())
+            } else {
+                None
+            }
+        } else {
+            body.get("next_page_token")
+                .and_then(Value::as_str)
+                .filter(|token| !token.is_empty())
+                .map(str::to_owned)
+        };
+        let mut envelope = json!({
+            "success": true,
+            "voices": rows,
+            "next_page": next_page,
+            "source": source,
+            "configured_voice_id": config.elevenlabs.voice_id
+        });
+        if let Some(total) = body.get("total_count").and_then(Value::as_i64) {
+            envelope["total"] = json!(total);
+        }
+        media::redact_value(&mut envelope);
+        pretty(&envelope)
+    }
+}
+
+fn voice_row(voice: &Value) -> Value {
+    let Some(object) = voice.as_object() else {
+        return json!({});
+    };
+    let labels = object.get("labels").and_then(Value::as_object);
+    let mut row = Map::new();
+    if let Some(id) = object.get("voice_id").cloned() {
+        row.insert("voice_id".to_owned(), id);
+    }
+    if let Some(name) = object.get("name").cloned() {
+        row.insert("name".to_owned(), name);
+    }
+    for key in [
+        "gender",
+        "age",
+        "accent",
+        "language",
+        "descriptive",
+        "use_case",
+    ] {
+        let value = object
+            .get(key)
+            .cloned()
+            .or_else(|| labels.and_then(|labels| labels.get(key)).cloned())
+            .or_else(|| labels.and_then(|labels| labels.get(&key.replace('_', " ")).cloned()));
+        if let Some(value) = value
+            && !value.is_null()
+        {
+            row.insert(key.to_owned(), value);
+        }
+    }
+    if let Some(category) = object.get("category").cloned() {
+        row.insert("category".to_owned(), category);
+    }
+    if let Some(description) = object.get("description").and_then(Value::as_str) {
+        let clipped: String = description
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(240)
+            .collect();
+        row.insert("description".to_owned(), json!(clipped));
+    }
+    if let Some(rate) = object.get("rate").and_then(Value::as_f64)
+        && (rate - 1.0).abs() > f64::EPSILON
+    {
+        row.insert("credit_rate".to_owned(), json!(rate));
+    }
+    if let Some(preview) = object.get("preview_url").cloned() {
+        row.insert("preview_url".to_owned(), preview);
+    }
+    Value::Object(row)
+}
+
+fn tts_provider(config: &TtsConfig) -> String {
+    let provider = config.provider.trim().to_ascii_lowercase();
+    if provider.is_empty() {
+        DEFAULT_TTS_PROVIDER.to_owned()
+    } else {
+        provider
+    }
+}
+
+fn resolve_output_path(
+    profile: &Path,
+    output_path: Option<&str>,
+    _provider: &str,
+) -> Result<PathBuf, String> {
+    if let Some(raw) = output_path {
+        return media::validate_audio_output_path(profile, raw);
+    }
+    let extension = "mp3";
+    let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S_%f");
+    Ok(media::default_audio_dir(profile).join(format!("tts_{timestamp}.{extension}")))
+}
+
+fn wrap_pcm_as_wav(pcm: &[u8], sample_rate: u32, channels: u16, sample_width: u16) -> Vec<u8> {
+    let block_align = channels * sample_width;
+    let byte_rate = sample_rate * u32::from(block_align);
+    let data_len = pcm.len() as u32;
+    let riff_size = 36 + data_len;
+    let mut out = Vec::with_capacity(44 + pcm.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&(sample_width * 8).to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(pcm);
+    out
+}
+
+fn hex_decode(input: &str) -> Result<Vec<u8>, String> {
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    if !clean.len().is_multiple_of(2) {
+        return Err("MiniMax TTS returned invalid hex audio data".to_owned());
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for pair in clean.as_chunks::<2>().0 {
+        let high = (pair[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| "MiniMax TTS returned invalid hex audio data".to_owned())?;
+        let low = (pair[1] as char)
+            .to_digit(16)
+            .ok_or_else(|| "MiniMax TTS returned invalid hex audio data".to_owned())?;
+        out.push(((high << 4) | low) as u8);
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// transcribe_audio
+// ---------------------------------------------------------------------------
+
+pub struct TranscribeAudio {
+    profile: PathBuf,
+}
+
+impl TranscribeAudio {
+    pub fn new(profile: &Path) -> Self {
+        Self {
+            profile: profile.to_owned(),
+        }
+    }
+
+    pub fn available(profile: &Path) -> bool {
+        let config = media::media_config(profile).stt;
+        config.provider_configured
+            || !config.openai.base_url.is_empty()
+            || !config.openai.api_key.is_empty()
+            || !config.openai.key_env.is_empty()
+            || [
+                "OPENAI_API_KEY",
+                "VOICE_TOOLS_OPENAI_KEY",
+                "GROQ_API_KEY",
+                "MISTRAL_API_KEY",
+                "ELEVENLABS_API_KEY",
+                "XAI_API_KEY",
+                "DEEPINFRA_API_KEY",
+                "STT_OPENAI_BASE_URL",
+                "GROQ_BASE_URL",
+                "ELEVENLABS_STT_BASE_URL",
+                "XAI_STT_BASE_URL",
+            ]
+            .iter()
+            .any(|name| media::profile_env(profile, name).is_some())
+    }
+
+    pub fn definition() -> Value {
+        json!({
+            "name": TRANSCRIBE_TOOL,
+            "description": "Transcribe an audio file to text using the configured speech-to-text provider. Supports local audio paths and bounded media policy (credential-read guard, symbolic-link refusal, 25 MB upload cap, supported audio formats: mp3/mp4/m4a/wav/webm/ogg/opus/aac/flac/caf). Provider, model and language are user-configured (stt.* in config.yaml).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "file_path": {
+                        "type": "string",
+                        "description": "Path to the local audio file to transcribe."
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "Optional provider model override (defaults to stt.<provider>.model)."
+                    },
+                    "language": {
+                        "type": "string",
+                        "description": "Optional language hint (e.g. en, es). Defaults to stt.<provider>.language / stt.language."
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "Optional transcription prompt / vocabulary hint."
+                    }
+                },
+                "required": ["file_path"]
+            }
+        })
+    }
+
+    pub async fn invoke(&self, arguments: &Value) -> String {
+        let file_path = arguments
+            .get("file_path")
+            .or_else(|| arguments.get("path"))
+            .or_else(|| arguments.get("audio_path"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if file_path.is_empty() {
+            return transcribe_error("Audio file path is required");
+        }
+        let model_override = arguments
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let language_override = arguments
+            .get("language")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let prompt_override = arguments
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        match self
+            .transcribe(
+                &file_path,
+                model_override,
+                language_override,
+                prompt_override,
+            )
+            .await
+        {
+            Ok(mut result) => {
+                media::redact_value(&mut result);
+                pretty(&result)
+            }
+            Err(error) => transcribe_error(&error),
+        }
+    }
+
+    async fn transcribe(
+        &self,
+        raw_path: &str,
+        model_override: Option<String>,
+        language_override: Option<String>,
+        prompt_override: Option<String>,
+    ) -> Result<Value, String> {
+        // Credential guard runs before any validation/network so the error names the real reason.
+        let raw_candidate = raw_path.strip_prefix("file://").unwrap_or(raw_path);
+        let expanded = if let Some(rest) = raw_candidate.strip_prefix("~/") {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .map(|home| home.join(rest))
+                .unwrap_or_else(|| PathBuf::from(raw_candidate))
+        } else {
+            PathBuf::from(raw_candidate)
+        };
+        if let Some(block) = media::credential_read_block(raw_candidate, &expanded) {
+            return Err(block);
+        }
+        let metadata = std::fs::symlink_metadata(&expanded)
+            .map_err(|_| format!("Audio file not found: {raw_path}"))?;
+        if metadata.file_type().is_symlink() {
+            return Err(format!("Path is a symbolic link: {raw_path}"));
+        }
+        if !metadata.is_file() {
+            return Err(format!("Path is not a file: {raw_path}"));
+        }
+        let extension = expanded
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| format!(".{}", ext.to_ascii_lowercase()))
+            .unwrap_or_default();
+        if extension == ".silk" {
+            return Err(
+                "Unsupported format: .silk. Install the optional 'pilk' dependency to enable WeChat voice transcription."
+                    .to_owned(),
+            );
+        }
+        if !SUPPORTED_AUDIO_FORMATS.contains(&extension.as_str()) {
+            return Err(format!(
+                "Unsupported format: {extension}. Supported: {SUPPORTED_AUDIO_DISPLAY}"
+            ));
+        }
+        if metadata.len() > MAX_AUDIO_UPLOAD {
+            return Err(format!(
+                "File too large: {:.1}MB (max {}MB)",
+                metadata.len() as f64 / (1024.0 * 1024.0),
+                MAX_AUDIO_UPLOAD / (1024 * 1024)
+            ));
+        }
+        if metadata.len() == 0 {
+            return Err(format!("Audio file is empty: {raw_path}"));
+        }
+        let config = media::media_config(&self.profile).stt;
+        if !config.enabled {
+            return Err("STT is disabled in config.yaml (stt.enabled: false).".to_owned());
+        }
+        let provider = resolve_stt_provider(&config, &self.profile);
+        if provider == "none" {
+            return Err("No STT provider available. Install faster-whisper for free local transcription, configure HERMES_LOCAL_STT_COMMAND or install a local whisper CLI, set GROQ_API_KEY for free Groq Whisper, set MISTRAL_API_KEY for Mistral Voxtral Transcribe, configure xAI OAuth or set XAI_API_KEY for xAI Grok STT, set ELEVENLABS_API_KEY for ElevenLabs Scribe, or set VOICE_TOOLS_OPENAI_KEY or OPENAI_API_KEY for the OpenAI Whisper API.".to_owned());
+        }
+        if matches!(provider.as_str(), "local" | "local_command") {
+            return Err(format!(
+                "STT provider '{provider}' is not available in this port (local faster-whisper and local command backends are gaps). Configure stt.provider: openai/groq/mistral/xai/elevenlabs/deepinfra."
+            ));
+        }
+        let bytes = std::fs::read(&expanded).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                format!("Permission denied: {raw_path}")
+            } else {
+                format!("Failed to access file: {error}")
+            }
+        })?;
+        let filename = expanded
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("audio")
+            .to_owned();
+        let result = match provider.as_str() {
+            "openai" => {
+                self.openai_compatible(
+                    &config,
+                    "openai",
+                    &bytes,
+                    &filename,
+                    &extension,
+                    model_override,
+                    language_override,
+                    prompt_override,
+                )
+                .await?
+            }
+            "groq" => {
+                self.openai_compatible(
+                    &config,
+                    "groq",
+                    &bytes,
+                    &filename,
+                    &extension,
+                    model_override,
+                    language_override,
+                    prompt_override,
+                )
+                .await?
+            }
+            "deepinfra" => {
+                self.openai_compatible(
+                    &config,
+                    "deepinfra",
+                    &bytes,
+                    &filename,
+                    &extension,
+                    model_override,
+                    language_override,
+                    prompt_override,
+                )
+                .await?
+            }
+            "mistral" => {
+                self.mistral(
+                    &config,
+                    &bytes,
+                    &filename,
+                    model_override,
+                    language_override,
+                    prompt_override,
+                )
+                .await?
+            }
+            "xai" => {
+                self.xai(
+                    &config,
+                    &bytes,
+                    &filename,
+                    model_override,
+                    language_override,
+                )
+                .await?
+            }
+            "elevenlabs" => {
+                self.elevenlabs(
+                    &config,
+                    &bytes,
+                    &filename,
+                    model_override,
+                    language_override,
+                )
+                .await?
+            }
+            other => {
+                return Err(format!(
+                    "STT provider '{other}' is not registered. Run `hermes tools` → Speech-to-Text to configure one, or install a provider plugin."
+                ));
+            }
+        };
+        Ok(json!({
+            "success": true,
+            "transcript": result,
+            "provider": provider
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn openai_compatible(
+        &self,
+        config: &SttConfig,
+        provider: &str,
+        bytes: &[u8],
+        filename: &str,
+        extension: &str,
+        model_override: Option<String>,
+        language_override: Option<String>,
+        prompt_override: Option<String>,
+    ) -> Result<String, String> {
+        let openai_section = hermes_config::media::SttProviderConfig {
+            model: config.openai.model.clone(),
+            language: config.openai.language.clone(),
+            base_url: config.openai.base_url.clone(),
+            max_text_length: None,
+        };
+        let (section, default_base, default_model, env_key_names, base_envs) = match provider {
+            "groq" => (
+                &config.groq,
+                DEFAULT_GROQ_BASE_URL,
+                "whisper-large-v3-turbo",
+                vec!["GROQ_API_KEY"],
+                vec!["GROQ_BASE_URL", "STT_GROQ_BASE_URL"],
+            ),
+            "deepinfra" => (
+                &config.deepinfra,
+                "https://api.deepinfra.com/v1/openai",
+                "",
+                vec!["DEEPINFRA_API_KEY"],
+                vec!["DEEPINFRA_BASE_URL", "STT_DEEPINFRA_BASE_URL"],
+            ),
+            _ => (
+                &openai_section,
+                DEFAULT_OPENAI_BASE_URL,
+                "whisper-1",
+                vec!["VOICE_TOOLS_OPENAI_KEY", "OPENAI_API_KEY"],
+                vec!["STT_OPENAI_BASE_URL", "OPENAI_BASE_URL"],
+            ),
+        };
+        let base_url =
+            media::endpoint_override(&self.profile, &section.base_url, &base_envs, default_base);
+        let key = if provider == "openai" {
+            media::resolve_secret(
+                &self.profile,
+                &config.openai.api_key,
+                &config.openai.key_env,
+                &["VOICE_TOOLS_OPENAI_KEY", "OPENAI_API_KEY"],
+            )
+        } else {
+            media::resolve_secret(&self.profile, "", "", &env_key_names)
+        }
+        .or_else(|| is_loopback(&base_url).then(|| "not-needed".to_owned()));
+        let Some(api_key) = key else {
+            return Err(match provider {
+                "openai" => "Neither stt.openai.api_key in config nor VOICE_TOOLS_OPENAI_KEY/OPENAI_API_KEY is set".to_owned(),
+                "groq" => "GROQ_API_KEY not set".to_owned(),
+                "deepinfra" => "DEEPINFRA_API_KEY not set".to_owned(),
+                _ => "STT API key not set".to_owned(),
+            });
+        };
+        let mut model = model_override.unwrap_or_else(|| {
+            if section.model.trim().is_empty() {
+                default_model.to_owned()
+            } else {
+                section.model.trim().to_owned()
+            }
+        });
+        if provider == "groq"
+            && [
+                "whisper-1",
+                "gpt-4o-mini-transcribe",
+                "gpt-4o-transcribe",
+                "gpt-transcribe",
+                "distil-whisper-large-v3-en",
+            ]
+            .contains(&model.as_str())
+        {
+            model = "whisper-large-v3-turbo".to_owned();
+        }
+        if provider == "openai"
+            && [
+                "whisper-large-v3-turbo",
+                "whisper-large-v3",
+                "distil-whisper-large-v3-en",
+            ]
+            .contains(&model.as_str())
+        {
+            model = "whisper-1".to_owned();
+        }
+        let language = language_override.or_else(|| config.language(provider, None));
+        let prompt = prompt_override.or_else(|| {
+            let prompt = config.prompt.trim();
+            (!prompt.is_empty()).then(|| prompt.to_owned())
+        });
+        let response_format = if provider == "groq" || model == "whisper-1" {
+            "text"
+        } else {
+            "json"
+        };
+        let timeout = Duration::from_secs(config.openai.timeout_secs.max(1));
+        let client = reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .map_err(|error| error.to_string())?;
+        let url = format!("{base_url}/audio/transcriptions");
+        let attempts = config.openai.max_retries.saturating_add(1).max(1);
+        let mut last_error = None;
+        for _ in 0..attempts {
+            let mut form = reqwest::multipart::Form::new()
+                .text("model", model.clone())
+                .text("response_format", response_format);
+            if let Some(language) = &language {
+                if model == "gpt-transcribe" {
+                    form = form.text("languages", json!([language]).to_string());
+                } else {
+                    form = form.text("language", language.clone());
+                }
+            }
+            if let Some(prompt) = &prompt {
+                form = form.text("prompt", prompt.clone());
+            }
+            let mime = match extension {
+                ".wav" => "audio/wav",
+                ".mp3" => "audio/mpeg",
+                ".m4a" | ".mp4" => "audio/mp4",
+                ".ogg" | ".oga" | ".opus" => "audio/ogg",
+                ".webm" => "audio/webm",
+                ".flac" => "audio/flac",
+                _ => "application/octet-stream",
+            };
+            let part = reqwest::multipart::Part::bytes(bytes.to_vec())
+                .file_name(filename.to_owned())
+                .mime_str(mime)
+                .map_err(|error| error.to_string())?;
+            form = form.part("file", part);
+            match client
+                .post(&url)
+                .bearer_auth(&api_key)
+                .multipart(form)
+                .send()
+                .await
+            {
+                Ok(response) => {
+                    let status = response.status();
+                    let body =
+                        media::read_body_bounded(response, media::MAX_RESPONSE_BYTES).await?;
+                    if !status.is_success() {
+                        let detail = media::error_detail(&body);
+                        if matches!(status.as_u16(), 401 | 403) {
+                            return Err(format!("API error: HTTP {}: {detail}", status.as_u16()));
+                        }
+                        return Err(format!("API error: HTTP {}: {detail}", status.as_u16()));
+                    }
+                    return extract_transcript_bytes(&body, response_format);
+                }
+                Err(error) => {
+                    let message = if error.is_timeout() {
+                        "Request timeout: request timed out".to_owned()
+                    } else {
+                        format!("Connection error: {}", request_error(error))
+                    };
+                    last_error = Some(message);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| "Transcription failed".to_owned()))
+    }
+
+    async fn mistral(
+        &self,
+        config: &SttConfig,
+        bytes: &[u8],
+        filename: &str,
+        model_override: Option<String>,
+        language_override: Option<String>,
+        prompt_override: Option<String>,
+    ) -> Result<String, String> {
+        let base_url = media::endpoint_override(
+            &self.profile,
+            &config.mistral.base_url,
+            &["MISTRAL_BASE_URL", "MISTRAL_API_BASE_URL"],
+            DEFAULT_MISTRAL_BASE_URL,
+        );
+        let api_key = media::resolve_secret(&self.profile, "", "", &["MISTRAL_API_KEY"])
+            .or_else(|| is_loopback(&base_url).then(|| "not-needed".to_owned()))
+            .ok_or_else(|| "MISTRAL_API_KEY not set".to_owned())?;
+        let model = model_override.unwrap_or_else(|| {
+            if config.mistral.model.trim().is_empty() {
+                "voxtral-mini-latest".to_owned()
+            } else {
+                config.mistral.model.trim().to_owned()
+            }
+        });
+        let language = language_override.or_else(|| config.language("mistral", None));
+        let prompt = prompt_override.or_else(|| {
+            let prompt = config.prompt.trim();
+            (!prompt.is_empty()).then(|| prompt.to_owned())
+        });
+        let mut form = reqwest::multipart::Form::new().text("model", model).part(
+            "file",
+            reqwest::multipart::Part::bytes(bytes.to_vec())
+                .file_name(filename.to_owned())
+                .mime_str("application/octet-stream")
+                .map_err(|error| error.to_string())?,
+        );
+        if let Some(language) = language {
+            form = form.text("language", language);
+        }
+        if let Some(prompt) = prompt {
+            form = form.text("prompt", prompt);
+        }
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .build()
+            .map_err(|error| error.to_string())?;
+        let response = client
+            .post(format!("{base_url}/audio/transcriptions"))
+            .bearer_auth(api_key)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|error| format!("Mistral transcription failed: {}", request_error(error)))?;
+        let status = response.status();
+        let body = media::read_body_bounded(response, media::MAX_RESPONSE_BYTES).await?;
+        if !status.is_success() {
+            return Err(format!(
+                "Mistral transcription failed: HTTP {}: {}",
+                status.as_u16(),
+                media::error_detail(&body)
+            ));
+        }
+        extract_transcript_bytes(&body, "json")
+    }
+
+    async fn xai(
+        &self,
+        config: &SttConfig,
+        bytes: &[u8],
+        filename: &str,
+        model_override: Option<String>,
+        language_override: Option<String>,
+    ) -> Result<String, String> {
+        let base_url = media::endpoint_override(
+            &self.profile,
+            &config.xai.base_url,
+            &["XAI_STT_BASE_URL", "XAI_BASE_URL"],
+            DEFAULT_XAI_STT_BASE_URL,
+        );
+        let api_key = media::resolve_secret(&self.profile, "", "", &["XAI_API_KEY"])
+            .or_else(|| is_loopback(&base_url).then(|| "not-needed".to_owned()))
+            .ok_or_else(|| {
+                "No xAI credentials found. Configure xAI OAuth in `hermes model` or set XAI_API_KEY"
+                    .to_owned()
+            })?;
+        let raw_model = model_override.or_else(|| {
+            (!config.xai.model.trim().is_empty()).then(|| config.xai.model.trim().to_owned())
+        });
+        let model = match raw_model.as_deref() {
+            None | Some("") | Some("grok-stt") => {
+                media::profile_env(&self.profile, "STT_XAI_MODEL")
+                    .unwrap_or_else(|| "grok-voice-transcribe-2.0".to_owned())
+            }
+            Some(value) => value.to_owned(),
+        };
+        let language = language_override.or_else(|| {
+            config.language(
+                "xai",
+                media::profile_env(&self.profile, "HERMES_LOCAL_STT_LANGUAGE").as_deref(),
+            )
+        });
+        let mut form = reqwest::multipart::Form::new().text("model", model).part(
+            "file",
+            reqwest::multipart::Part::bytes(bytes.to_vec())
+                .file_name(filename.to_owned())
+                .mime_str("application/octet-stream")
+                .map_err(|error| error.to_string())?,
+        );
+        if let Some(language) = &language {
+            form = form.text("language", language.clone());
+            form = form.text("format", "true");
+        }
+        form = form.text("diarize", "false");
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .build()
+            .map_err(|error| error.to_string())?;
+        let response = client
+            .post(format!("{base_url}/stt"))
+            .bearer_auth(api_key)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|error| format!("xAI STT failed: {}", request_error(error)))?;
+        let status = response.status();
+        let body = media::read_body_bounded(response, media::MAX_RESPONSE_BYTES).await?;
+        if !status.is_success() {
+            return Err(format!(
+                "xAI STT API error (HTTP {}): {}",
+                status.as_u16(),
+                media::error_detail(&body)
+            ));
+        }
+        extract_transcript_bytes(&body, "json")
+    }
+
+    async fn elevenlabs(
+        &self,
+        config: &SttConfig,
+        bytes: &[u8],
+        filename: &str,
+        model_override: Option<String>,
+        language_override: Option<String>,
+    ) -> Result<String, String> {
+        let base_url = media::endpoint_override(
+            &self.profile,
+            &config.elevenlabs.base_url,
+            &["ELEVENLABS_STT_BASE_URL", "ELEVENLABS_BASE_URL"],
+            DEFAULT_ELEVENLABS_STT_BASE_URL,
+        );
+        let api_key = media::resolve_secret(&self.profile, "", "", &["ELEVENLABS_API_KEY"])
+            .or_else(|| is_loopback(&base_url).then(|| "not-needed".to_owned()))
+            .ok_or_else(|| "ELEVENLABS_API_KEY not set".to_owned())?;
+        let model = model_override.unwrap_or_else(|| {
+            if config.elevenlabs.model.trim().is_empty() {
+                "scribe_v2".to_owned()
+            } else {
+                config.elevenlabs.model.trim().to_owned()
+            }
+        });
+        let language = language_override.or_else(|| config.language("elevenlabs", None));
+        let mut form = reqwest::multipart::Form::new()
+            .text("model_id", model)
+            .text("tag_audio_events", "false")
+            .text("diarize", "false")
+            .part(
+                "file",
+                reqwest::multipart::Part::bytes(bytes.to_vec())
+                    .file_name(filename.to_owned())
+                    .mime_str("application/octet-stream")
+                    .map_err(|error| error.to_string())?,
+            );
+        if let Some(language) = language {
+            form = form.text("language_code", language);
+        }
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .build()
+            .map_err(|error| error.to_string())?;
+        let response = client
+            .post(format!("{base_url}/speech-to-text"))
+            .header("xi-api-key", api_key)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|error| format!("ElevenLabs STT failed: {}", request_error(error)))?;
+        let status = response.status();
+        let body = media::read_body_bounded(response, media::MAX_RESPONSE_BYTES).await?;
+        if !status.is_success() {
+            return Err(format!(
+                "ElevenLabs STT API error (HTTP {}): {}",
+                status.as_u16(),
+                media::error_detail(&body)
+            ));
+        }
+        extract_transcript_bytes(&body, "json")
+    }
+}
+
+fn resolve_stt_provider(config: &SttConfig, profile: &Path) -> String {
+    let explicit = config.provider_configured;
+    let mut provider = config.provider.trim().to_ascii_lowercase();
+    if provider == "nous" {
+        provider = "openai".to_owned();
+    }
+    if explicit {
+        return match provider.as_str() {
+            "openai" => {
+                let config_ok = !config.openai.api_key.is_empty()
+                    || !config.openai.key_env.is_empty()
+                    || media::profile_env(profile, "VOICE_TOOLS_OPENAI_KEY").is_some()
+                    || media::profile_env(profile, "OPENAI_API_KEY").is_some()
+                    || is_loopback(&media::endpoint_override(
+                        profile,
+                        &config.openai.base_url,
+                        &["STT_OPENAI_BASE_URL", "OPENAI_BASE_URL"],
+                        DEFAULT_OPENAI_BASE_URL,
+                    ));
+                if config_ok {
+                    "openai".to_owned()
+                } else {
+                    "none".to_owned()
+                }
+            }
+            "groq" => {
+                if media::profile_env(profile, "GROQ_API_KEY").is_some() {
+                    "groq".to_owned()
+                } else {
+                    "none".to_owned()
+                }
+            }
+            "mistral" => {
+                if media::profile_env(profile, "MISTRAL_API_KEY").is_some() {
+                    "mistral".to_owned()
+                } else {
+                    "none".to_owned()
+                }
+            }
+            "xai" => {
+                if media::profile_env(profile, "XAI_API_KEY").is_some()
+                    || is_loopback(&media::endpoint_override(
+                        profile,
+                        &config.xai.base_url,
+                        &["XAI_STT_BASE_URL", "XAI_BASE_URL"],
+                        DEFAULT_XAI_STT_BASE_URL,
+                    ))
+                {
+                    "xai".to_owned()
+                } else {
+                    "none".to_owned()
+                }
+            }
+            "elevenlabs" => {
+                if media::profile_env(profile, "ELEVENLABS_API_KEY").is_some() {
+                    "elevenlabs".to_owned()
+                } else {
+                    "none".to_owned()
+                }
+            }
+            "deepinfra" => {
+                if media::profile_env(profile, "DEEPINFRA_API_KEY").is_some() {
+                    "deepinfra".to_owned()
+                } else {
+                    "none".to_owned()
+                }
+            }
+            other => other.to_owned(),
+        };
+    }
+    // Autodetect cloud providers in upstream priority order (local engines are not ported).
+    for (name, probe) in [
+        ("groq", vec!["GROQ_API_KEY"]),
+        ("openai", vec!["VOICE_TOOLS_OPENAI_KEY", "OPENAI_API_KEY"]),
+        ("mistral", vec!["MISTRAL_API_KEY"]),
+        ("xai", vec!["XAI_API_KEY"]),
+        ("elevenlabs", vec!["ELEVENLABS_API_KEY"]),
+        ("deepinfra", vec!["DEEPINFRA_API_KEY"]),
+    ] {
+        if probe
+            .iter()
+            .any(|env| media::profile_env(profile, env).is_some())
+            || (name == "openai"
+                && (!config.openai.base_url.is_empty() || !config.openai.api_key.is_empty()))
+            || (name == "groq" && !config.groq.base_url.is_empty())
+            || (name == "elevenlabs" && !config.elevenlabs.base_url.is_empty())
+            || (name == "xai" && !config.xai.base_url.is_empty())
+            || (name == "mistral" && !config.mistral.base_url.is_empty())
+            || (name == "deepinfra" && !config.deepinfra.base_url.is_empty())
+        {
+            return name.to_owned();
+        }
+    }
+    "none".to_owned()
+}
+
+fn extract_transcript_bytes(body: &[u8], response_format: &str) -> Result<String, String> {
+    let raw = String::from_utf8_lossy(body).trim().to_owned();
+    if raw.is_empty() {
+        return Ok(String::new());
+    }
+    let text = if response_format == "text" {
+        raw
+    } else {
+        match serde_json::from_slice::<Value>(body) {
+            Ok(Value::Object(map)) => {
+                if let Some(text) = map.get("text").and_then(Value::as_str) {
+                    text.trim().to_owned()
+                } else if let Some(error) = map.get("error") {
+                    let message = error
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            error
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_else(|| error.to_string());
+                    return Err(message);
+                } else {
+                    return Err("Transcription response contained no text".to_owned());
+                }
+            }
+            Ok(Value::String(text)) => text.trim().to_owned(),
+            Ok(other) => other.to_string(),
+            Err(_) => raw,
+        }
+    };
+    if let Some(captures) = ASR_TEXT.captures(&text) {
+        return Ok(captures
+            .get(1)
+            .map(|value| value.as_str().trim().to_owned())
+            .unwrap_or_default());
+    }
+    Ok(text)
+}
+
+fn transcribe_error(message: &str) -> String {
+    pretty(&json!({
+        "success": false,
+        "transcript": "",
+        "error": media::bounded_redacted(message)
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_chunking_preserves_all_words_and_respects_cap() {
+        let text = "one two three four five six seven eight nine ten";
+        let chunks = split_text_for_tts(text, 15);
+        assert!(chunks.len() > 1);
+        assert_eq!(chunks.join(" "), text);
+        assert!(chunks.iter().all(|chunk| chunk.chars().count() <= 15));
+        let long = "a".repeat(20);
+        let chunks = split_text_for_tts(&long, 7);
+        assert_eq!(chunks, vec!["aaaaaaa", "aaaaaaa", "aaaaaa"]);
+    }
+
+    #[test]
+    fn spoken_text_cleanup_strips_markdown_and_code_blocks() {
+        let cleaned = clean_spoken_text(
+            "Hello **world** ```rust\nlet x = 1;\n``` [link](https://example.com)",
+        );
+        assert!(cleaned.contains("Hello world"));
+        assert!(cleaned.contains("link"));
+        assert!(!cleaned.contains("https://"));
+        assert!(!cleaned.contains("let x"));
+    }
+
+    #[test]
+    fn wav_header_and_hex_decode() {
+        let wav = wrap_pcm_as_wav(&[0, 1, 2, 3], 24000, 1, 2);
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(wav.len(), 48);
+        assert_eq!(hex_decode("4869").unwrap(), b"Hi");
+        assert!(hex_decode("4").is_err());
+    }
+
+    #[test]
+    fn extract_transcript_handles_text_json_errors_and_voxtral_prefix() {
+        assert_eq!(
+            extract_transcript_bytes(b"hello world", "text").unwrap(),
+            "hello world"
+        );
+        assert_eq!(
+            extract_transcript_bytes(br#"{"text":"ok"}"#, "json").unwrap(),
+            "ok"
+        );
+        assert!(
+            extract_transcript_bytes(br#"{"error":"bad"}"#, "json")
+                .unwrap_err()
+                .contains("bad")
+        );
+        assert_eq!(
+            extract_transcript_bytes(b"language en <asr_text>actual words", "text").unwrap(),
+            "actual words"
+        );
+    }
+
+    #[test]
+    fn voice_id_pattern_matches_upstream() {
+        assert!(VOICE_ID.is_match("pickedVoice0042"));
+        assert!(!VOICE_ID.is_match("../v1/user"));
+    }
+}
