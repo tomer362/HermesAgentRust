@@ -355,6 +355,7 @@ pub trait Platform: Send + Sync {
 
     /// Deliver one clarify question. The default renders upstream's numbered text fallback;
     /// button-capable adapters override it and resolve taps through their clarify registry.
+    #[allow(clippy::too_many_arguments)]
     async fn send_clarify(
         &self,
         chat_id: &str,
