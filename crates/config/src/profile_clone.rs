@@ -272,6 +272,7 @@ pub(crate) fn clone_config_into(source: &Path, staging: &Path) -> Result<()> {
     for relative in CLONE_SUBDIR_FILES {
         copy_file_if_present(source, staging, relative)?;
     }
+    crate::profile_memory_config::clone_for_profile(source, staging)?;
     let plugins = source.join("plugins");
     if plugins.is_dir() {
         let root = plugins.clone();

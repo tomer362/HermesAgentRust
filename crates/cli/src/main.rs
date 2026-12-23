@@ -43,6 +43,7 @@ mod manual_compress;
 mod mcp_cmd;
 mod mcp_list;
 mod memory_cmd;
+mod memory_host;
 mod migrate_xai;
 mod moa_cmd;
 mod model_cmd;
@@ -1717,6 +1718,11 @@ enum FallbackAction {
 enum MemoryAction {
     /// Show built-in memory settings and the configured external provider.
     Status,
+    /// Select and configure an external memory provider.
+    Setup {
+        /// Provider to configure directly, skipping the picker.
+        provider: Option<String>,
+    },
     /// Disable the external memory provider (built-in memory stays active).
     Off,
     /// Erase built-in memory files after listing them.
@@ -2090,8 +2096,6 @@ async fn run() -> Result<()> {
                             eprintln!("warning: plugin provider registration skipped: {error}");
                         }
                     }
-                    tools =
-                        tools.with_turn_hooks(host.clone() as Arc<dyn hermes_runtime::TurnHooks>);
                     Some(host)
                 }
                 Err(error) => {
@@ -2101,6 +2105,11 @@ async fn run() -> Result<()> {
             };
             let is_resume = resume.is_some();
             let id = resume.unwrap_or_else(SessionId::new_interactive);
+            let plugin_turn_hooks = plugin_host
+                .clone()
+                .map(|host| host as Arc<dyn hermes_runtime::TurnHooks>);
+            let (tools, memory_manager, _lifecycle_hooks) =
+                crate::memory_host::attach(&root, id.as_str(), "cli", tools, plugin_turn_hooks);
             let profile_config =
                 ModelConfig::parse_for_profile(&root, &profiles::read_config(&root)?)
                     .context("read selected profile model settings")?;
@@ -2410,6 +2419,7 @@ async fn run() -> Result<()> {
                             memory_available: tools.has_tool("memory"),
                             skills_available: tools.has_tool(skill_manage::TOOL),
                             files: tools.read_only_file_tools(),
+                            memory_manager: memory_manager.clone(),
                         },
                         main,
                     )
@@ -2427,6 +2437,7 @@ async fn run() -> Result<()> {
                     reviewer,
                     plugin_host: plugin_host.clone(),
                     prompt_cache: Some(prompt_cache),
+                    memory_manager: memory_manager.clone(),
                 })
                 .await?;
             } else {
@@ -2454,6 +2465,20 @@ async fn run() -> Result<()> {
                     let raw =
                         hermes_providers::prompt_cache_lifecycle::clock::event_to_json(&event);
                     let _ = session.set_prompt_cache_clock(Some(&raw)).await;
+                }
+                if let Some(manager) = &memory_manager {
+                    if let Ok(messages) = session.load().await {
+                        let rows: Vec<serde_json::Value> = messages
+                            .iter()
+                            .filter_map(|message| serde_json::to_value(message).ok())
+                            .collect();
+                        hermes_tools::memory_provider::with_manager(manager, |manager| {
+                            manager.on_session_end(&rows);
+                        });
+                    }
+                    hermes_tools::memory_provider::with_manager(manager, |manager| {
+                        manager.shutdown_all();
+                    });
                 }
                 result?;
             }
@@ -3939,6 +3964,7 @@ async fn run() -> Result<()> {
             let root = profiles.select(cli.profile.as_deref())?;
             match action {
                 MemoryAction::Status => memory_cmd::status(&root)?,
+                MemoryAction::Setup { provider } => memory_cmd::setup(&root, provider.as_deref())?,
                 MemoryAction::Off => memory_cmd::off(&root)?,
                 MemoryAction::Reset { yes, target } => memory_cmd::reset(&root, yes, &target)?,
             }

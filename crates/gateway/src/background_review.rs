@@ -43,6 +43,9 @@ use tokio_util::sync::CancellationToken;
 
 use hermes_providers::ChatModel;
 use hermes_providers::{ApiMode, auxiliary, custom as providers};
+use hermes_tools::memory_provider::{
+    MemoryManager, ProviderToolContext, normalize_tool_schema, with_manager,
+};
 use hermes_tools::memory_tool::MemoryStore;
 use hermes_tools::profile_config as profiles;
 use hermes_tools::skill_manage::{self, ReadMarks, SkillManage};
@@ -328,13 +331,17 @@ pub struct ReviewSetup {
     pub skills_available: bool,
     /// The parent's workspace and the schemas of its read-only file tools, when it has them.
     pub files: Option<(PathBuf, Vec<Value>)>,
+    /// External memory manager, for provider tools and mirroring review memory writes.
+    pub memory_manager: Option<Arc<Mutex<MemoryManager>>>,
 }
 
 /// The tools of the review fork (`_review_tool_whitelist`, dispatch side): `memory` only when
 /// the trigger was a memory review, `skill_manage` with the background guards, and read-only
 /// skill browsing. Anything else is denied.
 struct ReviewTools {
+    root: PathBuf,
     memory: Option<Arc<Mutex<MemoryStore>>>,
+    memory_manager: Option<Arc<Mutex<MemoryManager>>>,
     skills: Arc<SkillsTool>,
     manage: Option<Arc<SkillManage>>,
     reads: ReadMarks,
@@ -355,6 +362,9 @@ impl ReviewTools {
                 MemoryStore::load(setup.root.join("memories"), config).for_background_review(),
             ))
         });
+        let memory_manager = review_memory
+            .then(|| setup.memory_manager.clone())
+            .flatten();
         let manage = setup.skills_available.then(|| {
             Arc::new(SkillManage::new(&setup.root).for_background_review(Arc::clone(&reads)))
         });
@@ -363,7 +373,9 @@ impl ReviewTools {
             Some((Arc::new(workspace), definitions.clone()))
         });
         Self {
+            root: setup.root.clone(),
             memory,
+            memory_manager,
             skills: Arc::new(SkillsTool::new(&setup.root)),
             manage,
             reads,
@@ -380,19 +392,61 @@ impl ReviewTools {
                 .config();
             definitions.push(memory_tool::schema(&config));
         }
-        if let Some(manage) = &self.manage {
-            definitions.push(manage.definition());
-        }
-        definitions.push(skills_tool::list_definition());
-        definitions.push(skills_tool::view_definition());
         let mut tools: Vec<Value> = definitions
             .into_iter()
             .map(|function| json!({"type": "function", "function": function}))
             .collect();
+        if let Some(manager) = &self.memory_manager {
+            let schemas = with_manager(manager, |manager| manager.get_all_tool_schemas());
+            let mut existing: HashSet<String> = tools
+                .iter()
+                .filter_map(|tool| {
+                    tool.get("function")
+                        .and_then(|function| function.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .collect();
+            existing.extend(
+                [
+                    skill_manage::TOOL,
+                    skills_tool::LIST_TOOL,
+                    skills_tool::VIEW_TOOL,
+                    "read_file",
+                    "search_files",
+                ]
+                .into_iter()
+                .map(str::to_owned),
+            );
+            for raw in schemas {
+                let Some(schema) = normalize_tool_schema(&raw) else {
+                    continue;
+                };
+                let Some(name) = schema.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if existing.contains(name) || crate::background_review::is_reserved_tool(name) {
+                    continue;
+                }
+                existing.insert(name.to_owned());
+                tools.push(json!({"type": "function", "function": schema}));
+            }
+        }
+        if let Some(manage) = &self.manage {
+            tools.push(json!({"type": "function", "function": manage.definition()}));
+        }
+        tools.push(json!({"type": "function", "function": skills_tool::list_definition()}));
+        tools.push(json!({"type": "function", "function": skills_tool::view_definition()}));
         if let Some((_, files)) = &self.files {
             tools.extend(files.iter().cloned());
         }
         tools
+    }
+
+    fn is_provider_tool(&self, name: &str) -> bool {
+        self.memory_manager
+            .as_ref()
+            .is_some_and(|manager| with_manager(manager, |manager| manager.has_tool(name)))
     }
 
     fn allowed(&self, name: &str) -> bool {
@@ -401,7 +455,7 @@ impl ReviewTools {
             skill_manage::TOOL => self.manage.is_some(),
             skills_tool::LIST_TOOL | skills_tool::VIEW_TOOL => true,
             "read_file" | "search_files" => self.files.is_some(),
-            _ => false,
+            _ => self.is_provider_tool(name),
         }
     }
 }
@@ -425,6 +479,7 @@ impl ToolDispatcher for ReviewTools {
         }
         Ok(ToolPreparation::Ready(match call.name.as_str() {
             "memory" | skill_manage::TOOL => ToolEffect::External,
+            name if self.is_provider_tool(name) => ToolEffect::External,
             _ => ToolEffect::ReplaySafe,
         }))
     }
@@ -437,13 +492,27 @@ impl ToolDispatcher for ReviewTools {
     async fn invoke(&self, call: &ToolCall, _history: &[Message]) -> Result<String, AdapterError> {
         let arguments = &call.arguments;
         Ok(match call.name.as_str() {
-            "memory" => match &self.memory {
-                Some(memory) => memory
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .call(arguments),
-                None => return Err(std::io::Error::other("memory is not available").into()),
-            },
+            "memory" => {
+                let reply = match &self.memory {
+                    Some(memory) => memory
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .call(arguments),
+                    None => return Err(std::io::Error::other("memory is not available").into()),
+                };
+                if let Some(manager) = &self.memory_manager
+                    && let Ok(result) = serde_json::from_str::<Value>(&reply)
+                {
+                    with_manager(manager, |manager| {
+                        manager.notify_memory_tool_write(
+                            &result,
+                            arguments,
+                            &json!({"tool_name": "memory"}),
+                        );
+                    });
+                }
+                reply
+            }
             skill_manage::TOOL => match &self.manage {
                 Some(manage) => manage.invoke(arguments, true),
                 None => return Err(std::io::Error::other("skill_manage is not available").into()),
@@ -476,9 +545,37 @@ impl ToolDispatcher for ReviewTools {
                 }
                 reply
             }
+            name if self.is_provider_tool(name) => {
+                let Some(manager) = &self.memory_manager else {
+                    return Err(std::io::Error::other("memory provider is not available").into());
+                };
+                with_manager(manager, |manager| {
+                    manager.handle_tool_call(
+                        name,
+                        arguments,
+                        &ProviderToolContext {
+                            session_id: None,
+                            hermes_home: Some(self.root.clone()),
+                            agent_identity: None,
+                        },
+                    )
+                })
+            }
             _ => return Err(std::io::Error::other("cannot dispatch an unavailable tool").into()),
         })
     }
+}
+
+fn is_reserved_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "memory"
+            | skill_manage::TOOL
+            | skills_tool::LIST_TOOL
+            | skills_tool::VIEW_TOOL
+            | "read_file"
+            | "search_files"
+    )
 }
 
 /// The fork's in-memory conversation: the parent's history, then the review prompt and replies.
@@ -1141,7 +1238,11 @@ async fn run_review(
         prompt_for(due.memory, due.skills),
         format!(
             "\n\nYou can only call {}management tools. Other tools will be denied at runtime \u{2014} do not attempt them.",
-            if tools.memory.is_some() { "memory and skill " } else { "skill " }
+            if tools.memory.is_some() || tools.memory_manager.is_some() {
+                "memory and skill "
+            } else {
+                "skill "
+            }
         ),
     ]
     .concat();
@@ -1437,6 +1538,7 @@ mod tests {
             memory_available: true,
             skills_available: false,
             files: None,
+            memory_manager: None,
         };
         let main = MainRoute {
             base_url: "not-a-valid-url".into(),
@@ -1533,5 +1635,112 @@ mod tests {
         ));
         assert!(matches!(&events[2], ReviewLifecycleEvent::Failed { .. }));
         assert!(!*locked(&reviewer.running));
+    }
+
+    #[tokio::test]
+    async fn review_memory_writes_mirror_to_the_external_provider_and_route_provider_tools() {
+        struct Fake {
+            seen: Arc<Mutex<Vec<(String, String, String)>>>,
+            calls: Arc<Mutex<Vec<String>>>,
+        }
+        impl hermes_tools::memory_provider::MemoryProvider for Fake {
+            fn name(&self) -> &str {
+                "fake"
+            }
+            fn is_available(&self) -> bool {
+                true
+            }
+            fn get_tool_schemas(&self) -> Result<Vec<Value>, String> {
+                Ok(vec![json!({
+                    "name": "fake_recall",
+                    "description": "Recall",
+                    "parameters": {"type": "object", "properties": {}}
+                })])
+            }
+            fn on_memory_write(
+                &mut self,
+                action: &str,
+                target: &str,
+                content: &str,
+                _metadata: &Value,
+            ) {
+                self.seen.lock().unwrap().push((
+                    action.to_owned(),
+                    target.to_owned(),
+                    content.to_owned(),
+                ));
+            }
+            fn handle_tool_call(
+                &mut self,
+                tool_name: &str,
+                _args: &Value,
+                _context: &hermes_tools::memory_provider::ProviderToolContext,
+            ) -> String {
+                self.calls.lock().unwrap().push(tool_name.to_owned());
+                json!({"ok": true}).to_string()
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("config.yaml"),
+            "memory:\n  nudge_interval: 1\n  memory_enabled: true\n",
+        )
+        .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut manager = MemoryManager::new();
+        manager
+            .add_provider(Box::new(Fake {
+                seen: Arc::clone(&seen),
+                calls: Arc::clone(&calls),
+            }))
+            .unwrap();
+        let manager = Arc::new(Mutex::new(manager));
+        let setup = ReviewSetup {
+            root: root.path().to_path_buf(),
+            custom_providers: Default::default(),
+            memory_available: true,
+            skills_available: false,
+            files: None,
+            memory_manager: Some(Arc::clone(&manager)),
+        };
+        let tools = ReviewTools::new(&setup, true);
+        let definitions = tools.definitions();
+        assert!(json!(definitions).to_string().contains("fake_recall"));
+        assert!(tools.allowed("fake_recall"));
+        assert!(tools.allowed("memory"));
+
+        let memory_call = ToolCall {
+            id: "m1".to_owned(),
+            name: "memory".to_owned(),
+            arguments: json!({
+                "target": "memory",
+                "operations": [{"action": "add", "content": "review fact"}]
+            }),
+        };
+        let reply = tools.invoke(&memory_call, &[]).await.unwrap();
+        let parsed: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(parsed["success"], json!(true));
+        assert_eq!(
+            &*seen.lock().unwrap(),
+            &[(
+                "add".to_owned(),
+                "memory".to_owned(),
+                "review fact".to_owned()
+            )]
+        );
+
+        let provider_call = ToolCall {
+            id: "p1".to_owned(),
+            name: "fake_recall".to_owned(),
+            arguments: json!({}),
+        };
+        assert!(matches!(
+            tools.prepare(&provider_call).unwrap(),
+            ToolPreparation::Ready(ToolEffect::External)
+        ));
+        let reply = tools.invoke(&provider_call, &[]).await.unwrap();
+        assert!(reply.contains("\"ok\":true"));
+        assert_eq!(&*calls.lock().unwrap(), &["fake_recall".to_owned()]);
     }
 }
