@@ -800,7 +800,7 @@ pub fn extract_email_address(raw: &str) -> String {
         if display.contains(';') || display.contains('"') || display.contains('\\') {
             return String::new();
         }
-        if display.contains('@') && display.to_ascii_lowercase() != bracketed.to_ascii_lowercase() {
+        if display.contains('@') && !display.eq_ignore_ascii_case(&bracketed) {
             return String::new();
         }
         bracketed
@@ -842,7 +842,7 @@ fn is_automated_sender(address: &str, headers: &BTreeMap<String, Vec<String>>) -
         return true;
     }
     if let Some(value) = headers.get("auto-submitted").and_then(|v| v.first())
-        && value.to_ascii_lowercase() != "no"
+        && !value.eq_ignore_ascii_case("no")
     {
         return true;
     }
@@ -1297,7 +1297,7 @@ pub fn verify_sender_authentication(
             .filter(|(key, _)| names.contains(&key.as_str()))
             .map(|(_, value)| domain_of(value))
             .collect();
-        (bool::from(!domains.is_empty()) || !required)
+        (!domains.is_empty() || !required)
             && domains
                 .iter()
                 .all(|domain| domains_aligned(domain, &from_domain))
@@ -1530,7 +1530,7 @@ impl ImapClient {
                 let ok = rest.starts_with("OK");
                 return Ok((ok, lines));
             }
-            if response.starts_with(&format!("{tag}")) {
+            if response.starts_with(&tag) {
                 return Ok((response.contains(" OK"), lines));
             }
             lines.push(response);
@@ -1578,7 +1578,7 @@ impl ImapClient {
                 ok = rest.starts_with("OK");
                 break;
             }
-            if line.starts_with(&format!("{tag}")) {
+            if line.starts_with(&tag) {
                 ok = line.contains(" OK");
                 break;
             }
@@ -1762,6 +1762,7 @@ fn wrap_base64(text: &str) -> String {
         .join("\r\n")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_message(
     from: &str,
     to: &str,

@@ -102,7 +102,7 @@ fn signature_pin_error(route: &Value) -> Option<String> {
         return None;
     }
     match pin.as_str() {
-        Some(scheme) if matches!(scheme, "generic" | "github" | "gitlab" | "linear") => None,
+        Some("generic" | "github" | "gitlab" | "linear") => None,
         _ => Some(format!(
             "route has invalid signature pin {pin}; expected one of generic, github, gitlab, linear"
         )),
@@ -718,6 +718,7 @@ impl Inner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn admit_event(
         &self,
         profile: Option<String>,

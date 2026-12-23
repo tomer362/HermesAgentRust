@@ -752,6 +752,7 @@ fn outbound_config_parsing_and_matcher() {
 }
 
 #[derive(Default)]
+#[allow(clippy::type_complexity)]
 struct OutboundCapture {
     calls: Mutex<Vec<(String, Vec<(String, String)>, Vec<u8>)>>,
     statuses: Mutex<std::collections::VecDeque<u16>>,

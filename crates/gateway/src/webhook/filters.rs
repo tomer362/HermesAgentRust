@@ -166,13 +166,13 @@ fn filter_matches(
             let Some(items) = combine.as_array() else {
                 return false;
             };
-            let matched = items
+            let mut matched = items
                 .iter()
                 .map(|item| filter_matches(item, payload, event_type, headers, profile));
             return if key == "all" {
-                matched.fold(true, |acc, item| acc && item)
+                matched.all(|item| item)
             } else {
-                matched.fold(false, |acc, item| acc || item)
+                matched.any(|item| item)
             };
         }
     }

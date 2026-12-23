@@ -501,10 +501,7 @@ impl SmsPlatform {
             .get("retry-after")
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.trim().parse::<f64>().ok());
-        let body = response
-            .json::<Value>()
-            .await
-            .unwrap_or_else(|_| Value::Null);
+        let body = response.json::<Value>().await.unwrap_or(Value::Null);
         if status >= 400 {
             let message = body
                 .get("message")
