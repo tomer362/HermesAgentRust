@@ -152,6 +152,10 @@ fn label(toolset: Toolset) -> &'static str {
         "session_search" => "Past conversation search",
         "cronjob" => "Cron job management",
         "delegation" => "Task delegation (subagents)",
+        "browser" => "Vault-backed browser autofill",
+        "browser-cdp" => "Raw CDP commands and native JS dialogs",
+        "browser-use" => "Bounded CDP browser helper scripts",
+        "computer_use" => "Desktop screen capture and input control",
         _ => "",
     }
 }

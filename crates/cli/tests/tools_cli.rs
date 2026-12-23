@@ -112,9 +112,12 @@ fn unknown_toolsets_and_post_setup_are_refused() {
     let temp = TempDir::new().unwrap();
     let state = temp.path().join("home");
     seed(&state);
-    let unknown = cli(&state, &["tools", "enable", "browser", "--platform", "cli"]);
+    let unknown = cli(
+        &state,
+        &["tools", "enable", "definitely-unknown", "--platform", "cli"],
+    );
     assert!(!unknown.status.success());
-    assert!(stderr(&unknown).contains("Unknown toolset 'browser'"));
+    assert!(stderr(&unknown).contains("Unknown toolset 'definitely-unknown'"));
     let post = cli(&state, &["tools", "post-setup", "chromium"]);
     assert!(!post.status.success());
     assert!(stderr(&post).contains("not ported yet"));
