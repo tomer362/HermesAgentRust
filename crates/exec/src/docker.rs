@@ -1470,6 +1470,7 @@ impl DockerBackend {
         lock(&self.state).container_id.take()
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_docker_exec(
         &self,
         docker: &Path,
@@ -1478,10 +1479,11 @@ impl DockerBackend {
         command: &str,
         env_values: &BTreeMap<String, String>,
         timeout: u64,
+        spill_path: Option<PathBuf>,
     ) -> io::Result<RawOutcome> {
         let env_names: Vec<String> = env_values.keys().cloned().collect();
         let argv = self.exec_argv(docker, cid, workdir, command, &env_names);
-        run_exec_process(&argv, env_values, timeout).await
+        run_exec_process(&argv, env_values, timeout, spill_path).await
     }
 
     fn is_container_gone(output: &str) -> bool {
@@ -1599,10 +1601,11 @@ async fn run_exec_process(
     argv: &[String],
     env: &BTreeMap<String, String>,
     timeout: u64,
+    spill_path: Option<PathBuf>,
 ) -> io::Result<RawOutcome> {
     let mut child = command_for(argv, env).spawn()?;
     let group = GroupKill(child.id());
-    let collector = Arc::new(Mutex::new(Collector::default()));
+    let collector = Arc::new(Mutex::new(Collector::with_spill(spill_path)));
     let mut readers = Vec::new();
     if let Some(stdout) = child.stdout.take() {
         readers.push(tokio::spawn(read_stream(stdout, Arc::clone(&collector))));
@@ -1632,10 +1635,13 @@ async fn run_exec_process(
             reader.abort();
         }
     }
-    let (output, dropped_chars) = collector
+    let mut collector = collector
         .lock()
-        .map_err(|_| io::Error::other("output collector poisoned"))?
-        .render(&suffix);
+        .map_err(|_| io::Error::other("output collector poisoned"))?;
+    let (output, dropped_chars) = collector.render(&suffix);
+    let output_total_chars = collector.total_chars();
+    let full_output_path = collector.take_spill();
+    drop(collector);
     let mut group = group;
     if drained.is_ok() {
         group.0 = None;
@@ -1644,6 +1650,8 @@ async fn run_exec_process(
         output,
         exit_code: exit,
         dropped_chars,
+        full_output_path,
+        output_total_chars,
     })
 }
 
@@ -1692,6 +1700,7 @@ impl ExecBackend for DockerBackend {
                 &spec.command,
                 &env_values,
                 spec.timeout,
+                spec.spill_path.clone(),
             )
             .await?;
         if outcome.exit_code != 0
@@ -1708,6 +1717,7 @@ impl ExecBackend for DockerBackend {
                     &spec.command,
                     &env_values,
                     spec.timeout,
+                    spec.spill_path.clone(),
                 )
                 .await;
         }
@@ -2274,6 +2284,8 @@ esac
             env: Vec::new(),
             pty: false,
             timeout: 5,
+            login: false,
+            spill_path: None,
         };
         let outcome = backend.run(&spec).await.unwrap();
         assert_eq!(outcome.exit_code, 0);
@@ -2382,6 +2394,8 @@ esac
             env: Vec::new(),
             pty: false,
             timeout: 5,
+            login: false,
+            spill_path: None,
         };
         backend.run(&spec).await.unwrap();
         let all = calls(&fake);
@@ -2431,6 +2445,8 @@ esac
                 env: Vec::new(),
                 pty: false,
                 timeout: 1,
+                login: false,
+                spill_path: None,
             })
             .await
             .unwrap();
@@ -2454,6 +2470,8 @@ esac
                 env: Vec::new(),
                 pty: false,
                 timeout: 0,
+                login: false,
+                spill_path: None,
             })
             .unwrap();
         assert_ne!(spawned.pid, 0);
@@ -2484,6 +2502,8 @@ esac
             env: Vec::new(),
             pty: false,
             timeout: 5,
+            login: false,
+            spill_path: None,
         };
         backend.run(&spec).await.unwrap();
         assert_eq!(backend.container_id().as_deref(), Some("container-123"));
@@ -2542,6 +2562,8 @@ esac
                 env: Vec::new(),
                 pty: false,
                 timeout: 5,
+                login: false,
+                spill_path: None,
             })
             .await
             .unwrap();
@@ -2573,6 +2595,8 @@ esac
             env: Vec::new(),
             pty: false,
             timeout: 5,
+            login: false,
+            spill_path: None,
         };
         backend.run(&spec).await.unwrap();
         let all = calls(&fake);
@@ -2661,6 +2685,8 @@ esac
                 env: Vec::new(),
                 pty: false,
                 timeout: 5,
+                login: false,
+                spill_path: None,
             })
             .await
             .unwrap();

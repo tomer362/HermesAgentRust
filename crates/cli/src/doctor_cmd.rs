@@ -400,12 +400,24 @@ pub async fn run(root: &Path, fix: bool, live: bool, ack: Option<&str>) -> Resul
 
     println!();
     println!("◆ Terminal");
-    match TerminalConfig::parse(&source) {
-        Ok(config) if config.backend == "local" => findings.ok("backend: local"),
-        Ok(config) => findings.fail(
-            &format!("backend: {}", config.backend),
-            &format!("terminal backend '{}' is not ported", config.backend),
-        ),
+    match TerminalConfig::parse_with_env(&source, |name| {
+        env.resolve(name, |key| std::env::var(key).ok())
+    }) {
+        Ok(config) => {
+            let backend = config.backend.trim();
+            let backend = if backend.is_empty() { "local" } else { backend };
+            if backend == "local" {
+                findings.ok("backend: local");
+            } else {
+                match hermes_exec::check_requirements_configured(backend, &config) {
+                    Ok(()) => findings.ok(&format!("backend: {backend} (requirements satisfied)")),
+                    Err(error) => findings.fail(
+                        &format!("backend: {backend}"),
+                        &format!("terminal backend '{backend}' is not available: {error}"),
+                    ),
+                }
+            }
+        }
         Err(error) => findings.fail(
             "terminal settings do not parse",
             &format!("terminal settings are invalid: {error}"),

@@ -113,14 +113,15 @@ fn invalid_config_and_unported_backend_are_issues() {
         .unwrap_or(1);
     std::fs::write(
         profile.join("config.yaml"),
-        format!("model:\n  default: safe-model\nterminal:\n  backend: docker\n_config_version: {latest}\n"),
+        format!("model:\n  default: safe-model\nterminal:\n  backend: ssh\n_config_version: {latest}\n"),
     )
     .unwrap();
-    let docker = cli(&state, &["doctor"]);
-    assert!(!docker.status.success());
-    let text = stdout(&docker);
+    let ssh = cli(&state, &["doctor"]);
+    assert!(!ssh.status.success());
+    let text = stdout(&ssh);
     assert!(
-        text.contains("terminal backend 'docker' is not ported"),
+        text.contains("terminal backend 'ssh' is not available")
+            && text.contains("SSH host and user are not configured"),
         "{text}"
     );
     assert!(text.contains("Found 1 issue(s)"), "{text}");

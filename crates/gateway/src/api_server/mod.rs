@@ -336,6 +336,9 @@ impl GatewayState {
             .ok()
             .and_then(|source| hermes_config::gateway::max_concurrent_runs(&source).ok())
             .unwrap_or(hermes_config::gateway::DEFAULT_MAX_CONCURRENT_RUNS);
+        let processes = Arc::new(
+            hermes_tools::terminal::background::Registry::for_profile(&profile_root),
+        );
         Ok(Self {
             api_key: Arc::from(api_key.trim()),
             model_name: Arc::from(model_name),
@@ -354,7 +357,7 @@ impl GatewayState {
                     .map_err(|error| anyhow::anyhow!("open the response store: {error}"))?,
             ),
             response_locks: Arc::default(),
-            processes: Arc::default(),
+            processes,
             reviews: Arc::default(),
             dashboard: Arc::new(
                 dashboard::DashboardState::from_environment()
@@ -1880,9 +1883,11 @@ pub struct AgentTurnRunner {
 
 impl AgentTurnRunner {
     pub fn new(profile_root: PathBuf) -> Self {
+        let processes =
+            hermes_tools::terminal::background::Registry::for_profile(&profile_root);
         Self {
             profile_root,
-            processes: Arc::default(),
+            processes: Arc::new(processes),
             reviews: Arc::default(),
             messenger: None,
         }

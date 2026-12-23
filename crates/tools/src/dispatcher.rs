@@ -151,7 +151,7 @@ pub enum Tool {
         profile: PathBuf,
         lsp: Arc<LspService>,
     },
-    Terminal(Terminal),
+    Terminal(Box<Terminal>),
     Process(Arc<Registry>),
     ExecuteCode(ExecuteCode),
     WebSearch(Arc<Web>),

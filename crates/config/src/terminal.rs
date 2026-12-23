@@ -37,6 +37,25 @@ pub struct TerminalConfig {
     pub container_memory: u64,
     pub container_disk: u64,
     pub container_persistent: bool,
+    /// Carry exported env vars between shell commands (`TERMINAL_LOCAL_PERSISTENT`).
+    pub persistent_shell: bool,
+    /// Carry exported env vars between local shell commands (`TERMINAL_LOCAL_PERSISTENT`).
+    pub local_persistent: bool,
+    pub degraded_mode: String,
+    pub temp_dir: String,
+    pub env_passthrough: Vec<String>,
+    pub shell_init_files: Vec<String>,
+    pub auto_source_bashrc: bool,
+    pub modal_mode: String,
+    pub modal_image: String,
+    pub daytona_image: String,
+    pub vercel_runtime: String,
+    pub vercel_image: String,
+    pub ssh_host: String,
+    pub ssh_user: String,
+    pub ssh_port: u16,
+    pub ssh_key: String,
+    pub ssh_persistent: bool,
 }
 
 impl Default for TerminalConfig {
@@ -67,6 +86,23 @@ impl Default for TerminalConfig {
             container_memory: 5120,
             container_disk: 51200,
             container_persistent: true,
+            persistent_shell: true,
+            local_persistent: true,
+            degraded_mode: "warn".into(),
+            temp_dir: String::new(),
+            env_passthrough: Vec::new(),
+            shell_init_files: Vec::new(),
+            auto_source_bashrc: true,
+            modal_mode: "auto".into(),
+            modal_image: "nousresearch/hermes-sandbox:desktop".into(),
+            daytona_image: "nousresearch/hermes-sandbox:desktop".into(),
+            vercel_runtime: String::new(),
+            vercel_image: "vercel/sandbox/universal:latest".into(),
+            ssh_host: String::new(),
+            ssh_user: String::new(),
+            ssh_port: 22,
+            ssh_key: String::new(),
+            ssh_persistent: true,
         }
     }
 }
@@ -225,6 +261,100 @@ impl TerminalConfig {
             if let Some(flag) = field(section, "container_persistent").and_then(truthy) {
                 config.container_persistent = flag;
             }
+            if let Some(flag) = field(section, "persistent_shell").and_then(truthy) {
+                config.persistent_shell = flag;
+            }
+            if let Some(flag) = field(section, "local_persistent").and_then(truthy) {
+                config.local_persistent = flag;
+            }
+            if let Some(text) = field(section, "degraded_mode")
+                .and_then(scalar)
+                .and_then(scalar_string)
+                && !text.trim().is_empty()
+            {
+                config.degraded_mode = text.trim().to_ascii_lowercase();
+            }
+            if let Some(text) = field(section, "temp_dir")
+                .and_then(scalar)
+                .and_then(scalar_string)
+            {
+                config.temp_dir = text.trim().to_owned();
+            }
+            if let Some(node) = field(section, "env_passthrough")
+                && let Some(sequence) = node.as_sequence()
+            {
+                config.env_passthrough = string_list(sequence);
+            }
+            if let Some(node) = field(section, "shell_init_files")
+                && let Some(sequence) = node.as_sequence()
+            {
+                config.shell_init_files = string_list(sequence);
+            }
+            if let Some(flag) = field(section, "auto_source_bashrc").and_then(truthy) {
+                config.auto_source_bashrc = flag;
+            }
+            if let Some(text) = field(section, "modal_mode")
+                .and_then(scalar)
+                .and_then(scalar_string)
+                && !text.trim().is_empty()
+            {
+                config.modal_mode = text.trim().to_ascii_lowercase();
+            }
+            if let Some(text) = field(section, "modal_image")
+                .and_then(scalar)
+                .and_then(scalar_string)
+                && !text.trim().is_empty()
+            {
+                config.modal_image = text.trim().to_owned();
+            }
+            if let Some(text) = field(section, "daytona_image")
+                .and_then(scalar)
+                .and_then(scalar_string)
+                && !text.trim().is_empty()
+            {
+                config.daytona_image = text.trim().to_owned();
+            }
+            if let Some(text) = field(section, "vercel_runtime")
+                .and_then(scalar)
+                .and_then(scalar_string)
+            {
+                config.vercel_runtime = text.trim().to_owned();
+            }
+            if let Some(text) = field(section, "vercel_image")
+                .and_then(scalar)
+                .and_then(scalar_string)
+                && !text.trim().is_empty()
+            {
+                config.vercel_image = text.trim().to_owned();
+            }
+            if let Some(text) = field(section, "ssh_host")
+                .and_then(scalar)
+                .and_then(scalar_string)
+            {
+                config.ssh_host = text.trim().to_owned();
+            }
+            if let Some(text) = field(section, "ssh_user")
+                .and_then(scalar)
+                .and_then(scalar_string)
+            {
+                config.ssh_user = text.trim().to_owned();
+            }
+            if let Some(number) = field(section, "ssh_port")
+                .and_then(scalar)
+                .and_then(number_u64)
+                && (1..=65535).contains(&number)
+            {
+                config.ssh_port = number as u16;
+            }
+            if let Some(text) = field(section, "ssh_key")
+                .and_then(scalar)
+                .and_then(scalar_string)
+            {
+                config.ssh_key = text.trim().to_owned();
+            }
+            if let Some(flag) = field(section, "ssh_persistent").and_then(truthy) {
+                config.ssh_persistent = flag;
+            }
         }
 
         if let Some(env) = env {
@@ -361,6 +491,108 @@ impl TerminalConfig {
             {
                 config.container_persistent = env_bool(&value, config.container_persistent);
             }
+            if !declared("persistent_shell")
+                && let Some(value) = get("TERMINAL_PERSISTENT_SHELL")
+            {
+                config.persistent_shell = env_bool(&value, config.persistent_shell);
+            }
+            if !declared("local_persistent")
+                && let Some(value) = get("TERMINAL_LOCAL_PERSISTENT")
+            {
+                config.local_persistent = env_bool(&value, config.local_persistent);
+            }
+            if !declared("degraded_mode")
+                && let Some(value) = get("TERMINAL_DEGRADED_MODE")
+                && !value.trim().is_empty()
+            {
+                config.degraded_mode = value.trim().to_ascii_lowercase();
+            }
+            if !declared("temp_dir")
+                && let Some(value) = get("TERMINAL_TEMP_DIR")
+            {
+                config.temp_dir = value.trim().to_owned();
+            }
+            if !declared("env_passthrough")
+                && let Some(value) = get("TERMINAL_ENV_PASSTHROUGH")
+                && let Ok(items) = serde_json::from_str::<Vec<String>>(&value)
+            {
+                config.env_passthrough = items
+                    .into_iter()
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+                    .collect();
+            }
+            if !declared("shell_init_files")
+                && let Some(value) = get("TERMINAL_SHELL_INIT_FILES")
+                && let Ok(items) = serde_json::from_str::<Vec<String>>(&value)
+            {
+                config.shell_init_files = items
+                    .into_iter()
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+                    .collect();
+            }
+            if !declared("auto_source_bashrc")
+                && let Some(value) = get("TERMINAL_AUTO_SOURCE_BASHRC")
+            {
+                config.auto_source_bashrc = env_bool(&value, config.auto_source_bashrc);
+            }
+            if !declared("modal_mode")
+                && let Some(value) = get("TERMINAL_MODAL_MODE")
+                && !value.trim().is_empty()
+            {
+                config.modal_mode = value.trim().to_ascii_lowercase();
+            }
+            if !declared("modal_image")
+                && let Some(value) = get("TERMINAL_MODAL_IMAGE")
+                && !value.trim().is_empty()
+            {
+                config.modal_image = value.trim().to_owned();
+            }
+            if !declared("daytona_image")
+                && let Some(value) = get("TERMINAL_DAYTONA_IMAGE")
+                && !value.trim().is_empty()
+            {
+                config.daytona_image = value.trim().to_owned();
+            }
+            if !declared("vercel_runtime")
+                && let Some(value) = get("TERMINAL_VERCEL_RUNTIME")
+            {
+                config.vercel_runtime = value.trim().to_owned();
+            }
+            if !declared("vercel_image")
+                && let Some(value) = get("TERMINAL_VERCEL_IMAGE")
+                && !value.trim().is_empty()
+            {
+                config.vercel_image = value.trim().to_owned();
+            }
+            if !declared("ssh_host")
+                && let Some(value) = get("TERMINAL_SSH_HOST")
+            {
+                config.ssh_host = value.trim().to_owned();
+            }
+            if !declared("ssh_user")
+                && let Some(value) = get("TERMINAL_SSH_USER")
+            {
+                config.ssh_user = value.trim().to_owned();
+            }
+            if !declared("ssh_port")
+                && let Some(value) = get("TERMINAL_SSH_PORT")
+                && let Ok(port) = value.trim().parse::<u16>()
+                && port > 0
+            {
+                config.ssh_port = port;
+            }
+            if !declared("ssh_key")
+                && let Some(value) = get("TERMINAL_SSH_KEY")
+            {
+                config.ssh_key = value.trim().to_owned();
+            }
+            if !declared("ssh_persistent")
+                && let Some(value) = get("TERMINAL_SSH_PERSISTENT")
+            {
+                config.ssh_persistent = env_bool(&value, config.ssh_persistent);
+            }
         }
         Ok(config)
     }
@@ -461,7 +693,7 @@ fn truthy(node: &saphyr::Yaml<'_>) -> Option<bool> {
 }
 
 /// `terminal.<key>` -> env var read by terminal tools (upstream `TERMINAL_CONFIG_ENV_MAP`).
-const TERMINAL_CONFIG_ENV_KEYS: [(&str, &str); 35] = [
+const TERMINAL_CONFIG_ENV_KEYS: [(&str, &str); 40] = [
     ("backend", "TERMINAL_ENV"),
     ("modal_mode", "TERMINAL_MODAL_MODE"),
     ("degraded_mode", "TERMINAL_DEGRADED_MODE"),
@@ -479,6 +711,7 @@ const TERMINAL_CONFIG_ENV_KEYS: [(&str, &str); 35] = [
     ("ssh_user", "TERMINAL_SSH_USER"),
     ("ssh_port", "TERMINAL_SSH_PORT"),
     ("ssh_key", "TERMINAL_SSH_KEY"),
+    ("ssh_persistent", "TERMINAL_SSH_PERSISTENT"),
     ("container_cpu", "TERMINAL_CONTAINER_CPU"),
     ("container_memory", "TERMINAL_CONTAINER_MEMORY"),
     ("container_disk", "TERMINAL_CONTAINER_DISK"),
@@ -508,6 +741,10 @@ const TERMINAL_CONFIG_ENV_KEYS: [(&str, &str); 35] = [
     ("docker_orphan_reaper", "TERMINAL_DOCKER_ORPHAN_REAPER"),
     ("sandbox_dir", "TERMINAL_SANDBOX_DIR"),
     ("persistent_shell", "TERMINAL_PERSISTENT_SHELL"),
+    ("local_persistent", "TERMINAL_LOCAL_PERSISTENT"),
+    ("env_passthrough", "TERMINAL_ENV_PASSTHROUGH"),
+    ("shell_init_files", "TERMINAL_SHELL_INIT_FILES"),
+    ("auto_source_bashrc", "TERMINAL_AUTO_SOURCE_BASHRC"),
     ("home_mode", "TERMINAL_HOME_MODE"),
 ];
 
@@ -668,6 +905,17 @@ pub fn apply_terminal_config_to_env(
 
 pub fn terminal_value_for_env(value: &serde_json::Value) -> String {
     terminal_env_value(value)
+}
+
+/// `_terminal_env_value` for the complete per-profile policy scope: list/dict config values
+/// are serialized as JSON so `json.loads` / serde consumers accept them.
+pub fn terminal_policy_env_value(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            serde_json::to_string(value).unwrap_or_default()
+        }
+        other => terminal_env_value(other),
+    }
 }
 
 #[cfg(test)]
@@ -883,6 +1131,46 @@ mod tests {
             env.get("TERMINAL_DOCKER_IMAGE_PINNED").map(String::as_str),
             Some("0")
         );
+    }
+
+    #[test]
+    fn reads_remote_backend_and_scope_settings() {
+        let config = TerminalConfig::parse(
+            "terminal:\n  backend: ssh\n  ssh_host: box.example\n  ssh_user: dev\n  ssh_port: 2222\n  ssh_key: /keys/id\n  ssh_persistent: false\n  persistent_shell: false\n  degraded_mode: FAIL\n  temp_dir: /var/tmp/h\n  env_passthrough: [TOKEN, EMPTY]\n  shell_init_files: [/etc/profile.d/x.sh]\n  auto_source_bashrc: no\n  modal_mode: direct\n  modal_image: modal/img:1\n  daytona_image: day/img:2\n  vercel_runtime: node22\n  vercel_image: vercel/img:3\n",
+        )
+        .unwrap();
+        assert_eq!(config.ssh_host, "box.example");
+        assert_eq!(config.ssh_user, "dev");
+        assert_eq!(config.ssh_port, 2222);
+        assert_eq!(config.ssh_key, "/keys/id");
+        assert!(!config.ssh_persistent);
+        assert!(!config.persistent_shell);
+        assert_eq!(config.degraded_mode, "fail");
+        assert_eq!(config.temp_dir, "/var/tmp/h");
+        assert_eq!(config.env_passthrough, vec!["TOKEN", "EMPTY"]);
+        assert_eq!(config.shell_init_files, vec!["/etc/profile.d/x.sh"]);
+        assert!(!config.auto_source_bashrc);
+        assert_eq!(config.modal_mode, "direct");
+        assert_eq!(config.modal_image, "modal/img:1");
+        assert_eq!(config.daytona_image, "day/img:2");
+        assert_eq!(config.vercel_runtime, "node22");
+        assert_eq!(config.vercel_image, "vercel/img:3");
+
+        let env = |name: &str| match name {
+            "TERMINAL_SSH_HOST" => Some("env-box".to_owned()),
+            "TERMINAL_SSH_PORT" => Some("2200".to_owned()),
+            "TERMINAL_SSH_PERSISTENT" => Some("false".to_owned()),
+            "TERMINAL_MODAL_MODE" => Some("managed".to_owned()),
+            "TERMINAL_VERCEL_RUNTIME" => Some("node24".to_owned()),
+            _ => None,
+        };
+        let from_env = TerminalConfig::parse_with_env("terminal:\n  backend: ssh\n", env).unwrap();
+        assert_eq!(from_env.ssh_host, "env-box");
+        assert_eq!(from_env.ssh_port, 2200);
+        assert!(!from_env.ssh_persistent);
+        assert_eq!(from_env.modal_mode, "managed");
+        assert_eq!(from_env.vercel_runtime, "node24");
+        assert_eq!(from_env.ssh_user, "");
     }
 
     #[test]
