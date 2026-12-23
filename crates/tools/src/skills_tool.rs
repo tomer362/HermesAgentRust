@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
@@ -152,9 +153,29 @@ fn opt(value: Option<&str>) -> J {
     value.map_or(J::Null, |text| J::S(text.to_owned()))
 }
 
+/// A read-only skill registered by a hosted plugin (`ctx.register_skill`). `path` points at the
+/// plugin's `SKILL.md` and was validated by the plugin host to live inside the plugin directory.
+#[derive(Clone, Debug)]
+pub struct PluginSkill {
+    pub qualified_name: String,
+    pub namespace: String,
+    pub name: String,
+    pub path: PathBuf,
+    pub description: String,
+    pub frontmatter: Map<String, Value>,
+}
+
+impl PluginSkill {
+    fn directory(&self) -> Option<&Path> {
+        self.path.parent()
+    }
+}
+
 /// The profile's skills, as offered to the model.
+#[derive(Clone)]
 pub struct SkillsTool {
     profile: PathBuf,
+    plugin_skills: Arc<Vec<PluginSkill>>,
 }
 
 struct Entry {
@@ -162,13 +183,36 @@ struct Entry {
     /// What `skill_view` accepts: the declared name, or the exact path when names collide.
     load_name: String,
     frontmatter: Map<String, Value>,
+    /// Present for plugin-registered read-only skills; points at the validated skill directory.
+    plugin_dir: Option<PathBuf>,
 }
 
 impl SkillsTool {
     pub fn new(profile: &Path) -> Self {
         Self {
             profile: profile.to_owned(),
+            plugin_skills: Arc::new(Vec::new()),
         }
+    }
+
+    /// Attach read-only skills registered by the plugin host.
+    pub fn with_plugin_skills(mut self, skills: Vec<PluginSkill>) -> Self {
+        let mut combined = self.plugin_skills.as_ref().clone();
+        for skill in skills {
+            if !combined
+                .iter()
+                .any(|existing| existing.qualified_name == skill.qualified_name)
+            {
+                combined.push(skill);
+            }
+        }
+        self.plugin_skills = Arc::new(combined);
+        self
+    }
+
+    /// Read-only plugin skills attached to this tool, for delegation/prompt rebuilds.
+    pub fn plugin_skills(&self) -> &[PluginSkill] {
+        &self.plugin_skills
     }
 
     pub(crate) fn config(&self) -> Value {
@@ -199,9 +243,27 @@ impl SkillsTool {
                     load_name: meta.name.clone(),
                     meta,
                     frontmatter,
+                    plugin_dir: None,
                 }
             })
             .collect();
+        for skill in self.plugin_skills.iter() {
+            let Some(directory) = skill.directory() else {
+                continue;
+            };
+            entries.push(Entry {
+                meta: SkillMetadata {
+                    enabled: true,
+                    name: skill.qualified_name.clone(),
+                    description: skill.description.clone(),
+                    category: Some("plugin".to_owned()),
+                    path: format!("{}/{}", skill.namespace, skill.name),
+                },
+                load_name: skill.qualified_name.clone(),
+                frontmatter: skill.frontmatter.clone(),
+                plugin_dir: Some(directory.to_path_buf()),
+            });
+        }
         let names: Vec<String> = entries.iter().map(|e| e.meta.name.clone()).collect();
         for entry in &mut entries {
             if names
@@ -231,6 +293,20 @@ impl SkillsTool {
     fn read_skill_text(&self, relative: &str) -> Result<String, String> {
         let directory = self
             .open_skill_dir(relative)
+            .map_err(|error| error.to_string())?;
+        let bytes = read_skill_bytes(&directory).map_err(|error| format!("{error:#}"))?;
+        Ok(String::from_utf8_lossy(&bytes)
+            .trim_start_matches('\u{feff}')
+            .to_owned())
+    }
+
+    fn open_plugin_skill_dir(&self, directory: &Path) -> std::io::Result<Dir> {
+        Dir::open_ambient_dir(directory, ambient_authority())
+    }
+
+    fn read_plugin_skill_text(&self, directory: &Path) -> Result<String, String> {
+        let directory = self
+            .open_plugin_skill_dir(directory)
             .map_err(|error| error.to_string())?;
         let bytes = read_skill_bytes(&directory).map_err(|error| format!("{error:#}"))?;
         Ok(String::from_utf8_lossy(&bytes)
@@ -361,9 +437,18 @@ impl SkillsTool {
             Ok(entry) => entry,
             Err(response) => return response,
         };
-        let content = match self.read_skill_text(&entry.meta.path) {
-            Ok(content) => content,
-            Err(error) => {
+        let content = match (&entry.plugin_dir, self.read_skill_text(&entry.meta.path)) {
+            (Some(directory), _) => match self.read_plugin_skill_text(directory) {
+                Ok(content) => content,
+                Err(error) => {
+                    return fail(
+                        format!("Failed to read skill '{name}': {error}"),
+                        Vec::new(),
+                    );
+                }
+            },
+            (None, Ok(content)) => content,
+            (None, Err(error)) => {
                 return fail(
                     format!("Failed to read skill '{name}': {error}"),
                     Vec::new(),
@@ -377,9 +462,13 @@ impl SkillsTool {
                 vec![("readiness_status", J::S("unsupported".to_owned()))],
             );
         }
-        let resolved = frontmatter
-            .get("name")
-            .map_or_else(|| dir_name(&entry.meta.path), value_text);
+        let resolved = if entry.plugin_dir.is_some() {
+            entry.load_name.clone()
+        } else {
+            frontmatter
+                .get("name")
+                .map_or_else(|| dir_name(&entry.meta.path), value_text)
+        };
         if disabled.contains(&resolved) || disabled.contains(&entry.meta.path) {
             return fail(
                 format!(
@@ -388,7 +477,11 @@ impl SkillsTool {
                 Vec::new(),
             );
         }
-        let Ok(directory) = self.open_skill_dir(&entry.meta.path) else {
+        let directory_result = match &entry.plugin_dir {
+            Some(path) => self.open_plugin_skill_dir(path),
+            None => self.open_skill_dir(&entry.meta.path),
+        };
+        let Ok(directory) = directory_result else {
             return fail(format!("Failed to read skill '{name}'."), Vec::new());
         };
         if let Some(file_path) = file_path {
@@ -434,10 +527,19 @@ impl SkillsTool {
             ("tags", J::strings(&tag_list("tags"))),
             ("related_skills", J::strings(&tag_list("related_skills"))),
             ("content", J::S(content)),
-            ("path", J::S(format!("{}/SKILL.md", entry.meta.path))),
+            (
+                "path",
+                J::S(match &entry.plugin_dir {
+                    Some(directory) => directory.join("SKILL.md").display().to_string(),
+                    None => format!("{}/SKILL.md", entry.meta.path),
+                }),
+            ),
             (
                 "skill_dir",
-                J::S(skills_dir.join(&entry.meta.path).display().to_string()),
+                J::S(match &entry.plugin_dir {
+                    Some(directory) => directory.display().to_string(),
+                    None => skills_dir.join(&entry.meta.path).display().to_string(),
+                }),
             ),
             ("linked_files", linked_json),
             ("usage_hint", opt(usage_hint.as_deref())),
@@ -482,8 +584,13 @@ impl SkillsTool {
                 .map(|v| value_text(v).trim().trim_matches(['\'', '"']).to_owned())
                 .map(|text| clip_description(&text, limit))
                 .unwrap_or_default();
+            let category = if entry.plugin_dir.is_some() {
+                "plugins".to_owned()
+            } else {
+                index_category(&entry.meta.path)
+            };
             by_category
-                .entry(index_category(&entry.meta.path))
+                .entry(category)
                 .or_default()
                 .push((entry.load_name.clone(), description));
         }
@@ -580,18 +687,23 @@ fn locate<'a>(
     skills_dir: &Path,
     disabled: &std::collections::HashSet<String>,
 ) -> Result<&'a Entry, String> {
-    let direct = entries
-        .iter()
-        .find(|e| e.meta.path == name || fallthrough.is_some_and(|f| e.meta.path == f));
+    let matches_candidate = |e: &Entry, candidate: &str| {
+        e.meta.path == candidate
+            || e.load_name == candidate
+            || e.meta.name == candidate
+            || dir_name(&e.meta.path) == candidate
+            || e.meta.path.replace(':', "/") == candidate
+    };
+    let direct = entries.iter().find(|e| {
+        matches_candidate(e, name) || fallthrough.is_some_and(|f| matches_candidate(e, f))
+    });
     if let Some(entry) = direct {
         return Ok(entry);
     }
     let matches: Vec<&Entry> = entries
         .iter()
         .filter(|e| {
-            let by =
-                |candidate: &str| e.meta.name == candidate || dir_name(&e.meta.path) == candidate;
-            by(name) || fallthrough.is_some_and(by)
+            matches_candidate(e, name) || fallthrough.is_some_and(|f| matches_candidate(e, f))
         })
         .collect();
     match matches.as_slice() {

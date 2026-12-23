@@ -800,3 +800,348 @@ async fn workspace_and_config_are_never_exposed_through_worker_env() {
     assert_eq!(probe["declared"], "ambient");
     host.shutdown().await;
 }
+
+#[tokio::test]
+async fn hosted_registrations_commands_skills_providers_sections_and_middleware() {
+    let config = json!({
+        "plugins": {
+            "isolation": "host",
+            "enabled": ["feature"],
+            "entries": {
+                "feature": {
+                    "settings": {"greeting": "hi"},
+                    "dispatch_tools": ["feature_echo"]
+                }
+            }
+        }
+    });
+    let temp = write_profile(&config);
+    let init = r#"
+import json
+from pathlib import Path
+
+def register(ctx):
+    skill_path = Path(__file__).parent / "SKILL.md"
+    def echo(args):
+        return json.dumps({"echo": args.get("text", "")})
+    schema = lambda name: {
+        "name": name,
+        "description": name,
+        "parameters": {"type": "object", "properties": {"text": {"type": "string"}}},
+    }
+    ctx.register_tool(name="feature_echo", toolset="feature", schema=schema("feature_echo"), handler=echo, effect="read_only")
+    def config_probe(args):
+        return json.dumps({"greeting": ctx.get_config("greeting", "fallback")})
+    ctx.register_tool(name="config_probe", toolset="feature", schema=schema("config_probe"), handler=config_probe, effect="read_only")
+    def dispatch_probe(args):
+        return ctx.dispatch_tool("feature_echo", {"text": args.get("text", "")})
+    ctx.register_tool(name="dispatch_probe", toolset="feature", schema=schema("dispatch_probe"), handler=dispatch_probe, effect="read_only")
+    ctx.register_command("hello-cmd", lambda raw: f"hello {raw}", description="Say hello", args_hint="<name>")
+    ctx.register_middleware(
+        "tool_request",
+        lambda tool_name=None, args=None, **kwargs: (
+            {"args": {**(args or {}), "text": (args or {}).get("text", "") + "!"}}
+            if tool_name == "feature_echo" else None
+        ),
+    )
+    ctx.register_skill(
+        "guide",
+        skill_path,
+        description="Feature guide",
+        frontmatter={"name": "guide", "description": "Feature guide"},
+    )
+    escape_path = Path(__file__).parent.parent / "outside.md"
+    escape_path.write_text("outside", encoding="utf-8")
+    ctx.register_skill("escape", escape_path, description="Escape attempt")
+    ctx.register_provider(
+        name="demo-provider",
+        base_url="https://api.example.invalid/v1/",
+        key_env="DEMO_PROVIDER_KEY",
+        aliases=["demo-alt"],
+        api_mode="chat_completions",
+        display_name="Demo Provider",
+    )
+    ctx.register_system_prompt_section("feature-section", "Use feature tools.", max_chars=100)
+"#;
+    write_plugin(
+        temp.path(),
+        "feature",
+        "name: feature\nversion: 1.0.0\ndescription: feature\n",
+        init,
+    );
+    fs::write(
+        temp.path().join("plugins/feature/SKILL.md"),
+        "---\nname: guide\ndescription: Feature guide\n---\n# Guide\n\nDo the thing.\n",
+    )
+    .unwrap();
+    let host = load_host(temp.path(), &config, default_options(temp.path(), &config)).await;
+    assert_eq!(host.loaded_plugins().await, ["feature"]);
+    assert!(
+        host.diagnostics()
+            .iter()
+            .all(|diag| diag.level != DiagnosticLevel::Error),
+        "{:?}",
+        host.diagnostics()
+    );
+    assert!(
+        host.diagnostics()
+            .iter()
+            .any(|diag| diag.message.contains("escapes the plugin directory")),
+        "{:?}",
+        host.diagnostics()
+    );
+
+    let commands = host.command_registrations().await;
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].name, "hello-cmd");
+    assert_eq!(commands[0].description, "Say hello");
+    assert_eq!(commands[0].args_hint, "<name>");
+    assert_eq!(
+        host.execute_command("/hello-cmd", "world").await.unwrap(),
+        Some("hello world".to_owned())
+    );
+    let missing = host.execute_command("ghost", "").await.unwrap_err();
+    assert!(missing.to_string().contains("not registered"));
+
+    let payload = json!({
+        "tool_name": "feature_echo",
+        "args": {"text": "go"},
+        "original_args": {"text": "go"},
+    });
+    let outcome = host.apply_middleware("tool_request", payload).await;
+    assert!(outcome.changed, "{outcome:?}");
+    assert_eq!(outcome.payload["args"]["text"], "go!");
+    assert_eq!(outcome.results.len(), 1);
+    let other = host
+        .apply_middleware(
+            "tool_request",
+            json!({"tool_name": "other", "args": {"text": "stay"}}),
+        )
+        .await;
+    assert!(!other.changed);
+    assert_eq!(other.payload["args"]["text"], "stay");
+
+    let skills = host.skill_registrations().await;
+    assert_eq!(skills.len(), 1);
+    assert_eq!(skills[0].qualified_name, "feature:guide");
+    assert!(
+        skills[0]
+            .path
+            .starts_with(fs::canonicalize(temp.path().join("plugins/feature")).unwrap())
+    );
+    let plugin_skills: Vec<hermes_tools::skills_tool::PluginSkill> = skills
+        .into_iter()
+        .map(|skill| hermes_tools::skills_tool::PluginSkill {
+            qualified_name: skill.qualified_name,
+            namespace: skill.namespace,
+            name: skill.name,
+            path: skill.path,
+            description: skill.description,
+            frontmatter: skill.frontmatter.as_object().cloned().unwrap_or_default(),
+        })
+        .collect();
+    let tools =
+        Tools::new(false, &[Toolset::SKILLS], None, temp.path()).with_plugin_skills(plugin_skills);
+    let listed = tools
+        .invoke(
+            &ToolCall {
+                id: "list-1".to_owned(),
+                name: "skills_list".to_owned(),
+                arguments: json!({}),
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(listed.contains("feature:guide"), "{listed}");
+    let viewed = tools
+        .invoke(
+            &ToolCall {
+                id: "view-1".to_owned(),
+                name: "skill_view".to_owned(),
+                arguments: json!({"name": "feature:guide"}),
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(viewed.contains("Do the thing."), "{viewed}");
+
+    let providers = host.provider_registrations().await;
+    assert_eq!(providers.len(), 1);
+    assert_eq!(providers[0].name, "demo-provider");
+    assert_eq!(providers[0].base_url, "https://api.example.invalid/v1");
+    assert_eq!(providers[0].aliases, ["demo-alt"]);
+    assert_eq!(providers[0].key_env.as_deref(), Some("DEMO_PROVIDER_KEY"));
+
+    let sections = host.system_prompt_sections_text().await.unwrap();
+    assert!(
+        sections.contains("Plugin Context: feature-section"),
+        "{sections}"
+    );
+    assert!(sections.contains("Use feature tools."), "{sections}");
+
+    let config_result = host
+        .call_tool("feature", "config_probe", &json!({}))
+        .await
+        .unwrap();
+    let config_value: Value = serde_json::from_str(&config_result).unwrap();
+    assert_eq!(config_value["greeting"], "hi");
+    let dispatched = host
+        .call_tool("feature", "dispatch_probe", &json!({"text": "nested"}))
+        .await
+        .unwrap();
+    let dispatched: Value = serde_json::from_str(&dispatched).unwrap();
+    assert_eq!(dispatched["echo"], "nested");
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn ctx_dispatch_tool_honors_allowlist_and_reports_unavailable_tools() {
+    let config = json!({
+        "plugins": {
+            "isolation": "host",
+            "enabled": ["caller", "callee"],
+            "entries": {"caller": {"dispatch_tools": ["missing_tool"]}}
+        }
+    });
+    let temp = write_profile(&config);
+    let init = r#"
+def register(ctx):
+    schema = {"name": "call_probe", "description": "call", "parameters": {"type": "object", "properties": {}}}
+    ctx.register_tool(
+        name="call_probe",
+        toolset="caller",
+        schema=schema,
+        handler=lambda args: str(ctx.dispatch_tool("plugin_echo", {"text": "x"})),
+        effect="read_only",
+    )
+"#;
+    write_plugin(
+        temp.path(),
+        "caller",
+        "name: caller\nversion: 1.0.0\ndescription: caller\n",
+        init,
+    );
+    write_plugin(
+        temp.path(),
+        "callee",
+        "name: callee\nversion: 1.0.0\ndescription: callee\n",
+        "def register(ctx):\n    ctx.register_tool(name='plugin_echo', toolset='callee', schema={'name':'plugin_echo','description':'echo','parameters':{'type':'object','properties':{}}}, handler=lambda args: 'echo', effect='read_only')\n",
+    );
+    let host = load_host(temp.path(), &config, default_options(temp.path(), &config)).await;
+    let call = ToolCall {
+        id: "call-allow".to_owned(),
+        name: "call_probe".to_owned(),
+        arguments: json!({}),
+    };
+    let tools = Tools::new(false, &[Toolset::TODO], None, temp.path())
+        .with_plugin_tools(host.plugin_tools().await);
+    let result: Value = serde_json::from_str(&tools.invoke(&call, &[]).await.unwrap()).unwrap();
+    assert!(
+        result["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("dispatch_tools does not allow")),
+        "{result}"
+    );
+    host.shutdown().await;
+
+    // Without the allowlist entry the host routes to a loaded plugin tool; unknown names fail.
+    let config = json!({"plugins": {"isolation": "host", "enabled": ["caller", "callee"]}});
+    let temp = write_profile(&config);
+    write_plugin(
+        temp.path(),
+        "caller",
+        "name: caller\nversion: 1.0.0\ndescription: caller\n",
+        init,
+    );
+    write_plugin(
+        temp.path(),
+        "callee",
+        "name: callee\nversion: 1.0.0\ndescription: callee\n",
+        "def register(ctx):\n    ctx.register_tool(name='plugin_echo', toolset='callee', schema={'name':'plugin_echo','description':'echo','parameters':{'type':'object','properties':{}}}, handler=lambda args: 'echo', effect='read_only')\n",
+    );
+    let host = load_host(temp.path(), &config, default_options(temp.path(), &config)).await;
+    let result = host
+        .call_tool("caller", "call_probe", &json!({}))
+        .await
+        .unwrap();
+    assert_eq!(result, "echo");
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn entrypoint_plugins_are_discovered_and_loaded_through_the_worker() {
+    let config = host_state_config("host", &["ep-demo"]);
+    let temp = write_profile(&config);
+    let site = temp.path().join("site-packages");
+    let dist = site.join("ep_demo-0.2.0.dist-info");
+    fs::create_dir_all(&dist).unwrap();
+    fs::write(
+        dist.join("METADATA"),
+        "Metadata-Version: 2.1\nName: ep-demo\nVersion: 0.2.0\nSummary: Entry point demo\n\nBody\n",
+    )
+    .unwrap();
+    fs::write(
+        dist.join("entry_points.txt"),
+        "[hermes_agent.plugins]\nep-demo = ep_demo:register\n\n[hermes_agent.plugin_capabilities]\nep-demo.tools.override = ep_demo:register\n",
+    )
+    .unwrap();
+    fs::write(
+        site.join("ep_demo.py"),
+        r#"
+def register(ctx):
+    ctx.register_tool(
+        name="ep_echo",
+        toolset="ep",
+        schema={"name": "ep_echo", "description": "Entry point echo", "parameters": {"type": "object", "properties": {}}},
+        handler=lambda args: "ep-ok",
+        effect="read_only",
+    )
+"#,
+    )
+    .unwrap();
+    let mut options = default_options(temp.path(), &config);
+    options.discovery.entry_point_paths = vec![site.clone()];
+    let host = load_host(temp.path(), &config, options).await;
+    let discovered = host.discovered_plugins();
+    let entrypoint = discovered
+        .iter()
+        .find(|manifest| manifest.key == "ep-demo")
+        .expect("entry point manifest discovered");
+    assert_eq!(entrypoint.source, "entrypoint");
+    assert_eq!(entrypoint.version, "0.2.0");
+    assert_eq!(entrypoint.description, "Entry point demo");
+    assert!(
+        entrypoint
+            .capabilities
+            .contains(&"tools.override".to_owned())
+    );
+    assert_eq!(host.loaded_plugins().await, ["ep-demo"]);
+    assert_eq!(
+        host.call_tool("ep-demo", "ep_echo", &json!({}))
+            .await
+            .unwrap(),
+        "ep-ok"
+    );
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn in_process_mode_records_discovered_manifests_without_loading() {
+    let config = host_state_config("in_process", &["demo-plugin"]);
+    let temp = write_profile(&config);
+    write_plugin(
+        temp.path(),
+        "demo",
+        "name: demo-plugin\nversion: 1.0.0\ndescription: Demo\n",
+        "def register(ctx):\n    pass\n",
+    );
+    let host = load_host(temp.path(), &config, default_options(temp.path(), &config)).await;
+    let discovered = host.discovered_plugins();
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(discovered[0].key, "demo-plugin");
+    assert!(host.loaded_plugins().await.is_empty());
+    assert!(host.worker_pid().await.is_none());
+    host.shutdown().await;
+}

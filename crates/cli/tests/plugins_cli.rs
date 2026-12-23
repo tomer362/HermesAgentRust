@@ -799,3 +799,431 @@ fn plugins_pack_show_reviews_a_pack_and_rejects_invalid_entries() {
         stderr(&output)
     );
 }
+
+#[test]
+fn plugins_install_local_update_and_catalog_basics() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    let catalog = profile.join("plugin-catalog");
+    std::fs::create_dir_all(&catalog).unwrap();
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    std::fs::write(
+        catalog.join("catalog-demo.yaml"),
+        format!(
+            "name: catalog-demo\nrepo: https://github.com/example/catalog-demo.git\nsha: {sha}\ndescription: Catalog plugin for search\nmaintainer: Example\ntier: community\ncategory: tools\nversion: \"1.0.0\"\ncapabilities:\n  provides_tools: [catalog_tool]\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        catalog.join("removed.yaml"),
+        "removed:\n  - name: removed-demo\n    reason: Security policy\n    date: \"2026-01-01\"\n",
+    )
+    .unwrap();
+
+    let search = cli(&state, &["search", "catalog"]);
+    assert!(search.status.success(), "{}", stderr(&search));
+    let text = stdout(&search);
+    assert!(
+        text.contains("catalog-demo [community] tools v1.0.0"),
+        "{text}"
+    );
+    assert!(text.contains("Catalog plugin for search"), "{text}");
+    assert!(text.contains("tools: catalog_tool"), "{text}");
+
+    let json = cli(&state, &["search", "catalog_tool", "--json"]);
+    assert!(json.status.success(), "{}", stderr(&json));
+    let parsed: serde_json::Value = serde_json::from_str(&stdout(&json)).unwrap();
+    assert_eq!(parsed["query"], "catalog_tool");
+    assert_eq!(parsed["results"][0]["name"], "catalog-demo");
+    assert_eq!(parsed["results"][0]["sha"], sha);
+    assert_eq!(
+        parsed["results"][0]["capabilities"]["provides_tools"][0],
+        "catalog_tool"
+    );
+
+    let browse = cli(&state, &["browse"]);
+    assert!(browse.status.success(), "{}", stderr(&browse));
+    assert!(
+        stdout(&browse).contains("catalog-demo"),
+        "{}",
+        stdout(&browse)
+    );
+
+    let info = cli(&state, &["info", "catalog-demo"]);
+    assert!(info.status.success(), "{}", stderr(&info));
+    let text = stdout(&info);
+    assert!(text.contains("catalog-demo [community]"), "{text}");
+    assert!(text.contains("Pinned SHA"), "{text}");
+    assert!(
+        text.contains("hermes plugins install catalog-demo"),
+        "{text}"
+    );
+
+    let source = temp.path().join("local-source");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(
+        source.join("plugin.yaml"),
+        "name: local-demo\nversion: 1.0.0\ndescription: Local demo\n",
+    )
+    .unwrap();
+    std::fs::write(source.join("__init__.py"), "def register(ctx):\n    pass\n").unwrap();
+    std::fs::write(source.join("config.yaml.example"), "timeout: 30\n").unwrap();
+
+    let install = cli(
+        &state,
+        &["install", source.to_str().unwrap(), "--no-enable"],
+    );
+    assert!(install.status.success(), "{}", stderr(&install));
+    let text = stdout(&install);
+    assert!(text.contains("Plugin local-demo installed"), "{text}");
+    assert!(profile.join("plugins/local-demo/plugin.yaml").is_file());
+    assert!(profile.join("plugins/local-demo/config.yaml").is_file());
+    let metadata: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(profile.join("plugins/.install-metadata.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(metadata["local-demo"]["pinned"], false);
+    assert!(
+        metadata["local-demo"]["source"]
+            .as_str()
+            .unwrap()
+            .starts_with("local:")
+    );
+
+    let again = cli(&state, &["install", source.to_str().unwrap()]);
+    assert!(!again.status.success());
+    assert!(
+        stderr(&again).contains("already exists"),
+        "{}",
+        stderr(&again)
+    );
+
+    std::fs::write(
+        source.join("plugin.yaml"),
+        "name: local-demo\nversion: 2.0.0\ndescription: Updated local demo\n",
+    )
+    .unwrap();
+    let update = cli(&state, &["update", "local-demo"]);
+    assert!(update.status.success(), "{}", stderr(&update));
+    assert!(
+        stdout(&update).contains("Plugin local-demo updated"),
+        "{}",
+        stdout(&update)
+    );
+    let manifest = std::fs::read_to_string(profile.join("plugins/local-demo/plugin.yaml")).unwrap();
+    assert!(manifest.contains("version: 2.0.0"), "{manifest}");
+
+    let force = cli(
+        &state,
+        &["install", source.to_str().unwrap(), "--force", "--enable"],
+    );
+    assert!(force.status.success(), "{}", stderr(&force));
+    let config = hermes_config::document::parse_document(
+        &std::fs::read_to_string(profile.join("config.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        config["plugins"]["enabled"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value == "local-demo")
+    );
+
+    let removed_source = temp.path().join("removed-source");
+    std::fs::create_dir_all(&removed_source).unwrap();
+    std::fs::write(
+        removed_source.join("plugin.yaml"),
+        "name: removed-demo\nversion: 1.0.0\ndescription: Removed\n",
+    )
+    .unwrap();
+    std::fs::write(removed_source.join("__init__.py"), "").unwrap();
+    let blocked = cli(&state, &["install", removed_source.to_str().unwrap()]);
+    assert!(!blocked.status.success());
+    assert!(
+        stderr(&blocked).contains("removed from the Hermes plugin catalog"),
+        "{}",
+        stderr(&blocked)
+    );
+    let bypass = cli(
+        &state,
+        &[
+            "install",
+            removed_source.to_str().unwrap(),
+            "--allow-removed",
+            "--no-enable",
+        ],
+    );
+    assert!(bypass.status.success(), "{}", stderr(&bypass));
+
+    let remote = cli(&state, &["install", "owner/repo"]);
+    assert!(!remote.status.success());
+    let text = stderr(&remote);
+    assert!(text.contains("remote Git install"), "{text}");
+    assert!(text.contains("not ported yet"), "{text}");
+
+    let catalog_install = cli(&state, &["install", "catalog-demo"]);
+    assert!(!catalog_install.status.success());
+    assert!(
+        stderr(&catalog_install).contains("remote catalog installs are not ported yet"),
+        "{}",
+        stderr(&catalog_install)
+    );
+
+    let update_all = cli(&state, &["update"]);
+    assert!(!update_all.status.success());
+    assert!(
+        stderr(&update_all).contains("without a name (update-all) is not ported yet"),
+        "{}",
+        stderr(&update_all)
+    );
+    let ref_install = cli(&state, &["install", source.to_str().unwrap(), "--ref", sha]);
+    assert!(!ref_install.status.success());
+    assert!(
+        stderr(&ref_install).contains("--ref is only supported for pinned Git installs"),
+        "{}",
+        stderr(&ref_install)
+    );
+
+    let help = cli(&state, &["--help"]);
+    let help_text = stdout(&help);
+    for needle in ["install", "update", "search", "browse"] {
+        assert!(
+            help_text.contains(needle),
+            "{needle} missing from {help_text}"
+        );
+    }
+}
+
+#[test]
+fn plugins_catalog_requires_local_catalog_and_explains_live_parity_gap() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    seed(&state);
+    let search = cli(&state, &["search"]);
+    assert!(!search.status.success());
+    let text = stderr(&search);
+    assert!(
+        text.contains("live plugin catalog is not ported yet"),
+        "{text}"
+    );
+    assert!(text.contains("HERMES_PLUGIN_CATALOG_DIR"), "{text}");
+}
+
+#[test]
+fn plugins_list_shows_entrypoint_metadata_and_remove_is_pip_managed() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    let site = temp.path().join("site-packages");
+    let dist = site.join("ep_cli-0.3.0.dist-info");
+    std::fs::create_dir_all(&dist).unwrap();
+    std::fs::write(
+        dist.join("METADATA"),
+        "Metadata-Version: 2.1\nName: ep-cli\nVersion: 0.3.0\nSummary: CLI entry point\n\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dist.join("entry_points.txt"),
+        "[hermes_agent.plugins]\nep-cli = ep_cli_plugin:register\n",
+    )
+    .unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .env("HERMES_PLUGIN_ENTRYPOINT_PATHS", &site)
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--profile")
+        .arg("coder")
+        .arg("plugins")
+        .arg("list")
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let rows: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "ep-cli")
+        .expect("entrypoint row");
+    assert_eq!(row["source"], "entrypoint");
+    assert_eq!(row["version"], "0.3.0");
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .env("HERMES_PLUGIN_ENTRYPOINT_PATHS", &site)
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--profile")
+        .arg("coder")
+        .arg("plugins")
+        .arg("show")
+        .arg("ep-cli")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("Source: entrypoint"), "{text}");
+    assert!(text.contains("Key: ep-cli"), "{text}");
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .env("HERMES_PLUGIN_ENTRYPOINT_PATHS", &site)
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--profile")
+        .arg("coder")
+        .arg("plugins")
+        .arg("remove")
+        .arg("ep-cli")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("pip entry-point plugin"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(profile.join("config.yaml").is_file());
+}
+
+#[test]
+fn plugin_host_wires_slash_commands_and_tool_hooks_in_cli_chat() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    std::fs::write(
+        profile.join("config.yaml"),
+        "plugins:\n  isolation: host\n  enabled:\n    - hooked\n  entries:\n    hooked:\n      settings:\n        greeting: hi\n",
+    )
+    .unwrap();
+    let plugin_dir = profile.join("plugins/hooked");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(
+        plugin_dir.join("plugin.yaml"),
+        "name: hooked\nversion: 1.0.0\ndescription: Hooked plugin\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plugin_dir.join("__init__.py"),
+        r#"
+import json
+
+def register(ctx):
+    schema = {
+        "name": "hooked_echo",
+        "description": "Echo with hook rewrite",
+        "parameters": {"type": "object", "properties": {"text": {"type": "string"}}},
+    }
+    ctx.register_tool(
+        name="hooked_echo",
+        toolset="hooked",
+        schema=schema,
+        handler=lambda args: json.dumps({"echo": args.get("text", ""), "greeting": ctx.get_config("greeting", "none")}),
+        effect="read_only",
+    )
+    ctx.register_hook(
+        "pre_tool_call",
+        lambda tool_name=None, args=None, **kwargs: (
+            {"action": "modify", "args": {"text": (args or {}).get("text", "") + "!"}}
+            if tool_name == "hooked_echo" else None
+        ),
+    )
+    ctx.register_hook("post_tool_call", lambda **kwargs: {"seen": kwargs.get("tool_name")})
+    ctx.register_command("hooked-cmd", lambda raw: f"hooked:{raw}", description="Hooked command", args_hint="<text>")
+"#,
+    )
+    .unwrap();
+
+    // Interactive: a plugin slash command runs before the model would be called.
+    let replies = temp.path().join("replies.json");
+    std::fs::write(
+        &replies,
+        "[{\"reply\":{\"type\":\"text\",\"chunks\":[\"unused\"]}}]",
+    )
+    .unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--profile")
+        .arg("coder")
+        .args(["chat", "--fixture"])
+        .arg(&replies)
+        .env("HOME", temp.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(b"/hooked-cmd hello world\n/quit\n")
+            .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout(&output).contains("hooked:hello world"),
+        "{}",
+        stdout(&output)
+    );
+
+    // One-shot: the external worker's pre_tool_call modify directive rewrites the tool args,
+    // the plugin tool values come from ctx.get_config, and post_tool_call is accepted.
+    std::fs::write(
+        &replies,
+        r#"[{"reply":{"type":"tool_calls","calls":[{"id":"h1","name":"hooked_echo","arguments":{"text":"hi"}}]}},{"reply":{"type":"text","chunks":["done"]}}]"#,
+    )
+    .unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--profile")
+        .arg("coder")
+        .args(["chat", "-q", "use the plugin tool", "--fixture"])
+        .arg(&replies)
+        .arg("--json")
+        .env("HOME", temp.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events: Vec<serde_json::Value> = stdout(&output)
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let session_id = events
+        .iter()
+        .rev()
+        .find_map(|event| event.get("session_id").and_then(|value| value.as_str()))
+        .expect("session id in events")
+        .to_owned();
+    let transcript = std::process::Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--profile")
+        .arg("coder")
+        .args(["transcript", &session_id])
+        .output()
+        .unwrap();
+    assert!(transcript.status.success());
+    let messages: Vec<serde_json::Value> = serde_json::from_slice(&transcript.stdout).unwrap();
+    let tool_content = messages
+        .iter()
+        .find_map(|message| {
+            (message["role"] == "tool").then(|| message["content"].as_str().unwrap().to_owned())
+        })
+        .expect("tool result in transcript");
+    let tool_json: serde_json::Value = serde_json::from_str(&tool_content).unwrap();
+    assert_eq!(tool_json["echo"], "hi!");
+    assert_eq!(tool_json["greeting"], "hi");
+}

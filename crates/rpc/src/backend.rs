@@ -395,6 +395,10 @@ impl ToolDispatcher for ProfileTools {
         self.inner.set_cancel(cancel);
     }
 
+    fn turn_hooks(&self) -> Option<&dyn hermes_runtime::TurnHooks> {
+        self.inner.turn_hooks()
+    }
+
     async fn invoke(
         &self,
         call: &hermes_contracts::ToolCall,

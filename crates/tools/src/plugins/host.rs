@@ -23,10 +23,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Weak;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use hermes_config::credentials::ProfileEnv;
 use hermes_config::document as doc;
 use hermes_config::profile_config;
@@ -36,14 +38,16 @@ use tokio_util::sync::CancellationToken;
 
 use crate::mcp::content::{bound_error_text, sanitize_error, tool_error_json};
 use crate::registry::{self, EffectClass};
+use hermes_runtime::TurnHooks;
 
 use super::manifest::{
-    PluginManifest, discover_plugins, enabled_selection, is_enabled, load_order,
+    PluginDiscoveryOptions, PluginManifest, discover_plugins_with_options, enabled_selection,
+    is_enabled, load_order,
 };
 use super::worker::{
     DEFAULT_HOOK_TIMEOUT, DEFAULT_LOAD_TIMEOUT, DEFAULT_RESTART_BUDGET, DEFAULT_RESTART_WINDOW,
-    DEFAULT_TOOL_TIMEOUT, IsolationMode, MAX_HOOK_TIMEOUT, MAX_LOAD_TIMEOUT, WorkerClient,
-    WorkerConfig, WorkerError, shutdown_worker, worker_request,
+    DEFAULT_TOOL_TIMEOUT, HostRequestHandler, IsolationMode, MAX_HOOK_TIMEOUT, MAX_LOAD_TIMEOUT,
+    WorkerClient, WorkerConfig, WorkerError, shutdown_worker, worker_request,
 };
 
 /// Maximum model-facing plugin tool result size (chars), matching MCP's hard cap.
@@ -51,6 +55,20 @@ pub const MAX_PLUGIN_TOOL_RESULT_CHARS: usize = 2_000_000;
 const MAX_DESCRIPTION_CHARS: usize = 8_000;
 const MAX_TOOL_NAME_CHARS: usize = 64;
 const MAX_HOOK_NAME_CHARS: usize = 128;
+
+/// Optional host-side dispatcher for `ctx.dispatch_tool` calls from plugins. When unset the
+/// host's bounded default dispatches to hosted plugin tools (subject to the calling plugin's
+/// `plugins.entries.<key>.dispatch_tools` allowlist); native tool dispatch remains a seam for
+/// a host that can supply the live tool set.
+#[async_trait]
+pub trait HostToolDispatch: Send + Sync {
+    async fn dispatch_tool(
+        &self,
+        plugin_key: &str,
+        tool_name: &str,
+        arguments: &Value,
+    ) -> Result<String, WorkerError>;
+}
 
 /// Options for one plugin host instance. Defaults come from the profile config
 /// (`plugins.isolation`, `plugins.host.launcher`, `plugins.load_timeout_seconds`,
@@ -69,6 +87,10 @@ pub struct PluginRuntimeOptions {
     pub start_timeout: Duration,
     pub restart_budget: usize,
     pub restart_window: Duration,
+    /// Discovery seams: opt-in project plugins and entry-point metadata paths.
+    pub discovery: PluginDiscoveryOptions,
+    /// Optional host-side native tool dispatcher for `ctx.dispatch_tool`.
+    pub host_tool_dispatcher: Option<Arc<dyn HostToolDispatch>>,
 }
 
 impl PluginRuntimeOptions {
@@ -114,6 +136,8 @@ impl PluginRuntimeOptions {
             start_timeout: super::worker::DEFAULT_START_TIMEOUT,
             restart_budget: DEFAULT_RESTART_BUDGET,
             restart_window: DEFAULT_RESTART_WINDOW,
+            discovery: PluginDiscoveryOptions::from_env(),
+            host_tool_dispatcher: None,
         }
     }
 }
@@ -145,6 +169,22 @@ fn bounded_seconds(value: Option<f64>, default: Duration, max: Duration) -> Dura
     }
 }
 
+fn base_worker_config(profile: &Path, options: &PluginRuntimeOptions) -> WorkerConfig {
+    let mut config = WorkerConfig::for_profile(profile);
+    config.command = options.worker_command.clone();
+    config.launcher = options.launcher.clone();
+    if let Some(ambient) = &options.ambient_env {
+        config.ambient_env = ambient.clone();
+    }
+    if let Some(profile_env) = &options.profile_env {
+        config.profile_env = profile_env.clone();
+    }
+    config.start_timeout = options.start_timeout;
+    config.max_restarts = options.restart_budget;
+    config.restart_window = options.restart_window;
+    config
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiagnosticLevel {
@@ -157,6 +197,62 @@ pub struct PluginDiagnostic {
     pub plugin: Option<String>,
     pub level: DiagnosticLevel,
     pub message: String,
+}
+
+/// One plugin-registered slash command (`ctx.register_command`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct PluginCommandRegistration {
+    #[serde(skip_serializing)]
+    pub plugin_key: String,
+    pub name: String,
+    pub description: String,
+    pub args_hint: String,
+    pub argument_mode: Option<String>,
+    pub busy_policy: Option<String>,
+}
+
+/// One plugin-registered skill (`ctx.register_skill`). The path is validated to live inside the
+/// plugin directory and canonicalized before being exposed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginSkillRegistration {
+    pub plugin_key: String,
+    pub qualified_name: String,
+    pub namespace: String,
+    pub name: String,
+    pub path: PathBuf,
+    pub description: String,
+    pub frontmatter: Value,
+}
+
+/// One data-only model provider profile (`ctx.register_provider`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct PluginProviderRegistration {
+    pub plugin_key: String,
+    pub name: String,
+    pub base_url: String,
+    pub key_env: Option<String>,
+    pub aliases: Vec<String>,
+    pub api_mode: Option<String>,
+    pub display_name: Option<String>,
+    pub model: Option<String>,
+}
+
+/// One bounded system prompt section (`ctx.register_system_prompt_section`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct PluginSystemPromptSection {
+    #[serde(skip_serializing)]
+    pub plugin_key: String,
+    pub id: String,
+    pub content: String,
+    pub position: String,
+}
+
+/// Outcome of applying one request middleware chain.
+#[derive(Clone, Debug)]
+pub struct MiddlewareOutcome {
+    pub payload: Value,
+    pub changed: bool,
+    pub results: Vec<Value>,
 }
 
 /// One registered plugin tool with its host-enforced metadata.
@@ -267,10 +363,25 @@ fn bound_tool_result(result: String) -> String {
     out
 }
 
+struct AppliedRegistrations {
+    tools: Vec<PluginToolRegistration>,
+    hooks: BTreeSet<String>,
+    commands: Vec<PluginCommandRegistration>,
+    skills: Vec<PluginSkillRegistration>,
+    middleware: BTreeSet<String>,
+    providers: Vec<PluginProviderRegistration>,
+    sections: Vec<PluginSystemPromptSection>,
+}
+
 struct LoadedPlugin {
     manifest: PluginManifest,
     tools: Vec<PluginToolRegistration>,
     hooks: BTreeSet<String>,
+    commands: Vec<PluginCommandRegistration>,
+    skills: Vec<PluginSkillRegistration>,
+    middleware: BTreeSet<String>,
+    providers: Vec<PluginProviderRegistration>,
+    sections: Vec<PluginSystemPromptSection>,
     loaded: bool,
     load_failed: bool,
 }
@@ -282,10 +393,10 @@ struct HostState {
     loaded_generation: Option<u64>,
 }
 
-/// One profile's plugin host. Construct with [`PluginHost::load_profile`] (or
-/// [`PluginHost::load_with_options`] for tests), then attach [`Self::plugin_tools`] to the
-/// dispatcher and call [`Self::invoke_hook`] at lifecycle points.
-pub struct PluginHost {
+/// Shared interior of a [`PluginHost`]. `PluginHost` is a cheap Arc handle so nested worker
+/// requests (`ctx.dispatch_tool`) can call back into the same host without a second state copy.
+/// Shared state behind a [`PluginHost`] handle.
+pub struct HostInner {
     profile: PathBuf,
     isolation: IsolationMode,
     config: Value,
@@ -294,7 +405,75 @@ pub struct PluginHost {
     state: AsyncMutex<HostState>,
     lifecycle: AsyncMutex<()>,
     diagnostics: StdMutex<Vec<PluginDiagnostic>>,
+    discovered: StdMutex<Vec<PluginManifest>>,
     calls: AtomicU64,
+    dispatch_depth: AtomicU64,
+}
+
+/// One profile's plugin host. Construct with [`PluginHost::load_profile`] (or
+/// [`PluginHost::load_with_options`] for tests), then attach [`Self::plugin_tools`] to the
+/// dispatcher and call [`Self::invoke_hook`] at lifecycle points.
+pub struct PluginHost {
+    inner: Arc<HostInner>,
+}
+
+impl std::ops::Deref for PluginHost {
+    type Target = HostInner;
+
+    fn deref(&self) -> &HostInner {
+        &self.inner
+    }
+}
+
+struct HostRequestAdapter {
+    host: Weak<HostInner>,
+}
+
+#[async_trait]
+impl HostRequestHandler for HostRequestAdapter {
+    async fn handle_host_request(&self, method: &str, params: Value) -> Result<Value, WorkerError> {
+        let Some(inner) = self.host.upgrade() else {
+            return Err(WorkerError::Closed(
+                "plugin host is no longer available".to_owned(),
+            ));
+        };
+        let host = PluginHost { inner };
+        match method {
+            "dispatch_tool" => {
+                let plugin_key = params
+                    .get("plugin")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let tool_name = params
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let arguments = params.get("args").cloned().unwrap_or(Value::Null);
+                let result = host
+                    .dispatch_tool_from_plugin(plugin_key, tool_name, &arguments)
+                    .await?;
+                Ok(Value::String(result))
+            }
+            "get_config" => {
+                let plugin_key = params
+                    .get("plugin")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let key = params
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let default = params.get("default").cloned().unwrap_or(Value::Null);
+                Ok(host
+                    .plugin_config_lookup(plugin_key, key)
+                    .await
+                    .unwrap_or(default))
+            }
+            other => Err(WorkerError::Protocol(format!(
+                "unknown host request method {other:?}"
+            ))),
+        }
+    }
 }
 
 impl PluginHost {
@@ -312,73 +491,82 @@ impl PluginHost {
         Ok(Self::load_with_options(profile, config, options).await)
     }
 
-    /// Build a host with explicit options/config. Does no work when isolation is `in_process`.
+    /// Build a host with explicit options/config. Discovery always records the manifests known
+    /// to this profile (in-process seam); only `plugins.isolation: host` starts the external
+    /// Python worker and loads enabled plugins.
     pub async fn load_with_options(
         profile: &Path,
         config: Value,
         options: PluginRuntimeOptions,
     ) -> Self {
-        let mut host = Self::new(profile, config.clone(), options.clone());
-        if options.isolation != IsolationMode::Host {
-            return host;
+        let (manifests, mut diagnostic_messages) =
+            discover_plugins_with_options(profile, &options.discovery);
+        let discovered = manifests.clone();
+        let mut worker_config = base_worker_config(profile, &options);
+        let mut to_load: Vec<PluginManifest> = Vec::new();
+        if options.isolation == IsolationMode::Host {
+            let (enabled, disabled) = enabled_selection(&config);
+            let selected: Vec<PluginManifest> = manifests
+                .into_iter()
+                .filter(|manifest| is_enabled(manifest, &enabled, &disabled))
+                .collect();
+            if !selected.is_empty() {
+                let (order, order_diagnostics) = load_order(&selected);
+                diagnostic_messages.extend(order_diagnostics);
+                let by_key: BTreeMap<String, PluginManifest> = selected
+                    .into_iter()
+                    .map(|manifest| (manifest.key.clone(), manifest))
+                    .collect();
+                let all_manifests: Vec<PluginManifest> = by_key.values().cloned().collect();
+                worker_config = worker_config.with_declared_envs(&all_manifests);
+                for key in order {
+                    if let Some(manifest) = by_key.get(&key) {
+                        to_load.push(manifest.clone());
+                    }
+                }
+            }
         }
-        let (manifests, discover_diagnostics) = discover_plugins(profile);
-        host.push_diagnostics(None, DiagnosticLevel::Warning, discover_diagnostics);
-        let (enabled, disabled) = enabled_selection(&config);
-        let selected: Vec<PluginManifest> = manifests
+        let diagnostics = diagnostic_messages
             .into_iter()
-            .filter(|manifest| is_enabled(manifest, &enabled, &disabled))
+            .map(|message| PluginDiagnostic {
+                plugin: None,
+                level: DiagnosticLevel::Warning,
+                message,
+            })
             .collect();
-        if selected.is_empty() {
-            return host;
-        }
-        let (order, order_diagnostics) = load_order(&selected);
-        host.push_diagnostics(None, DiagnosticLevel::Warning, order_diagnostics);
-        let by_key: BTreeMap<String, PluginManifest> = selected
-            .into_iter()
-            .map(|manifest| (manifest.key.clone(), manifest))
-            .collect();
-
-        // Worker env is scoped to all enabled plugins' declared variables.
-        let all_manifests: Vec<PluginManifest> = by_key.values().cloned().collect();
-        let worker_config = host.worker_config(&all_manifests);
-        host.worker = WorkerClient::new(worker_config);
-
-        for key in order {
-            let Some(manifest) = by_key.get(&key).cloned() else {
-                continue;
-            };
+        let inner = HostInner {
+            profile: profile.to_path_buf(),
+            isolation: options.isolation,
+            config,
+            options,
+            worker: WorkerClient::new(worker_config),
+            state: AsyncMutex::new(HostState::default()),
+            lifecycle: AsyncMutex::new(()),
+            diagnostics: StdMutex::new(diagnostics),
+            discovered: StdMutex::new(discovered),
+            calls: AtomicU64::new(0),
+            dispatch_depth: AtomicU64::new(0),
+        };
+        let host = Self {
+            inner: Arc::new(inner),
+        };
+        host.worker
+            .set_host_handler(Some(Arc::new(HostRequestAdapter {
+                host: Arc::downgrade(&host.inner),
+            })));
+        for manifest in to_load {
             host.load_one(manifest).await;
         }
         host
     }
 
-    fn new(profile: &Path, config: Value, options: PluginRuntimeOptions) -> Self {
-        let profile = profile.to_path_buf();
-        let mut worker_config = WorkerConfig::for_profile(&profile);
-        worker_config.command = options.worker_command.clone();
-        worker_config.launcher = options.launcher.clone();
-        if let Some(ambient) = &options.ambient_env {
-            worker_config.ambient_env = ambient.clone();
-        }
-        if let Some(profile_env) = &options.profile_env {
-            worker_config.profile_env = profile_env.clone();
-        }
-        worker_config.start_timeout = options.start_timeout;
-        worker_config.max_restarts = options.restart_budget;
-        worker_config.restart_window = options.restart_window;
-        let worker = WorkerClient::new(worker_config);
-        Self {
-            profile,
-            isolation: options.isolation,
-            config,
-            options,
-            worker,
-            state: AsyncMutex::new(HostState::default()),
-            lifecycle: AsyncMutex::new(()),
-            diagnostics: StdMutex::new(Vec::new()),
-            calls: AtomicU64::new(0),
-        }
+    /// Manifests discovered for this profile, including entry-point/project seams, before the
+    /// enable gate and before any worker starts (the in-process discovery surface).
+    pub fn discovered_plugins(&self) -> Vec<PluginManifest> {
+        self.discovered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub fn isolation(&self) -> IsolationMode {
@@ -413,33 +601,6 @@ impl PluginHost {
                 message: message.into(),
             });
         }
-    }
-
-    fn push_diagnostics(
-        &self,
-        plugin: Option<&str>,
-        level: DiagnosticLevel,
-        messages: impl IntoIterator<Item = String>,
-    ) {
-        for message in messages {
-            self.push_diagnostic(plugin, level, message);
-        }
-    }
-
-    fn worker_config(&self, manifests: &[PluginManifest]) -> WorkerConfig {
-        let mut config = WorkerConfig::for_profile(&self.profile);
-        config.command = self.options.worker_command.clone();
-        config.launcher = self.options.launcher.clone();
-        if let Some(ambient) = &self.options.ambient_env {
-            config.ambient_env = ambient.clone();
-        }
-        if let Some(profile_env) = &self.options.profile_env {
-            config.profile_env = profile_env.clone();
-        }
-        config.start_timeout = self.options.start_timeout;
-        config.max_restarts = self.options.restart_budget;
-        config.restart_window = self.options.restart_window;
-        config.with_declared_envs(manifests)
     }
 
     fn config_entry(&self, manifest: &PluginManifest) -> Option<&Value> {
@@ -508,12 +669,12 @@ impl PluginHost {
 
     async fn load_one(&self, manifest: PluginManifest) {
         let plugin_key = manifest.key.clone();
-        if !manifest.dir.join("__init__.py").is_file() {
+        if !manifest.is_entrypoint() && !manifest.dir.join("__init__.py").is_file() {
             self.push_diagnostic(
                 Some(&plugin_key),
                 DiagnosticLevel::Error,
                 format!(
-                    "Plugin '{}' has no __init__.py; only Python directory plugins load in the external plugin worker",
+                    "Plugin '{}' has no __init__.py; only Python directory and entry-point plugins load in the external plugin worker",
                     manifest.name
                 ),
             );
@@ -530,6 +691,11 @@ impl PluginHost {
                     manifest: manifest.clone(),
                     tools: Vec::new(),
                     hooks: BTreeSet::new(),
+                    commands: Vec::new(),
+                    skills: Vec::new(),
+                    middleware: BTreeSet::new(),
+                    providers: Vec::new(),
+                    sections: Vec::new(),
                     loaded: false,
                     load_failed: false,
                 },
@@ -558,14 +724,16 @@ impl PluginHost {
         .await;
         match outcome {
             Ok(response) => {
-                let tools = self.apply_registration(&manifest, &response).await;
-                let hooks = parse_hooks(&manifest, &response, |message| {
-                    self.push_diagnostic(Some(&plugin_key), DiagnosticLevel::Warning, message)
-                });
+                let applied = self.apply_response(&manifest, &response).await;
                 let mut state = self.state.lock().await;
                 if let Some(plugin) = state.plugins.get_mut(&plugin_key) {
-                    plugin.tools = tools;
-                    plugin.hooks = hooks;
+                    plugin.tools = applied.tools;
+                    plugin.hooks = applied.hooks;
+                    plugin.commands = applied.commands;
+                    plugin.skills = applied.skills;
+                    plugin.middleware = applied.middleware;
+                    plugin.providers = applied.providers;
+                    plugin.sections = applied.sections;
                     plugin.loaded = true;
                 }
                 if self.worker.generation() == 0 {
@@ -635,14 +803,16 @@ impl PluginHost {
                 .await
                 {
                     Ok(response) => {
-                        let tools = self.apply_registration(&manifest, &response).await;
-                        let hooks = parse_hooks(&manifest, &response, |message| {
-                            self.push_diagnostic(Some(&key), DiagnosticLevel::Warning, message)
-                        });
+                        let applied = self.apply_response(&manifest, &response).await;
                         let mut state = self.state.lock().await;
                         if let Some(plugin) = state.plugins.get_mut(&key) {
-                            plugin.tools = tools;
-                            plugin.hooks = hooks;
+                            plugin.tools = applied.tools;
+                            plugin.hooks = applied.hooks;
+                            plugin.commands = applied.commands;
+                            plugin.skills = applied.skills;
+                            plugin.middleware = applied.middleware;
+                            plugin.providers = applied.providers;
+                            plugin.sections = applied.sections;
                         }
                     }
                     Err(error) if error.is_timeout() || error.is_closed() => {
@@ -689,6 +859,515 @@ impl PluginHost {
     async fn ensure_worker_ready(&self) -> Result<(), WorkerError> {
         let _lifecycle = self.lifecycle.lock().await;
         self.ensure_worker_ready_locked().await
+    }
+
+    async fn apply_response(
+        &self,
+        manifest: &PluginManifest,
+        response: &Value,
+    ) -> AppliedRegistrations {
+        let plugin_key = manifest.key.clone();
+        let tools = self.apply_registration(manifest, response).await;
+        let hooks = parse_hooks(manifest, response, |message| {
+            self.push_diagnostic(Some(&plugin_key), DiagnosticLevel::Warning, message)
+        });
+        let middleware = parse_middleware(manifest, response, |message| {
+            self.push_diagnostic(Some(&plugin_key), DiagnosticLevel::Warning, message)
+        });
+        let commands = self.apply_commands(manifest, response).await;
+        let skills = self.apply_skills(manifest, response).await;
+        let providers = self.apply_providers(manifest, response).await;
+        let sections = self.apply_sections(manifest, response).await;
+        AppliedRegistrations {
+            tools,
+            hooks,
+            commands,
+            skills,
+            middleware,
+            providers,
+            sections,
+        }
+    }
+
+    async fn apply_commands(
+        &self,
+        manifest: &PluginManifest,
+        response: &Value,
+    ) -> Vec<PluginCommandRegistration> {
+        let plugin_key = manifest.key.clone();
+        let Some(items) = response.get("commands").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let mut commands = Vec::new();
+        let mut local_names = BTreeSet::new();
+        for item in items {
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_owned();
+            if !valid_command_name(&name) {
+                self.push_diagnostic(
+                    Some(&plugin_key),
+                    DiagnosticLevel::Warning,
+                    format!("ignoring plugin command with invalid name {name:?}"),
+                );
+                continue;
+            }
+            if !local_names.insert(name.clone()) {
+                self.push_diagnostic(
+                    Some(&plugin_key),
+                    DiagnosticLevel::Warning,
+                    format!("plugin registered duplicate command '/{name}'; first kept"),
+                );
+                continue;
+            }
+            {
+                let state = self.state.lock().await;
+                let collision = state.plugins.iter().any(|(other_key, other)| {
+                    other_key != &plugin_key
+                        && other.commands.iter().any(|command| command.name == name)
+                });
+                if collision {
+                    self.push_diagnostic(
+                        Some(&plugin_key),
+                        DiagnosticLevel::Warning,
+                        format!("plugin command '/{name}' is already registered by another plugin; skipped"),
+                    );
+                    continue;
+                }
+            }
+            let clean = |key: &str, limit: usize| {
+                item.get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .chars()
+                    .take(limit)
+                    .collect::<String>()
+            };
+            let description = clean("description", 1_000);
+            let args_hint = clean("args_hint", 200);
+            let argument_mode = item
+                .get("argument_mode")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|mode| matches!(*mode, "options" | "text" | "mixed"))
+                .map(str::to_owned);
+            let busy_policy = item
+                .get("busy_policy")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|policy| *policy == "dispatch")
+                .map(str::to_owned);
+            commands.push(PluginCommandRegistration {
+                plugin_key: plugin_key.clone(),
+                name,
+                description,
+                args_hint,
+                argument_mode,
+                busy_policy,
+            });
+        }
+        commands
+    }
+
+    async fn apply_skills(
+        &self,
+        manifest: &PluginManifest,
+        response: &Value,
+    ) -> Vec<PluginSkillRegistration> {
+        let plugin_key = manifest.key.clone();
+        let Some(items) = response.get("skills").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let plugin_root =
+            std::fs::canonicalize(&manifest.dir).unwrap_or_else(|_| manifest.dir.clone());
+        let mut skills = Vec::new();
+        let mut local_names = BTreeSet::new();
+        for item in items {
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_owned();
+            if !valid_skill_name(&name) {
+                self.push_diagnostic(
+                    Some(&plugin_key),
+                    DiagnosticLevel::Warning,
+                    format!("ignoring plugin skill with invalid name {name:?}"),
+                );
+                continue;
+            }
+            if !local_names.insert(name.clone()) {
+                self.push_diagnostic(
+                    Some(&plugin_key),
+                    DiagnosticLevel::Warning,
+                    format!("plugin registered duplicate skill '{name}'; first kept"),
+                );
+                continue;
+            }
+            let namespace = item
+                .get("namespace")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|namespace| !namespace.is_empty())
+                .unwrap_or(&manifest.name)
+                .to_owned();
+            let qualified_name = format!("{namespace}:{name}");
+            let Some(raw_path) = item
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+            else {
+                self.push_diagnostic(
+                    Some(&plugin_key),
+                    DiagnosticLevel::Warning,
+                    format!("plugin skill '{qualified_name}' has no path; skipped"),
+                );
+                continue;
+            };
+            let candidate = PathBuf::from(raw_path);
+            let candidate = if candidate.is_absolute() {
+                candidate
+            } else {
+                manifest.dir.join(candidate)
+            };
+            let canonical = match std::fs::canonicalize(&candidate) {
+                Ok(path) => path,
+                Err(error) => {
+                    self.push_diagnostic(
+                        Some(&plugin_key),
+                        DiagnosticLevel::Warning,
+                        format!("plugin skill '{qualified_name}' path is unavailable: {error}"),
+                    );
+                    continue;
+                }
+            };
+            if !canonical.starts_with(&plugin_root) {
+                self.push_diagnostic(
+                    Some(&plugin_key),
+                    DiagnosticLevel::Warning,
+                    format!(
+                        "plugin skill '{qualified_name}' path escapes the plugin directory; skipped"
+                    ),
+                );
+                continue;
+            }
+            if !canonical.is_file()
+                || canonical.file_name().and_then(|name| name.to_str()) != Some("SKILL.md")
+            {
+                self.push_diagnostic(
+                    Some(&plugin_key),
+                    DiagnosticLevel::Warning,
+                    format!(
+                        "plugin skill '{qualified_name}' must point at a SKILL.md file; skipped"
+                    ),
+                );
+                continue;
+            }
+            if let Ok(metadata) = std::fs::metadata(&canonical)
+                && metadata.len() > 1024 * 1024
+            {
+                self.push_diagnostic(
+                    Some(&plugin_key),
+                    DiagnosticLevel::Warning,
+                    format!(
+                        "plugin skill '{qualified_name}' exceeds the 1 MiB skill limit; skipped"
+                    ),
+                );
+                continue;
+            }
+            {
+                let state = self.state.lock().await;
+                let collision = state.plugins.iter().any(|(other_key, other)| {
+                    other_key != &plugin_key
+                        && other
+                            .skills
+                            .iter()
+                            .any(|skill| skill.qualified_name == qualified_name)
+                });
+                if collision {
+                    self.push_diagnostic(
+                        Some(&plugin_key),
+                        DiagnosticLevel::Warning,
+                        format!("plugin skill '{qualified_name}' is already registered by another plugin; skipped"),
+                    );
+                    continue;
+                }
+            }
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .chars()
+                .take(4_000)
+                .collect::<String>();
+            let frontmatter = match item.get("frontmatter") {
+                Some(Value::Object(map)) => Value::Object(map.clone()),
+                _ => json!({}),
+            };
+            skills.push(PluginSkillRegistration {
+                plugin_key: plugin_key.clone(),
+                qualified_name,
+                namespace,
+                name,
+                path: canonical,
+                description,
+                frontmatter,
+            });
+        }
+        skills
+    }
+
+    async fn apply_providers(
+        &self,
+        manifest: &PluginManifest,
+        response: &Value,
+    ) -> Vec<PluginProviderRegistration> {
+        let plugin_key = manifest.key.clone();
+        let Some(items) = response.get("providers").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let mut providers = Vec::new();
+        let mut local_names = BTreeSet::new();
+        for item in items {
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            if !valid_provider_name(&name) {
+                self.push_diagnostic(
+                    Some(&plugin_key),
+                    DiagnosticLevel::Warning,
+                    format!("ignoring plugin provider with invalid name {name:?}"),
+                );
+                continue;
+            }
+            if !local_names.insert(name.clone()) {
+                self.push_diagnostic(
+                    Some(&plugin_key),
+                    DiagnosticLevel::Warning,
+                    format!("plugin registered duplicate provider '{name}'; first kept"),
+                );
+                continue;
+            }
+            let base_url = item
+                .get("base_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .trim_end_matches('/')
+                .to_owned();
+            if !(base_url.starts_with("https://") || base_url.starts_with("http://"))
+                || base_url.len() > 2048
+            {
+                self.push_diagnostic(
+                    Some(&plugin_key),
+                    DiagnosticLevel::Warning,
+                    format!("plugin provider '{name}' has an invalid http(s) base_url; skipped"),
+                );
+                continue;
+            }
+            let key_env = item
+                .get("key_env")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|env| !env.is_empty())
+                .map(str::to_owned);
+            if let Some(env) = &key_env
+                && !valid_env_name(env)
+            {
+                self.push_diagnostic(
+                    Some(&plugin_key),
+                    DiagnosticLevel::Warning,
+                    format!("plugin provider '{name}' has invalid key_env {env:?}; skipped"),
+                );
+                continue;
+            }
+            let mut aliases = Vec::new();
+            if let Some(values) = item.get("aliases").and_then(Value::as_array) {
+                for value in values {
+                    let Some(alias) = value.as_str().map(str::trim).map(str::to_ascii_lowercase)
+                    else {
+                        continue;
+                    };
+                    if valid_provider_name(&alias)
+                        && alias != name
+                        && !aliases.iter().any(|existing| existing == &alias)
+                    {
+                        aliases.push(alias);
+                    }
+                }
+            }
+            {
+                let state = self.state.lock().await;
+                let collision = state.plugins.iter().any(|(other_key, other)| {
+                    other_key != &plugin_key
+                        && other.providers.iter().any(|provider| {
+                            provider.name == name
+                                || provider.aliases.iter().any(|alias| aliases.contains(alias))
+                                || aliases.iter().any(|alias| {
+                                    alias == &provider.name || provider.aliases.contains(alias)
+                                })
+                        })
+                });
+                if collision {
+                    self.push_diagnostic(
+                        Some(&plugin_key),
+                        DiagnosticLevel::Warning,
+                        format!("plugin provider '{name}' collides with another plugin's provider; skipped"),
+                    );
+                    continue;
+                }
+            }
+            let text = |key: &str, limit: usize| {
+                item.get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(|value| value.chars().take(limit).collect::<String>())
+            };
+            providers.push(PluginProviderRegistration {
+                plugin_key: plugin_key.clone(),
+                name,
+                base_url,
+                key_env,
+                aliases,
+                api_mode: text("api_mode", 64),
+                display_name: text("display_name", 128),
+                model: text("model", 256),
+            });
+        }
+        providers
+    }
+
+    async fn apply_sections(
+        &self,
+        manifest: &PluginManifest,
+        response: &Value,
+    ) -> Vec<PluginSystemPromptSection> {
+        let plugin_key = manifest.key.clone();
+        let Some(items) = response.get("sections").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let mut sections = Vec::new();
+        let (mut total_sections, mut total_chars) = {
+            let state = self.state.lock().await;
+            let mut sections_count = 0usize;
+            let mut chars = 0usize;
+            for (key, plugin) in &state.plugins {
+                if key == &plugin_key {
+                    continue;
+                }
+                sections_count += plugin.sections.len();
+                chars += plugin
+                    .sections
+                    .iter()
+                    .map(|section| section.content.chars().count())
+                    .sum::<usize>();
+            }
+            (sections_count, chars)
+        };
+        for item in items {
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_owned();
+            if !valid_section_id(&id) {
+                self.push_diagnostic(
+                    Some(&plugin_key),
+                    DiagnosticLevel::Warning,
+                    format!("ignoring plugin system prompt section with invalid id {id:?}"),
+                );
+                continue;
+            }
+            let position = item
+                .get("position")
+                .and_then(Value::as_str)
+                .unwrap_or("after_memory")
+                .trim()
+                .to_owned();
+            if position != "after_memory" {
+                self.push_diagnostic(
+                    Some(&plugin_key),
+                    DiagnosticLevel::Warning,
+                    format!("plugin section '{id}' has unsupported position {position:?}; skipped"),
+                );
+                continue;
+            }
+            let max_chars = item
+                .get("max_chars")
+                .and_then(Value::as_u64)
+                .unwrap_or(4000) as usize;
+            if max_chars == 0 || max_chars > 4000 {
+                self.push_diagnostic(
+                    Some(&plugin_key),
+                    DiagnosticLevel::Warning,
+                    format!("plugin section '{id}' has invalid max_chars; skipped"),
+                );
+                continue;
+            }
+            let Some(raw_content) = item.get("content").and_then(Value::as_str) else {
+                self.push_diagnostic(
+                    Some(&plugin_key),
+                    DiagnosticLevel::Warning,
+                    format!("plugin section '{id}' has non-string content; skipped"),
+                );
+                continue;
+            };
+            let content: String = raw_content.chars().take(max_chars).collect();
+            if total_sections >= 32 {
+                self.push_diagnostic(
+                    Some(&plugin_key),
+                    DiagnosticLevel::Warning,
+                    format!("plugin section '{id}' skipped: 32 section limit reached"),
+                );
+                continue;
+            }
+            if total_chars + content.chars().count() > 8_000 {
+                self.push_diagnostic(
+                    Some(&plugin_key),
+                    DiagnosticLevel::Warning,
+                    format!("plugin section '{id}' skipped: 8000 char section budget exceeded"),
+                );
+                continue;
+            }
+            {
+                let state = self.state.lock().await;
+                let collision = state.plugins.iter().any(|(other_key, other)| {
+                    other_key != &plugin_key
+                        && other.sections.iter().any(|section| section.id == id)
+                });
+                if collision {
+                    self.push_diagnostic(
+                        Some(&plugin_key),
+                        DiagnosticLevel::Warning,
+                        format!(
+                            "plugin section '{id}' is already registered by another plugin; skipped"
+                        ),
+                    );
+                    continue;
+                }
+            }
+            total_sections += 1;
+            total_chars += content.chars().count();
+            sections.push(PluginSystemPromptSection {
+                plugin_key: plugin_key.clone(),
+                id,
+                content,
+                position,
+            });
+        }
+        sections
     }
 
     async fn apply_registration(
@@ -974,6 +1653,398 @@ impl PluginHost {
         }
     }
 
+    /// Commands registered by loaded plugins, in load order.
+    pub async fn command_registrations(&self) -> Vec<PluginCommandRegistration> {
+        let state = self.state.lock().await;
+        let mut commands = Vec::new();
+        for key in &state.order {
+            if let Some(plugin) = state.plugins.get(key)
+                && plugin.loaded
+                && !plugin.load_failed
+            {
+                commands.extend(plugin.commands.iter().cloned());
+            }
+        }
+        commands
+    }
+
+    /// Skills registered by loaded plugins, in load order.
+    pub async fn skill_registrations(&self) -> Vec<PluginSkillRegistration> {
+        let state = self.state.lock().await;
+        let mut skills = Vec::new();
+        for key in &state.order {
+            if let Some(plugin) = state.plugins.get(key)
+                && plugin.loaded
+                && !plugin.load_failed
+            {
+                skills.extend(plugin.skills.iter().cloned());
+            }
+        }
+        skills
+    }
+
+    /// Provider profiles registered by loaded plugins, in load order.
+    pub async fn provider_registrations(&self) -> Vec<PluginProviderRegistration> {
+        let state = self.state.lock().await;
+        let mut providers = Vec::new();
+        for key in &state.order {
+            if let Some(plugin) = state.plugins.get(key)
+                && plugin.loaded
+                && !plugin.load_failed
+            {
+                providers.extend(plugin.providers.iter().cloned());
+            }
+        }
+        providers
+    }
+
+    /// System prompt sections registered by loaded plugins, in load order.
+    pub async fn system_prompt_sections(&self) -> Vec<PluginSystemPromptSection> {
+        let state = self.state.lock().await;
+        let mut sections = Vec::new();
+        for key in &state.order {
+            if let Some(plugin) = state.plugins.get(key)
+                && plugin.loaded
+                && !plugin.load_failed
+            {
+                sections.extend(plugin.sections.iter().cloned());
+            }
+        }
+        sections
+    }
+
+    /// Rendered, length-framed plugin system prompt sections, or `None` when empty.
+    pub async fn system_prompt_sections_text(&self) -> Option<String> {
+        let sections = self.system_prompt_sections().await;
+        if sections.is_empty() {
+            return None;
+        }
+        let mut text = String::from("<!-- hermes-plugin-sections:start -->");
+        for section in sections {
+            text.push_str(&format!(
+                "\n## Plugin Context: {}\n<!-- hermes-plugin-section-chars:{} -->\n\n{}",
+                section.id,
+                section.content.chars().count(),
+                section.content
+            ));
+        }
+        text.push_str("\n<!-- hermes-plugin-sections:end -->");
+        Some(text)
+    }
+
+    /// Execute a plugin-registered slash command by name with the raw argument text.
+    pub async fn execute_command(
+        &self,
+        name: &str,
+        raw_args: &str,
+    ) -> Result<Option<String>, WorkerError> {
+        if self.isolation != IsolationMode::Host {
+            return Err(WorkerError::Config(
+                "plugins.isolation is not 'host'; the external plugin worker is disabled"
+                    .to_owned(),
+            ));
+        }
+        let clean = name
+            .trim()
+            .trim_start_matches('/')
+            .to_ascii_lowercase()
+            .replace(' ', "-");
+        let target = {
+            let state = self.state.lock().await;
+            state.order.iter().find_map(|key| {
+                let plugin = state.plugins.get(key)?;
+                (plugin.loaded
+                    && !plugin.load_failed
+                    && plugin.commands.iter().any(|command| command.name == clean))
+                .then(|| (key.clone(), clean.clone()))
+            })
+        };
+        let Some((plugin_key, command)) = target else {
+            return Err(WorkerError::Config(format!(
+                "plugin command '/{clean}' is not registered"
+            )));
+        };
+        self.ensure_worker_ready().await?;
+        let outcome = worker_request(
+            &self.worker,
+            "command",
+            json!({"plugin": plugin_key, "command": command, "raw_args": raw_args}),
+            self.options.tool_timeout,
+            None,
+        )
+        .await;
+        match outcome {
+            Ok(Value::Null) => Ok(None),
+            Ok(Value::String(text)) => Ok(Some(text)),
+            Ok(other) => serde_json::to_string(&other)
+                .map(Some)
+                .map_err(|error| WorkerError::Protocol(error.to_string())),
+            Err(error) => {
+                if error.is_timeout() || error.is_closed() {
+                    let mut state = self.state.lock().await;
+                    state.loaded_generation = None;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Apply a request middleware chain across loaded plugins. `tool_request` middleware sees
+    /// `args` and may return `{"args": {...}}`; `llm_request` sees `request`. Callback failures
+    /// are isolated and fail open (reported as diagnostics).
+    pub async fn apply_middleware(&self, kind: &str, payload: Value) -> MiddlewareOutcome {
+        let payload_key = match kind {
+            "tool_request" => Some("args"),
+            "llm_request" => Some("request"),
+            "tool_execution" | "llm_execution" => None,
+            _ => {
+                self.push_diagnostic(
+                    None,
+                    DiagnosticLevel::Warning,
+                    format!("unknown middleware kind {kind:?}; ignored"),
+                );
+                return MiddlewareOutcome {
+                    payload,
+                    changed: false,
+                    results: Vec::new(),
+                };
+            }
+        };
+        if self.isolation != IsolationMode::Host {
+            return MiddlewareOutcome {
+                payload,
+                changed: false,
+                results: Vec::new(),
+            };
+        }
+        let original = payload.clone();
+        let mut current = if payload.is_object() {
+            payload
+        } else {
+            json!({})
+        };
+        let keys: Vec<String> = {
+            let state = self.state.lock().await;
+            state
+                .order
+                .iter()
+                .filter(|key| {
+                    state.plugins.get(*key).is_some_and(|plugin| {
+                        plugin.loaded && !plugin.load_failed && plugin.middleware.contains(kind)
+                    })
+                })
+                .cloned()
+                .collect()
+        };
+        let mut results = Vec::new();
+        for key in keys {
+            if let Err(error) = self.ensure_worker_ready().await {
+                self.push_diagnostic(
+                    Some(&key),
+                    DiagnosticLevel::Error,
+                    sanitized_error("plugin host unavailable for middleware", &error),
+                );
+                continue;
+            }
+            let outcome = worker_request(
+                &self.worker,
+                "middleware",
+                json!({
+                    "plugin": key,
+                    "kind": kind,
+                    "payload": current,
+                    "payload_key": payload_key,
+                }),
+                self.options.hook_timeout,
+                None,
+            )
+            .await;
+            match outcome {
+                Ok(response) => {
+                    if let Some(errors) = response.get("errors").and_then(Value::as_array) {
+                        for error in errors {
+                            let type_name =
+                                error.get("type").and_then(Value::as_str).unwrap_or("Error");
+                            let message = error
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("middleware callback failed");
+                            let cleaned = sanitize_error(&bound_error_text(&format!(
+                                "{type_name}: {message}"
+                            )));
+                            self.push_diagnostic(
+                                Some(&key),
+                                DiagnosticLevel::Warning,
+                                format!(
+                                    "Middleware '{kind}' callback in plugin '{key}' raised: {cleaned}"
+                                ),
+                            );
+                        }
+                    }
+                    if let Some(values) = response.get("results").and_then(Value::as_array) {
+                        results.extend(values.iter().cloned());
+                    }
+                    if let Some(next) = response.get("payload")
+                        && next.is_object()
+                    {
+                        current = next.clone();
+                    }
+                }
+                Err(error) => {
+                    self.push_diagnostic(
+                        Some(&key),
+                        DiagnosticLevel::Error,
+                        sanitized_error(
+                            &format!("Middleware '{kind}' callback in plugin '{key}' failed"),
+                            &error,
+                        ),
+                    );
+                    if error.is_timeout() || error.is_closed() {
+                        let mut state = self.state.lock().await;
+                        state.loaded_generation = None;
+                    }
+                }
+            }
+        }
+        MiddlewareOutcome {
+            changed: current != original,
+            payload: current,
+            results,
+        }
+    }
+
+    async fn dispatch_tool_from_plugin(
+        &self,
+        plugin_key: &str,
+        tool_name: &str,
+        arguments: &Value,
+    ) -> Result<String, WorkerError> {
+        if self.isolation != IsolationMode::Host {
+            return Err(WorkerError::Config(
+                "plugins.isolation is not 'host'; ctx.dispatch_tool is disabled".to_owned(),
+            ));
+        }
+        let depth = self.dispatch_depth.fetch_add(1, Ordering::SeqCst);
+        if depth >= 4 {
+            self.dispatch_depth.fetch_sub(1, Ordering::SeqCst);
+            return Err(WorkerError::Config(
+                "ctx.dispatch_tool recursion limit exceeded".to_owned(),
+            ));
+        }
+        struct DepthGuard<'a>(&'a AtomicU64);
+        impl Drop for DepthGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let _guard = DepthGuard(&self.dispatch_depth);
+        let source = {
+            let state = self.state.lock().await;
+            let Some(plugin) = state.plugins.get(plugin_key) else {
+                return Err(WorkerError::Config(format!(
+                    "plugin '{plugin_key}' is not loaded"
+                )));
+            };
+            if !plugin.loaded || plugin.load_failed {
+                return Err(WorkerError::Config(format!(
+                    "plugin '{plugin_key}' is not active"
+                )));
+            }
+            plugin.manifest.clone()
+        };
+        if let Some(dispatcher) = &self.options.host_tool_dispatcher {
+            return dispatcher
+                .dispatch_tool(plugin_key, tool_name, arguments)
+                .await;
+        }
+        if let Some(allowlist) = self.entry_dispatch_tools(&source)
+            && !allowlist.contains(tool_name)
+        {
+            return Err(WorkerError::Config(format!(
+                "plugins.entries.{plugin_key}.dispatch_tools does not allow tool '{tool_name}'"
+            )));
+        }
+        let target = {
+            let state = self.state.lock().await;
+            state.order.iter().find_map(|key| {
+                let plugin = state.plugins.get(key)?;
+                (plugin.loaded
+                    && !plugin.load_failed
+                    && plugin.tools.iter().any(|tool| tool.name == tool_name))
+                .then(|| key.clone())
+            })
+        };
+        let Some(target_key) = target else {
+            return Err(WorkerError::Config(format!(
+                "tool '{tool_name}' is not available through ctx.dispatch_tool (only hosted plugin tools can be dispatched)"
+            )));
+        };
+        self.call_tool(&target_key, tool_name, arguments).await
+    }
+
+    fn entry_dispatch_tools(&self, manifest: &PluginManifest) -> Option<BTreeSet<String>> {
+        let entry = self.config.get("plugins")?.get("entries")?.as_object()?;
+        let entry = entry
+            .get(&manifest.key)
+            .or_else(|| entry.get(&manifest.name))?;
+        let value = entry.get("dispatch_tools")?;
+        match value {
+            Value::Array(items) => Some(
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+            ),
+            Value::Null => None,
+            _ => {
+                self.push_diagnostic(
+                    Some(&manifest.key),
+                    DiagnosticLevel::Warning,
+                    "plugins.entries.<key>.dispatch_tools is not a list; denying every dispatch_tool call for this plugin",
+                );
+                Some(BTreeSet::new())
+            }
+        }
+    }
+
+    async fn plugin_config_lookup(&self, plugin_key: &str, key: &str) -> Option<Value> {
+        let mut segments = Vec::new();
+        for segment in key.split('.') {
+            let segment = segment.trim();
+            if segment.is_empty()
+                || !segment
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+            {
+                return None;
+            }
+            segments.push(segment);
+        }
+        let manifest_name = {
+            let state = self.state.lock().await;
+            state
+                .plugins
+                .get(plugin_key)
+                .map(|plugin| plugin.manifest.name.clone())
+        };
+        let entries = self.config.get("plugins")?.get("entries")?.as_object()?;
+        let entry = entries
+            .get(plugin_key)
+            .or_else(|| manifest_name.as_deref().and_then(|name| entries.get(name)))?;
+        let root = entry
+            .get("settings")
+            .filter(|value| value.is_object())
+            .or_else(|| entry.get("config").filter(|value| value.is_object()))?;
+        let mut current = root;
+        for segment in segments {
+            current = current.get(segment)?;
+        }
+        Some(current.clone())
+    }
+
     /// Dispatch one lifecycle hook to every loaded plugin that registered it. Results are
     /// returned in plugin load order (only non-null callback results). Timeouts/errors are
     /// isolated per plugin; `pre_tool_call` is policy fail-closed and appends a block directive
@@ -1122,12 +2193,26 @@ impl PluginHost {
     }
 }
 
+#[async_trait]
+impl TurnHooks for PluginHost {
+    async fn invoke_hook(&self, name: &str, payload: Value) -> Vec<Value> {
+        PluginHost::invoke_hook(self, name, payload).await
+    }
+
+    async fn apply_middleware(&self, kind: &str, payload: Value) -> Value {
+        PluginHost::apply_middleware(self, kind, payload)
+            .await
+            .payload
+    }
+}
+
 fn load_params(manifest: &PluginManifest) -> Value {
     json!({
         "plugin_key": manifest.key,
         "plugin_id": manifest.key,
         "name": manifest.name,
         "path": manifest.dir.to_string_lossy(),
+        "entrypoint": manifest.entrypoint,
         "manifest": {
             "name": manifest.name,
             "version": manifest.version,
@@ -1201,6 +2286,96 @@ fn parse_effect(item: &Value, mut warn: impl FnMut(String)) -> EffectClass {
         }
         None => EffectClass::External,
     }
+}
+
+fn valid_command_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+}
+
+fn valid_skill_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+}
+
+fn valid_provider_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '-')
+}
+
+fn valid_section_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
+        && id.chars().all(|ch| {
+            ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '.' | '_' | '-')
+        })
+}
+
+fn valid_env_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn parse_middleware(
+    manifest: &PluginManifest,
+    response: &Value,
+    mut warn: impl FnMut(String),
+) -> BTreeSet<String> {
+    const VALID: [&str; 4] = [
+        "tool_request",
+        "tool_execution",
+        "llm_request",
+        "llm_execution",
+    ];
+    let mut kinds = BTreeSet::new();
+    let Some(items) = response.get("middleware").and_then(Value::as_array) else {
+        return kinds;
+    };
+    for item in items {
+        let Some(kind) = item.as_str().map(str::trim) else {
+            warn(format!(
+                "Plugin '{}' returned a non-string middleware registration; skipped",
+                manifest.name
+            ));
+            continue;
+        };
+        if !VALID.contains(&kind) {
+            warn(format!(
+                "Plugin '{}' returned unknown middleware kind '{kind}'; skipped",
+                manifest.name
+            ));
+            continue;
+        }
+        kinds.insert(kind.to_owned());
+    }
+    kinds
 }
 
 fn valid_tool_name(name: &str) -> bool {
