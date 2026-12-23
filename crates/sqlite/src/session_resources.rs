@@ -647,6 +647,57 @@ pub fn create_session_api(root: &Path, input: NewSession) -> Result<ApiSession> 
     Ok(session)
 }
 
+/// Platform routing identity recorded for a gateway session. Shared session keys are persisted on
+/// the session row so API/dashboard and messaging surfaces can attribute interchangeable routes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GatewaySessionIdentity {
+    pub session_key: String,
+    pub platform: String,
+    pub chat_id: String,
+    pub chat_type: String,
+    pub thread_id: Option<String>,
+    pub user_id: Option<String>,
+    pub profile: Option<String>,
+}
+
+/// Record (or refresh) the gateway route identity on `session_metadata`. Existing source/title/
+/// model fields are preserved; routing columns are updated idempotently.
+pub fn record_gateway_session_identity(
+    root: &Path,
+    session_id: &str,
+    identity: &GatewaySessionIdentity,
+) -> Result<()> {
+    strict_session_id(session_id)?;
+    let connection = store_connection(root)?;
+    let transaction = connection.unchecked_transaction()?;
+    let now = now();
+    transaction.execute(
+        "INSERT INTO session_metadata(session_id, source, started_at) VALUES (?1, ?2, ?3) \
+         ON CONFLICT(session_id) DO NOTHING",
+        params![session_id, identity.platform, now],
+    )?;
+    transaction.execute(
+        "UPDATE session_metadata SET \
+         source = COALESCE(NULLIF(source, ''), ?2), \
+         session_key = ?3, chat_id = ?4, chat_type = ?5, thread_id = ?6, user_id = COALESCE(?7, user_id), \
+         profile_name = COALESCE(?8, profile_name), last_activity_at = ?9 \
+         WHERE session_id = ?1",
+        params![
+            session_id,
+            identity.platform,
+            identity.session_key,
+            identity.chat_id,
+            identity.chat_type,
+            identity.thread_id,
+            identity.user_id,
+            identity.profile,
+            now,
+        ],
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SessionPatch {
     pub title: Option<Option<String>>,

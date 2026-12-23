@@ -1,10 +1,11 @@
 //! Session-key → session-id routing index for messaging platforms (upstream `SessionStore`
 //! entries in `sessions/sessions.json`, reduced to the route itself).
 //!
-//! The index is kept in `<profile>/sessions/gateway_routes.json` as
-//! `{"<session key>": {"session_id", "created_at", "updated_at"}}`. It is this port's own file:
-//! upstream's richer `sessions.json` (origins, reset policies, compression tips, expiry) is not
-//! written, and idle/daily session resets are not ported; a route changes only on `/new`.
+//! The index is kept in `<profile>/sessions/gateway_routes.json` keyed by the shared session key;
+//! each entry stores the routed session id, source identity, owning gateway pid and any durable
+//! pending inbound events used to resume a queue or interrupted turn after a restart. It is this
+//! port's own file: upstream's richer `sessions.json` (reset policies, compression tips, expiry)
+//! is not written beyond those bounded fields; a route changes only on `/new`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -15,11 +16,48 @@ use std::sync::Mutex;
 use hermes_contracts::SessionId;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+use crate::platform::MessageEvent;
+use crate::platform::SessionSource;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RouteEntry {
     pub session_id: String,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<MessageEvent>,
+}
+
+impl RouteEntry {
+    fn new(session_id: String, now: String) -> Self {
+        Self {
+            session_id,
+            created_at: now.clone(),
+            updated_at: now,
+            platform: None,
+            chat_id: None,
+            chat_type: None,
+            thread_id: None,
+            user_id: None,
+            profile: None,
+            owner_pid: None,
+            pending: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -70,6 +108,117 @@ impl RouteIndex {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Profile root this route file belongs to (`<root>/sessions/gateway_routes.json`).
+    pub fn profile_root(&self) -> PathBuf {
+        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
+        if parent.file_name().and_then(|name| name.to_str()) == Some("sessions") {
+            parent
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf()
+        } else {
+            parent.to_path_buf()
+        }
+    }
+
+    fn entry_for<'a>(
+        entries: &'a mut BTreeMap<String, RouteEntry>,
+        key: &str,
+    ) -> &'a mut RouteEntry {
+        let now = now_iso();
+        entries
+            .entry(key.to_owned())
+            .or_insert_with(|| RouteEntry::new(new_session_id().to_string(), now))
+    }
+
+    /// Record the sharing platform source on the key's route for ownership visibility.
+    pub fn record_source(
+        &self,
+        key: &str,
+        source: &SessionSource,
+        profile: Option<&str>,
+    ) -> io::Result<()> {
+        let mut entries = self.lock();
+        let entry = Self::entry_for(&mut entries, key);
+        entry.platform = Some(source.platform.to_string());
+        entry.chat_id = Some(source.chat_id.clone());
+        entry.chat_type = Some(source.chat_type.as_str().to_owned());
+        entry.thread_id = source.thread_id.clone().filter(|id| !id.is_empty());
+        entry.user_id = source.user_id.clone().filter(|id| !id.is_empty());
+        entry.profile = profile.map(str::to_owned);
+        entry.owner_pid = Some(std::process::id());
+        entry.updated_at = now_iso();
+        self.save(&entries)
+    }
+
+    /// Append a pending inbound event for restart/queue recovery; exact duplicates replay once.
+    pub fn append_pending(&self, key: &str, event: &MessageEvent) -> io::Result<()> {
+        let mut entries = self.lock();
+        let entry = Self::entry_for(&mut entries, key);
+        if !entry.pending.contains(event) {
+            entry.pending.push(event.clone());
+            entry.updated_at = now_iso();
+            self.save(&entries)?;
+        }
+        Ok(())
+    }
+
+    /// Remove the first matching pending event after it completed or was intentionally dropped.
+    pub fn remove_pending(&self, key: &str, event: &MessageEvent) -> io::Result<()> {
+        let mut entries = self.lock();
+        let Some(entry) = entries.get_mut(key) else {
+            return Ok(());
+        };
+        if let Some(index) = entry.pending.iter().position(|pending| pending == event) {
+            entry.pending.remove(index);
+            entry.updated_at = now_iso();
+            self.save(&entries)?;
+        }
+        Ok(())
+    }
+
+    pub fn clear_pending(&self, key: &str) -> io::Result<()> {
+        let mut entries = self.lock();
+        let Some(entry) = entries.get_mut(key) else {
+            return Ok(());
+        };
+        if !entry.pending.is_empty() {
+            entry.pending.clear();
+            entry.updated_at = now_iso();
+            self.save(&entries)?;
+        }
+        Ok(())
+    }
+
+    pub fn pending_for(&self, key: &str) -> Vec<MessageEvent> {
+        self.lock()
+            .get(key)
+            .map(|entry| entry.pending.clone())
+            .unwrap_or_default()
+    }
+
+    /// Pending events across every route, in deterministic key/arrival order.
+    pub fn pending_events(&self) -> Vec<(String, MessageEvent)> {
+        self.lock()
+            .iter()
+            .flat_map(|(key, entry)| {
+                entry
+                    .pending
+                    .iter()
+                    .cloned()
+                    .map(move |event| (key.clone(), event))
+            })
+            .collect()
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.lock().values().map(|entry| entry.pending.len()).sum()
+    }
+
+    pub fn entry(&self, key: &str) -> Option<RouteEntry> {
+        self.lock().get(key).cloned()
+    }
+
     fn save(&self, entries: &BTreeMap<String, RouteEntry>) -> io::Result<()> {
         let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(dir)?;
@@ -98,14 +247,9 @@ impl RouteIndex {
         }
         let id = new_session_id();
         let now = now_iso();
-        entries.insert(
-            key.to_owned(),
-            RouteEntry {
-                session_id: id.to_string(),
-                created_at: now.clone(),
-                updated_at: now,
-            },
-        );
+        let mut entry = RouteEntry::new(id.to_string(), now);
+        entry.owner_pid = Some(std::process::id());
+        entries.insert(key.to_owned(), entry);
         self.save(&entries)?;
         Ok(id)
     }
@@ -118,14 +262,9 @@ impl RouteIndex {
             .and_then(|entry| entry.session_id.parse::<SessionId>().ok());
         let id = new_session_id();
         let now = now_iso();
-        entries.insert(
-            key.to_owned(),
-            RouteEntry {
-                session_id: id.to_string(),
-                created_at: now.clone(),
-                updated_at: now,
-            },
-        );
+        let mut entry = RouteEntry::new(id.to_string(), now);
+        entry.owner_pid = Some(std::process::id());
+        entries.insert(key.to_owned(), entry);
         self.save(&entries)?;
         Ok((id, previous))
     }
@@ -155,5 +294,34 @@ mod tests {
         assert_eq!(previous, Some(first.clone()));
         assert_ne!(second, first);
         assert_eq!(RouteIndex::open(dir.path()).unwrap().get("k"), Some(second));
+    }
+
+    #[test]
+    fn routes_persist_source_and_pending_events_for_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = RouteIndex::open(dir.path()).unwrap();
+        let mut source = SessionSource::new(crate::platform::PlatformId::new("telegram"), "42");
+        source.user_id = Some("42".into());
+        let event = MessageEvent::text(source.clone(), "queued");
+        index
+            .record_source("agent:main:telegram:dm:42", &source, None)
+            .unwrap();
+        index
+            .append_pending("agent:main:telegram:dm:42", &event)
+            .unwrap();
+        index
+            .append_pending("agent:main:telegram:dm:42", &event)
+            .unwrap();
+        let reopened = RouteIndex::open(dir.path()).unwrap();
+        let entry = reopened.entry("agent:main:telegram:dm:42").unwrap();
+        assert_eq!(entry.platform.as_deref(), Some("telegram"));
+        assert_eq!(entry.chat_id.as_deref(), Some("42"));
+        assert_eq!(entry.owner_pid, Some(std::process::id()));
+        assert_eq!(entry.pending, vec![event.clone()]);
+        assert_eq!(reopened.profile_root(), dir.path());
+        reopened
+            .remove_pending("agent:main:telegram:dm:42", &event)
+            .unwrap();
+        assert_eq!(RouteIndex::open(dir.path()).unwrap().pending_len(), 0);
     }
 }

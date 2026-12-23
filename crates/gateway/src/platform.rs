@@ -8,10 +8,11 @@
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Lower-case platform name (`"telegram"`, `"api_server"`, `"local"`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PlatformId(String);
 
 impl PlatformId {
@@ -38,7 +39,7 @@ impl std::fmt::Display for PlatformId {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ChatType {
     #[default]
     Dm,
@@ -64,7 +65,7 @@ impl ChatType {
 
 /// Where a message came from: routes the reply and namespaces the session
 /// (upstream `SessionSource`, common subset).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSource {
     pub platform: PlatformId,
     pub chat_id: String,
@@ -99,7 +100,7 @@ impl SessionSource {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum MessageType {
     #[default]
     Text,
@@ -112,7 +113,7 @@ pub enum MessageType {
     Sticker,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaAttachment {
     pub kind: MessageType,
     /// Local path or URL, whichever the platform supplied.
@@ -122,7 +123,7 @@ pub struct MediaAttachment {
 }
 
 /// Normalized inbound message (upstream `MessageEvent`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MessageEvent {
     pub text: String,
     pub message_type: MessageType,

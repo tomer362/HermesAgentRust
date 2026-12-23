@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use hermes_contracts::{
     EffectDisposition, Message, ModelReply, SessionId, TokenUsage, ToolCall, TurnEvent,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::time::Sleep;
 use tokio_util::sync::CancellationToken;
 
@@ -365,7 +365,13 @@ pub const STEER_MARKER_CLOSE: &str = "[/OUT-OF-BAND USER MESSAGE]";
 /// tool batch completes and stores it as its own user message after the tool results.
 /// Text still queued when the turn ends is left for the caller to hand back.
 #[derive(Clone, Default)]
-pub struct SteerQueue(Arc<Mutex<Vec<String>>>);
+pub struct SteerQueue(Arc<SteerQueueInner>);
+
+#[derive(Default)]
+struct SteerQueueInner {
+    queued: Mutex<Vec<String>>,
+    notify: Notify,
+}
 
 impl SteerQueue {
     /// Queue guidance; blank text is refused as upstream does.
@@ -375,23 +381,39 @@ impl SteerQueue {
             return false;
         }
         self.0
+            .queued
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(text.to_owned());
+        self.0.notify.notify_one();
         true
     }
 
     /// Take everything queued, joined by newlines.
     pub fn drain(&self) -> Option<String> {
-        let mut queued = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut queued = self.0.queued.lock().unwrap_or_else(PoisonError::into_inner);
         (!queued.is_empty()).then(|| std::mem::take(&mut *queued).join("\n"))
+    }
+
+    /// Wait until guidance is queued, then take it. Unlike polling this wakes on `push` and
+    /// leaves concurrent delivery to the running turn's own `drain` calls.
+    pub async fn wait_drained(&self) -> String {
+        loop {
+            let notified = self.0.notify.notified();
+            if let Some(text) = self.drain() {
+                return text;
+            }
+            notified.await;
+        }
     }
 
     fn restore(&self, text: String) {
         self.0
+            .queued
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(0, text);
+        self.0.notify.notify_one();
     }
 }
 

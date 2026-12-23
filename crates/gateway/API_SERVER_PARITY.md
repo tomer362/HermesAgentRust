@@ -124,3 +124,57 @@ intact. All API-key routes use constant-time bearer checks and fail closed.
 - `api_server::cron_api::tests::{ec_signatures_accept_p256_p384_and_reject_curve_or_alg_mismatch,
   parse_ec_spki_reads_uncompressed_public_points,
   inline_ec_pem_verifies_es256_and_es384_fire_tokens}`.
+
+
+## Continuity and hosted-room runtime extension (branch `feat/gateway-session-continuity`)
+
+### Implemented
+- **Messaging continuity (`crates/gateway/src/{router.rs,routes.rs,continuity.rs,settings.rs}`)**
+  - Shared session-key routes now persist source identity, owning gateway pid and pending inbound
+    events in `sessions/gateway_routes.json`; `session_metadata` records the same `session_key`,
+    `chat_id`, `chat_type`, `thread_id`, `user_id`, platform `source` and profile.
+  - `/new` and `/reset` clear queued/pending work and start a new routed session; `/queue`, `/steer`
+    and `/stop` are handled. `busy_input_mode: steer` injects text into the running turn through
+    `SteerQueue` (delivered by `run_turn_steered`) and falls back to the FIFO queue when the turn
+    cannot accept guidance (non-text or no tool boundary).
+  - Pending events and active interrupted turns survive shutdown/restart and are re-admitted through
+    normal authz on boot (`resume_pending`), preserving the routed session id. The router honours
+    the shared `.drain_request.json` marker and refuses new turns while draining.
+  - Lifecycle tracker writes `gateway_runtime.json` atomically (owner pid, start time, heartbeat,
+    state, active turns, queued/session ownership), drives the idle-exit hook from
+    `gateway.unmanaged_idle_exit_seconds` (0 disables), and `/health/detailed` exposes an
+    `ownership` object with runtime sessions and durable-run counts.
+- **Hosted-room runtime (`crates/sqlite/src/hosted_room_{log,driver,attachments}.rs`,
+  `crates/gateway/src/hosted_room.rs`, `crates/gateway/src/api_server/rooms.rs`)**
+  - Durable room identity and append-only event log with monotonic sequence allocation,
+    idempotent event replay, cursor checks, disband tombstones and compare-and-swap authority-epoch
+    claims. Authority claims revoke older peer grant reservations and grant verification now checks
+    the durable room authority epoch, so stale-epoch grants fail closed.
+  - Driver lease acquisition/renewal/release fenced by room authority epoch and monotonic
+    process/lease generations; queued task admission/start/settle/cancel plus recovery that marks
+    abandoned running attempts `indeterminate` instead of silently re-running them.
+  - Attachment manifest/task-manifest policy (identifier, basename, MIME/kind, per-file/per-message
+    limits), MIME-byte sniffing, private SHA-256 blob store, upload idempotency, commit to event
+    with frozen recipients, verified reads and a viewer authority-epoch fence.
+  - Direct-only RoomLink catalog/link-mode policy (relay/overlay/pull/desktop refused), moved into
+    `hosted_room.rs` and used by the grant catalog and dispatch validation.
+
+### Tests
+- `crates/gateway/src/router/tests.rs`: `/queue`+`/steer` command flow, steer injection with no
+  follow-up turn, drain refusal/clearing, pending resume into the same session, runtime/session
+  ownership and session metadata identity.
+- `crates/gateway/src/{continuity,hosted_room,routes}.rs` and `crates/sqlite/src/hosted_room_*.rs`
+  unit tests for drain staleness, ownership tracker, direct/relay link policy, room-log authority
+  claims, driver recovery/epoch fencing, attachment policy/read/viewer fences.
+- `crates/gateway/src/api_server/surface_tests.rs`: `/health/detailed` ownership projection.
+- `crates/cli/tests/gateway_continuity.rs`: loopback Telegram+provider tests for `/new`, queue,
+  `/steer` fallback, drain gating and restart resume, plus a loopback API-server test for
+  hosted-room authority-epoch fencing and relay denial.
+
+### Remaining gaps
+- Upstream's full session-authority durable FIFO/approval/clarify stores, heartbeat-watch scheduler,
+  delegation auto-resume tick and home-channel shutdown notices are not ported; this slice provides
+  the persisted queue/resume hooks, tracker and refusal gate.
+- Hosted-room driver/attachment paths are bounded library primitives exercised by tests and grant
+  authority checks; the TUI gateway relay/driver runtime, WebSocket attachment routes and full
+  policy checkpoint/discussion projections remain open.

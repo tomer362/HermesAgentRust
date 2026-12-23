@@ -24,7 +24,7 @@ pub struct RoomGrantScope {
     pub issued_at: f64,
 }
 
-fn shared_db_path(profile_root: &Path) -> PathBuf {
+pub(crate) fn shared_db_path(profile_root: &Path) -> PathBuf {
     let root = profile_root
         .canonicalize()
         .unwrap_or_else(|_| profile_root.to_path_buf());
@@ -88,13 +88,8 @@ fn store_error(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
-fn open_store(profile_root: &Path) -> Result<rusqlite::Connection, String> {
-    let path = shared_db_path(profile_root);
-    let mut connection = connect(&path).map_err(store_error)?;
-    let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(store_error)?;
-    transaction
+pub(crate) fn ensure_grant_schema(connection: &rusqlite::Connection) -> Result<(), String> {
+    connection
         .execute_batch(
             "CREATE TABLE IF NOT EXISTS hosted_room_revoked_grants (
                 scope_key TEXT PRIMARY KEY,
@@ -114,8 +109,13 @@ fn open_store(profile_root: &Path) -> Result<rusqlite::Connection, String> {
                 PRIMARY KEY (room_id, member_id, target_profile)
             );",
         )
-        .map_err(store_error)?;
-    transaction.commit().map_err(store_error)?;
+        .map_err(store_error)
+}
+
+fn open_store(profile_root: &Path) -> Result<rusqlite::Connection, String> {
+    let path = shared_db_path(profile_root);
+    let connection = connect(&path).map_err(store_error)?;
+    ensure_grant_schema(&connection)?;
     Ok(connection)
 }
 
