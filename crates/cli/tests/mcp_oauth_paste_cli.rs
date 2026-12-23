@@ -216,11 +216,11 @@ fn cli_browser_login_accepts_pasted_redirect_url_when_headless() {
         match receiver.recv_timeout(remaining.min(Duration::from_millis(500))) {
             Ok(line) => {
                 let trimmed = line.trim();
-                if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-                    if trimmed.contains("/authorize?") {
-                        authorization_url = Some(trimmed.to_owned());
-                        break;
-                    }
+                if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+                    && trimmed.contains("/authorize?")
+                {
+                    authorization_url = Some(trimmed.to_owned());
+                    break;
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
