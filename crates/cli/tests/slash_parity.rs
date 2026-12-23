@@ -225,6 +225,39 @@ fn goal_slash_persists_and_manages_subgoals() {
 }
 
 #[test]
+fn goal_wait_gate_and_contract_slash_commands() {
+    let fixture = Fixture::new("{}\n");
+    let pid = std::process::id();
+    let stdin = format!(
+        "hello\n/goal Build feature\n/goal status\n/goal wait {pid} CI green\n/goal status\n/goal unwait\n/goal gate add echo ok\n/goal gate add true\n/goal gate list\n/goal show\n/goal gate remove 1\n/goal gate clear\n/goal clear\n/exit\n"
+    );
+    let output = fixture.run(&[text("ok")], &stdin);
+    let out = stdout(&output);
+    assert!(
+        out.contains("Goal set (20-turn budget): Build feature"),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("Goal parked on pid {pid} (CI green)")),
+        "{out}"
+    );
+    assert!(out.contains("Goal (parked"), "{out}");
+    assert!(out.contains("Wait barrier cleared"), "{out}");
+    assert!(out.contains("Gate added: $ echo ok"), "{out}");
+    assert!(out.contains("- 1. $ echo ok"), "{out}");
+    assert!(out.contains("Gate removed: $ echo ok"), "{out}");
+    assert!(out.contains("Cleared 1 gate."), "{out}");
+    // Invalid /goal wait input is refused without touching the goal.
+    let output = fixture.run(
+        &[text("ok")],
+        "hello\n/goal Build feature\n/goal wait nope\n/goal status\n/exit\n",
+    );
+    let out = stdout(&output);
+    assert!(out.contains("must be an integer process id"), "{out}");
+    assert!(out.contains("Goal (active"), "{out}");
+}
+
+#[test]
 fn cron_slash_lists_adds_pauses_and_removes_jobs() {
     let fixture = Fixture::new("{}\n");
     let output = fixture.run(

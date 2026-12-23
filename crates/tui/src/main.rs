@@ -23,7 +23,7 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use hermes_rpc::{RpcError, RpcServer};
-use hermes_tui::app::{App, AppOptions, Effect, RequestTag};
+use hermes_tui::app::{App, AppOptions, Effect, LocalAction, RequestTag};
 use hermes_tui::client::CLIENT_DISCONNECTED;
 use hermes_tui::transport::StdioFrameIo;
 use hermes_tui::ui::render_app;
@@ -59,6 +59,7 @@ enum LoopMsg {
         reason: String,
     },
     Terminal(Event),
+    LocalNotice(String),
     Quit,
 }
 
@@ -117,6 +118,39 @@ fn dispatch_effects(effects: Vec<Effect>, ctx: &EffectCtx) {
                 if let Some(client) = &ctx.client {
                     client.respond_error(id, code, message);
                 }
+            }
+            Effect::Local { action } => {
+                let tx = ctx.tx.clone();
+                tokio::spawn(async move {
+                    let message = match action {
+                        LocalAction::CopyText { text } => {
+                            match tokio::task::spawn_blocking(move || {
+                                hermes_tui::clipboard::write_text(&text)
+                            })
+                            .await
+                            {
+                                Ok(Ok(())) => "Copied to clipboard.".to_owned(),
+                                Ok(Err(error)) => {
+                                    format!("Clipboard copy failed: {error} (use /export instead)")
+                                }
+                                Err(error) => format!("Clipboard copy failed: {error}"),
+                            }
+                        }
+                        LocalAction::WriteFile { path, content } => {
+                            let target = path.clone();
+                            match tokio::task::spawn_blocking(move || {
+                                std::fs::write(&path, content)
+                            })
+                            .await
+                            {
+                                Ok(Ok(())) => format!("Exported transcript to {target}."),
+                                Ok(Err(error)) => format!("Export failed: {error}"),
+                                Err(error) => format!("Export failed: {error}"),
+                            }
+                        }
+                    };
+                    let _ = tx.send(LoopMsg::LocalNotice(message));
+                });
             }
             Effect::Quit => {
                 let _ = ctx.tx.send(LoopMsg::Quit);
@@ -418,6 +452,10 @@ async fn main() -> anyhow::Result<()> {
                 let Some(message) = message else { break; };
                 match message {
                     LoopMsg::Quit => break,
+                    LoopMsg::LocalNotice(message) => {
+                        app.append_system(message.clone());
+                        app.set_notice(message);
+                    }
                     LoopMsg::Terminal(event) => {
                         if let Event::Key(key) = event {
                             let ctx = EffectCtx {

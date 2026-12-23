@@ -160,6 +160,40 @@ fn clarify_prompts_on_stdin_and_returns_the_answer() {
 }
 
 #[test]
+fn model_tool_calls_get_coerced_and_unknown_names_offer_a_suggestion() {
+    let fixture = Fixture::new("{}\n");
+    let replies = fixture.replies(&[
+        json!({"reply":{"type":"tool_calls","calls":[{
+            "id":"c1","name":"todo_list",
+            "arguments":{"todos":["{\"id\":\"1\",\"content\":\"coerced\",\"status\":\"pending\"}"]}
+        }]}}),
+        json!({"reply":{"type":"tool_calls","calls":[{
+            "id":"c2","name":"list_todo","arguments":{}
+        }]}}),
+        text("done"),
+    ]);
+    let output = fixture.run(&replies, false, "hello\n");
+    let messages = fixture.transcript(&Fixture::session(&output));
+    let tool_results: Vec<Value> = messages
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| {
+            serde_json::from_str(message["content"].as_str().unwrap_or_default())
+                .unwrap_or_else(|_| json!(message["content"]))
+        })
+        .collect();
+    assert_eq!(tool_results[0]["todos"][0]["id"], "1", "{tool_results:?}");
+    assert_eq!(tool_results[0]["todos"][0]["content"], "coerced");
+    assert!(
+        tool_results[1]["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Did you mean `todo_list`?"),
+        "{tool_results:?}"
+    );
+}
+
+#[test]
 fn multi_turn_chat_keeps_one_session_and_exits_at_eof() {
     let fixture = Fixture::new("{}\n");
     let replies = fixture.replies(&[text("first answer"), text("second answer")]);

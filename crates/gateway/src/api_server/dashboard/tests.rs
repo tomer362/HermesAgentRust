@@ -308,6 +308,24 @@ async fn idp_token(State(idp): State<Arc<FakeIdp>>, body: Bytes) -> Response {
         inner.token_requests.push(form.clone());
         (inner.authorize.clone(), inner.nonce_override.clone())
     };
+    if form.get("grant_type").map(String::as_str) == Some("refresh_token") {
+        if form.get("refresh_token").map(String::as_str) != Some("rt_initial") {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "invalid_grant", "error_description": "refresh_expired"})),
+            )
+                .into_response();
+        }
+        let id_token = sign_id_token(&idp.issuer, "");
+        return Json(json!({
+            "access_token": "opaque-at-2",
+            "token_type": "Bearer",
+            "refresh_token": "rt_rotated",
+            "expires_in": 3600,
+            "id_token": id_token,
+        }))
+        .into_response();
+    }
     let Some(authorize) = authorize else {
         return (
             StatusCode::BAD_REQUEST,
@@ -356,10 +374,12 @@ async fn idp_token(State(idp): State<Arc<FakeIdp>>, body: Bytes) -> Response {
 }
 
 async fn idp_userinfo(State(idp): State<Arc<FakeIdp>>, headers: HeaderMap) -> Response {
-    let authorized = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        == Some("Bearer opaque-at");
+    let authorized = matches!(
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok()),
+        Some("Bearer opaque-at" | "Bearer opaque-at-2")
+    );
     if !authorized {
         return (
             StatusCode::UNAUTHORIZED,
@@ -1099,4 +1119,462 @@ async fn console_ws_ready_commands_and_cancel() {
     }
     assert!(cancelled);
     ws.close(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn dashboard_session_mutations_export_fork_model_and_status() {
+    let (_dir, root) = test_root();
+    let dashboard = dashboard(None);
+    let state = test_state(&root, dashboard, Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let client = no_redirect_client();
+
+    // Dashboard-session creation works through the deployment token.
+    let response = client
+        .post(format!("{base}/api/sessions"))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .json(&json!({
+            "id": "dash-mut-1",
+            "title": "  My Chat  ",
+            "source": "dashboard",
+            "system_prompt": "sys"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created: Value = response.json().await.unwrap();
+    assert_eq!(created["object"], "hermes.session");
+    assert_eq!(created["session"]["id"], "dash-mut-1");
+    assert_eq!(created["session"]["title"], "My Chat");
+    assert_eq!(created["session"]["source"], "dashboard");
+
+    // Rename + pin through PATCH, then archive/unarchive.
+    let response = client
+        .patch(format!("{base}/api/sessions/dash-mut-1"))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .json(&json!({"title": "Renamed", "pinned": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let patched: Value = response.json().await.unwrap();
+    assert_eq!(patched["session"]["title"], "Renamed");
+    assert_eq!(patched["session"]["pinned"], true);
+    assert_eq!(patched["session"]["hidden"], false);
+
+    let response = client
+        .patch(format!("{base}/api/sessions/dash-mut-1"))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .json(&json!({"archived": true, "pinned": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let archived: Value = response.json().await.unwrap();
+    assert_eq!(archived["session"]["archived"], true);
+    assert_eq!(archived["session"]["pinned"], false);
+
+    let response = client
+        .patch(format!("{base}/api/sessions/dash-mut-1"))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .json(&json!({"archived": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Session status projection.
+    let status: Value = client
+        .get(format!("{base}/api/sessions/dash-mut-1/status"))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["object"], "hermes.session.status");
+    assert_eq!(status["session_id"], "dash-mut-1");
+    assert_eq!(status["exists"], true);
+    assert_eq!(status["archived"], false);
+    assert_eq!(status["message_count"], 0);
+    assert_eq!(status["has_system_prompt"], true);
+
+    // Export includes session metadata and messages.
+    let exported: Value = client
+        .get(format!("{base}/api/sessions/dash-mut-1/export"))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(exported["id"], "dash-mut-1");
+    assert_eq!(exported["messages"], json!([]));
+    assert!(exported.get("_lineage_root_id").is_none());
+
+    // Fork + delete.
+    let response = client
+        .post(format!("{base}/api/sessions/dash-mut-1/fork"))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .json(&json!({"id": "dash-mut-child", "title": "Child"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let forked: Value = response.json().await.unwrap();
+    assert_eq!(forked["session"]["id"], "dash-mut-child");
+    assert_eq!(forked["session"]["parent_session_id"], "dash-mut-1");
+
+    let response = client
+        .delete(format!("{base}/api/sessions/dash-mut-child"))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let deleted: Value = response.json().await.unwrap();
+    assert_eq!(deleted["deleted"], true);
+    let missing = client
+        .get(format!("{base}/api/sessions/dash-mut-child"))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    // Per-session model lock route shares the dashboard auth path.
+    let locked = client
+        .post(format!("{base}/api/sessions/dash-mut-1/model"))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .json(&json!({"provider": "fixture", "model": "m-next"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(locked.status(), StatusCode::OK);
+    let locked: Value = locked.json().await.unwrap();
+    assert_eq!(locked["object"], "hermes.session.model_lock");
+    let detail: Value = client
+        .get(format!("{base}/api/sessions/dash-mut-1"))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail["model"], "m-next");
+
+    // Mutation routes still fail closed without auth.
+    let unauthorized = client
+        .post(format!("{base}/api/sessions"))
+        .json(&json!({"id": "should-not-exist"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    let unauthorized = client
+        .delete(format!("{base}/api/sessions/dash-mut-1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn dashboard_model_set_preserves_config_and_live_options_read_profile_env() {
+    let (_dir, root) = test_root();
+    std::fs::write(
+        root.join("config.yaml"),
+        "# keep this comment\nmodel:\n  default: old-model\n  context_length: 8192\n",
+    )
+    .unwrap();
+    std::fs::write(root.join(".env"), "OPENAI_API_KEY=sk-profile-env\n").unwrap();
+    let state = test_state(&root, dashboard(None), Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let client = no_redirect_client();
+
+    let response = client
+        .post(format!("{base}/api/model/set"))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .json(&json!({"scope": "main", "model": "next-model", "provider": "openai"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["model"], "next-model");
+    let written = std::fs::read_to_string(root.join("config.yaml")).unwrap();
+    assert!(written.contains("# keep this comment"), "{written}");
+    assert!(written.contains("default: next-model"), "{written}");
+    assert!(written.contains("context_length: 8192"), "{written}");
+    assert!(written.contains("provider: openai"), "{written}");
+
+    let options: Value = client
+        .get(format!("{base}/api/model/options?include_unconfigured=1"))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(options["model"], "next-model");
+    assert!(
+        options["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["slug"] == "openai-api" && row["authenticated"] == true),
+        "{options}"
+    );
+
+    // Unsupported scopes/credentials fail closed without touching config.
+    let auxiliary = client
+        .post(format!("{base}/api/model/set"))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .json(&json!({"scope": "auxiliary", "model": "x"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auxiliary.status(), StatusCode::BAD_REQUEST);
+    let secret = client
+        .post(format!("{base}/api/model/set"))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .json(&json!({"scope": "main", "model": "x", "api_key": "sk-nope"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(secret.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        !std::fs::read_to_string(root.join("config.yaml"))
+            .unwrap()
+            .contains("sk-nope")
+    );
+}
+
+#[tokio::test]
+async fn pub_events_ws_broadcast_and_channel_validation() {
+    let (_dir, root) = test_root();
+    let dashboard = dashboard(None);
+    let state = test_state(&root, dashboard.clone(), Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+
+    // Missing auth and invalid channels fail before upgrade.
+    assert!(
+        tokio_tungstenite::connect_async(ws_url(&base, "/api/events?channel=chan1"))
+            .await
+            .is_err()
+    );
+    assert!(
+        tokio_tungstenite::connect_async(ws_url(
+            &base,
+            &format!("/api/events?channel=bad%20name&token={TOKEN}")
+        ))
+        .await
+        .is_err()
+    );
+
+    let events_ticket = dashboard.mint_ticket(&Principal::token(false));
+    let (mut events, _) = tokio_tungstenite::connect_async(ws_url(
+        &base,
+        &format!("/api/events?channel=chan1&ticket={events_ticket}"),
+    ))
+    .await
+    .unwrap();
+    let pub_ticket = dashboard.mint_ticket(&Principal::token(false));
+    let (mut publisher, _) = tokio_tungstenite::connect_async(ws_url(
+        &base,
+        &format!("/api/pub?channel=chan1&ticket={pub_ticket}"),
+    ))
+    .await
+    .unwrap();
+    publisher
+        .send(Message::Text(
+            "{\"type\":\"message.delta\",\"seq\":1}".into(),
+        ))
+        .await
+        .unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(5), events.next())
+        .await
+        .expect("timed out waiting for broadcast")
+        .expect("events socket closed")
+        .expect("events frame error");
+    let Message::Text(text) = received else {
+        panic!("expected text broadcast, got {received:?}");
+    };
+    assert_eq!(text.as_str(), "{\"type\":\"message.delta\",\"seq\":1}");
+    publisher
+        .send(Message::Text("second".into()))
+        .await
+        .unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(5), events.next())
+        .await
+        .expect("timed out waiting for second broadcast")
+        .expect("events socket closed")
+        .expect("events frame error");
+    let Message::Text(text) = received else {
+        panic!("expected text broadcast, got {received:?}");
+    };
+    assert_eq!(text.as_str(), "second");
+    publisher.close(None).await.unwrap();
+    events.close(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn password_login_rate_limit_logout_and_audit_redaction() {
+    let (_dir, root) = test_root();
+    let state = test_state(&root, dashboard(None), Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let client = no_redirect_client();
+
+    // Successful token login, identity probe and logout all audit cleanly.
+    let response = client
+        .post(format!("{base}/auth/password-login"))
+        .json(&json!({"provider": "session-token", "password": TOKEN, "next": "/sessions"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = find_cookie(&set_cookies(&response), "hermes_session_at").expect("cookie");
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["next"], "/sessions");
+    let me = client
+        .get(format!("{base}/api/auth/me"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me.status(), StatusCode::OK);
+    let logout = client
+        .post(format!("{base}/auth/logout"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), StatusCode::FOUND);
+
+    // Brute-force throttle: the sliding window rejects after 10 attempts.
+    let mut saw_rate_limit = false;
+    for _ in 0..11 {
+        let response = client
+            .post(format!("{base}/auth/password-login"))
+            .json(&json!({"provider": "session-token", "password": "wrong-secret-token"}))
+            .send()
+            .await
+            .unwrap();
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            saw_rate_limit = true;
+            break;
+        }
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    assert!(saw_rate_limit, "expected 429 after repeated bad logins");
+    let blocked = client
+        .post(format!("{base}/auth/password-login"))
+        .json(&json!({"provider": "session-token", "password": TOKEN}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Unauthenticated access writes a rejected-session audit row, never the token.
+    let _ = client
+        .get(format!("{base}/api/auth/me"))
+        .send()
+        .await
+        .unwrap();
+    let audit_path = root.join("logs").join("dashboard-auth.log");
+    let raw = std::fs::read_to_string(&audit_path).expect("audit log exists");
+    let events: Vec<Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("audit line json"))
+        .collect();
+    assert!(events.iter().any(|row| row["event"] == "login_success"));
+    assert!(events.iter().any(|row| row["event"] == "logout"));
+    assert!(
+        events
+            .iter()
+            .any(|row| row["event"] == "login_failure" && row["reason"] == "rate_limited")
+    );
+    assert!(events.iter().any(|row| row["event"] == "session_rejected"));
+    assert!(!raw.contains(TOKEN));
+    assert!(!raw.contains("wrong-secret-token"));
+}
+
+#[tokio::test]
+async fn oidc_expired_session_transparent_refresh_rotates_tokens_and_audits() {
+    let (_dir, root) = test_root();
+    let (issuer, idp) = spawn_idp().await;
+    let dashboard = dashboard(Some(oidc_config(&issuer)));
+    let state = test_state(&root, dashboard.clone(), Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let client = no_redirect_client();
+
+    let (authorize_url, pkce_cookie, _params) = begin_login(&client, &base, "/").await;
+    let callback_url = visit_authorize(&client, &authorize_url).await;
+    let callback = client
+        .get(&callback_url)
+        .header(header::COOKIE, &pkce_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(callback.status(), StatusCode::FOUND);
+    let cookie = find_cookie(&set_cookies(&callback), "hermes_session_at").expect("cookie");
+    let session_id = cookie
+        .split_once('=')
+        .map(|(_, value)| value.to_owned())
+        .unwrap();
+    dashboard.expire_session_for_test(&session_id);
+
+    let me = client
+        .get(format!("{base}/api/auth/me"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me.status(), StatusCode::OK);
+    let renewed = set_cookies(&me);
+    assert!(find_cookie(&renewed, "hermes_session_at").is_some());
+    let me: Value = me.json().await.unwrap();
+    assert_eq!(me["user_id"], "usr_abc");
+    assert_eq!(me["provider"], "self-hosted");
+    let token_requests = idp.inner.lock().unwrap().token_requests.clone();
+    let refresh = token_requests
+        .last()
+        .expect("refresh token request recorded");
+    assert_eq!(
+        refresh.get("grant_type").map(String::as_str),
+        Some("refresh_token")
+    );
+    assert_eq!(
+        refresh.get("refresh_token").map(String::as_str),
+        Some("rt_initial")
+    );
+
+    let audit_raw = std::fs::read_to_string(root.join("logs").join("dashboard-auth.log")).unwrap();
+    assert!(audit_raw.contains("\"event\":\"refresh_success\""));
+    assert!(!audit_raw.contains("rt_initial"));
+    assert!(!audit_raw.contains("rt_rotated"));
+
+    let logout = client
+        .post(format!("{base}/auth/logout"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), StatusCode::FOUND);
+    let inner = idp.inner.lock().unwrap();
+    assert_eq!(
+        inner
+            .revocations
+            .last()
+            .unwrap()
+            .get("token")
+            .map(String::as_str),
+        Some("rt_rotated")
+    );
 }

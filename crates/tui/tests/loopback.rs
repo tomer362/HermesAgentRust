@@ -387,6 +387,7 @@ impl Harness {
                     self.client.respond_error(id, code, message);
                 }
                 Effect::Reconnect { delay_ms } => self.reconnects.push(delay_ms),
+                Effect::Local { .. } => {}
                 Effect::Quit => self.quit = true,
             }
         }

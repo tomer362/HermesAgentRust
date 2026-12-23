@@ -11,16 +11,20 @@
 
 pub mod app;
 pub mod client;
+pub mod clipboard;
+pub mod markdown;
 pub mod protocol;
+pub mod theme;
 pub mod transport;
 pub mod ui;
 
 pub use app::{
-    App, AppOptions, ConnectionState, Effect, PendingPrompt, PromptKind, RecoveryPlan, RequestTag,
-    Role, SessionPickerState, SlashCommandDef, StreamingTurn, TranscriptEntry,
-    plan_gateway_recovery,
+    App, AppOptions, ConnectionState, Effect, LocalAction, ModelOptionRow, ModelPickerState,
+    PanelState, PendingPrompt, PromptKind, RecoveryPlan, RequestTag, Role, SessionPickerState,
+    SlashCommandDef, StreamingTurn, TranscriptEntry, plan_gateway_recovery,
 };
 pub use client::{ClientIncoming, RpcClient, RpcConnection, spawn_client};
+pub use theme::{Theme, ThemeName};
 pub use transport::{
     BoxedFrameIo, ChildStdioIo, FrameIo, StdioFrameIo, TransportError, WebSocketFrameIo,
     connect_websocket,
