@@ -471,7 +471,13 @@ mod tests {
             &cancel,
         )
         .await;
-        assert!(ok, "{output}");
+        if !ok {
+            // Intermittent on Windows CI with an empty stderr: record which bash ran and
+            // whether it starts at all, so the next failure identifies the cause.
+            let bash = bash_executable();
+            let probe = std::process::Command::new(&bash).arg("--version").output();
+            panic!("{output}; bash={bash:?}; probe={probe:?}");
+        }
         assert_eq!(output, "hello");
         let (ok, output) =
             run_script(root, "fail.sh", None, None, Duration::from_secs(5), &cancel).await;

@@ -11,6 +11,8 @@ permissions:
 jobs:
   rust:
     strategy:
+      # One platform's failure must not cancel the others' results.
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
@@ -25,7 +27,7 @@ jobs:
           esac
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Verify checkout revision
         shell: bash
