@@ -95,7 +95,11 @@ fn list(root: &Path, platform: &str) -> Result<()> {
 /// `--toolset` flags, and the API server offers only `todo`, `memory`, `skills`, `web` and
 /// `cronjob`.
 fn not_offered_from_config(platform: &str, name: &str) -> bool {
-    if matches!(name, "kanban" | "messaging") {
+    if matches!(
+        name,
+        "kanban" | "messaging" | "x_search" | "desktop_ui" | "project" | "catalog"
+            | "connections" | "onboarding"
+    ) {
         // Explicit workflow opt-ins: both runtimes honor `platform_toolsets.<platform>`
         // entries for them, but the default bundles never turn them on.
         return false;
@@ -159,6 +163,12 @@ fn label(toolset: Toolset) -> &'static str {
         "delegation" => "Task delegation (subagents)",
         "kanban" => "Kanban board workflow tools",
         "messaging" => "Agent messaging and platform reactions",
+        "x_search" => "X (Twitter) Search via xAI",
+        "desktop_ui" => "Desktop GUI affordances (preview, panes, tour, theme, tips)",
+        "project" => "Desktop Projects (named workspaces)",
+        "catalog" => "Catalog plugin and skill installs through the approval card",
+        "connections" => "Hosted connector accounts and local MCP servers",
+        "onboarding" => "First-run onboarding cards",
         _ => "",
     }
 }

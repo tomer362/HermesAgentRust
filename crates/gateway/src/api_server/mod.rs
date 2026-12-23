@@ -1039,6 +1039,18 @@ fn gateway_tools(profile_root: &Path, source: &str, platform: &str) -> Result<To
     if explicitly("messaging") {
         toolsets.push(Toolset::MESSAGING);
     }
+    for (name, toolset) in [
+        ("x_search", Toolset::X_SEARCH),
+        ("desktop_ui", Toolset::DESKTOP_UI),
+        ("project", Toolset::PROJECT),
+        ("catalog", Toolset::CATALOG),
+        ("connections", Toolset::CONNECTIONS),
+        ("onboarding", Toolset::ONBOARDING),
+    ] {
+        if explicitly(name) {
+            toolsets.push(toolset);
+        }
+    }
     // An explicit `web` entry always offers the tools; the default set follows upstream's
     // `check_fn`, which lights up on any available backend including the keyless tier.
     let explicit_web = selected

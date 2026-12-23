@@ -10,9 +10,13 @@ use std::sync::{Arc, Mutex};
 
 use hermes_runtime::ToolEffect;
 
+use crate::catalog::{self, CatalogTool};
 use crate::clarify::{self, Clarify};
+use crate::connections::{self, ConnectionsTool};
 use crate::cronjob_manage;
 use crate::delegate_task;
+use crate::desktop_project::{self, DesktopProjectTool};
+use crate::desktop_ui::{self, DesktopKind, DesktopTool, NoDesktop};
 use crate::dispatcher::Tool;
 use crate::execute_code::{self, ExecuteCode};
 use crate::image_generate::ImageGenerate;
@@ -24,6 +28,7 @@ use crate::messaging::{
     self, MessageAgentTool, MessagingContext, PlatformMessenger, ReactToMessageTool,
 };
 use crate::session_search::{self, SessionSearch};
+use crate::setup_beat::{self, SetupBeatTool};
 use crate::skill_manage::{self, SkillManage};
 use crate::skills_tool::{self, SkillsTool};
 use crate::speech::{TextToSpeech, TranscribeAudio};
@@ -32,6 +37,7 @@ use crate::video_generate::VideoGenerate;
 use crate::vision_analyze::VisionAnalyze;
 use crate::web::{self, Web};
 use crate::workspace::Workspace;
+use crate::x_search::XSearch;
 
 /// A named group of tools (upstream `TOOLSETS`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +63,12 @@ impl Toolset {
     pub const DELEGATION: Self = Self("delegation");
     pub const KANBAN: Self = Self("kanban");
     pub const MESSAGING: Self = Self("messaging");
+    pub const X_SEARCH: Self = Self("x_search");
+    pub const DESKTOP_UI: Self = Self("desktop_ui");
+    pub const PROJECT: Self = Self("project");
+    pub const CATALOG: Self = Self("catalog");
+    pub const CONNECTIONS: Self = Self("connections");
+    pub const ONBOARDING: Self = Self("onboarding");
 
     pub fn name(self) -> &'static str {
         self.0
@@ -89,6 +101,12 @@ pub const TOOLSETS: &[Toolset] = &[
     Toolset::DELEGATION,
     Toolset::KANBAN,
     Toolset::MESSAGING,
+    Toolset::X_SEARCH,
+    Toolset::DESKTOP_UI,
+    Toolset::PROJECT,
+    Toolset::CATALOG,
+    Toolset::CONNECTIONS,
+    Toolset::ONBOARDING,
 ];
 
 /// The names of [`TOOLSETS`].
@@ -257,6 +275,15 @@ fn kanban_orchestrator(env: &BuildEnv) -> bool {
 
 fn messaging_visible(env: &BuildEnv) -> bool {
     !env.kanban.actor.delegated_child
+}
+
+fn connections_visible(env: &BuildEnv) -> bool {
+    crate::connections::check_enabled(&env.profile)
+}
+
+fn build_desktop_tool(env: &mut BuildEnv, kind: DesktopKind) -> Tool {
+    let _ = env;
+    Tool::Desktop(Arc::new(DesktopTool::new(kind, Arc::new(NoDesktop))))
 }
 
 fn build_kanban(env: &mut BuildEnv, kind: KanbanKind) -> Tool {
@@ -678,6 +705,133 @@ pub static ALL: &[ToolEntry] = &[
             EffectClass::External,
             messaging_visible,
             build_react_to_message,
+        )
+    },
+    entry(
+        crate::x_search::TOOL,
+        Some(Toolset::X_SEARCH),
+        EffectClass::ReadOnly,
+        |env| XSearch::available(&env.profile),
+        |env| Tool::XSearch(Arc::new(XSearch::new(&env.profile))),
+    ),
+    ToolEntry {
+        approval: ApprovalPolicy::SelfChecked,
+        ..entry(
+            desktop_ui::DESKTOP_PREVIEW_TOOL,
+            Some(Toolset::DESKTOP_UI),
+            EffectClass::External,
+            always,
+            |env| build_desktop_tool(env, DesktopKind::DesktopPreview),
+        )
+    },
+    ToolEntry {
+        approval: ApprovalPolicy::SelfChecked,
+        ..entry(
+            desktop_ui::DRIVE_PREVIEW_TOOL,
+            Some(Toolset::DESKTOP_UI),
+            EffectClass::External,
+            always,
+            |env| build_desktop_tool(env, DesktopKind::DrivePreview),
+        )
+    },
+    ToolEntry {
+        approval: ApprovalPolicy::SelfChecked,
+        ..entry(
+            desktop_ui::ANNOTATE_PREVIEW_TOOL,
+            Some(Toolset::DESKTOP_UI),
+            EffectClass::External,
+            always,
+            |env| build_desktop_tool(env, DesktopKind::AnnotatePreview),
+        )
+    },
+    ToolEntry {
+        approval: ApprovalPolicy::SelfChecked,
+        ..entry(
+            desktop_ui::FOCUS_PANE_TOOL,
+            Some(Toolset::DESKTOP_UI),
+            EffectClass::External,
+            always,
+            |env| build_desktop_tool(env, DesktopKind::FocusPane),
+        )
+    },
+    ToolEntry {
+        approval: ApprovalPolicy::Auto,
+        ..entry(
+            desktop_ui::READ_WINDOW_BELOW_TOOL,
+            Some(Toolset::DESKTOP_UI),
+            EffectClass::ReadOnly,
+            always,
+            |env| build_desktop_tool(env, DesktopKind::ReadWindowBelow),
+        )
+    },
+    ToolEntry {
+        approval: ApprovalPolicy::SelfChecked,
+        ..entry(
+            desktop_ui::GUI_TOUR_TOOL,
+            Some(Toolset::DESKTOP_UI),
+            EffectClass::External,
+            |env| desktop_ui::tours_enabled(&env.profile),
+            |env| build_desktop_tool(env, DesktopKind::GuiTour),
+        )
+    },
+    ToolEntry {
+        approval: ApprovalPolicy::SelfChecked,
+        ..entry(
+            desktop_ui::SET_THEME_TOOL,
+            Some(Toolset::DESKTOP_UI),
+            EffectClass::External,
+            always,
+            |env| build_desktop_tool(env, DesktopKind::SetTheme),
+        )
+    },
+    ToolEntry {
+        approval: ApprovalPolicy::SelfChecked,
+        ..entry(
+            desktop_ui::SHOW_TIP_TOOL,
+            Some(Toolset::DESKTOP_UI),
+            EffectClass::External,
+            |env| desktop_ui::tips_enabled(&env.profile),
+            |env| build_desktop_tool(env, DesktopKind::ShowTip),
+        )
+    },
+    ToolEntry {
+        approval: ApprovalPolicy::SelfChecked,
+        ..entry(
+            desktop_project::TOOL,
+            Some(Toolset::PROJECT),
+            EffectClass::External,
+            always,
+            |env| Tool::DesktopProject(Arc::new(DesktopProjectTool::new(&env.profile))),
+        )
+    },
+    ToolEntry {
+        approval: ApprovalPolicy::SelfChecked,
+        ..entry(
+            catalog::TOOL,
+            Some(Toolset::CATALOG),
+            EffectClass::External,
+            always,
+            |env| Tool::ManageCatalog(Arc::new(CatalogTool::new(&env.profile))),
+        )
+    },
+    ToolEntry {
+        approval: ApprovalPolicy::SelfChecked,
+        ..entry(
+            connections::TOOL,
+            Some(Toolset::CONNECTIONS),
+            EffectClass::External,
+            connections_visible,
+            |env| Tool::ManageConnections(Arc::new(ConnectionsTool::new(&env.profile))),
+        )
+    },
+    ToolEntry {
+        approval: ApprovalPolicy::SelfChecked,
+        ..entry(
+            setup_beat::TOOL,
+            Some(Toolset::ONBOARDING),
+            EffectClass::External,
+            always,
+            |env| Tool::SetupBeat(Arc::new(SetupBeatTool::new(&env.profile))),
         )
     },
 ];

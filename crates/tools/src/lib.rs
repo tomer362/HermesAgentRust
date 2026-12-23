@@ -4,10 +4,14 @@
 //! Command execution lives in the `hermes-exec` crate; [`terminal`] holds the tool policy.
 
 pub mod binary_extensions;
+pub mod catalog;
 pub mod clarify;
+pub mod connections;
 pub mod cronjob_manage;
 pub mod delegate_task;
 pub mod delegation;
+pub mod desktop_project;
+pub mod desktop_ui;
 pub mod directory;
 pub mod dispatcher;
 pub mod documents;
@@ -25,11 +29,13 @@ pub mod messaging;
 pub mod patch;
 pub mod plugins;
 pub use hermes_config::profile_config;
+pub mod profile_store;
 pub mod read_file;
 pub mod redact;
 pub mod registry;
 pub mod search_files;
 pub mod session_search;
+pub mod setup_beat;
 pub mod skill_manage;
 pub mod skill_review;
 pub mod skills_list;
@@ -43,6 +49,7 @@ pub mod vision_analyze;
 pub mod web;
 pub mod workspace;
 pub mod write_file;
+pub mod x_search;
 
 pub use dispatcher::{
     ExternalRequest, PromptIdentity, TOOL_PIN_VERSION, ToolPinOutcome, Tools, cli_default_toolsets,

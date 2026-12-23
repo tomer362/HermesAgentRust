@@ -1871,6 +1871,12 @@ fn toolset_label(name: &str) -> &'static str {
         "session_search" => "Past conversation search",
         "cronjob" => "Cron job management",
         "delegation" => "Task delegation (subagents)",
+        "x_search" => "X (Twitter) Search via xAI",
+        "desktop_ui" => "Desktop GUI affordances",
+        "project" => "Desktop Projects (named workspaces)",
+        "catalog" => "Catalog plugin and skill installs",
+        "connections" => "Hosted connectors and local MCP servers",
+        "onboarding" => "First-run onboarding cards",
         _ => "",
     }
 }
