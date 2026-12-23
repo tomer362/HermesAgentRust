@@ -557,9 +557,11 @@ fn formatting_chunking_cards_and_google_hosts() {
 
 #[tokio::test]
 async fn envelope_extraction_normalization_threads_dedup_and_filters() {
-    let mut cfg = GoogleChatConfig::default();
-    cfg.http_events_url = "https://callback.example/events".to_owned();
-    cfg.http_events_audience = "https://callback.example/events".to_owned();
+    let cfg = GoogleChatConfig {
+        http_events_url: "https://callback.example/events".to_owned(),
+        http_events_audience: "https://callback.example/events".to_owned(),
+        ..GoogleChatConfig::default()
+    };
     let platform = GoogleChatPlatform::new(cfg)
         .unwrap()
         .with_access_token("TOKEN")
