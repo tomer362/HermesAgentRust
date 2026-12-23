@@ -1266,6 +1266,10 @@ pub(super) async fn chat(
     if !authorized(&headers, &state.api_key) {
         return auth_error();
     }
+    if let Some(response) = super::drain_refusal(&state.profile_root) {
+        return response;
+    }
+    let started_at = std::time::Instant::now();
     let Some(slot) = state.runs.begin_turn() else {
         return super::runs::limited(state.runs.limit());
     };
@@ -1342,6 +1346,9 @@ pub(super) async fn chat(
     };
     match outcome {
         Ok(completed) => {
+            state
+                .metrics
+                .record(completed.usage, started_at.elapsed().as_secs_f64());
             let usage = usage_payload(
                 completed.usage,
                 (!completed.runtime.is_null()).then_some(&completed.runtime),
@@ -1389,6 +1396,9 @@ pub(super) async fn chat_stream(
 ) -> Response {
     if !authorized(&headers, &state.api_key) {
         return auth_error();
+    }
+    if let Some(response) = super::drain_refusal(&state.profile_root) {
+        return response;
     }
     let Some(slot) = state.runs.begin_turn() else {
         return super::runs::limited(state.runs.limit());

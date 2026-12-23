@@ -5,8 +5,10 @@
 //! `--env` parsing, header-auth token flow (secret in profile `.env`, config keeps a
 //! `Bearer ${MCP_<NAME>_API_KEY}` reference), live connection probe, tool discovery and
 //! enable-all / select / cancel tool selection, save-anyway-disabled on probe failure, and
-//! `mcp test` exit codes (0 connected, 1 failed, 3 unknown). Interactive browser OAuth login,
-//! curses checklists and presets remain recorded gaps.
+//! `mcp test` exit codes (0 connected, 1 failed, 3 unknown), plus interactive OAuth
+//! `login`/`reauth`/`logout` (browser PKCE loopback or RFC 8628 device flow, persistent token
+//! refresh/reauth). Curses checklists, catalog/presets and upstream's dashboard-mediated OAuth
+//! callback relay remain recorded gaps.
 
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -16,7 +18,9 @@ use anyhow::{Context, Result};
 use hermes_config::credentials::ProfileEnv;
 use hermes_config::document as doc;
 use hermes_tools::mcp::{
-    ListedTool, McpClient, ServerConfig, TokenStorage, parse_servers_with, sanitize_error,
+    AuthorizationPrompt, DevicePrompt, ListedTool, LoginFlow, McpClient, ServerConfig,
+    TokenStorage, login_authorization_code, login_device, parse_servers_with, redact_url,
+    sanitize_error,
 };
 use serde_json::{Value, json};
 
@@ -308,7 +312,7 @@ fn configure_http_auth(
             return Ok(true);
         }
         warning(&format!(
-            "OAuth error: no cached OAuth token at {} and interactive browser login is not ported",
+            "OAuth error: no cached OAuth token at {}; run `hermes mcp login {name}` to authorize",
             storage.tokens_path().display()
         ));
         info("This server may not support OAuth.");
@@ -738,4 +742,323 @@ pub fn configure(root: &Path, name: &str) -> Result<()> {
     ));
     info("Run /reload mcp for changes to take effect.");
     Ok(())
+}
+
+fn can_open_browser() -> bool {
+    if std::env::var_os("HERMES_MCP_NO_BROWSER").is_some() {
+        return false;
+    }
+    if std::env::var_os("SSH_CLIENT").is_some() || std::env::var_os("SSH_TTY").is_some() {
+        return false;
+    }
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+fn open_browser(url: &str) {
+    if !can_open_browser() {
+        return;
+    }
+    let mut command = if cfg!(target_os = "macos") {
+        let mut command = std::process::Command::new("open");
+        command.arg(url);
+        command
+    } else if cfg!(target_os = "windows") {
+        let mut command = std::process::Command::new("cmd");
+        command.args(["/C", "start", "", url]);
+        command
+    } else {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(url);
+        command
+    };
+    let _ = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+fn browser_prompt() -> hermes_tools::mcp::AuthorizationPromptFn {
+    std::sync::Arc::new(|prompt: &AuthorizationPrompt| {
+        println!();
+        info("MCP OAuth: authorization required.");
+        info("Open this URL in your browser:");
+        println!();
+        println!("    {}", redact_url(&prompt.authorization_url));
+        println!();
+        info(&format!("Callback listener: {}", prompt.redirect_uri));
+        open_browser(&prompt.authorization_url);
+        Ok(())
+    })
+}
+
+fn device_prompt() -> hermes_tools::mcp::DevicePromptFn {
+    std::sync::Arc::new(|prompt: &DevicePrompt| {
+        println!();
+        info(&format!(
+            "MCP OAuth: open {} on any device.",
+            redact_url(
+                prompt
+                    .verification_uri_complete
+                    .as_deref()
+                    .unwrap_or(&prompt.verification_uri)
+            )
+        ));
+        info(&format!("Code: {}", prompt.user_code));
+        info("Waiting for approval...");
+    })
+}
+
+/// Shared login/reauth implementation for one configured server.
+async fn login_one(
+    root: &Path,
+    name: &str,
+    entry: &Value,
+    flow_override: Option<&str>,
+    require_existing_token_state: bool,
+) -> Result<bool> {
+    let Some(entry_object) = entry.as_object() else {
+        error(&format!("Server '{name}' has an invalid config entry"));
+        return Ok(false);
+    };
+    let Some(url) = entry
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|u| !u.trim().is_empty())
+    else {
+        error(&format!(
+            "Server '{name}' has no URL — not an OAuth-capable server"
+        ));
+        return Ok(false);
+    };
+    let mut server_entry = entry.clone();
+    let configured_auth = server_entry.get("auth").and_then(Value::as_str);
+    let mut adopt_oauth = false;
+    if configured_auth != Some("oauth") {
+        let has_headers = server_entry
+            .get("headers")
+            .and_then(Value::as_object)
+            .is_some_and(|headers| !headers.is_empty());
+        if configured_auth.is_some() || has_headers {
+            error(&format!(
+                "Server '{name}' is not configured for OAuth (auth={})",
+                configured_auth.unwrap_or("header")
+            ));
+            info("Use `hermes mcp remove` + `hermes mcp add` to reconfigure auth.");
+            return Ok(false);
+        }
+        adopt_oauth = true;
+        server_entry["auth"] = json!("oauth");
+        info(&format!(
+            "Server '{name}' has no auth configured — setting up OAuth for it."
+        ));
+    }
+    let _ = entry_object;
+    let mut config = match probe_config(root, name, &server_entry, None) {
+        Ok(config) => config,
+        Err(message) => {
+            error(&format!(
+                "Authentication failed: {}",
+                redact_probe_text(&message)
+            ));
+            return Ok(false);
+        }
+    };
+    config.auth = Some("oauth".to_owned());
+    let flow = match LoginFlow::parse(flow_override.or(config.oauth.flow.as_deref())) {
+        Ok(flow) => flow,
+        Err(message) => {
+            error(&message);
+            return Ok(false);
+        }
+    };
+    let storage = TokenStorage::new(name, Some(root));
+    let had_previous_state = storage.has_cached_tokens();
+    let _ = require_existing_token_state;
+    let snapshot = storage.snapshot();
+    if flow == LoginFlow::Browser {
+        // Browser reauth always requests fresh consent; keep metadata so a re-login can still
+        // announce the discovered authorization endpoint if discovery is temporarily unavailable.
+        storage.remove(true);
+    }
+    println!();
+    info(&format!("Starting OAuth flow for '{name}'..."));
+    let outcome = match flow {
+        LoginFlow::Browser => {
+            login_authorization_code(name, url, &config.oauth, &storage, Some(browser_prompt()))
+                .await
+        }
+        LoginFlow::Device => {
+            login_device(name, url, &config.oauth, &storage, Some(device_prompt())).await
+        }
+    };
+    if let Err(message) = outcome {
+        if flow == LoginFlow::Browser {
+            storage.restore(&snapshot, false);
+        }
+        error(&format!(
+            "Authentication failed: {}",
+            sanitize_error(&message)
+        ));
+        if had_previous_state {
+            info("Previous OAuth state was preserved.");
+        }
+        return Ok(false);
+    }
+    if !storage.has_cached_tokens() {
+        warning(
+            "Server responded, but no OAuth token was obtained — authentication did not complete.",
+        );
+        return Ok(false);
+    }
+    let tool_count = match probe_server(root, name, &server_entry, None) {
+        Ok(tools) => Some(tools.len()),
+        Err(_) => None,
+    };
+    match tool_count {
+        Some(count) => success(&format!("Authenticated — {count} tool(s) available")),
+        None => success("Authenticated"),
+    }
+    if adopt_oauth && validate_or_warn(name, &server_entry) {
+        save_server(root, name, &server_entry)?;
+        success(&format!(
+            "Saved auth: oauth for '{name}' in {}/config.yaml",
+            root.display()
+        ));
+    }
+    Ok(true)
+}
+
+/// `hermes mcp login <name> [--flow browser|device]`.
+pub async fn login(root: &Path, name: &str, flow: Option<&str>) -> Result<i32> {
+    let configured = servers(root)?;
+    let Some(entry) = configured.get(name) else {
+        error(&format!("Server '{name}' not found in config."));
+        if !configured.is_empty() {
+            info(&format!(
+                "Available servers: {}",
+                configured.keys().cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        return Ok(1);
+    };
+    Ok(if login_one(root, name, entry, flow, false).await? {
+        0
+    } else {
+        1
+    })
+}
+
+/// `hermes mcp reauth <name> | --all`.
+pub async fn reauth(root: &Path, name: Option<&str>, all: bool, flow: Option<&str>) -> Result<i32> {
+    let configured = servers(root)?;
+    if all {
+        let oauth_servers: Vec<(String, Value)> = configured
+            .iter()
+            .filter(|(_, entry)| {
+                entry.get("auth").and_then(Value::as_str) == Some("oauth")
+                    && entry
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .is_some_and(|url| !url.trim().is_empty())
+            })
+            .map(|(name, entry)| (name.clone(), entry.clone()))
+            .collect();
+        if oauth_servers.is_empty() {
+            info("No OAuth-based MCP servers found in config.");
+            return Ok(0);
+        }
+        println!();
+        info(&format!(
+            "Re-authenticating {} OAuth server(s) one at a time...",
+            oauth_servers.len()
+        ));
+        let mut succeeded = 0usize;
+        for (server_name, entry) in &oauth_servers {
+            println!();
+            info(&format!("── {server_name} ──"));
+            if login_one(root, server_name, entry, flow, true).await? {
+                succeeded += 1;
+            }
+        }
+        println!();
+        success(&format!(
+            "Re-authenticated {succeeded}/{} server(s)",
+            oauth_servers.len()
+        ));
+        return Ok(if succeeded == oauth_servers.len() {
+            0
+        } else {
+            1
+        });
+    }
+    let Some(name) = name.filter(|value| !value.trim().is_empty()) else {
+        error("Specify a server name, or use --all to re-auth every OAuth server.");
+        info("Usage: hermes mcp reauth <name>   |   hermes mcp reauth --all");
+        return Ok(1);
+    };
+    let Some(entry) = configured.get(name) else {
+        error(&format!("Server '{name}' not found in config."));
+        return Ok(1);
+    };
+    Ok(if login_one(root, name, entry, flow, true).await? {
+        0
+    } else {
+        1
+    })
+}
+
+/// `hermes mcp logout <name> | --all`.
+pub fn logout(root: &Path, name: Option<&str>, all: bool) -> Result<i32> {
+    let configured = servers(root)?;
+    if all {
+        let names: Vec<String> = configured
+            .iter()
+            .filter(|(_, entry)| {
+                entry.get("auth").and_then(Value::as_str) == Some("oauth")
+                    || entry.get("url").is_some()
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        let mut removed = 0usize;
+        for server_name in names {
+            let storage = TokenStorage::new(&server_name, Some(root));
+            let had_tokens = storage.has_cached_tokens()
+                || storage.client_info_path().exists()
+                || storage.metadata_path().exists();
+            storage.remove(false);
+            if had_tokens {
+                removed += 1;
+                success(&format!("Removed OAuth tokens/client for '{server_name}'"));
+            }
+        }
+        if removed == 0 {
+            info("No stored OAuth state found for configured servers.");
+        } else {
+            success(&format!("Cleaned up OAuth state for {removed} server(s)"));
+        }
+        return Ok(0);
+    }
+    let Some(name) = name.filter(|value| !value.trim().is_empty()) else {
+        error("Specify a server name, or use --all to log out every OAuth server.");
+        info("Usage: hermes mcp logout <name>   |   hermes mcp logout --all");
+        return Ok(1);
+    };
+    if !configured.contains_key(name) {
+        warning(&format!(
+            "Server '{name}' is not in config; clearing any cached OAuth state anyway."
+        ));
+    }
+    let storage = TokenStorage::new(name, Some(root));
+    let had_state = storage.has_cached_tokens()
+        || storage.client_info_path().exists()
+        || storage.metadata_path().exists();
+    storage.remove(false);
+    if had_state {
+        success(&format!("Removed OAuth tokens/client for '{name}'"));
+    } else {
+        info(&format!("No stored OAuth state for '{name}'"));
+    }
+    Ok(0)
 }

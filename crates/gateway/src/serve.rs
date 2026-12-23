@@ -10,6 +10,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -17,6 +18,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::api_server;
 use crate::authz::AuthzNames;
+use crate::kanban_dispatch::{
+    DispatchSettings, KanbanWorkerRunner, LocalCommandWorkerRunner, UnavailableWorkerRunner,
+    dispatch_tick,
+};
+use crate::kanban_notify::{NotifySettings, NotifyState, notifier_tick};
 use crate::pairing::PairingStore;
 use crate::platform::{Platform, PlatformConfig, PlatformId};
 use crate::registry::PlatformRegistry;
@@ -166,6 +172,7 @@ async fn run_serving(profile_name: Option<&str>, profile_root: PathBuf) -> Resul
         })
     });
 
+    let kanban_settings = settings.kanban.clone();
     let pairing =
         PairingStore::open(&profile_root, profile_name).context("open the pairing store")?;
     let routes = RouteIndex::open(&profile_root).context("open the gateway session routes")?;
@@ -188,6 +195,12 @@ async fn run_serving(profile_name: Option<&str>, profile_root: PathBuf) -> Resul
         router.add_platform(platform, authz);
     }
     let router = Arc::new(router);
+    spawn_kanban_watchers(
+        profile_root.clone(),
+        &kanban_settings,
+        messenger.clone(),
+        shutdown.clone(),
+    );
     let names: Vec<String> = router
         .platform_ids()
         .iter()
@@ -212,6 +225,113 @@ async fn run_serving(profile_name: Option<&str>, profile_root: PathBuf) -> Resul
     };
     eprintln!("[gateway] stopped serving {}", names.join(", "));
     result
+}
+
+fn worker_runner(settings: &crate::settings::KanbanRuntimeSettings) -> Arc<dyn KanbanWorkerRunner> {
+    let configured = settings.worker_program.clone();
+    match configured {
+        Some(program) => Arc::new(LocalCommandWorkerRunner::new(program)),
+        None => match LocalCommandWorkerRunner::current_exe() {
+            Ok(runner) => Arc::new(runner),
+            Err(error) => {
+                eprintln!("[gateway] kanban dispatcher worker runner unavailable: {error}");
+                Arc::new(UnavailableWorkerRunner)
+            }
+        },
+    }
+}
+
+/// Start the explicitly opted-in Kanban dispatcher/notifier watcher loops. Both loops
+/// are disabled unless config/env enables them, never block gateway shutdown, and a
+/// single tick failure is reported without killing the loop.
+fn spawn_kanban_watchers(
+    profile_root: PathBuf,
+    settings: &crate::settings::KanbanRuntimeSettings,
+    messenger: Arc<crate::messaging::GatewayMessenger>,
+    shutdown: CancellationToken,
+) {
+    if settings.dispatch_enabled {
+        let dispatch = DispatchSettings {
+            board: hermes_sqlite::DEFAULT_BOARD.to_owned(),
+            claim_ttl_seconds: settings.claim_ttl_seconds,
+            max_spawn: settings.max_spawn,
+            max_in_progress_per_profile: settings.max_in_progress_per_profile,
+            failure_limit: settings.failure_limit,
+            stale_timeout_seconds: settings.stale_timeout_seconds,
+            reconcile_orphans: settings.reconcile_orphans,
+            default_assignee: settings.default_assignee.clone(),
+            review_dispatch: settings.review_dispatch,
+            dry_run: false,
+        };
+        let interval = Duration::from_secs(settings.dispatch_interval_seconds.max(1));
+        let runner = worker_runner(settings);
+        let root = profile_root.clone();
+        let stop = shutdown.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    _ = ticker.tick() => {
+                        let Ok(store) = hermes_sqlite::KanbanStore::open(&root) else {
+                            continue;
+                        };
+                        let now = chrono::Utc::now().timestamp();
+                        match dispatch_tick(&store, runner.as_ref(), &dispatch, now).await {
+                            Ok(report) if !report.summary_line().is_empty() => {
+                                eprintln!("[gateway] kanban dispatch: {}", report.summary_line());
+                            }
+                            Ok(_) => {}
+                            Err(error) => eprintln!("[gateway] kanban dispatch tick failed: {error}"),
+                        }
+                    }
+                }
+            }
+        });
+    }
+    if settings.notify_enabled {
+        let notify = NotifySettings {
+            board: hermes_sqlite::DEFAULT_BOARD.to_owned(),
+            max_send_failures: crate::kanban_notify::MAX_SEND_FAILURES,
+            done_sub_retention_days: settings.done_sub_retention_days,
+            gc_due: false,
+            notifier_profile: None,
+            include_unowned: true,
+        };
+        let interval = Duration::from_secs(settings.notify_interval_seconds.max(1));
+        let root = profile_root.clone();
+        let stop = shutdown.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut state = NotifyState::default();
+            let mut first = true;
+            loop {
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    _ = ticker.tick() => {
+                        let Ok(store) = hermes_sqlite::KanbanStore::open(&root) else {
+                            continue;
+                        };
+                        let now = chrono::Utc::now().timestamp();
+                        let mut tick_settings = notify.clone();
+                        tick_settings.gc_due = first;
+                        first = false;
+                        if let Err(error) = notifier_tick(
+                            &store,
+                            messenger.as_ref(),
+                            &tick_settings,
+                            &mut state,
+                            now,
+                        ).await {
+                            eprintln!("[gateway] kanban notifier tick failed: {error}");
+                        }
+                    }
+                }
+            }
+        });
+    }
 }
 
 #[cfg(test)]

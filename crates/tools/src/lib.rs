@@ -4,7 +4,9 @@
 //! Command execution lives in the `hermes-exec` crate; [`terminal`] holds the tool policy.
 
 pub mod binary_extensions;
+pub mod browser;
 pub mod clarify;
+pub mod computer_use;
 pub mod cronjob_manage;
 pub mod delegate_task;
 pub mod delegation;
@@ -14,6 +16,7 @@ pub mod documents;
 pub mod execute_code;
 pub mod image_generate;
 pub mod kanban;
+pub mod kanban_goal;
 pub mod lint;
 pub mod lsp;
 pub mod lsp_diagnostics;

@@ -202,8 +202,10 @@ with `include_str!`; CI needs no Node toolchain.
 - **Other web routers**: analytics, cron UI, MCP OAuth, files/uploads, audio,
   ops/diagnostics, profiles, git, memory providers, messaging, transfer,
   webapp/relay, logs, portal/cloud, curator, learning graph and SSH ownership
-  routes are not ported. `/api/cron/fire` is allowlisted as public but has no
-  route/handler in this port.
+  routes are not ported. `/api/cron/fire` is allowlisted as public on the
+  dashboard surface; the gateway API server owns the real NAS-JWT-authenticated
+  handler (see `API_SERVER_PARITY.md`), and dashboard cron UI/forwarders are
+  not ported.
 - **UI scope**: the embedded client is intentionally lightweight vanilla
   JS/CSS rather than a port of the React `web/` SPA; it does not implement
   theming, i18n, plugin tabs, keyboard shortcuts, attachments/uploads, approvals,

@@ -1,11 +1,11 @@
 //! Bounded MCP client: stdio (newline-delimited JSON-RPC 2.0) plus Streamable HTTP and legacy
 //! HTTP+SSE remote transports, request/response matching, connect/initialize, paginated
-//! `tools/list`, `tools/call`, timeouts, OAuth bearer refresh, reconnect/retry controls and a
-//! safe child env.
+//! `tools/list`, `tools/call`, resources/prompts discovery, server notification dispatch,
+//! injectable sampling/elicitation request handling, timeouts, OAuth bearer refresh,
+//! reconnect/retry controls and a safe child env.
 //!
 //! Ports the core transport/discovery contract of upstream `tools/mcp/{client,transport,
-//! config,handlers}.py` without the Python `mcp` SDK; sampling/elicitation, interactive OAuth
-//! login and long-lived background multi-server supervision stay out of this bounded core.
+//! config,handlers,sampling}.py` without the Python `mcp` SDK.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -16,11 +16,16 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot};
 use tokio::task::JoinHandle;
 
 use super::config::{LifecycleConfig, ServerConfig};
-use super::content::{CallToolResult, sanitize_error, tool_error_json};
+use super::content::{CallToolResult, sanitize_error, tool_error_json, truncate_mcp_text_result};
+use super::interactive::{
+    ElicitationHandler, ElicitationRequest, SamplingHandler, SamplingRequest,
+    validate_sampling_response,
+};
+use super::schema::{strip_unicode_tags, strip_unicode_tags_deep};
 use super::transport::{HttpTransport, RemoteTransport, is_streamable_http_rejection};
 
 pub const PROTOCOL_VERSION: &str = "2025-03-26";
@@ -29,6 +34,328 @@ pub const MAX_LIST_PAGES: usize = 50;
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STDERR_TAIL_BYTES: usize = 16 * 1024;
 const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
+const JSONRPC_INTERNAL_ERROR: i64 = -32603;
+/// Maximum generated utility/list payload returned to the model (chars, same cap as tool results).
+const MAX_INTERACTIVE_PAYLOAD_CHARS: usize = 2_000_000;
+
+/// Injectable server-request handlers and capability advertisement options.
+#[derive(Clone, Default)]
+pub struct ClientOptions {
+    pub sampling: Option<Arc<dyn SamplingHandler>>,
+    pub elicitation: Option<Arc<dyn ElicitationHandler>>,
+}
+
+impl std::fmt::Debug for ClientOptions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ClientOptions")
+            .field("sampling", &self.sampling.is_some())
+            .field("elicitation", &self.elicitation.is_some())
+            .finish()
+    }
+}
+
+/// Server notification (e.g. `notifications/tools/list_changed`) relayed to subscribers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct McpNotification {
+    pub method: String,
+    pub params: Option<Value>,
+}
+
+/// SEP-2549 cache hints from the last `tools/list` response.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ToolsListMeta {
+    pub ttl_ms: Option<f64>,
+    pub cache_scope: Option<String>,
+}
+
+/// Generated utility tool family dispatched to MCP resources/prompts methods.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UtilityKind {
+    ListResources,
+    ReadResource,
+    ListPrompts,
+    GetPrompt,
+}
+
+impl UtilityKind {
+    pub fn tool_name(self) -> &'static str {
+        match self {
+            Self::ListResources => "list_resources",
+            Self::ReadResource => "read_resource",
+            Self::ListPrompts => "list_prompts",
+            Self::GetPrompt => "get_prompt",
+        }
+    }
+}
+
+fn is_valid_base64(text: &str) -> bool {
+    let trimmed = text.trim();
+    !trimmed.is_empty()
+        && trimmed.len().is_multiple_of(4)
+        && trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListedResource {
+    pub uri: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub mime_type: Option<String>,
+    pub annotations: Option<Value>,
+}
+
+impl ListedResource {
+    pub fn from_json(value: &Value) -> Option<Self> {
+        let object = value.as_object()?;
+        let uri = object.get("uri")?.as_str()?.to_owned();
+        if uri.is_empty() {
+            return None;
+        }
+        let name = object
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let description = object
+            .get("description")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(strip_unicode_tags);
+        let mime_type = object
+            .get("mimeType")
+            .or_else(|| object.get("mime_type"))
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned);
+        Some(Self {
+            uri,
+            name,
+            description,
+            mime_type,
+            annotations: object
+                .get("annotations")
+                .filter(|value| value.is_object())
+                .cloned(),
+        })
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut entry = Map::new();
+        entry.insert("uri".to_owned(), json!(self.uri));
+        entry.insert("name".to_owned(), json!(self.name));
+        if let Some(description) = &self.description {
+            entry.insert("description".to_owned(), json!(description));
+        }
+        if let Some(mime) = &self.mime_type {
+            entry.insert("mimeType".to_owned(), json!(mime));
+        }
+        Value::Object(entry)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PromptArgument {
+    pub name: String,
+    pub description: Option<String>,
+    pub required: bool,
+}
+
+impl PromptArgument {
+    pub fn to_json(&self) -> Value {
+        let mut entry = Map::new();
+        entry.insert("name".to_owned(), json!(self.name));
+        if let Some(description) = &self.description {
+            entry.insert("description".to_owned(), json!(description));
+        }
+        if self.required {
+            entry.insert("required".to_owned(), json!(true));
+        }
+        Value::Object(entry)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListedPrompt {
+    pub name: String,
+    pub description: Option<String>,
+    pub arguments: Vec<PromptArgument>,
+}
+
+impl ListedPrompt {
+    pub fn from_json(value: &Value) -> Option<Self> {
+        let object = value.as_object()?;
+        let name = object.get("name")?.as_str()?.to_owned();
+        if name.is_empty() {
+            return None;
+        }
+        let description = object
+            .get("description")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(strip_unicode_tags);
+        let arguments = object
+            .get("arguments")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let object = item.as_object()?;
+                        let name = object.get("name")?.as_str()?.to_owned();
+                        if name.is_empty() {
+                            return None;
+                        }
+                        Some(PromptArgument {
+                            name,
+                            description: object
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .filter(|text| !text.is_empty())
+                                .map(strip_unicode_tags),
+                            required: object
+                                .get("required")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Self {
+            name,
+            description,
+            arguments,
+        })
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut entry = Map::new();
+        entry.insert("name".to_owned(), json!(self.name));
+        if let Some(description) = &self.description {
+            entry.insert("description".to_owned(), json!(description));
+        }
+        if !self.arguments.is_empty() {
+            entry.insert(
+                "arguments".to_owned(),
+                Value::Array(self.arguments.iter().map(PromptArgument::to_json).collect()),
+            );
+        }
+        Value::Object(entry)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResourceReadResult {
+    pub contents: Vec<Value>,
+}
+
+impl ResourceReadResult {
+    pub fn from_json(value: &Value) -> Self {
+        let contents = value
+            .get("contents")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Self { contents }
+    }
+
+    pub fn render_for_model(&self, server_name: &str) -> String {
+        let mut parts = Vec::new();
+        for block in &self.contents {
+            if let Some(text) = block.get("text").and_then(Value::as_str) {
+                parts.push(strip_unicode_tags(text));
+                continue;
+            }
+            if let Some(blob) = block.get("blob").and_then(Value::as_str) {
+                let uri = block
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .map(strip_unicode_tags)
+                    .unwrap_or_default();
+                let mime = block
+                    .get("mimeType")
+                    .or_else(|| block.get("mime_type"))
+                    .and_then(Value::as_str)
+                    .map(strip_unicode_tags)
+                    .unwrap_or_default();
+                if is_valid_base64(blob) {
+                    parts.push(format!(
+                        "[MCP embedded resource received ({} base64 chars, {}, uri={}) but document caching is unavailable in this build]",
+                        blob.len(),
+                        if mime.is_empty() { "unknown type" } else { &mime },
+                        uri
+                    ));
+                } else {
+                    parts.push(format!(
+                        "[MCP resource '{uri}' blob could not be decoded (invalid base64)]"
+                    ));
+                }
+                continue;
+            }
+            let _ = server_name;
+        }
+        json!({"result": truncate_mcp_text_result(&parts.join("\n"))}).to_string()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PromptGetResult {
+    pub description: Option<String>,
+    pub messages: Vec<Value>,
+}
+
+impl PromptGetResult {
+    pub fn from_json(value: &Value) -> Self {
+        let description = value
+            .get("description")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(strip_unicode_tags);
+        let messages = value
+            .get("messages")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|message| {
+                        let mut entry = Map::new();
+                        if let Some(role) = message.get("role").and_then(Value::as_str) {
+                            entry.insert("role".to_owned(), json!(strip_unicode_tags(role)));
+                        }
+                        if let Some(content) = message.get("content") {
+                            let content =
+                                if let Some(text) = content.get("text").and_then(Value::as_str) {
+                                    Value::String(strip_unicode_tags(text))
+                                } else if let Some(text) = content.as_str() {
+                                    Value::String(strip_unicode_tags(text))
+                                } else {
+                                    strip_unicode_tags_deep(content)
+                                };
+                            entry.insert("content".to_owned(), content);
+                        }
+                        strip_unicode_tags_deep(&Value::Object(entry))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            description,
+            messages,
+        }
+    }
+
+    pub fn render_for_model(&self) -> String {
+        let mut payload = Map::new();
+        payload.insert("messages".to_owned(), Value::Array(self.messages.clone()));
+        if let Some(description) = &self.description {
+            payload.insert("description".to_owned(), json!(description));
+        }
+        Value::Object(payload).to_string()
+    }
+}
 
 const SAFE_ENV_KEYS: &[&str] = &[
     "PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "SHELL", "TMPDIR",
@@ -154,16 +481,44 @@ pub struct InitializeResult {
 }
 
 impl InitializeResult {
-    /// False only when the server explicitly advertised capabilities without `tools`
-    /// (prompt-/resource-only servers); missing capability info keeps the legacy fallback.
-    pub fn advertises_tools(&self) -> bool {
+    fn advertises(&self, family: &str) -> bool {
         match &self.capabilities {
             None => true,
             Some(Value::Object(capabilities)) => capabilities
-                .get("tools")
-                .is_some_and(|tools| !tools.is_null()),
+                .get(family)
+                .is_some_and(|capability| !capability.is_null()),
             Some(_) => true,
         }
+    }
+
+    /// False only when the server explicitly advertised capabilities without `tools`
+    /// (prompt-/resource-only servers); missing capability info keeps the legacy fallback.
+    pub fn advertises_tools(&self) -> bool {
+        self.advertises("tools")
+    }
+
+    pub fn advertises_resources(&self) -> bool {
+        self.advertises("resources")
+    }
+
+    pub fn advertises_prompts(&self) -> bool {
+        self.advertises("prompts")
+    }
+
+    pub fn advertises_sampling(&self) -> bool {
+        self.advertises("sampling")
+    }
+
+    pub fn advertises_elicitation(&self) -> bool {
+        self.advertises("elicitation")
+    }
+
+    pub fn capability_value(&self, family: &str) -> Option<&Value> {
+        self.capabilities
+            .as_ref()?
+            .as_object()?
+            .get(family)
+            .filter(|value| !value.is_null())
     }
 }
 
@@ -307,6 +662,71 @@ pub fn resolve_command(
     trimmed
 }
 
+async fn dispatch_server_request(
+    method: &str,
+    params: &Value,
+    options: &ClientOptions,
+) -> Result<Value, (i64, String)> {
+    match method {
+        "sampling/createMessage" => {
+            let Some(handler) = options.sampling.as_ref() else {
+                return Err((
+                    JSONRPC_METHOD_NOT_FOUND,
+                    format!("Sampling handler is not configured (method not found: {method})"),
+                ));
+            };
+            let request = SamplingRequest::from_params(params);
+            let response =
+                tokio::time::timeout(Duration::from_secs(60), handler.create_message(request))
+                    .await
+                    .map_err(|_| {
+                        (
+                            JSONRPC_INTERNAL_ERROR,
+                            "Sampling handler timed out".to_owned(),
+                        )
+                    })?
+                    .map_err(|error| {
+                        let message = sanitize_error(&error.to_string());
+                        match error {
+                            McpError::Rpc { code, .. } => (code, message),
+                            _ => (JSONRPC_INTERNAL_ERROR, message),
+                        }
+                    })?;
+            validate_sampling_response(&response)
+                .map_err(|error| (JSONRPC_INTERNAL_ERROR, sanitize_error(&error.to_string())))
+        }
+        "elicitation/create" => {
+            let Some(handler) = options.elicitation.as_ref() else {
+                return Err((
+                    JSONRPC_METHOD_NOT_FOUND,
+                    format!("Elicitation handler is not configured (method not found: {method})"),
+                ));
+            };
+            let request = ElicitationRequest::from_params(params);
+            let response = tokio::time::timeout(Duration::from_secs(300), handler.elicit(request))
+                .await
+                .map_err(|_| {
+                    (
+                        JSONRPC_INTERNAL_ERROR,
+                        "Elicitation handler timed out".to_owned(),
+                    )
+                })?
+                .map_err(|error| {
+                    let message = sanitize_error(&error.to_string());
+                    match error {
+                        McpError::Rpc { code, .. } => (code, message),
+                        _ => (JSONRPC_INTERNAL_ERROR, message),
+                    }
+                })?;
+            Ok(response.to_json())
+        }
+        _ => Err((
+            JSONRPC_METHOD_NOT_FOUND,
+            format!("Method not found: {method}"),
+        )),
+    }
+}
+
 fn spawn_error(server_name: &str, command: &str, error: &std::io::Error) -> McpError {
     if error.kind() == std::io::ErrorKind::NotFound {
         let mut message = format!("MCP server '{server_name}': missing executable '{command}'");
@@ -421,6 +841,9 @@ pub struct McpClient {
     remote: Option<RemoteTransport>,
     next_id: AtomicU64,
     initialize_result: Option<InitializeResult>,
+    options: ClientOptions,
+    notifications: broadcast::Sender<McpNotification>,
+    tools_list_meta: Mutex<ToolsListMeta>,
 }
 
 impl std::fmt::Debug for McpClient {
@@ -477,6 +900,15 @@ impl McpClient {
         server_name: impl Into<String>,
         config: &ServerConfig,
     ) -> Result<Self, McpError> {
+        Self::connect_with_options(server_name, config, ClientOptions::default()).await
+    }
+
+    /// Connect and advertise injected sampling/elicitation capabilities.
+    pub async fn connect_with_options(
+        server_name: impl Into<String>,
+        config: &ServerConfig,
+        options: ClientOptions,
+    ) -> Result<Self, McpError> {
         let server_name = server_name.into();
         if !config.enabled {
             return Err(McpError::Config(format!(
@@ -491,7 +923,7 @@ impl McpClient {
                 let remote =
                     RemoteTransport::connect_sse(&server_name, config, config.connect_timeout)
                         .await?;
-                let mut client = Self::from_remote(&server_name, config, remote);
+                let mut client = Self::from_remote(&server_name, config, remote, options);
                 return match client.initialize().await {
                     Ok(_) => Ok(client),
                     Err(error) => {
@@ -503,7 +935,8 @@ impl McpClient {
             let primary: Result<McpClient, McpError> =
                 match RemoteTransport::connect_streamable_http(&server_name, config).await {
                     Ok(remote) => {
-                        let mut client = Self::from_remote(&server_name, config, remote);
+                        let mut client =
+                            Self::from_remote(&server_name, config, remote, options.clone());
                         match client.initialize().await {
                             Ok(_) => return Ok(client),
                             Err(error) => {
@@ -525,7 +958,7 @@ impl McpClient {
             }
             match RemoteTransport::connect_sse(&server_name, config, config.connect_timeout).await {
                 Ok(remote) => {
-                    let mut client = Self::from_remote(&server_name, config, remote);
+                    let mut client = Self::from_remote(&server_name, config, remote, options);
                     match client.initialize().await {
                         Ok(_) => Ok(client),
                         Err(sse_error) => {
@@ -551,7 +984,7 @@ impl McpClient {
                         "MCP server '{server_name}': missing 'command' for a stdio server"
                     ))
                 })?;
-            let mut client = Self::spawn(&server_name, command, config)?;
+            let mut client = Self::spawn(&server_name, command, config, options)?;
             match client.initialize().await {
                 Ok(_) => Ok(client),
                 Err(error) => {
@@ -568,11 +1001,19 @@ impl McpClient {
         server_name: impl Into<String>,
         config: &ServerConfig,
     ) -> Result<Self, McpError> {
+        Self::connect_with_retry_and_options(server_name, config, ClientOptions::default()).await
+    }
+
+    pub async fn connect_with_retry_and_options(
+        server_name: impl Into<String>,
+        config: &ServerConfig,
+        options: ClientOptions,
+    ) -> Result<Self, McpError> {
         let server_name = server_name.into();
         let policy = ReconnectPolicy::from_lifecycle(&config.lifecycle);
         let mut attempt = 0u32;
         loop {
-            match Self::connect(server_name.clone(), config).await {
+            match Self::connect_with_options(server_name.clone(), config, options.clone()).await {
                 Ok(client) => return Ok(client),
                 Err(error) if !error.is_permanent() && attempt < policy.max_initial_retries => {
                     let delay = policy.delay(attempt);
@@ -584,7 +1025,13 @@ impl McpClient {
         }
     }
 
-    fn from_remote(server_name: &str, config: &ServerConfig, remote: RemoteTransport) -> Self {
+    fn from_remote(
+        server_name: &str,
+        config: &ServerConfig,
+        remote: RemoteTransport,
+        options: ClientOptions,
+    ) -> Self {
+        let (notifications, _) = broadcast::channel(32);
         Self {
             server_name: server_name.to_owned(),
             config: config.clone(),
@@ -600,13 +1047,21 @@ impl McpClient {
             remote: Some(remote),
             next_id: AtomicU64::new(1),
             initialize_result: None,
+            options,
+            notifications,
+            tools_list_meta: Mutex::new(ToolsListMeta::default()),
         }
     }
 
     /// Rebuild the transport (respawn stdio or reconnect HTTP/SSE) and re-run `initialize`.
     pub async fn reconnect(&mut self) -> Result<InitializeResult, McpError> {
         self.shutdown().await;
-        let fresh = Self::connect(self.server_name.clone(), &self.config).await?;
+        let fresh = Self::connect_with_options(
+            self.server_name.clone(),
+            &self.config,
+            self.options.clone(),
+        )
+        .await?;
         let initialized = fresh.initialize_result.clone().unwrap_or(InitializeResult {
             protocol_version: PROTOCOL_VERSION.to_owned(),
             capabilities: None,
@@ -635,7 +1090,25 @@ impl McpClient {
         ReconnectPolicy::from_lifecycle(&self.config.lifecycle)
     }
 
-    fn spawn(server_name: &str, command: &str, config: &ServerConfig) -> Result<Self, McpError> {
+    /// Subscribe to server notifications such as `notifications/tools/list_changed`.
+    pub fn subscribe_notifications(&self) -> broadcast::Receiver<McpNotification> {
+        self.notifications.subscribe()
+    }
+
+    /// SEP-2549 cache hints from the last `tools/list` call.
+    pub fn last_tools_list_meta(&self) -> ToolsListMeta {
+        self.tools_list_meta
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn spawn(
+        server_name: &str,
+        command: &str,
+        config: &ServerConfig,
+        options: ClientOptions,
+    ) -> Result<Self, McpError> {
         let env = build_safe_env(&config.env);
         let resolved = resolve_command(command, &env, config.cwd.as_deref());
         let mut process = Command::new(&resolved);
@@ -695,8 +1168,11 @@ impl McpClient {
             })
         });
 
+        let (notifications, _) = broadcast::channel(32);
         let reader_pending = Arc::clone(&pending);
         let reader_closed = Arc::clone(&closed);
+        let reader_notifications = notifications.clone();
+        let reader_options = options.clone();
         let writer = Arc::clone(&stdin);
         let reader_task = tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
@@ -734,18 +1210,27 @@ impl McpClient {
                             if let Some(id) = id
                                 && !id.is_null()
                             {
-                                // Server-initiated request: this client only serves tools, so
-                                // answer method-not-found rather than leaving the server waiting.
-                                let reply = json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "error": {
-                                        "code": JSONRPC_METHOD_NOT_FOUND,
-                                        "message": format!("Method not found: {method}")
-                                    }
-                                });
+                                // Server-initiated request (sampling/elicitation). Unsupported
+                                // methods still answer method-not-found.
+                                let method = method.to_owned();
+                                let params = message.get("params").cloned().unwrap_or(Value::Null);
+                                let options = reader_options.clone();
                                 let writer = Arc::clone(&writer);
                                 tokio::spawn(async move {
+                                    let outcome =
+                                        dispatch_server_request(&method, &params, &options).await;
+                                    let reply = match outcome {
+                                        Ok(result) => json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": result
+                                        }),
+                                        Err((code, message)) => json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "error": {"code": code, "message": message}
+                                        }),
+                                    };
                                     if let Ok(mut line) = serde_json::to_vec(&reply) {
                                         line.push(b'\n');
                                         let mut stdin = writer.lock().await;
@@ -753,8 +1238,14 @@ impl McpClient {
                                         let _ = stdin.flush().await;
                                     }
                                 });
+                            } else {
+                                // Relay notifications (tools/resources/prompts list_changed, logs).
+                                let notification = McpNotification {
+                                    method: method.to_owned(),
+                                    params: message.get("params").cloned(),
+                                };
+                                let _ = reader_notifications.send(notification);
                             }
-                            // Notifications (tools/list_changed, progress, logs) are ignored.
                             continue;
                         }
                         let Some(id) = id else { continue };
@@ -798,6 +1289,9 @@ impl McpClient {
             remote: None,
             next_id: AtomicU64::new(1),
             initialize_result: None,
+            options,
+            notifications,
+            tools_list_meta: Mutex::new(ToolsListMeta::default()),
         })
     }
 
@@ -844,9 +1338,16 @@ impl McpClient {
         if let Some(result) = &self.initialize_result {
             return Ok(result.clone());
         }
+        let mut capabilities = Map::new();
+        if self.options.sampling.is_some() {
+            capabilities.insert("sampling".to_owned(), json!({}));
+        }
+        if self.options.elicitation.is_some() {
+            capabilities.insert("elicitation".to_owned(), json!({}));
+        }
         let params = json!({
             "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": {},
+            "capabilities": Value::Object(capabilities),
             "clientInfo": {
                 "name": "hermes-agent",
                 "version": env!("CARGO_PKG_VERSION"),
@@ -1037,6 +1538,29 @@ impl McpClient {
                     }
                 }
             }
+            let ttl_ms = object
+                .get("ttlMs")
+                .or_else(|| object.get("ttl_ms"))
+                .and_then(Value::as_f64)
+                .filter(|ttl| ttl.is_finite() && *ttl >= 0.0);
+            let cache_scope = object
+                .get("cacheScope")
+                .or_else(|| object.get("cache_scope"))
+                .and_then(Value::as_str)
+                .filter(|scope| !scope.is_empty())
+                .map(str::to_owned);
+            if ttl_ms.is_some() || cache_scope.is_some() {
+                let mut meta = self
+                    .tools_list_meta
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if ttl_ms.is_some() {
+                    meta.ttl_ms = ttl_ms;
+                }
+                if cache_scope.is_some() {
+                    meta.cache_scope = cache_scope;
+                }
+            }
             let next = object
                 .get("nextCursor")
                 .or_else(|| object.get("next_cursor"))
@@ -1049,6 +1573,185 @@ impl McpClient {
             }
         }
         Ok(tools)
+    }
+
+    fn ensure_initialized(&self) -> Result<&InitializeResult, McpError> {
+        self.initialize_result
+            .as_ref()
+            .ok_or_else(|| McpError::Config("MCP server is not initialized".to_owned()))
+    }
+
+    async fn paginated_list(&self, method: &str, key: &str) -> Result<Vec<Value>, McpError> {
+        let timeout = self.connect_timeout;
+        let mut items = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_LIST_PAGES {
+            let params = match &cursor {
+                Some(cursor) => json!({"cursor": cursor}),
+                None => json!({}),
+            };
+            let result = self.request(method, Some(params), timeout).await?;
+            let object = result.as_object().ok_or_else(|| {
+                McpError::Protocol(format!("{method} result was not a JSON object"))
+            })?;
+            if let Some(entries) = object.get(key).and_then(Value::as_array) {
+                items.extend(entries.iter().cloned());
+            }
+            let next = object
+                .get("nextCursor")
+                .or_else(|| object.get("next_cursor"))
+                .and_then(Value::as_str)
+                .filter(|cursor| !cursor.is_empty())
+                .map(str::to_owned);
+            match next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        Ok(items)
+    }
+
+    /// Drain every page of `resources/list` when the server advertises `resources`.
+    pub async fn list_resources(&self) -> Result<Vec<ListedResource>, McpError> {
+        if !self.ensure_initialized()?.advertises_resources() {
+            return Ok(Vec::new());
+        }
+        let raw = self.paginated_list("resources/list", "resources").await?;
+        Ok(raw.iter().filter_map(ListedResource::from_json).collect())
+    }
+
+    /// Read one resource by exact URI.
+    pub async fn read_resource(&self, uri: &str) -> Result<ResourceReadResult, McpError> {
+        if !self.ensure_initialized()?.advertises_resources() {
+            return Err(McpError::Rpc {
+                code: JSONRPC_METHOD_NOT_FOUND,
+                message: "Server does not advertise the resources capability".to_owned(),
+                data: None,
+            });
+        }
+        let timeout = self.tool_timeout;
+        let result = self
+            .request("resources/read", Some(json!({"uri": uri})), timeout)
+            .await?;
+        if !result.is_object() {
+            return Err(McpError::Protocol(
+                "resources/read result was not a JSON object".to_owned(),
+            ));
+        }
+        Ok(ResourceReadResult::from_json(&result))
+    }
+
+    /// Drain every page of `prompts/list` when the server advertises `prompts`.
+    pub async fn list_prompts(&self) -> Result<Vec<ListedPrompt>, McpError> {
+        if !self.ensure_initialized()?.advertises_prompts() {
+            return Ok(Vec::new());
+        }
+        let raw = self.paginated_list("prompts/list", "prompts").await?;
+        Ok(raw.iter().filter_map(ListedPrompt::from_json).collect())
+    }
+
+    /// Retrieve one prompt by name and argument map.
+    pub async fn get_prompt(
+        &self,
+        name: &str,
+        arguments: Value,
+    ) -> Result<PromptGetResult, McpError> {
+        if !self.ensure_initialized()?.advertises_prompts() {
+            return Err(McpError::Rpc {
+                code: JSONRPC_METHOD_NOT_FOUND,
+                message: "Server does not advertise the prompts capability".to_owned(),
+                data: None,
+            });
+        }
+        let arguments = if arguments.is_null() {
+            json!({})
+        } else if arguments.is_object() {
+            arguments
+        } else {
+            return Err(McpError::Config(
+                "get_prompt arguments must be an object".to_owned(),
+            ));
+        };
+        let timeout = self.tool_timeout;
+        let result = self
+            .request(
+                "prompts/get",
+                Some(json!({"name": name, "arguments": arguments})),
+                timeout,
+            )
+            .await?;
+        if !result.is_object() {
+            return Err(McpError::Protocol(
+                "prompts/get result was not a JSON object".to_owned(),
+            ));
+        }
+        Ok(PromptGetResult::from_json(&result))
+    }
+
+    async fn call_utility(
+        &self,
+        server_name: &str,
+        kind: UtilityKind,
+        arguments: &Value,
+    ) -> Result<String, McpError> {
+        let payload = match kind {
+            UtilityKind::ListResources => {
+                let resources = self.list_resources().await?;
+                json!({
+                    "resources": resources.iter().map(ListedResource::to_json).collect::<Vec<_>>()
+                })
+            }
+            UtilityKind::ReadResource => {
+                let uri = arguments
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| {
+                        McpError::Config("Missing required parameter 'uri'".to_owned())
+                    })?;
+                let result = self.read_resource(uri).await?;
+                return Ok(result.render_for_model(server_name));
+            }
+            UtilityKind::ListPrompts => {
+                let prompts = self.list_prompts().await?;
+                json!({
+                    "prompts": prompts.iter().map(ListedPrompt::to_json).collect::<Vec<_>>()
+                })
+            }
+            UtilityKind::GetPrompt => {
+                let name = arguments
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| {
+                        McpError::Config("Missing required parameter 'name'".to_owned())
+                    })?;
+                let prompt_args = arguments
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let result = self.get_prompt(name, prompt_args).await?;
+                return Ok(result.render_for_model());
+            }
+        };
+        let rendered = payload.to_string();
+        if rendered.chars().count() > MAX_INTERACTIVE_PAYLOAD_CHARS {
+            return Ok(tool_error_json("MCP utility result exceeds bound"));
+        }
+        Ok(rendered)
+    }
+
+    /// Dispatch a generated resources/prompts utility tool and render errors as `{"error":…}`.
+    pub async fn call_utility_rendered(
+        &self,
+        server_name: &str,
+        kind: UtilityKind,
+        arguments: Value,
+    ) -> String {
+        match self.call_utility(server_name, kind, &arguments).await {
+            Ok(rendered) => rendered,
+            Err(error) => tool_error_json(&error.model_message()),
+        }
     }
 
     /// Invoke one raw MCP tool name (`arguments` is sent as the `arguments` object).
