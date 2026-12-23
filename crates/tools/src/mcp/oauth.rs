@@ -1143,7 +1143,8 @@ fn issuers_match(left: &str, right: &str) -> bool {
 /// Whether a redirect `iss` names the discovered issuer in a tolerated other shape:
 /// - path-scoped Monday issuer whose redirect carries its bare origin;
 /// - concrete Entra tenant endpoint for the `{tenantid}` template;
-/// otherwise exact (root trailing-slash tolerant only).
+///
+/// Otherwise exact (root trailing-slash tolerant only).
 fn redirect_iss_matches(expected: &str, actual: &str) -> bool {
     if issuers_match(expected.trim(), actual.trim()) {
         return true;

@@ -546,7 +546,7 @@ impl SupervisedServer {
             let handle = tokio::spawn(async move {
                 client.shutdown().await;
             });
-            let _ = handle;
+            drop(handle);
         }
     }
 
@@ -1097,6 +1097,7 @@ fn game_over_check(server: &SupervisedServer, inner: &mut SupervisedInner) -> (b
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_supervised(
     name: &str,
     config: &ServerConfig,

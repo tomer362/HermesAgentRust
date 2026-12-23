@@ -227,10 +227,14 @@ fn classify_bws_error(message: &str) -> ErrorKind {
 }
 
 /// Reduce a color-eyre `bws` dump to its numbered cause lines (dropping source locations/backtrace).
+type BoxedSecretFetch =
+    Result<(BTreeMap<String, String>, Vec<String>), (String, ErrorKind, String)>;
+
 pub fn summarize_bws_stderr(raw: &str) -> String {
     let text = raw.replace('\u{1b}', "");
     let text = text.trim();
     let mut causes = Vec::new();
+    let cause_prefix = Regex::new(r"^\d+:\s*").expect("cause prefix regex");
     for line in text.lines() {
         let stripped = line.trim();
         if stripped.starts_with("Location:")
@@ -242,10 +246,7 @@ pub fn summarize_bws_stderr(raw: &str) -> String {
         if stripped.is_empty() || stripped == "Error:" {
             continue;
         }
-        let cause = Regex::new(r"^\d+:\s*")
-            .expect("cause prefix regex")
-            .replace(stripped, "")
-            .to_string();
+        let cause = cause_prefix.replace(stripped, "").to_string();
         if !cause.is_empty() {
             causes.push(cause);
         }
@@ -359,8 +360,8 @@ impl BitwardenSource {
         project_id: &str,
         server_url: &str,
         ctx: &FetchContext,
-    ) -> Result<(BTreeMap<String, String>, Vec<String>), (String, ErrorKind, String)> {
-        let argv = vec![
+    ) -> BoxedSecretFetch {
+        let argv = [
             bws.display().to_string(),
             "secret".to_owned(),
             "list".to_owned(),
@@ -449,7 +450,7 @@ impl BitwardenSource {
         project_id: &str,
         server_url: &str,
         ctx: &FetchContext,
-    ) -> Result<(BTreeMap<String, String>, Vec<String>), (String, ErrorKind, String)> {
+    ) -> BoxedSecretFetch {
         for attempt in 0..=RATE_LIMIT_RETRIES {
             match self.run_list(bws, token, project_id, server_url, ctx) {
                 Ok(result) => return Ok(result),

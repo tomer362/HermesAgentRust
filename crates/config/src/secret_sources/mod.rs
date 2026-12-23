@@ -459,7 +459,7 @@ fn enabled_names(secrets_cfg: &Value, registry: &SecretSourceRegistry) -> Vec<St
         .filter(|name| {
             available
                 .get(name)
-                .is_some_and(|source| source.is_enabled(&section(secrets_cfg, name)))
+                .is_some_and(|source| source.is_enabled(section(secrets_cfg, name)))
         })
         .collect()
 }
@@ -603,18 +603,16 @@ impl<'a> Applier<'a> {
                 sr.skipped_invalid.push(var);
                 continue;
             }
-            if self.try_apply(&mut sr, source, override_existing, &var, &value) {
-                if !profile.is_empty()
-                    && let Some(alias) = profile_alias_target(&var, profile)
-                    && !supplied_directly.contains(&alias)
-                    && !self.claimed.contains_key(&alias)
-                    && self.try_apply(&mut sr, source, override_existing, &alias, &value)
-                {
-                    let warning = format!(
-                        "applied profile-scoped {var} as {alias} (active profile {profile:?})"
-                    );
-                    sr.result.warnings.push(warning);
-                }
+            if self.try_apply(&mut sr, source, override_existing, &var, &value)
+                && !profile.is_empty()
+                && let Some(alias) = profile_alias_target(&var, profile)
+                && !supplied_directly.contains(&alias)
+                && !self.claimed.contains_key(&alias)
+                && self.try_apply(&mut sr, source, override_existing, &alias, &value)
+            {
+                let warning =
+                    format!("applied profile-scoped {var} as {alias} (active profile {profile:?})");
+                sr.result.warnings.push(warning);
             }
         }
         // Replace the placeholder report entry with the enriched copy.

@@ -651,7 +651,7 @@ async fn events_utilities_are_opt_in_consent_gated_and_persist_routes() {
 
     // Refresh scheduling: fresh connection force resubscribes; routine pass skips.
     let mut failures = std::collections::BTreeMap::new();
-    let now = hermes_tools::mcp::events::refresh_due_at(&grant);
+    let now = hermes_tools::mcp::events::refresh_due_at(grant);
     assert!(now > 1790000000.0, "{now}");
     let before_count = trace_entries(&trace)
         .iter()
