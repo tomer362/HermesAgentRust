@@ -772,12 +772,11 @@ fn context_from_jobs_inject_previous_output_and_archive_responses() {
         .unwrap()
         .filter_map(Result::ok)
         .map(|entry| entry.path())
-        .filter(|path| {
+        .find(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name.starts_with("2030-01-01_10-00-00"))
         })
-        .next()
         .expect("current run archive");
     let document = fs::read_to_string(archive).unwrap();
     assert!(document.contains("**Response Characters:**"), "{document}");

@@ -619,7 +619,7 @@ mod tests {
         .await;
         assert!(ok, "{output}");
         let expected_home = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        let prefix = format!("allowed-value::");
+        let prefix = "allowed-value::";
         assert!(
             output.starts_with(&prefix)
                 && (output.contains(&expected_home.display().to_string())

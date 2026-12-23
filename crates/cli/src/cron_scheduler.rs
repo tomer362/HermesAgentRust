@@ -501,14 +501,14 @@ fn spec(ctx: &Ctx, object: &Map<String, Value>) -> Result<Spec> {
     let provider = text_pin("provider");
     let base_url = text_pin("base_url");
     let reasoning_effort = text_pin("reasoning_effort");
-    if let Some(url) = &base_url {
-        if let Some(error) = hermes_tools::cronjob_manage::validate_cron_base_url(
+    if let Some(url) = &base_url
+        && let Some(error) = hermes_tools::cronjob_manage::validate_cron_base_url(
             &ctx.root,
             provider.as_deref(),
             Some(url),
-        ) {
-            bail!("{error}");
-        }
+        )
+    {
+        bail!("{error}");
     }
     // Validate context_from shape now; injection filters unsafe ids at read time.
     match object.get("context_from") {
@@ -3377,6 +3377,7 @@ mod tests {
         assert_eq!(execution.delivery_outcome.as_deref(), Some("delivered"));
     }
 
+    #[allow(clippy::type_complexity)]
     struct RecordingPlatform {
         id: PlatformId,
         fail: Arc<std::sync::atomic::AtomicBool>,
@@ -3456,6 +3457,7 @@ mod tests {
         fixture
     }
 
+    #[allow(clippy::type_complexity)]
     fn recording_messenger(
         fail: Arc<std::sync::atomic::AtomicBool>,
         sent: Arc<std::sync::Mutex<Vec<(String, String, Option<Value>)>>>,
