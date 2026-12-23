@@ -3,7 +3,7 @@
 //! Mirrors the local profile-backed slice of upstream `hermes_cli/secrets_cli.py` (list/set/
 //! remove/token rotation) plus explicit `${vault:NAME}` / `${secret:NAME}` reference resolution.
 //! External Bitwarden/1Password backends and their setup/sync flows remain recorded gaps in
-//! `SECRETS_VAULT_PARITY.md`.
+//! `docs/parity/SECRETS_VAULT_PARITY.md`.
 
 use std::path::Path;
 

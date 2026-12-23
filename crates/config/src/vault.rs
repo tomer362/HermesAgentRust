@@ -16,7 +16,7 @@
 //!   resolved values cannot be echoed by the text redactor. The registry is never persisted.
 //!
 //! The upstream Fernet/keychain/keyring storage migration and browser-autofill origin metadata
-//! are intentionally out of scope; see `SECRETS_VAULT_PARITY.md`.
+//! are intentionally out of scope; see `docs/parity/SECRETS_VAULT_PARITY.md`.
 
 use std::collections::BTreeMap;
 use std::fmt;

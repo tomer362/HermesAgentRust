@@ -4,7 +4,7 @@
 //! `agent/vault_store.py`: owner-only encrypted files under `<profile>/vault/`, metadata-only
 //! listing, explicit value retrieval, removal, and a fail-closed lock/unlock marker. The
 //! interactive add wizard, OS keychain migration and browser-autofill metadata are recorded
-//! gaps in `SECRETS_VAULT_PARITY.md`.
+//! gaps in `docs/parity/SECRETS_VAULT_PARITY.md`.
 
 use std::io::{IsTerminal, Read};
 use std::path::Path;
