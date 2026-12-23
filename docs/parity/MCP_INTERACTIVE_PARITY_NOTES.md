@@ -73,6 +73,70 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
 - **Security**: existing `mcp_security.rs` validation remains unchanged and still gates CLI
   add/save/doctor; no `unsafe`; tokens/client secrets never echoed in errors.
 
+## Implemented (this extension)
+
+- **OAuth paste/headless fallback and issuer/CIMD/provider quirks** (`oauth.rs`, `mcp_cmd.rs`):
+  - `login_authorization_code_with_paste` races the loopback callback listener with an injectable
+    paste-redirect callback (`PasteCallbackFn`); accepts a full redirect URL, `?query`, or bare
+    `code=...&state=...`, validates state constant-time and issuer, and rolls back on failure. CLI
+    browser login wires a stdin paste reader and prints a headless/remote hint when no browser is
+    available (`HERMES_MCP_NO_BROWSER`/SSH).
+  - Authorization URL building preserves existing endpoint query encoding/fragment, replaces
+    single-value generated parameters, preserves distinct `resource` values and deduplicates an
+    identical one; Google issuers (`accounts.google.com`) get `access_type=offline` and
+    `prompt=consent` without overwriting existing values. Figma remote MCP defaults to
+    `client_name: Claude Code`, `scope: mcp:connect`, and `client_secret_post` DCR.
+  - Discovery accepts issuer metadata only for the advertised server (RFC 8414 exact match), with
+    upstream's narrow exceptions: root trailing-slash equivalence (Otter.ai), origin-issued
+    path-scoped metadata served from the exact derived RFC 8414 well-known URL (Strava),
+    Entra `{tenantid}` template for `/common/v2.0` and `/organizations/v2.0` (raw or
+    percent-encoded), and RFC 9207 redirect `iss` tolerance for Figma's omitted `iss` (only when
+    metadata advertises support) and Monday's origin-shaped `iss`. Wrong issuers fail closed.
+  - CIMD: `client_metadata_url` / `cimd` config, URL validation (HTTPS, non-root path, no
+    userinfo/fragment/dot segments), eligibility checks (no pinned client/secret/name/redirect,
+    loopback host, no cached registration/rejection, server metadata advertising support), pinned
+    loopback ports directly bound during login, synthetic public client identity, and persisted
+    `.cimd-off` rejection marker so a refused document falls back to DCR on retry.
+  - Refresh tokens are bound to the granting issuer (`hermes_issuer` in the token file): a changed
+    issuer strips the refresh token on disk/memory (keeping an unexpired access token); a legacy
+    file adopts the current issuer once; root trailing slashes compare equal.
+- **Events and resource subscriptions** (`events.rs`, `client.rs`, `schema.rs`, `registry.rs`, `cache.rs`):
+  - Opt-in `mcp_servers.<name>.events: true` generates `list_event_types`, `subscribe_event`,
+    `unsubscribe_event` utilities (cached in `utility_tool_rows`); paginated `events/list` capped
+    at 20 pages with `truncated` notice.
+  - Route/state persistence at `<profile>/webhook_subscriptions.json` and
+    `mcp_event_subscriptions.json` (0600, atomic), stable route names, `whsec_` Standard Webhooks
+    secrets, `signature: generic` pin on new routes, idempotent resubscribe preserving
+    secret/created_at/signature, disabled-route refusal, rollback on subscribe failure, and
+    unsubscribe using the granted URL before dropping route+state.
+  - `subscribe_event` requires an injected `EventsConsentHandler` (`FnEventsConsent` helper);
+    absent consent fails closed as approval-unavailable, declined consent returns the user
+    refusal, and instruction/deliver validation runs before consent is asked.
+  - `refresh_server_subscriptions` implements the grant-based refresh deadline (80% lifetime,
+    capped 60s before expiry, no-expiry grants), terminal refusal cleanup
+    (-32024/-32023/-32026/-32602), transient exponential backoff (30s → 1h), and a background
+    refresh loop wired into the supervisor when events are enabled (cancelled on shutdown).
+  - Resource subscriptions: `McpClient::subscribe_resource`/`unsubscribe_resource`, notification
+    relay for `notifications/resources/updated`, and supervisor watcher refresh/generation bump.
+- **Supervisor lifecycle and tool cache** (`supervisor.rs`):
+  - Injectable `SupervisorTimers` (`SystemSupervisorTimers`, fake test timers), `SupervisorPolicy`,
+    and deterministic `run_maintenance(now)` / `next_maintenance_in(now)` returning structured
+    `MaintenanceAction`s; optional background task drives the same method through the timer.
+  - Keepalive probes (`ping` with `-32601`/timeout fallback to `tools/list` and per-connection
+    latch), `session_proven` health proof, stdio `idle_timeout_seconds`/`max_lifetime_seconds`
+    recycle into a `Dormant` state with lazy reconnect, parking after reconnect budget exhaustion
+    with exponential self-probe backoff (`parked_retry_interval_seconds` → 1h), explicit reconnect
+    revival, and a circuit breaker (failure threshold/backoff, open-state fail-fast without
+    touching the transport, half-open probe after cooldown).
+  - Schema cache fingerprint now includes utility capability flags/events; event utility rows are
+    cached alongside tools/resources/prompts.
+- **Security breadth** (`tools/src/mcp/security.rs`, moved from the CLI crate):
+  - Same validator (IOC scan, wrapper peeling, shell egress/exfil/persistence, remote URL/header/
+    transport/auth/oauth shape checks) now lives in `hermes-tools::mcp::security` and is used by
+    CLI add/config/doctor and enforced at MCP config load time via
+    `validate_suspicious_mcp_server_entry` (suspicious entries are skipped with a warning before
+    they can spawn; remote shape errors remain connect-time failures).
+
 ## Tests added
 
 - `crates/tools/tests/mcp_oauth_flow.rs` — local loopback fake authorization server:
@@ -91,32 +155,47 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   `crates/rpc/tests/server_requests.rs` and `crates/cli/tests/kanban_cli.rs` — session wiring
   through the real binary and RPC server, connection reuse, allowlists and bounded waits.
 
+- `crates/tools/tests/mcp_breadth.rs` — paste-redirect OAuth login + bad-state rollback + issuer
+  metadata rejection, issuer-bound refresh strip/refresh, events opt-in tools, consent fail-closed,
+  route/state 0600 persistence/idempotence/disabled-route handling, pagination cap, refresh
+  force/skip/terminal-refusal/transient backoff, resource subscribe + updated notifications,
+  supervisor keepalive/fallback/failure, idle recycle/lazy revive, circuit breaker half-open,
+  parking/probe/revive with injectable fake timers.
+- `crates/cli/tests/mcp_oauth_paste_cli.rs` — real CLI subprocess headless browser login via a
+  pasted redirect URL against a loopback fake authorization/MCP server.
+- Unit tests in `oauth.rs` (issuer acceptance matrix, redirect issuer quirks/Figma missing `iss`,
+  CIMD URL/eligibility, pasted redirect parsing), `events.rs` (route naming, refresh deadline,
+  backoff bounds, webhook secret), `security.rs` (remote shape/load-time filtering), and existing
+  MCP capability/client/HTTP/CLI suites remain green.
+
 ## Remaining gaps
 
 - **Session wiring**: a running session does not pick up `tools/list_changed`; interactive chat
   builds its tools once, so a server still connecting at startup is missing until restart. The
   one-off `hermes cron tick` / `cron run` commands offer no tools at all, MCP included.
 
-- **OAuth**: CIMD client metadata documents, provider-specific defaults (Figma allowlist /
-  Google offline access / monday / Entra issuer templates), proxy/dashboard/TUI-gateway
-  callback relay sessions (`tui_gateway/mcp_oauth_sessions.py`), paste-the-redirect-URL
-  fallback, cross-process advisory refresh lock fence (flock), issuer-binding of stored
-  refresh tokens (`.meta.json` issuer comparison/stripping), and background "authorize even
-  if anonymous" login probe semantics are not ported. Device flow does not persist partial
-  DCR state on failure (deliberately atomic).
+- **OAuth (remaining gaps)**: cross-process advisory refresh lock fence (flock), dashboard/TUI
+  gateway callback relay sessions (`tui_gateway/mcp_oauth_sessions.py`), background "authorize
+  even if anonymous" login probe semantics (login mode), full CIMD document hosting/publishing and
+  cross-process pinned-port reservation (we bind the first available pinned port directly during
+  login), provider-specific token/registration error humanizers beyond Figma, and device flow
+  partial DCR state persistence (deliberately atomic).
 - **Interactive capabilities**: remote (HTTP/SSE) server-initiated sampling/elicitation
   requests are not answered (stdio transport is supported); sampling tool-use loops,
   rate limiting / per-server audit metrics, model hint routing and allowed-model policies are
   integration responsibilities of the injected handler; form-field-by-field interactive
   prompting/curses form UI and approval-surface bridge are not ported.
-- **Resources/prompts**: events (`list_event_types` / `subscribe_event` / `unsubscribe_event`)
-  utilities, resource subscriptions/updated notifications, and schema-cache lazy startup
-  (`lazy: true` registration without spawning) are not ported. Prompt/resource content caching
-  and document-cache materialization for binary blobs remain placeholders.
-- **Supervisor**: no long-lived keepalive/idle/max-lifetime parking task, circuit breaker,
-  cross-profile connection adoption/shared-connection identities, park/revival probing,
-  per-call in-flight cancellation or restart-storm cooldown; supervisor snapshots are
-  explicitly refreshed by notifications/callers rather than pushed into a global registry.
+- **Resources/prompts/events (remaining gaps)**: gateway webhook delivery/signing and
+  `webhook_subscriptions.json` route execution (the client persists compatible routes/state and
+  exposes utilities, but the gateway receiver/delivery modes `poll`/`push` are not ported), a
+  subjective event-approval UI bridge (handlers are injectable; the default fails closed), generated
+  resource subscription utility tools, schema-cache lazy startup (`lazy: true` registration without
+  spawning), and prompt/resource content caching / document-cache materialization for binary blobs
+  remain placeholders.
+- **Supervisor (remaining gaps)**: parked self-probe config-disable gate, cross-profile connection
+  adoption/shared-connection identities, per-call in-flight cancellation, restart-storm cooldown,
+  and global snapshot push registry; lifecycle decisions are available synchronously via
+  `run_maintenance(now)` and an optional background task driven by injectable timers.
 - **CLI/dashboard**: catalog/picker/presets, curses tool checklist editing, and
   `hermes mcp add --auth oauth` performing the interactive dance during `add` (it directs to
   `hermes mcp login <name>`) are not ported.

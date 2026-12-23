@@ -731,6 +731,185 @@ pub fn clear_secret_values_for(scope: &str) {
     }
 }
 
+fn register_redaction_form(scope: &str, form: &str) {
+    if form.chars().count() < MIN_REDACTION_VALUE_CHARS {
+        return;
+    }
+    let Ok(mut registry) = REDACTION_VALUES.lock() else {
+        return;
+    };
+    let bucket = registry.entry(scope.to_owned()).or_default();
+    bucket.retain(|existing| existing != form);
+    bucket.push(form.to_owned());
+    while bucket.len() > MAX_REDACTION_VALUES_PER_SCOPE {
+        bucket.remove(0);
+    }
+}
+
+fn secret_source_password_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("passwd") || lower.contains("password") {
+        return true;
+    }
+    let words: Vec<&str> = lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    words
+        .iter()
+        .any(|word| matches!(*word, "pass" | "pw" | "pwd"))
+        || lower.ends_with("_PWD")
+        || lower == "SSHPASS"
+}
+
+fn secret_source_strong_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if secret_source_password_name(name) {
+        return true;
+    }
+    let words: Vec<&str> = lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    if words
+        .iter()
+        .any(|word| matches!(*word, "token" | "secret" | "credential" | "auth" | "bearer"))
+    {
+        return true;
+    }
+    words.windows(2).any(|pair| {
+        matches!(
+            pair[0],
+            "api" | "auth" | "access" | "refresh" | "session" | "id" | "bearer" | "private"
+        ) && matches!(pair[1], "key" | "token")
+    })
+}
+
+fn plain_word_or_hostname(value: &str) -> bool {
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if first.is_ascii_alphabetic()
+        && chars.clone().all(|ch| ch.is_ascii_lowercase())
+        && !value.contains(['-', '.'])
+    {
+        return true;
+    }
+    if value.contains('.')
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '-' | '.'))
+        && value
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
+    {
+        return true;
+    }
+    false
+}
+
+fn credential_shaped(value: &str) -> bool {
+    if value.contains("PRIVATE KEY") || value.contains("://") && value.contains('@') {
+        return true;
+    }
+    const PREFIXES: [&str; 12] = [
+        "sk-",
+        "sk_",
+        "ghp_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "AKIA",
+        "ASIA",
+        "AIza",
+        "glpat-",
+        "whsec_",
+        "eyJ",
+    ];
+    if PREFIXES.iter().any(|prefix| value.starts_with(prefix)) {
+        return true;
+    }
+    let len = value.chars().count();
+    if len >= 16 && value.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return true;
+    }
+    if len >= 20
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "_./+=-".contains(ch))
+    {
+        return true;
+    }
+    len >= 12
+        && value.chars().any(|ch| ch.is_ascii_lowercase())
+        && value.chars().any(|ch| ch.is_ascii_uppercase())
+        && value.chars().any(|ch| ch.is_ascii_digit())
+}
+
+fn worth_registering_secret_source(name: &str, value: &str) -> bool {
+    let stripped = value.trim();
+    if stripped.chars().count() < 8 {
+        return false;
+    }
+    if stripped.contains('\n') || stripped.contains('\r') || credential_shaped(stripped) {
+        return true;
+    }
+    if secret_source_password_name(name) {
+        return true;
+    }
+    secret_source_strong_name(name) && !plain_word_or_hostname(stripped)
+}
+
+/// Register values applied from an external secret source for exact-value redaction. Only values
+/// that look like credentials (or live under secret-named variables) are registered, and every
+/// registered form stays inside the bounded per-scope bucket. Never persisted or logged.
+pub fn register_secret_source_values_for(scope: &str, values: &BTreeMap<String, String>) {
+    for (name, value) in values {
+        register_secret_source_value_for(scope, name, value);
+    }
+}
+
+pub fn register_secret_source_value_for(scope: &str, name: &str, value: &str) {
+    if !worth_registering_secret_source(name, value) {
+        return;
+    }
+    let stripped = value.trim();
+    register_redaction_form(scope, value);
+    if stripped != value {
+        register_redaction_form(scope, stripped);
+    }
+    if let Ok(json) = serde_json::to_string(value) {
+        let escaped = json.trim_matches('"');
+        if escaped != value {
+            register_redaction_form(scope, escaped);
+        }
+    }
+    if let Ok(json) = serde_json::to_string(stripped) {
+        let escaped = json.trim_matches('"');
+        if escaped != stripped {
+            register_redaction_form(scope, escaped);
+        }
+    }
+    if value.contains('\n') || value.contains('\r') {
+        let joined = value.replace(['\r', '\n'], "");
+        if !joined.is_empty() && joined != value && joined.chars().count() >= 16 {
+            register_redaction_form(scope, &joined);
+        }
+        for line in value.lines() {
+            let trimmed = line.trim();
+            if trimmed.len() >= 16
+                && trimmed
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '/' | '='))
+            {
+                register_redaction_form(scope, trimmed);
+            }
+        }
+    }
+}
+
 pub fn clear_secret_values() {
     clear_secret_values_for(&redaction_scope());
 }
@@ -1023,5 +1202,42 @@ mod tests {
             redact_registered_values("prefix opaque-vault-value-42 suffix"),
             "prefix opaque-vault-value-42 suffix"
         );
+    }
+
+    #[test]
+    fn secret_source_redaction_classifies_credentials_without_scrubbing_config() {
+        let values = BTreeMap::from([
+            ("VENDOR_TOKEN".to_owned(), "mxq7Tpl2vRw9Kd".to_owned()),
+            (
+                "DATABASE_URL".to_owned(),
+                "postgres://reporting:Vb8wqLr2@db.internal:5432/prod".to_owned(),
+            ),
+            ("DB_PASSWORD".to_owned(), "correcthorse".to_owned()),
+            ("API_KEY".to_owned(), "k3y-42".to_owned()),
+            ("AUTH_MODE".to_owned(), "password".to_owned()),
+            ("AUTH_PROVIDER".to_owned(), "localhost".to_owned()),
+            ("SECRET_BACKEND".to_owned(), "bitwarden".to_owned()),
+            ("AWS_REGION".to_owned(), "eu-central-1".to_owned()),
+            (
+                "GOOGLE_CREDENTIALS".to_owned(),
+                "YWJjZGVmZ2hpamtsbW5vcA==\nYWJjZGVmZ2hpamtsbW5vcQ==".to_owned(),
+            ),
+        ]);
+        register_secret_source_values_for("scope-src", &values);
+        let opaque = redact_registered_values("token mxq7Tpl2vRw9Kd end");
+        assert!(opaque.contains("«redacted-vault-secret»"), "{opaque}");
+        let dsn = redact_registered_values("postgres://reporting:Vb8wqLr2@db.internal:5432/prod");
+        assert!(!dsn.contains("Vb8wqLr2"), "{dsn}");
+        assert!(!redact_registered_values("pw correcthorse").contains("correcthorse"));
+        // Short values and mundane settings stay readable.
+        assert_eq!(redact_registered_values("port k3y-42"), "port k3y-42");
+        let settings =
+            "password auth on localhost via bitwarden in eu-central-1; password config word";
+        assert_eq!(redact_registered_values(settings), settings);
+        assert!(
+            !redact_registered_values("YWJjZGVmZ2hpamtsbW5vcQ==")
+                .contains("YWJjZGVmZ2hpamtsbW5vcQ==")
+        );
+        clear_secret_values_for("scope-src");
     }
 }

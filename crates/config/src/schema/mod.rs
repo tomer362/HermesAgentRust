@@ -55,7 +55,7 @@ impl Value {
         matches!(self, Self::Map(map) if map.is_empty())
     }
 
-    fn to_json(&self) -> serde_json::Value {
+    pub fn to_json(&self) -> serde_json::Value {
         match self {
             Self::Null => serde_json::Value::Null,
             Self::Bool(flag) => serde_json::Value::Bool(*flag),

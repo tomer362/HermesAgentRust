@@ -27,6 +27,7 @@ pub mod review;
 pub mod schema;
 mod schema_sections;
 pub mod secret_refs;
+pub mod secret_sources;
 pub mod terminal;
 pub mod toolsets;
 pub mod vault;

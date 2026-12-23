@@ -34,6 +34,9 @@ pub fn config_fingerprint(config: &ServerConfig) -> String {
         "transport": config.transport,
         "tools_include": include,
         "tools_exclude": exclude,
+        "resources_enabled": config.resources_enabled,
+        "prompts_enabled": config.prompts_enabled,
+        "events_enabled": config.events_enabled,
     });
     let raw = serde_json::to_string(&payload).unwrap_or_default();
     let digest = Sha256::digest(raw.as_bytes());
@@ -321,6 +324,11 @@ pub fn utility_rows_for_config(
     if config.prompts_enabled && advertised("prompts") {
         add(super::client::UtilityKind::ListPrompts);
         add(super::client::UtilityKind::GetPrompt);
+    }
+    if config.events_enabled {
+        add(super::client::UtilityKind::ListEventTypes);
+        add(super::client::UtilityKind::SubscribeEvent);
+        add(super::client::UtilityKind::UnsubscribeEvent);
     }
     rows
 }

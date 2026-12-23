@@ -538,6 +538,46 @@ pub fn utility_tool_specs() -> Vec<UtilityToolSpec> {
             "additionalProperties": true
         }),
     );
+    let mut subscribe_props = Map::new();
+    subscribe_props.insert(
+        "name".to_owned(),
+        json!({"type": "string", "description": "Event type name from list_event_types"}),
+    );
+    subscribe_props.insert(
+        "arguments".to_owned(),
+        json!({
+            "type": "object",
+            "description": "Subscription arguments matching the event's inputSchema",
+            "properties": {},
+            "additionalProperties": true
+        }),
+    );
+    subscribe_props.insert(
+        "instructions".to_owned(),
+        json!({"type": "string", "description": "What to do each time the event arrives (up to 2000 characters)"}),
+    );
+    subscribe_props.insert(
+        "deliver".to_owned(),
+        json!({"type": "string", "description": "Where each run's result goes: log, telegram, discord, slack, ..."}),
+    );
+    subscribe_props.insert(
+        "deliver_chat_id".to_owned(),
+        json!({"type": "string", "description": "Optional chat id on the deliver platform"}),
+    );
+    let mut unsubscribe_props = Map::new();
+    unsubscribe_props.insert(
+        "name".to_owned(),
+        json!({"type": "string", "description": "Event type name"}),
+    );
+    unsubscribe_props.insert(
+        "arguments".to_owned(),
+        json!({
+            "type": "object",
+            "description": "The same arguments the subscription was made with",
+            "properties": {},
+            "additionalProperties": true
+        }),
+    );
     vec![
         (
             UtilityKind::ListResources,
@@ -564,6 +604,24 @@ pub fn utility_tool_specs() -> Vec<UtilityToolSpec> {
             UtilityKind::GetPrompt,
             "Get a prompt by name from MCP server '{server}'".to_owned(),
             get_prompt_props,
+            Some(vec!["name".to_owned()]),
+        ),
+        (
+            UtilityKind::ListEventTypes,
+            "List the event types MCP server '{server}' can notify about, and your active subscriptions to them".to_owned(),
+            Map::new(),
+            None,
+        ),
+        (
+            UtilityKind::SubscribeEvent,
+            "Subscribe to an event from MCP server '{server}': each occurrence starts a new agent run with your instructions and delivers its result to the chosen target".to_owned(),
+            subscribe_props,
+            Some(vec!["name".to_owned()]),
+        ),
+        (
+            UtilityKind::UnsubscribeEvent,
+            "Cancel a subscription to an event from MCP server '{server}'".to_owned(),
+            unsubscribe_props,
             Some(vec!["name".to_owned()]),
         ),
     ]

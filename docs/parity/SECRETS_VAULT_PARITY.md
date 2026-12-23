@@ -94,7 +94,63 @@ Upstream reference: `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e1
   paths scrub opaque vault secrets that shape patterns cannot recognize. Existing regex passes and
   tests are unchanged when the registry is empty.
 
+### External secret sources (`crates/config/src/secret_sources/`)
+
+- Contract and orchestrator in `secret_sources/mod.rs` mirror upstream
+  `agent/secret_sources/{base,registry}.py`: `SecretSource` trait with name/label/shape/scheme,
+  bootstrap-token and launch-only protections (`HERMES_MANAGED_DIR`, `HERMES_HOME`, …),
+  `ErrorKind` taxonomy, `FetchResult`, registration validation (name/API version/duplicate/scheme
+  collision), and ordered registry. `apply_all` enforces mapped-over-bulk precedence, first claim
+  wins with conflict warnings, `override_existing` (never across sources), `preserve_existing`,
+  named-profile credential aliasing, malformed-config tolerance, and a wall-clock fetch timeout.
+- Backends:
+  - `command.rs` — POSIX helper via `/bin/sh -c`, requested key only in `HERMES_SECRET_KEY`,
+    piped/captured stderr, 1 MiB output cap, hard timeout (default 3s), KEY=VALUE parsing with
+    one-layer quote stripping, structured failure text without command/stderr/values.
+  - `bitwarden.rs` — `bws secret list --output json -- <project>` with minimal allowlisted child
+    env (`BWS_ACCESS_TOKEN`, `BWS_SERVER_URL`/`BWS_CONFIG_FILE`/`BWS_PROFILE`), strict project
+    UUID and server URL validation (HTTPS, loopback-only HTTP, no embedded credentials), error
+    classification (HTTP status + text rules), bounded 429 retries with injectable sleeper,
+    plaintext disk cache `bws_cache.json` (0600/0700, TTL, key fingerprint of token/project/server,
+    stale fallback only for network/timeout/rate-limit, never auth failures).
+  - `onepassword.rs` — validated `op://` bindings from `secrets.onepassword.env`, `op read -- <ref>`
+    with minimal allowlisted env (`OP_SERVICE_ACCOUNT_TOKEN`, `OP_SESSION_*`, Connect/account
+    names), empty-value fail-closed per reference, warnings without values, complete-only cache
+    `op_cache.json`, auth-fingerprinted keys.
+- `cache.rs` implements the shared L1/L2 cache substrate (0600 atomic writes, TTL zero disables
+  both layers, legacy `<profile>/cache/<name>` copy deleted without being read).
+- Injectable seams: `CommandRunner` (default `SystemCommandRunner`, plus fake runners in tests),
+  binary resolvers (`bws`/`op` PATH or pinned paths), sleeper, and per-fetch `FetchContext` with
+  explicit clock (`now_unix`) and profile-scoped environment view; process env is never mutated.
+- Profile integration: `hydrate_profile_secret_sources` / `hydrate_with_registry` publish applied
+  values into a bounded per-profile in-memory overlay consulted by `ProfileEnv::resolve` and
+  `Credential` lookups, so `${VAR}` resolves in `config get/show/check`, `dump`, doctor, MCP config
+  loading, and `secrets resolve`. Applied values are registered for exact-value redaction with
+  upstream-like classification (`vault::register_secret_source_values_for`: secret-named or
+  credential-shaped values, multiline/PEM body lines, bounded per-scope forms; mundane bulk config
+  such as `AWS_REGION=eu-central-1` is never scrubbed).
+- CLI selectors (`crates/cli/src/secrets_cmd.rs`): `hermes secrets sources [--json]` lists
+  registered sources with static health diagnostics and applied names only; `hermes secrets sync
+  [--source NAME] [--apply] [--json]` previews/applies enabled sources (names/statuses only, never
+  values); `hermes secrets resolve` hydrates profile sources for `${VAR}` and resolves direct
+  `${bws:KEY}` / `${op:ENV}` / `${command:KEY}` references fail-closed.
+- Doctor (`◆ Secrets & Vault`) applies enabled sources once and reports per-source applied/skipped
+  counts, failures with `ErrorKind`, remediation hints, conflict warnings, and malformed `secrets:`
+  sections without printing values.
+
 ## Tests added
+
+- `crates/config/src/secret_sources/*`: registry validation, precedence/conflicts, protection and
+  preserve guards, profile alias, timeout isolation, cache TTL/0600/legacy-path behavior, command
+  runner seam + failure redaction + gated real shell helper, Bitwarden URL/UUID validation, JSON
+  parsing, auth-failure classification, rate-limit retry with injected sleeper, stale-vs-auth cache
+  semantics, 1Password reference validation/runner seam/complete-only cache, profile hydration
+  overlay/config resolution/redaction classification.
+- `crates/cli/tests/secret_sources_cli.rs`: command-source selectors/sync/resolve/doctor/no-leak
+  behavior, failing Bitwarden source diagnostics and fail-closed `${bws:...}` resolution.
+- Existing `crates/config/src/vault.rs`, `secret_refs.rs`, `crates/tools/src/mcp/tests.rs`,
+  `crates/tools/src/redact/text.rs`, and `crates/cli/tests/secrets_vault_cli.rs` vault tests remain
+  green.
 
 - `crates/config/src/vault.rs`: temp-dir init/modes/0600, CRUD metadata, lock/unlock, tampered
   ciphertext/missing-key fail-closed, deterministic injected-nonce AEAD roundtrip/tamper, redaction
@@ -128,12 +184,16 @@ roundtrip check and real `ring` randomness for storage operations. No network is
   key; there is no process-session unlock token or interactive master-password prompt. A user with
   file access to `vault.key` can remove the marker; this matches upstream's "0600 files OK" local
   model but is not an OS-isolated secret service.
-- **External secret sources**: Bitwarden Secrets Manager, 1Password (`op://`), command sources,
-  startup env injection, secret caches and `hermes secrets bitwarden|onepassword setup/status/
-  token/sync/disable/install` are not ported. The `secrets` CLI here manages the local profile
-  vault and resolves references rather than external managers. `${bitwarden:...}`/`${file:...}`
-  config refs stay verbatim as upstream config expansion does (external sources inject env vars at
-  startup upstream).
+- **External secret sources (remaining gaps)**: Bitwarden/1Password/command backends, apply
+  orchestrator, profile overlay/redaction integration, CLI selectors and doctor diagnostics are
+  ported above. Not ported: interactive `setup`/`token`/`disable`/`install` wizard flows, Bitwarden
+  `bws` auto-download/PM install and AES-GCM encrypted cache, progress startup status line
+  provenance formatting, plugin-provided secret sources, and gateway multiplex per-profile
+  hydration/reconciliation/revocation bookkeeping beyond the active-profile overlay. The upstream
+  backends are subprocess-driven (`bws`/`op`/`/bin/sh`); the injectable executable runner seam is
+  used for deterministic tests, with no direct HTTP secret-manager client. `${bws:...}`/`${op:...}`
+  placeholders in `config.yaml` remain verbatim during config expansion (matching upstream startup
+  env injection); direct external references resolve through `hermes secrets resolve`.
 - **Config reference scope**: upstream intentionally does not resolve `${vault:...}` inline in
   `config.yaml` (external sources inject env vars); this port adds inline `${vault:NAME}` /
   `${secret:NAME}` resolution as requested, while keeping env/external behavior compatible.

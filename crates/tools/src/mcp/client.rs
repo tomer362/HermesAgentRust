@@ -43,6 +43,8 @@ const MAX_INTERACTIVE_PAYLOAD_CHARS: usize = 2_000_000;
 pub struct ClientOptions {
     pub sampling: Option<Arc<dyn SamplingHandler>>,
     pub elicitation: Option<Arc<dyn ElicitationHandler>>,
+    /// Consent gate for `subscribe_event`; absent fails closed (approval unavailable).
+    pub events_consent: Option<Arc<dyn super::events::EventsConsentHandler>>,
 }
 
 impl std::fmt::Debug for ClientOptions {
@@ -51,6 +53,7 @@ impl std::fmt::Debug for ClientOptions {
             .debug_struct("ClientOptions")
             .field("sampling", &self.sampling.is_some())
             .field("elicitation", &self.elicitation.is_some())
+            .field("events_consent", &self.events_consent.is_some())
             .finish()
     }
 }
@@ -69,13 +72,16 @@ pub struct ToolsListMeta {
     pub cache_scope: Option<String>,
 }
 
-/// Generated utility tool family dispatched to MCP resources/prompts methods.
+/// Generated utility tool family dispatched to MCP resources/prompts/events methods.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UtilityKind {
     ListResources,
     ReadResource,
     ListPrompts,
     GetPrompt,
+    ListEventTypes,
+    SubscribeEvent,
+    UnsubscribeEvent,
 }
 
 impl UtilityKind {
@@ -85,6 +91,9 @@ impl UtilityKind {
             Self::ReadResource => "read_resource",
             Self::ListPrompts => "list_prompts",
             Self::GetPrompt => "get_prompt",
+            Self::ListEventTypes => "list_event_types",
+            Self::SubscribeEvent => "subscribe_event",
+            Self::UnsubscribeEvent => "unsubscribe_event",
         }
     }
 }
@@ -1095,6 +1104,48 @@ impl McpClient {
         self.notifications.subscribe()
     }
 
+    /// Subscribe to updates for one resource URI (`resources/subscribe`).
+    pub async fn subscribe_resource(&self, uri: &str) -> Result<(), McpError> {
+        if !self.ensure_initialized()?.advertises_resources() {
+            return Err(McpError::Rpc {
+                code: JSONRPC_METHOD_NOT_FOUND,
+                message: "Server does not advertise the resources capability".to_owned(),
+                data: None,
+            });
+        }
+        let timeout = self.connect_timeout;
+        let result = self
+            .request("resources/subscribe", Some(json!({"uri": uri})), timeout)
+            .await?;
+        if !result.is_object() && !result.is_null() {
+            return Err(McpError::Protocol(
+                "resources/subscribe result was not a JSON object".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Cancel a resource subscription (`resources/unsubscribe`).
+    pub async fn unsubscribe_resource(&self, uri: &str) -> Result<(), McpError> {
+        if !self.ensure_initialized()?.advertises_resources() {
+            return Err(McpError::Rpc {
+                code: JSONRPC_METHOD_NOT_FOUND,
+                message: "Server does not advertise the resources capability".to_owned(),
+                data: None,
+            });
+        }
+        let timeout = self.connect_timeout;
+        let result = self
+            .request("resources/unsubscribe", Some(json!({"uri": uri})), timeout)
+            .await?;
+        if !result.is_object() && !result.is_null() {
+            return Err(McpError::Protocol(
+                "resources/unsubscribe result was not a JSON object".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// SEP-2549 cache hints from the last `tools/list` call.
     pub fn last_tools_list_meta(&self) -> ToolsListMeta {
         self.tools_list_meta
@@ -1299,6 +1350,12 @@ impl McpClient {
         &self.server_name
     }
 
+    pub(crate) fn events_consent_handler(
+        &self,
+    ) -> Option<Arc<dyn super::events::EventsConsentHandler>> {
+        self.options.events_consent.clone()
+    }
+
     pub fn initialize_result(&self) -> Option<&InitializeResult> {
         self.initialize_result.as_ref()
     }
@@ -1420,7 +1477,7 @@ impl McpClient {
         }
     }
 
-    async fn request(
+    pub(crate) async fn request(
         &self,
         method: &str,
         params: Option<Value>,
@@ -1732,6 +1789,15 @@ impl McpClient {
                     .unwrap_or_else(|| json!({}));
                 let result = self.get_prompt(name, prompt_args).await?;
                 return Ok(result.render_for_model());
+            }
+            UtilityKind::ListEventTypes => {
+                return super::events::call_list_event_types(self, server_name, arguments).await;
+            }
+            UtilityKind::SubscribeEvent => {
+                return super::events::call_subscribe_event(self, server_name, arguments).await;
+            }
+            UtilityKind::UnsubscribeEvent => {
+                return super::events::call_unsubscribe_event(self, server_name, arguments).await;
             }
         };
         let rendered = payload.to_string();
