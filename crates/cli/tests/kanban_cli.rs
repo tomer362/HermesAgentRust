@@ -30,11 +30,18 @@ fn seed(state: &Path) -> std::path::PathBuf {
     profile
 }
 
-fn true_program() -> &'static str {
-    if Path::new("/usr/bin/true").exists() {
-        "/usr/bin/true"
-    } else {
-        "/bin/true"
+fn true_program() -> String {
+    #[cfg(windows)]
+    {
+        std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_owned())
+    }
+    #[cfg(not(windows))]
+    {
+        if Path::new("/usr/bin/true").exists() {
+            "/usr/bin/true".to_owned()
+        } else {
+            "/bin/true".to_owned()
+        }
     }
 }
 
@@ -72,6 +79,7 @@ fn kanban_tick_claims_and_spawns_worker_then_recovers_stale_with_fake_clock() {
         .unwrap()
         .task;
     let state_arg = state.to_string_lossy().into_owned();
+    let worker_program = true_program();
     let output = cli(
         &state,
         &[
@@ -83,7 +91,7 @@ fn kanban_tick_claims_and_spawns_worker_then_recovers_stale_with_fake_clock() {
             "--claim-ttl-seconds",
             "10",
             "--worker-program",
-            true_program(),
+            &worker_program,
             "--json",
         ],
     );
