@@ -7,6 +7,9 @@ mod cron_history;
 mod cron_incidents;
 mod cron_notepad;
 mod delivery_ledger;
+mod hosted_room_attachments;
+mod hosted_room_driver;
+mod hosted_room_log;
 mod hosted_rooms;
 mod insights;
 mod kanban;
@@ -45,6 +48,24 @@ pub use delivery_ledger::{
     STALE_AFTER_SECONDS, SqliteDeliveryLedger, flood_not_before, flood_retry_delay,
     flood_wait_seconds, is_flood_error,
 };
+pub use hosted_room_attachments::{
+    AttachmentData, AttachmentManifestEntry, AttachmentRecord,
+    MAX_ATTACHMENT_BYTES as MAX_HOSTED_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_MESSAGE,
+    MAX_MESSAGE_ATTACHMENT_BYTES, MAX_TASK_ATTACHMENT_BYTES, MAX_TASK_ATTACHMENTS,
+    UNCOMMITTED_TTL_SECONDS, commit_attachment_message, put_attachment, read_attachment,
+    validate_manifest, validate_task_manifest,
+};
+pub use hosted_room_driver::{
+    DriverLease, DriverRecovery, DriverTaskAttempt, DriverTaskId, acquire_driver_lease,
+    admit_driver_task, cancel_driver_task, get_driver_task, list_driver_tasks,
+    recover_driver_tasks, release_driver_lease, renew_driver_lease, settle_driver_task,
+    start_driver_task,
+};
+pub use hosted_room_log::{
+    HostedRoomEvent, HostedRoomRecord, append_hosted_room_event, claim_hosted_room_authority,
+    create_hosted_room, disband_hosted_room, hosted_room_authority_permits, hosted_room_record,
+    read_hosted_room_events,
+};
 pub use hosted_rooms::{
     RoomGrantScope, peer_room_grant_is_current, reserve_peer_room, revoke_room_grant_scope,
     room_grant_is_revoked, shared_state_path,
@@ -73,12 +94,12 @@ pub use run_idempotency::{
     RETENTION_SECONDS, Reservation, RunRecord, SqliteRunStore,
 };
 pub use session_resources::{
-    ApiSession, ForkSession, LockUpdate, MAX_SESSION_ID_CHARS, MAX_TITLE_LENGTH, MessagePage,
-    NewSession, SessionListQuery, SessionPage, SessionPatch, SessionResourceError,
-    clear_session_tombstone, create_session_api, delete_session_api, fork_session_api,
-    get_session_api, list_sessions_api, patch_session_api, sanitize_title, session_by_title,
-    session_history_messages, session_messages_api, session_model_config, session_tombstoned,
-    set_session_lock_api,
+    ApiSession, ForkSession, GatewaySessionIdentity, LockUpdate, MAX_SESSION_ID_CHARS,
+    MAX_TITLE_LENGTH, MessagePage, NewSession, SessionListQuery, SessionPage, SessionPatch,
+    SessionResourceError, clear_session_tombstone, create_session_api, delete_session_api,
+    fork_session_api, get_session_api, list_sessions_api, patch_session_api,
+    record_gateway_session_identity, sanitize_title, session_by_title, session_history_messages,
+    session_messages_api, session_model_config, session_tombstoned, set_session_lock_api,
 };
 pub use session_search::{
     AnchoredView, AnchoredWindow, BOUNDARY_END_REASONS, DEMOTED_SOURCES, HIDDEN_SOURCES,

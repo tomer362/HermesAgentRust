@@ -7,17 +7,22 @@
 //! 2. maps the source to a session key and the key to a stored session (`/new` and `/reset`
 //!    start a fresh one);
 //! 3. runs one agent turn per session at a time: a message that arrives while the session is
-//!    busy interrupts the running turn (default) or waits behind it (`busy_input_mode: queue`),
-//!    with a debounced acknowledgement;
-//! 4. sends the reply back through the platform, chunked to its message limit.
+//!    busy interrupts the running turn (default), waits behind it (`busy_input_mode: queue`),
+//!    or is injected into it (`busy_input_mode: steer`), with a debounced acknowledgement;
+//! 4. sends the reply back through the platform, chunked to its message limit;
+//! 5. persists pending events and route ownership so queued/interrupted turns resume after a
+//!    restart, and refuses new turns while the shared drain marker is active.
 //!
-//! Not ported: other slash commands, steering into a running turn, the durable admission FIFO,
-//! restart drains, home-channel owner notices, approval prompts on messaging platforms,
-//! reply-to/media context, and streaming edits.
+//! Not ported: home-channel owner notices, approval prompts on messaging platforms,
+//! reply-to/media context, and streaming edits. `/new`, `/reset`, `/queue`, `/steer` and `/stop`
+//! are handled.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use hermes_runtime::SteerQueue;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -29,8 +34,9 @@ use tokio_util::task::TaskTracker;
 
 use crate::authz::{AuthzNames, is_authorized_with_config, unauthorized_dm_behavior};
 use crate::chunking::chunk_markdown_message_with;
+use crate::continuity::{LifecycleTracker, drain_requested};
 use crate::pairing::{self, PairingStore};
-use crate::platform::{ChatType, MessageEvent, Platform, PlatformId, SessionSource};
+use crate::platform::{ChatType, MessageEvent, MessageType, Platform, PlatformId, SessionSource};
 use crate::routes::RouteIndex;
 use crate::session_key::build_session_key;
 use crate::settings::{BusyMode, DmBehavior, GatewaySettings};
@@ -43,6 +49,15 @@ pub const RESET_NEW_REPLY: &str = "✨ New session started!";
 pub const BUSY_ACK_DEBOUNCE: Duration = Duration::from_secs(30);
 /// Telegram's typing indicator lasts about five seconds.
 const TYPING_REFRESH: Duration = Duration::from_secs(4);
+/// New inbound turns are refused while the external drain marker is active.
+pub const DRAIN_REJECT_REPLY: &str =
+    "⏳ Gateway is draining and is not accepting new work right now.";
+pub const QUEUE_USAGE_REPLY: &str = "Usage: /queue <message>";
+pub const STEER_USAGE_REPLY: &str = "Usage: /steer <message>";
+pub const QUEUE_COMMAND_ACK: &str = "⏳ Queued for the next turn.";
+pub const STEER_COMMAND_ACK: &str = "⚡ Steering the current turn.";
+pub const STEER_QUEUED_REPLY: &str = "⏳ Steer queued for the next turn.";
+pub const STOP_REPLY: &str = "⚡ Stopped the current task.";
 
 /// One agent turn the router asks for.
 pub struct TurnRequest {
@@ -51,6 +66,8 @@ pub struct TurnRequest {
     pub text: String,
     /// Fired when a newer message interrupts this turn or the gateway shuts down.
     pub cancel: CancellationToken,
+    /// Guidance queued for delivery into this running turn's tool boundaries.
+    pub steer: SteerQueue,
 }
 
 /// Runs agent turns; the production runner is [`crate::api_server::AgentTurnRunner`].
@@ -82,12 +99,28 @@ struct Busy {
     queue: VecDeque<MessageEvent>,
     started: Instant,
     last_ack: Option<Instant>,
+    steer: SteerQueue,
+    steered: Vec<MessageEvent>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InboundCommand {
+    Auto,
+    Queue,
+    Steer,
+}
+
+enum Admission {
+    Started,
+    Queued { ack: Option<String>, depth: usize },
+    Steered { ack: Option<String> },
 }
 
 pub struct GatewayRouter {
     platforms: HashMap<PlatformId, Route>,
     settings: GatewaySettings,
     profile: Option<String>,
+    profile_root: PathBuf,
     pairing: Option<PairingStore>,
     routes: RouteIndex,
     runner: Arc<dyn TurnRunner>,
@@ -95,6 +128,7 @@ pub struct GatewayRouter {
     sessions: Mutex<HashMap<String, Busy>>,
     tasks: TaskTracker,
     shutdown: CancellationToken,
+    lifecycle: Arc<LifecycleTracker>,
 }
 
 /// `/name args` → (`/name` lower-cased without an `@bot` suffix, args).
@@ -125,6 +159,9 @@ fn busy_ack(mode: BusyMode, elapsed: Duration) -> String {
             format!(
                 "⏳ Queued for the next turn{detail}. I'll respond once the current task finishes."
             )
+        }
+        BusyMode::Steer => {
+            format!("⚡ Steering the current task{detail}. I'll incorporate your message shortly.")
         }
     }
 }
@@ -164,10 +201,13 @@ impl GatewayRouter {
         runner: Arc<dyn TurnRunner>,
         env: SharedEnv,
     ) -> Self {
+        let profile_root = routes.profile_root();
+        let lifecycle = Arc::new(LifecycleTracker::new(&profile_root));
         Self {
             platforms: HashMap::new(),
             settings,
             profile,
+            profile_root,
             pairing,
             routes,
             runner,
@@ -175,6 +215,7 @@ impl GatewayRouter {
             sessions: Mutex::default(),
             tasks: TaskTracker::new(),
             shutdown: CancellationToken::new(),
+            lifecycle,
         }
     }
 
@@ -205,6 +246,19 @@ impl GatewayRouter {
         )
     }
 
+    pub fn profile_root(&self) -> &Path {
+        &self.profile_root
+    }
+
+    /// Runtime heartbeat/ownership snapshot for health surfaces and tests.
+    pub fn runtime_snapshot(&self) -> serde_json::Value {
+        self.lifecycle.snapshot()
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.routes.pending_len()
+    }
+
     /// Whether a turn is running (or queued) for the key.
     pub fn is_busy(&self, key: &str) -> bool {
         self.lock_sessions().contains_key(key)
@@ -215,6 +269,22 @@ impl GatewayRouter {
         self.tasks.close();
         self.tasks.wait().await;
         self.tasks.reopen();
+    }
+
+    /// Resume pending events persisted before a restart. Every event is re-authorized by
+    /// [`Self::handle`], so changed allowlists/pairing fail closed.
+    pub async fn resume_pending(self: &Arc<Self>) {
+        let pending = self.routes.pending_events();
+        if pending.is_empty() {
+            return;
+        }
+        self.lifecycle.note_resumed(pending.len());
+        for (_key, event) in pending {
+            if self.shutdown.is_cancelled() {
+                break;
+            }
+            self.handle_event(event, true).await;
+        }
     }
 
     /// Connect every platform, listen until `shutdown`, then stop running turns and disconnect.
@@ -241,6 +311,33 @@ impl GatewayRouter {
             }));
         }
         drop(sender);
+        self.lifecycle.mark_running();
+        self.resume_pending().await;
+        let heartbeat = {
+            let lifecycle = Arc::clone(&self.lifecycle);
+            let stop = shutdown.clone();
+            let idle_exit_seconds = self.settings.idle_exit_seconds;
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(1));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        () = stop.cancelled() => break,
+                        _ = ticker.tick() => {
+                            lifecycle.heartbeat();
+                            if lifecycle.idle_expired_now(idle_exit_seconds) {
+                                eprintln!(
+                                    "[gateway] idle for {}s; stopping the unmanaged gateway",
+                                    idle_exit_seconds
+                                );
+                                stop.cancel();
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+        };
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => break,
@@ -250,6 +347,7 @@ impl GatewayRouter {
                 },
             }
         }
+        self.lifecycle.mark_draining("shutdown");
         self.shutdown.cancel();
         let sessions: Vec<CancellationToken> = self
             .lock_sessions()
@@ -261,6 +359,7 @@ impl GatewayRouter {
         }
         self.tasks.close();
         let _ = tokio::time::timeout(Duration::from_secs(10), self.tasks.wait()).await;
+        heartbeat.abort();
         for listener in listeners {
             let _ = listener.await;
         }
@@ -272,12 +371,17 @@ impl GatewayRouter {
                 );
             }
         }
+        self.lifecycle.mark_stopped();
         Ok(())
     }
 
     /// Admit one inbound message. Turns run on spawned tasks; this returns once the message
-    /// is queued, answered (pairing, `/new`, busy ack) or dropped.
+    /// is queued, answered (pairing, `/new`, busy ack, drain notice) or dropped.
     pub async fn handle(self: &Arc<Self>, event: MessageEvent) {
+        self.handle_event(event, false).await;
+    }
+
+    async fn handle_event(self: &Arc<Self>, event: MessageEvent, resumed: bool) {
         let Some(route) = self.platforms.get(&event.source.platform) else {
             eprintln!(
                 "[gateway] dropping a message for unserved platform {}",
@@ -287,6 +391,7 @@ impl GatewayRouter {
         };
         let platform = route.platform.clone();
         let env = self.env.clone();
+        let key = self.session_key(&event.source);
         if !is_authorized_with_config(
             &event.source,
             &route.authz,
@@ -294,96 +399,276 @@ impl GatewayRouter {
             &|name| env(name),
             self.settings.platform(event.source.platform.as_str()),
         ) {
+            let _ = self.routes.remove_pending(&key, &event);
             self.unauthorized(&platform, &route.authz, &event.source)
                 .await;
             return;
         }
         if event.text.trim().is_empty() && event.media.is_empty() {
+            let _ = self.routes.remove_pending(&key, &event);
             return;
         }
-        let key = self.session_key(&event.source);
-        if let Some((command, _)) = parse_command(&event.text)
-            && self
+        if drain_requested(&self.profile_root) {
+            if resumed {
+                return;
+            }
+            let thread = event.source.thread_id.clone();
+            self.send(
+                &platform,
+                &event.source.chat_id,
+                DRAIN_REJECT_REPLY,
+                event.message_id.as_deref(),
+                thread.as_deref(),
+            )
+            .await;
+            return;
+        }
+        if let Some((command, args)) = parse_command(&event.text) {
+            if self
                 .settings
                 .reset_triggers
                 .iter()
                 .any(|trigger| trigger.eq_ignore_ascii_case(&command))
-        {
-            self.reset(&key, &platform, &event).await;
-            return;
+            {
+                self.reset(&key, &platform, &event).await;
+                return;
+            }
+            if command == "/stop" {
+                self.stop(&key, &platform, &event).await;
+                return;
+            }
+            if command == "/queue" {
+                let payload = args.trim().to_owned();
+                if payload.is_empty() && event.media.is_empty() {
+                    self.send_reply(&platform, &event, QUEUE_USAGE_REPLY).await;
+                    return;
+                }
+                let mut turn_event = event.clone();
+                turn_event.text = payload;
+                if turn_event.media.is_empty() {
+                    turn_event.message_type = MessageType::Text;
+                }
+                self.admit(key, platform, turn_event, InboundCommand::Queue, resumed)
+                    .await;
+                return;
+            }
+            if command == "/steer" {
+                let payload = args.trim().to_owned();
+                if payload.is_empty() {
+                    self.send_reply(&platform, &event, STEER_USAGE_REPLY).await;
+                    return;
+                }
+                let mut turn_event = event.clone();
+                turn_event.text = payload;
+                if turn_event.media.is_empty() {
+                    turn_event.message_type = MessageType::Text;
+                }
+                self.admit(key, platform, turn_event, InboundCommand::Steer, resumed)
+                    .await;
+                return;
+            }
         }
-        let ack = {
+        self.admit(key, platform, event, InboundCommand::Auto, resumed)
+            .await;
+    }
+
+    async fn send_reply(&self, platform: &Arc<dyn Platform>, event: &MessageEvent, text: &str) {
+        let thread = event.source.thread_id.clone();
+        self.send(
+            platform,
+            &event.source.chat_id,
+            text,
+            None,
+            thread.as_deref(),
+        )
+        .await;
+    }
+
+    async fn admit(
+        self: &Arc<Self>,
+        key: String,
+        platform: Arc<dyn Platform>,
+        event: MessageEvent,
+        command: InboundCommand,
+        resumed: bool,
+    ) {
+        let now = Instant::now();
+        let admission = {
             let mut sessions = self.lock_sessions();
             if let Some(busy) = sessions.get_mut(&key) {
-                busy.queue.push_back(event.clone());
-                if self.settings.busy_input_mode == BusyMode::Interrupt {
-                    busy.cancel.cancel();
+                if resumed {
+                    busy.queue.push_back(event.clone());
+                    Admission::Queued {
+                        ack: None,
+                        depth: busy.queue.len(),
+                    }
+                } else {
+                    let wants_steer = match command {
+                        InboundCommand::Steer => true,
+                        InboundCommand::Auto => self.settings.busy_input_mode == BusyMode::Steer,
+                        InboundCommand::Queue => false,
+                    };
+                    let text_only = event.media.is_empty() && !event.text.trim().is_empty();
+                    if wants_steer && text_only && busy.steer.push(&event.text) {
+                        busy.steered.push(event.clone());
+                        let due = command == InboundCommand::Steer
+                            || busy
+                                .last_ack
+                                .is_none_or(|last| now.duration_since(last) >= BUSY_ACK_DEBOUNCE);
+                        if due {
+                            busy.last_ack = Some(now);
+                        }
+                        Admission::Steered {
+                            ack: due.then(|| {
+                                if command == InboundCommand::Steer {
+                                    STEER_COMMAND_ACK.to_owned()
+                                } else {
+                                    busy_ack(BusyMode::Steer, now.duration_since(busy.started))
+                                }
+                            }),
+                        }
+                    } else {
+                        busy.queue.push_back(event.clone());
+                        let interrupt = command == InboundCommand::Auto
+                            && self.settings.busy_input_mode == BusyMode::Interrupt;
+                        if interrupt {
+                            busy.cancel.cancel();
+                        }
+                        let depth = busy.queue.len();
+                        let ack = if command == InboundCommand::Queue {
+                            busy.last_ack = Some(now);
+                            Some(QUEUE_COMMAND_ACK.to_owned())
+                        } else if command == InboundCommand::Steer {
+                            busy.last_ack = Some(now);
+                            Some(STEER_QUEUED_REPLY.to_owned())
+                        } else {
+                            let due = busy
+                                .last_ack
+                                .is_none_or(|last| now.duration_since(last) >= BUSY_ACK_DEBOUNCE);
+                            if due {
+                                busy.last_ack = Some(now);
+                            }
+                            due.then(|| {
+                                busy_ack(
+                                    self.settings.busy_input_mode,
+                                    now.duration_since(busy.started),
+                                )
+                            })
+                        };
+                        Admission::Queued { ack, depth }
+                    }
                 }
-                let now = Instant::now();
-                let due = busy
-                    .last_ack
-                    .is_none_or(|last| now.duration_since(last) >= BUSY_ACK_DEBOUNCE);
-                if due {
-                    busy.last_ack = Some(now);
-                }
-                Some(due.then(|| {
-                    busy_ack(
-                        self.settings.busy_input_mode,
-                        now.duration_since(busy.started),
-                    )
-                }))
             } else {
                 sessions.insert(
                     key.clone(),
                     Busy {
                         cancel: CancellationToken::new(),
                         queue: VecDeque::new(),
-                        started: Instant::now(),
+                        started: now,
                         last_ack: None,
+                        steer: SteerQueue::default(),
+                        steered: Vec::new(),
                     },
                 );
-                None
+                Admission::Started
             }
         };
-        match ack {
-            Some(Some(text)) => {
-                let thread = event.source.thread_id.clone();
-                self.send(
-                    &platform,
-                    &event.source.chat_id,
-                    &text,
-                    None,
-                    thread.as_deref(),
-                )
-                .await;
-            }
-            Some(None) => {}
-            None => {
+        if let Err(error) = self
+            .routes
+            .record_source(&key, &event.source, self.profile.as_deref())
+        {
+            eprintln!("[gateway] could not record the route source for {key}: {error}");
+        }
+        if let Err(error) = self.routes.append_pending(&key, &event) {
+            eprintln!("[gateway] could not persist the pending event for {key}: {error}");
+        }
+        match admission {
+            Admission::Started => {
+                self.lifecycle.queue_depth(&key, &event.source, 1);
                 let router = self.clone();
                 self.tasks.spawn(async move {
                     router.drive(key, platform, event).await;
                 });
             }
+            Admission::Queued { ack, depth } => {
+                self.lifecycle.queue_depth(&key, &event.source, depth);
+                if let Some(text) = ack {
+                    self.send_reply(&platform, &event, &text).await;
+                }
+            }
+            Admission::Steered { ack } => {
+                if let Some(text) = ack {
+                    self.send_reply(&platform, &event, &text).await;
+                }
+            }
         }
+    }
+
+    async fn stop(&self, key: &str, platform: &Arc<dyn Platform>, event: &MessageEvent) {
+        {
+            let mut sessions = self.lock_sessions();
+            if let Some(busy) = sessions.get_mut(key) {
+                busy.queue.clear();
+                busy.steered.clear();
+                busy.steer.drain();
+                busy.cancel.cancel();
+            }
+        }
+        let _ = self.routes.clear_pending(key);
+        self.send_reply(platform, event, STOP_REPLY).await;
     }
 
     /// Run the session's turns one after another until its queue is empty.
     async fn drive(self: Arc<Self>, key: String, platform: Arc<dyn Platform>, first: MessageEvent) {
         let mut next = Some(first);
         while let Some(event) = next {
-            let cancel = {
+            if self.shutdown.is_cancelled() {
+                break;
+            }
+            let (cancel, steer, queued_for_turn) = {
                 let mut sessions = self.lock_sessions();
                 let Some(busy) = sessions.get_mut(&key) else {
                     return;
                 };
                 busy.cancel = self.shutdown.child_token();
                 busy.started = Instant::now();
-                busy.cancel.clone()
+                (busy.cancel.clone(), busy.steer.clone(), busy.queue.len())
             };
-            self.run_turn(&key, &platform, &event, cancel).await;
-            next = {
+            let completed = self
+                .run_turn(&key, &platform, &event, cancel, steer, queued_for_turn)
+                .await;
+            let cancelled_by_shutdown = !completed && self.shutdown.is_cancelled();
+            if cancelled_by_shutdown {
+                // Keep the active and queued events durable for boot auto-resume.
                 let mut sessions = self.lock_sessions();
-                match sessions
+                sessions.remove(&key);
+                drop(sessions);
+                self.lifecycle.remove_session(&key);
+                break;
+            }
+            let (consumed_steered, steered_events) = {
+                let mut sessions = self.lock_sessions();
+                let Some(busy) = sessions.get_mut(&key) else {
+                    break;
+                };
+                let leftover = busy.steer.drain();
+                let steered = std::mem::take(&mut busy.steered);
+                if leftover.is_some() {
+                    for steered_event in &steered {
+                        busy.queue.push_back(steered_event.clone());
+                    }
+                }
+                (leftover.is_none(), steered)
+            };
+            if consumed_steered {
+                for steered_event in &steered_events {
+                    let _ = self.routes.remove_pending(&key, steered_event);
+                }
+            }
+            let _ = self.routes.remove_pending(&key, &event);
+            let next_event = {
+                let mut sessions = self.lock_sessions();
+                let next = match sessions
                     .get_mut(&key)
                     .and_then(|busy| busy.queue.pop_front())
                 {
@@ -392,18 +677,36 @@ impl GatewayRouter {
                         sessions.remove(&key);
                         None
                     }
-                }
+                };
+                next
             };
+            match next_event {
+                Some(next_event) => {
+                    let depth = self
+                        .lock_sessions()
+                        .get(&key)
+                        .map_or(1, |busy| busy.queue.len() + 1);
+                    self.lifecycle.queue_depth(&key, &next_event.source, depth);
+                    next = Some(next_event);
+                }
+                None => {
+                    self.lifecycle.remove_session(&key);
+                    next = None;
+                }
+            }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_turn(
         &self,
         key: &str,
         platform: &Arc<dyn Platform>,
         event: &MessageEvent,
         cancel: CancellationToken,
-    ) {
+        steer: SteerQueue,
+        queued_for_turn: usize,
+    ) -> bool {
         let source = &event.source;
         let thread = source.thread_id.as_deref();
         let session_id = match self.routes.get_or_create(key) {
@@ -412,14 +715,33 @@ impl GatewayRouter {
                 eprintln!("[gateway] could not record the session route for {key}: {error}");
                 self.send(platform, &source.chat_id, TURN_ERROR_REPLY, None, thread)
                     .await;
-                return;
+                return true;
             }
         };
+        let identity = hermes_sqlite::GatewaySessionIdentity {
+            session_key: key.to_owned(),
+            platform: source.platform.to_string(),
+            chat_id: source.chat_id.clone(),
+            chat_type: source.chat_type.as_str().to_owned(),
+            thread_id: source.thread_id.clone().filter(|id| !id.is_empty()),
+            user_id: source.user_id.clone().filter(|id| !id.is_empty()),
+            profile: self.profile.clone(),
+        };
+        if let Err(error) = hermes_sqlite::record_gateway_session_identity(
+            &self.profile_root,
+            session_id.as_str(),
+            &identity,
+        ) {
+            eprintln!("[gateway] could not record session identity for {key}: {error}");
+        }
+        self.lifecycle
+            .turn_started(key, session_id.as_str(), source, queued_for_turn);
         let request = TurnRequest {
             platform: source.platform.clone(),
             session_id,
             text: event.text.clone(),
             cancel: cancel.clone(),
+            steer,
         };
         platform.on_processing_start(event).await;
         let typing_metadata = thread.map(|thread| json!({"thread_id": thread}));
@@ -438,6 +760,7 @@ impl GatewayRouter {
             }
         };
         let mut success = true;
+        let mut cancelled = false;
         match result {
             Ok(reply) if reply.trim().is_empty() => {}
             Ok(reply) => {
@@ -452,6 +775,7 @@ impl GatewayRouter {
             }
             Err(_) if cancel.is_cancelled() => {
                 success = false;
+                cancelled = true;
             }
             Err(error) => {
                 success = false;
@@ -461,13 +785,21 @@ impl GatewayRouter {
             }
         }
         platform.on_processing_complete(event, success).await;
+        self.lifecycle.turn_finished(key, queued_for_turn);
+        !cancelled
     }
 
     async fn reset(&self, key: &str, platform: &Arc<dyn Platform>, event: &MessageEvent) {
-        if let Some(busy) = self.lock_sessions().get_mut(key) {
-            busy.queue.clear();
-            busy.cancel.cancel();
+        {
+            let mut sessions = self.lock_sessions();
+            if let Some(busy) = sessions.get_mut(key) {
+                busy.queue.clear();
+                busy.steered.clear();
+                busy.steer.drain();
+                busy.cancel.cancel();
+            }
         }
+        let _ = self.routes.clear_pending(key);
         let thread = event.source.thread_id.as_deref();
         let text = match self.routes.reset(key) {
             Ok((_, Some(_))) => RESET_EXISTING_REPLY,

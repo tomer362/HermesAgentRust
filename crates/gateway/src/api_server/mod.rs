@@ -28,7 +28,7 @@ use hermes_providers::{ApiMode, auxiliary, custom as providers};
 use hermes_runtime::approval::{ApprovalRequest, ApprovalScope, SessionApprovals};
 use hermes_runtime::{
     AdapterError, ApprovalDecision, CommittedTurn, Session, ToolDispatcher, ToolPreparation,
-    TurnError, TurnInput, TurnLimits, run_turn,
+    TurnError, TurnInput, TurnLimits, run_turn, run_turn_steered,
 };
 use hermes_sqlite::{SessionNotFound, SqliteResponseStore, SqliteSession};
 use hermes_tools::profile_config as profiles;
@@ -57,6 +57,7 @@ mod runs;
 mod sessions;
 mod tool_progress;
 
+use crate::continuity::{drain_refusal, drain_requested, read_runtime_status};
 use approval::{ApprovalRegistry, RunGuard, SsePrompt, StreamApprovals};
 use idempotency::IdempotencyCache;
 use review::GatewayReviews;
@@ -1858,6 +1859,7 @@ impl AgentTurnRunner {
         request: crate::router::TurnRequest,
         source: Option<crate::platform::SessionSource>,
     ) -> Result<String> {
+        let steer = request.steer.clone();
         let turn = ChatTurn {
             system_prompt: None,
             history: Vec::new(),
@@ -1896,7 +1898,7 @@ impl AgentTurnRunner {
             .await
             .context("close interrupted tool calls")?;
         let (sender, mut receiver) = mpsc::channel(16);
-        let outcome = run_turn(
+        let outcome = run_turn_steered(
             &mut prepared.session,
             &mut prepared.model,
             &prepared.tools,
@@ -1908,6 +1910,7 @@ impl AgentTurnRunner {
                 timeout: TURN_TIMEOUT,
                 compaction: Some(prepared.compaction.clone()),
             },
+            Some(&steer),
         );
         let drain = async { while receiver.recv().await.is_some() {} };
         let (outcome, ()) = tokio::join!(outcome, drain);
@@ -2212,106 +2215,6 @@ async fn health() -> Json<Value> {
     }))
 }
 
-const DRAIN_REQUEST_FILE: &str = ".drain_request.json";
-const DRAIN_REQUEST_MAX_AGE_SECONDS: f64 = 3600.0;
-
-/// Upstream `current_instantiation_epoch`: `<boot_id>:<pid1_start>` when readable, else "".
-/// Non-Linux hosts return "" so the epoch staleness check is disabled (never fail-closed).
-fn current_instantiation_epoch() -> String {
-    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .map(|value| value.trim().to_owned())
-        .unwrap_or_default();
-    let pid1_start = std::fs::read_to_string("/proc/1/stat")
-        .ok()
-        .and_then(|stat| {
-            let tail = stat.rsplit_once(')')?.1;
-            tail.split_whitespace().nth(19).map(str::to_owned)
-        })
-        .unwrap_or_default();
-    if boot_id.is_empty() && pid1_start.is_empty() {
-        String::new()
-    } else {
-        format!("{boot_id}:{pid1_start}")
-    }
-}
-
-/// A present marker reads as draining unless it carries a definite staleness signal (a
-/// different instantiation epoch or a `requested_at` older than one hour). Malformed or
-/// unparseable bodies stay drain-active, matching upstream's fail-safe quiescing rule.
-fn drain_marker_active(path: &Path) -> bool {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(body) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else {
-        return true;
-    };
-    let Some(object) = body.as_object() else {
-        return true;
-    };
-    let current = current_instantiation_epoch();
-    if let Some(epoch) = object.get("epoch").and_then(Value::as_str)
-        && !current.is_empty()
-        && !epoch.is_empty()
-        && epoch != current
-    {
-        return false;
-    }
-    if let Some(requested_at) = object.get("requested_at").and_then(Value::as_str)
-        && let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(requested_at)
-    {
-        let age = (chrono::Utc::now() - parsed.with_timezone(&chrono::Utc)).num_seconds() as f64;
-        if age > DRAIN_REQUEST_MAX_AGE_SECONDS {
-            return false;
-        }
-    }
-    true
-}
-
-fn drain_launch_home(profile_root: &Path) -> Option<PathBuf> {
-    if profile_root
-        .parent()
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str())
-        == Some("profiles")
-    {
-        return profile_root
-            .parent()
-            .and_then(Path::parent)
-            .map(Path::to_path_buf);
-    }
-    None
-}
-
-fn drain_requested(profile_root: &Path) -> bool {
-    if drain_marker_active(&profile_root.join(DRAIN_REQUEST_FILE)) {
-        return true;
-    }
-    drain_launch_home(profile_root)
-        .filter(|home| home != profile_root)
-        .is_some_and(|home| drain_marker_active(&home.join(DRAIN_REQUEST_FILE)))
-}
-
-fn drain_refusal(profile_root: &Path) -> Option<Response> {
-    if !drain_requested(profile_root) {
-        return None;
-    }
-    let mut response = (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(json!({
-            "error": {
-                "message": "Gateway is draining existing work; retry shortly.",
-                "type": "server_error",
-                "code": "gateway_draining",
-            }
-        })),
-    )
-        .into_response();
-    response
-        .headers_mut()
-        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-    Some(response)
-}
-
 fn readiness_check(status: &str, detail: Option<String>, extra: Value) -> Value {
     let mut object = Map::new();
     object.insert("status".to_owned(), json!(status));
@@ -2438,6 +2341,18 @@ async fn health_detailed(State(state): State<GatewayState>, headers: HeaderMap) 
     let gateway_drainable = gateway_running && drainable_state;
     let active_agents = active_runs;
     let gateway_busy = gateway_drainable && active_agents > 0;
+    let runtime = read_runtime_status(&state.profile_root);
+    let owner_pid = std::process::id();
+    let ownership = json!({
+        "owner_pid": owner_pid,
+        "process_started_at": hermes_config::gateway_pid::process_start_time(owner_pid),
+        "runtime": runtime,
+        "runs": {
+            "durable": state.runs.is_durable(),
+            "active": active_runs,
+            "stored": stored_runs,
+        },
+    });
     Json(json!({
         "status": readiness_status,
         "readiness": readiness,
@@ -2458,7 +2373,8 @@ async fn health_detailed(State(state): State<GatewayState>, headers: HeaderMap) 
         "gateway_drainable": gateway_drainable,
         "exit_reason": null,
         "updated_at": iso_now(),
-        "pid": std::process::id(),
+        "pid": owner_pid,
+        "ownership": ownership,
     }))
     .into_response()
 }

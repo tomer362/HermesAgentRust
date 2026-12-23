@@ -330,6 +330,209 @@ async fn failed_turns_report_a_generic_error_and_new_cancels_a_running_turn() {
 }
 
 #[tokio::test]
+async fn steer_mode_injects_into_the_running_turn_without_a_followup_turn() {
+    struct SteerRunner {
+        seen: StdMutex<Vec<String>>,
+        started: Notify,
+    }
+
+    #[async_trait]
+    impl TurnRunner for SteerRunner {
+        async fn run(&self, request: TurnRequest) -> Result<String> {
+            self.seen.lock().unwrap().push(request.text.clone());
+            if request.text == "slow steer" {
+                self.started.notify_one();
+                let text = request.steer.wait_drained().await;
+                return Ok(format!("steered: {text}"));
+            }
+            Ok(format!("echo: {}", request.text))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let pairing = PairingStore::open(dir.path(), None).unwrap();
+    let routes = RouteIndex::open(dir.path()).unwrap();
+    let runner = Arc::new(SteerRunner {
+        seen: StdMutex::new(Vec::new()),
+        started: Notify::new(),
+    });
+    let platform = Arc::new(StubPlatform::default());
+    let vars: HashMap<String, String> =
+        HashMap::from([("TELEGRAM_ALLOWED_USERS".to_owned(), "1".to_owned())]);
+    let mut router = GatewayRouter::new(
+        GatewaySettings {
+            busy_input_mode: BusyMode::Steer,
+            ..GatewaySettings::default()
+        },
+        None,
+        Some(pairing),
+        routes,
+        runner.clone(),
+        Arc::new(move |name| vars.get(name).cloned()),
+    );
+    router.add_platform(
+        platform.clone(),
+        AuthzNames {
+            allowlist_suppresses_pairing: true,
+            ..AuthzNames::for_platform("telegram")
+        },
+    );
+    let router = Arc::new(router);
+    router.handle(dm("1", "slow steer")).await;
+    runner.started.notified().await;
+    router.handle(dm("1", "follow up")).await;
+    router.wait_idle().await;
+    assert_eq!(runner.seen.lock().unwrap().len(), 1);
+    assert_eq!(
+        platform.texts(),
+        vec![
+            "⚡ Steering the current task. I'll incorporate your message shortly.".to_owned(),
+            "steered: follow up".to_owned(),
+        ]
+    );
+    assert_eq!(router.pending_count(), 0);
+}
+
+#[tokio::test]
+async fn queue_command_waits_behind_a_running_turn_and_steer_falls_back() {
+    let h = harness(&[("TELEGRAM_ALLOWED_USERS", "1")]);
+    h.router.handle(dm("1", "slow task")).await;
+    h.runner.started.notified().await;
+    h.router.handle(dm("1", "/queue next")).await;
+    h.router.handle(dm("1", "/steer later")).await;
+    h.runner.release.notify_one();
+    h.router.wait_idle().await;
+    let texts = h.platform.texts();
+    assert_eq!(texts[0], QUEUE_COMMAND_ACK);
+    assert!(texts.contains(&"echo: slow task".to_owned()), "{texts:?}");
+    assert!(texts.contains(&"echo: next".to_owned()), "{texts:?}");
+    assert!(texts.contains(&"echo: later".to_owned()), "{texts:?}");
+}
+
+#[tokio::test]
+async fn drain_marker_refuses_new_turns_and_clearing_it_resumes_acceptance() {
+    let h = harness(&[("TELEGRAM_ALLOWED_USERS", "1")]);
+    std::fs::write(
+        h._dir.path().join(".drain_request.json"),
+        json!({"action": "drain", "principal": "test"}).to_string(),
+    )
+    .unwrap();
+    h.router.handle(dm("1", "blocked")).await;
+    h.router.wait_idle().await;
+    assert!(h.runner.seen.lock().unwrap().is_empty());
+    assert_eq!(h.platform.texts(), vec![DRAIN_REJECT_REPLY.to_owned()]);
+    assert_eq!(h.router.pending_count(), 0);
+    std::fs::remove_file(h._dir.path().join(".drain_request.json")).unwrap();
+    h.router.handle(dm("1", "allowed")).await;
+    h.router.wait_idle().await;
+    assert_eq!(h.platform.texts().last().unwrap(), "echo: allowed");
+}
+
+#[tokio::test]
+async fn pending_turns_resume_on_a_fresh_router_with_the_same_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let make = || {
+        let pairing = PairingStore::open(dir.path(), None).unwrap();
+        let routes = RouteIndex::open(dir.path()).unwrap();
+        let runner = Arc::new(StubRunner::default());
+        let platform = Arc::new(StubPlatform::default());
+        let vars: HashMap<String, String> =
+            HashMap::from([("TELEGRAM_ALLOWED_USERS".to_owned(), "1".to_owned())]);
+        let mut router = GatewayRouter::new(
+            GatewaySettings {
+                busy_input_mode: BusyMode::Queue,
+                ..GatewaySettings::default()
+            },
+            None,
+            Some(pairing),
+            routes,
+            runner.clone(),
+            Arc::new(move |name| vars.get(name).cloned()),
+        );
+        router.add_platform(
+            platform.clone(),
+            AuthzNames {
+                allowlist_suppresses_pairing: true,
+                ..AuthzNames::for_platform("telegram")
+            },
+        );
+        (Arc::new(router), platform, runner)
+    };
+    let (first_router, first_platform, first_runner) = make();
+    first_router.handle(dm("1", "slow task")).await;
+    first_runner.started.notified().await;
+    first_router.handle(dm("1", "queued work")).await;
+    assert_eq!(first_router.pending_count(), 2);
+    first_router.shutdown.cancel();
+    first_router.wait_idle().await;
+    assert_eq!(first_router.pending_count(), 2);
+    assert_eq!(
+        first_platform.texts()[0],
+        "⏳ Queued for the next turn. I'll respond once the current task finishes."
+    );
+
+    let (second_router, second_platform, second_runner) = make();
+    second_router.resume_pending().await;
+    second_runner.release.notify_one();
+    second_router.wait_idle().await;
+    let texts = second_platform.texts();
+    assert_eq!(
+        texts,
+        vec!["echo: slow task".to_owned(), "echo: queued work".to_owned()]
+    );
+    let seen = second_runner.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].0, seen[1].0);
+    assert_eq!(second_router.pending_count(), 0);
+}
+
+#[tokio::test]
+async fn runtime_status_exposes_active_session_ownership() {
+    let h = harness(&[("TELEGRAM_ALLOWED_USERS", "1")]);
+    h.router.handle(dm("1", "slow task")).await;
+    h.runner.started.notified().await;
+    let snapshot = h.router.runtime_snapshot();
+    assert_eq!(snapshot["owner_pid"], json!(std::process::id()));
+    assert_eq!(snapshot["active_turns"], json!(1));
+    assert_eq!(
+        snapshot["sessions"][0]["session_key"],
+        json!("agent:main:telegram:dm:1")
+    );
+    assert!(snapshot["sessions"][0]["session_id"].is_string());
+    let stored = crate::continuity::read_runtime_status(h._dir.path()).unwrap();
+    assert_eq!(stored["owner_pid"], snapshot["owner_pid"]);
+    let database = rusqlite::Connection::open(h._dir.path().join("sessions.sqlite3")).unwrap();
+    let (session_key, chat_id, chat_type, source, user_id): (
+        String,
+        String,
+        String,
+        String,
+        String,
+    ) = database
+        .query_row(
+            "SELECT session_key, chat_id, chat_type, source, user_id FROM session_metadata LIMIT 1",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(session_key, "agent:main:telegram:dm:1");
+    assert_eq!(chat_id, "1");
+    assert_eq!(chat_type, "dm");
+    assert_eq!(source, "telegram");
+    assert_eq!(user_id, "1");
+    h.runner.release.notify_one();
+    h.router.wait_idle().await;
+}
+
+#[tokio::test]
 async fn run_stops_on_shutdown() {
     let h = harness(&[]);
     let shutdown = CancellationToken::new();
