@@ -365,6 +365,8 @@ pub struct Setup {
     pub plugin_host: Option<Arc<hermes_tools::plugins::PluginHost>>,
     /// Prompt-cache clock/route recorder and warmer timer for this chat.
     pub prompt_cache: Option<hermes_providers::prompt_cache_lifecycle::PromptCacheHost>,
+    /// External memory provider manager, when `memory.provider` selects one.
+    pub memory_manager: Option<Arc<std::sync::Mutex<hermes_tools::memory_provider::MemoryManager>>>,
 }
 
 /// Slash command output goes to stdout like upstream's `print`, or to stderr under
@@ -424,6 +426,8 @@ struct Repl {
     last_reply_at: Option<std::time::SystemTime>,
     /// Optional plugin host for plugin-registered slash commands.
     plugin_host: Option<Arc<hermes_tools::plugins::PluginHost>>,
+    /// External memory provider manager for session-boundary hooks and shutdown.
+    memory_manager: Option<Arc<std::sync::Mutex<hermes_tools::memory_provider::MemoryManager>>>,
 }
 
 struct PickerProvider {
@@ -1977,6 +1981,7 @@ impl Repl {
     /// and a system prompt rebuilt from the current memory and persona.
     async fn new_session(&mut self) -> Result<()> {
         let id = SessionId::new_interactive();
+        let new_session_id = id.to_string();
         let session = SqliteSession::open(self.root.clone(), id.clone(), false)
             .await
             .map_err(anyhow::Error::from_boxed)
@@ -2013,6 +2018,11 @@ impl Repl {
         self.tools.approvals =
             SessionApprovals::with_shared_grants(id, self.timeout, Arc::clone(&self.grants) as _);
         self.session = session;
+        if let Some(manager) = &self.memory_manager {
+            hermes_tools::memory_provider::with_manager(manager, |manager| {
+                manager.on_session_switch(&new_session_id, "", true, false);
+            });
+        }
         self.prompt_cache = None;
         self.model.set_request_trace(None);
         self.pending_title = None;
@@ -2331,7 +2341,13 @@ impl Repl {
             self.timeout,
             Arc::clone(&self.grants) as _,
         );
+        let previous_session_id = self.session.id().to_string();
         self.session = session;
+        if let Some(manager) = &self.memory_manager {
+            hermes_tools::memory_provider::with_manager(manager, |manager| {
+                manager.on_session_switch(id.as_str(), &previous_session_id, false, false);
+            });
+        }
         self.prompt_cache = None;
         self.model.set_request_trace(None);
         self.pending_title = None;
@@ -2379,6 +2395,12 @@ impl Repl {
         }
         match self.session.rewind_user_turns(1).await {
             Ok(rewound) => {
+                if let Some(manager) = &self.memory_manager {
+                    let session_id = self.session.id().to_string();
+                    hermes_tools::memory_provider::with_manager(manager, |manager| {
+                        manager.on_session_switch(&session_id, "", false, true);
+                    });
+                }
                 let Some(Message::User { content }) = rewound.removed.first() else {
                     return Ok(Flow::Continue);
                 };
@@ -2444,6 +2466,12 @@ impl Repl {
             Some(Message::User { content }) => content.as_str(),
             _ => "",
         };
+        if let Some(manager) = &self.memory_manager {
+            let session_id = self.session.id().to_string();
+            hermes_tools::memory_provider::with_manager(manager, |manager| {
+                manager.on_session_switch(&session_id, "", false, true);
+            });
+        }
         let (text, suffix) = preview(backup, 60);
         let noun = if rewound.turns_undone == 1 {
             "turn"
@@ -4361,6 +4389,7 @@ pub async fn run(setup: Setup) -> Result<()> {
         reviewer,
         plugin_host,
         prompt_cache,
+        memory_manager,
     } = setup;
     let timeout = hermes_tools::write_file::prompt_timeout(root.clone()).await;
     let grants = Arc::new(
@@ -4415,6 +4444,7 @@ pub async fn run(setup: Setup) -> Result<()> {
         pending_picker: None,
         last_reply_at: None,
         plugin_host,
+        memory_manager,
     };
     let tty = io::stdin().is_terminal();
     let mut delete = false;
@@ -4584,6 +4614,20 @@ pub async fn run(setup: Setup) -> Result<()> {
     }
     if let Some(reviewer) = repl.reviewer.as_mut() {
         reviewer.finish().await;
+    }
+    if let Some(manager) = &repl.memory_manager {
+        if let Ok(messages) = repl.session.load().await {
+            let rows: Vec<serde_json::Value> = messages
+                .iter()
+                .filter_map(|message| serde_json::to_value(message).ok())
+                .collect();
+            hermes_tools::memory_provider::with_manager(manager, |manager| {
+                manager.on_session_end(&rows);
+            });
+        }
+        hermes_tools::memory_provider::with_manager(manager, |manager| {
+            manager.shutdown_all();
+        });
     }
     if delete {
         repl.session

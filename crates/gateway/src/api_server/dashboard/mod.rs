@@ -20,7 +20,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::stream;
 use hermes_config::document;
@@ -49,6 +49,7 @@ use super::{
     TURN_TIMEOUT, chat_usage_payload, gateway_turn_error, merge_usage, runs, validate_session_id,
 };
 
+mod memory;
 mod oidc;
 mod ws;
 
@@ -938,6 +939,13 @@ pub(super) fn router(state: GatewayState) -> Router {
         .route("/api/tools/terminal/backends", get(terminal_backends))
         .route("/api/skills", get(skills_index))
         .route("/api/skills/content", get(skill_content))
+        .route("/api/memory", get(memory::status))
+        .route("/api/memory/provider", put(memory::select_provider))
+        .route("/api/memory/reset", post(memory::reset_memory))
+        .route(
+            "/api/memory/providers/{name}/config",
+            get(memory::get_provider_config).put(memory::put_provider_config),
+        )
         .route("/api/auth/providers", get(auth_providers))
         .route("/api/auth/me", get(auth_me))
         .route("/api/auth/ws-ticket", post(ws_ticket))

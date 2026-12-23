@@ -1273,6 +1273,21 @@ fn ignored_toolsets(names: &[String], active: &[Toolset], source: &str) -> Vec<(
 }
 
 /// Tools are rebuilt every turn, so each ignored name is reported once per process.
+fn warn_memory_provider_once(profile: &Path, reason: &str) {
+    use std::collections::HashSet;
+    use std::sync::OnceLock;
+    static WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let warned = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
+    let key = format!("{}:{reason}", profile.display());
+    let fresh = warned
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key);
+    if fresh {
+        eprintln!("warning: {reason}");
+    }
+}
+
 fn warn_ignored_toolsets(platform: &str, ignored: &[(String, String)]) {
     static WARNED: Mutex<std::collections::BTreeSet<(String, String)>> =
         Mutex::new(std::collections::BTreeSet::new());
@@ -1639,6 +1654,23 @@ async fn prepare_gateway_turn(
     let mut tools = tools
         .with_process_registry(processes.scoped(&session_id))
         .with_delegation_host(gateway_host);
+    let memory_manager = hermes_tools::memory_provider::MemoryProviderRegistry::new()
+        .load_profile_manager(profile_root, &session_id, platform)
+        .unwrap_or_else(|reason| {
+            warn_memory_provider_once(profile_root, &reason);
+            None
+        });
+    if let Some(manager) = &memory_manager {
+        tools = tools
+            .with_memory_manager(Arc::clone(manager))
+            .with_turn_hooks(Arc::new(
+                hermes_tools::memory_turn::MemoryTurnHooks::with_profile(
+                    Arc::clone(manager),
+                    profile_root.to_path_buf(),
+                    "api_server",
+                ),
+            ));
+    }
     let identity =
         hermes_tools::PromptIdentity::new(Some(model_name.clone()), provider_name, platform);
     let soul = profiles::read_soul(profile_root)?;
@@ -1782,6 +1814,7 @@ async fn prepare_gateway_turn(
             memory_available: tools.inner.has_tool("memory"),
             skills_available: tools.inner.has_tool(hermes_tools::skill_manage::TOOL),
             files: tools.inner.read_only_file_tools(),
+            memory_manager: memory_manager.clone(),
         },
         review_main,
     ));
