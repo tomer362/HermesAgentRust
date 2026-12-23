@@ -576,13 +576,15 @@ mod tests {
             .await;
         assert!(result.success, "{result:?}");
         assert_eq!(result.message_id.as_deref(), Some("m-media"));
-        let sent = fake.sent.lock().unwrap();
-        assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].0, "42");
-        assert_eq!(
-            sent[0].2,
-            Some(serde_json::json!({"thread_id": "7", "notify": true}))
-        );
+        {
+            let sent = fake.sent.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].0, "42");
+            assert_eq!(
+                sent[0].2,
+                Some(serde_json::json!({"thread_id": "7", "notify": true}))
+            );
+        }
 
         let unknown = DeliveryTarget::parse("nope:1", None, |_| false);
         let failed = messenger.send_delivery(&unknown, "x", &[]).await;
