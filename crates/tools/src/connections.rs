@@ -661,9 +661,9 @@ impl ConnectionsTool {
                         configured.join(", ")
                     ));
                 }
-                return tool_error(&message);
+                return tool_error(message);
             }
-            return tool_error(&format!(
+            return tool_error(format!(
                 "unknown MCP server(s) for {action}: {}. {action} works for servers already in mcp_servers: {}.{}",
                 unknown.join(", "),
                 if configured.is_empty() {
@@ -855,7 +855,7 @@ fn unknown_slug(name: &str, known: &[String]) -> String {
 }
 
 fn gateway_error(error: &str) -> String {
-    tool_error(&format!(
+    tool_error(format!(
         "The connector gateway request failed: {error}. If this persists, the user can manage connections in the Nous Portal."
     ))
 }

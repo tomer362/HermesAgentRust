@@ -1416,19 +1416,17 @@ impl SetupBeatTool {
                     beat: beat.to_owned(),
                     present: self.present(beat),
                 })
-            } else if let Some(value) = arguments
-                .get("value")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                Some(Event::Recorded {
-                    beat: beat.to_owned(),
-                    value: value.to_owned(),
-                    present: self.present(beat),
-                })
             } else {
-                None
+                arguments
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(|value| Event::Recorded {
+                        beat: beat.to_owned(),
+                        value: value.to_owned(),
+                        present: self.present(beat),
+                    })
             };
             if let Some(event) = direct {
                 let step = apply(&mut record, event, now);
@@ -1573,10 +1571,10 @@ impl SetupBeatTool {
 
 fn finish_result(step: Step) -> String {
     let mut result = step.result;
-    if !step.reminder.is_empty() {
-        if let Some(object) = result.as_object_mut() {
-            object.insert("reminder".to_owned(), json!(step.reminder));
-        }
+    if !step.reminder.is_empty()
+        && let Some(object) = result.as_object_mut()
+    {
+        object.insert("reminder".to_owned(), json!(step.reminder));
     }
     result.to_string()
 }
