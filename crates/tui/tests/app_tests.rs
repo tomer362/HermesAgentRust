@@ -1497,7 +1497,7 @@ fn copy_export_and_slash_palette_enhancements() {
     assert!(text.contains("first reply"));
 
     let export_path = dir.path().join("transcript.md");
-    app.set_input(&format!("/export {}", export_path.display()));
+    app.set_input(format!("/export {}", export_path.display()));
     let effects = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
     let Effect::Local {
         action: hermes_tui::LocalAction::WriteFile { path, content },
