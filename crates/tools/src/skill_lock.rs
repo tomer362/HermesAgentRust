@@ -355,10 +355,14 @@ fn glob_expand(path: &Path) -> Vec<PathBuf> {
     for component in path.components() {
         match component {
             Component::RootDir => {
-                current = vec![PathBuf::from(std::path::MAIN_SEPARATOR.to_string())];
+                for base in &mut current {
+                    base.push(Component::RootDir.as_os_str());
+                }
             }
             Component::Prefix(prefix) => {
-                current = vec![PathBuf::from(prefix.as_os_str())];
+                for base in &mut current {
+                    base.push(prefix.as_os_str());
+                }
             }
             Component::Normal(part) => {
                 let part = part.to_string_lossy().into_owned();
