@@ -305,12 +305,17 @@ impl Ctx {
             return true;
         };
         let limit = self.run_limit;
-        let accepted = budget
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-                (current < limit).then_some(current + 1)
-            })
-            .is_ok();
-        accepted
+        let mut current = budget.load(Ordering::SeqCst);
+        loop {
+            if current >= limit {
+                return false;
+            }
+            match budget.compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
     }
 }
 
@@ -2421,22 +2426,22 @@ pub async fn tick(
             .unwrap_or(ids.len())
             .clamp(1, ids.len())
             .min(ctx.config.max_jobs_per_tick.max(1));
-        let mut results: Vec<(usize, String, Result<(Vec<String>, bool, i64)>)> =
-            stream::iter(ids.into_iter().enumerate())
-                .map(|(index, id)| {
-                    let ctx = &ctx;
-                    async move {
-                        let result = if shutdown.is_cancelled() {
-                            Ok((Vec::new(), false, 0))
-                        } else {
-                            job(ctx, &id, shutdown).await
-                        };
-                        (index, id, result)
-                    }
-                })
-                .buffer_unordered(parallelism)
-                .collect()
-                .await;
+        type ParallelJobResult = (usize, String, Result<(Vec<String>, bool, i64)>);
+        let mut results: Vec<ParallelJobResult> = stream::iter(ids.into_iter().enumerate())
+            .map(|(index, id)| {
+                let ctx = &ctx;
+                async move {
+                    let result = if shutdown.is_cancelled() {
+                        Ok((Vec::new(), false, 0))
+                    } else {
+                        job(ctx, &id, shutdown).await
+                    };
+                    (index, id, result)
+                }
+            })
+            .buffer_unordered(parallelism)
+            .collect()
+            .await;
         results.sort_by_key(|(index, _, _)| *index);
         for (_, id, result) in results {
             match result {

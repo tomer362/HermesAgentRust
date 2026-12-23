@@ -572,6 +572,7 @@ impl DeliveryQueue {
     /// Queue delivery and wait for a gateway's terminal at-most-once outcome (upstream
     /// `enqueue_and_wait`). A zero timeout is fully deterministic: an unclaimed row defers, a
     /// claimed row is fenced unknown.
+    #[allow(clippy::too_many_arguments)]
     pub async fn enqueue_and_wait(
         &self,
         execution_id: &str,

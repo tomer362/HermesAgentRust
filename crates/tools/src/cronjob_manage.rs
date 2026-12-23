@@ -1674,19 +1674,18 @@ fn heredoc_written_lifecycle(command: &str, current_profile: &str) -> bool {
                 .captures(line)
                 .and_then(|captures| captures.get(1))
                 .map(|value| value.as_str().to_owned())
+            && let Some(delimiter) = heredoc_delimiter(&line[start + 2..])
         {
-            if let Some(delimiter) = heredoc_delimiter(&line[start + 2..]) {
-                let mut body = String::new();
-                let mut cursor = index + 1;
-                while cursor < lines.len() && lines[cursor].trim() != delimiter {
-                    body.push_str(lines[cursor]);
-                    body.push('\n');
-                    cursor += 1;
-                }
-                if cursor < lines.len() {
-                    written.entry(target).or_default().push((cursor + 1, body));
-                    index = cursor;
-                }
+            let mut body = String::new();
+            let mut cursor = index + 1;
+            while cursor < lines.len() && lines[cursor].trim() != delimiter {
+                body.push_str(lines[cursor]);
+                body.push('\n');
+                cursor += 1;
+            }
+            if cursor < lines.len() {
+                written.entry(target).or_default().push((cursor + 1, body));
+                index = cursor;
             }
         }
         index += 1;
