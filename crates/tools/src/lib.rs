@@ -13,6 +13,7 @@ pub mod dispatcher;
 pub mod documents;
 pub mod execute_code;
 pub mod image_generate;
+pub mod kanban;
 pub mod lint;
 pub mod lsp;
 pub mod lsp_diagnostics;
@@ -20,6 +21,7 @@ pub mod mcp;
 pub mod media;
 pub mod memory_review;
 pub mod memory_tool;
+pub mod messaging;
 pub mod patch;
 pub mod plugins;
 pub use hermes_config::profile_config;
@@ -46,4 +48,4 @@ pub use dispatcher::{
     ExternalRequest, PromptIdentity, TOOL_PIN_VERSION, ToolPinOutcome, Tools, cli_default_toolsets,
     join_prompt,
 };
-pub use registry::{EffectClass, Toolset};
+pub use registry::{ApprovalPolicy, EffectClass, ToolMetadata, Toolset};

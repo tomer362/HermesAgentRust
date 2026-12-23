@@ -1024,6 +1024,18 @@ fn gateway_tools(profile_root: &Path, source: &str, platform: &str) -> Result<To
     if enabled("delegation") {
         toolsets.push(Toolset::DELEGATION);
     }
+    // Kanban and messaging are explicit opt-ins (never implied by a bundle/default).
+    let explicitly = |name: &str| {
+        selected
+            .as_ref()
+            .is_some_and(|names| names.iter().any(|candidate| candidate == name))
+    };
+    if explicitly("kanban") {
+        toolsets.push(Toolset::KANBAN);
+    }
+    if explicitly("messaging") {
+        toolsets.push(Toolset::MESSAGING);
+    }
     // An explicit `web` entry always offers the tools; the default set follows upstream's
     // `check_fn`, which lights up on any available backend including the keyless tier.
     let explicit_web = selected
@@ -1609,6 +1621,7 @@ pub struct AgentTurnRunner {
     profile_root: PathBuf,
     processes: Arc<hermes_tools::terminal::background::Registry>,
     reviews: Arc<GatewayReviews>,
+    messenger: Option<Arc<dyn hermes_tools::messaging::PlatformMessenger>>,
 }
 
 impl AgentTurnRunner {
@@ -1617,13 +1630,24 @@ impl AgentTurnRunner {
             profile_root,
             processes: Arc::default(),
             reviews: Arc::default(),
+            messenger: None,
         }
     }
-}
 
-#[async_trait]
-impl crate::router::TurnRunner for AgentTurnRunner {
-    async fn run(&self, request: crate::router::TurnRequest) -> Result<String> {
+    /// Attach the gateway platform bridge used by `message_agent` and `react_to_message`.
+    pub fn with_platform_messenger(
+        mut self,
+        messenger: Arc<dyn hermes_tools::messaging::PlatformMessenger>,
+    ) -> Self {
+        self.messenger = Some(messenger);
+        self
+    }
+
+    async fn run_inner(
+        &self,
+        request: crate::router::TurnRequest,
+        source: Option<crate::platform::SessionSource>,
+    ) -> Result<String> {
         let turn = ChatTurn {
             system_prompt: None,
             history: Vec::new(),
@@ -1641,6 +1665,22 @@ impl crate::router::TurnRunner for AgentTurnRunner {
             None,
         )
         .await?;
+        let mut messaging = hermes_tools::messaging::MessagingContext::from_env(&self.profile_root);
+        if let Some(source) = source {
+            messaging.current_platform = Some(source.platform.to_string());
+            messaging.current_chat_id = Some(source.chat_id.clone());
+            messaging.current_thread_id = source.thread_id.clone();
+            messaging.current_message_id = source.message_id.clone();
+        }
+        match &self.messenger {
+            Some(messenger) => {
+                prepared
+                    .tools
+                    .inner
+                    .set_platform_messaging(Arc::clone(messenger), messaging);
+            }
+            None => prepared.tools.inner.set_messaging_context(messaging),
+        }
         // A turn this session's previous message started may have been interrupted mid-batch.
         hermes_runtime::settle_interrupted_tools(&mut prepared.session, INTERRUPTED_TOOL_NOTE)
             .await
@@ -1664,6 +1704,21 @@ impl crate::router::TurnRunner for AgentTurnRunner {
         let outcome = outcome.context("run gateway model turn")?;
         prepared.review_after_turn().await;
         Ok(outcome.response)
+    }
+}
+
+#[async_trait]
+impl crate::router::TurnRunner for AgentTurnRunner {
+    async fn run(&self, request: crate::router::TurnRequest) -> Result<String> {
+        self.run_inner(request, None).await
+    }
+
+    async fn run_with_source(
+        &self,
+        request: crate::router::TurnRequest,
+        source: Option<crate::platform::SessionSource>,
+    ) -> Result<String> {
+        self.run_inner(request, source).await
     }
 }
 

@@ -113,6 +113,8 @@ pub fn child_toolsets(parent: &[Toolset], role: SubagentRole) -> Vec<Toolset> {
         Toolset::CLARIFY,
         Toolset::MEMORY,
         Toolset::CRONJOB,
+        Toolset::KANBAN,
+        Toolset::MESSAGING,
     ];
     let mut selected: Vec<Toolset> = parent
         .iter()
@@ -191,7 +193,8 @@ impl SubagentHost for DelegationHost {
             .workspace_root
             .as_ref()
             .and_then(|root| Workspace::open(root, &self.workspace_state).ok());
-        let child_tools = Tools::new(false, &selected, workspace, &self.profile);
+        let child_tools =
+            Tools::new(false, &selected, workspace, &self.profile).as_delegated_child();
 
         let child_session_id = SessionId::new_interactive();
         let model_config = read_config(&self.profile)

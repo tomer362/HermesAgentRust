@@ -157,7 +157,11 @@ async fn run_serving(profile_name: Option<&str>, profile_root: PathBuf) -> Resul
     let pairing =
         PairingStore::open(&profile_root, profile_name).context("open the pairing store")?;
     let routes = RouteIndex::open(&profile_root).context("open the gateway session routes")?;
-    let runner = Arc::new(api_server::AgentTurnRunner::new(profile_root.clone()));
+    let messenger = Arc::new(crate::messaging::GatewayMessenger::default());
+    let runner = Arc::new(
+        api_server::AgentTurnRunner::new(profile_root.clone())
+            .with_platform_messenger(messenger.clone()),
+    );
     let mut router = GatewayRouter::new(
         settings,
         profile_name.map(str::to_owned),
@@ -167,6 +171,7 @@ async fn run_serving(profile_name: Option<&str>, profile_root: PathBuf) -> Resul
         env,
     );
     for (platform, authz) in platforms {
+        messenger.register(Arc::clone(&platform));
         router.add_platform(platform, authz);
     }
     let router = Arc::new(router);
