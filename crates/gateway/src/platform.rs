@@ -343,11 +343,61 @@ pub trait Platform: Send + Sync {
     /// (webhook response routing). Adapters that do not need it ignore this.
     fn attach_messenger(&self, _messenger: std::sync::Arc<crate::messaging::GatewayMessenger>) {}
 
+    /// Attach the gateway clarify registry so button callbacks resolve live waiters.
+    fn attach_clarify_registry(&self, _registry: std::sync::Arc<crate::clarify::ClarifyRegistry>) {}
+
+    /// Whether [`Self::send_clarify`] renders native choice buttons (Telegram, Discord, Slack).
+    /// Adapters that do not override [`Self::send_clarify`] use the numbered text fallback and
+    /// let the gateway text intercept capture the reply.
+    fn renders_clarify_buttons(&self) -> bool {
+        false
+    }
+
+    /// Deliver one clarify question. The default renders upstream's numbered text fallback;
+    /// button-capable adapters override it and resolve taps through their clarify registry.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_clarify(
+        &self,
+        chat_id: &str,
+        question: &str,
+        choices: &[String],
+        multi_select: bool,
+        _clarify_id: &str,
+        _session_key: &str,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        let text = format_clarify_prompt(question, choices, multi_select);
+        self.send(chat_id, &text, None, metadata).await
+    }
+
+    /// Retire a persistent clarify card once it can no longer be answered (timeout, cancel,
+    /// typed reply). Adapters without persistent cards ignore this.
+    async fn retire_clarify_card(&self, _clarify_id: &str, _notice: &str) {}
+
     /// Processing lifecycle hook fired when a turn starts (e.g. 👀 reaction).
     async fn on_processing_start(&self, _event: &MessageEvent) {}
 
     /// Processing lifecycle hook fired when a turn completes (success or failure).
     async fn on_processing_complete(&self, _event: &MessageEvent, _success: bool) {}
+}
+
+/// Upstream `BasePlatformAdapter.send_clarify` text fallback: numbered options plus a hint.
+pub fn format_clarify_prompt(question: &str, choices: &[String], multi_select: bool) -> String {
+    if choices.is_empty() {
+        return question.to_owned();
+    }
+    let numbered = choices
+        .iter()
+        .enumerate()
+        .map(|(index, choice)| format!("{}. {choice}", index + 1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let hint = if multi_select {
+        "Select one or more by number or label (comma- or space-separated), or reply \"skip\" to skip."
+    } else {
+        "Reply with a number, a label, or type your own answer (or \"skip\" to skip)."
+    };
+    format!("❓ {question}\n\n{numbered}\n\n{hint}")
 }
 
 /// Split `text` into chunks of at most `limit` characters, preferring newline then space

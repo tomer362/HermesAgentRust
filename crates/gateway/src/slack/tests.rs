@@ -1535,3 +1535,75 @@ async fn forwarded_messages_and_reaction_triggers_are_projected() {
     assert_eq!(reaction.source.thread_id.as_deref(), Some("2000.000009"));
     let _ = fake;
 }
+
+#[tokio::test]
+async fn clarify_block_action_resolves_live_registry_and_refuses_unauthorized() {
+    use std::sync::Arc;
+
+    let (_fake, base) = server().await;
+    let adapter = Arc::new(
+        platform(&base)
+            .with_env(|name| (name == "SLACK_ALLOWED_USERS").then(|| "U_OWNER".to_owned())),
+    );
+    assert!(adapter.connect().await.unwrap());
+    let registry = Arc::new(crate::clarify::ClarifyRegistry::new());
+    registry.register(
+        "cid1",
+        "sess-3",
+        "Which environment?",
+        Some(vec!["staging".to_owned(), "production".to_owned()]),
+        false,
+        None,
+    );
+    adapter.attach_clarify_registry(registry.clone());
+    let waiter = {
+        let registry = registry.clone();
+        tokio::spawn(async move {
+            registry
+                .wait_for_response("cid1", Some(Duration::from_secs(2)), None)
+                .await
+        })
+    };
+    let clarify = adapter
+        .send_clarify(
+            "C1",
+            "Which environment?",
+            &["staging".to_owned(), "production".to_owned()],
+            "cid1",
+            "sess-3",
+            None,
+        )
+        .await;
+    assert!(clarify.success);
+    let ts = clarify.message_id.unwrap();
+    let payload = |user: &str| {
+        json!({
+            "type": "block_actions",
+            "channel": {"id": "C1"},
+            "user": {"id": user, "name": "owner"},
+            "message": {"ts": ts, "blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": "Which?"}}]},
+            "actions": [{"action_id": "hermes_clarify_choice_1", "value": "cid1|1"}],
+        })
+    };
+    assert!(
+        adapter
+            .handle_block_actions(&payload("U_INTRUDER"))
+            .await
+            .is_none()
+    );
+    assert!(registry.get_pending("cid1").is_some());
+    let decision = adapter
+        .handle_block_actions(&payload("U_OWNER"))
+        .await
+        .unwrap();
+    assert_eq!(decision["clarify_id"], "cid1");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .unwrap()
+            .unwrap()
+            .as_deref(),
+        Some("production")
+    );
+    assert!(registry.get_pending("cid1").is_none());
+}

@@ -7,6 +7,7 @@ pub mod api_server;
 pub mod authz;
 pub mod background_review;
 pub mod chunking;
+pub mod clarify;
 pub mod codec;
 pub mod compaction;
 pub mod continuity;

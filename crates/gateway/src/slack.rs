@@ -550,6 +550,7 @@ pub struct SlackPlatform {
     approval_resolved: Mutex<HashMap<String, bool>>,
     clarify_messages: Mutex<HashMap<String, (String, String, String)>>,
     clarify_resolved: Mutex<HashMap<String, bool>>,
+    clarify_registry: Mutex<Option<std::sync::Arc<crate::clarify::ClarifyRegistry>>>,
     interaction_decisions: Mutex<Vec<Value>>,
     slash_contexts: Mutex<SlashContextMap>,
     reacting_messages: Mutex<HashSet<String>>,
@@ -612,6 +613,7 @@ impl SlackPlatform {
             approval_resolved: Mutex::default(),
             clarify_messages: Mutex::default(),
             clarify_resolved: Mutex::default(),
+            clarify_registry: Mutex::default(),
             interaction_decisions: Mutex::default(),
             slash_contexts: Mutex::default(),
             reacting_messages: Mutex::default(),
@@ -3696,6 +3698,17 @@ impl SlackPlatform {
         }
         if action_id == "hermes_clarify_other" || action_id.starts_with("hermes_clarify_choice_") {
             let (clarify_id, index) = value.split_once('|').unwrap_or((value, ""));
+            let registry = self
+                .clarify_registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(registry) = registry.as_ref()
+                && let Some(pending) = registry.get_pending(clarify_id)
+                && pending.refusal(user_id, &[], true).is_some()
+            {
+                return None;
+            }
             let choice = if action_id == "hermes_clarify_other" {
                 "other".to_owned()
             } else {
@@ -3720,6 +3733,23 @@ impl SlackPlatform {
             };
             if already {
                 return None;
+            }
+            if let Some(registry) = registry.as_ref() {
+                if choice == "other" {
+                    registry.mark_awaiting_text(clarify_id);
+                } else if let Ok(index) = index.parse::<usize>() {
+                    let label = registry
+                        .get_pending(clarify_id)
+                        .and_then(|pending| {
+                            pending
+                                .choices
+                                .and_then(|choices| choices.get(index).cloned())
+                        })
+                        .unwrap_or_else(|| index.to_string());
+                    registry.resolve_gateway_clarify(clarify_id, &label);
+                } else {
+                    registry.mark_awaiting_text(clarify_id);
+                }
             }
             let question = self
                 .clarify_messages
@@ -4599,6 +4629,39 @@ impl SlackPlatform {
 impl Platform for SlackPlatform {
     fn id(&self) -> PlatformId {
         PlatformId::new("slack")
+    }
+
+    fn attach_clarify_registry(&self, registry: std::sync::Arc<crate::clarify::ClarifyRegistry>) {
+        *self
+            .clarify_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(registry);
+    }
+
+    fn renders_clarify_buttons(&self) -> bool {
+        true
+    }
+
+    async fn send_clarify(
+        &self,
+        chat_id: &str,
+        question: &str,
+        choices: &[String],
+        _multi_select: bool,
+        clarify_id: &str,
+        session_key: &str,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        SlackPlatform::send_clarify(
+            self,
+            chat_id,
+            question,
+            choices,
+            clarify_id,
+            session_key,
+            metadata,
+        )
+        .await
     }
 
     fn capabilities(&self) -> PlatformCapabilities {
