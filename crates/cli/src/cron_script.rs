@@ -152,11 +152,12 @@ fn validate_python_interpreter(raw: &str) -> std::result::Result<String, String>
             expanded.display()
         ));
     }
-    let name = expanded
+    let raw_name = expanded
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    let name = raw_name.strip_suffix(".exe").unwrap_or(&raw_name);
     let not_python = !(name == "python"
         || name == "python3"
         || (name.starts_with("python3.") && name[8..].chars().all(|c| c.is_ascii_digit())));
