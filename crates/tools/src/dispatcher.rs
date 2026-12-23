@@ -12,10 +12,14 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::browser::{self, Browser};
+use crate::catalog::CatalogTool;
 use crate::clarify::{Clarify, ClarifyPrompt};
 use crate::computer_use::{self, ComputerUse};
+use crate::connections::{ConnectionsTool, HostedConnectors, NoHostedConnectors};
 use crate::cronjob_manage::CronjobManage;
 use crate::delegate_task::DelegateTask;
+use crate::desktop_project::DesktopProjectTool;
+use crate::desktop_ui::{DesktopBackend, DesktopTool, NoDesktop};
 use crate::execute_code::ExecuteCode;
 use crate::image_generate::ImageGenerate;
 use crate::kanban::{KanbanContext, KanbanKind, KanbanTool};
@@ -25,6 +29,7 @@ use crate::memory_tool::{self, MemoryStore, Target};
 use crate::messaging::{MessageAgentTool, MessagingContext, PlatformMessenger, ReactToMessageTool};
 use crate::registry::{self, BuildEnv, Toolset};
 use crate::session_search::SessionSearch;
+use crate::setup_beat::SetupBeatTool;
 use crate::skill_manage::{self, SkillManage};
 use crate::skills_tool::{self, SkillsTool};
 use crate::speech::{TextToSpeech, TranscribeAudio};
@@ -33,6 +38,7 @@ use crate::video_generate::VideoGenerate;
 use crate::vision_analyze::VisionAnalyze;
 use crate::web::{self, Web};
 use crate::write_file::ApprovalContext;
+use crate::x_search::XSearch;
 use crate::{
     lsp_diagnostics, patch, profile_config, read_file, search_files, todo, workspace::Workspace,
     write_file,
@@ -81,6 +87,18 @@ pub fn platform_default_toolsets(source: &str, platform: &str) -> io::Result<Vec
     }
     if explicitly("messaging") && !toolsets.contains(&Toolset::MESSAGING) {
         toolsets.push(Toolset::MESSAGING);
+    }
+    for (name, toolset) in [
+        ("x_search", Toolset::X_SEARCH),
+        ("desktop_ui", Toolset::DESKTOP_UI),
+        ("project", Toolset::PROJECT),
+        ("catalog", Toolset::CATALOG),
+        ("connections", Toolset::CONNECTIONS),
+        ("onboarding", Toolset::ONBOARDING),
+    ] {
+        if explicitly(name) && !toolsets.contains(&toolset) {
+            toolsets.push(toolset);
+        }
     }
     Ok(toolsets)
 }
@@ -133,6 +151,12 @@ pub enum Tool {
     Kanban(Arc<KanbanTool>),
     MessageAgent(Arc<MessageAgentTool>),
     ReactToMessage(Arc<ReactToMessageTool>),
+    XSearch(Arc<XSearch>),
+    Desktop(Arc<DesktopTool>),
+    DesktopProject(Arc<DesktopProjectTool>),
+    ManageCatalog(Arc<CatalogTool>),
+    ManageConnections(Arc<ConnectionsTool>),
+    SetupBeat(Arc<SetupBeatTool>),
 }
 
 impl Tool {
@@ -174,6 +198,12 @@ impl Tool {
             Self::Kanban(tool) => tool.kind.name(),
             Self::MessageAgent(_) => crate::messaging::MESSAGE_AGENT_TOOL,
             Self::ReactToMessage(_) => crate::messaging::REACT_TO_MESSAGE_TOOL,
+            Self::XSearch(_) => crate::x_search::TOOL,
+            Self::Desktop(tool) => tool.name(),
+            Self::DesktopProject(_) => crate::desktop_project::TOOL,
+            Self::ManageCatalog(_) => crate::catalog::TOOL,
+            Self::ManageConnections(_) => crate::connections::TOOL,
+            Self::SetupBeat(_) => crate::setup_beat::TOOL,
         }
     }
 
@@ -224,6 +254,12 @@ impl Tool {
             Self::Kanban(tool) => tool.definition(),
             Self::MessageAgent(_) => crate::messaging::message_agent_definition(),
             Self::ReactToMessage(_) => crate::messaging::react_to_message_definition(),
+            Self::XSearch(_) => crate::x_search::definition(),
+            Self::Desktop(tool) => tool.definition(),
+            Self::DesktopProject(tool) => tool.definition(),
+            Self::ManageCatalog(tool) => tool.definition(),
+            Self::ManageConnections(tool) => tool.definition(),
+            Self::SetupBeat(tool) => tool.definition(),
         };
         Ok(json!({"type": "function", "function": function}))
     }
@@ -339,6 +375,9 @@ pub struct Tools {
     kanban_goal_judge: Option<Arc<dyn GoalJudge>>,
     messaging_context: MessagingContext,
     platform_messenger: Option<Arc<dyn PlatformMessenger>>,
+    desktop_backend: Arc<dyn DesktopBackend>,
+    hosted_connectors: Arc<dyn HostedConnectors>,
+    session_id: Option<String>,
 }
 
 /// What a trusted prompt shows for one external call, and its grant identity.
@@ -392,6 +431,9 @@ impl Tools {
             kanban_goal_judge,
             messaging_context,
             platform_messenger: None,
+            desktop_backend: Arc::new(NoDesktop),
+            hosted_connectors: Arc::new(NoHostedConnectors),
+            session_id: None,
         }
     }
 
@@ -549,6 +591,9 @@ impl Tools {
     }
 
     fn refresh_context_tools(&mut self) {
+        let desktop_backend = Arc::clone(&self.desktop_backend);
+        let hosted_connectors = Arc::clone(&self.hosted_connectors);
+        let session_id = self.session_id.clone();
         for tool in &mut self.tools {
             match tool {
                 Tool::Kanban(current) => {
@@ -571,9 +616,63 @@ impl Tools {
                     next.messenger = self.platform_messenger.clone();
                     *current = Arc::new(next);
                 }
+                Tool::Desktop(current) => {
+                    *current = Arc::new(current.with_backend(Arc::clone(&desktop_backend)));
+                }
+                Tool::DesktopProject(current) => {
+                    *current = Arc::new(
+                        current
+                            .with_backend(Arc::clone(&desktop_backend))
+                            .with_session_id(session_id.clone()),
+                    );
+                }
+                Tool::ManageCatalog(current) => {
+                    *current = Arc::new(current.with_backend(Arc::clone(&desktop_backend)));
+                }
+                Tool::ManageConnections(current) => {
+                    *current = Arc::new(
+                        current
+                            .with_backend(Arc::clone(&desktop_backend))
+                            .with_hosted(Arc::clone(&hosted_connectors)),
+                    );
+                }
+                Tool::SetupBeat(current) => {
+                    *current = Arc::new(
+                        current
+                            .with_backend(Arc::clone(&desktop_backend))
+                            .with_hosted(Arc::clone(&hosted_connectors))
+                            .with_session_id(session_id.clone()),
+                    );
+                }
                 _ => {}
             }
         }
+    }
+
+    /// Attach the desktop renderer bridge used by the GUI/desktop tools.
+    pub fn with_desktop_backend(mut self, backend: Arc<dyn DesktopBackend>) -> Self {
+        self.desktop_backend = backend;
+        self.refresh_context_tools();
+        self
+    }
+
+    /// Mutating form of [`Self::with_desktop_backend`].
+    pub fn set_desktop_backend(&mut self, backend: Arc<dyn DesktopBackend>) {
+        self.desktop_backend = backend;
+        self.refresh_context_tools();
+    }
+
+    /// Attach the hosted-connector gateway client used by `manage_connections`/`setup_beat`.
+    pub fn with_hosted_connectors(mut self, hosted: Arc<dyn HostedConnectors>) -> Self {
+        self.hosted_connectors = hosted;
+        self.refresh_context_tools();
+        self
+    }
+
+    /// Mutating form of [`Self::with_hosted_connectors`].
+    pub fn set_hosted_connectors(&mut self, hosted: Arc<dyn HostedConnectors>) {
+        self.hosted_connectors = hosted;
+        self.refresh_context_tools();
     }
 
     /// The workspace root the file/terminal tools are scoped to, when built with one.
@@ -874,7 +973,9 @@ impl Tools {
         if let Some(host) = &self.delegation_host {
             host.set_parent_session_id(session.as_str());
         }
+        self.session_id = Some(session.as_str().to_owned());
         let Some(root) = &self.process_registry_root else {
+            self.refresh_context_tools();
             return;
         };
         let registry = Arc::new(root.scoped(session.as_str()));
@@ -886,6 +987,7 @@ impl Tools {
                 _ => {}
             }
         }
+        self.refresh_context_tools();
     }
 
     /// The frozen MEMORY.md and USER.md blocks captured when this tool set was built.
@@ -1221,6 +1323,51 @@ impl ToolDispatcher for Tools {
             Tool::MessageAgent(_) | Tool::ReactToMessage(_) => {
                 return Ok(ToolPreparation::Ready(ToolEffect::External));
             }
+            // x_search is a read-only network query like web_search.
+            Tool::XSearch(_) => Ok(()),
+            Tool::Desktop(tool) => {
+                return Ok(ToolPreparation::Ready(
+                    if tool.kind.requests_effect(&call.arguments) {
+                        ToolEffect::External
+                    } else {
+                        ToolEffect::ReplaySafe
+                    },
+                ));
+            }
+            Tool::DesktopProject(_) => {
+                let action = call
+                    .arguments
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                return Ok(ToolPreparation::Ready(if action == "list" {
+                    ToolEffect::ReplaySafe
+                } else {
+                    ToolEffect::External
+                }));
+            }
+            Tool::ManageCatalog(tool) => {
+                return Ok(ToolPreparation::Ready(
+                    if tool.requests_effect(&call.arguments) {
+                        ToolEffect::External
+                    } else {
+                        ToolEffect::ReplaySafe
+                    },
+                ));
+            }
+            Tool::ManageConnections(tool) => {
+                return Ok(ToolPreparation::Ready(
+                    if tool.requests_effect(&call.arguments) {
+                        ToolEffect::External
+                    } else {
+                        ToolEffect::ReplaySafe
+                    },
+                ));
+            }
+            Tool::SetupBeat(_) => {
+                return Ok(ToolPreparation::Ready(ToolEffect::External));
+            }
         };
         if let Err(error) = path_result {
             return Ok(ToolPreparation::Blocked(error.to_string()));
@@ -1304,6 +1451,15 @@ impl ToolDispatcher for Tools {
                     ApprovalDecision::Unavailable
                 }
             }
+            // Desktop GUI, connector, catalog and onboarding tools enforce their own desktop /
+            // backend / input gates and fail closed inside the handler; no human approval prompt.
+            Some(
+                Tool::Desktop(_)
+                | Tool::DesktopProject(_)
+                | Tool::ManageCatalog(_)
+                | Tool::ManageConnections(_)
+                | Tool::SetupBeat(_),
+            ) => ApprovalDecision::Approved,
             _ => ApprovalDecision::Unavailable,
         }
     }
@@ -1424,6 +1580,12 @@ impl Tools {
             Some(Tool::Kanban(tool)) => Ok(tool.invoke(&call.arguments).await),
             Some(Tool::MessageAgent(tool)) => Ok(tool.invoke(&call.arguments).await),
             Some(Tool::ReactToMessage(tool)) => Ok(tool.invoke(&call.arguments).await),
+            Some(Tool::XSearch(tool)) => Ok(tool.invoke(&call.arguments).await),
+            Some(Tool::Desktop(tool)) => Ok(tool.invoke(&call.arguments)),
+            Some(Tool::DesktopProject(tool)) => Ok(tool.invoke(&call.arguments)),
+            Some(Tool::ManageCatalog(tool)) => Ok(tool.invoke(&call.arguments)),
+            Some(Tool::ManageConnections(tool)) => Ok(tool.invoke(&call.arguments)),
+            Some(Tool::SetupBeat(tool)) => Ok(tool.invoke(&call.arguments)),
             None => Err(io::Error::other("cannot dispatch an unavailable tool").into()),
         }
     }
