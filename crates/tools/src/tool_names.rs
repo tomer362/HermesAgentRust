@@ -7,7 +7,7 @@
 
 pub fn fold_tool_name(name: &str) -> String {
     let head = name
-        .split(|ch| matches!(ch, '"' | '\'' | '<' | '>'))
+        .split(['"', '\'', '<', '>'])
         .next()
         .filter(|head| !head.is_empty())
         .unwrap_or(name);

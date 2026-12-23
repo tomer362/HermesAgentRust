@@ -366,11 +366,8 @@ impl BackgroundProcess {
             return None;
         }
         let pid = self.pid?;
-        let command = truncate(&self.command.replace('\n', " ").trim().to_owned(), 120);
-        let tail = truncate(
-            &self.output_preview.replace('\n', " ").trim().to_owned(),
-            120,
-        );
+        let command = truncate(self.command.replace('\n', " ").trim(), 120);
+        let tail = truncate(self.output_preview.replace('\n', " ").trim(), 120);
         let mut line = format!("- pid {pid}");
         if let Some(session) = self
             .session_id

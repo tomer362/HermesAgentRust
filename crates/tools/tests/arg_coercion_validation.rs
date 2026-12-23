@@ -53,8 +53,8 @@ fn scalar_and_container_coercion_helpers() {
     assert_eq!(coerce_number("42", true), json!(42));
     assert_eq!(coerce_number("-7", true), json!(-7));
     assert_eq!(coerce_number("42.0", true), json!(42));
-    assert_eq!(coerce_number("3.14", true), json!("3.14"));
-    assert_eq!(coerce_number("3.14", false), json!(3.14));
+    assert_eq!(coerce_number("2.75", true), json!("2.75"));
+    assert_eq!(coerce_number("2.75", false), json!(2.75));
     assert_eq!(coerce_number("not-a-number", false), json!("not-a-number"));
     assert_eq!(coerce_number("NaN", false), json!("NaN"));
     assert_eq!(coerce_number("inf", false), json!("inf"));

@@ -181,13 +181,12 @@ fn compression_migration_copies_to_child_and_archives_parent() {
     let child = load_heartbeat(&*store, "hb-child").unwrap();
     assert_eq!(child.prompt, "carry me");
     assert!(load_heartbeat(&*store, "hb-parent").is_none());
-    assert_eq!(
+    assert!(
         store
             .get(&heartbeat_key("hb-parent"))
             .unwrap()
             .unwrap()
-            .contains("cleared"),
-        true
+            .contains("cleared")
     );
     assert!(!migrate_heartbeat_to_session(
         &*store,
