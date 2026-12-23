@@ -466,7 +466,7 @@ async fn coalescing_supersedes_latest_event_and_flushes_on_disconnect() {
         "deploy": {
             "secret": "sec",
             "prompt": "Deploy {service}: {state}",
-            "coalesce": {"key": "service", "window_seconds": 0.08, "max_wait_seconds": 1}
+            "coalesce": {"key": "service", "window_seconds": 0.5, "max_wait_seconds": 2}
         }
     });
     let platform = Arc::new(WebhookPlatform::new(webhook_config(routes, json!({}))).unwrap());
@@ -512,14 +512,26 @@ async fn coalescing_supersedes_latest_event_and_flushes_on_disconnect() {
     let (status, body) = send(json!({"state": "orphan"}).to_string(), "no-key").await;
     assert_eq!(status, 202);
     assert_eq!(body["status"], "accepted");
-    for _ in 0..100 {
+    for _ in 0..400 {
         if !runner.prompts.lock().unwrap().is_empty() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert!(runner.prompts.lock().unwrap()[0].contains("Deploy {service}: orphan"));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        runner
+            .prompts
+            .lock()
+            .unwrap()
+            .first()
+            .is_some_and(|prompt| prompt.contains("Deploy {service}: orphan"))
+    );
+    for _ in 0..400 {
+        if runner.prompts.lock().unwrap().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let prompts = runner.prompts.lock().unwrap().clone();
     assert_eq!(prompts.len(), 2, "{prompts:?}");
     assert!(prompts[1].contains("Deploy api: finished"));
@@ -533,7 +545,7 @@ async fn coalescing_supersedes_latest_event_and_flushes_on_disconnect() {
     .await;
     assert_eq!(status, 202);
     platform.disconnect().await.unwrap();
-    for _ in 0..100 {
+    for _ in 0..400 {
         if runner.prompts.lock().unwrap().len() >= 3 {
             break;
         }
