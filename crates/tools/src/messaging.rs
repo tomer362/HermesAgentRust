@@ -27,6 +27,16 @@ pub struct AgentDelivery {
     pub message_id: Option<String>,
 }
 
+/// Receipt for a notifier artifact upload through a platform bridge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactDelivery {
+    pub target: String,
+    pub platform: Option<String>,
+    pub chat_id: Option<String>,
+    pub path: String,
+    pub message_id: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReactionReceipt {
     pub platform: String,
@@ -54,6 +64,46 @@ pub trait PlatformMessenger: Send + Sync {
         message_id: &str,
         emoji: &str,
     ) -> Result<ReactionReceipt, String>;
+
+    /// Kanban notifier passive ping hook. Defaults to `send_agent_message` with a
+    /// `<platform>:<chat_id>[:<thread_id>]` target; gateway bridges override it to
+    /// pass delivery metadata (thread ids, topic anchors) through directly.
+    async fn send_notification(
+        &self,
+        platform: &str,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        body: &str,
+        _metadata: Option<&Value>,
+    ) -> Result<AgentDelivery, String> {
+        let mut target = format!("{}:{}", platform.trim(), chat_id.trim());
+        if let Some(thread_id) = thread_id.map(str::trim).filter(|value| !value.is_empty()) {
+            target.push(':');
+            target.push_str(thread_id);
+        }
+        self.send_agent_message(&target, body, false).await
+    }
+
+    /// Kanban notifier artifact upload hook. Default fails closed (unsupported);
+    /// platform bridges that can upload media override it.
+    async fn upload_artifact(
+        &self,
+        platform: &str,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        path: &Path,
+        _metadata: Option<&Value>,
+    ) -> Result<ArtifactDelivery, String> {
+        let mut target = format!("{}:{}", platform.trim(), chat_id.trim());
+        if let Some(thread_id) = thread_id.map(str::trim).filter(|value| !value.is_empty()) {
+            target.push(':');
+            target.push_str(thread_id);
+        }
+        let _ = path;
+        Err(format!(
+            "platform bridge for {target} does not support artifact uploads"
+        ))
+    }
 }
 
 /// Turn-scoped messaging identity/context. `allowed_targets` is an explicit allowlist: an

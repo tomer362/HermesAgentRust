@@ -10,6 +10,9 @@ mod delivery_ledger;
 mod hosted_rooms;
 mod insights;
 mod kanban;
+mod kanban_dispatch;
+mod kanban_notify;
+mod kanban_workspace;
 mod prompt_refresh;
 mod response_store;
 mod run_idempotency;
@@ -57,6 +60,9 @@ pub use kanban::{
     MAX_ATTACHMENT_BYTES, NewTask, RequestChangesOutcome, ReviewInput, Run, Task, TaskQuery,
     VALID_BLOCK_KINDS, VALID_STATUSES, VALID_WORKSPACE_KINDS,
 };
+pub use kanban_dispatch::SpawnFailureRecord;
+pub use kanban_notify::{NOTIFY_DELIVERY_MODES, NewNotifySub, NotifyEventClaim, NotifySub};
+pub use kanban_workspace::{is_managed_scratch_path, managed_workspace_roots};
 pub use prompt_refresh::{
     applied_prompt_epoch, compression_tip, count_sessions_with_stored_prompt, prompt_refresh_epoch,
     request_prompt_refresh, stamp_prompt_epoch,

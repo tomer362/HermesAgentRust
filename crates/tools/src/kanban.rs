@@ -16,6 +16,7 @@ use hermes_sqlite::{
     NewTask, ReviewInput, TaskQuery,
 };
 
+use crate::kanban_goal::{GoalJudge, UnavailableGoalJudge, enforce_goal_gate};
 use crate::redact::redact_sensitive_text;
 
 pub const CREATE_TOOL: &str = "kanban_create";
@@ -213,6 +214,7 @@ pub struct KanbanTool {
     pub kind: KanbanKind,
     pub profile: PathBuf,
     pub context: KanbanContext,
+    pub goal_judge: std::sync::Arc<dyn GoalJudge>,
 }
 
 impl KanbanTool {
@@ -221,7 +223,13 @@ impl KanbanTool {
             kind,
             profile,
             context,
+            goal_judge: std::sync::Arc::new(UnavailableGoalJudge),
         }
+    }
+
+    pub fn with_goal_judge(mut self, judge: std::sync::Arc<dyn GoalJudge>) -> Self {
+        self.goal_judge = judge;
+        self
     }
 
     pub fn definition(&self) -> Value {
@@ -491,6 +499,15 @@ impl KanbanTool {
         let metadata = metadata.map(redact_json);
         let created_cards = string_list(args.get("created_cards"), "created_cards")?;
         let store = self.store().map_err(stringify)?;
+        let task = store
+            .get_task(&board, &self.context.actor, &task_id)
+            .map_err(stringify)?;
+        let evidence = [summary.as_deref(), result.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        enforce_goal_gate(&task, self.goal_judge.as_ref(), "completion", &evidence)?;
         let outcome = store
             .complete_task(
                 &board,
@@ -632,6 +649,10 @@ impl KanbanTool {
         }
         let metadata = metadata.map(redact_json);
         let store = self.store().map_err(stringify)?;
+        let task = store
+            .get_task(&board, &self.context.actor, &task_id)
+            .map_err(stringify)?;
+        enforce_goal_gate(&task, self.goal_judge.as_ref(), "review handoff", &summary)?;
         let updated = store
             .request_review(
                 &board,

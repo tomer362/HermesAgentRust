@@ -33,6 +33,7 @@ mod gateway_status;
 mod hooks_cmd;
 mod insights_cmd;
 mod interactive;
+mod kanban_cmd;
 mod logs_cmd;
 mod manual_compress;
 mod mcp_cmd;
@@ -310,6 +311,11 @@ enum Action {
     Cron {
         #[command(subcommand)]
         action: Box<CronAction>,
+    },
+    /// Explicit opt-in Kanban dispatcher tick/daemon over the profile's board store.
+    Kanban {
+        #[command(subcommand)]
+        action: Box<KanbanAction>,
     },
     /// Manage dynamic webhook subscriptions.
     Webhook {
@@ -613,6 +619,92 @@ enum Action {
     Completion {
         #[arg(value_enum, default_value = "bash")]
         shell: completion::Shell,
+    },
+}
+
+#[derive(Subcommand)]
+enum KanbanAction {
+    /// Run one dispatcher pass: recover stale claims, promote ready children, claim and
+    /// hand off ready/review cards. Never implicit; requires --enable-dispatcher-tick.
+    Tick {
+        /// Explicit opt-in: Kanban dispatch stays disabled until cutover.
+        #[arg(long, required = true)]
+        enable_dispatcher_tick: bool,
+        /// Board slug (default: the store's default board).
+        #[arg(long, default_value = "default")]
+        board: String,
+        /// Plan/spawn nothing while still reclaiming/promoting; reports planned work.
+        #[arg(long)]
+        dry_run: bool,
+        /// Override the clock (RFC 3339 with offset, or epoch seconds).
+        #[arg(long)]
+        now: Option<String>,
+        /// Maximum workers running on this board (concurrency cap).
+        #[arg(long)]
+        max_spawn: Option<usize>,
+        /// Per-assignee concurrency cap.
+        #[arg(long)]
+        max_in_progress_per_profile: Option<usize>,
+        /// Consecutive failures before a card is auto-blocked (gave_up).
+        #[arg(long, default_value_t = 2)]
+        failure_limit: i64,
+        /// Claim TTL for claimed worker runs (seconds).
+        #[arg(long, default_value_t = 1800)]
+        claim_ttl_seconds: i64,
+        /// Reclaim running tasks with no heartbeat for this many seconds (0 disables).
+        #[arg(long, default_value_t = 0)]
+        stale_timeout_seconds: i64,
+        /// Apply to unassigned ready cards before spawning.
+        #[arg(long)]
+        default_assignee: Option<String>,
+        /// Do not claim/dispatch review-lane cards.
+        #[arg(long)]
+        no_review_dispatch: bool,
+        /// Worker executable (default: current hermes binary in `chat -q` mode).
+        #[arg(long)]
+        worker_program: Option<PathBuf>,
+        /// Emit JSON reports instead of the human summary lines.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a bounded dispatcher loop with explicit opt-in, finite iterations and a
+    /// per-profile daemon lock. Never started implicitly.
+    Daemon {
+        /// Explicit opt-in: Kanban dispatch stays disabled until cutover.
+        #[arg(long, required = true)]
+        enable_dispatcher_daemon: bool,
+        /// Board slug (default: the store's default board).
+        #[arg(long, default_value = "default")]
+        board: String,
+        #[arg(long)]
+        dry_run: bool,
+        /// Override the initial clock; each pass advances by --interval-seconds.
+        #[arg(long)]
+        now: Option<String>,
+        /// Seconds between passes (or fake-clock step when --now is set).
+        #[arg(long, default_value_t = 60)]
+        interval_seconds: u64,
+        /// Maximum passes before exiting (finite bound).
+        #[arg(long, default_value_t = 1)]
+        max_iterations: usize,
+        #[arg(long)]
+        max_spawn: Option<usize>,
+        #[arg(long)]
+        max_in_progress_per_profile: Option<usize>,
+        #[arg(long, default_value_t = 2)]
+        failure_limit: i64,
+        #[arg(long, default_value_t = 1800)]
+        claim_ttl_seconds: i64,
+        #[arg(long, default_value_t = 0)]
+        stale_timeout_seconds: i64,
+        #[arg(long)]
+        default_assignee: Option<String>,
+        #[arg(long)]
+        no_review_dispatch: bool,
+        #[arg(long)]
+        worker_program: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -2328,6 +2420,91 @@ async fn run() -> Result<()> {
                     }
                     let profile_name = gateway::selected_profile_name(&root);
                     hermes_gateway::serve::run(profile_name.as_deref(), root).await?;
+                }
+            }
+        }
+        Action::Kanban { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            if let Some(reply) = hermes_config::estop::paused_reply(&root) {
+                println!("{reply}");
+                return Ok(());
+            }
+            match *action {
+                KanbanAction::Tick {
+                    enable_dispatcher_tick: _,
+                    board,
+                    dry_run,
+                    now,
+                    max_spawn,
+                    max_in_progress_per_profile,
+                    failure_limit,
+                    claim_ttl_seconds,
+                    stale_timeout_seconds,
+                    default_assignee,
+                    no_review_dispatch,
+                    worker_program,
+                    json,
+                } => {
+                    let options = kanban_cmd::TickOptions {
+                        board,
+                        dry_run,
+                        max_spawn,
+                        max_in_progress_per_profile,
+                        failure_limit,
+                        claim_ttl_seconds,
+                        stale_timeout_seconds,
+                        default_assignee,
+                        review_dispatch: !no_review_dispatch,
+                        worker_program,
+                        now,
+                    };
+                    let report = kanban_cmd::run_tick(&root, &options).await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&report)?);
+                    } else {
+                        kanban_cmd::print_report(&report);
+                    }
+                }
+                KanbanAction::Daemon {
+                    enable_dispatcher_daemon: _,
+                    board,
+                    dry_run,
+                    now,
+                    interval_seconds,
+                    max_iterations,
+                    max_spawn,
+                    max_in_progress_per_profile,
+                    failure_limit,
+                    claim_ttl_seconds,
+                    stale_timeout_seconds,
+                    default_assignee,
+                    no_review_dispatch,
+                    worker_program,
+                    json,
+                } => {
+                    let options = kanban_cmd::TickOptions {
+                        board,
+                        dry_run,
+                        max_spawn,
+                        max_in_progress_per_profile,
+                        failure_limit,
+                        claim_ttl_seconds,
+                        stale_timeout_seconds,
+                        default_assignee,
+                        review_dispatch: !no_review_dispatch,
+                        worker_program,
+                        now,
+                    };
+                    let reports =
+                        kanban_cmd::run_daemon(&root, &options, interval_seconds, max_iterations)
+                            .await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&reports)?);
+                    } else {
+                        for report in &reports {
+                            kanban_cmd::print_report(report);
+                        }
+                    }
                 }
             }
         }

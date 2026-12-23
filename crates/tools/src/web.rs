@@ -9,7 +9,7 @@ mod cache;
 mod ddgs;
 mod keyless;
 mod managed;
-mod policy;
+pub mod policy;
 pub mod safety;
 mod text;
 mod xai;
