@@ -116,6 +116,26 @@ impl DeliveryTarget {
                 unknown_platform: None,
             };
         }
+        // Signal group targets (`signal:group:<id>`) and Teams conversation IDs
+        // (`19:...@thread.tacv2`) contain `:`; keep the whole remainder as the chat id.
+        for (prefix, platform) in [("signal:", "signal"), ("teams:", "teams")] {
+            let rest = target.strip_prefix(prefix).or_else(|| {
+                target
+                    .get(..prefix.len())
+                    .filter(|head| head.eq_ignore_ascii_case(prefix))
+                    .and_then(|_| target.get(prefix.len()..))
+            });
+            if let Some(rest) = rest {
+                return Self {
+                    platform: PlatformId::new(platform),
+                    chat_id: (!rest.is_empty()).then(|| rest.to_owned()),
+                    thread_id: None,
+                    is_origin: false,
+                    is_explicit: !rest.is_empty(),
+                    unknown_platform: None,
+                };
+            }
+        }
         let mut parts = target.splitn(3, ':');
         let name = parts.next().unwrap_or_default().to_ascii_lowercase();
         if !known(&name) {

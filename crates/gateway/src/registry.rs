@@ -72,6 +72,9 @@ impl PlatformRegistry {
         registry.register(crate::discord::entry());
         registry.register(crate::whatsapp_cloud::entry());
         registry.register(crate::matrix::entry());
+        registry.register(crate::signal::entry());
+        registry.register(crate::mattermost::entry());
+        registry.register(crate::teams::entry());
         registry
     }
 
