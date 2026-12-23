@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
@@ -615,6 +616,22 @@ fn pem_to_der(pem: &str) -> Option<Vec<u8>> {
     b64url_decode(&body)
 }
 
+const JWKS_CACHE_TTL: Duration = Duration::from_secs(300);
+const JWKS_CACHE_MAX_ENTRIES: usize = 16;
+const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+const OID_PRIME256V1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+const OID_SECP384R1: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
+
+struct CachedJwks {
+    value: Value,
+    fetched_at: Instant,
+}
+
+fn jwks_cache() -> &'static Mutex<HashMap<String, CachedJwks>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, CachedJwks>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 async fn fetch_jwks(url: &str) -> Option<Value> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
@@ -634,6 +651,42 @@ async fn fetch_jwks(url: &str) -> Option<Value> {
     response.json::<Value>().await.ok()
 }
 
+/// Process-wide JWKS cache keyed by URL (upstream `_JWK_CLIENTS` parity): a fresh client
+/// per fire re-fetched the key set on every delivery. Returns `(jwks, from_cache)`.
+async fn fetch_jwks_cached(url: &str, force: bool) -> Option<(Value, bool)> {
+    if !force {
+        let cache = jwks_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = cache.get(url)
+            && entry.fetched_at.elapsed() < JWKS_CACHE_TTL
+        {
+            return Some((entry.value.clone(), true));
+        }
+    }
+    let value = fetch_jwks(url).await?;
+    let mut cache = jwks_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !cache.contains_key(url)
+        && cache.len() >= JWKS_CACHE_MAX_ENTRIES
+        && let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, entry)| entry.fetched_at)
+            .map(|(key, _)| key.clone())
+    {
+        cache.remove(&oldest);
+    }
+    cache.insert(
+        url.to_owned(),
+        CachedJwks {
+            value: value.clone(),
+            fetched_at: Instant::now(),
+        },
+    );
+    Some((value, false))
+}
+
 fn jwk_rsa_components(key: &Value) -> Option<(Vec<u8>, Vec<u8>)> {
     if key.get("kty").and_then(Value::as_str) != Some("RSA") {
         return None;
@@ -644,6 +697,26 @@ fn jwk_rsa_components(key: &Value) -> Option<(Vec<u8>, Vec<u8>)> {
         return None;
     }
     Some((n, e))
+}
+
+fn jwk_ec_components(key: &Value, curve: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+    if key.get("kty").and_then(Value::as_str) != Some("EC") {
+        return None;
+    }
+    if key.get("crv").and_then(Value::as_str) != Some(curve) {
+        return None;
+    }
+    let size = match curve {
+        "P-256" => 32,
+        "P-384" => 48,
+        _ => return None,
+    };
+    let x = b64url_decode(key.get("x")?.as_str()?)?;
+    let y = b64url_decode(key.get("y")?.as_str()?)?;
+    if x.len() != size || y.len() != size {
+        return None;
+    }
+    Some((x, y))
 }
 
 fn verify_rsa(alg: &str, n: &[u8], e: &[u8], message: &[u8], signature_bytes: &[u8]) -> bool {
@@ -674,6 +747,118 @@ fn verify_rsa(alg: &str, n: &[u8], e: &[u8], message: &[u8], signature_bytes: &[
     }
 }
 
+fn verify_ec_point(alg: &str, point: &[u8], message: &[u8], signature_bytes: &[u8]) -> bool {
+    let (algorithm, expected_len): (&dyn signature::VerificationAlgorithm, usize) = match alg {
+        "ES256" => (&signature::ECDSA_P256_SHA256_FIXED, 65),
+        "ES384" => (&signature::ECDSA_P384_SHA384_FIXED, 97),
+        _ => return false,
+    };
+    if point.len() != expected_len || point.first() != Some(&0x04) {
+        return false;
+    }
+    signature::UnparsedPublicKey::new(algorithm, point)
+        .verify(message, signature_bytes)
+        .is_ok()
+}
+
+fn verify_ec(
+    alg: &str,
+    curve: &str,
+    x: &[u8],
+    y: &[u8],
+    message: &[u8],
+    signature_bytes: &[u8],
+) -> bool {
+    let (expected_alg, size) = match curve {
+        "P-256" => ("ES256", 32),
+        "P-384" => ("ES384", 48),
+        _ => return false,
+    };
+    if alg != expected_alg || x.len() != size || y.len() != size {
+        return false;
+    }
+    let mut point = Vec::with_capacity(1 + x.len() + y.len());
+    point.push(0x04);
+    point.extend_from_slice(x);
+    point.extend_from_slice(y);
+    verify_ec_point(alg, &point, message, signature_bytes)
+}
+
+/// Parse an uncompressed EC SubjectPublicKeyInfo DER key into `(curve_bits, point)`.
+fn parse_ec_spki(der: &[u8]) -> Option<(usize, Vec<u8>)> {
+    let mut outer = Der::new(der);
+    let (tag, seq) = outer.read()?;
+    if tag != 0x30 {
+        return None;
+    }
+    let mut top = Der::new(seq);
+    let (alg_tag, alg) = top.read()?;
+    if alg_tag != 0x30 {
+        return None;
+    }
+    let mut algorithm = Der::new(alg);
+    let (oid_tag, oid) = algorithm.read()?;
+    if oid_tag != 0x06 || oid != OID_EC_PUBLIC_KEY {
+        return None;
+    }
+    let (curve_tag, curve) = algorithm.read()?;
+    if curve_tag != 0x06 {
+        return None;
+    }
+    let bits = if curve == OID_PRIME256V1 {
+        256
+    } else if curve == OID_SECP384R1 {
+        384
+    } else {
+        return None;
+    };
+    let (bit_tag, bit) = top.read()?;
+    if bit_tag != 0x03 || bit.is_empty() || bit[0] != 0 {
+        return None;
+    }
+    let point = &bit[1..];
+    if point.len() != 1 + 2 * (bits / 8) || point[0] != 0x04 {
+        return None;
+    }
+    Some((bits, point.to_vec()))
+}
+
+fn verify_jwk(alg: &str, key: &Value, message: &[u8], signature_bytes: &[u8]) -> bool {
+    match alg {
+        "RS256" | "RS384" | "RS512" => jwk_rsa_components(key)
+            .is_some_and(|(n, e)| verify_rsa(alg, &n, &e, message, signature_bytes)),
+        "ES256" => jwk_ec_components(key, "P-256")
+            .is_some_and(|(x, y)| verify_ec(alg, "P-256", &x, &y, message, signature_bytes)),
+        "ES384" => jwk_ec_components(key, "P-384")
+            .is_some_and(|(x, y)| verify_ec(alg, "P-384", &x, &y, message, signature_bytes)),
+        _ => false,
+    }
+}
+
+fn verify_jwk_set(
+    alg: &str,
+    keys: &[Value],
+    kid: Option<&str>,
+    message: &[u8],
+    signature_bytes: &[u8],
+) -> (bool, bool) {
+    let mut verified = false;
+    let mut matched_kid = false;
+    for key in keys {
+        if let Some(kid) = kid
+            && key.get("kid").and_then(Value::as_str) != Some(kid)
+        {
+            continue;
+        }
+        matched_kid = true;
+        if verify_jwk(alg, key, message, signature_bytes) {
+            verified = true;
+            break;
+        }
+    }
+    (verified, matched_kid)
+}
+
 async fn verify_fire_token(
     token: &str,
     expected_audience: &str,
@@ -693,31 +878,23 @@ async fn verify_fire_token(
     let signature_bytes = b64url_decode(parts[2])?;
     let header: Value = serde_json::from_slice(&header_bytes).ok()?;
     let alg = header.get("alg").and_then(Value::as_str)?;
-    if !matches!(alg, "RS256" | "RS384" | "RS512") {
-        // Asymmetric-only verifier; ES algorithms are not implemented in this bounded port.
+    if !matches!(alg, "RS256" | "RS384" | "RS512" | "ES256" | "ES384") {
         return None;
     }
     let signed = format!("{}.{}", parts[0], parts[1]);
     let message = signed.as_bytes();
     let verified = if key_material.starts_with("http://") || key_material.starts_with("https://") {
-        let jwks = fetch_jwks(key_material).await?;
-        let keys = jwks.get("keys")?.as_array()?;
         let kid = header.get("kid").and_then(Value::as_str);
-        let mut verified = false;
-        let mut matched_kid = false;
-        for key in keys {
-            if let Some(kid) = kid
-                && key.get("kid").and_then(Value::as_str) != Some(kid)
-            {
-                continue;
-            }
-            matched_kid = true;
-            if let Some((n, e)) = jwk_rsa_components(key)
-                && verify_rsa(alg, &n, &e, message, &signature_bytes)
-            {
-                verified = true;
-                break;
-            }
+        let (jwks, from_cache) = fetch_jwks_cached(key_material, false).await?;
+        let keys = jwks.get("keys")?.as_array()?;
+        let (mut verified, mut matched_kid) =
+            verify_jwk_set(alg, keys, kid, message, &signature_bytes);
+        // A rotation can publish a new kid while the cached set is fresh: refresh once.
+        if !verified && !matched_kid && from_cache {
+            let (fresh, _) = fetch_jwks_cached(key_material, true).await?;
+            let fresh_keys = fresh.get("keys")?.as_array()?;
+            (verified, matched_kid) =
+                verify_jwk_set(alg, fresh_keys, kid, message, &signature_bytes);
         }
         if kid.is_some() && !matched_kid {
             false
@@ -726,8 +903,18 @@ async fn verify_fire_token(
         }
     } else {
         let der = pem_to_der(key_material)?;
-        let (n, e) = parse_rsa_der_n_e(&der)?;
-        verify_rsa(alg, &n, &e, message, &signature_bytes)
+        match alg {
+            "RS256" | "RS384" | "RS512" => {
+                let (n, e) = parse_rsa_der_n_e(&der)?;
+                verify_rsa(alg, &n, &e, message, &signature_bytes)
+            }
+            "ES256" | "ES384" => {
+                let (bits, point) = parse_ec_spki(&der)?;
+                let expected = if alg == "ES256" { 256 } else { 384 };
+                bits == expected && verify_ec_point(alg, &point, message, &signature_bytes)
+            }
+            _ => false,
+        }
     };
     if !verified {
         return None;
@@ -794,6 +981,9 @@ pub(super) async fn fire(
             Json(json!({"error": "invalid fire token"})),
         )
             .into_response();
+    }
+    if let Some(response) = super::drain_refusal(&state.profile_root) {
+        return response;
     }
     let body_value = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
     let job_id = body_value
@@ -898,5 +1088,196 @@ pub(super) async fn fire(
             )
                 .into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use ring::rand::SystemRandom;
+    use ring::signature::{
+        ECDSA_P256_SHA256_FIXED_SIGNING, ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair, KeyPair,
+    };
+    use serde_json::json;
+
+    use super::*;
+
+    fn b64url_encode(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let a = chunk[0] as u32;
+            let b = chunk.get(1).copied().unwrap_or(0) as u32;
+            let c = chunk.get(2).copied().unwrap_or(0) as u32;
+            let triple = (a << 16) | (b << 8) | c;
+            out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(triple & 0x3f) as usize] as char);
+            }
+        }
+        out
+    }
+
+    fn generate(alg: &'static ring::signature::EcdsaSigningAlgorithm) -> EcdsaKeyPair {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
+        EcdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref(), &rng).unwrap()
+    }
+
+    fn mint_jwt(key: &EcdsaKeyPair, alg: &str, kid: &str) -> String {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let header = json!({"alg": alg, "typ": "JWT", "kid": kid});
+        let payload = json!({
+            "aud": "agent:test",
+            "iss": "https://portal.example.test",
+            "purpose": "cron_fire",
+            "iat": now,
+            "nbf": now - 5,
+            "exp": now + 3000,
+        });
+        let signing_input = format!(
+            "{}.{}",
+            b64url_encode(header.to_string().as_bytes()),
+            b64url_encode(payload.to_string().as_bytes())
+        );
+        let rng = SystemRandom::new();
+        let signature = key.sign(&rng, signing_input.as_bytes()).unwrap();
+        format!("{signing_input}.{}", b64url_encode(signature.as_ref()))
+    }
+
+    fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if content.len() < 0x80 {
+            out.push(content.len() as u8);
+        } else {
+            out.push(0x81);
+            out.push(content.len() as u8);
+        }
+        out.extend_from_slice(content);
+        out
+    }
+
+    fn ec_pem(key: &EcdsaKeyPair, curve_oid: &[u8]) -> String {
+        let point = key.public_key().as_ref().to_vec();
+        let mut alg = Vec::new();
+        alg.extend(der_tlv(0x06, OID_EC_PUBLIC_KEY));
+        alg.extend(der_tlv(0x06, curve_oid));
+        let mut bit = vec![0u8];
+        bit.extend_from_slice(&point);
+        let mut spki_body = der_tlv(0x30, &alg);
+        spki_body.extend(der_tlv(0x03, &bit));
+        let der = der_tlv(0x30, &spki_body);
+        let body = b64url_encode(&der);
+        format!("-----BEGIN PUBLIC KEY-----\n{body}\n-----END PUBLIC KEY-----")
+    }
+
+    #[test]
+    fn ec_signatures_accept_p256_p384_and_reject_curve_or_alg_mismatch() {
+        let p256 = generate(&ECDSA_P256_SHA256_FIXED_SIGNING);
+        let p384 = generate(&ECDSA_P384_SHA384_FIXED_SIGNING);
+        let rng = SystemRandom::new();
+        let message = b"header.payload";
+
+        let sig256 = p256.sign(&rng, message).unwrap();
+        let public = p256.public_key().as_ref();
+        let (x, y) = (&public[1..33], &public[33..]);
+        assert!(verify_ec("ES256", "P-256", x, y, message, sig256.as_ref()));
+        assert!(!verify_ec("ES384", "P-384", x, y, message, sig256.as_ref()));
+        assert!(!verify_ec(
+            "ES256",
+            "P-256",
+            x,
+            y,
+            b"other.payload",
+            sig256.as_ref()
+        ));
+
+        let sig384 = p384.sign(&rng, message).unwrap();
+        let public = p384.public_key().as_ref();
+        let (x, y) = (&public[1..49], &public[49..]);
+        assert!(verify_ec("ES384", "P-384", x, y, message, sig384.as_ref()));
+        assert!(!verify_ec("ES256", "P-256", x, y, message, sig384.as_ref()));
+    }
+
+    #[test]
+    fn parse_ec_spki_reads_uncompressed_public_points() {
+        let p256 = generate(&ECDSA_P256_SHA256_FIXED_SIGNING);
+        let pem = ec_pem(&p256, OID_PRIME256V1);
+        let der = pem_to_der(&pem).unwrap();
+        let (bits, point) = parse_ec_spki(&der).unwrap();
+        assert_eq!(bits, 256);
+        assert_eq!(point, p256.public_key().as_ref());
+
+        let p384 = generate(&ECDSA_P384_SHA384_FIXED_SIGNING);
+        let pem = ec_pem(&p384, OID_SECP384R1);
+        let der = pem_to_der(&pem).unwrap();
+        let (bits, point) = parse_ec_spki(&der).unwrap();
+        assert_eq!(bits, 384);
+        assert_eq!(point, p384.public_key().as_ref());
+    }
+
+    #[tokio::test]
+    async fn inline_ec_pem_verifies_es256_and_es384_fire_tokens() {
+        let p256 = generate(&ECDSA_P256_SHA256_FIXED_SIGNING);
+        let pem256 = ec_pem(&p256, OID_PRIME256V1);
+        let token = mint_jwt(&p256, "ES256", "k256");
+        let claims = verify_fire_token(
+            &token,
+            "agent:test",
+            Some(&pem256),
+            Some("https://portal.example.test"),
+        )
+        .await
+        .expect("ES256 token accepted");
+        assert_eq!(claims["purpose"], "cron_fire");
+        assert_eq!(claims["aud"], "agent:test");
+
+        let p384 = generate(&ECDSA_P384_SHA384_FIXED_SIGNING);
+        let pem384 = ec_pem(&p384, OID_SECP384R1);
+        let token = mint_jwt(&p384, "ES384", "k384");
+        assert!(
+            verify_fire_token(
+                &token,
+                "agent:test",
+                Some(&pem384),
+                Some("https://portal.example.test"),
+            )
+            .await
+            .is_some(),
+            "ES384 token accepted"
+        );
+        // Curve/alg mismatch and unsupported symmetric/none algs fail closed.
+        let token = mint_jwt(&p256, "ES256", "k256");
+        assert!(
+            verify_fire_token(
+                &token,
+                "agent:test",
+                Some(&pem384),
+                Some("https://portal.example.test"),
+            )
+            .await
+            .is_none()
+        );
+        let header = b64url_encode(br#"{"alg":"HS256","typ":"JWT"}"#);
+        let payload = b64url_encode(br#"{"purpose":"cron_fire"}"#);
+        assert!(
+            verify_fire_token(
+                &format!("{header}.{payload}.AAAA"),
+                "agent:test",
+                Some(&pem256),
+                None,
+            )
+            .await
+            .is_none()
+        );
     }
 }

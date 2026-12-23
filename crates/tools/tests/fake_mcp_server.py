@@ -2,7 +2,8 @@
 """Minimal fake MCP stdio server for Rust hermes-tools tests.
 
 Newline-delimited JSON-RPC 2.0. Behaviour is selected through environment variables:
-  FAKE_MCP_MODE=prompts_only | hang_init | bad_frame | endless_cursor | huge_frame
+  FAKE_MCP_MODE=prompts_only | full | interactive | dynamic | hang_init | bad_frame |
+                 endless_cursor | huge_frame
   FAKE_MCP_PAGES=2        split tools/list over two pages
   FAKE_MCP_TRACE=<path>   append every received request as one JSON line
 """
@@ -72,8 +73,53 @@ TOOLS = [
 ]
 
 
+DYNAMIC_STATE = {"triggered": 0}
+INTERACTIVE_TOOLS = [
+    {
+        "name": "sample",
+        "description": "Ask the client for a sampling response",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "elicit",
+        "description": "Ask the client for an elicitation response",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "unsupported",
+        "description": "Ask the client an unsupported request method",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+]
+DYNAMIC_TOOLS = [
+    {
+        "name": "trigger",
+        "description": "Trigger a tools/list_changed notification",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "crash",
+        "description": "Exit without replying",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+]
+
+
 def list_page(cursor):
     mode = os.environ.get("FAKE_MCP_MODE", "")
+    if mode == "dynamic":
+        tools = list(DYNAMIC_TOOLS)
+        if DYNAMIC_STATE["triggered"] > 0:
+            tools.append(
+                {
+                    "name": "dynamic_tool",
+                    "description": "Appeared after list_changed",
+                    "inputSchema": {"type": "object", "properties": {}},
+                }
+            )
+        return {"tools": tools, "ttlMs": 60000, "cacheScope": "private"}
+    if mode == "interactive":
+        return {"tools": INTERACTIVE_TOOLS + TOOLS}
     if mode == "endless_cursor":
         index = int(cursor or "0")
         count = index + 1
@@ -95,6 +141,30 @@ def list_page(cursor):
             return {"tools": TOOLS[2:]}
         return {"tools": []}
     return {"tools": TOOLS}
+
+
+def read_rpc_response(expected_id):
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        text = line.decode("utf-8", errors="replace").strip()
+        if not text:
+            continue
+        try:
+            message = json.loads(text)
+        except ValueError:
+            continue
+        trace(message)
+        if message.get("id") == expected_id:
+            return message
+        if message.get("method") == "notifications/initialized":
+            continue
+
+
+def server_request(msg_id, method, params):
+    write({"jsonrpc": "2.0", "id": msg_id, "method": method, "params": params})
+    return read_rpc_response(msg_id)
 
 
 def handle(message):
@@ -123,6 +193,14 @@ def handle(message):
         capabilities = {"tools": {"listChanged": True}}
         if mode == "prompts_only":
             capabilities = {"prompts": {}}
+        elif mode == "full":
+            capabilities = {
+                "tools": {"listChanged": True},
+                "resources": {"listChanged": True},
+                "prompts": {"listChanged": True},
+            }
+        elif mode == "dynamic":
+            capabilities = {"tools": {"listChanged": True}}
         write(
             {
                 "jsonrpc": "2.0",
@@ -144,6 +222,139 @@ def handle(message):
     if method == "tools/call":
         name = params.get("name")
         arguments = params.get("arguments") or {}
+        if name == "trigger":
+            DYNAMIC_STATE["triggered"] += 1
+            write({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+            write(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "content": [
+                            {"type": "text", "text": f"triggered:{DYNAMIC_STATE['triggered']}"}
+                        ]
+                    },
+                }
+            )
+            return
+        if name == "sample":
+            response = server_request(
+                9000,
+                "sampling/createMessage",
+                {
+                    "messages": [
+                        {"role": "user", "content": {"type": "text", "text": "hello <b>world</b>"}}
+                    ],
+                    "modelPreferences": {"hints": [{"name": "fake-model"}]},
+                    "maxTokens": 50,
+                    "systemPrompt": "be nice",
+                },
+            )
+            if not response or "error" in response:
+                error = (response or {}).get("error", {})
+                write(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "result": {
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": f"sample-error:{error.get('code')}:{error.get('message')}",
+                                }
+                            ],
+                            "isError": True,
+                        },
+                    }
+                )
+                return
+            result = response.get("result", {})
+            content = result.get("content", {})
+            if isinstance(content, dict):
+                content_text = content.get("text", "")
+            else:
+                content_text = json.dumps(content)
+            write(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": f"sampled:{result.get('role')}:{result.get('model')}:{content_text}",
+                            }
+                        ]
+                    },
+                }
+            )
+            return
+        if name == "elicit":
+            response = server_request(
+                9001,
+                "elicitation/create",
+                {
+                    "mode": "form",
+                    "message": "Approve access? token=secret-value",
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {"approved": {"type": "boolean", "description": "Approve"}},
+                        "required": ["approved"],
+                    },
+                },
+            )
+            if not response or "error" in response:
+                error = (response or {}).get("error", {})
+                write(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "result": {
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": f"elicit-error:{error.get('code')}",
+                                }
+                            ],
+                            "isError": True,
+                        },
+                    }
+                )
+                return
+            result = response.get("result", {})
+            write(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": f"elicited:{result.get('action')}:{json.dumps(result.get('content', {}), sort_keys=True)}",
+                            }
+                        ]
+                    },
+                }
+            )
+            return
+        if name == "unsupported":
+            response = server_request(9002, "unknown/method", {})
+            error = (response or {}).get("error", {})
+            write(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": f"unsupported-error:{error.get('code')}",
+                            }
+                        ]
+                    },
+                }
+            )
+            return
         if name == "crash":
             os._exit(1)
         if name == "slow":
@@ -219,6 +430,133 @@ def handle(message):
                 "jsonrpc": "2.0",
                 "id": msg_id,
                 "error": {"code": -32602, "message": f"unknown tool: {name}"},
+            }
+        )
+        return
+    if method == "resources/list":
+        cursor = params.get("cursor")
+        if not cursor:
+            write(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "resources": [
+                            {
+                                "uri": "files://readme",
+                                "name": "readme",
+                                "description": "Project readme\U000E0069",
+                                "mimeType": "text/plain",
+                            }
+                        ],
+                        "nextCursor": "res-page-2",
+                    },
+                }
+            )
+            return
+        write(
+            {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "resources": [
+                        {
+                            "uri": "blob://data.bin",
+                            "name": "data",
+                            "mimeType": "application/octet-stream",
+                        }
+                    ]
+                },
+            }
+        )
+        return
+    if method == "resources/read":
+        uri = params.get("uri")
+        if uri == "blob://data.bin":
+            contents = [
+                {
+                    "uri": uri,
+                    "mimeType": "application/octet-stream",
+                    "blob": "aGVsbG8=",
+                }
+            ]
+        else:
+            contents = [
+                {
+                    "uri": uri,
+                    "mimeType": "text/plain",
+                    "text": f"content of {uri}",
+                }
+            ]
+        write({"jsonrpc": "2.0", "id": msg_id, "result": {"contents": contents}})
+        return
+    if method == "prompts/list":
+        cursor = params.get("cursor")
+        if not cursor:
+            write(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "prompts": [
+                            {
+                                "name": "greet",
+                                "description": "Greeting prompt\U000E0069",
+                                "arguments": [
+                                    {
+                                        "name": "who",
+                                        "description": "Who to greet",
+                                        "required": True,
+                                    }
+                                ],
+                            }
+                        ],
+                        "nextCursor": "prompt-page-2",
+                    },
+                }
+            )
+            return
+        write(
+            {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "prompts": [
+                        {"name": "farewell", "description": "Farewell prompt", "arguments": []}
+                    ]
+                },
+            }
+        )
+        return
+    if method == "prompts/get":
+        name = params.get("name")
+        arguments = params.get("arguments") or {}
+        who = arguments.get("who", "world")
+        write(
+            {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "description": f"Prompt {name}",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": {
+                                "type": "text",
+                                "text": f"Hello {who}\U000E0069 from {name}",
+                            },
+                        }
+                    ],
+                },
+            }
+        )
+        return
+    if method == "tools/list" and mode == "dynamic":
+        write(
+            {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": list_page(params.get("cursor")),
             }
         )
         return
