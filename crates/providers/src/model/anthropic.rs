@@ -13,7 +13,9 @@ use serde_json::{Value, json};
 
 use super::reasoning_replay::{self, ThinkingReplay};
 use super::truncation::{Attempt, Recovery, Step};
-use super::{UsageMode, apply_extra_body, model_endpoint, read_response, report_normalized_usage};
+use super::{
+    UsageMode, apply_extra_body, azure, model_endpoint, read_response, report_normalized_usage,
+};
 use crate::key_cmd::CommandTokenSource;
 use crate::tls::TlsConfig;
 
@@ -43,6 +45,7 @@ pub struct Messages {
     pub(super) pool: Option<Box<crate::pool::Binding>>,
     pub(super) api_note: Option<String>,
     pub(super) request_trace: Option<crate::request_trace::RequestTrace>,
+    pub(super) native: hermes_config::model::NativeConfig,
 }
 
 impl Messages {
@@ -145,6 +148,7 @@ impl Messages {
             auxiliary: None,
             pool: None,
             request_trace: None,
+            native: hermes_config::model::NativeConfig::default(),
         })
     }
 
@@ -210,6 +214,16 @@ impl Messages {
         betas: &[&str],
     ) -> Result<reqwest::RequestBuilder, AdapterError> {
         let key = self.request_key()?;
+        if azure::is_azure_foundry(self.provider.as_deref(), &self.base_url) {
+            let key = key.ok_or_else(|| {
+                io::Error::other("Azure Foundry requires an API key or Entra bearer token")
+            })?;
+            let mut request = request;
+            if !betas.is_empty() {
+                request = request.header("anthropic-beta", betas.join(","));
+            }
+            return Ok(request.header("authorization", bearer(&key)));
+        }
         let oauth = key
             .as_ref()
             .and_then(|key| key.to_str().ok())
@@ -257,6 +271,30 @@ impl Messages {
     fn rebuild_client(&mut self) -> Result<()> {
         self.client = super::build_client(&self.endpoint, &self.headers, &self.tls)?;
         Ok(())
+    }
+
+    fn request_endpoint(&self) -> Result<Url, AdapterError> {
+        if azure::is_azure_foundry(self.provider.as_deref(), &self.base_url) {
+            return azure::endpoint(
+                &self.base_url,
+                "messages",
+                crate::api_mode::ApiMode::AnthropicMessages,
+                &self.native,
+                Some(azure::DEFAULT_AZURE_ANTHROPIC_VERSION),
+            )
+            .map_err(|error| io::Error::other(error.to_string()).into());
+        }
+        Ok(self.endpoint.clone())
+    }
+
+    fn request_model(&self, model: &str) -> String {
+        azure::wire_model(
+            self.provider.as_deref(),
+            &self.base_url,
+            model,
+            &self.native,
+            &self.model,
+        )
     }
 
     /// Route summary calls to `auxiliary.compression.model`; a model equal to the main one is
@@ -417,7 +455,7 @@ impl Messages {
     ) -> Result<(String, Option<hermes_contracts::TokenUsage>), AdapterError> {
         let mut body = self.summary_body(wire)?;
         let model = self.summary_model_name(route);
-        body["model"] = json!(model);
+        body["model"] = json!(self.request_model(model));
         body["max_tokens"] = json!(output_limit(model));
         super::record_request_trace(
             &self.request_trace,
@@ -427,9 +465,10 @@ impl Messages {
             &self.base_url,
             &body,
         );
+        let endpoint = self.request_endpoint()?;
         let request = self
             .client
-            .post(self.endpoint.clone())
+            .post(endpoint)
             .header("anthropic-version", "2023-06-01")
             .json(&body);
         let request = self.authorize(request, &[])?;
@@ -496,6 +535,9 @@ impl Messages {
     ) -> Result<Attempt, AdapterError> {
         let tools_enabled = !self.tools.is_empty();
         let mut body = self.request_body(history)?;
+        if azure::is_azure_foundry(self.provider.as_deref(), &self.base_url) {
+            body["model"] = json!(self.request_model(&self.model));
+        }
         let thinking = self.thinking_request();
         if let Some(cap) = max_tokens {
             body["max_tokens"] = json!(thinking.max_tokens(cap));
@@ -508,9 +550,10 @@ impl Messages {
             &self.base_url,
             &body,
         );
+        let endpoint = self.request_endpoint()?;
         let mut request = self
             .client
-            .post(self.endpoint.clone())
+            .post(endpoint)
             .header("anthropic-version", "2023-06-01")
             .json(&body);
         let betas: &[&str] = if thinking.is_on() {

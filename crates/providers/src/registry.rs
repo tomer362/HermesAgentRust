@@ -121,6 +121,13 @@ pub fn credential_envs(profile: &ProviderProfile) -> &'static [&'static str] {
         "zai" => &["ZAI_API_KEY", "Z_AI_API_KEY"],
         "stepfun" => &["STEPFUN_API_KEY"],
         "nebius-token-factory" => &["NEBIUS_TOKEN_FACTORY_API_KEY"],
+        "gemini" => &["GEMINI_API_KEY"],
+        "vertex" => &[
+            "GOOGLE_OAUTH_ACCESS_TOKEN",
+            "GOOGLE_API_KEY",
+            "GEMINI_API_KEY",
+        ],
+        "bedrock" => &["AWS_BEARER_TOKEN_BEDROCK"],
         _ => &[],
     }
 }
@@ -135,6 +142,8 @@ pub fn declared_api_mode(profile: &ProviderProfile) -> Option<ApiMode> {
     match profile.name {
         "meta-ai" | "router" | "xai" | "openai-api" => Some(ApiMode::CodexResponses),
         "anthropic" | "commandcode-anthropic" => Some(ApiMode::AnthropicMessages),
+        "bedrock" => Some(ApiMode::BedrockConverse),
+        "gemini" | "vertex" => Some(ApiMode::GeminiNative),
         _ => None,
     }
 }
@@ -257,7 +266,7 @@ mod tests {
         let mut aliases = HashSet::new();
         for profile in crate::profiles::ALL {
             assert!(
-                !profile.base_url.trim().is_empty(),
+                !profile.base_url.trim().is_empty() || profile.name == "azure-foundry",
                 "{} has no base URL",
                 profile.name
             );
@@ -341,6 +350,38 @@ mod upstream_tests {
                 Some(ApiMode::CodexResponses)
             );
         }
+    }
+
+    #[test]
+    fn native_profiles_route_aliases_and_declare_wire_modes() {
+        for (alias, canonical, mode) in [
+            ("aws", "bedrock", ApiMode::BedrockConverse),
+            ("aws-bedrock", "bedrock", ApiMode::BedrockConverse),
+            ("google", "gemini", ApiMode::GeminiNative),
+            ("google-vertex", "vertex", ApiMode::GeminiNative),
+            ("vertexai", "vertex", ApiMode::GeminiNative),
+            ("azure", "azure-foundry", ApiMode::ChatCompletions),
+        ] {
+            let profile = route_profile(alias).expect("native profile alias");
+            assert_eq!(profile.name, canonical, "{alias}");
+            if canonical != "azure-foundry" {
+                assert_eq!(
+                    declared_api_mode(profile),
+                    Some(mode),
+                    "{alias} declared mode"
+                );
+            } else {
+                assert_eq!(declared_api_mode(profile), None);
+                assert!(profile.base_url.is_empty());
+            }
+        }
+        assert!(credential_envs(profile("gemini").unwrap()).contains(&"GEMINI_API_KEY"));
+        assert_eq!(profile("vertex").unwrap().key_env, "VERTEX_ACCESS_TOKEN");
+        assert!(credential_envs(profile("vertex").unwrap()).contains(&"GOOGLE_OAUTH_ACCESS_TOKEN"));
+        assert_eq!(
+            profile("bedrock").unwrap().key_env,
+            "AWS_BEARER_TOKEN_BEDROCK"
+        );
     }
 
     #[test]

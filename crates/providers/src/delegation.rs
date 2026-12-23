@@ -237,6 +237,7 @@ pub fn resolve_child_model(
         };
         crate::custom::build(build)
             .map_err(|error| format!("Cannot build delegated child model: {error}"))?
+            .with_native_options(&config.native)
     };
     Ok((
         chat,

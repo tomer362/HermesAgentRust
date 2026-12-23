@@ -256,7 +256,13 @@ pub(crate) fn build_model(
     ));
     let mode = match &custom {
         Some(route) => route.mode,
-        None => ApiMode::resolve(None, config.api_mode.as_deref(), base_url)?,
+        None => ApiMode::resolve_for(
+            config.provider.as_deref(),
+            None,
+            config.api_mode.as_deref(),
+            base_url,
+            config.model.as_deref(),
+        )?,
     };
     let definitions = tools.definitions()?;
     let soul = profiles::read_soul(root)?;
@@ -288,6 +294,7 @@ pub(crate) fn build_model(
         route_ttl_ceilings: &config.route_ttl_ceilings,
         reasoning,
     })?
+    .with_native_options(&config.native)
     .with_default_headers(&config.default_headers)?;
     let built = match &custom {
         Some(route) => crate::providers::finish(built, route)?,
