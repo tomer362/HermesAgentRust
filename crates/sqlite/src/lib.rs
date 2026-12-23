@@ -4681,6 +4681,63 @@ impl SqliteSession {
         .await?
     }
 
+    /// The last prompt-cache clock event stored on this session (`sessions.prompt_cache_clock`).
+    pub async fn prompt_cache_clock(&self) -> Result<Option<String>, AdapterError> {
+        let path = self.db_path.clone();
+        let id = self.id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let connection = connect(&path)?;
+            let stored: Option<Option<String>> = connection
+                .query_row(
+                    "SELECT prompt_cache_clock FROM session_metadata WHERE session_id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(stored.flatten())
+        })
+        .await?
+    }
+
+    /// Replace the session's stored prompt-cache clock event (`None` clears it).
+    pub async fn set_prompt_cache_clock(&self, raw: Option<&str>) -> Result<(), AdapterError> {
+        let path = self.db_path.clone();
+        let id = self.id.to_string();
+        let raw = raw.map(str::to_owned);
+        let lock = Arc::clone(&self.lock);
+        tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            let connection = connect(&path)?;
+            connection.execute(
+                "INSERT INTO session_metadata(session_id) VALUES (?1) \
+                 ON CONFLICT(session_id) DO NOTHING",
+                [id.as_str()],
+            )?;
+            connection.execute(
+                "UPDATE session_metadata SET prompt_cache_clock = ?2 WHERE session_id = ?1",
+                params![id, raw],
+            )?;
+            Ok(())
+        })
+        .await?
+    }
+
+    /// Durable context generation: compactions committed for this session bound the saved clock.
+    pub async fn prompt_cache_generation(&self) -> Result<u64, AdapterError> {
+        let path = self.db_path.clone();
+        let id = self.id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let connection = connect(&path)?;
+            let count: i64 = connection.query_row(
+                "SELECT COUNT(*) FROM compactions WHERE session_id = ?1",
+                [id],
+                |row| row.get(0),
+            )?;
+            Ok(count.max(0) as u64)
+        })
+        .await?
+    }
+
     /// The accumulated usage counters of this session; zero when nothing was recorded.
     pub async fn usage_totals(&self) -> Result<SessionUsageTotals, AdapterError> {
         let path = self.db_path.clone();

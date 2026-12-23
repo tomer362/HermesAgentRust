@@ -1,12 +1,13 @@
 //! Prompt-cache lifecycle (`agent/prompt_cache_lifecycle/` and `agent/prompt_cache_routes.py`).
 //!
 //! Ports the adaptive `auto` tier, learned per-route cache behavior, the prompt-cache clock,
-//! keep-alive economics/replay rules, cache-edge compaction/offload decisions, and the per-chat
-//! warmer controller.
+//! keep-alive economics/replay rules, cache-edge compaction/offload decisions, the per-chat
+//! warmer controller, and the injectable host seam for clock/route recording and the warmer timer.
 
 pub mod clock;
 pub mod economics;
 pub mod edge;
+pub mod host;
 pub mod replay;
 pub mod routes;
 pub mod tier;
@@ -23,6 +24,10 @@ pub use economics::{
 pub use edge::{
     CHECK_INTERVAL_SECONDS, COMPACT_CONTEXT_FRACTION, EdgeDecision, SessionGate, Spent, TRIGGER,
     grew_enough, human_paced, offload_reason, session_gate, window_gate,
+};
+pub use host::{
+    ClockStore, ManualScheduler, MemoryClockStore, PromptCacheHost, PromptCacheTrackingSession,
+    ScheduledTimer, ThreadScheduler, WarmReplay, WarmerScheduler, host_warm_config, pricing_rates,
 };
 pub use replay::{
     WARMABLE_API_MODES, bounded_chat_replay, has_cache_markers, is_replayable, replay_cap_honoured,

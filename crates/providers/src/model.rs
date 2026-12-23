@@ -238,6 +238,19 @@ impl ChatModel {
         self
     }
 
+    /// Replace (or clear) the request trace after construction, for hosts that open the session
+    /// after building the client (e.g. to restore a stored prompt-cache clock).
+    pub fn set_request_trace(&mut self, trace: Option<crate::request_trace::RequestTrace>) {
+        match self {
+            Self::Fixture(_) => {}
+            Self::Completions(model) => model.request_trace = trace,
+            Self::Messages(model) => model.request_trace = trace,
+            Self::Responses(model) => model.request_trace = trace,
+            Self::Bedrock(model) => model.request_trace = trace,
+            Self::Gemini(model) => model.request_trace = trace,
+        }
+    }
+
     /// Apply native provider settings (region, deployment, api_version, auth_mode, credentials,
     /// guardrail, ...) parsed from the profile config.
     #[must_use]
