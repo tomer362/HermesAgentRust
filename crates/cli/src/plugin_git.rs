@@ -76,7 +76,7 @@ pub(crate) fn run_git_os(
         command.current_dir(git_compatible_path(cwd));
     }
     command
-        .args(args.iter().map(|arg| git_compatible_arg(arg)))
+        .args(args.iter().map(git_compatible_arg))
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
         .env("GIT_MERGE_AUTOEDIT", "no")
