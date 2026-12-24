@@ -729,3 +729,234 @@ async fn registry_entry_settings_and_delivery_target_wire_teams() {
     let group = crate::delivery::DeliveryTarget::parse("signal:group:abc:def", None, known);
     assert_eq!(group.chat_id.as_deref(), Some("group:abc:def"));
 }
+
+#[tokio::test]
+async fn adaptive_card_approval_and_clarify_invokes_authorize_and_resolve() {
+    let (fake, base) = teams_server().await;
+    let registry = Arc::new(crate::approval::ApprovalRegistry::new());
+    let source = SessionSource::new(PlatformId::new("teams"), "19:conv@thread.tacv2");
+    let request_id = registry.register_pending(crate::approval::NewApproval {
+        session_key: "sess-1",
+        tool_name: "terminal",
+        description: "run command",
+        allow_once: true,
+        allow_session: true,
+        allow_permanent: true,
+        smart_denied: false,
+        authority: crate::approval::ApprovalAuthority::requester(&source),
+        source: Some(&source),
+    });
+    let platform = Arc::new(
+        TeamsPlatform::new(config(&base))
+            .unwrap()
+            .with_verifier(Arc::new(TestVerifier))
+            .with_env(Arc::new(|name: &str| {
+                (name == "TEAMS_ALLOWED_USERS").then(|| "aad-1".to_owned())
+            })),
+    );
+    platform.attach_approval_registry(registry.clone());
+    let clarify_registry = Arc::new(crate::clarify::ClarifyRegistry::new());
+    clarify_registry.register(
+        "clarify-1",
+        "sess-1",
+        "Which environment?",
+        Some(vec!["staging".into(), "prod".into()]),
+        false,
+        None,
+    );
+    platform.attach_clarify_registry(clarify_registry.clone());
+    assert!(platform.renders_approval_buttons());
+    assert!(platform.renders_clarify_buttons());
+    assert!(platform.connect().await.unwrap());
+
+    let card = crate::approval::ApprovalCard {
+        request_id: request_id.clone(),
+        session_key: "sess-1".to_owned(),
+        command: "echo hi".to_owned(),
+        description: Some("test reason".to_owned()),
+        allow_once: true,
+        allow_session: true,
+        allow_permanent: false,
+        smart_denied: false,
+        timeout: Duration::from_secs(300),
+    };
+    let sent = Platform::send_approval(&*platform, "19:conv@thread.tacv2", &card, None).await;
+    assert!(sent.success, "{sent:?}");
+    let activity = fake
+        .calls_matching("POST", "/activities")
+        .pop()
+        .unwrap()
+        .body;
+    let card_json = &activity["attachments"][0]["content"];
+    assert_eq!(card_json["type"], json!("AdaptiveCard"));
+    let actions = card_json["actions"].as_array().unwrap();
+    assert!(
+        actions
+            .iter()
+            .any(|action| action["data"]["hermes_action"] == json!("approve_once"))
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|action| action["data"]["hermes_action"] == json!("approve_always"))
+    );
+    let action_data = actions
+        .iter()
+        .find(|action| action["data"]["hermes_action"] == json!("approve_once"))
+        .unwrap()["data"]
+        .clone();
+    assert_eq!(action_data["request_id"], json!(request_id));
+
+    let clarify_sent = Platform::send_clarify(
+        &*platform,
+        "19:conv@thread.tacv2",
+        "Which environment?",
+        &["staging".to_owned(), "prod".to_owned()],
+        false,
+        "clarify-1",
+        "sess-1",
+        None,
+    )
+    .await;
+    assert!(clarify_sent.success);
+
+    let (sender, mut receiver) = mpsc::channel(8);
+    let shutdown = CancellationToken::new();
+    let task = {
+        let platform = platform.clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move { platform.listen(sender, shutdown).await })
+    };
+    let addr = platform.bound_addr().unwrap();
+    let url = format!("http://{addr}{WEBHOOK_PATH}");
+    let http = reqwest::Client::new();
+
+    // Unauthorized clicker is denied and the approval stays pending.
+    let invoke = |from: &str, data: Value| {
+        json!({
+            "type": "invoke",
+            "name": "adaptiveCard/action",
+            "from": {"id": from, "aadObjectId": from, "name": "Clicker"},
+            "recipient": {"id": "28:appid"},
+            "conversation": {"id": "19:conv@thread.tacv2", "conversationType": "personal", "tenantId": "tenant-1"},
+            "value": {"action": {"verb": "hermes_card", "data": data}},
+        })
+    };
+    let denied: Value = http
+        .post(&url)
+        .header("Authorization", "Bearer GOOD")
+        .json(&invoke("aad-evil", action_data.clone()))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        denied["value"].as_str().unwrap().contains("not authorized"),
+        "{denied}"
+    );
+    assert!(registry.get_pending(&request_id).is_some());
+
+    let approved: Value = http
+        .post(&url)
+        .header("Authorization", "Bearer GOOD")
+        .json(&invoke("aad-1", action_data))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let card_response = &approved["value"];
+    assert_eq!(card_response["type"], json!("AdaptiveCard"));
+    let body = card_response["body"].as_array().unwrap();
+    assert!(body.iter().any(|block| {
+        block["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("Approved once"))
+    }));
+    assert!(card_response.get("actions").is_none());
+    assert!(registry.get_pending(&request_id).is_none());
+
+    let answered: Value = http
+        .post(&url)
+        .header("Authorization", "Bearer GOOD")
+        .json(&invoke(
+            "aad-1",
+            json!({"hermes_action": "clarify_choice", "clarify_id": "clarify-1", "choice_index": 1}),
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(answered["value"]["type"], json!("AdaptiveCard"));
+    assert!(clarify_registry.get_pending("clarify-1").is_none());
+    let repeated: Value = http
+        .post(&url)
+        .header("Authorization", "Bearer GOOD")
+        .json(&invoke(
+            "aad-1",
+            json!({"hermes_action": "clarify_choice", "clarify_id": "clarify-1", "choice_index": 0}),
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(repeated["value"].as_str().unwrap().contains("expired"));
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    let _ = receiver.try_recv();
+}
+
+#[tokio::test]
+async fn adaptive_card_actions_default_deny_without_allowlist() {
+    let (fake, base) = teams_server().await;
+    let platform = Arc::new(
+        TeamsPlatform::new(config(&base))
+            .unwrap()
+            .with_verifier(Arc::new(TestVerifier))
+            .with_env(Arc::new(|_| None)),
+    );
+    assert!(platform.connect().await.unwrap());
+    let (sender, _receiver) = mpsc::channel(4);
+    let shutdown = CancellationToken::new();
+    let task = {
+        let platform = platform.clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move { platform.listen(sender, shutdown).await })
+    };
+    let addr = platform.bound_addr().unwrap();
+    let response: Value = reqwest::Client::new()
+        .post(format!("http://{addr}{WEBHOOK_PATH}"))
+        .header("Authorization", "Bearer GOOD")
+        .json(&json!({
+            "type": "invoke",
+            "name": "adaptiveCard/action",
+            "from": {"id": "u1", "aadObjectId": "aad-1"},
+            "recipient": {"id": "28:appid"},
+            "conversation": {"id": "conv", "conversationType": "personal"},
+            "value": {"action": {"data": {"hermes_action": "approve_once", "session_key": "s", "request_id": "r"}}},
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        response["value"]
+            .as_str()
+            .unwrap_or("")
+            .contains("TEAMS_ALLOWED_USERS"),
+        "{response}"
+    );
+    let _ = fake;
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+}

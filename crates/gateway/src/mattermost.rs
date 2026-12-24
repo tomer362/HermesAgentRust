@@ -392,7 +392,7 @@ impl MattermostPlatform {
         if config.url.trim().is_empty() || config.token.trim().is_empty() {
             bail!("Mattermost requires a server URL and bot token");
         }
-        let client = reqwest::Client::builder()
+        let client = crate::proxy::client_builder("MATTERMOST_PROXY", None)
             .connect_timeout(Duration::from_secs(10))
             .build()
             .context("build the Mattermost HTTP client")?;
@@ -436,6 +436,14 @@ impl MattermostPlatform {
 
     #[must_use]
     pub fn with_extra(mut self, extra: BTreeMap<String, Value>) -> Self {
+        if let Some(configured) = extra.get("proxy_url").and_then(Value::as_str)
+            && !configured.trim().is_empty()
+            && let Ok(client) = crate::proxy::client_builder("MATTERMOST_PROXY", Some(configured))
+                .connect_timeout(Duration::from_secs(10))
+                .build()
+        {
+            self.client = client;
+        }
         self.platform_config.extra = extra.clone();
         self
     }
@@ -921,6 +929,203 @@ impl MattermostPlatform {
             self.post_preserving_thread(chat_id, payload, None).await,
             "Failed to post with file",
         )
+    }
+
+    async fn resolve_batch_image(
+        &self,
+        location: &str,
+        alt_text: &str,
+    ) -> Result<(Vec<u8>, String, String), SendResult> {
+        let location = location.trim();
+        if location.is_empty() {
+            return Err(SendResult::failed(
+                "media location is empty",
+                SendErrorKind::BadFormat,
+            ));
+        }
+        if location.starts_with("http://") || location.starts_with("https://") {
+            let policy = FetchPolicy {
+                allow_private: self.allow_private_urls,
+                max_bytes: self.config.max_media_bytes,
+                ..FetchPolicy::default()
+            };
+            let fetched = media::fetch_media(&self.client, location, None, &policy)
+                .await
+                .map_err(|error| {
+                    let kind = if error.contains("Blocked") {
+                        SendErrorKind::Forbidden
+                    } else {
+                        SendErrorKind::BadFormat
+                    };
+                    SendResult::failed(error, kind)
+                })?;
+            let mime = fetched
+                .content_type
+                .clone()
+                .filter(|mime| !mime.is_empty())
+                .unwrap_or_else(|| mime_for_filename(location).to_owned());
+            let filename = location
+                .split('?')
+                .next()
+                .and_then(|url| url.rsplit('/').next())
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("image_{}.png", alt_text.len()));
+            Ok((fetched.bytes, filename, mime))
+        } else {
+            let path_text = location.strip_prefix("file://").unwrap_or(location);
+            let path = Path::new(path_text);
+            if !path.is_file() {
+                return Err(SendResult::failed(
+                    format!("File not found: {path_text}"),
+                    SendErrorKind::NotFound,
+                ));
+            }
+            if let Some(policy) = &self.media_policy {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_secs_f64())
+                    .unwrap_or(0.0);
+                if policy.validate(path_text, now).is_none() {
+                    return Err(SendResult::failed(
+                        format!("media delivery blocked by policy: {path_text}"),
+                        SendErrorKind::Forbidden,
+                    ));
+                }
+            }
+            let metadata = std::fs::metadata(path).map_err(|error| {
+                SendResult::failed(
+                    format!("Cannot read file {path_text}: {error}"),
+                    SendErrorKind::Unknown,
+                )
+            })?;
+            if metadata.len() > self.config.max_media_bytes {
+                return Err(SendResult::failed(
+                    format!(
+                        "media too large ({} > {} bytes)",
+                        metadata.len(),
+                        self.config.max_media_bytes
+                    ),
+                    SendErrorKind::TooLong,
+                ));
+            }
+            let bytes = std::fs::read(path).map_err(|error| {
+                SendResult::failed(
+                    format!("Cannot read file {path_text}: {error}"),
+                    SendErrorKind::Unknown,
+                )
+            })?;
+            let filename = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| "image.png".to_owned());
+            let mime = mime_for_filename(&filename).to_owned();
+            Ok((bytes, filename, mime))
+        }
+    }
+
+    /// Send a batch of images as one post per Mattermost 5-`file_ids` chunk; each image is
+    /// uploaded once and captions join with newlines. Refused remote links fall back to a text
+    /// reply; a failed post falls back to per-image `send_media`.
+    pub async fn send_multiple_images(
+        &self,
+        chat_id: &str,
+        images: &[(String, String)],
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        if images.is_empty() {
+            return SendResult::failed("no images to send", SendErrorKind::BadFormat);
+        }
+        let mut delivered = false;
+        for chunk in images.chunks(5) {
+            let mut file_ids: Vec<String> = Vec::new();
+            let mut uploaded: Vec<(String, String)> = Vec::new();
+            let mut captions: Vec<String> = Vec::new();
+            for (location, alt_text) in chunk {
+                let alt = alt_text.trim();
+                match self.resolve_batch_image(location, alt).await {
+                    Ok((bytes, filename, mime)) => {
+                        if !alt.is_empty() {
+                            captions.push(alt.to_owned());
+                        }
+                        match self.upload_file(chat_id, bytes, &filename, &mime).await {
+                            Ok(file_id) => {
+                                file_ids.push(file_id);
+                                uploaded.push((location.clone(), alt.to_owned()));
+                            }
+                            Err(error) => {
+                                if location.starts_with("http://")
+                                    || location.starts_with("https://")
+                                {
+                                    let fallback = if alt.is_empty() {
+                                        location.clone()
+                                    } else {
+                                        format!("{alt}\n{location}")
+                                    };
+                                    let sent = self.send(chat_id, &fallback, None, metadata).await;
+                                    delivered |= sent.success;
+                                } else {
+                                    eprintln!(
+                                        "[mattermost] batch image upload failed for {location}: {}",
+                                        self.redact(&error.to_string())
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        if location.starts_with("http://") || location.starts_with("https://") {
+                            let fallback = if alt.is_empty() {
+                                location.clone()
+                            } else {
+                                format!("{alt}\n{location}")
+                            };
+                            let sent = self.send(chat_id, &fallback, None, metadata).await;
+                            delivered |= sent.success;
+                        } else {
+                            eprintln!(
+                                "[mattermost] skipping batch image {location}: {}",
+                                error.error.unwrap_or_else(|| "invalid media".to_owned())
+                            );
+                        }
+                    }
+                }
+            }
+            if file_ids.is_empty() {
+                continue;
+            }
+            let caption = captions.join("\n");
+            let payload = self
+                .build_post_payload(chat_id, &caption, None, metadata, Some(&file_ids))
+                .await;
+            match self
+                .post_preserving_thread(chat_id, payload, metadata)
+                .await
+            {
+                Ok(value) if value.get("id").and_then(Value::as_str).is_some() => {
+                    delivered = true;
+                }
+                Ok(_) | Err(_) => {
+                    for (location, alt) in uploaded {
+                        let attachment = MediaAttachment {
+                            kind: MessageType::Photo,
+                            location,
+                            mime_type: None,
+                            file_name: None,
+                        };
+                        let caption = (!alt.is_empty()).then_some(alt.as_str());
+                        let result = self.media_with(chat_id, &attachment, caption).await;
+                        delivered |= result.success;
+                    }
+                }
+            }
+        }
+        if delivered {
+            SendResult::ok(None)
+        } else {
+            SendResult::failed("all images failed to send", SendErrorKind::Unknown)
+        }
     }
 
     fn apply_channel_gating(&self, channel_id: &str, message: &str) -> Option<String> {

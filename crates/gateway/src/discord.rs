@@ -46,8 +46,13 @@ use crate::platform::{
 };
 use crate::registry::{PlatformEntry, PlatformSource};
 
+mod commands;
 mod interactions;
 
+pub use commands::{
+    CommandMutation, CommandSyncPlan, CommandSyncSummary, canonical_command_payload,
+    patchable_command_payload, plan_command_sync,
+};
 pub use interactions::{
     approval_card, channel_keys_from_interaction, clarify_card, component_chat_context,
     component_check_auth, interaction_channel_id, interaction_role_ids, interaction_user_id,
@@ -74,8 +79,31 @@ const PLACEHOLDER_NO_TEXT: &str = "(The user sent a message with no text content
 /// Upstream's Discord authorization env names (`plugins/platforms/discord/gateway_env.py`).
 pub fn authz_names() -> AuthzNames {
     AuthzNames {
+        allow_bots_env: Some("DISCORD_ALLOW_BOTS".to_owned()),
         allowlist_suppresses_pairing: true,
         ..AuthzNames::for_platform("discord")
+    }
+}
+
+/// Per-profile bot-sender policy (`DISCORD_ALLOW_BOTS`: `none` | `mentions` | `all`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AllowBots {
+    #[default]
+    None,
+    Mentions,
+    All,
+}
+
+impl AllowBots {
+    pub fn parse(value: Option<&Value>) -> Self {
+        match value
+            .and_then(Value::as_str)
+            .map(|raw| raw.trim().to_ascii_lowercase())
+        {
+            Some(mode) if mode == "all" => Self::All,
+            Some(mode) if mode == "mentions" => Self::Mentions,
+            _ => Self::None,
+        }
     }
 }
 
@@ -154,6 +182,8 @@ pub struct DiscordConfig {
     pub reactions: bool,
     pub thread_require_mention: bool,
     pub max_attachment_bytes: u64,
+    pub allow_bots: AllowBots,
+    pub auto_thread: bool,
 }
 
 impl Default for DiscordConfig {
@@ -168,6 +198,8 @@ impl Default for DiscordConfig {
             reactions: true,
             thread_require_mention: false,
             max_attachment_bytes: DEFAULT_MAX_ATTACHMENT_BYTES,
+            allow_bots: AllowBots::None,
+            auto_thread: false,
         }
     }
 }
@@ -303,6 +335,12 @@ impl DiscordConfig {
             _ => None,
         })
         .unwrap_or(defaults.max_attachment_bytes);
+        let allow_bots_value = configured_value(env, "DISCORD_ALLOW_BOTS", extra, "allow_bots");
+        let allow_bots = AllowBots::parse(allow_bots_value.as_ref());
+        let auto_thread = bool_value(
+            configured_value(env, "DISCORD_AUTO_THREAD", extra, "auto_thread").as_ref(),
+            defaults.auto_thread,
+        );
         Self {
             require_mention,
             free_response_channels,
@@ -313,6 +351,8 @@ impl DiscordConfig {
             reactions,
             thread_require_mention,
             max_attachment_bytes,
+            allow_bots,
+            auto_thread,
         }
     }
 }
@@ -870,7 +910,7 @@ impl DiscordPlatform {
             .unwrap_or(DEFAULT_API_BASE)
             .trim_end_matches('/')
             .to_owned();
-        let client = reqwest::Client::builder()
+        let client = crate::proxy::client_builder("DISCORD_PROXY", None)
             .connect_timeout(Duration::from_secs(10))
             .build()
             .context("build the Discord HTTP client")?;
@@ -954,6 +994,19 @@ impl DiscordPlatform {
         let url = url.trim();
         if !url.is_empty() {
             self.gateway_url = Some(url.to_owned());
+        }
+        self
+    }
+
+    /// Rebuild the HTTP client with an explicit YAML `platforms.discord.proxy_url`.
+    #[must_use]
+    pub fn with_proxy_url(mut self, configured: Option<&str>) -> Self {
+        if let Some(configured) = configured.map(str::trim).filter(|value| !value.is_empty())
+            && let Ok(client) = crate::proxy::client_builder("DISCORD_PROXY", Some(configured))
+                .connect_timeout(Duration::from_secs(10))
+                .build()
+        {
+            self.client = client;
         }
         self
     }
@@ -1200,6 +1253,153 @@ impl DiscordPlatform {
         }
     }
 
+    /// Derive a readable placeholder thread name from message content (discord mention syntax
+    /// stripped, whitespace collapsed, capped at Discord's 100-char thread name limit).
+    pub fn derive_thread_name(content: &str) -> String {
+        static MENTIONS: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"<@[!&]?\d+>|<#\d+>").expect("discord mention regex"));
+        static SPACES: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"\s+").expect("whitespace regex"));
+        let cleaned = MENTIONS.replace_all(content, "");
+        let collapsed = SPACES.replace_all(cleaned.trim(), " ").trim().to_owned();
+        if collapsed.is_empty() {
+            return "New thread".to_owned();
+        }
+        if collapsed.chars().count() <= 80 {
+            return collapsed;
+        }
+        let mut shortened: String = collapsed.chars().take(77).collect();
+        shortened.push_str("...");
+        shortened
+    }
+
+    async fn create_thread_from_message_inner(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        name: &str,
+    ) -> Result<Value, ApiError> {
+        let path = format!("channels/{channel_id}/messages/{message_id}/threads");
+        let body = json!({"name": name, "auto_archive_duration": 1440});
+        self.request(
+            reqwest::Method::POST,
+            &path,
+            Some(&body),
+            Duration::from_secs(30),
+        )
+        .await
+    }
+
+    /// Create a thread anchored on `message_id` and return the new thread id.
+    pub async fn create_thread_from_message(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        name: &str,
+    ) -> SendResult {
+        match self
+            .create_thread_from_message_inner(channel_id, message_id, name)
+            .await
+        {
+            Ok(payload) => match id_text(payload.get("id")) {
+                Some(id) => SendResult::ok(Some(id)),
+                None => {
+                    SendResult::failed("Discord thread response missing id", SendErrorKind::Unknown)
+                }
+            },
+            Err(error) => {
+                let mut failed = SendResult::failed(error.to_string(), error.kind());
+                failed.retry_after_secs = error.retry_after;
+                failed
+            }
+        }
+    }
+
+    /// Rename a thread (semantic title rename).
+    pub async fn rename_thread(&self, thread_id: &str, name: &str) -> SendResult {
+        let name = name.trim();
+        if name.is_empty() {
+            return SendResult::failed("thread name is empty", SendErrorKind::BadFormat);
+        }
+        let name: String = name.chars().take(100).collect();
+        match self
+            .request(
+                reqwest::Method::PATCH,
+                &format!("channels/{thread_id}"),
+                Some(&json!({"name": name})),
+                Duration::from_secs(15),
+            )
+            .await
+        {
+            Ok(_) => SendResult::ok(Some(thread_id.to_owned())),
+            Err(error) => {
+                let mut failed = SendResult::failed(error.to_string(), error.kind());
+                failed.retry_after_secs = error.retry_after;
+                failed
+            }
+        }
+    }
+
+    async fn maybe_auto_thread(&self, message: &Value, event: &mut MessageEvent) {
+        if !self.config.auto_thread
+            || event.source.chat_type != ChatType::Group
+            || event.reply_to_message_id.is_some()
+            || event.source.parent_chat_id.is_some()
+        {
+            return;
+        }
+        let bot_id = self.bot().map(|bot| bot.id).unwrap_or_default();
+        if !self_mentioned(message, &bot_id) {
+            return;
+        }
+        let (Some(channel_id), Some(message_id)) = (
+            id_text(message.get("channel_id")),
+            id_text(message.get("id")),
+        ) else {
+            return;
+        };
+        let content = message
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let name = Self::derive_thread_name(content);
+        match self
+            .create_thread_from_message_inner(&channel_id, &message_id, &name)
+            .await
+        {
+            Ok(payload) => {
+                if let Some(thread_id) = id_text(payload.get("id")) {
+                    event.source.parent_chat_id = Some(channel_id);
+                    event.source.chat_id = thread_id.clone();
+                    event.source.thread_id = Some(thread_id.clone());
+                    event.source.chat_type = ChatType::Thread;
+                    event.source.chat_name = Some(match event.source.chat_name.take() {
+                        Some(parent) if !parent.is_empty() => format!("{parent} / {name}"),
+                        _ => name,
+                    });
+                    self.bot_threads
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(thread_id);
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "[discord] auto-thread creation failed for message {message_id}: {}",
+                    redact(&error.to_string(), self.token())
+                );
+            }
+        }
+    }
+
+    /// Sync the global slash-command registry, mutating only changed/obsolete commands.
+    pub async fn sync_slash_commands(
+        &self,
+        desired: &[Value],
+    ) -> Result<CommandSyncSummary, String> {
+        commands::sync_global_commands(self, desired).await
+    }
+
     /// Admission and normalization for one live MESSAGE_CREATE dispatch.
     pub fn event_from_payload(&self, message: &Value) -> Option<MessageEvent> {
         let bot_id = self.bot().map(|bot| bot.id).unwrap_or_default();
@@ -1210,7 +1410,15 @@ impl DiscordPlatform {
             return None;
         }
         if is_automated(message) {
-            return None;
+            match self.config.allow_bots {
+                AllowBots::None => return None,
+                AllowBots::Mentions => {
+                    if !self_mentioned(message, &bot_id) {
+                        return None;
+                    }
+                }
+                AllowBots::All => {}
+            }
         }
         let message_id = id_text(message.get("id"))?;
         {
@@ -2922,6 +3130,7 @@ impl DiscordPlatform {
                                         }
                                         "MESSAGE_CREATE" => {
                                             if let Some(mut event) = self.event_from_payload(data) {
+                                                self.maybe_auto_thread(data, &mut event).await;
                                                 self.cache_event_media(&mut event).await;
                                                 if inbound.send(event).await.is_err() {
                                                     return ConnectionOutcome::Shutdown;
@@ -3501,7 +3710,10 @@ pub fn entry() -> PlatformEntry {
             let discord_config = DiscordConfig::from_extra(&config.extra, &env);
             match DiscordPlatform::new(&token, base_url.as_deref()) {
                 Ok(platform) => {
-                    let mut platform = platform.with_config(discord_config);
+                    let proxy_url = config.extra.get("proxy_url").and_then(Value::as_str);
+                    let mut platform = platform
+                        .with_proxy_url(proxy_url)
+                        .with_config(discord_config);
                     if let Some(url) = gateway_url {
                         platform = platform.with_gateway_url(&url);
                     }

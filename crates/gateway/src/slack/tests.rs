@@ -362,6 +362,8 @@ async fn api(
         | "reactions.remove"
         | "chat.delete"
         | "assistant.threads.setStatus"
+        | "assistant.threads.setTitle"
+        | "assistant.threads.setSuggestedPrompts"
         | "chat.postEphemeral" => json!({"ok": true}),
         "files.getUploadURLExternal" => {
             let base = fake.api_base.lock().unwrap().clone();
@@ -1722,4 +1724,91 @@ async fn shared_approval_blocks_authorize_resolve_and_retire_card() {
             .unwrap()
             .contains(crate::approval::APPROVAL_CANCELLED_NOTICE)
     );
+}
+
+#[tokio::test]
+async fn assistant_lifecycle_sets_suggested_prompts_and_titles_thread() {
+    let (fake, base) = server().await;
+    let extra = BTreeMap::from([(
+        "suggested_prompts".to_owned(),
+        json!({
+            "title": "Try these",
+            "prompts": [
+                {"title": "Summarize", "message": "Summarize this thread"},
+                {"title": "", "message": "skip invalid"},
+                {"title": "Plan", "message": "Plan the launch"}
+            ]
+        }),
+    )]);
+    let adapter = Arc::new(platform(&base).with_extra(extra));
+    assert!(adapter.connect().await.unwrap());
+    let (sender, mut receiver) = mpsc::channel(8);
+    let shutdown = CancellationToken::new();
+    let listener = {
+        let adapter = adapter.clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move { adapter.listen(sender, shutdown).await })
+    };
+    wait_for_socket(&fake, 1).await;
+
+    fake.push_event(json!({
+        "type": "assistant_thread_started",
+        "assistant_thread": {
+            "channel_id": "D1",
+            "thread_ts": "1710.000001",
+            "user_id": "U1",
+            "context": {"channel_id": "C9"}
+        }
+    }));
+    for _ in 0..200 {
+        if !fake
+            .bodies("assistant.threads.setSuggestedPrompts")
+            .is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let suggested = fake
+        .bodies("assistant.threads.setSuggestedPrompts")
+        .pop()
+        .unwrap();
+    assert_eq!(suggested["channel_id"], json!("D1"));
+    assert_eq!(suggested["thread_ts"], json!("1710.000001"));
+    assert_eq!(suggested["title"], json!("Try these"));
+    assert_eq!(suggested["prompts"].as_array().unwrap().len(), 2);
+    assert_eq!(suggested["prompts"][0]["title"], json!("Summarize"));
+
+    fake.push_event(json!({
+        "type": "message", "channel": "D1", "channel_type": "im",
+        "user": "U1", "text": "Plan the launch   for Friday", "ts": "1710.000002",
+        "thread_ts": "1710.000001", "team": "T1", "client_msg_id": "m-assistant"
+    }));
+    let event = recv_within(&mut receiver, Duration::from_secs(2))
+        .await
+        .expect("assistant message");
+    assert_eq!(event.text, "Plan the launch   for Friday");
+    for _ in 0..200 {
+        if !fake.bodies("assistant.threads.setTitle").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let title = fake.bodies("assistant.threads.setTitle").pop().unwrap();
+    assert_eq!(title["channel_id"], json!("D1"));
+    assert_eq!(title["thread_ts"], json!("1710.000001"));
+    assert_eq!(title["title"], json!("Plan the launch for Friday"));
+
+    // Slash commands never title the thread.
+    fake.push_event(json!({
+        "type": "message", "channel": "D1", "channel_type": "im",
+        "user": "U1", "text": "/new", "ts": "1710.000003",
+        "thread_ts": "1710.000001", "team": "T1", "client_msg_id": "m-cmd"
+    }));
+    let _ = recv_within(&mut receiver, Duration::from_secs(2)).await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(fake.bodies("assistant.threads.setTitle").len(), 1);
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), listener).await;
 }

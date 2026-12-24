@@ -130,9 +130,10 @@ Discord/Slack/Telegram/WhatsApp Cloud/Matrix adapters and API routes are preserv
 
 - Webhook ingress: route `script` filter/transform execution is not ported — a route configuring
   a script currently vetoes with `ignored reason=script` (fail-closed) instead of running it;
-  `cron_job` triggers answer 501; `skills` prompt injection, `github_comment` delivery,
-  `mirror_to_session`, cross-platform home-channel lookup (a `deliver_extra.chat_id` is
-  required), and multiplex `/p/<profile>/` serving with profile registries are not implemented.
+  `cron_job` triggers answer 501; `github_comment` delivery, `mirror_to_session`, and multiplex
+  `/p/<profile>/` serving with profile registries are not implemented. Route `skills` prompt
+  injection and profile `home_channel` fallback for delivery are now supported (see
+  `PLATFORM_MESSAGING_PARITY_NOTES.md`, adapter depth section).
   Idempotency/rate limits/coalescer state are in-memory (no durable admission ledger, run
   receipts, finalization recovery, or cross-restart replay protection). Dynamic subscription
   reloading reads the file per request instead of stat caching; MCP event route creation/grant
