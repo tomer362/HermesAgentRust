@@ -587,7 +587,7 @@ fn read_members(archive: &Path) -> Result<Vec<Member>> {
             "profile archive is truncated at {name}"
         );
         let payload = &data[data_start..data_end];
-        offset = data_start + ((size_usize + 511) / 512) * 512;
+        offset = data_start + size_usize.div_ceil(512) * 512;
         match typeflag {
             b'x' => {
                 parse_pax(payload, &mut pending_path, &mut pending_link);
