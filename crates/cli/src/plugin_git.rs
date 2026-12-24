@@ -43,6 +43,28 @@ pub(crate) fn git_executable() -> OsString {
         .unwrap_or_else(|| OsString::from("git"))
 }
 
+fn git_compatible_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(stripped) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn git_compatible_arg(arg: &OsString) -> OsString {
+    #[cfg(windows)]
+    {
+        let text = arg.to_string_lossy();
+        if let Some(stripped) = text.strip_prefix(r"\\?\") {
+            return OsString::from(stripped);
+        }
+    }
+    arg.clone()
+}
+
 pub(crate) fn run_git_os(
     cwd: Option<&Path>,
     args: &[OsString],
@@ -51,10 +73,10 @@ pub(crate) fn run_git_os(
     let executable = git_executable();
     let mut command = Command::new(&executable);
     if let Some(cwd) = cwd {
-        command.current_dir(cwd);
+        command.current_dir(git_compatible_path(cwd));
     }
     command
-        .args(args)
+        .args(args.iter().map(|arg| git_compatible_arg(arg)))
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
         .env("GIT_MERGE_AUTOEDIT", "no")
