@@ -389,6 +389,14 @@ pub fn rename(profiles: &Profiles, old_name: &str, new_name: &str) {
         report_stop(stop_gateway(&old_dir));
     }
     let new_dir = guard(profiles.rename(&old_canon, new_name));
+    let checkpoint_report =
+        hermes_tools::checkpoints::migrate_profile_checkpoint_projects(&old_dir, &new_dir);
+    if checkpoint_report.errors > 0 {
+        eprintln!(
+            "\u{26a0} Profile was renamed, but checkpoint identity migration failed for {} project(s); /rollback history may stay under the old profile path.",
+            checkpoint_report.errors
+        );
+    }
     let new_canon = new_dir
         .file_name()
         .and_then(|name| name.to_str())

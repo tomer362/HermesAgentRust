@@ -218,7 +218,7 @@ fn open_read_only(root: &Path) -> Result<Option<Connection>, AdapterError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     }
-    check_local_file(&db_path)?;
+    check_local_file(&db_path, true)?;
     for suffix in ["-journal", "-wal", "-shm"] {
         match fs::symlink_metadata(sqlite_sidecar(&db_path, suffix)) {
             Ok(_) => {
