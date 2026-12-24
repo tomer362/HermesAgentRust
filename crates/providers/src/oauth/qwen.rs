@@ -378,6 +378,78 @@ pub async fn auth_status() -> (bool, Option<QwenCredentials>, Option<String>) {
     }
 }
 
+/// Reconstruct a pool credential from the Qwen CLI token file plus any persisted
+/// `providers.qwen-oauth` routing state. Returns `None` when no token file or stored token exists.
+pub fn credential_from_state(state: Option<&Value>) -> Option<Credential> {
+    let path = auth_path();
+    let tokens = read_tokens(&path).ok();
+    let file_token = tokens
+        .as_ref()
+        .and_then(|tokens| tokens.get("access_token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned);
+    let state_token = state
+        .and_then(|state| {
+            state
+                .get("tokens")
+                .and_then(|tokens| tokens.get("access_token"))
+                .or_else(|| state.get("access_token"))
+        })
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned);
+    let access = file_token.or(state_token)?;
+    let refresh = tokens
+        .as_ref()
+        .and_then(|tokens| tokens.get("refresh_token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            state.and_then(|state| {
+                state
+                    .get("refresh_token")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+        });
+    let stored_base = state
+        .and_then(|state| {
+            state
+                .get("base_url")
+                .or_else(|| state.get("inference_base_url"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(|url| url.trim_end_matches('/').to_owned());
+    let credentials = QwenCredentials {
+        provider: "qwen-oauth".to_owned(),
+        base_url: stored_base.unwrap_or_else(base_url),
+        access_token: access,
+        refresh_token: refresh,
+        expires_at_ms: tokens.as_ref().and_then(expiry_ms),
+        resource_url: tokens
+            .as_ref()
+            .and_then(|tokens| tokens.get("resource_url"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        source: "qwen-cli".to_owned(),
+    };
+    let label = state
+        .and_then(|state| state.get("label"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .unwrap_or("qwen-oauth")
+        .to_owned();
+    Some(pool_credential(&credentials, label))
+}
+
 /// Build the pool entry `auth add qwen-oauth` mints.
 pub fn pool_credential(credentials: &QwenCredentials, label: String) -> Credential {
     let mut credential = Credential::api_key(

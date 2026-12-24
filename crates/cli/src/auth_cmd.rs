@@ -12,7 +12,9 @@ use anyhow::{Result, bail};
 use clap::{Subcommand, ValueEnum};
 use hermes_config::model::ModelConfig;
 use hermes_providers::oauth::store::ActiveMode;
-use hermes_providers::oauth::{self, anthropic, codex, minimax, openrouter, qwen, store, xai};
+use hermes_providers::oauth::{
+    self, anthropic, codex, minimax, nous, openrouter, qwen, store, xai,
+};
 use hermes_providers::pool::{
     self, AUTH_TYPE_OAUTH, Credential, Pool, STATUS_DEAD, STATUS_EXHAUSTED, Strategy,
 };
@@ -49,6 +51,9 @@ pub enum AuthAction {
         /// Prefer the browser PKCE login for OpenAI Codex (falls back to device code).
         #[arg(long)]
         browser: bool,
+        /// Import an existing unexpired Codex CLI login (`$CODEX_HOME/auth.json` / `~/.codex/auth.json`).
+        #[arg(long)]
+        from_cli: bool,
         /// MiniMax OAuth region (`global` or `cn`).
         #[arg(long)]
         region: Option<String>,
@@ -443,6 +448,32 @@ fn config_provider(root: &Path) -> Option<String> {
         .filter(|provider| !provider.is_empty())
 }
 
+/// `_ask`: stripped stdin line, `None` on EOF.
+fn ask_line(prompt: &str, out: &mut dyn Write) -> Option<String> {
+    let _ = write!(out, "{prompt}");
+    let _ = out.flush();
+    let mut line = String::new();
+    match io::stdin().lock().read_line(&mut line) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(line.trim().to_owned()),
+    }
+}
+
+/// `_prompt_yes_no` with a default: EOF counts as the default.
+fn prompt_yes_no(prompt: &str, default_yes: bool, out: &mut dyn Write) -> bool {
+    match ask_line(prompt, out) {
+        None => default_yes,
+        Some(answer) => {
+            let answer = answer.to_ascii_lowercase();
+            if default_yes {
+                matches!(answer.as_str(), "" | "y" | "yes")
+            } else {
+                matches!(answer.as_str(), "y" | "yes")
+            }
+        }
+    }
+}
+
 /// `_reset_config_provider`: `model.provider` back to auto (a present `base_url` to OpenRouter).
 fn reset_config_provider(root: &Path) -> Result<()> {
     let source = hermes_config::profile_config::read_config(root)?;
@@ -523,7 +554,7 @@ pub fn logout(
     }
     if target == "nous" {
         // A profile logout must not be re-adopted from the cross-profile store on the next boot.
-        clear_shared_nous_state(state_root);
+        nous::clear_shared_state(state_root);
     }
     if reset_config {
         reset_config_provider(root)?;
@@ -554,10 +585,17 @@ const UPGRADE_HINT: &str =
 
 /// The `--timeout` / `--no-browser` knobs: `timeout_seconds or 15`, and no browser on a remote
 /// session (`upgrade_guest`, anon_sign_in_cli.py:81).
-fn login_options(timeout: Option<f64>, no_browser: bool) -> oauth::LoginOptions {
+fn login_options(
+    timeout: Option<f64>,
+    no_browser: bool,
+    client_id: Option<String>,
+    scope: Option<String>,
+) -> oauth::LoginOptions {
     oauth::LoginOptions {
         timeout_seconds: timeout.filter(|t| *t > 0.0).unwrap_or(15.0),
         open_browser: !no_browser && !oauth::is_remote_session() && io::stdout().is_terminal(),
+        client_id,
+        scope,
     }
 }
 
@@ -573,16 +611,6 @@ fn provider_state(root: &Path, provider: &str) -> serde_json::Value {
 /// `is_guest_state`: the free tier's anonymous credential.
 fn is_guest_state(state: &serde_json::Value) -> bool {
     state["auth_method"].as_str() == Some("anonymous")
-}
-
-/// `_clear_shared_nous_state`: the cross-profile store lives in `HERMES_SHARED_AUTH_DIR` or
-/// `<root>/shared/nous_auth.json`.
-fn clear_shared_nous_state(state_root: &Path) {
-    let dir = match std::env::var("HERMES_SHARED_AUTH_DIR") {
-        Ok(dir) if !dir.trim().is_empty() => std::path::PathBuf::from(dir.trim()),
-        _ => state_root.join("shared"),
-    };
-    let _ = std::fs::remove_file(dir.join("nous_auth.json"));
 }
 
 /// `hermes auth status <provider>`: `auth_status_command` over the port's `get_auth_status`
@@ -631,7 +659,13 @@ async fn status(root: &Path, out: &mut dyn Write, provider: &str) -> Result<()> 
         let no_auth = !hermes_providers::registry::requires_credential(profile);
         let from_state = oauth_state_token(&["access_token", "agent_key"], false)
             || oauth_state_token(&["access_token"], true);
-        (from_env || !pool.is_empty() || no_auth || from_state, false)
+        let ambient_claude = provider == "anthropic"
+            && anthropic::read_claude_code_credentials()
+                .is_some_and(|credentials| credentials.is_valid());
+        (
+            from_env || !pool.is_empty() || no_auth || from_state || ambient_claude,
+            false,
+        )
     } else {
         let from_state = oauth_state_token(&["access_token", "agent_key"], false)
             || oauth_state_token(&["access_token"], true);
@@ -774,6 +808,25 @@ async fn status(root: &Path, out: &mut dyn Write, provider: &str) -> Result<()> 
         }
         writeln!(out, "  api_base_url: {}", credentials.base_url)?;
     }
+    if provider == "nous"
+        && state.is_object()
+        && nous::grant_expiring(&state)
+        && let Some(expires_at) = nous::grant_expires_at(&state)
+    {
+        let approved = state
+            .get("grant_obtained_at")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let origin = match approved {
+            Some(approved) => format!("device-code grant, approved {approved}"),
+            None => "reported by Nous Portal".to_owned(),
+        };
+        writeln!(
+            out,
+            "  grant expires: {expires_at} ({origin}) \u{2014} re-login soon with `hermes auth add {provider} --type oauth`"
+        )?;
+    }
     Ok(())
 }
 
@@ -809,7 +862,7 @@ async fn upgrade(
     let inference = hermes_config::credentials::secret("NOUS_INFERENCE_BASE_URL")
         .unwrap_or_else(|| oauth::DEFAULT_NOUS_INFERENCE_URL.to_owned());
     let mut pool = pool;
-    let options = login_options(timeout, no_browser);
+    let options = login_options(timeout, no_browser, None, None);
     match oauth::nous_device_login_with(
         &portal,
         &inference,
@@ -821,6 +874,7 @@ async fn upgrade(
     .await
     {
         Ok(credential) => {
+            nous::save_login_state(root, &credential, ActiveMode::Set)?;
             pool.add(credential)?;
             writeln!(out, "Signed in.")?;
             Ok(0)
@@ -851,9 +905,10 @@ pub async fn run(root: &Path, state_root: &Path, action: AuthAction) -> Result<(
             priority,
             no_browser,
             browser,
+            from_cli,
             region,
-            client_id: _,
-            scope: _,
+            client_id,
+            scope,
             timeout,
             portal_url,
             inference_url,
@@ -894,30 +949,85 @@ pub async fn run(root: &Path, state_root: &Path, action: AuthAction) -> Result<(
                     )?;
                 }
                 AuthType::Oauth if key == "nous" => {
-                    let portal = portal_url
-                        .or_else(|| hermes_config::credentials::secret("HERMES_PORTAL_BASE_URL"))
-                        .or_else(|| hermes_config::credentials::secret("NOUS_PORTAL_BASE_URL"))
-                        .unwrap_or_else(|| oauth::DEFAULT_NOUS_PORTAL_URL.to_owned());
-                    let inference = inference_url
-                        .or_else(|| hermes_config::credentials::secret("NOUS_INFERENCE_BASE_URL"))
-                        .unwrap_or_else(|| oauth::DEFAULT_NOUS_INFERENCE_URL.to_owned());
-                    let credential = oauth::nous_device_login_with(
-                        &portal,
-                        &inference,
-                        label,
-                        pool.entries().len() + 1,
-                        &mut out,
-                        login_options(timeout, no_browser),
-                    )
-                    .await
-                    .map_err(|error| anyhow::anyhow!("Login failed: {error}"))?;
-                    let saved = pool.add(credential)?;
-                    added_id = saved.id.clone();
-                    writeln!(
-                        out,
-                        "Saved {key} OAuth device-code credentials: \"{}\"",
-                        saved.label
-                    )?;
+                    let mut imported = None;
+                    if let Some(shared_state) = nous::read_shared_state(root)
+                        && !nous::is_guest_state(&shared_state)
+                        && !nous::grant_expiring(&shared_state)
+                    {
+                        let path = nous::shared_store_path(root);
+                        writeln!(out)?;
+                        writeln!(
+                            out,
+                            "Found existing Nous OAuth credentials at {}",
+                            path.display()
+                        )?;
+                        if prompt_yes_no("Import these credentials? [Y/n]: ", true, &mut out) {
+                            writeln!(out, "Rehydrating Nous session from shared credentials...")?;
+                            out.flush()?;
+                            match nous::import_shared_credential(root, timeout.unwrap_or(15.0))
+                                .await
+                            {
+                                Ok(mut credential) => {
+                                    if let Some(custom_label) = label
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|label| !label.is_empty())
+                                    {
+                                        credential.label = custom_label.to_owned();
+                                    } else if credential.label.trim().is_empty()
+                                        || credential.label == "nous"
+                                    {
+                                        credential.label = pool::label_from_token(
+                                            &credential.access_token,
+                                            &format!("nous-oauth-{}", pool.entries().len() + 1),
+                                        );
+                                    }
+                                    nous::save_login_state(root, &credential, ActiveMode::Set)?;
+                                    imported = Some(pool.add(credential)?);
+                                }
+                                Err(_) => {
+                                    writeln!(
+                                        out,
+                                        "Could not refresh shared credentials \u{2014} falling back to device-code login."
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(saved) = imported {
+                        added_id = saved.id.clone();
+                        writeln!(out, "Imported {key} OAuth credentials: \"{}\"", saved.label)?;
+                    } else {
+                        let portal = portal_url
+                            .or_else(|| {
+                                hermes_config::credentials::secret("HERMES_PORTAL_BASE_URL")
+                            })
+                            .or_else(|| hermes_config::credentials::secret("NOUS_PORTAL_BASE_URL"))
+                            .unwrap_or_else(|| oauth::DEFAULT_NOUS_PORTAL_URL.to_owned());
+                        let inference = inference_url
+                            .or_else(|| {
+                                hermes_config::credentials::secret("NOUS_INFERENCE_BASE_URL")
+                            })
+                            .unwrap_or_else(|| oauth::DEFAULT_NOUS_INFERENCE_URL.to_owned());
+                        let credential = oauth::nous_device_login_with(
+                            &portal,
+                            &inference,
+                            label,
+                            pool.entries().len() + 1,
+                            &mut out,
+                            login_options(timeout, no_browser, client_id, scope),
+                        )
+                        .await
+                        .map_err(|error| anyhow::anyhow!("Login failed: {error}"))?;
+                        nous::save_login_state(root, &credential, ActiveMode::Set)?;
+                        let saved = pool.add(credential)?;
+                        added_id = saved.id.clone();
+                        writeln!(
+                            out,
+                            "Saved {key} OAuth device-code credentials: \"{}\"",
+                            saved.label
+                        )?;
+                    }
                 }
                 AuthType::Oauth if key == "anthropic" => {
                     let urls = anthropic::default_token_urls();
@@ -948,30 +1058,51 @@ pub async fn run(root: &Path, state_root: &Path, action: AuthAction) -> Result<(
                     )?;
                 }
                 AuthType::Oauth if key == "openai-codex" => {
-                    let configured = codex_login_flow(root);
-                    let want_browser = browser || configured == "browser";
-                    let mut login = None;
-                    if want_browser {
-                        match codex::browser_login(
-                            &mut out,
-                            !no_browser && io::stdout().is_terminal(),
-                            timeout,
-                        )
-                        .await
-                        {
-                            Ok(value) => login = Some(value),
-                            Err(error) if error.code.as_deref() == Some(codex::PORT_BUSY_CODE) => {
-                                writeln!(out, "{error}")?;
-                                writeln!(out)?;
-                            }
-                            Err(error) => return Err(anyhow::anyhow!("Login failed: {error}")),
-                        }
-                    }
-                    let login = match login {
-                        Some(login) => login,
-                        None => codex::device_code_login(&mut out)
+                    let mut imported_from_cli = false;
+                    let login = if from_cli {
+                        let (path, login) = codex::cli_import_login().ok_or_else(|| {
+                            let path = codex::cli_auth_path()
+                                .map(|path| path.display().to_string())
+                                .unwrap_or_else(|| "~/.codex/auth.json".to_owned());
+                            anyhow::anyhow!("No unexpired Codex CLI credentials found at {path}.")
+                        })?;
+                        writeln!(
+                            out,
+                            "Imported Codex CLI credentials from {}",
+                            path.display()
+                        )?;
+                        imported_from_cli = true;
+                        login
+                    } else {
+                        let configured = codex_login_flow(root);
+                        let want_browser = browser || configured == "browser";
+                        let mut browser_login = None;
+                        if want_browser {
+                            match codex::browser_login(
+                                &mut out,
+                                !no_browser && io::stdout().is_terminal(),
+                                timeout,
+                            )
                             .await
-                            .map_err(|error| anyhow::anyhow!("Login failed: {error}"))?,
+                            {
+                                Ok(value) => browser_login = Some(value),
+                                Err(error)
+                                    if error.code.as_deref() == Some(codex::PORT_BUSY_CODE) =>
+                                {
+                                    writeln!(out, "{error}")?;
+                                    writeln!(out)?;
+                                }
+                                Err(error) => {
+                                    return Err(anyhow::anyhow!("Login failed: {error}"));
+                                }
+                            }
+                        }
+                        match browser_login {
+                            Some(login) => login,
+                            None => codex::device_code_login(&mut out)
+                                .await
+                                .map_err(|error| anyhow::anyhow!("Login failed: {error}"))?,
+                        }
                     };
                     let label = label
                         .map(|label| label.trim().to_owned())
@@ -982,6 +1113,20 @@ pub async fn run(root: &Path, state_root: &Path, action: AuthAction) -> Result<(
                                 &format!("openai-codex-oauth-{}", pool.entries().len() + 1),
                             )
                         });
+                    if imported_from_cli {
+                        codex::save_provider_state(
+                            root,
+                            &login,
+                            Some(&label),
+                            if was_empty {
+                                ActiveMode::IfUnset
+                            } else {
+                                ActiveMode::Keep
+                            },
+                        )?;
+                    } else if was_empty {
+                        store::mark_provider_active_if_unset(root, "openai-codex")?;
+                    }
                     let saved = pool.add(codex::pool_credential(&login, label))?;
                     added_id = saved.id.clone();
                     writeln!(
@@ -1265,7 +1410,7 @@ pub async fn run(root: &Path, state_root: &Path, action: AuthAction) -> Result<(
                     matched.label
                 );
             }
-            match oauth::refresh_credential(&matched).await {
+            match oauth::refresh_credential_for_root(Some(root), &matched).await {
                 Ok(refreshed) => {
                     pool.update(&refreshed)?;
                     writeln!(

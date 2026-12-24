@@ -224,6 +224,17 @@ async fn xai_oauth_login_status_refresh_and_logout() {
     let rows = pool_rows(state.path(), "xai-oauth");
     assert_eq!(rows[0]["access_token"], "at-refreshed");
     assert_eq!(rows[0]["refresh_token"], "rt-refreshed");
+    let auth_doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(state.path().join("auth.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        auth_doc["providers"]["xai-oauth"]["tokens"]["access_token"],
+        "at-refreshed"
+    );
+    assert_eq!(
+        auth_doc["providers"]["xai-oauth"]["tokens"]["refresh_token"],
+        "rt-refreshed"
+    );
 
     std::fs::write(
         state.path().join("config.yaml"),
@@ -479,6 +490,17 @@ async fn minimax_oauth_login_refreshes_and_serves_anthropic_chat() {
     let rows = pool_rows(work.path(), "minimax-oauth");
     assert_eq!(rows[0]["access_token"], "at-refreshed");
     assert_eq!(rows[0]["refresh_token"], "rt-refreshed");
+    let auth_doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(work.path().join("auth.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        auth_doc["providers"]["minimax-oauth"]["access_token"],
+        "at-refreshed"
+    );
+    assert_eq!(
+        auth_doc["providers"]["minimax-oauth"]["refresh_token"],
+        "rt-refreshed"
+    );
 }
 
 #[tokio::test]
