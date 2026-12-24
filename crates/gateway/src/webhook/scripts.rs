@@ -217,6 +217,47 @@ fn python_executable(profile_root: &Path) -> String {
     }
 }
 
+fn shell_script_arg(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+        let normalized = text.replace('\\', "/");
+        let bytes = normalized.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let drive = (bytes[0] as char).to_ascii_lowercase();
+            return format!("/{drive}{}", &normalized[2..]);
+        }
+        return normalized;
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_string_lossy().into_owned()
+    }
+}
+
+fn clean_script_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        return text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned();
+    }
+    text.into_owned()
+}
+
+fn script_working_dir(path: &Path) -> PathBuf {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    #[cfg(windows)]
+    {
+        let text = parent.to_string_lossy();
+        return PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text));
+    }
+    #[cfg(not(windows))]
+    {
+        parent.to_path_buf()
+    }
+}
+
 fn script_command(profile_root: &Path, path: &Path) -> Result<Command, String> {
     let extension = path
         .extension()
@@ -225,14 +266,14 @@ fn script_command(profile_root: &Path, path: &Path) -> Result<Command, String> {
         .to_ascii_lowercase();
     let mut command = if matches!(extension.as_str(), "sh" | "bash") {
         let mut command = Command::new(bash_executable());
-        command.arg(path);
+        command.arg(shell_script_arg(path));
         command
     } else {
         let mut command = Command::new(python_executable(profile_root));
-        command.arg(path);
+        command.arg(clean_script_path(path));
         command
     };
-    command.current_dir(path.parent().unwrap_or_else(|| Path::new(".")));
+    command.current_dir(script_working_dir(path));
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
