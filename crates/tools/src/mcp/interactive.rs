@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
 use super::client::McpError;
-use super::content::sanitize_error;
+use super::content::{sanitize_error, validate_media_block};
 use super::schema::{normalize_input_schema, strip_tool_metadata_text, strip_unicode_tags};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -155,6 +155,40 @@ impl SamplingResponse {
         }
         Value::Object(object)
     }
+
+    /// Parse and validate a host/UI-supplied sampling result before it is sent to a server.
+    pub fn from_json(value: &Value) -> Result<Self, McpError> {
+        let object = value.as_object().ok_or_else(|| {
+            McpError::Protocol("sampling response must be a JSON object".to_owned())
+        })?;
+        let role = object
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("assistant")
+            .to_owned();
+        let content = object
+            .get("content")
+            .cloned()
+            .ok_or_else(|| McpError::Protocol("sampling response is missing content".to_owned()))?;
+        let model = object
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let stop_reason = object
+            .get("stopReason")
+            .or_else(|| object.get("stop_reason"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let response = Self {
+            role,
+            content,
+            model,
+            stop_reason,
+        };
+        validate_sampling_response(&response)?;
+        Ok(response)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -252,6 +286,58 @@ impl ElicitationResponse {
         }
         Value::Object(object)
     }
+
+    /// Parse a host/UI-supplied elicitation result (`accept` requires an object `content`;
+    /// `decline`/`cancel` must not carry content).
+    pub fn from_value(value: &Value) -> Result<Self, McpError> {
+        let object = value.as_object().ok_or_else(|| {
+            McpError::Protocol("elicitation response must be a JSON object".to_owned())
+        })?;
+        let action = match object.get("action").and_then(Value::as_str) {
+            Some("accept") => ElicitationAction::Accept,
+            Some("decline") => ElicitationAction::Decline,
+            Some("cancel") => ElicitationAction::Cancel,
+            other => {
+                return Err(McpError::Protocol(format!(
+                    "elicitation action must be accept, decline or cancel (got {other:?})"
+                )));
+            }
+        };
+        let content = match action {
+            ElicitationAction::Accept => {
+                let content = object
+                    .get("content")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| {
+                        McpError::Protocol(
+                            "accept elicitation response requires an object content".to_owned(),
+                        )
+                    })?;
+                Some(content.clone())
+            }
+            _ => {
+                if object
+                    .get("content")
+                    .is_some_and(|value| !value.is_null() && !value.is_object())
+                {
+                    return Err(McpError::Protocol(
+                        "decline/cancel elicitation response must not include content".to_owned(),
+                    ));
+                }
+                if object
+                    .get("content")
+                    .and_then(Value::as_object)
+                    .is_some_and(|content| !content.is_empty())
+                {
+                    return Err(McpError::Protocol(
+                        "decline/cancel elicitation response must not include content".to_owned(),
+                    ));
+                }
+                None
+            }
+        };
+        Ok(Self { action, content })
+    }
 }
 
 /// Translate a binary approval into a safe, schema-valid consent form: a required single boolean
@@ -290,6 +376,222 @@ pub fn safe_consent_content(schema: &Value) -> Option<Value> {
     } else {
         None
     }
+}
+
+/// One client filesystem root advertised to servers (`roots/list`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpRoot {
+    pub uri: String,
+    pub name: Option<String>,
+}
+
+impl McpRoot {
+    /// Validate and construct a root (`file://` URI, no control chars/userinfo/query/fragment).
+    pub fn new(uri: impl Into<String>, name: Option<&str>) -> Result<Self, McpError> {
+        let uri = uri.into();
+        validate_root_uri(&uri)?;
+        let name = name
+            .map(strip_unicode_tags)
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .map(|name| name.chars().take(256).collect());
+        Ok(Self { uri, name })
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut object = Map::new();
+        object.insert("uri".to_owned(), json!(self.uri));
+        if let Some(name) = &self.name {
+            object.insert("name".to_owned(), json!(name));
+        }
+        Value::Object(object)
+    }
+}
+
+/// Validate a root URI: absolute `file://` URI with no credentials, query, fragment or control
+/// characters (other URI schemes are rejected fail-closed).
+pub fn validate_root_uri(uri: &str) -> Result<(), McpError> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return Err(McpError::Protocol(
+            "root URI must be non-empty and at most 2048 chars".to_owned(),
+        ));
+    }
+    if trimmed.contains(['\r', '\n', '\0']) {
+        return Err(McpError::Protocol(
+            "root URI contains control characters".to_owned(),
+        ));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|error| McpError::Protocol(format!("invalid root URI: {error}")))?;
+    if parsed.scheme() != "file" {
+        return Err(McpError::Protocol(format!(
+            "root URI scheme must be file, got '{}'",
+            parsed.scheme()
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(McpError::Protocol(
+            "root URI must not include credentials".to_owned(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(McpError::Protocol(
+            "root URI must not include a query or fragment".to_owned(),
+        ));
+    }
+    if parsed.path().is_empty() {
+        return Err(McpError::Protocol(
+            "root URI must include an absolute path".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Injectable provider for server-initiated `roots/list` requests.
+#[async_trait]
+pub trait RootsProvider: Send + Sync {
+    async fn list_roots(&self) -> Result<Vec<McpRoot>, McpError>;
+}
+
+/// Closure-backed roots provider.
+pub struct FnRootsProvider<F>(pub F)
+where
+    F: Fn() -> Vec<McpRoot> + Send + Sync;
+
+#[async_trait]
+impl<F> RootsProvider for FnRootsProvider<F>
+where
+    F: Fn() -> Vec<McpRoot> + Send + Sync,
+{
+    async fn list_roots(&self) -> Result<Vec<McpRoot>, McpError> {
+        Ok((self.0)())
+    }
+}
+
+/// Parsed `notifications/progress` update delivered to an injected handler and notification
+/// subscribers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProgressUpdate {
+    pub token: Value,
+    pub progress: f64,
+    pub total: Option<f64>,
+    pub message: Option<String>,
+}
+
+impl ProgressUpdate {
+    pub fn from_params(params: &Value) -> Option<Self> {
+        let token = params
+            .get("progressToken")
+            .or_else(|| params.get("progress_token"))?
+            .clone();
+        if !token.is_string() && !token.is_number() {
+            return None;
+        }
+        let progress = params
+            .get("progress")
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())?;
+        let total = params
+            .get("total")
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite());
+        let message = params
+            .get("message")
+            .and_then(Value::as_str)
+            .map(sanitize_error)
+            .filter(|text| !text.is_empty())
+            .map(|text| text.chars().take(1024).collect());
+        Some(Self {
+            token,
+            progress,
+            total,
+            message,
+        })
+    }
+}
+
+/// Synchronous progress callback (kept short; notifications are also broadcast).
+pub trait ProgressHandler: Send + Sync {
+    fn on_progress(&self, update: &ProgressUpdate);
+}
+
+/// Closure-backed progress handler.
+pub struct FnProgressHandler<F>(pub F)
+where
+    F: Fn(&ProgressUpdate) + Send + Sync;
+
+impl<F> ProgressHandler for FnProgressHandler<F>
+where
+    F: Fn(&ProgressUpdate) + Send + Sync,
+{
+    fn on_progress(&self, update: &ProgressUpdate) {
+        (self.0)(update);
+    }
+}
+
+/// Validate elicitation form `content` against the requested schema (required fields present and
+/// top-level JSON types/enums match). Fail-closed on malformed schemas.
+pub fn validate_elicitation_content(
+    schema: &Value,
+    content: &Map<String, Value>,
+) -> Result<(), McpError> {
+    let Some(schema) = schema.as_object() else {
+        return Ok(());
+    };
+    if let Some(required) = schema.get("required").and_then(Value::as_array) {
+        for field in required.iter().filter_map(Value::as_str) {
+            if !content.contains_key(field) {
+                return Err(McpError::Protocol(format!(
+                    "elicitation content is missing required field '{field}'"
+                )));
+            }
+        }
+    }
+    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    for (name, value) in content {
+        let Some(spec) = properties.get(name).and_then(Value::as_object) else {
+            continue;
+        };
+        if let Some(expected) = spec.get("type").and_then(Value::as_str) {
+            let valid = match expected {
+                "string" => value.is_string(),
+                "number" => value.is_number(),
+                "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+                "boolean" => value.is_boolean(),
+                "object" => value.is_object(),
+                "array" => value.is_array(),
+                "null" => value.is_null(),
+                _ => false,
+            };
+            if !valid {
+                return Err(McpError::Protocol(format!(
+                    "elicitation field '{name}' must be of type {expected}"
+                )));
+            }
+        }
+        if let Some(choices) = spec.get("enum").and_then(Value::as_array)
+            && !choices.iter().any(|choice| choice == value)
+        {
+            return Err(McpError::Protocol(format!(
+                "elicitation field '{name}' is not one of the allowed values"
+            )));
+        }
+        if let Some(choices) = spec.get("oneOf").and_then(Value::as_array) {
+            let constants: Vec<&Value> = choices
+                .iter()
+                .filter_map(|choice| choice.get("const"))
+                .collect();
+            if !constants.is_empty() && !constants.iter().any(|choice| *choice == value) {
+                return Err(McpError::Protocol(format!(
+                    "elicitation field '{name}' is not one of the allowed values"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -444,24 +746,98 @@ pub struct InteractiveMetrics {
     pub elicitation_cancelled: u64,
 }
 
-/// Validation of a handler's sampling response before it is returned to a server.
+fn validate_sampling_content_block(block: &Value) -> Result<(), McpError> {
+    let object = block.as_object().ok_or_else(|| {
+        McpError::Protocol("sampling content block must be a JSON object".to_owned())
+    })?;
+    let kind = object
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| McpError::Protocol("sampling content block is missing type".to_owned()))?;
+    match kind {
+        "text" => {
+            let Some(text) = object.get("text").and_then(Value::as_str) else {
+                return Err(McpError::Protocol(
+                    "sampling text content block is missing string text".to_owned(),
+                ));
+            };
+            if text.len() > super::client::MAX_FRAME_BYTES {
+                return Err(McpError::Protocol(
+                    "sampling text content block exceeds frame bound".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        "image" | "audio" => validate_media_block(block, kind)
+            .map(|_| ())
+            .map_err(|error| {
+                McpError::Protocol(format!("invalid sampling {kind} content block: {error}"))
+            }),
+        "tool_use" => {
+            let id_ok = object
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.trim().is_empty());
+            let name_ok = object
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| !name.trim().is_empty());
+            let input_ok = object.get("input").is_some_and(Value::is_object);
+            if !id_ok || !name_ok || !input_ok {
+                return Err(McpError::Protocol(
+                    "sampling tool_use content block requires string id/name and object input"
+                        .to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        other => Err(McpError::Protocol(format!(
+            "unsupported sampling content block type '{other}'"
+        ))),
+    }
+}
+
+/// Validation of a handler's sampling response before it is returned to a server: role, model,
+/// text/media/tool_use block shape, base64/media limits and frame bound.
 pub fn validate_sampling_response(response: &SamplingResponse) -> Result<Value, McpError> {
     if response.role != "assistant" && response.role != "user" {
         return Err(McpError::Protocol(
             "sampling response role must be assistant or user".to_owned(),
         ));
     }
-    if !response.content.is_object() {
+    if response.model.trim().is_empty() || response.model.chars().count() > 200 {
         return Err(McpError::Protocol(
-            "sampling response content must be an object".to_owned(),
+            "sampling response model must be a non-empty string (max 200 chars)".to_owned(),
         ));
     }
-    if response.to_json().to_string().len() > super::client::MAX_FRAME_BYTES {
+    if let Some(reason) = &response.stop_reason
+        && (reason.is_empty() || reason.chars().count() > 64)
+    {
+        return Err(McpError::Protocol(
+            "sampling response stopReason must be 1..64 chars".to_owned(),
+        ));
+    }
+    match &response.content {
+        Value::Object(_) => validate_sampling_content_block(&response.content)?,
+        Value::Array(items) if !items.is_empty() && items.len() <= 16 => {
+            for item in items {
+                validate_sampling_content_block(item)?;
+            }
+        }
+        _ => {
+            return Err(McpError::Protocol(
+                "sampling response content must be a content block object or a 1..16 item array"
+                    .to_owned(),
+            ));
+        }
+    }
+    let serialized = response.to_json();
+    if serialized.to_string().len() > super::client::MAX_FRAME_BYTES {
         return Err(McpError::Protocol(
             "sampling response exceeds frame bound".to_owned(),
         ));
     }
-    Ok(response.to_json())
+    Ok(serialized)
 }
 
 /// Normalize a server's requested schema summary (used by callers rendering approval prompts).

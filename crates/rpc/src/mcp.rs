@@ -10,7 +10,10 @@ use std::path::Path;
 
 use hermes_config::credentials::ProfileEnv;
 use hermes_tools::mcp::catalog::{catalog_root, list_catalog_in};
-use hermes_tools::mcp::{OAuthFlowRegistry, TokenStorage, parse_servers_with_profile, redact_url};
+use hermes_tools::mcp::{
+    HostInteractiveRegistry, OAuthFlowRegistry, TokenStorage, parse_servers_with_profile,
+    redact_url,
+};
 use serde_json::{Map, Value, json};
 
 use crate::protocol::RpcError;
@@ -267,4 +270,51 @@ pub(crate) fn oauth_callback(
         field("error"),
         field("iss"),
     ))
+}
+
+pub(crate) fn interactive_pending(
+    host: &HostInteractiveRegistry,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcError> {
+    let server = param_string(params, "server");
+    let requests: Vec<Value> = host
+        .pending()
+        .into_iter()
+        .filter(|request| {
+            server.is_empty()
+                || request.get("server").and_then(Value::as_str) == Some(server.as_str())
+        })
+        .collect();
+    Ok(json!({"requests": requests, "count": requests.len()}))
+}
+
+pub(crate) fn interactive_respond(
+    host: &HostInteractiveRegistry,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcError> {
+    let id = param_string(params, "id");
+    if id.is_empty() {
+        return Err(RpcError::new(MCP_REQUEST_ERROR, "id is required"));
+    }
+    let Some(result) = params.get("result").filter(|value| value.is_object()) else {
+        return Err(RpcError::new(
+            MCP_REQUEST_ERROR,
+            "result must be a JSON object",
+        ));
+    };
+    host.respond(&id, result)
+        .map_err(|message| RpcError::new(MCP_REQUEST_ERROR, message))?;
+    Ok(json!({"ok": true, "id": id}))
+}
+
+pub(crate) fn interactive_cancel(
+    host: &HostInteractiveRegistry,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcError> {
+    let id = param_string(params, "id");
+    if id.is_empty() {
+        return Err(RpcError::new(MCP_REQUEST_ERROR, "id is required"));
+    }
+    let cancelled = host.cancel(&id);
+    Ok(json!({"ok": true, "id": id, "cancelled": cancelled}))
 }

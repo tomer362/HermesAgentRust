@@ -156,6 +156,7 @@ struct Inner {
     next_peer_id: AtomicU64,
     requests: ServerRequestRegistry,
     mcp_flows: hermes_tools::mcp::OAuthFlowRegistry,
+    mcp_host: Arc<hermes_tools::mcp::HostInteractiveRegistry>,
     subagents: Arc<Mutex<Option<Arc<hermes_runtime::subagent::BackgroundSubagentRegistry>>>>,
 }
 
@@ -206,9 +207,17 @@ impl RpcServer {
                 next_peer_id: AtomicU64::new(1),
                 requests: ServerRequestRegistry::default(),
                 mcp_flows: hermes_tools::mcp::OAuthFlowRegistry::new(),
+                mcp_host: hermes_tools::mcp::HostInteractiveRegistry::new(),
                 subagents,
             }),
         }
+    }
+
+    /// Shared host/UI registry for server-initiated MCP sampling and elicitation requests.
+    /// Embedders inject [`hermes_tools::mcp::HostSamplingHandler`] /
+    /// [`hermes_tools::mcp::HostElicitationHandler`] backed by this registry into MCP clients.
+    pub fn mcp_host(&self) -> Arc<hermes_tools::mcp::HostInteractiveRegistry> {
+        Arc::clone(&self.inner.mcp_host)
     }
 
     pub fn with_profile_backend(profile_root: PathBuf) -> Self {
@@ -416,6 +425,15 @@ impl RpcServer {
             }
             "mcp.servers.oauth.callback" => {
                 crate::mcp::oauth_callback(&self.inner.profile_root, &self.inner.mcp_flows, params)?
+            }
+            "mcp.interactive.pending" => {
+                crate::mcp::interactive_pending(&self.inner.mcp_host, params)?
+            }
+            "mcp.interactive.respond" => {
+                crate::mcp::interactive_respond(&self.inner.mcp_host, params)?
+            }
+            "mcp.interactive.cancel" => {
+                crate::mcp::interactive_cancel(&self.inner.mcp_host, params)?
             }
             "skills.manage" => self.skills_manage(params).await?,
             "skills.reload" => self.skills_reload(params).await?,
@@ -6702,6 +6720,9 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
             "error",
             "iss",
         ]),
+        "mcp.interactive.pending" => Some(&["profile", "server"]),
+        "mcp.interactive.respond" => Some(&["profile", "id", "result"]),
+        "mcp.interactive.cancel" => Some(&["profile", "id"]),
         "skills.manage" => Some(&["profile", "action", "query", "page", "page_size"]),
         "skills.reload" => Some(&["session_id", "profile"]),
         "commands.catalog" => Some(&["session_id", "profile"]),
