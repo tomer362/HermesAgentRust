@@ -294,9 +294,9 @@ async fn wait_bound(platform: &Arc<WebhookPlatform>) -> SocketAddr {
     panic!("webhook server did not bind");
 }
 
-async fn start_router(
+async fn start_router_with_runner(
     platform: Arc<WebhookPlatform>,
-    runner: Arc<CollectRunner>,
+    runner: Arc<dyn TurnRunner>,
 ) -> (SocketAddr, tokio::task::JoinHandle<()>, CancellationToken) {
     let dir = tempfile::tempdir().unwrap();
     let routes = RouteIndex::open(dir.path()).unwrap();
@@ -321,6 +321,14 @@ async fn start_router(
     });
     let addr = wait_bound(&platform).await;
     (addr, task, shutdown)
+}
+
+async fn start_router(
+    platform: Arc<WebhookPlatform>,
+    runner: Arc<CollectRunner>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>, CancellationToken) {
+    let runner: Arc<dyn TurnRunner> = runner;
+    start_router_with_runner(platform, runner).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -595,6 +603,313 @@ impl Platform for RecordingPlatform {
             .push((chat_id.to_owned(), content.to_owned()));
         SendResult::ok(Some("m1".to_owned()))
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn route_script_transforms_payload_and_vetoes_in_loopback_pipeline() {
+    let directory = tempfile::tempdir().unwrap();
+    let scripts = directory.path().join("scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::write(
+        scripts.join("upper.sh"),
+        "python3 -c 'import json,sys; p=json.load(sys.stdin); p[\"title\"]=p[\"title\"].upper(); print(json.dumps(p))'\n",
+    )
+    .unwrap();
+    std::fs::write(scripts.join("veto.sh"), "exit 4\n").unwrap();
+    let routes = json!({
+        "transform": {
+            "secret": "sec",
+            "script": "upper.sh",
+            "prompt": "Title: {title}"
+        },
+        "veto": {
+            "secret": "sec",
+            "script": "veto.sh",
+            "prompt": "Never {title}"
+        }
+    });
+    let platform = Arc::new(
+        WebhookPlatform::new(webhook_config(
+            routes,
+            json!({"profile_root": directory.path().to_string_lossy()}),
+        ))
+        .unwrap(),
+    );
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    struct ChannelRunner {
+        tx: tokio::sync::mpsc::UnboundedSender<String>,
+    }
+    #[async_trait]
+    impl TurnRunner for ChannelRunner {
+        async fn run(&self, request: crate::router::TurnRequest) -> anyhow::Result<String> {
+            let _ = self.tx.send(request.text);
+            Ok("done".to_owned())
+        }
+    }
+    let runner: Arc<dyn TurnRunner> = Arc::new(ChannelRunner { tx });
+    let (addr, task, shutdown) = start_router_with_runner(platform.clone(), runner).await;
+    let client = reqwest::Client::new();
+    let url = format!("http://{addr}/webhooks/transform");
+    let body = br#"{"title":"hello"}"#;
+    let response = client
+        .post(&url)
+        .headers(headers_with(
+            &v2_headers("sec", body)
+                .iter()
+                .map(|(k, v)| (*k, v.as_str()))
+                .collect::<Vec<_>>(),
+        ))
+        .header("X-Request-ID", "script-1")
+        .body(body.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 202);
+    let prompt = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prompt, "Title: HELLO");
+
+    let veto_body = br#"{"title":"ignored"}"#;
+    let response = client
+        .post(format!("http://{addr}/webhooks/veto"))
+        .headers(headers_with(
+            &v2_headers("sec", veto_body)
+                .iter()
+                .map(|(k, v)| (*k, v.as_str()))
+                .collect::<Vec<_>>(),
+        ))
+        .header("X-Request-ID", "script-2")
+        .body(veto_body.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let payload = response.json::<Value>().await.unwrap();
+    assert_eq!(payload["status"], "ignored");
+    assert_eq!(payload["reason"], "script");
+    assert!(rx.try_recv().is_err());
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    platform.disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cron_trigger_route_returns_202_and_hands_off_context() {
+    let routes = json!({
+        "pr-feedback": {
+            "secret": INSECURE_NO_AUTH,
+            "cron_job": "review-sweeper",
+            "prompt": "PR #{number}: {review.body}"
+        }
+    });
+    let platform = Arc::new(WebhookPlatform::new(webhook_config(routes, json!({}))).unwrap());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CronTriggerRequest>();
+    let trigger_tx = tx.clone();
+    platform.set_cron_trigger(Arc::new(move |request| {
+        let tx = trigger_tx.clone();
+        Box::pin(async move {
+            let _ = tx.send(request);
+            Ok(CronTriggerOutcome::Queued)
+        })
+    }));
+    let (addr, task, shutdown) = start_router(
+        platform.clone(),
+        Arc::new(CollectRunner {
+            prompts: Mutex::default(),
+        }),
+    )
+    .await;
+    let body = json!({"number": 7, "review": {"body": "needs tests"}});
+    let bytes = body.to_string().into_bytes();
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/webhooks/pr-feedback"))
+        .header("X-GitHub-Event", "pull_request_review")
+        .header("X-GitHub-Delivery", "delivery-cron-1")
+        .body(bytes)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 202);
+    let payload = response.json::<Value>().await.unwrap();
+    assert_eq!(payload["status"], "accepted");
+    assert_eq!(payload["cron_job"], "review-sweeper");
+    assert_eq!(payload["event"], "pull_request_review");
+    assert_eq!(payload["delivery_id"], "delivery-cron-1");
+    let request = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.job_ref, "review-sweeper");
+    assert_eq!(request.event_type, "pull_request_review");
+    assert_eq!(request.route_name, "pr-feedback");
+    assert!(request.prompt.contains("PR #7: needs tests"));
+    assert!(request.event_context.contains("PR #7: needs tests"));
+    assert!(request.event_context.contains("pull_request_review"));
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    platform.disconnect().await.unwrap();
+    drop(tx);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn github_comment_delivery_validates_and_uses_routed_profile_token() {
+    let directory = tempfile::tempdir().unwrap();
+    let sec = directory.path().join("profiles/sec");
+    std::fs::create_dir_all(&sec).unwrap();
+    std::fs::write(sec.join(".env"), "GH_TOKEN=sec-token\n").unwrap();
+    let routes = json!({
+        "pr": {
+            "secret": INSECURE_NO_AUTH,
+            "profile": "sec",
+            "deliver": "github_comment",
+            "deliver_only": true,
+            "prompt": "Comment: {text}",
+            "deliver_extra": {"repo": "{repo}", "pr_number": "{number}"}
+        }
+    });
+    let platform = WebhookPlatform::new(webhook_config(
+        routes,
+        json!({"profile_root": directory.path().to_string_lossy()}),
+    ))
+    .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<GhCommentRequest>();
+    let runner_tx = tx.clone();
+    platform.set_gh_runner(Arc::new(move |request| {
+        let tx = runner_tx.clone();
+        Box::pin(async move {
+            let _ = tx.send(request);
+            SendResult::ok(None)
+        })
+    }));
+    let inner = Arc::clone(&platform.inner);
+    let body =
+        Bytes::from(json!({"text": "looks good", "repo": "owned/repo", "number": 7}).to_string());
+    let mut headers = HeaderMap::new();
+    headers.insert("X-Request-ID", "gh-1".parse().unwrap());
+    let response = handle_webhook(
+        inner.clone(),
+        Some("sec".into()),
+        "pr".into(),
+        headers,
+        body,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = response_body(response).await;
+    assert_eq!(payload["status"], "delivered");
+    assert_eq!(payload["target"], "github_comment");
+    let request = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.repo, "owned/repo");
+    assert_eq!(request.pr_number, 7);
+    assert_eq!(request.body, "Comment: looks good");
+    assert!(request.strip_inherited_github_tokens);
+    assert_eq!(
+        request.github_env.get("GH_TOKEN").map(String::as_str),
+        Some("sec-token")
+    );
+
+    // Invalid repo/pr_number fail before the runner with a generic 502.
+    let mut headers = HeaderMap::new();
+    headers.insert("X-Request-ID", "gh-bad".parse().unwrap());
+    let bad_body =
+        Bytes::from(json!({"text": "x", "repo": "not a repo!", "number": 7}).to_string());
+    let response = handle_webhook(inner, Some("sec".into()), "pr".into(), headers, bad_body).await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let payload = response_body(response).await;
+    assert!(payload.get("error").is_some());
+    assert!(rx.try_recv().is_err());
+    drop(tx);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deliver_only_mirrors_into_routed_profile_session() {
+    let directory = tempfile::tempdir().unwrap();
+    let base = directory.path();
+    let work = base.join("profiles/work");
+    std::fs::create_dir_all(&work).unwrap();
+    hermes_sqlite::create_session_api(
+        &work,
+        hermes_sqlite::NewSession {
+            id: Some("dm-work".into()),
+            source: "telegram".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    hermes_sqlite::record_gateway_session_identity(
+        &work,
+        "dm-work",
+        &hermes_sqlite::GatewaySessionIdentity {
+            session_key: "agent:work:telegram:dm:42".into(),
+            platform: "telegram".into(),
+            chat_id: "42".into(),
+            chat_type: "dm".into(),
+            thread_id: None,
+            user_id: Some("42".into()),
+            profile: Some("work".into()),
+        },
+    )
+    .unwrap();
+    let routes = json!({
+        "notify": {
+            "secret": INSECURE_NO_AUTH,
+            "profile": "work",
+            "deliver": "telegram",
+            "deliver_only": true,
+            "mirror_to_session": true,
+            "prompt": "Alert: {message}",
+            "deliver_extra": {"chat_id": "42"}
+        },
+        "plain": {
+            "secret": INSECURE_NO_AUTH,
+            "profile": "work",
+            "deliver": "telegram",
+            "deliver_only": true,
+            "prompt": "Plain: {message}",
+            "deliver_extra": {"chat_id": "42"}
+        }
+    });
+    let platform = WebhookPlatform::new(webhook_config(
+        routes,
+        json!({"profile_root": base.to_string_lossy()}),
+    ))
+    .unwrap();
+    let messenger = Arc::new(GatewayMessenger::new());
+    let telegram = Arc::new(RecordingPlatform {
+        id: PlatformId::new("telegram"),
+        sent: Mutex::default(),
+    });
+    messenger.register(telegram.clone());
+    platform.attach_messenger(messenger);
+    let inner = Arc::clone(&platform.inner);
+    for (route, message) in [("notify", "disk full"), ("plain", "ignored")] {
+        let body = Bytes::from(json!({"message": message}).to_string());
+        let mut headers = HeaderMap::new();
+        headers.insert("X-Request-ID", route.parse().unwrap());
+        let response = handle_webhook(
+            inner.clone(),
+            Some("work".into()),
+            route.into(),
+            headers,
+            body,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "{route}");
+    }
+    let rows = hermes_sqlite::session_mirror_messages(&work, "dm-work");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["role"], "user");
+    assert_eq!(
+        rows[0]["content"],
+        "[Webhook delivery: notify]\nAlert: disk full"
+    );
+    assert!(!base.join("sessions.sqlite3").exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -892,6 +1207,148 @@ async fn outbound_webhooks_sign_payload_and_retry_rules() {
             .await
             .is_empty()
     );
+}
+
+#[test]
+fn gitlab_token_survives_unsigned_standard_webhook_metadata_and_filters_match_numeric() {
+    let verbose = r#"{"ok":true}"#;
+    let body = verbose.as_bytes();
+    let timestamp = (now_epoch() as i64).to_string();
+    let headers = headers_with(&[
+        ("webhook-id", "gl_1"),
+        ("webhook-timestamp", &timestamp),
+        ("X-Gitlab-Token", "gl-secret"),
+    ]);
+    assert!(validate_signature(&headers, body, "gl-secret", None, "r"));
+    assert!(validate_signature(
+        &headers_with(&[
+            ("webhook-id", "gl_1"),
+            ("webhook-timestamp", &timestamp),
+            ("X-Gitlab-Token", "gl-secret"),
+        ]),
+        body,
+        "gl-secret",
+        Some("gitlab"),
+        "r"
+    ));
+    assert!(!validate_signature(
+        &headers_with(&[
+            ("webhook-id", "gl_1"),
+            ("webhook-timestamp", &timestamp),
+            ("X-Gitlab-Token", "gl-secret"),
+        ]),
+        body,
+        "gl-secret",
+        Some("generic"),
+        "r"
+    ));
+
+    let filter_headers = HeaderMap::new();
+    let payload = json!({"count": 7, "labels": {"bug": true}});
+    let numeric = json!({"filters": [{"field": "count", "equals": 7.0}]});
+    assert!(route_filters_match(
+        &numeric,
+        &payload,
+        "push",
+        &filter_headers,
+        None
+    ));
+    let in_numeric = json!({"filters": [{"field": "count", "in": [7.0, 8.0]}]});
+    assert!(route_filters_match(
+        &in_numeric,
+        &payload,
+        "push",
+        &filter_headers,
+        None
+    ));
+    let dict_contains = json!({"filters": [{"field": "labels", "contains": "bug"}]});
+    assert!(route_filters_match(
+        &dict_contains,
+        &payload,
+        "push",
+        &filter_headers,
+        None
+    ));
+}
+
+#[tokio::test]
+async fn silence_markers_are_not_delivered_and_midsentence_mentions_are() {
+    let platform =
+        WebhookPlatform::new(webhook_config(json!({"r": {"secret": "s"}}), json!({}))).unwrap();
+    let silent = platform
+        .send("missing", "[SILENT]\n\nnothing new", None, None)
+        .await;
+    assert!(silent.success);
+    let prose = platform
+        .send("missing", "here is [SILENT] in prose", None, None)
+        .await;
+    assert!(!prose.success);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_delivery_ledger_survives_new_platform_and_releases_on_failure() {
+    let directory = tempfile::tempdir().unwrap();
+    let routes = json!({
+        "log": {
+            "secret": INSECURE_NO_AUTH,
+            "deliver": "log",
+            "deliver_only": true,
+            "prompt": "hello"
+        }
+    });
+    let make = || {
+        Arc::new(
+            WebhookPlatform::new(webhook_config(
+                routes.clone(),
+                json!({"profile_root": directory.path().to_string_lossy()}),
+            ))
+            .unwrap(),
+        )
+    };
+    let post = |platform: &WebhookPlatform| {
+        let inner = Arc::clone(&platform.inner);
+        async move {
+            let mut headers = HeaderMap::new();
+            headers.insert("X-Request-ID", "durable-1".parse().unwrap());
+            let response = handle_webhook(
+                inner,
+                None,
+                "log".into(),
+                headers,
+                Bytes::from_static(br#"{}"#),
+            )
+            .await;
+            (response.status(), response_body(response).await)
+        }
+    };
+    let first = make();
+    let (status, body) = post(&first).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "delivered");
+
+    // A fresh adapter over the same profile store still deduplicates the provider id.
+    let second = make();
+    let (status, body) = post(&second).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "duplicate");
+
+    // Releasing the id (failed admission path) lets a retry process again.
+    second
+        .inner
+        .release_delivery_id_for("default|log|durable-1", None);
+    let third = make();
+    let (status, body) = post(&third).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "delivered");
+}
+
+#[test]
+fn dynamic_route_target_validation_rejects_non_string_deliver() {
+    assert!(dispatchable_target(&json!({})));
+    assert!(dispatchable_target(&json!({"deliver": "telegram"})));
+    assert!(!dispatchable_target(&json!({"deliver": 123})));
+    assert!(!dispatchable_target(&json!({"deliver": null})));
+    assert!(!dispatchable_target(&json!({"deliver": "telegram/all"})));
 }
 
 #[test]

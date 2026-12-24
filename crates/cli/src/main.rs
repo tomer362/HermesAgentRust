@@ -1412,7 +1412,7 @@ enum WebhookAction {
     /// Remove a subscription.
     #[command(visible_alias = "rm")]
     Remove { name: String },
-    /// Send a test POST to a webhook route (not ported).
+    /// Send a test POST to a webhook route.
     Test {
         name: String,
         #[arg(long, default_value = "")]

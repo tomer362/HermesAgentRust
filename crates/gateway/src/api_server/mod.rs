@@ -302,6 +302,8 @@ struct GatewayState {
     idempotency: Arc<IdempotencyCache<CompletedTurn>>,
     /// In-memory `Idempotency-Key` cache for buffered session-chat turns.
     session_chat_idempotency: Arc<IdempotencyCache<sessions::CompletedSessionChat>>,
+    /// In-memory `Idempotency-Key` cache for completed streamed session-chat turns.
+    session_stream_idempotency: Arc<IdempotencyCache<sessions::CachedSessionStream>>,
     /// Responses API state in the profile's `response_store.db`.
     responses: Arc<SqliteResponseStore>,
     /// Single-flight locks for durable Responses idempotency keys.
@@ -359,6 +361,7 @@ impl GatewayState {
             ),
             idempotency: Arc::new(IdempotencyCache::new()),
             session_chat_idempotency: Arc::new(IdempotencyCache::new()),
+            session_stream_idempotency: Arc::new(IdempotencyCache::new()),
             responses: Arc::new(
                 SqliteResponseStore::open(profile_root.clone())
                     .map_err(|error| anyhow::anyhow!("open the response store: {error}"))?,
@@ -1526,6 +1529,10 @@ pub(super) struct TurnRoute {
     pub model: Option<String>,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
+    /// Per-request reasoning override (`model_options.reasoning` / `reasoning_effort`).
+    pub reasoning: Option<hermes_config::model::ReasoningConfig>,
+    /// Per-request service tier (`model_options.service_tier` / `fast`).
+    pub service_tier: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1916,7 +1923,11 @@ async fn prepare_gateway_turn_with_surfaces(
         results: ResultLog::default(),
         approval: None,
     };
-    let reasoning = config.reasoning_for_model(&model_name);
+    let mut reasoning = config.reasoning_for_model(&model_name);
+    if let Some(override_reasoning) = turn_route.and_then(|route| route.reasoning.clone()) {
+        reasoning = Some(override_reasoning);
+    }
+    let review_reasoning = reasoning.clone();
     let main_model_name = model_name.clone();
     let provider_name = custom
         .as_ref()
@@ -1988,13 +1999,13 @@ async fn prepare_gateway_turn_with_surfaces(
         provider: provider_name,
         cache_ttl: config.cache_ttl,
         route_ttl_ceilings: config.route_ttl_ceilings.clone(),
-        reasoning: config.reasoning_for_model(&main_model_name),
+        reasoning: review_reasoning,
         custom: custom.map(Arc::new),
         default_headers: config.default_headers.clone(),
         session_scope: Some(session_id.clone()),
         native: config.native.clone(),
     };
-    let model = auxiliary::apply_for_native(
+    let mut model = auxiliary::apply_for_native(
         profile_root,
         Some(&session_id),
         model,
@@ -2003,6 +2014,9 @@ async fn prepare_gateway_turn_with_surfaces(
         &config.custom_providers,
         &config.native,
     );
+    if let Some(service_tier) = turn_route.and_then(|route| route.service_tier.clone()) {
+        model.set_service_tier(Some(service_tier));
+    }
     if let Some(timeout) = approval_timeout {
         let prompt: Arc<dyn ApprovalPrompt> = if let Some(stream) = stream.as_ref() {
             Arc::new(SsePrompt {
@@ -2092,7 +2106,7 @@ async fn run_gateway_turn_with_route(
     requested_session: RequestedSession,
     turn_route: Option<&TurnRoute>,
 ) -> Result<(String, String, TokenUsage)> {
-    run_gateway_turn_with_route_surfaces(
+    let (session_id, answer, usage, _served_model) = run_gateway_turn_with_route_surfaces(
         profile_root,
         processes,
         reviews,
@@ -2101,7 +2115,8 @@ async fn run_gateway_turn_with_route(
         turn_route,
         TurnSurfaces::default(),
     )
-    .await
+    .await?;
+    Ok((session_id, answer, usage))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2113,7 +2128,7 @@ async fn run_gateway_turn_with_route_surfaces(
     requested_session: RequestedSession,
     turn_route: Option<&TurnRoute>,
     surfaces: TurnSurfaces,
-) -> Result<(String, String, TokenUsage)> {
+) -> Result<(String, String, TokenUsage, String)> {
     let mut prepared = prepare_gateway_turn_with_surfaces(
         profile_root,
         processes,
@@ -2153,7 +2168,12 @@ async fn run_gateway_turn_with_route_surfaces(
     let (outcome, usage) = tokio::join!(turn, drain);
     let outcome = outcome.context("run gateway model turn")?;
     prepared.review_after_turn().await;
-    Ok((prepared.session_id, outcome.response, usage))
+    Ok((
+        prepared.session_id,
+        outcome.response,
+        usage,
+        prepared.model_name,
+    ))
 }
 
 /// Result text stored for a tool call a newer message interrupted.

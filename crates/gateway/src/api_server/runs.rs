@@ -5,11 +5,12 @@
 //! `GET /v1/runs/{id}/events` replays and follows a sequenced SSE stream. Approvals
 //! reuse the transport in `approval.rs`. Live runs and their event backlog sit in
 //! memory; a run admitted under an `Idempotency-Key` also has its key and public
-//! status persisted in the profile's SQLite store (upstream's
-//! `RunIdempotencyStore`), so a replay and `GET /v1/runs/{id}` survive a restart and
-//! a run whose gateway died is reported `interrupted`. Events are not durable
-//! (upstream answers 404 for a stream that no longer exists). Without upstream's
-//! session authority `clarify` and `resolve-unknown` answer its `not_found`
+//! status and sequenced events persisted in the profile's SQLite store (upstream's
+//! `RunIdempotencyStore`), so a replay, `GET /v1/runs/{id}` and
+//! `GET /v1/runs/{id}/events` survive a restart and a run whose gateway died is
+//! reported `interrupted`. Streamed `/api/sessions/{id}/chat/stream` runs share the
+//! same durable status/event records and transcript termination payload. Without
+//! upstream's session authority `clarify` and `resolve-unknown` answer its `not_found`
 //! refusal. Admission is capped by `gateway.api_server.max_concurrent_runs`.
 
 use std::collections::{HashMap, VecDeque};
@@ -22,7 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures_util::stream;
@@ -692,15 +693,15 @@ impl RunRegistry {
         }
     }
 
-    /// Publish one event; anything but `message.delta` is also the status's `last_event`.
-    fn emit(&self, run_id: &str, event: Value) {
+    /// Publish one event; anything but a delta is also the status's `last_event`.
+    pub(super) fn emit(&self, run_id: &str, event: Value) {
         let mut inner = self.lock();
         let Some(run) = inner.runs.get_mut(run_id) else {
             return;
         };
         if let Some(name) = event["event"]
             .as_str()
-            .filter(|name| *name != "message.delta")
+            .filter(|name| !matches!(*name, "message.delta" | "assistant.delta"))
         {
             let name = name.to_owned();
             run.status.insert("last_event".to_owned(), json!(name));
@@ -709,8 +710,13 @@ impl RunRegistry {
         run.push(Some(event));
     }
 
+    /// Publish one named event through the keyed `/v1/runs` event shape.
+    pub(super) fn emit_named(&self, run_id: &str, name: &str, fields: Map<String, Value>) {
+        self.emit(run_id, run_event(run_id, name, fields));
+    }
+
     /// An approval prompt parks the run until it is answered.
-    fn waiting_for_approval(&self, run_id: &str, event: Value) {
+    pub(super) fn waiting_for_approval(&self, run_id: &str, event: Value) {
         if let Some(run) = self.lock().runs.get_mut(run_id)
             && !run.settled()
         {
@@ -793,7 +799,7 @@ impl RunRegistry {
     }
 
     /// Wait for every queued durable status write to land.
-    async fn flush(&self) {
+    pub(super) async fn flush(&self) {
         let Some(durable) = &self.durable else {
             return;
         };
@@ -1055,8 +1061,15 @@ pub(super) async fn status(
     State(state): State<GatewayState>,
     Path(run_id): Path<String>,
     headers: HeaderMap,
+    uri: Uri,
 ) -> Response {
-    let owner = match super::rooms::authorize_run(&state, &headers, Some("status")) {
+    let owner = match super::rooms::authorize_run_request(
+        &state,
+        &headers,
+        Some("status"),
+        &Method::GET,
+        &uri,
+    ) {
         Ok(owner) => owner,
         Err(response) => return response,
     };
@@ -1072,8 +1085,15 @@ pub(super) async fn stop(
     State(state): State<GatewayState>,
     Path(run_id): Path<String>,
     headers: HeaderMap,
+    uri: Uri,
 ) -> Response {
-    let owner = match super::rooms::authorize_run(&state, &headers, Some("stop")) {
+    let owner = match super::rooms::authorize_run_request(
+        &state,
+        &headers,
+        Some("stop"),
+        &Method::POST,
+        &uri,
+    ) {
         Ok(owner) => owner,
         Err(response) => return response,
     };
@@ -1110,12 +1130,14 @@ pub(super) async fn steer(
     State(state): State<GatewayState>,
     Path(run_id): Path<String>,
     headers: HeaderMap,
+    uri: Uri,
     body: Bytes,
 ) -> Response {
-    let owner = match super::rooms::authorize_run(&state, &headers, None) {
-        Ok(owner) => owner,
-        Err(response) => return response,
-    };
+    let owner =
+        match super::rooms::authorize_run_request(&state, &headers, None, &Method::POST, &uri) {
+            Ok(owner) => owner,
+            Err(response) => return response,
+        };
     let owner = owner.as_str();
     state.runs.hydrate(&run_id, owner).await;
     let refused = || {
@@ -1172,9 +1194,16 @@ pub(super) async fn resolve_unknown(
     State(state): State<GatewayState>,
     Path(run_id): Path<String>,
     headers: HeaderMap,
+    uri: Uri,
     body: Bytes,
 ) -> Response {
-    let owner = match super::rooms::authorize_run(&state, &headers, Some("stop")) {
+    let owner = match super::rooms::authorize_run_request(
+        &state,
+        &headers,
+        Some("stop"),
+        &Method::POST,
+        &uri,
+    ) {
         Ok(owner) => owner,
         Err(response) => return response,
     };
@@ -1305,8 +1334,15 @@ pub(super) async fn events(
     Path(run_id): Path<String>,
     Query(query): Query<EventsQuery>,
     headers: HeaderMap,
+    uri: Uri,
 ) -> Response {
-    let owner = match super::rooms::authorize_run(&state, &headers, Some("status")) {
+    let owner = match super::rooms::authorize_run_request(
+        &state,
+        &headers,
+        Some("status"),
+        &Method::GET,
+        &uri,
+    ) {
         Ok(owner) => owner,
         Err(response) => return response,
     };

@@ -137,10 +137,15 @@ with `include_str!`; CI needs no Node toolchain.
   dedupe/ordering across active/compaction-archived rows.
 - **Chat streaming**: `POST /api/sessions/{id}/chat/stream` emits named SSE
   events (`run.started`, `message.started`, `assistant.delta`,
-  `tool.started`, `tool.completed`, `approval.request`, `assistant.completed`,
-  `run.completed`/`error`, `done`) through the existing runtime turn loop and
-  session store, with 10 s keepalives, cancellation on disconnect, and the
-  existing concurrency-slot limit. Turns stamp `source=api_server`.
+  `tool.started`, `tool.completed`/`tool.failed`, `approval.request`,
+  `clarify.request`, `assistant.completed`, `run.completed`/`run.failed`/
+  `run.cancelled`, `error`, `done`) through the shared session runtime turn loop
+  and session store, with 10 s keepalives, cancellation on disconnect, and the
+  existing concurrency-slot limit. Turns stamp `source=api_server`. See
+  `docs/parity/DASHBOARD_CHAT_RUNTIME_PARITY.md` for the chat runtime depth slice:
+  route/provider/model selection, `model_options` reasoning/service-tier overrides,
+  model-lock reuse, approval/clarify answer endpoints, durable run events/transcript
+  and buffered/stream idempotency.
 - **WebSocket chat (`/api/ws`)**: upgrades authenticate with a single-use
   ticket from `POST /api/auth/ws-ticket` offered as `?ticket=` or in the
   `hermes-gateway-ticket.<ticket>` subprotocol (selecting the public
@@ -360,13 +365,17 @@ with `include_str!`; CI needs no Node toolchain.
   queries); sorting by `created` uses `started_at` with last-active fallback.
   Corrupt stores return a structured 503 rather than a `{profile: "corrupt"}`
   storage map on a 200 page.
-- **Chat runtime limits**: no model lock, route/provider overrides, reasoning or
-  service-tier options, idempotency keys, live-owner bot-chat handoff, turn
-  transcript messages in `run.completed`, or approval answer plumbing from the
-  SSE client (approval events are forwarded but the UI has no approval card).
-  Dashboard SSE chat now requires an existing session and persists its run
-  status/events in `sessions.sqlite3`; `GET /v1/runs/{run_id}` still authorizes
-  with the API key or room grant rather than the dashboard cookie.
+- **Chat runtime limits**: dashboard SSE chat now shares the API-key session runtime's
+  model lock/route/provider/model/reasoning/service-tier options, approval/clarify
+  events and dashboard-authenticated answer endpoints, durable run status/events and
+  `run.completed.messages` transcripts, and buffered/stream idempotency keys. Remaining
+  gaps are live-owner bot-chat handoff, the transient-failure re-run lane, durable
+  cross-restart or in-flight single-flight stream idempotency, service-tier transport
+  beyond chat-completions/codex-responses, and a WS-backed dashboard chat client.
+  Streamed dashboard turns expose the clarify tool by default while the API-key route
+  keeps its explicit `platform_toolsets.api_server` opt-in. `GET /v1/runs/{run_id}*`
+  accepts the API key/room grant as before and now also dashboard bearer/token/cookie
+  credentials behind the dashboard CSRF gate.
 - **Models**: the canonical catalog + profile custom providers now read an offline
   models.dev disk cache (fixture/local/HTTP source seam, 4 h TTL/failure backoff, provider
   `catalog_provider` aliases, `model_overrides`, capability/context/pricing/alias metadata),
@@ -402,6 +411,13 @@ with `include_str!`; CI needs no Node toolchain.
   hub search/install/scan/uninstall, skill prompt-cache invalidation and the hub
   `provenance` classification; delete is exposed as `/api/skills/{name}` /
   `?name=` beyond upstream's create/edit/toggle surface.
+- **Webhook subscription admin**: `GET /api/webhooks` (redacted route summaries + base URL),
+  `POST /api/webhooks` (create/replace with generic default signature pin, explicit
+  `generic`/`github`/`gitlab`/`linear` pin validation, stored pin preserved on edit, secret
+  surfaced once), `DELETE /api/webhooks/{name}`, `PUT /api/webhooks/{name}/enabled`, and
+  `POST /api/webhooks/enable` (writes `platforms.webhook.enabled`). Backed by the shared
+  `webhook/subscriptions.rs` ordered atomic 0600 store; `?profile=` selects a sibling profile
+  when it exists. Enabling does not spawn a gateway restart (`needs_restart: true`).
 - **Profile administration limits**: model pinning (`PUT /api/profiles/{name}/model`),
   describe-auto, setup-command/open-terminal, wrapper alias creation/removal on rename/import
   and live multiplexer hot-serving are not ported. Profile create is bounded to the
@@ -427,5 +443,7 @@ with `include_str!`; CI needs no Node toolchain.
   not ported.
 - **UI scope**: the embedded client is intentionally lightweight vanilla
   JS/CSS rather than a port of the React `web/` SPA; it does not implement
-  theming, i18n, plugin tabs, keyboard shortcuts, attachments/uploads, approvals,
-  session search, full config editing or the `/api/events` sidebar feed.
+  theming, i18n, plugin tabs, keyboard shortcuts, attachments/uploads,
+  session search, full config editing or the `/api/events` sidebar feed. Chat
+  now has approval/clarify cards, tool chips, run status/stop control and
+  model-lock/reasoning/service-tier controls.

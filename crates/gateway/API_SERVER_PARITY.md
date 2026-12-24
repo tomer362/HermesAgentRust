@@ -104,7 +104,10 @@ intact. All API-key routes use constant-time bearer checks and fail closed.
 - **Session chat re-run lane**: the bounded transient-failure re-run
   (`result_retry_action` -> `resume_unanswered_turn`) and live Bot Chat
   mailbox/authority handoff are not ported; session chat streaming approvals reuse the shared
-  approval registry, while transient classification remains open.
+  approval registry, while transient classification remains open. Dashboard/API-key session
+  chat share the same runtime (route/model options, lock, durable run events/transcript,
+  approval/clarify and idempotency); `/v1/runs/{id}*` also accepts dashboard credentials
+  behind the dashboard host/auth/CSRF gate (see `docs/parity/DASHBOARD_CHAT_RUNTIME_PARITY.md`).
 - **Response-store extras**: body LRU, conversations, request fingerprints,
   admissions and output ordering are ported; canonical admission settlement
   against legacy `state.db` rows/tombstones on open and the legacy migrated-row
