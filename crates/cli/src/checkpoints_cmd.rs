@@ -15,6 +15,7 @@ const STORE_DIR: &str = "store";
 const PROJECTS_DIR: &str = "projects";
 const LEGACY_PREFIX: &str = "legacy-";
 const REFS_PREFIX: &str = "refs/hermes";
+const META_REFS_PREFIX: &str = "refs/hermes-meta";
 
 pub(crate) fn format_bytes(bytes: u64) -> String {
     if bytes < 1024 {
@@ -1008,7 +1009,9 @@ pub(crate) fn prune(
                     continue;
                 };
                 let ref_name = format!("{REFS_PREFIX}/{}", project.hash);
-                if !git_store(&store, &["update-ref", "-d", &ref_name]).success {
+                if !git_store(&store, &["update-ref", "-d", &ref_name]).success
+                    || !delete_project_meta_refs(&store, &project.hash)
+                {
                     errors += 1;
                     aborted = true;
                     aborted_prune = true;
@@ -1061,6 +1064,28 @@ pub(crate) fn prune(
     println!("Errors:          {errors}");
     println!("Bytes reclaimed: {}", format_bytes(bytes_freed));
     Ok(0)
+}
+
+/// Remove the per-session/turn metadata refs owned by a pruned project so the next GC can
+/// reclaim their objects (the checkpoint manager records them under `refs/hermes-meta/<hash>/`).
+fn delete_project_meta_refs(store: &Path, hash: &str) -> bool {
+    let prefix = format!("{META_REFS_PREFIX}/{hash}");
+    let refs = git_store(store, &["for-each-ref", "--format=%(refname)", &prefix]);
+    if !refs.success {
+        return false;
+    }
+    let names: Vec<String> = String::from_utf8_lossy(&refs.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    for name in names {
+        if !git_store(store, &["update-ref", "-d", &name]).success {
+            return false;
+        }
+    }
+    true
 }
 
 fn newest_mtime(path: &Path) -> f64 {

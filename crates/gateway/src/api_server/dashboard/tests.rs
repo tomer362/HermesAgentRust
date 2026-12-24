@@ -68,6 +68,7 @@ pub(super) fn test_state(
         runs: Arc::new(super::super::runs::RunRegistry::durable(0, root.to_path_buf()).unwrap()),
         idempotency: Arc::new(IdempotencyCache::new()),
         session_chat_idempotency: Arc::new(IdempotencyCache::new()),
+        session_stream_idempotency: Arc::new(IdempotencyCache::new()),
         responses: Arc::new(SqliteResponseStore::open(root.to_path_buf()).unwrap()),
         response_locks: Arc::new(ResponseLocks::default()),
         processes: Arc::default(),
@@ -2169,4 +2170,148 @@ async fn ws_ticket_scoping_subprotocol_logout_revocation_and_internal_credential
         .await
         .is_err()
     );
+}
+
+#[tokio::test]
+async fn webhook_subscription_api_redacts_secrets_enforces_pins_and_toggles() {
+    let (_dir, root) = test_root();
+    std::fs::write(
+        root.join("config.yaml"),
+        "platforms:\n  webhook:\n    enabled: false\n    extra:\n      host: 127.0.0.1\n      port: 8644\n",
+    )
+    .unwrap();
+    let dashboard = dashboard(None);
+    let state = test_state(&root, dashboard, Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let client = no_redirect_client();
+    let auth = format!("Bearer {TOKEN}");
+
+    let response = client
+        .post(format!("{base}/api/webhooks"))
+        .header(header::AUTHORIZATION, &auth)
+        .json(&json!({"name": "todoist", "deliver": "log"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let response = client
+        .post(format!("{base}/api/webhooks/enable"))
+        .header(header::AUTHORIZATION, &auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["enabled"], true);
+    let raw = std::fs::read_to_string(root.join("config.yaml")).unwrap();
+    let parsed = hermes_config::document::parse_document(&raw).unwrap();
+    assert_eq!(
+        hermes_config::document::get_path(&parsed, "platforms.webhook.enabled").unwrap(),
+        Some(&Value::Bool(true))
+    );
+
+    let response = client
+        .post(format!("{base}/api/webhooks"))
+        .header(header::AUTHORIZATION, &auth)
+        .json(&json!({
+            "name": "todoist",
+            "deliver": "log",
+            "script": "todoist_filter.py",
+            "events": ["item:added"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let created: Value = response.json().await.unwrap();
+    assert_eq!(created["script"], "todoist_filter.py");
+    assert_eq!(created["signature"], "generic");
+    assert_eq!(created["secret_set"], true);
+    let secret = created["secret"].as_str().unwrap().to_owned();
+    assert!(!secret.is_empty());
+
+    let response = client
+        .get(format!("{base}/api/webhooks"))
+        .header(header::AUTHORIZATION, &auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let listed: Value = response.json().await.unwrap();
+    assert_eq!(listed["enabled"], true);
+    let items = listed["subscriptions"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["name"], "todoist");
+    assert!(items[0].get("secret").is_none());
+    let text = listed.to_string();
+    assert!(!text.contains(&secret), "{text}");
+
+    let response = client
+        .put(format!("{base}/api/webhooks/todoist/enabled"))
+        .header(header::AUTHORIZATION, &auth)
+        .json(&json!({"enabled": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = client
+        .post(format!("{base}/api/webhooks"))
+        .header(header::AUTHORIZATION, &auth)
+        .json(&json!({"name": "todoist", "deliver": "log"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let stored = crate::webhook::subscriptions::load_subscriptions(&root);
+    assert_eq!(stored.get("todoist").unwrap()["enabled"], false);
+    assert_eq!(stored.get("todoist").unwrap()["signature"], "generic");
+
+    let response = client
+        .post(format!("{base}/api/webhooks"))
+        .header(header::AUTHORIZATION, &auth)
+        .json(&json!({"name": "gh", "signature": "github"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = client
+        .post(format!("{base}/api/webhooks"))
+        .header(header::AUTHORIZATION, &auth)
+        .json(&json!({"name": "gh", "prompt": "updated"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let stored = crate::webhook::subscriptions::load_subscriptions(&root);
+    assert_eq!(stored.get("gh").unwrap()["signature"], "github");
+
+    let response = client
+        .post(format!("{base}/api/webhooks"))
+        .header(header::AUTHORIZATION, &auth)
+        .json(&json!({"name": "bad", "signature": "v1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        crate::webhook::subscriptions::load_subscriptions(&root)
+            .get("bad")
+            .is_none()
+    );
+
+    let response = client
+        .delete(format!("{base}/api/webhooks/gh"))
+        .header(header::AUTHORIZATION, &auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = client
+        .delete(format!("{base}/api/webhooks/gh"))
+        .header(header::AUTHORIZATION, &auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }

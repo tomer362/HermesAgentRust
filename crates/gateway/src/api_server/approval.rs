@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use hermes_contracts::SessionId;
 use hermes_runtime::approval::{
@@ -130,9 +130,16 @@ pub async fn answer(
     State(state): State<GatewayState>,
     Path(run_id): Path<String>,
     headers: HeaderMap,
+    uri: Uri,
     body: Bytes,
 ) -> Response {
-    let owner = match super::rooms::authorize_run(&state, &headers, Some("approve")) {
+    let owner = match super::rooms::authorize_run_request(
+        &state,
+        &headers,
+        Some("approve"),
+        &Method::POST,
+        &uri,
+    ) {
         Ok(owner) => owner,
         Err(response) => return response,
     };

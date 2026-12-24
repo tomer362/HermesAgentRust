@@ -8,7 +8,6 @@
 //! recorded in `crates/gateway/DASHBOARD_PARITY.md`.
 
 use std::collections::{HashMap, VecDeque};
-use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,15 +18,11 @@ use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Extension, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
-use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use futures_util::stream;
 use hermes_config::document;
 use hermes_config::profile_config::read_config;
-use hermes_contracts::{TokenUsage, TurnEvent};
-use hermes_runtime::{TurnError, TurnInput, TurnLimits, run_turn};
 use hermes_sqlite::{
     SessionFilters, SessionTargetLookup, get_session_api, list_sessions, lookup_session_target,
     session_messages_api, session_stats,
@@ -36,27 +31,28 @@ use hermes_tools::registry::{self, TOOLSETS};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use subtle::ConstantTimeEq;
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::approval::RunGuard;
-use super::messages::{ChatRequestError, ChatTurn, parse_chat_messages};
-use super::{
-    API_SERVER_PLATFORM, GatewayState, GatewayStreamTask, RequestedSession, StreamSetup,
-    TURN_TIMEOUT, chat_usage_payload, gateway_turn_error, merge_usage, runs, validate_session_id,
-};
+use super::{GatewayState, validate_session_id};
 
 mod acp;
+mod actions;
 mod audit;
 mod config_admin;
 mod console;
 mod env;
+mod git;
+mod insights;
+mod logs;
 mod memory;
 mod models_admin;
 mod oidc;
+mod ops;
+mod plugins_admin;
 mod profiles_admin;
 mod pty;
+mod redact;
 mod scope;
 mod session_depth;
 pub(super) use session_depth::{
@@ -66,6 +62,7 @@ pub(super) use session_depth::{
 };
 mod skills_admin;
 mod tools_admin;
+mod webhooks;
 mod workspaces;
 mod ws;
 
@@ -78,7 +75,7 @@ pub(super) fn state_write_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-const VERSION: &str = match option_env!("HERMES_VERSION") {
+pub(super) const VERSION: &str = match option_env!("HERMES_VERSION") {
     Some(version) => version,
     None => "unknown",
 };
@@ -97,7 +94,6 @@ const MAX_TICKETS: usize = 256;
 const MAX_WS_CONNECTIONS: usize = 32;
 const MAX_TERMINAL_CONNECTIONS: usize = 4;
 const MAX_ACP_CONNECTIONS: usize = 16;
-const KEEPALIVE: Duration = Duration::from_secs(10);
 const INDEX_HTML: &str = include_str!("assets/index.html");
 const LOGIN_HTML: &str = include_str!("assets/login.html");
 const DASHBOARD_CSS: &str = include_str!("assets/dashboard.css");
@@ -194,6 +190,7 @@ pub(super) struct DashboardState {
     internal_credential: Mutex<Option<String>>,
     ws_connections: Mutex<HashMap<u64, WsConnectionRecord>>,
     next_ws_connection: AtomicU64,
+    actions: actions::ActionStore,
 }
 
 impl DashboardState {
@@ -253,7 +250,12 @@ impl DashboardState {
             internal_credential: Mutex::default(),
             ws_connections: Mutex::default(),
             next_ws_connection: AtomicU64::new(1),
+            actions: actions::ActionStore::default(),
         }
+    }
+
+    pub(in crate::api_server::dashboard) fn actions(&self) -> &actions::ActionStore {
+        &self.actions
     }
 
     pub(in crate::api_server::dashboard) fn pty_registry(&self) -> &pty::PtyRegistry {
@@ -1197,9 +1199,17 @@ fn unauthorized_response(request: &Request, reason: &'static str) -> Response {
     unauthorized_response_for(request.uri().path(), request.uri().query(), reason)
 }
 
+/// Whether `headers` carry a valid dashboard token/cookie credential (ignoring CSRF/host).
+pub(super) fn is_dashboard_authenticated(state: &GatewayState, headers: &HeaderMap) -> bool {
+    matches!(
+        authenticate(&state.dashboard, headers),
+        AuthOutcome::Authenticated(_)
+    )
+}
+
 /// Apply the dashboard host/auth/CSRF gate without a `Next` service. Returns a ready
 /// error response when the request must be rejected.
-fn gate_check(
+pub(super) fn gate_check(
     state: &GatewayState,
     method: &Method,
     path: &str,
@@ -1233,14 +1243,6 @@ fn gate_check(
 
 fn json_error(status: StatusCode, detail: impl Into<String>) -> Response {
     (status, Json(json!({"detail": detail.into()}))).into_response()
-}
-
-fn openai_gateway_error(status: StatusCode, message: &str, code: &str) -> Response {
-    (
-        status,
-        Json(json!({"error": {"message": message, "type": "invalid_request_error", "code": code}, "detail": message})),
-    )
-        .into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -1330,7 +1332,8 @@ pub(super) async fn compat_session_chat(
     if let Err(response) = gate_check(&state, &Method::POST, uri.path(), uri.query(), &headers) {
         return finish_dashboard_response(response, uri.path());
     }
-    let response = session_chat(State(state), Path(session_id), body).await;
+    let response =
+        super::sessions::chat_dashboard(State(state), Path(session_id), headers, body).await;
     finish_dashboard_response(response, uri.path())
 }
 
@@ -1366,7 +1369,8 @@ pub(super) async fn compat_session_chat_stream(
     if let Err(response) = gate_check(&state, &Method::POST, uri.path(), uri.query(), &headers) {
         return finish_dashboard_response(response, uri.path());
     }
-    let response = session_chat_stream(State(state), Path(session_id), body).await;
+    let response =
+        super::sessions::chat_stream_dashboard(State(state), Path(session_id), headers, body).await;
     finish_dashboard_response(response, uri.path())
 }
 
@@ -1607,6 +1611,19 @@ pub(super) fn router(state: GatewayState) -> Router {
             get(env::get_env).put(env::put_env).delete(env::delete_env),
         )
         .route("/api/env/reveal", post(env::reveal_env))
+        .route(
+            "/api/webhooks",
+            get(webhooks::list_webhooks).post(webhooks::create_webhook),
+        )
+        .route("/api/webhooks/enable", post(webhooks::enable_webhooks))
+        .route(
+            "/api/webhooks/{name}",
+            axum::routing::delete(webhooks::delete_webhook),
+        )
+        .route(
+            "/api/webhooks/{name}/enabled",
+            put(webhooks::set_webhook_enabled),
+        )
         .route("/api/model/info", get(models_admin::model_info))
         .route(
             "/api/model/recommended-default",
@@ -1642,6 +1659,7 @@ pub(super) fn router(state: GatewayState) -> Router {
             get(skills_admin::get_skill_content).put(skills_admin::update_skill_content),
         )
         .route("/api/skills/toggle", put(skills_admin::toggle_skill))
+        .route("/api/skills/lock", put(skills_admin::lock_skill))
         .route(
             "/api/skills/trust",
             get(skills_admin::get_trusted_dirs)
@@ -1692,6 +1710,10 @@ pub(super) fn router(state: GatewayState) -> Router {
         .route("/api/memory/provider", put(memory::select_provider))
         .route("/api/memory/reset", post(memory::reset_memory))
         .route(
+            "/api/memory/providers/{name}/setup",
+            post(memory::setup_provider),
+        )
+        .route(
             "/api/memory/providers/{name}/config",
             get(memory::get_provider_config).put(memory::put_provider_config),
         )
@@ -1714,6 +1736,11 @@ pub(super) fn router(state: GatewayState) -> Router {
         .route("/api/model/set", post(models_admin::model_set))
         .route("/api/pub", get(ws::pub_ws))
         .route("/api/events", get(ws::events_ws))
+        .merge(ops::router())
+        .merge(logs::router())
+        .merge(insights::router())
+        .merge(git::router())
+        .merge(plugins_admin::router())
         .with_state(state)
 }
 
@@ -2759,534 +2786,17 @@ async fn sessions_stats(State(state): State<GatewayState>) -> Response {
     }
 }
 
-fn parse_session_chat_body(body: &[u8]) -> Result<(String, Option<String>), Response> {
-    let value: Value = serde_json::from_slice(body).map_err(|_| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(ChatRequestError::openai("Invalid JSON in request body", None, None).0),
-        )
-            .into_response()
-    })?;
-    let object = value.as_object().ok_or_else(|| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": {"message": "Request body must be a JSON object", "type": "invalid_request_error"}})),
-        )
-            .into_response()
-    })?;
-    let explicit_system = object
-        .get("system_message")
-        .or_else(|| object.get("instructions"))
-        .map(|value| {
-            value.as_str().map(str::to_owned).ok_or_else(|| {
-                json_error(StatusCode::BAD_REQUEST, "system_message must be a string")
-            })
-        })
-        .transpose()?;
-    for key in ["message", "input", "content", "text"] {
-        if let Some(text) = object.get(key).and_then(Value::as_str) {
-            let text = text.trim();
-            if text.is_empty() {
-                return Err(json_error(
-                    StatusCode::BAD_REQUEST,
-                    "message must not be empty",
-                ));
-            }
-            return Ok((text.to_owned(), explicit_system));
-        }
-    }
-    if object.contains_key("messages") {
-        let turn = parse_chat_messages(&value)
-            .map_err(|error| (StatusCode::BAD_REQUEST, Json(error.0)).into_response())?;
-        return Ok((turn.user_message, explicit_system.or(turn.system_prompt)));
-    }
-    Err(json_error(
-        StatusCode::BAD_REQUEST,
-        "Missing required field 'message'",
-    ))
-}
-
-async fn require_existing_session(state: &GatewayState, session_id: &str) -> Result<(), Response> {
-    let root = state.profile_root.clone();
-    let id = session_id.to_owned();
-    match tokio::task::spawn_blocking(move || get_session_api(&root, &id)).await {
-        Ok(Ok(Some(_))) => Ok(()),
-        Ok(Ok(None)) => Err(openai_gateway_error(
-            StatusCode::NOT_FOUND,
-            &format!("Session not found: {session_id}"),
-            "session_not_found",
-        )),
-        Ok(Err(_)) => Err(openai_gateway_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Session database unavailable",
-            "session_db_unavailable",
-        )),
-        Err(_) => Err(openai_gateway_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Internal server error",
-            "internal_error",
-        )),
-    }
-}
-
-async fn acquire_turn_lease(
-    state: &GatewayState,
-    session_id: &str,
-) -> Option<hermes_sqlite::SessionLease> {
-    let root = state.profile_root.clone();
-    let id = session_id.to_owned();
-    tokio::task::spawn_blocking(move || hermes_sqlite::acquire_session_lease(&root, &id))
-        .await
-        .ok()
-        .and_then(Result::ok)
-}
-
-async fn session_chat(
-    State(state): State<GatewayState>,
-    Path(session_id): Path<String>,
-    body: Bytes,
-) -> Response {
-    let session = match validate_session_id(&session_id) {
-        Ok(id) => id,
-        Err(message) => {
-            return openai_gateway_error(StatusCode::BAD_REQUEST, message, "invalid_session_id");
-        }
-    };
-    if let Err(response) = require_existing_session(&state, &session_id).await {
-        return response;
-    }
-    let _lease = acquire_turn_lease(&state, &session_id).await;
-    let (user_message, system_prompt) = match parse_session_chat_body(&body) {
-        Ok(parsed) => parsed,
-        Err(response) => return response,
-    };
-    let Some(slot) = state.runs.begin_turn() else {
-        return runs::limited(state.runs.limit());
-    };
-    let turn = ChatTurn {
-        system_prompt,
-        history: Vec::new(),
-        user_message: user_message.clone(),
-        first_user: user_message,
-    };
-    let mut prepared = match super::prepare_gateway_turn(
-        &state.profile_root,
-        &state.processes,
-        &state.reviews,
-        RequestedSession::Named(session),
-        None,
-        &turn,
-        API_SERVER_PLATFORM,
-        None,
-    )
-    .await
-    {
-        Ok(prepared) => prepared,
-        Err(error) => return gateway_turn_error(&error),
-    };
-    let (sender, mut receiver) = mpsc::channel(16);
-    let input = prepared.input_text(&turn.user_message);
-    let task = run_turn(
-        &mut prepared.session,
-        &mut prepared.model,
-        &prepared.tools,
-        TurnInput::New(input),
-        sender,
-        CancellationToken::new(),
-        TurnLimits {
-            max_model_calls: prepared.max_model_calls,
-            timeout: TURN_TIMEOUT,
-            compaction: Some(prepared.compaction.clone()),
-        },
-    );
-    let drain = async {
-        let mut usage = TokenUsage::default();
-        while let Some(event) = receiver.recv().await {
-            if let TurnEvent::Usage { counts } = event {
-                usage = merge_usage(usage, counts);
-            }
-        }
-        usage
-    };
-    let (outcome, usage) = tokio::join!(task, drain);
-    drop(slot);
-    match outcome {
-        Ok(committed) => {
-            let session_id = prepared.session_id.clone();
-            if let Ok(id) = session_id.parse::<hermes_contracts::SessionId>() {
-                let _ = hermes_sqlite::set_session_identity(
-                    state.profile_root.clone(),
-                    id,
-                    "api_server",
-                    None,
-                )
-                .await;
-            }
-            prepared.review_after_turn().await;
-            let body = json!({
-                "object": "hermes.session.chat.completion",
-                "status": "completed",
-                "session_id": session_id,
-                "message": {"role": "assistant", "content": committed.response},
-                "usage": chat_usage_payload(usage),
-                "runtime": {},
-            });
-            let mut response = Json(body).into_response();
-            if let Ok(value) = HeaderValue::from_str(&session_id) {
-                response.headers_mut().insert("X-Hermes-Session-Id", value);
-            }
-            response
-        }
-        Err(TurnError::Cancelled) => openai_gateway_error(
-            StatusCode::BAD_GATEWAY,
-            "The configured model request failed",
-            "model_error",
-        ),
-        Err(_) => openai_gateway_error(
-            StatusCode::BAD_GATEWAY,
-            "The configured model request failed",
-            "model_error",
-        ),
-    }
-}
-
-struct SessionSseState {
-    receiver: mpsc::Receiver<TurnEvent>,
-    task: GatewayStreamTask,
-    approval_events: mpsc::UnboundedReceiver<Value>,
-    session_id: String,
-    run_id: String,
-    message_id: String,
-    user_message: String,
-    seq: u64,
-    usage: TokenUsage,
-    started: bool,
-    started_message: bool,
-    finished: bool,
-    pending: VecDeque<(&'static str, Map<String, Value>)>,
-    calls: super::CallLog,
-    _run: RunGuard,
-}
-
-impl SessionSseState {
-    fn payload(&mut self, mut fields: Map<String, Value>) -> Value {
-        self.seq += 1;
-        let mut payload = Map::new();
-        payload.insert("session_id".to_owned(), json!(self.session_id));
-        payload.insert("run_id".to_owned(), json!(self.run_id));
-        payload.insert("seq".to_owned(), json!(self.seq));
-        payload.insert("ts".to_owned(), json!(unix_now()));
-        for (key, value) in std::mem::take(&mut fields) {
-            payload.insert(key, value);
-        }
-        Value::Object(payload)
-    }
-
-    fn event(&mut self, name: &str, fields: Map<String, Value>) -> Event {
-        let payload = self.payload(fields);
-        Event::default().event(name).data(payload.to_string())
-    }
-
-    async fn next_event(&mut self) -> Option<Event> {
-        if !self.started {
-            self.started = true;
-            let mut fields = Map::new();
-            fields.insert(
-                "user_message".to_owned(),
-                json!({"role": "user", "content": self.user_message}),
-            );
-            fields.insert("runtime".to_owned(), json!({}));
-            return Some(self.event("run.started", fields));
-        }
-        if !self.started_message {
-            self.started_message = true;
-            let mut fields = Map::new();
-            fields.insert(
-                "message".to_owned(),
-                json!({"id": self.message_id, "role": "assistant"}),
-            );
-            return Some(self.event("message.started", fields));
-        }
-        loop {
-            if let Some((name, fields)) = self.pending.pop_front() {
-                return Some(self.event(name, fields));
-            }
-            if self.finished {
-                return None;
-            }
-            let received = tokio::select! {
-                event = self.receiver.recv() => event,
-                Some(payload) = self.approval_events.recv() => {
-                    let name = payload
-                        .get("event")
-                        .and_then(Value::as_str)
-                        .unwrap_or("approval.request")
-                        .to_owned();
-                    let mut fields = Map::new();
-                    fields.insert("message_id".to_owned(), json!(self.message_id));
-                    fields.insert(
-                        if name == "clarify.request" {
-                            "clarify".to_owned()
-                        } else {
-                            "approval".to_owned()
-                        },
-                        payload,
-                    );
-                    return Some(self.event(&name, fields));
-                }
-            };
-            match received {
-                Some(TurnEvent::Text { delta }) if !delta.is_empty() => {
-                    let mut fields = Map::new();
-                    fields.insert("message_id".to_owned(), json!(self.message_id));
-                    fields.insert("delta".to_owned(), json!(delta));
-                    return Some(self.event("assistant.delta", fields));
-                }
-                Some(TurnEvent::Usage { counts }) => {
-                    self.usage = merge_usage(self.usage, counts);
-                }
-                Some(TurnEvent::ToolStarted { id, name }) => {
-                    if name.starts_with('_') {
-                        continue;
-                    }
-                    let mut fields = Map::new();
-                    fields.insert("message_id".to_owned(), json!(self.message_id));
-                    fields.insert("tool_name".to_owned(), json!(name));
-                    fields.insert("tool_id".to_owned(), json!(id));
-                    return Some(self.event("tool.started", fields));
-                }
-                Some(TurnEvent::ToolFinished { id }) => {
-                    let name = self
-                        .calls
-                        .lock()
-                        .ok()
-                        .and_then(|calls| calls.get(&id).map(|call| call.name.clone()))
-                        .unwrap_or_default();
-                    let mut fields = Map::new();
-                    fields.insert("message_id".to_owned(), json!(self.message_id));
-                    fields.insert("tool_name".to_owned(), json!(name));
-                    fields.insert("tool_id".to_owned(), json!(id));
-                    return Some(self.event("tool.completed", fields));
-                }
-                Some(_) => {}
-                None => {
-                    self.finished = true;
-                    let task_result = if let Some(task) = self.task.task.as_mut() {
-                        let result = task.await;
-                        self.task.task.take();
-                        Some(result)
-                    } else {
-                        None
-                    };
-                    match task_result {
-                        Some(Ok(Ok(committed))) => {
-                            let mut completed = Map::new();
-                            completed.insert("session_id".to_owned(), json!(self.session_id));
-                            completed.insert("message_id".to_owned(), json!(self.message_id));
-                            completed.insert("content".to_owned(), json!(committed.response));
-                            completed.insert("usage".to_owned(), chat_usage_payload(self.usage));
-                            completed.insert("runtime".to_owned(), json!({}));
-                            self.pending.push_back(("assistant.completed", completed));
-                            let mut run_completed = Map::new();
-                            run_completed.insert("session_id".to_owned(), json!(self.session_id));
-                            run_completed.insert("message_id".to_owned(), json!(self.message_id));
-                            run_completed
-                                .insert("usage".to_owned(), chat_usage_payload(self.usage));
-                            run_completed.insert("runtime".to_owned(), json!({}));
-                            self.pending.push_back(("run.completed", run_completed));
-                            self.pending.push_back(("done", Map::new()));
-                        }
-                        Some(Ok(Err(TurnError::Cancelled))) => {
-                            let mut fields = Map::new();
-                            fields.insert("message".to_owned(), json!("The turn was cancelled"));
-                            self.pending.push_back(("error", fields));
-                            self.pending.push_back(("done", Map::new()));
-                        }
-                        _ => {
-                            let mut fields = Map::new();
-                            fields.insert(
-                                "message".to_owned(),
-                                json!("The configured model request failed"),
-                            );
-                            self.pending.push_back(("error", fields));
-                            self.pending.push_back(("done", Map::new()));
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-async fn session_chat_stream(
-    State(state): State<GatewayState>,
-    Path(session_id): Path<String>,
-    body: Bytes,
-) -> Response {
-    let session = match validate_session_id(&session_id) {
-        Ok(id) => id,
-        Err(message) => {
-            return openai_gateway_error(StatusCode::BAD_REQUEST, message, "invalid_session_id");
-        }
-    };
-    if let Err(response) = require_existing_session(&state, &session_id).await {
-        return response;
-    }
-    let lease = acquire_turn_lease(&state, &session_id).await;
-    let (user_message, system_prompt) = match parse_session_chat_body(&body) {
-        Ok(parsed) => parsed,
-        Err(response) => return response,
-    };
-    let Some(slot) = state.runs.begin_turn() else {
-        return runs::limited(state.runs.limit());
-    };
-    let run_id = format!("run_{}", Uuid::new_v4().simple());
-    let message_id = format!("msg_{}", Uuid::new_v4().simple());
-    let completion_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
-    let resolved_session_id = session.to_string();
-    let turn = ChatTurn {
-        system_prompt,
-        history: Vec::new(),
-        user_message: user_message.clone(),
-        first_user: user_message,
-    };
-    let (approval_events, approval_receiver) = mpsc::unbounded_channel();
-    let stream_setup = StreamSetup {
-        registry: Arc::clone(&state.approvals),
-        clarify: Arc::clone(&state.clarify),
-        run_id: completion_id.clone(),
-        events: approval_events,
-    };
-    let mut prepared = match super::prepare_gateway_turn(
-        &state.profile_root,
-        &state.processes,
-        &state.reviews,
-        RequestedSession::Named(session),
-        Some(stream_setup),
-        &turn,
-        API_SERVER_PLATFORM,
-        None,
-    )
-    .await
-    {
-        Ok(prepared) => prepared,
-        Err(error) => return gateway_turn_error(&error),
-    };
-    state
-        .approvals
-        .register(&completion_id, &state.idempotency_scope);
-    let guard = RunGuard {
-        registry: Arc::clone(&state.approvals),
-        run_id: completion_id,
-    };
-    let calls = Arc::clone(&prepared.tools.calls);
-    let cancel = state.runs.register_session_stream(
-        &state.idempotency_scope,
-        &run_id,
-        &resolved_session_id,
-        &state.model_name,
-    );
-    let task_cancel = cancel.clone();
-    let runs_for_task = Arc::clone(&state.runs);
-    let run_id_for_task = run_id.clone();
-    let message_id_for_task = message_id.clone();
-    let session_id_for_task = resolved_session_id.clone();
-    let (sender, receiver) = mpsc::channel(16);
-    let content = turn.user_message.clone();
-    let profile_root = state.profile_root.clone();
-    let identity_session = resolved_session_id.clone();
-    let task = tokio::spawn(async move {
-        let _slot = slot;
-        let _lease = lease;
-        runs_for_task.mark_running(&run_id_for_task);
-        let content = prepared.input_text(&content);
-        let result = run_turn(
-            &mut prepared.session,
-            &mut prepared.model,
-            &prepared.tools,
-            TurnInput::New(content),
-            sender,
-            task_cancel,
-            TurnLimits {
-                max_model_calls: prepared.max_model_calls,
-                timeout: TURN_TIMEOUT,
-                compaction: Some(prepared.compaction.clone()),
-            },
-        )
-        .await;
-        let mut status_fields = Map::new();
-        status_fields.insert("session_id".to_owned(), json!(session_id_for_task));
-        status_fields.insert("message_id".to_owned(), json!(message_id_for_task));
-        let (status, output, error) = match &result {
-            Ok(committed) => ("completed", Some(committed.response.clone()), None),
-            Err(TurnError::Cancelled) => ("cancelled", None, None),
-            Err(_) => (
-                "failed",
-                None,
-                Some("The configured model request failed".to_owned()),
-            ),
-        };
-        if let Some(output) = output {
-            status_fields.insert("output".to_owned(), json!(output));
-        }
-        if let Some(error) = error {
-            status_fields.insert("error".to_owned(), json!(error));
-        }
-        runs_for_task.finish(&run_id_for_task, status, status_fields);
-        if result.is_ok() {
-            if let Ok(id) = identity_session.parse::<hermes_contracts::SessionId>() {
-                let _ =
-                    hermes_sqlite::set_session_identity(profile_root, id, "api_server", None).await;
-            }
-            prepared.review_after_turn().await;
-        }
-        result
-    });
-    let sse_state = SessionSseState {
-        receiver,
-        task: GatewayStreamTask {
-            cancel,
-            task: Some(task),
-            cleanup_grace: Duration::from_secs(2),
-        },
-        approval_events: approval_receiver,
-        session_id: resolved_session_id.clone(),
-        run_id,
-        message_id,
-        seq: 0,
-        usage: TokenUsage::default(),
-        started: false,
-        started_message: false,
-        finished: false,
-        user_message: turn.user_message.clone(),
-        pending: VecDeque::new(),
-        calls,
-        _run: guard,
-    };
-    let stream = stream::unfold(sse_state, |mut state| async move {
-        state
-            .next_event()
-            .await
-            .map(|event| (Ok::<_, Infallible>(event), state))
-    });
-    let mut response = Sse::new(stream)
-        .keep_alive(KeepAlive::new().interval(KEEPALIVE))
-        .into_response();
-    if let Ok(value) = HeaderValue::from_str(&resolved_session_id) {
-        response.headers_mut().insert("X-Hermes-Session-Id", value);
-    }
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    response
-}
-
 #[cfg(test)]
 mod admin_tests;
 
 #[cfg(test)]
+mod chat_runtime_tests;
+
+#[cfg(test)]
 mod models_admin_tests;
 
+#[cfg(test)]
+mod ops_tests;
 #[cfg(test)]
 mod session_tests;
 #[cfg(test)]

@@ -500,6 +500,9 @@ impl RpcServer {
             "session.branch_whole" => self.session_branch(params, peer, true).await?,
             "session.branch_stored" => self.session_branch_stored(params, peer).await?,
             "session.mutate" => self.session_mutate(params, peer).await?,
+            "rollback.list" => self.rollback_list(params).await?,
+            "rollback.diff" => self.rollback_diff(params).await?,
+            "rollback.restore" => self.rollback_restore(params).await?,
             "session.control.read" => self.session_control_read(params).await?,
             "session.control" => self.session_control(params).await?,
             "config.get" => self.config_get(params).await?,
@@ -1565,11 +1568,225 @@ impl RpcServer {
         }))
     }
 
+    fn checkpoint_manager_for(
+        &self,
+        session_id: &str,
+    ) -> Option<Arc<hermes_tools::checkpoints::CheckpointManager>> {
+        let source = hermes_config::profile_config::read_config(&self.inner.profile_root)
+            .unwrap_or_default();
+        hermes_tools::checkpoints::CheckpointManager::from_profile_config(
+            &self.inner.profile_root,
+            &source,
+            Some(session_id),
+        )
+    }
+
+    fn session_cwd_and_id(session: &Arc<LiveSession>) -> (String, String) {
+        let state = lock(&session.state);
+        (state.cwd.clone(), session.id.clone())
+    }
+
+    fn undo_hint_for(&self, session: &Arc<LiveSession>, since: Option<f64>) -> Option<Value> {
+        let since = since?;
+        let (cwd, session_id) = Self::session_cwd_and_id(session);
+        let manager = self.checkpoint_manager_for(&session_id)?;
+        hermes_tools::checkpoints::undo_hint_payload(Some(&manager), &cwd, Some(since))
+            .map(|hint| hint.to_json())
+    }
+
+    async fn undo_span_before(&self, id: &SessionId, turns: usize) -> Option<f64> {
+        let rows =
+            hermes_sqlite::session_export_messages(self.inner.profile_root.clone(), id.clone())
+                .await
+                .ok()?;
+        let mut stamps = Vec::with_capacity(rows.len());
+        let mut user_indices = Vec::new();
+        for row in &rows {
+            let Ok(message) = serde_json::from_str::<Message>(&row.payload) else {
+                continue;
+            };
+            if matches!(message, Message::User { .. }) {
+                user_indices.push(stamps.len());
+            }
+            stamps.push(hermes_tools::checkpoints::UndoMessageStamp {
+                timestamp: row.timestamp,
+                compaction_summary: false,
+            });
+        }
+        if user_indices.is_empty() {
+            return None;
+        }
+        let cut = user_indices.len().saturating_sub(turns.max(1));
+        let target_index = user_indices[cut];
+        let target_timestamp = stamps.get(target_index).and_then(|stamp| stamp.timestamp);
+        hermes_tools::checkpoints::undo_span_start(
+            target_timestamp,
+            stamps[..target_index].iter().map(|stamp| stamp.timestamp),
+        )
+    }
+
+    async fn rollback_list(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let session = self.resolve_live(params)?;
+        let (cwd, session_id) = Self::session_cwd_and_id(&session);
+        let Some(manager) = self.checkpoint_manager_for(&session_id) else {
+            return Ok(json!({"enabled": false, "checkpoints": []}));
+        };
+        let checkpoints = manager
+            .list_checkpoints(&cwd)
+            .into_iter()
+            .map(|entry| {
+                json!({
+                    "hash": entry.hash,
+                    "timestamp": entry.timestamp,
+                    "message": entry.reason,
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut result = json!({"enabled": true, "checkpoints": checkpoints});
+        if let Some(since) = params.get("undo_since").and_then(Value::as_f64)
+            && let Some(hint) =
+                hermes_tools::checkpoints::undo_hint_payload(Some(&manager), &cwd, Some(since))
+        {
+            result["undo_hint"] = hint.to_json();
+        }
+        Ok(result)
+    }
+
+    async fn rollback_diff(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let session = self.resolve_live(params)?;
+        let (cwd, session_id) = Self::session_cwd_and_id(&session);
+        let target = param_string(params, "hash");
+        if target.is_empty() {
+            return Err(RpcError::new(TEXT_REQUIRED, "hash required"));
+        }
+        let Some(manager) = self.checkpoint_manager_for(&session_id) else {
+            return Ok(
+                json!({"success": false, "stat": "", "diff": "", "error": "Checkpoints are not enabled."}),
+            );
+        };
+        let resolved = hermes_tools::checkpoints::resolve_checkpoint_ref(
+            &manager.list_checkpoints(&cwd),
+            &target,
+        )
+        .map_err(|error| RpcError::new(TEXT_REQUIRED, error))?;
+        let result = tokio::task::spawn_blocking(move || manager.diff(&cwd, &resolved))
+            .await
+            .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?;
+        Ok(result.to_json())
+    }
+
+    async fn rollback_restore(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let session = self.resolve_live(params)?;
+        let target = param_string(params, "hash");
+        if target.is_empty() {
+            return Err(RpcError::new(TEXT_REQUIRED, "hash required"));
+        }
+        let all = match params.get("all") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => {
+                return Err(
+                    RpcError::invalid_params("invalid params: all must be a boolean").with_data(
+                        json!({
+                            "reason": "invalid_params",
+                            "field": "all",
+                            "detail": "must be a boolean"
+                        }),
+                    ),
+                );
+            }
+        };
+        let file_path = params
+            .get("file_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned);
+        let (cwd, session_id) = Self::session_cwd_and_id(&session);
+        let running = lock(&session.state).running;
+        if file_path.is_none() && running {
+            return Err(RpcError::new(SESSION_BUSY, "session busy"));
+        }
+        let Some(manager) = self.checkpoint_manager_for(&session_id) else {
+            return Ok(json!({"success": false, "error": "Checkpoints are not enabled."}));
+        };
+        let resolved = hermes_tools::checkpoints::resolve_checkpoint_ref(
+            &manager.list_checkpoints(&cwd),
+            &target,
+        )
+        .map_err(|error| RpcError::new(TEXT_REQUIRED, error))?;
+        let taken = if file_path.is_none() {
+            hermes_tools::checkpoints::checkpoint_taken_at(&manager, &cwd, &resolved)
+        } else {
+            None
+        };
+        let restore_manager = Arc::clone(&manager);
+        let restore_cwd = cwd.clone();
+        let restore_hash = resolved.clone();
+        let restore_path = file_path.clone();
+        let safe = file_path.is_none() && !all;
+        let mut result = tokio::task::spawn_blocking(move || {
+            restore_manager.restore(&restore_cwd, &restore_hash, restore_path.as_deref(), safe)
+        })
+        .await
+        .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?
+        .to_json();
+        if result.get("success").and_then(Value::as_bool) == Some(true) && file_path.is_none() {
+            let mut history_removed = 0usize;
+            let rows = hermes_sqlite::session_export_messages(
+                self.inner.profile_root.clone(),
+                session_id
+                    .parse::<SessionId>()
+                    .map_err(|_| RpcError::new(SESSION_OPERATION_FAILED, "invalid session id"))?,
+            )
+            .await
+            .unwrap_or_default();
+            let mut stamps = Vec::with_capacity(rows.len());
+            let mut user_indices = Vec::new();
+            for row in &rows {
+                let Ok(message) = serde_json::from_str::<Message>(&row.payload) else {
+                    continue;
+                };
+                if matches!(message, Message::User { .. }) {
+                    user_indices.push(stamps.len());
+                }
+                stamps.push(hermes_tools::checkpoints::UndoMessageStamp {
+                    timestamp: row.timestamp,
+                    compaction_summary: false,
+                });
+            }
+            if hermes_tools::checkpoints::rollback_rewinds_newest_turn(
+                &stamps,
+                &user_indices,
+                taken,
+            ) && let Ok(mut sqlite) = SqliteSession::open(
+                self.inner.profile_root.clone(),
+                session_id
+                    .parse::<SessionId>()
+                    .map_err(|_| RpcError::new(SESSION_OPERATION_FAILED, "invalid session id"))?,
+                true,
+            )
+            .await
+                && let Ok(rewound) = sqlite.rewind_user_turns(1).await
+            {
+                history_removed = rewound.removed.len();
+                let messages = sqlite.load().await.unwrap_or_default();
+                {
+                    let mut state = lock(&session.state);
+                    state.messages = messages;
+                    state.last_active = now_secs();
+                }
+            }
+            result["history_removed"] = json!(history_removed);
+        }
+        Ok(result)
+    }
+
     async fn undo_turns(
         &self,
         session: &Arc<LiveSession>,
         turns: usize,
-    ) -> Result<(usize, Option<String>), RpcError> {
+    ) -> Result<(usize, Option<String>, Option<f64>), RpcError> {
         if lock(&session.state).running {
             return Err(RpcError::new(SESSION_BUSY, "session busy"));
         }
@@ -1578,6 +1795,7 @@ impl RpcServer {
             .id
             .parse()
             .map_err(|_| RpcError::new(SESSION_OPERATION_FAILED, "invalid session id"))?;
+        let undo_since = self.undo_span_before(&id, turns).await;
         match SqliteSession::open(self.inner.profile_root.clone(), id, true).await {
             Ok(mut sqlite) => {
                 let rewound = sqlite.rewind_user_turns(turns).await.map_err(|error| {
@@ -1600,7 +1818,7 @@ impl RpcServer {
                     state.messages = messages;
                     state.last_active = now_secs();
                 }
-                Ok((rewound.removed.len(), prefill))
+                Ok((rewound.removed.len(), prefill, undo_since))
             }
             Err(error) if error.as_ref().downcast_ref::<SessionNotFound>().is_some() => {
                 let mut state = lock(&session.state);
@@ -1626,7 +1844,7 @@ impl RpcServer {
                     _ => None,
                 });
                 state.last_active = now_secs();
-                Ok((removed.len(), prefill))
+                Ok((removed.len(), prefill, None))
             }
             Err(error) => Err(RpcError::new(5008, format!("undo: {error}"))),
         }
@@ -1634,8 +1852,12 @@ impl RpcServer {
 
     async fn session_undo(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
         let session = self.resolve_live(params)?;
-        let (removed, _prefill) = self.undo_turns(&session, 1).await?;
-        Ok(json!({"removed": removed}))
+        let (removed, _prefill, undo_since) = self.undo_turns(&session, 1).await?;
+        let mut result = json!({"removed": removed});
+        if let Some(hint) = self.undo_hint_for(&session, undo_since) {
+            result["undo_hint"] = hint;
+        }
+        Ok(result)
     }
 
     async fn session_cwd_set(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
@@ -2440,15 +2662,145 @@ impl RpcServer {
                             )
                         })?
                 };
-                let (removed, prefill) = self.undo_turns(&session, turns).await?;
+                let (removed, prefill, undo_since) = self.undo_turns(&session, turns).await?;
                 let turn_word = if turns == 1 { "turn" } else { "turns" };
+                let mut notice = format!(
+                    "↶ Undid {turns} {turn_word} ({removed} message(s)). Edit and resubmit, or send a new message."
+                );
+                if let Some(hint) = self.undo_hint_for(&session, undo_since)
+                    && let Some(text) = hint.get("text").and_then(Value::as_str)
+                {
+                    notice.push('\n');
+                    notice.push_str(text);
+                }
                 Ok(json!({
                     "type": "prefill",
                     "message": prefill.unwrap_or_default(),
-                    "notice": format!(
-                        "↶ Undid {turns} {turn_word} ({removed} message(s)). Edit and resubmit, or send a new message."
-                    ),
+                    "notice": notice,
                 }))
+            }
+            "rollback" => {
+                let session = require_live()?;
+                let (cwd, session_id) = Self::session_cwd_and_id(&session);
+                let Some(manager) = self.checkpoint_manager_for(&session_id) else {
+                    return exec(
+                        "Checkpoints are not enabled.\nEnable in config.yaml:\n```\ncheckpoints:\n  enabled: true\n```"
+                            .to_owned(),
+                    );
+                };
+                let tokens: Vec<&str> = arg.split_whitespace().collect();
+                let restore_all = tokens.iter().any(|token| {
+                    matches!(token.to_ascii_lowercase().as_str(), "--all" | "--force")
+                });
+                let args: Vec<&str> = tokens
+                    .into_iter()
+                    .filter(|token| {
+                        !matches!(token.to_ascii_lowercase().as_str(), "--all" | "--force")
+                    })
+                    .collect();
+                if args.is_empty() {
+                    return exec(hermes_tools::checkpoints::format_checkpoint_list(
+                        &manager.list_checkpoints(&cwd),
+                        &cwd,
+                    ));
+                }
+                if args[0].eq_ignore_ascii_case("diff") {
+                    if args.len() < 2 {
+                        return exec("Usage: /rollback diff <N>".to_owned());
+                    }
+                    let checkpoints = manager.list_checkpoints(&cwd);
+                    if checkpoints.is_empty() {
+                        return exec(format!("No checkpoints found for {cwd}"));
+                    }
+                    let hash = match hermes_tools::checkpoints::resolve_checkpoint_ref(
+                        &checkpoints,
+                        args[1],
+                    ) {
+                        Ok(hash) => hash,
+                        Err(error) => return exec(error),
+                    };
+                    let result = manager.diff(&cwd, &hash);
+                    if !result.success {
+                        return exec(format!(
+                            "\u{274c} {}",
+                            result.error.unwrap_or_else(|| "Could not generate diff".into())
+                        ));
+                    }
+                    if result.stat.is_empty() && result.diff.is_empty() {
+                        return exec("No changes since this checkpoint.".to_owned());
+                    }
+                    let mut output = String::new();
+                    if !result.stat.is_empty() {
+                        output.push_str(&result.stat);
+                        output.push('\n');
+                    }
+                    if !result.diff.is_empty() {
+                        let lines: Vec<&str> = result.diff.lines().collect();
+                        output.push_str(&lines[..lines.len().min(80)].join("\n"));
+                        if lines.len() > 80 {
+                            output.push_str(&format!(
+                                "\n... ({} more lines, showing first 80)",
+                                lines.len() - 80
+                            ));
+                        }
+                    }
+                    return exec(output);
+                }
+                let checkpoints = manager.list_checkpoints(&cwd);
+                if checkpoints.is_empty() {
+                    return exec(format!("No checkpoints found for {cwd}"));
+                }
+                let hash = match hermes_tools::checkpoints::resolve_checkpoint_ref(
+                    &checkpoints,
+                    args[0],
+                ) {
+                    Ok(hash) => hash,
+                    Err(error) => return exec(error),
+                };
+                let file_path = args.get(1).copied();
+                let safe = !restore_all && file_path.is_none();
+                let result = manager.restore(&cwd, &hash, file_path, safe);
+                if !result.success {
+                    return exec(format!(
+                        "\u{274c} {}",
+                        result.error.unwrap_or_else(|| "Restore failed".into())
+                    ));
+                }
+                let restored_to = result.restored_to.unwrap_or_default();
+                let reason = result.reason.unwrap_or_default();
+                let mut output = match file_path {
+                    Some(file) => format!(
+                        "\u{2705} Restored {file} from checkpoint {restored_to}: {reason}"
+                    ),
+                    None => format!("Restored to checkpoint {restored_to}: {reason}"),
+                };
+                for (field, label) in [
+                    (&result.skipped_user_edits, "\u{21b7} Kept your hand-edits"),
+                    (
+                        &result.skipped_oversize,
+                        "\u{21b7} Kept (too large for checkpoints, no stored copy to revert to)",
+                    ),
+                    (&result.failed_deletes, "\u{26a0}\u{fe0f} Could not remove (left in place)"),
+                ] {
+                    if let Some(files) = field.as_ref().filter(|files| !files.is_empty()) {
+                        let mut shown = files
+                            .iter()
+                            .take(5)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        if files.len() > 5 {
+                            shown.push_str(&format!(" (+{} more)", files.len() - 5));
+                        }
+                        output.push('\n');
+                        output.push_str(&format!("{label}: {shown}"));
+                        if label.contains("hand-edits") {
+                            output.push_str("\nUse /rollback <N> --all to restore those too.");
+                        }
+                    }
+                }
+                output.push_str("\nA pre-rollback snapshot was saved automatically.");
+                exec(output)
             }
             "memory" => {
                 let root = self.inner.profile_root.clone();
@@ -2871,7 +3223,7 @@ impl RpcServer {
             }));
         }
         let turns = prompts.len() - number + 1;
-        let (removed, prefill) = self.undo_turns(session, turns).await?;
+        let (removed, prefill, _undo_since) = self.undo_turns(session, turns).await?;
         let notice = format!(
             "\u{21ba} Rewound to prompt {number} ({removed} message(s) archived). Edit and resubmit, or send a new message."
         );
@@ -6404,6 +6756,9 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
         "session.usage" => Some(&["session_id", "profile"]),
         "session.stats" => Some(&["session_id"]),
         "session.undo" => Some(&["session_id", "profile", "intent"]),
+        "rollback.list" => Some(&["session_id", "profile", "undo_since", "undo_message_id"]),
+        "rollback.restore" => Some(&["session_id", "profile", "hash", "file_path", "all"]),
+        "rollback.diff" => Some(&["session_id", "profile", "hash"]),
         "session.cwd.set" => Some(&["session_id", "profile", "cwd"]),
         "session.workspace.move" => Some(&["session_key", "cwd", "profile"]),
         "session.control.read" => Some(&["session_id", "profile"]),

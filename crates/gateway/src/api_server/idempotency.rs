@@ -125,6 +125,24 @@ impl<T: Send + Sync + 'static> IdempotencyCache<T> {
         }
     }
 
+    /// Replay a completed value for `key` when its fingerprint matches.
+    pub(super) fn lookup(&self, key: &str, fingerprint: &str) -> Option<Arc<T>> {
+        let mut state = lock(&self.state);
+        state.purge();
+        state
+            .store
+            .get(key)
+            .filter(|entry| entry.fingerprint == fingerprint)
+            .map(|entry| Arc::clone(&entry.value))
+    }
+
+    /// Store a completed value for `key` when no matching entry is present.
+    pub(super) fn store(&self, key: String, fingerprint: String, value: T) {
+        let mut state = lock(&self.state);
+        state.purge();
+        state.insert(key, fingerprint, Arc::new(value));
+    }
+
     /// Replay the stored answer for `key` when its fingerprint matches, join a run already
     /// in flight for the same key and fingerprint, or start `compute` as a detached task
     /// so a client that disconnects does not cancel the shared run.

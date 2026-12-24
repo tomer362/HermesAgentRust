@@ -502,7 +502,11 @@ pub fn catalog_for_dashboard(profile_root: &Path) -> Result<Vec<serde_json::Valu
     Ok(skills
         .into_iter()
         .map(|skill| {
-            let record = crate::skill_usage::get_record(profile_root, &skill.name);
+            // Locks are keyed by the skill's directory (what the write guards resolve); usage
+            // telemetry is keyed by the load name, matching upstream `GET /api/skills`.
+            let directory_name = skill.path.rsplit('/').next().unwrap_or(skill.name.as_str());
+            let lock_record = crate::skill_usage::get_record(profile_root, directory_name);
+            let usage_record = crate::skill_usage::get_record(profile_root, &skill.name);
             let provenance = crate::skill_usage::provenance(profile_root, &skill.name);
             serde_json::json!({
                 "name": skill.name,
@@ -510,8 +514,8 @@ pub fn catalog_for_dashboard(profile_root: &Path) -> Result<Vec<serde_json::Valu
                 "category": skill.category,
                 "path": skill.path,
                 "enabled": skill.enabled,
-                "locked": record.get("locked").and_then(serde_json::Value::as_bool).unwrap_or(false),
-                "usage": record.get("use_count").and_then(serde_json::Value::as_i64).unwrap_or(0),
+                "locked": lock_record.get("locked").and_then(serde_json::Value::as_bool).unwrap_or(false),
+                "usage": crate::skill_usage::activity_count(&usage_record),
                 "provenance": provenance,
             })
         })
