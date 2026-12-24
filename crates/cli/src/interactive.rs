@@ -561,6 +561,16 @@ fn rewind_error(error: &AdapterError) -> String {
 }
 
 impl Repl {
+    /// Current reasoning display settings, re-read each turn so `/reasoning
+    /// show|hide|full|clamp` takes effect immediately.
+    fn reasoning_display_config(&self) -> hermes_config::display::ReasoningDisplayConfig {
+        crate::profiles::read_config(&self.root)
+            .ok()
+            .and_then(|source| hermes_config::model::ModelConfig::parse(&source).ok())
+            .map(|config| config.display)
+            .unwrap_or_default()
+    }
+
     /// Upgrade an adaptive `auto` chat from the 5m start tier to 1h after its 5m entry first
     /// expires (a pause over five minutes) or when its session already upgraded.
     fn upgrade_cache_tier_if_paused(&mut self) {
@@ -4980,6 +4990,7 @@ pub async fn run(setup: Setup) -> Result<()> {
         repl.model.set_api_note(repl.pending_note.take());
         repl.agent_started = true;
         repl.upgrade_cache_tier_if_paused();
+        let display = repl.reasoning_display_config();
         let result = {
             let mut tracked =
                 hermes_providers::prompt_cache_lifecycle::PromptCacheTrackingSession::new(
@@ -4996,6 +5007,7 @@ pub async fn run(setup: Setup) -> Result<()> {
                 TURN_TIMEOUT,
                 repl.compaction.clone(),
                 repl.json,
+                display.show_for_platform(Some("cli")),
             )
             .await
         };

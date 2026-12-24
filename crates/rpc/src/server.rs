@@ -135,6 +135,7 @@ struct LiveState {
     model: Option<String>,
     provider: Option<String>,
     reasoning_effort: String,
+    show_reasoning: bool,
     parent_session_id: Option<String>,
     messages: Vec<Message>,
     queued: VecDeque<QueuedPrompt>,
@@ -644,6 +645,7 @@ impl RpcServer {
             "provider": provider,
             "reasoning_effort": state.reasoning_effort,
             "reasoning_effort_wire": state.reasoning_effort,
+            "show_reasoning": state.show_reasoning,
             "service_tier": "",
             "fast": false,
             "yolo": false,
@@ -831,6 +833,7 @@ impl RpcServer {
             .filter(|provider| !provider.is_empty())
             .map(str::to_owned);
         let now = now_secs();
+        let show_reasoning = self.default_show_reasoning();
         let session = Arc::new(LiveSession {
             id: id.clone(),
             state: Mutex::new(LiveState {
@@ -846,6 +849,7 @@ impl RpcServer {
                 model,
                 provider,
                 reasoning_effort,
+                show_reasoning,
                 parent_session_id: None,
                 messages: Vec::new(),
                 queued: VecDeque::new(),
@@ -998,6 +1002,7 @@ impl RpcServer {
             .as_ref()
             .and_then(|metadata| metadata.started_at.or(metadata.last_active))
             .unwrap_or(now);
+        let show_reasoning = self.default_show_reasoning();
         let session = Arc::new(LiveSession {
             id: stored_id.clone(),
             state: Mutex::new(LiveState {
@@ -1017,6 +1022,7 @@ impl RpcServer {
                     .as_ref()
                     .and_then(|metadata| metadata.provider.clone()),
                 reasoning_effort: String::new(),
+                show_reasoning,
                 parent_session_id: metadata
                     .as_ref()
                     .and_then(|metadata| metadata.parent_session_id.clone()),
@@ -3968,6 +3974,7 @@ impl RpcServer {
             RpcError::new(SESSION_OPERATION_FAILED, format!("branch failed: {error}"))
         })?;
         let now = now_secs();
+        let show_reasoning = self.default_show_reasoning();
         let session = Arc::new(LiveSession {
             id,
             state: Mutex::new(LiveState {
@@ -3983,6 +3990,7 @@ impl RpcServer {
                 model,
                 provider,
                 reasoning_effort,
+                show_reasoning,
                 parent_session_id: Some(parent_key),
                 messages: history,
                 queued: VecDeque::new(),
@@ -4296,13 +4304,28 @@ impl RpcServer {
             }
             "reasoning" => {
                 let session_id = param_string(params, "session_id");
-                let value = if !session_id.is_empty() {
+                let (value, show) = if !session_id.is_empty() {
                     let session = self.resolve_live(params)?;
-                    lock(&session.state).reasoning_effort.clone()
+                    let state = lock(&session.state);
+                    (state.reasoning_effort.clone(), state.show_reasoning)
                 } else {
-                    String::new()
+                    (String::new(), self.default_show_reasoning())
                 };
-                Ok(json!({"key": "reasoning", "value": value}))
+                Ok(json!({
+                    "key": "reasoning",
+                    "value": value,
+                    "display": if show { "show" } else { "hide" },
+                }))
+            }
+            "show_reasoning" => {
+                let session_id = param_string(params, "session_id");
+                let show = if !session_id.is_empty() {
+                    let session = self.resolve_live(params)?;
+                    lock(&session.state).show_reasoning
+                } else {
+                    self.default_show_reasoning()
+                };
+                Ok(json!({"key": "show_reasoning", "value": show}))
             }
             "busy" => Ok(json!({
                 "key": "busy",
@@ -4348,6 +4371,62 @@ impl RpcServer {
             }
             "reasoning" => {
                 let session_id = param_string(params, "session_id");
+                let raw = value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| RpcError::new(TEXT_REQUIRED, "reasoning value required"))?;
+                let word = raw.to_ascii_lowercase();
+                let display_toggle = match word.as_str() {
+                    "show" | "on" => Some((true, "show", "show_reasoning", true)),
+                    "hide" | "off" => Some((true, "hide", "show_reasoning", false)),
+                    "full" | "all" => Some((false, "full", "reasoning_full", true)),
+                    "clamp" | "collapse" | "short" => {
+                        Some((false, "clamp", "reasoning_full", false))
+                    }
+                    _ => None,
+                };
+                if let Some((updates_session, reported, config_key, flag)) = display_toggle {
+                    if updates_session && !session_id.is_empty() {
+                        let session = self.resolve_live(params)?;
+                        {
+                            let mut state = lock(&session.state);
+                            state.show_reasoning = flag;
+                            state.last_active = now_secs();
+                        }
+                        let info = {
+                            let state = lock(&session.state);
+                            self.session_info(&session.id, &state)
+                        };
+                        self.emit(&session.id, "session.info", Some(info));
+                    }
+                    let root = self.inner.profile_root.clone();
+                    let value = if flag { "true" } else { "false" }.to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        hermes_config::profile_config::set_config_value(
+                            &root, "display", config_key, &value,
+                        )
+                    })
+                    .await
+                    .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?
+                    .map_err(|error| {
+                        RpcError::new(
+                            SESSION_OPERATION_FAILED,
+                            format!("write config failed: {error}"),
+                        )
+                    })?;
+                    let mut result = json!({
+                        "key": "reasoning",
+                        "value": reported,
+                    });
+                    if !session_id.is_empty() {
+                        result["scope"] = json!("session");
+                    }
+                    if updates_session && !session_id.is_empty() {
+                        result["display"] = json!(reported);
+                    }
+                    return Ok(result);
+                }
                 if session_id.is_empty() {
                     return Err(RpcError::new(
                         SESSION_NOT_LIVE,
@@ -4355,15 +4434,66 @@ impl RpcServer {
                     ));
                 }
                 let session = self.resolve_live(params)?;
-                let raw = value
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .ok_or_else(|| RpcError::new(TEXT_REQUIRED, "reasoning value required"))?;
                 let value = self.apply_reasoning_change(&session, raw).await?;
                 Ok(json!({
                     "key": "reasoning",
                     "value": value,
+                    "scope": "session",
+                }))
+            }
+            "show_reasoning" => {
+                let session_id = param_string(params, "session_id");
+                if session_id.is_empty() {
+                    return Err(RpcError::new(
+                        SESSION_NOT_LIVE,
+                        "config.set show_reasoning requires a live session",
+                    ));
+                }
+                let session = self.resolve_live(params)?;
+                let flag = match &value {
+                    Value::Bool(flag) => *flag,
+                    Value::String(text) => !matches!(
+                        text.trim().to_ascii_lowercase().as_str(),
+                        "0" | "false" | "no" | "off" | ""
+                    ),
+                    _ => {
+                        return Err(RpcError::new(
+                            TEXT_REQUIRED,
+                            "show_reasoning value required",
+                        ));
+                    }
+                };
+                {
+                    let mut state = lock(&session.state);
+                    state.show_reasoning = flag;
+                    state.last_active = now_secs();
+                }
+                let info = {
+                    let state = lock(&session.state);
+                    self.session_info(&session.id, &state)
+                };
+                self.emit(&session.id, "session.info", Some(info));
+                let root = self.inner.profile_root.clone();
+                let value = if flag { "true" } else { "false" }.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    hermes_config::profile_config::set_config_value(
+                        &root,
+                        "display",
+                        "show_reasoning",
+                        &value,
+                    )
+                })
+                .await
+                .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))?
+                .map_err(|error| {
+                    RpcError::new(
+                        SESSION_OPERATION_FAILED,
+                        format!("write config failed: {error}"),
+                    )
+                })?;
+                Ok(json!({
+                    "key": "show_reasoning",
+                    "value": flag,
                     "scope": "session",
                 }))
             }
@@ -4675,6 +4805,19 @@ impl RpcServer {
         };
         drop(guard);
         resolution
+    }
+
+    fn profile_reasoning_display(&self) -> hermes_config::display::ReasoningDisplayConfig {
+        hermes_config::profile_config::read_config(&self.inner.profile_root)
+            .ok()
+            .and_then(|raw| hermes_config::model::ModelConfig::parse(&raw).ok())
+            .map(|config| config.display)
+            .unwrap_or_default()
+    }
+
+    fn default_show_reasoning(&self) -> bool {
+        self.profile_reasoning_display()
+            .show_for_platform(Some("tui"))
     }
 
     async fn busy_input_mode(&self) -> String {
@@ -5213,6 +5356,11 @@ impl RpcServer {
                         if !delta.is_empty() {
                             streamed = true;
                             self.emit(&sid, "message.delta", Some(json!({ "text": delta })));
+                        }
+                    }
+                    TurnEvent::Reasoning { delta } => {
+                        if !delta.is_empty() && lock(&session.state).show_reasoning {
+                            self.emit(&sid, "reasoning.delta", Some(json!({ "text": delta })));
                         }
                     }
                     TurnEvent::Usage { counts } => {

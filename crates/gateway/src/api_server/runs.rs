@@ -1546,6 +1546,7 @@ async fn execute(
                     run_event(&run_id, "message.delta", fields([("delta", json!(delta))])),
                 );
             }
+            TurnEvent::Reasoning { .. } => {}
             TurnEvent::Usage { counts } => usage = merge_usage(usage, counts),
             TurnEvent::ToolStarted { id, name } => {
                 // Underscore tools stay off the wire, as in the chat stream.

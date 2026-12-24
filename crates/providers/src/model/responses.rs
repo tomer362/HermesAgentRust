@@ -872,6 +872,13 @@ impl Responses {
                 content: nonempty_text(text_parts),
                 reasoning,
             };
+            let readable = hermes_contracts::reasoning::reasoning_text(match &reply {
+                ModelReply::ToolCalls { reasoning, .. } => reasoning,
+                _ => &[],
+            });
+            if !readable.is_empty() {
+                output.push_reasoning(readable).await?;
+            }
             report_normalized_usage(output, usage.as_ref(), UsageMode::Responses).await?;
             return Ok(Attempt::Reply(reply, false));
         }
@@ -893,6 +900,13 @@ impl Responses {
             chunks: content.into_iter().collect(),
             reasoning,
         };
+        let readable = hermes_contracts::reasoning::reasoning_text(match &reply {
+            ModelReply::Text { reasoning, .. } => reasoning,
+            _ => &[],
+        });
+        if !readable.is_empty() {
+            output.push_reasoning(readable).await?;
+        }
         report_normalized_usage(output, usage.as_ref(), UsageMode::Responses).await?;
         Ok(Attempt::Reply(reply, thinking_only))
     }
@@ -912,6 +926,8 @@ impl Responses {
         let mut pending_calls = BTreeMap::<usize, PendingCall>::new();
         let mut next_index = 0;
         let mut usage = None;
+        let mut active_summary_index: Option<u64> = None;
+        let mut saw_reasoning_delta = false;
         while let Some(event) = events.next().await {
             let event = event?;
             if event.event.eq_ignore_ascii_case("error") {
@@ -924,6 +940,23 @@ impl Responses {
                 .and_then(Value::as_str)
                 .unwrap_or(&event.event);
             match kind {
+                "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                    if let Some(delta) = frame
+                        .get("delta")
+                        .and_then(Value::as_str)
+                        .filter(|delta| !delta.is_empty())
+                    {
+                        let mut delta = delta.to_owned();
+                        if let Some(index) = frame.get("summary_index").and_then(Value::as_u64) {
+                            if active_summary_index.is_some_and(|active| active != index) {
+                                delta = format!("\n\n{delta}");
+                            }
+                            active_summary_index = Some(index);
+                        }
+                        saw_reasoning_delta = true;
+                        output.push_reasoning(delta).await?;
+                    }
+                }
                 "response.output_text.delta" | "response.refusal.delta" => {
                     if let Some(delta) = frame
                         .get("delta")
@@ -1144,6 +1177,12 @@ impl Responses {
                     )?);
                 }
                 _ => {}
+            }
+        }
+        if !saw_reasoning_delta {
+            let readable = hermes_contracts::reasoning::reasoning_text(&reasoning);
+            if !readable.is_empty() {
+                output.push_reasoning(readable).await?;
             }
         }
         if !calls.is_empty() {
@@ -1525,10 +1564,34 @@ fn capture_encrypted_item(
     issuer_kind: &str,
     issuer_model: Option<&str>,
 ) -> Option<Value> {
-    let encrypted = item
+    let summary_parts = || -> Vec<Value> {
+        item.summary
+            .iter()
+            .flatten()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .map(|text| json!({"type": "summary_text", "text": text}))
+            .collect()
+    };
+    let Some(encrypted) = item
         .encrypted_content
         .as_deref()
-        .filter(|s| !s.trim().is_empty())?;
+        .filter(|s| !s.trim().is_empty())
+    else {
+        // A summary-only reasoning item has no replay blob, but its readable
+        // summary still belongs on the assistant turn for display and storage.
+        if item.kind == "reasoning" {
+            let summary = summary_parts();
+            if !summary.is_empty() {
+                return Some(json!({
+                    "type": "reasoning",
+                    "summary": summary,
+                    "_codex_output_index": index,
+                    "_codex_calls_before": calls_before,
+                }));
+            }
+        }
+        return None;
+    };
     if item.kind == "reasoning"
         && item
             .id
@@ -1560,12 +1623,8 @@ fn capture_encrypted_item(
     if let Some(id) = item.id.as_deref().filter(|s| !s.trim().is_empty()) {
         raw["id"] = json!(id);
     }
-    if let Some(summary) = &item.summary {
-        raw["summary"] = summary
-            .iter()
-            .filter_map(|part| part.get("text").and_then(Value::as_str))
-            .map(|text| json!({"type": "summary_text", "text": text}))
-            .collect();
+    if item.summary.is_some() {
+        raw["summary"] = json!(summary_parts());
     }
     Some(raw)
 }

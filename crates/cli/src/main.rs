@@ -2696,6 +2696,7 @@ async fn run() -> Result<()> {
                 .await?;
             } else {
                 let input = query.map_or(TurnInput::Retry, TurnInput::New);
+                let show_reasoning = profile_config.display.show_for_platform(Some("cli"));
                 let result = {
                     let mut tracked =
                         hermes_providers::prompt_cache_lifecycle::PromptCacheTrackingSession::new(
@@ -2712,6 +2713,7 @@ async fn run() -> Result<()> {
                         Duration::from_secs(60),
                         compaction,
                         json,
+                        show_reasoning,
                     )
                     .await
                 };
@@ -4431,6 +4433,7 @@ async fn run_one_turn(
     timeout: Duration,
     compaction: Option<hermes_runtime::compaction::CompactionPolicy>,
     json: bool,
+    show_reasoning: bool,
 ) -> Result<()> {
     let session_label = session.id().as_str().to_owned();
     let _ = logs_cmd::append(root, "INFO", "agent", &session_label, "turn started");
@@ -4455,7 +4458,7 @@ async fn run_one_turn(
             compaction,
         },
     );
-    let output = tokio::task::spawn_blocking(move || render(receiver, json));
+    let output = tokio::task::spawn_blocking(move || render(receiver, json, show_reasoning));
     let (result, output) = tokio::join!(run, output);
     signal.abort();
     match result {
@@ -4489,25 +4492,64 @@ async fn run_one_turn(
             output??;
             let id = session.id().as_str().escape_debug();
             let _ = logs_cmd::append(root, "ERROR", "agent", session.id().as_str(), "turn failed");
-            Err(anyhow::Error::from(error)).with_context(|| format!("session {id}"))
+            let mut failure = anyhow::Error::from(error);
+            let home = root.display().to_string();
+            let guidance = failure
+                .downcast_ref::<hermes_runtime::TurnError>()
+                .and_then(|turn_error| {
+                    hermes_runtime::reasoning_timeout::thinking_timeout_guidance_for_error(
+                        turn_error,
+                        model.provider().unwrap_or("provider"),
+                        model.name().unwrap_or_default(),
+                        &home,
+                    )
+                });
+            if let Some(guidance) = guidance {
+                failure = failure.context(guidance);
+            }
+            Err(failure.context(format!("session {id}")))
         }
     }
 }
 
-fn render(mut events: mpsc::Receiver<TurnEvent>, json: bool) -> Result<()> {
+fn render(mut events: mpsc::Receiver<TurnEvent>, json: bool, show_reasoning: bool) -> Result<()> {
     let mut open_text_line = false;
+    let mut reasoning_open = false;
     while let Some(event) = events.blocking_recv() {
-        if !json {
-            match &event {
-                TurnEvent::Text { delta } if !delta.is_empty() => {
-                    open_text_line = !delta.ends_with('\n');
+        match &event {
+            TurnEvent::Reasoning { delta } => {
+                if !show_reasoning {
+                    continue;
                 }
-                TurnEvent::ToolStarted { .. } | TurnEvent::ToolBlocked { .. } if open_text_line => {
-                    writeln!(io::stdout().lock())?;
-                    open_text_line = false;
+                if !json && !delta.is_empty() {
+                    let mut stdout = io::stdout().lock();
+                    if !reasoning_open {
+                        write!(stdout, "[thinking] ")?;
+                        reasoning_open = true;
+                    }
+                    write!(stdout, "{delta}")?;
+                    stdout.flush()?;
+                    drop(stdout);
+                    continue;
                 }
-                _ => {}
             }
+            TurnEvent::Text { delta } if !json && !delta.is_empty() => {
+                if reasoning_open {
+                    let mut stdout = io::stdout().lock();
+                    writeln!(stdout)?;
+                    reasoning_open = false;
+                }
+                open_text_line = !delta.ends_with('\n');
+            }
+            TurnEvent::ToolStarted { .. } | TurnEvent::ToolBlocked { .. }
+                if !json && (open_text_line || reasoning_open) =>
+            {
+                let mut stdout = io::stdout().lock();
+                writeln!(stdout)?;
+                open_text_line = false;
+                reasoning_open = false;
+            }
+            _ => {}
         }
         write_event(event, json)?;
     }
@@ -4530,7 +4572,8 @@ fn write_event(event: TurnEvent, json: bool) -> Result<()> {
                     session_id.as_str().escape_debug()
                 )?;
             }
-            TurnEvent::ToolStarted { .. }
+            TurnEvent::Reasoning { .. }
+            | TurnEvent::ToolStarted { .. }
             | TurnEvent::ToolFinished { .. }
             | TurnEvent::ToolBlocked { .. }
             | TurnEvent::Usage { .. } => {}

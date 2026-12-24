@@ -1729,6 +1729,7 @@ impl AcpServer {
                         agent_message_update(&delta, id)
                     });
                 }
+                TurnEvent::Reasoning { .. } => {}
                 TurnEvent::Usage { counts } => {
                     usage_event = Some(match usage_event {
                         Some(total) => TokenUsage {

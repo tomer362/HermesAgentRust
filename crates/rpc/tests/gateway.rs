@@ -56,6 +56,13 @@ impl TurnRunner for ScriptedRunner {
                 transcript: None,
             });
         }
+        if request.text == "reason" {
+            let _ = events
+                .send(TurnEvent::Reasoning {
+                    delta: "plan".to_owned(),
+                })
+                .await;
+        }
         let _ = events
             .send(TurnEvent::Usage {
                 counts: TokenUsage {
@@ -761,4 +768,151 @@ async fn direct_dispatch_errors_and_fixture_turn_replay() {
     };
     assert_eq!(completion["status"], "complete");
     assert_eq!(completion["text"], "pong");
+}
+
+#[tokio::test]
+async fn reasoning_delta_and_show_reasoning_config_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = write_fixture(
+        &dir,
+        r#"[
+            {
+                "reply": {"type": "text", "chunks": ["done"],
+                    "reasoning": [{"type": "thinking", "thinking": "plan"}]}
+            },
+            {
+                "reply": {"type": "text", "chunks": ["done"],
+                    "reasoning": [{"type": "thinking", "thinking": "plan"}]}
+            }
+        ]"#,
+    );
+    let server = RpcServer::with_fixture(dir.path().to_path_buf(), fixture);
+    let created = server
+        .dispatch(json!({"id": 1, "method": "session.create", "params": {}}))
+        .await
+        .unwrap();
+    let sid = created["result"]["session_id"].as_str().unwrap().to_owned();
+
+    let first = server
+        .dispatch(json!({
+            "id": 2, "method": "prompt.submit",
+            "params": {"session_id": sid, "text": "first"}
+        }))
+        .await
+        .unwrap();
+    assert_eq!(first["result"], json!({"status": "streaming"}));
+    let events = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let replay = server
+                .dispatch(json!({
+                    "id": 3, "method": "session.events.since",
+                    "params": {"session_id": sid, "last_seen": 0}
+                }))
+                .await
+                .unwrap();
+            let events = replay["result"]["events"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if events
+                .iter()
+                .any(|event| event["type"] == "message.complete")
+            {
+                return events;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("turn completes");
+    let reasoning: String = events
+        .iter()
+        .filter(|event| event["type"] == "reasoning.delta")
+        .filter_map(|event| event["payload"]["text"].as_str())
+        .collect();
+    assert_eq!(reasoning, "plan");
+
+    let got = server
+        .dispatch(json!({
+            "id": 4, "method": "config.get",
+            "params": {"session_id": sid, "key": "reasoning"}
+        }))
+        .await
+        .unwrap();
+    assert_eq!(got["result"]["display"], "show");
+    let hidden = server
+        .dispatch(json!({
+            "id": 5, "method": "config.set",
+            "params": {"session_id": sid, "key": "reasoning", "value": "hide"}
+        }))
+        .await
+        .unwrap();
+    assert_eq!(hidden["result"]["value"], "hide");
+    assert_eq!(hidden["result"]["display"], "hide");
+    let config = std::fs::read_to_string(dir.path().join("config.yaml")).unwrap();
+    assert!(config.contains("show_reasoning: false"), "{config}");
+    let got = server
+        .dispatch(json!({
+            "id": 6, "method": "config.get",
+            "params": {"session_id": sid, "key": "reasoning"}
+        }))
+        .await
+        .unwrap();
+    assert_eq!(got["result"]["display"], "hide");
+
+    let second = server
+        .dispatch(json!({
+            "id": 7, "method": "prompt.submit",
+            "params": {"session_id": sid, "text": "second"}
+        }))
+        .await
+        .unwrap();
+    assert_eq!(second["result"], json!({"status": "streaming"}));
+    let events = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let replay = server
+                .dispatch(json!({
+                    "id": 8, "method": "session.events.since",
+                    "params": {"session_id": sid, "last_seen": 0}
+                }))
+                .await
+                .unwrap();
+            let events = replay["result"]["events"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if events
+                .iter()
+                .filter(|event| event["type"] == "message.complete")
+                .count()
+                >= 2
+            {
+                return events;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("second turn completes");
+    let completions = events
+        .iter()
+        .filter(|event| event["type"] == "message.complete")
+        .count();
+    let reasoning_count = events
+        .iter()
+        .filter(|event| event["type"] == "reasoning.delta")
+        .count();
+    assert_eq!(completions, 2);
+    assert_eq!(reasoning_count, 1, "{events:?}");
+
+    let shown = server
+        .dispatch(json!({
+            "id": 9, "method": "config.set",
+            "params": {"key": "reasoning", "value": "show"}
+        }))
+        .await
+        .unwrap();
+    assert_eq!(shown["result"]["value"], "show");
+    let config = std::fs::read_to_string(dir.path().join("config.yaml")).unwrap();
+    assert!(config.contains("show_reasoning: true"), "{config}");
 }

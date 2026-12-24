@@ -3361,6 +3361,7 @@ impl SessionSseState {
                     fields.insert("delta".to_owned(), json!(delta));
                     return Some(self.event("assistant.delta", fields));
                 }
+                Some(TurnEvent::Reasoning { .. }) => {}
                 Some(TurnEvent::Usage { counts }) => {
                     self.usage = merge_usage(self.usage, counts);
                 }

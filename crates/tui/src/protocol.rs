@@ -340,6 +340,11 @@ pub enum GatewayEvent {
         seq: Option<u64>,
         text: String,
     },
+    ReasoningDelta {
+        session_id: Option<String>,
+        seq: Option<u64>,
+        text: String,
+    },
     ToolStart {
         session_id: Option<String>,
         seq: Option<u64>,
@@ -389,6 +394,7 @@ impl GatewayEvent {
             Self::Ready { .. } => None,
             Self::MessageStart { session_id, .. }
             | Self::MessageDelta { session_id, .. }
+            | Self::ReasoningDelta { session_id, .. }
             | Self::ToolStart { session_id, .. }
             | Self::ToolComplete { session_id, .. }
             | Self::MessageComplete { session_id, .. }
@@ -403,6 +409,7 @@ impl GatewayEvent {
             Self::Ready { .. } => None,
             Self::MessageStart { seq, .. }
             | Self::MessageDelta { seq, .. }
+            | Self::ReasoningDelta { seq, .. }
             | Self::ToolStart { seq, .. }
             | Self::ToolComplete { seq, .. }
             | Self::MessageComplete { seq, .. }
@@ -438,6 +445,11 @@ pub fn parse_event_params(params: &Value) -> Option<GatewayEvent> {
         },
         "message.start" => GatewayEvent::MessageStart { session_id, seq },
         "message.delta" => GatewayEvent::MessageDelta {
+            session_id,
+            seq,
+            text: string_field(payload, "text"),
+        },
+        "reasoning.delta" => GatewayEvent::ReasoningDelta {
             session_id,
             seq,
             text: string_field(payload, "text"),

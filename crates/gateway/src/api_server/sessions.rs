@@ -1346,12 +1346,14 @@ pub(super) async fn chat(
             surfaces,
         )
         .await;
-        result.map(|(session_id, answer, usage)| CompletedSessionChat {
-            session_id,
-            answer,
-            usage,
-            runtime,
-        })
+        result.map(
+            |(session_id, answer, usage, _reasoning)| CompletedSessionChat {
+                session_id,
+                answer,
+                usage,
+                runtime,
+            },
+        )
     };
     // Buffered chat turns share upstream's `_run_idempotent` semantics.
     let key = idempotency_key_header(&headers);
@@ -1598,6 +1600,7 @@ pub(super) async fn chat_stream(
                                     "delta": delta,
                                 }));
                             }
+                            Some(TurnEvent::Reasoning { .. }) => {}
                             Some(TurnEvent::Usage { counts }) => {
                                 usage = super::merge_usage(usage, counts);
                             }

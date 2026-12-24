@@ -7,6 +7,7 @@ pub mod code_execution;
 pub mod completion_notices;
 pub mod credentials;
 pub mod delegation;
+pub mod display;
 pub mod document;
 pub mod env_file;
 pub mod estop;
