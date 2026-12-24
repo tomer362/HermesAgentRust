@@ -3,6 +3,7 @@
 
 use std::sync::LazyLock;
 
+use base64::Engine as _;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
@@ -14,6 +15,96 @@ pub const MCP_HARD_RESULT_CAP_CHARS: usize = 2_000_000;
 /// Cap on a model-facing tool error body.
 pub const MAX_TOOL_ERROR_CHARS: usize = 2048;
 const TOOL_ERROR_TRUNCATION_MARKER: &str = "… [truncated]";
+/// Hard cap on decoded embedded-resource/image/audio bytes accepted from an MCP server.
+pub const MCP_MEDIA_MAX_BYTES: usize = 50 * 1024 * 1024;
+/// Base64 expansion bound checked before decoding (never allocate oversized payloads).
+pub const MCP_MEDIA_MAX_B64_CHARS: usize = MCP_MEDIA_MAX_BYTES * 4 / 3 + 4;
+
+/// Validated MCP media block (image/audio) after MIME and base64/size checks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedMedia {
+    pub kind: String,
+    pub mime_type: String,
+    pub base64_chars: usize,
+    pub decoded_bytes: usize,
+}
+
+/// Lower-cased `type/subtype` of a MIME string with parameters removed.
+pub fn base_media_mime(mime_type: &str) -> String {
+    strip_unicode_tags(mime_type)
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn decode_bounded_base64(data: &str, what: &str) -> Result<Vec<u8>, String> {
+    let trimmed = data.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{what} has empty base64 data"));
+    }
+    if trimmed.len() > MCP_MEDIA_MAX_B64_CHARS {
+        return Err(format!(
+            "{what} too large to cache: ~{} bytes",
+            trimmed.len().saturating_mul(3) / 4
+        ));
+    }
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .map_err(|_| format!("{what} could not be decoded (invalid base64)"))?;
+    if raw.len() > MCP_MEDIA_MAX_BYTES {
+        return Err(format!("{what} too large to cache: {} bytes", raw.len()));
+    }
+    Ok(raw)
+}
+
+/// Validate one MCP `image`/`audio` content block: type, `image/*`/`audio/*` MIME, bounded base64
+/// and decoded byte cap. Errors are human-readable and contain no payload bytes.
+pub fn validate_media_block(block: &Value, expected_kind: &str) -> Result<ValidatedMedia, String> {
+    let object = block
+        .as_object()
+        .ok_or_else(|| format!("{expected_kind} content block must be an object"))?;
+    let block_type = object
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or(expected_kind);
+    if block_type != expected_kind {
+        return Err(format!(
+            "expected {expected_kind} content block, got '{block_type}'"
+        ));
+    }
+    let mime_raw = object
+        .get("mimeType")
+        .or_else(|| object.get("mime_type"))
+        .and_then(Value::as_str)
+        .map(strip_unicode_tags)
+        .unwrap_or_default();
+    let mime_type = base_media_mime(&mime_raw);
+    let prefix = format!("{expected_kind}/");
+    if !mime_type.starts_with(&prefix) || mime_type.len() <= prefix.len() {
+        return Err(format!(
+            "MIME type '{}' is not {expected_kind}/*",
+            sanitize_error(&mime_raw)
+        ));
+    }
+    let data = object
+        .get("data")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{expected_kind} block is missing string data"))?;
+    let decoded = decode_bounded_base64(data, &format!("{expected_kind} block"))?;
+    Ok(ValidatedMedia {
+        kind: expected_kind.to_owned(),
+        mime_type,
+        base64_chars: data.trim().len(),
+        decoded_bytes: decoded.len(),
+    })
+}
+
+/// Validate and decode an embedded-resource base64 blob with the same pre-decode/decoded caps.
+pub fn validate_resource_blob(blob: &str) -> Result<Vec<u8>, String> {
+    decode_bounded_base64(blob, "embedded resource")
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CallToolResult {
@@ -240,16 +331,23 @@ fn render_resource_block(block: &Value, server_name: &str) -> String {
         .and_then(Value::as_str)
         .map(strip_unicode_tags)
         .unwrap_or_default();
-    format!(
-        "[MCP embedded resource received ({} base64 chars, {}, uri={}) but document caching is unavailable in this build]",
-        blob.len(),
-        if mime.is_empty() {
-            "unknown type"
-        } else {
-            &mime
-        },
-        uri
-    )
+    let kind = if mime.is_empty() {
+        "unknown type"
+    } else {
+        &mime
+    };
+    match validate_resource_blob(blob) {
+        Ok(raw) => format!(
+            "[MCP embedded resource received ({} bytes, {}, uri={}) but document caching is unavailable in this build]",
+            raw.len(),
+            kind,
+            uri
+        ),
+        Err(error) if error.contains("too large") => {
+            format!("[MCP embedded resource rejected: {error}]")
+        }
+        Err(_) => format!("[MCP embedded resource could not be decoded: {kind} (uri={uri})]"),
+    }
 }
 
 fn render_dropped_block_notice(block: &Value, block_type: &str) -> String {
@@ -294,17 +392,16 @@ fn render_content_blocks(content: &[Value], server_name: &str) -> (String, usize
         }
         let block_type = block.get("type").and_then(Value::as_str).unwrap_or("");
         if matches!(block_type, "image" | "audio") {
-            let mime = field(block, "mime_type", "mimeType")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            let size = block
-                .get("data")
-                .and_then(Value::as_str)
-                .map(str::len)
-                .unwrap_or(0);
-            parts.push(format!(
-                "[MCP {block_type} received ({mime}, {size} base64 chars) but media caching is unavailable in this build]"
-            ));
+            match validate_media_block(block, block_type) {
+                Ok(media) => parts.push(format!(
+                    "[MCP {} received ({}, {} base64 chars, {} decoded bytes) but media caching is unavailable in this build]",
+                    media.kind, media.mime_type, media.base64_chars, media.decoded_bytes
+                )),
+                Err(error) => parts.push(format!(
+                    "[MCP {block_type} block rejected: {}]",
+                    sanitize_error(&error)
+                )),
+            }
             usable_parts += 1;
             continue;
         }

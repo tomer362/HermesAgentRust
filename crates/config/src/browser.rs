@@ -77,6 +77,7 @@ pub struct BrowserSettings {
     pub user_data_dir: String,
     pub chromium_args: Vec<String>,
     pub auto_local_for_private_urls: bool,
+    pub cloud_provider: String,
     pub cdp_url: String,
     pub use_real_profile: bool,
     pub real_profile_autoclose: bool,
@@ -97,6 +98,7 @@ impl Default for BrowserSettings {
             user_data_dir: String::new(),
             chromium_args: Vec::new(),
             auto_local_for_private_urls: true,
+            cloud_provider: String::new(),
             cdp_url: String::new(),
             use_real_profile: false,
             real_profile_autoclose: false,
@@ -158,6 +160,8 @@ impl BrowserSettings {
                 section.and_then(|node| field(node, "auto_local_for_private_urls")),
                 true,
             ),
+            cloud_provider: string_or(section.and_then(|node| field(node, "cloud_provider")), "")
+                .to_ascii_lowercase(),
             cdp_url: string_or(section.and_then(|node| field(node, "cdp_url")), ""),
             use_real_profile: bool_or(
                 section.and_then(|node| field(node, "use_real_profile")),
@@ -264,10 +268,11 @@ mod tests {
     #[test]
     fn browser_section_parses_defaults_and_overrides() {
         let parsed = BrowserSettings::parse(
-            "browser:\n  allow_private_urls: true\n  cdp_url: ws://127.0.0.1:9222/devtools/browser/x\n  dialog_policy: auto_dismiss\n  dialog_timeout_s: 12\n  chromium_args: [--no-sandbox, --x]\n",
+            "browser:\n  allow_private_urls: true\n  cloud_provider: BrowserBase\n  cdp_url: ws://127.0.0.1:9222/devtools/browser/x\n  dialog_policy: auto_dismiss\n  dialog_timeout_s: 12\n  chromium_args: [--no-sandbox, --x]\n",
         )
         .unwrap();
         assert!(parsed.allow_private_urls);
+        assert_eq!(parsed.cloud_provider, "browserbase");
         assert_eq!(parsed.cdp_url, "ws://127.0.0.1:9222/devtools/browser/x");
         assert_eq!(parsed.dialog_policy, "auto_dismiss");
         assert_eq!(parsed.dialog_timeout_s, 12.0);

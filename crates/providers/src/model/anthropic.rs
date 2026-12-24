@@ -1,5 +1,6 @@
+use std::collections::HashSet;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
 use hermes_config::model::{CacheTtl, CacheTtlCeilings, ReasoningConfig};
@@ -46,6 +47,9 @@ pub struct Messages {
     pub(super) api_note: Option<String>,
     pub(super) request_trace: Option<crate::request_trace::RequestTrace>,
     pub(super) native: hermes_config::model::NativeConfig,
+    /// Durable-equivalent in-memory suppression for thinking blocks the
+    /// upstream rejected on signature validation.
+    rejected_thinking: Mutex<HashSet<String>>,
 }
 
 impl Messages {
@@ -149,6 +153,7 @@ impl Messages {
             pool: None,
             request_trace: None,
             native: hermes_config::model::NativeConfig::default(),
+            rejected_thinking: Mutex::new(HashSet::new()),
         })
     }
 
@@ -421,7 +426,20 @@ impl Messages {
     /// The request body for a turn, with the prompt-cache breakpoints placed.
     pub fn request_body(&self, history: &[Message]) -> io::Result<Value> {
         let tools_enabled = !self.tools.is_empty();
-        let (messages, carriers) = messages_with_carriers(history, tools_enabled, &self.thinking)?;
+        let (mut messages, mut carriers) =
+            messages_with_carriers(history, tools_enabled, &self.thinking)?;
+        let rejected = locked_rejected(&self.rejected_thinking);
+        if !rejected.is_empty() {
+            let remapped =
+                reasoning_replay::strip_rejected_thinking(&mut messages, Some(&rejected));
+            for carrier in &mut carriers {
+                if let Some(map) = remapped.get(carrier.message)
+                    && let Some(surviving) = map.get(carrier.block).copied().flatten()
+                {
+                    carrier.block = surviving;
+                }
+            }
+        }
         let request = self.thinking_request();
         let mut body = json!({
             "model": self.model,
@@ -570,40 +588,138 @@ impl Messages {
             &body,
         );
         let endpoint = self.request_endpoint()?;
-        let mut request = self
-            .client
-            .post(endpoint)
-            .header("anthropic-version", "2023-06-01")
-            .json(&body);
-        let betas: &[&str] = if thinking.is_on() {
-            &[INTERLEAVED_THINKING_BETA]
-        } else {
-            &[]
-        };
-        request = self.authorize(request, betas)?;
-        let response = request.send().await.map_err(reqwest::Error::without_url)?;
-        if !response.status().is_success() {
-            return Err(super::http_failure(response.status()));
+        let betas = common_betas_for_base_url(&self.base_url);
+        let mut retried_signature = false;
+        loop {
+            let mut request = self
+                .client
+                .post(endpoint.clone())
+                .header("anthropic-version", "2023-06-01")
+                .json(&body);
+            request = self.authorize(request, &betas)?;
+            let response = request.send().await.map_err(reqwest::Error::without_url)?;
+            if !response.status().is_success() {
+                let status = response.status();
+                if status.as_u16() == 400 && !retried_signature {
+                    let bytes = response.bytes().await.unwrap_or_default();
+                    let detail = String::from_utf8_lossy(&bytes);
+                    if reasoning_replay::is_thinking_signature_rejection(&detail) {
+                        let fingerprints = body["messages"]
+                            .as_array()
+                            .map(|messages| {
+                                reasoning_replay::collect_thinking_fingerprints(messages)
+                            })
+                            .unwrap_or_default();
+                        if fingerprints.is_empty() {
+                            if let Some(messages) = body["messages"].as_array_mut() {
+                                reasoning_replay::strip_rejected_thinking(messages, None);
+                            }
+                        } else {
+                            {
+                                let mut rejected = self
+                                    .rejected_thinking
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                rejected.extend(fingerprints);
+                            }
+                            let rejected = locked_rejected(&self.rejected_thinking);
+                            if let Some(messages) = body["messages"].as_array_mut() {
+                                reasoning_replay::strip_rejected_thinking(
+                                    messages,
+                                    Some(&rejected),
+                                );
+                            }
+                        }
+                        retried_signature = true;
+                        continue;
+                    }
+                }
+                return Err(super::http_failure(status));
+            }
+            if self.stream {
+                return streaming::complete(response, output, tools_enabled).await;
+            }
+            let bytes = read_response(response).await?;
+            let reply: Reply = serde_json::from_slice(&bytes)
+                .map_err(|_| io::Error::other("invalid model response"))?;
+            let usage = reply.usage.clone();
+            let readable = reply.readable_reasoning();
+            if !readable.trim().is_empty() {
+                output.push_reasoning(readable).await?;
+            }
+            let result = reply.into_attempt(tools_enabled)?;
+            report_normalized_usage(output, usage.as_ref(), UsageMode::Anthropic).await?;
+            return Ok(result);
         }
-        if self.stream {
-            return streaming::complete(response, output, tools_enabled).await;
-        }
-        let bytes = read_response(response).await?;
-        let reply: Reply = serde_json::from_slice(&bytes)
-            .map_err(|_| io::Error::other("invalid model response"))?;
-        let usage = reply.usage.clone();
-        let result = reply.into_attempt(tools_enabled)?;
-        report_normalized_usage(output, usage.as_ref(), UsageMode::Anthropic).await?;
-        Ok(result)
     }
 }
 
-/// The `_COMMON_BETAS` entry thinking needs for interleaving with tool use on manual-budget
-/// models; a no-op on adaptive ones. The other upstream betas are not sent.
-/// Betas OAuth/subscription auth requires (`_OAUTH_ONLY_BETAS`).
+/// Claude thinking over Bedrock Converse: the same `thinking`/`output_config`
+/// as the Messages adapter, carried in `additionalModelRequestFields`; manual
+/// budgets also need temperature 1, interleaved-thinking beta and room above
+/// the budget.
+pub(super) fn bedrock_thinking_fields(
+    config: Option<&ReasoningConfig>,
+    model: &str,
+    max_tokens: Option<u32>,
+) -> (Value, Option<u32>, Option<f64>) {
+    let thinking = thinking::Thinking::resolve(config, model);
+    let mut body = json!({"max_tokens": max_tokens.unwrap_or(4096)});
+    thinking.decorate(&mut body);
+    let mut fields = serde_json::Map::new();
+    if let Some(value) = body.get("thinking") {
+        fields.insert("thinking".to_owned(), value.clone());
+    }
+    if let Some(value) = body.get("output_config") {
+        fields.insert("output_config".to_owned(), value.clone());
+    }
+    let mut boosted = max_tokens;
+    let mut temperature = None;
+    if thinking.manual && thinking.is_on() {
+        temperature = Some(1.0);
+        if let Some(cap) = max_tokens {
+            boosted = Some(thinking.max_tokens(cap));
+        }
+        if !model.to_ascii_lowercase().contains("claude-3") {
+            fields.insert(
+                "anthropic_beta".to_owned(),
+                json!([INTERLEAVED_THINKING_BETA]),
+            );
+        }
+    }
+    (Value::Object(fields), boosted, temperature)
+}
+
+/// The `_COMMON_BETAS` sent on ordinary Anthropic requests. `context-1m` is
+/// only added for Azure endpoints (and dropped for MiniMax, which rejects the
+/// tool-streaming and 1M betas); OAuth/subscription auth adds its own betas.
+const TOOL_STREAMING_BETA: &str = "fine-grained-tool-streaming-2025-05-14";
+const CONTEXT_1M_BETA: &str = "context-1m-2025-08-07";
+const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
 const OAUTH_ONLY_BETAS: [&str; 2] = ["claude-code-20250219", "oauth-2025-04-20"];
 /// `_CLAUDE_CODE_VERSION_FALLBACK`: the Claude Code version the OAuth identity claims.
 const CLAUDE_CODE_VERSION: &str = "2.1.332";
+
+fn common_betas_for_base_url(base_url: &str) -> Vec<&'static str> {
+    let lower = base_url.trim().to_ascii_lowercase();
+    let mut betas = vec![INTERLEAVED_THINKING_BETA, TOOL_STREAMING_BETA];
+    if lower.contains("azure.com") {
+        betas.push(CONTEXT_1M_BETA);
+    }
+    let minimax = lower.starts_with("https://api.minimax.io/anthropic")
+        || lower.starts_with("https://api.minimaxi.com/anthropic");
+    if minimax {
+        betas.retain(|beta| *beta != TOOL_STREAMING_BETA && *beta != CONTEXT_1M_BETA);
+    }
+    betas
+}
+
+fn locked_rejected(rejected: &Mutex<HashSet<String>>) -> HashSet<String> {
+    rejected
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
 
 /// `_is_oauth_token`: setup/OAuth tokens, not Console key families (`sk-ant-api|usr|svc|admin`).
 fn is_oauth_token(key: &str) -> bool {
@@ -625,8 +741,6 @@ fn bearer(key: &HeaderValue) -> HeaderValue {
     value.set_sensitive(true);
     value
 }
-
-const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
 
 /// A request that declares no tools sends its tool history as assistant text, since Messages
 /// rejects `tool_use`/`tool_result` blocks without tool definitions (`tool_history_for_request`).
@@ -873,6 +987,20 @@ fn thinking_block(block: &Block) -> Option<Value> {
 }
 
 impl Reply {
+    fn readable_reasoning(&self) -> String {
+        let parts: Vec<&str> = self
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                Block::Thinking { thinking, .. } if !thinking.trim().is_empty() => {
+                    Some(thinking.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        parts.join("\n\n")
+    }
+
     fn into_attempt(self, tools_enabled: bool) -> io::Result<Attempt> {
         if self.role != "assistant" {
             return Err(io::Error::other("invalid assistant message"));
@@ -1005,8 +1133,29 @@ fn output_limit(model: &str) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{CacheTtl, CacheTtlCeilings, Messages, is_oauth_token, is_official_api_endpoint};
+    use super::{
+        CacheTtl, CacheTtlCeilings, Messages, common_betas_for_base_url, is_oauth_token,
+        is_official_api_endpoint,
+    };
     use hermes_contracts::{Message, ToolCall};
+
+    #[test]
+    fn common_betas_follow_endpoint_family() {
+        let native = common_betas_for_base_url("https://api.anthropic.com");
+        assert!(native.contains(&"interleaved-thinking-2025-05-14"));
+        assert!(native.contains(&"fine-grained-tool-streaming-2025-05-14"));
+        assert!(!native.contains(&"context-1m-2025-08-07"));
+        for url in [
+            "https://api.minimax.io/anthropic",
+            "https://api.minimaxi.com/anthropic",
+        ] {
+            let minimax = common_betas_for_base_url(url);
+            assert_eq!(minimax, vec!["interleaved-thinking-2025-05-14"], "{url}");
+        }
+        let azure = common_betas_for_base_url("https://my-res.openai.azure.com/anthropic");
+        assert!(azure.contains(&"context-1m-2025-08-07"));
+        assert!(azure.contains(&"fine-grained-tool-streaming-2025-05-14"));
+    }
 
     #[test]
     fn oauth_tokens_are_told_apart_from_console_keys() {

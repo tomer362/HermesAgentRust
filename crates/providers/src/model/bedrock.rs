@@ -19,6 +19,7 @@ use hermes_runtime::{AdapterError, SummaryRoute, TextOutput};
 use reqwest::{Client, RequestBuilder, Url};
 use serde_json::{Value, json};
 
+use super::reasoning_replay;
 use super::truncation::{Attempt, Recovery, Step, strip_think_blocks};
 use super::{
     apply_extra_body, http_failure, merge_headers, model_endpoint, read_response,
@@ -292,8 +293,12 @@ impl Bedrock {
 
     fn request_body(&self, history: &[Message], max_tokens: Option<u32>) -> io::Result<Value> {
         let tools_enabled = !self.tools.is_empty();
-        let (system, messages) =
-            convert_messages(history, self.system_prompt.as_deref(), tools_enabled)?;
+        let (system, messages) = convert_messages(
+            history,
+            self.system_prompt.as_deref(),
+            tools_enabled,
+            Some(&self.model),
+        )?;
         let mut body = json!({"messages": messages});
         if let Some(system) = system {
             body["system"] = system;
@@ -325,11 +330,49 @@ impl Bedrock {
                 body["toolConfig"] = json!({"tools": tools});
             }
         }
+        let mut max_tokens = max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
+        let mut temperature = None;
+        let lower_model = self.model.to_ascii_lowercase();
+        if self.reasoning.is_some() && lower_model.contains("claude") {
+            let (fields, boosted, temp) = super::anthropic::bedrock_thinking_fields(
+                self.reasoning.as_ref(),
+                &self.model,
+                Some(max_tokens),
+            );
+            if let Some(cap) = boosted {
+                max_tokens = cap;
+            }
+            temperature = temp;
+            if fields.as_object().is_some_and(|fields| !fields.is_empty()) {
+                body["additionalModelRequestFields"] = fields;
+            }
+        } else if self.reasoning.is_some()
+            && lower_model.contains("amazon.nova-2-lite")
+            && !matches!(self.reasoning, Some(ReasoningConfig::Disabled))
+        {
+            let effort = match &self.reasoning {
+                Some(ReasoningConfig::Effort(level)) => match level.to_ascii_lowercase().as_str() {
+                    "minimal" | "low" => "low",
+                    "medium" => "medium",
+                    _ => "high",
+                },
+                _ => "medium",
+            };
+            body["additionalModelRequestFields"] = json!({
+                "reasoningConfig": {"type": "enabled", "maxReasoningEffort": effort}
+            });
+            if effort == "high" {
+                // Nova 2 rejects maxTokens/temperature/topP at the high effort.
+                max_tokens = 0;
+            }
+        }
         let mut inference = serde_json::Map::new();
-        inference.insert(
-            "maxTokens".to_owned(),
-            json!(max_tokens.unwrap_or(DEFAULT_MAX_TOKENS)),
-        );
+        if max_tokens > 0 {
+            inference.insert("maxTokens".to_owned(), json!(max_tokens));
+        }
+        if let Some(temp) = temperature {
+            inference.insert("temperature".to_owned(), json!(temp));
+        }
         body["inferenceConfig"] = Value::Object(inference);
         if self.native.has_guardrail() {
             let mut guardrail = serde_json::Map::new();
@@ -355,7 +398,8 @@ impl Bedrock {
 
     pub fn summary_body(&self, wire: &[Value]) -> io::Result<Value> {
         let (system, history) = super::summary_history(&tool_history_as_text(wire))?;
-        let (system_blocks, messages) = convert_messages(&history, system.as_deref(), false)?;
+        let (system_blocks, messages) =
+            convert_messages(&history, system.as_deref(), false, Some(&self.model))?;
         let mut body = json!({
             "messages": messages,
             "inferenceConfig": {"maxTokens": DEFAULT_MAX_TOKENS},
@@ -438,36 +482,54 @@ impl Bedrock {
         max_tokens: Option<u32>,
     ) -> Result<Attempt, AdapterError> {
         let tools_enabled = !self.tools.is_empty();
-        let body = self.request_body(history, max_tokens)?;
-        record_request_trace(
-            &self.request_trace,
-            "bedrock_converse",
-            self.provider.clone(),
-            &self.model,
-            &self.base_url,
-            &body,
-        );
+        let mut body = self.request_body(history, max_tokens)?;
         let url = self.converse_url(&self.model)?;
-        let bytes = serde_json::to_vec(&body)
-            .map_err(|_| io::Error::other("invalid Bedrock request body"))?;
         let key = self.request_key()?;
-        let request = self.client.post(url.clone()).body(bytes.clone());
-        let request = self.authorize_request(request, &url, &bytes, key)?;
-        let response = request.send().await.map_err(reqwest::Error::without_url)?;
-        if !response.status().is_success() {
-            return Err(http_failure(response.status()));
+        let mut retried_redacted = false;
+        loop {
+            record_request_trace(
+                &self.request_trace,
+                "bedrock_converse",
+                self.provider.clone(),
+                &self.model,
+                &self.base_url,
+                &body,
+            );
+            let bytes = serde_json::to_vec(&body)
+                .map_err(|_| io::Error::other("invalid Bedrock request body"))?;
+            let request = self.client.post(url.clone()).body(bytes.clone());
+            let request = self.authorize_request(request, &url, &bytes, key.clone())?;
+            let response = request.send().await.map_err(reqwest::Error::without_url)?;
+            if !response.status().is_success() {
+                let status = response.status();
+                if status.as_u16() == 400 && !retried_redacted {
+                    let raw = response.bytes().await.unwrap_or_default();
+                    let detail = String::from_utf8_lossy(&raw);
+                    if is_redacted_reasoning_rejection(&detail)
+                        && strip_redacted_reasoning(&mut body)
+                    {
+                        retried_redacted = true;
+                        continue;
+                    }
+                }
+                return Err(http_failure(status));
+            }
+            if self.stream {
+                return read_stream(response, output, tools_enabled, &self.model).await;
+            }
+            let raw = read_response(response).await?;
+            let parsed: Value = serde_json::from_slice(&raw)
+                .map_err(|_| io::Error::other("invalid model response"))?;
+            let (text, usage, stop) = parse_converse_response_value(&parsed, true)?;
+            let calls = parse_converse_calls(&parsed)?;
+            let reasoning = parse_converse_reasoning(&parsed, &self.model);
+            let readable = hermes_contracts::reasoning::reasoning_text(&reasoning);
+            if !readable.is_empty() {
+                output.push_reasoning(readable).await?;
+            }
+            report_usage(output, usage).await?;
+            return attempt_from_parts(text, calls, reasoning, &stop, tools_enabled, false);
         }
-        if self.stream {
-            return read_stream(response, output, tools_enabled).await;
-        }
-        let raw = read_response(response).await?;
-        let parsed: Value =
-            serde_json::from_slice(&raw).map_err(|_| io::Error::other("invalid model response"))?;
-        let (text, usage, stop) = parse_converse_response_value(&parsed, true)?;
-        let calls = parse_converse_calls(&parsed)?;
-        let reasoning = parse_converse_reasoning(&parsed);
-        report_usage(output, usage).await?;
-        attempt_from_parts(text, calls, reasoning, &stop, tools_enabled, false)
     }
 }
 
@@ -551,35 +613,74 @@ fn parse_converse_response_value(
     Ok((text, usage, stop))
 }
 
-fn parse_converse_reasoning(response: &Value) -> Vec<Value> {
-    let mut reasoning = Vec::new();
+const CONVERSE_ISSUER_TYPE: &str = "bedrock.native_assistant";
+
+/// Persisted carrier carrying signed/redacted thinking details and the issuer
+/// model stamp (upstream `CONVERSE_ISSUER_TYPE`).
+fn converse_reasoning_carrier(details: Vec<Value>, model: &str) -> Vec<Value> {
+    if details.is_empty() {
+        return Vec::new();
+    }
+    let joined = details
+        .iter()
+        .filter(|detail| detail["type"] == "thinking")
+        .filter_map(|detail| detail.get("thinking").and_then(Value::as_str))
+        .filter(|text| !text.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let mut all = details;
+    if !model.trim().is_empty() {
+        all.push(json!({"type": CONVERSE_ISSUER_TYPE, "model": model}));
+    }
+    let mut carrier = json!({
+        "type": reasoning_replay::IMPORTED_REASONING_TYPE,
+        "reasoning_details": all,
+    });
+    if !joined.is_empty() {
+        carrier["reasoning"] = json!(joined);
+        carrier["reasoning_content"] = json!(joined);
+    }
+    vec![carrier]
+}
+
+fn parse_converse_reasoning(response: &Value, model: &str) -> Vec<Value> {
+    let mut details = Vec::new();
     for block in response["output"]["message"]["content"]
         .as_array()
         .into_iter()
         .flatten()
     {
-        if let Some(reasoning_content) = block.get("reasoningContent") {
-            let text = reasoning_content
-                .get("reasoningText")
-                .and_then(|reasoning_text| reasoning_text.get("text"))
-                .and_then(Value::as_str)
-                .or_else(|| reasoning_content.get("text").and_then(Value::as_str))
-                .unwrap_or_default();
-            let signature = reasoning_content
-                .get("reasoningText")
-                .and_then(|reasoning_text| reasoning_text.get("signature"))
-                .and_then(Value::as_str)
-                .or_else(|| reasoning_content.get("signature").and_then(Value::as_str));
-            if !text.is_empty() || signature.is_some() {
-                let mut item = json!({"type": "thinking", "thinking": text});
-                if let Some(signature) = signature {
-                    item["signature"] = json!(signature);
-                }
-                reasoning.push(item);
+        let Some(reasoning_content) = block.get("reasoningContent") else {
+            continue;
+        };
+        let text = reasoning_content
+            .get("reasoningText")
+            .and_then(|reasoning_text| reasoning_text.get("text"))
+            .and_then(Value::as_str)
+            .or_else(|| reasoning_content.get("text").and_then(Value::as_str))
+            .unwrap_or_default();
+        let signature = reasoning_content
+            .get("reasoningText")
+            .and_then(|reasoning_text| reasoning_text.get("signature"))
+            .and_then(Value::as_str)
+            .or_else(|| reasoning_content.get("signature").and_then(Value::as_str));
+        if !text.is_empty() {
+            let mut item = json!({"type": "thinking", "thinking": text});
+            if let Some(signature) = signature.filter(|signature| !signature.is_empty()) {
+                item["signature"] = json!(signature);
             }
+            details.push(item);
+        }
+        let redacted = reasoning_content
+            .get("redactedContent")
+            .or_else(|| reasoning_content.get("redactedContentBase64"))
+            .and_then(Value::as_str)
+            .filter(|data| !data.is_empty());
+        if let Some(data) = redacted {
+            details.push(json!({"type": "redacted_thinking", "data": data}));
         }
     }
-    reasoning
+    converse_reasoning_carrier(details, model)
 }
 
 fn parse_converse_calls(response: &Value) -> Result<Vec<ToolCall>, AdapterError> {
@@ -641,15 +742,245 @@ fn parse_converse_usage(usage: Option<&Value>) -> TokenUsage {
     }
 }
 
+fn is_redacted_reasoning_rejection(body: &str) -> bool {
+    let text = body.to_ascii_lowercase();
+    text.contains("validationexception") && (text.contains("redacted") || text.contains("encrypt"))
+}
+
+/// Drop Converse `reasoningContent.redactedContent` blocks from a request body.
+/// Returns false when nothing was removed (a retry cannot help).
+fn strip_redacted_reasoning(body: &mut Value) -> bool {
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut removed = false;
+    messages.retain_mut(|message| {
+        let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) else {
+            return true;
+        };
+        let before = content.len();
+        content.retain(|block| {
+            !block
+                .get("reasoningContent")
+                .and_then(Value::as_object)
+                .is_some_and(|reasoning| reasoning.contains_key("redactedContent"))
+        });
+        if content.len() != before {
+            removed = true;
+        }
+        !content.is_empty()
+    });
+    removed
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConverseReplayPolicy {
+    Signed,
+    Strip,
+    Issuer,
+    Unsigned,
+}
+
+fn converse_replay_policy(model: Option<&str>) -> ConverseReplayPolicy {
+    let Some(model) = model else {
+        return ConverseReplayPolicy::Signed;
+    };
+    let lower = model.to_ascii_lowercase();
+    if lower.contains("claude") {
+        ConverseReplayPolicy::Signed
+    } else if lower.contains("openai.gpt-6") {
+        ConverseReplayPolicy::Issuer
+    } else if lower.contains("deepseek.r1")
+        || lower.contains("deepseek-r1")
+        || lower.contains("moonshotai.kimi-k3")
+    {
+        ConverseReplayPolicy::Strip
+    } else {
+        ConverseReplayPolicy::Unsigned
+    }
+}
+
+fn converse_issuer(reasoning: &[Value]) -> Option<String> {
+    for item in reasoning {
+        if item.get("type").and_then(Value::as_str) == Some(CONVERSE_ISSUER_TYPE) {
+            return item.get("model").and_then(Value::as_str).map(str::to_owned);
+        }
+        if let Some(details) = item.get("reasoning_details").and_then(Value::as_array) {
+            for detail in details {
+                if detail.get("type").and_then(Value::as_str) == Some(CONVERSE_ISSUER_TYPE) {
+                    return detail
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn minted_outside_claude(issuer: &str) -> bool {
+    // An unresolved application-profile ARN is unknown, not foreign.
+    if issuer.trim().to_ascii_lowercase().starts_with("arn:") {
+        return false;
+    }
+    converse_replay_policy(Some(issuer)) != ConverseReplayPolicy::Signed
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReasoningKeep {
+    Verbatim,
+    Without,
+    Unsigned,
+}
+
+fn converse_reasoning_filter(
+    policy: ConverseReplayPolicy,
+    issuer: Option<&str>,
+    own: bool,
+    in_loop: bool,
+) -> ReasoningKeep {
+    let (prior, inside_loop) = match policy {
+        ConverseReplayPolicy::Signed => (ReasoningKeep::Verbatim, ReasoningKeep::Verbatim),
+        ConverseReplayPolicy::Strip => (ReasoningKeep::Without, ReasoningKeep::Verbatim),
+        ConverseReplayPolicy::Unsigned => (ReasoningKeep::Unsigned, ReasoningKeep::Verbatim),
+        ConverseReplayPolicy::Issuer => (ReasoningKeep::Without, ReasoningKeep::Without),
+    };
+    if own {
+        return if in_loop
+            || matches!(
+                policy,
+                ConverseReplayPolicy::Unsigned | ConverseReplayPolicy::Issuer
+            ) {
+            ReasoningKeep::Verbatim
+        } else {
+            prior
+        };
+    }
+    if let Some(issuer) = issuer {
+        if policy == ConverseReplayPolicy::Signed && minted_outside_claude(issuer) {
+            return ReasoningKeep::Without;
+        }
+        return prior;
+    }
+    if in_loop { inside_loop } else { prior }
+}
+
+fn converse_reasoning_details(reasoning: &[Value]) -> Vec<Value> {
+    let mut details = Vec::new();
+    let mut plain = None;
+    for item in reasoning {
+        if let Some(array) = item.get("reasoning_details").and_then(Value::as_array) {
+            for detail in array {
+                if detail.get("type").and_then(Value::as_str) != Some(CONVERSE_ISSUER_TYPE) {
+                    details.push(detail.clone());
+                }
+            }
+        } else if matches!(
+            item.get("type").and_then(Value::as_str),
+            Some("thinking" | "redacted_thinking")
+        ) {
+            details.push(item.clone());
+        }
+        if plain.is_none() {
+            plain = item
+                .get("reasoning_content")
+                .or_else(|| item.get("reasoning"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned);
+        }
+    }
+    if details.is_empty()
+        && let Some(text) = plain
+    {
+        details.push(json!({"type": "thinking", "thinking": text}));
+    }
+    details
+}
+
+fn converse_reasoning_blocks(details: &[Value], policy: ConverseReplayPolicy) -> Vec<Value> {
+    let mut blocks = Vec::new();
+    for detail in details {
+        match detail.get("type").and_then(Value::as_str) {
+            Some("thinking") => {
+                let text = detail
+                    .get("thinking")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty());
+                let signature = detail
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .filter(|signature| !signature.is_empty());
+                if policy == ConverseReplayPolicy::Signed && signature.is_none() {
+                    // Claude only replays Anthropic-signed thinking blocks.
+                    continue;
+                }
+                let Some(text) = text else {
+                    continue;
+                };
+                let mut reasoning_text = json!({"text": text});
+                if let Some(signature) = signature {
+                    reasoning_text["signature"] = json!(signature);
+                }
+                blocks.push(json!({
+                    "reasoningContent": {"reasoningText": reasoning_text}
+                }));
+            }
+            Some("redacted_thinking") => {
+                if let Some(data) = detail
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .filter(|data| !data.is_empty())
+                {
+                    blocks.push(json!({
+                        "reasoningContent": {"redactedContent": data}
+                    }));
+                }
+            }
+            _ => {}
+        }
+    }
+    blocks
+}
+
+fn filter_converse_reasoning(blocks: Vec<Value>, keep: ReasoningKeep) -> Vec<Value> {
+    match keep {
+        ReasoningKeep::Verbatim => blocks,
+        ReasoningKeep::Without => Vec::new(),
+        ReasoningKeep::Unsigned => blocks
+            .into_iter()
+            .filter_map(|block| {
+                let reasoning = block.get("reasoningContent")?.as_object()?;
+                let text = reasoning
+                    .get("reasoningText")?
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())?;
+                Some(json!({"reasoningContent": {"reasoningText": {"text": text}}}))
+            })
+            .collect(),
+    }
+}
+
 fn convert_messages(
     history: &[Message],
     system_prompt: Option<&str>,
     tools_enabled: bool,
+    model: Option<&str>,
 ) -> io::Result<(Option<Value>, Vec<Value>)> {
     let system = system_prompt
         .map(str::trim)
         .filter(|prompt| !prompt.is_empty())
         .map(|prompt| json!([{"text": prompt}]));
+    let policy = converse_replay_policy(model);
+    // The in-flight tool loop begins after the last human user message (tool
+    // results are role `tool`, distinct from `user`).
+    let loop_start = history
+        .iter()
+        .rposition(|message| matches!(message, Message::User { .. }))
+        .unwrap_or(0);
     let mut messages: Vec<Value> = Vec::new();
     fn append(messages: &mut Vec<Value>, role: &str, blocks: Vec<Value>) {
         if blocks.is_empty() {
@@ -664,7 +995,7 @@ fn convert_messages(
         }
         messages.push(json!({"role": role, "content": blocks}));
     }
-    for message in history {
+    for (index, message) in history.iter().enumerate() {
         match message {
             Message::User { content } => {
                 append(
@@ -673,11 +1004,14 @@ fn convert_messages(
                     vec![json!({"text": nonblank(content)})],
                 );
             }
-            Message::Assistant {
-                content,
-                reasoning: _,
-            } => {
-                let mut blocks = Vec::new();
+            Message::Assistant { content, reasoning } => {
+                let details = converse_reasoning_details(reasoning);
+                let issuer = converse_issuer(reasoning);
+                let own = model.is_some() && issuer.as_deref() == model;
+                let keep =
+                    converse_reasoning_filter(policy, issuer.as_deref(), own, index >= loop_start);
+                let mut blocks =
+                    filter_converse_reasoning(converse_reasoning_blocks(&details, policy), keep);
                 if !content.trim().is_empty() {
                     blocks.push(json!({"text": content}));
                 }
@@ -689,9 +1023,15 @@ fn convert_messages(
             Message::AssistantToolCalls {
                 calls,
                 content,
-                reasoning: _,
+                reasoning,
             } if tools_enabled => {
-                let mut blocks = Vec::new();
+                let details = converse_reasoning_details(reasoning);
+                let issuer = converse_issuer(reasoning);
+                let own = model.is_some() && issuer.as_deref() == model;
+                let keep =
+                    converse_reasoning_filter(policy, issuer.as_deref(), own, index >= loop_start);
+                let mut blocks =
+                    filter_converse_reasoning(converse_reasoning_blocks(&details, policy), keep);
                 if let Some(content) = content.as_deref().filter(|text| !text.trim().is_empty()) {
                     blocks.push(json!({"text": content}));
                 }
@@ -904,18 +1244,19 @@ struct StreamBlock {
     tool_arguments: String,
     reasoning: String,
     signature: String,
+    redacted: String,
 }
 
 async fn read_stream(
     mut response: reqwest::Response,
     output: &mut TextOutput<'_>,
     tools_enabled: bool,
+    model: &str,
 ) -> Result<Attempt, AdapterError> {
     let mut buffer: Vec<u8> = Vec::new();
     let mut blocks: BTreeMap<usize, StreamBlock> = BTreeMap::new();
     let mut text = String::new();
     let mut calls: Vec<ToolCall> = Vec::new();
-    let mut reasoning: Vec<Value> = Vec::new();
     let mut stop_reason: Option<String> = None;
     let mut usage = TokenUsage::default();
     let mut has_tool_use = false;
@@ -1027,11 +1368,20 @@ async fn read_stream(
                             reasoning_delta.get("text").and_then(Value::as_str)
                         {
                             block.reasoning.push_str(delta_text);
+                            if !delta_text.is_empty() {
+                                output.push_reasoning(delta_text.to_owned()).await?;
+                            }
                         }
                         if let Some(signature) =
                             reasoning_delta.get("signature").and_then(Value::as_str)
                         {
                             block.signature.push_str(signature);
+                        }
+                        if let Some(redacted) = reasoning_delta
+                            .get("redactedContent")
+                            .and_then(Value::as_str)
+                        {
+                            block.redacted.push_str(redacted);
                         }
                     }
                 }
@@ -1092,15 +1442,20 @@ async fn read_stream(
         )
         .into());
     };
+    let mut details = Vec::new();
     for block in blocks.values() {
         if !block.reasoning.is_empty() || !block.signature.is_empty() {
             let mut item = json!({"type": "thinking", "thinking": block.reasoning});
             if !block.signature.is_empty() {
                 item["signature"] = json!(block.signature);
             }
-            reasoning.push(item);
+            details.push(item);
+        }
+        if !block.redacted.is_empty() {
+            details.push(json!({"type": "redacted_thinking", "data": block.redacted}));
         }
     }
+    let reasoning = converse_reasoning_carrier(details, model);
     if !calls.is_empty() && !tools_enabled {
         return Err(io::Error::other("unsupported streamed tool call").into());
     }
@@ -1145,4 +1500,263 @@ fn tool_history_as_text(wire: &[Value]) -> Vec<Value> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hermes_contracts::Message;
+
+    fn carrier(details: Vec<Value>, issuer: Option<&str>) -> Vec<Value> {
+        let mut details = details;
+        if let Some(model) = issuer {
+            details.push(json!({"type": CONVERSE_ISSUER_TYPE, "model": model}));
+        }
+        vec![json!({
+            "type": reasoning_replay::IMPORTED_REASONING_TYPE,
+            "reasoning": "readable thought",
+            "reasoning_content": "readable thought",
+            "reasoning_details": details,
+        })]
+    }
+
+    fn claude_tool_turn(question: &str, sig: &str, id: &str) -> Vec<Message> {
+        vec![
+            Message::User {
+                content: question.to_owned(),
+            },
+            Message::AssistantToolCalls {
+                calls: vec![ToolCall {
+                    id: id.to_owned(),
+                    name: "read_file".to_owned(),
+                    arguments: json!({"path": "a"}),
+                }],
+                content: Some("checking".to_owned()),
+                reasoning: carrier(
+                    vec![
+                        json!({"type": "thinking", "thinking": format!("plan {sig}"), "signature": sig}),
+                    ],
+                    Some("us.anthropic.claude-opus-4-8-v1:0"),
+                ),
+            },
+            Message::Tool {
+                tool_call_id: id.to_owned(),
+                content: "ok".to_owned(),
+                effect_disposition: None,
+            },
+        ]
+    }
+
+    fn assistant_reasoning(messages: &[Value]) -> Vec<Value> {
+        messages
+            .iter()
+            .filter(|message| message["role"] == "assistant")
+            .flat_map(|message| message["content"].as_array().cloned().unwrap_or_default())
+            .filter_map(|block| block.get("reasoningContent").cloned())
+            .collect()
+    }
+
+    #[test]
+    fn converse_replays_each_models_reasoning_contract() {
+        let claude = "us.anthropic.claude-opus-4-8-v1:0";
+        let mut history = claude_tool_turn("Q1", "sig_prior", "t1");
+        history.push(Message::Assistant {
+            content: "A1".to_owned(),
+            reasoning: Vec::new(),
+        });
+        history.extend(claude_tool_turn("Q2", "sig_loop", "t2"));
+        let (_, messages) = convert_messages(&history, None, true, Some(claude)).unwrap();
+        let reasoning = assistant_reasoning(&messages);
+        assert_eq!(reasoning.len(), 2);
+        assert_eq!(
+            reasoning[0]["reasoningText"],
+            json!({"text": "plan sig_prior", "signature": "sig_prior"})
+        );
+        assert_eq!(
+            reasoning[1]["reasoningText"],
+            json!({"text": "plan sig_loop", "signature": "sig_loop"})
+        );
+
+        // DeepSeek R1 drops prior reasoning but keeps the in-flight loop replay.
+        let deepseek = "us.deepseek.r1-v1:0";
+        let mut turn = carrier(
+            vec![json!({"type": "thinking", "thinking": "own sig_prior", "signature": "f"})],
+            Some(deepseek),
+        );
+        let history = vec![
+            Message::User {
+                content: "Q1".to_owned(),
+            },
+            Message::Assistant {
+                content: "A1".to_owned(),
+                reasoning: std::mem::take(&mut turn),
+            },
+            Message::User {
+                content: "Q2".to_owned(),
+            },
+            Message::AssistantToolCalls {
+                calls: vec![ToolCall {
+                    id: "t2".to_owned(),
+                    name: "read_file".to_owned(),
+                    arguments: json!({}),
+                }],
+                content: None,
+                reasoning: carrier(
+                    vec![json!({"type": "thinking", "thinking": "own sig_loop"})],
+                    Some(deepseek),
+                ),
+            },
+        ];
+        let (_, messages) = convert_messages(&history, None, true, Some(deepseek)).unwrap();
+        let reasoning = assistant_reasoning(&messages);
+        assert_eq!(
+            reasoning,
+            vec![json!({"reasoningText": {"text": "own sig_loop"}})]
+        );
+
+        // Claude never receives another family's reasoning, and non-Claude
+        // prior turns lose signatures/redacted blobs.
+        let gpt = "us.openai.gpt-6.1-sol";
+        let history = vec![
+            Message::User {
+                content: "Q1".to_owned(),
+            },
+            Message::Assistant {
+                content: "A1".to_owned(),
+                reasoning: carrier(
+                    vec![
+                        json!({"type": "thinking", "thinking": "gpt summary"}),
+                        json!({"type": "redacted_thinking", "data": "R1B"}),
+                    ],
+                    Some(gpt),
+                ),
+            },
+            Message::User {
+                content: "Q2".to_owned(),
+            },
+        ];
+        let (_, messages) = convert_messages(&history, None, false, Some(claude)).unwrap();
+        assert!(assistant_reasoning(&messages).is_empty());
+        assert!(!serde_json::to_string(&messages).unwrap().contains("R1B"));
+        let (_, messages) = convert_messages(&history, None, false, Some(gpt)).unwrap();
+        assert_eq!(assistant_reasoning(&messages).len(), 2);
+        let (_, messages) =
+            convert_messages(&history, None, false, Some("us.meta.llama3")).unwrap();
+        assert_eq!(
+            assistant_reasoning(&messages),
+            vec![json!({"reasoningText": {"text": "gpt summary"}})]
+        );
+    }
+
+    #[test]
+    fn converse_signed_request_carries_betas_redaction_free() {
+        let source = json!({
+            "output": {"message": {"role": "assistant", "content": [
+                {"reasoningContent": {"reasoningText": {"text": "plan", "signature": "SIG"}}},
+                {"reasoningContent": {"redactedContent": "U0VDUkVU"}},
+                {"text": "Answer"}
+            ]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 2, "outputTokens": 1}
+        });
+        let reasoning = parse_converse_reasoning(&source, "us.anthropic.claude-opus-4-8-v1:0");
+        let details = reasoning[0]["reasoning_details"].as_array().unwrap();
+        assert!(
+            details.contains(&json!({"type": "thinking", "thinking": "plan", "signature": "SIG"}))
+        );
+        assert!(details.contains(&json!({"type": "redacted_thinking", "data": "U0VDUkVU"})));
+        assert!(
+            details
+                .iter()
+                .any(|detail| detail["type"] == CONVERSE_ISSUER_TYPE)
+        );
+
+        let mut body = json!({"messages": [{"role": "assistant", "content": [
+            {"reasoningContent": {"reasoningText": {"text": "plan", "signature": "SIG"}}},
+            {"reasoningContent": {"redactedContent": "U0VDUkVU"}},
+            {"text": "Answer"}
+        ]}]});
+        assert!(is_redacted_reasoning_rejection(
+            "ValidationException: invalid encryption for redacted content"
+        ));
+        assert!(strip_redacted_reasoning(&mut body));
+        assert!(!body.to_string().contains("redactedContent"));
+        assert!(body.to_string().contains("reasoningText"));
+        assert!(!strip_redacted_reasoning(&mut body));
+    }
+
+    fn model(model: &str, reasoning: Option<ReasoningConfig>) -> Bedrock {
+        Bedrock::with_system_prompt(
+            "http://127.0.0.1:1",
+            model.to_owned(),
+            false,
+            Vec::new(),
+            None,
+        )
+        .unwrap()
+        .with_reasoning(reasoning)
+    }
+
+    #[test]
+    fn converse_reasoning_controls_reach_claude_and_nova() {
+        let high = Some(ReasoningConfig::Effort("high".to_owned()));
+        let adaptive = model("us.anthropic.claude-opus-4-8-v1:0", high.clone())
+            .request_body(
+                &[Message::User {
+                    content: "hi".to_owned(),
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            adaptive["additionalModelRequestFields"],
+            json!({
+                "thinking": {"type": "adaptive", "display": "summarized"},
+                "output_config": {"effort": "high"}
+            })
+        );
+        let manual = model("anthropic.claude-sonnet-4-5-20250929-v1:0", high.clone())
+            .request_body(
+                &[Message::User {
+                    content: "hi".to_owned(),
+                }],
+                Some(4096),
+            )
+            .unwrap();
+        assert_eq!(
+            manual["additionalModelRequestFields"]["thinking"],
+            json!({"type": "enabled", "budget_tokens": 16000})
+        );
+        assert_eq!(
+            manual["additionalModelRequestFields"]["anthropic_beta"],
+            json!(["interleaved-thinking-2025-05-14"])
+        );
+        assert_eq!(manual["inferenceConfig"]["temperature"], json!(1.0));
+        assert!(manual["inferenceConfig"]["maxTokens"].as_u64().unwrap() > 16000);
+        let nova = model("us.amazon.nova-2-lite-v1:0", high)
+            .request_body(
+                &[Message::User {
+                    content: "hi".to_owned(),
+                }],
+                Some(4096),
+            )
+            .unwrap();
+        assert_eq!(
+            nova["additionalModelRequestFields"],
+            json!({"reasoningConfig": {"type": "enabled", "maxReasoningEffort": "high"}})
+        );
+        assert!(nova["inferenceConfig"].get("maxTokens").is_none());
+        let plain = model(
+            "meta.llama3-70b-instruct-v1:0",
+            Some(ReasoningConfig::Effort("high".to_owned())),
+        )
+        .request_body(
+            &[Message::User {
+                content: "hi".to_owned(),
+            }],
+            None,
+        )
+        .unwrap();
+        assert!(plain.get("additionalModelRequestFields").is_none());
+    }
 }

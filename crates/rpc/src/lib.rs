@@ -35,9 +35,11 @@
 pub mod backend;
 pub mod commands;
 pub mod groups;
+pub mod groups_discussion;
 mod mcp;
 pub mod protocol;
 pub mod replay;
+pub mod roomlink;
 pub mod server;
 pub mod server_requests;
 pub mod transport;

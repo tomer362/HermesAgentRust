@@ -167,7 +167,7 @@ fn transcript_layout(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<usize>
     let palette = &app.theme.palette;
     let mut lines = Vec::new();
     let mut entry_starts = Vec::new();
-    for entry in &app.transcript {
+    for (entry_index, entry) in app.transcript.iter().enumerate() {
         entry_starts.push(lines.len());
         match entry.role {
             Role::User => {
@@ -184,6 +184,13 @@ fn transcript_layout(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<usize>
                 );
             }
             Role::Assistant => {
+                if let Some(reasoning) = app
+                    .reasoning_by_entry
+                    .get(&entry_index)
+                    .filter(|reasoning| !reasoning.trim().is_empty())
+                {
+                    push_reasoning_lines(&mut lines, reasoning, width, palette);
+                }
                 push_tool_lines(&mut lines, &entry.tools, width, palette);
                 if !entry.text.is_empty() {
                     push_markdown_prefixed(
@@ -235,6 +242,7 @@ fn transcript_layout(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<usize>
         }
     }
     if let Some(streaming) = &app.streaming {
+        push_reasoning_lines(&mut lines, &streaming.reasoning, width, palette);
         push_tool_lines(&mut lines, &streaming.tools, width, palette);
         if streaming.text.is_empty() && app.running {
             lines.push(Line::from(vec![
@@ -317,6 +325,31 @@ fn push_markdown_prefixed(
         )];
         spans.extend(line.spans);
         lines.push(Line::from(spans));
+    }
+}
+
+fn push_reasoning_lines(
+    lines: &mut Vec<Line<'static>>,
+    reasoning: &str,
+    width: usize,
+    palette: &crate::theme::Palette,
+) {
+    let text = reasoning.trim();
+    if text.is_empty() {
+        return;
+    }
+    let style = Style::default()
+        .fg(palette.muted)
+        .add_modifier(Modifier::ITALIC);
+    for (index, line) in text.lines().enumerate() {
+        let prefix = if index == 0 {
+            "thinking › "
+        } else {
+            "           "
+        };
+        for wrapped in wrap_text(&format!("{prefix}{line}"), width.max(1)) {
+            lines.push(Line::from(Span::styled(wrapped, style)));
+        }
     }
 }
 

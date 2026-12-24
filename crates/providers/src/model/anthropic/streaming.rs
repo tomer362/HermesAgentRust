@@ -129,10 +129,15 @@ pub async fn complete(
                     Block::Thinking {
                         thinking,
                         signature,
-                    } => Pending::Thinking {
-                        thinking,
-                        signature: signature.unwrap_or_default(),
-                    },
+                    } => {
+                        if !thinking.is_empty() {
+                            output.push_reasoning(thinking.clone()).await?;
+                        }
+                        Pending::Thinking {
+                            thinking,
+                            signature: signature.unwrap_or_default(),
+                        }
+                    }
                     Block::RedactedThinking { data } => Pending::Redacted { data },
                     Block::ToolUse { id, name, input }
                         if tools_enabled
@@ -167,6 +172,7 @@ pub async fn complete(
                         if thinking_watch.feed(&delta) {
                             return Ok(Attempt::Runaway);
                         }
+                        output.push_reasoning(delta).await?;
                     }
                     (
                         Some(Pending::Thinking { signature, .. }),
