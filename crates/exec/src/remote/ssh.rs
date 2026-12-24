@@ -155,6 +155,7 @@ fn ensure_private_owned_dir(path: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn control_dir_roots(temp_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(temp) = temp_dir
