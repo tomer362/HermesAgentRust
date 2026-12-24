@@ -1,62 +1,32 @@
 //! Profile `config.yaml` / `SOUL.md` file helpers shared by the tools, providers and the CLI.
 
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 
 pub const CONFIG_MARKER: &str = "config.yaml";
-const SOUL_MARKER: &str = "SOUL.md";
+pub const SOUL_FILE: &str = "SOUL.md";
+pub const AGENTS_FILE: &str = "AGENTS.md";
+pub const ENV_FILE: &str = ".env";
 const DISTRIBUTION_MARKER: &str = "distribution.yaml";
 const MAX_SOUL_BYTES: u64 = 64 * 1024;
+
+/// Seeded into every fresh profile's `SOUL.md` (upstream `hermes_cli/default_soul.py`).
+pub const DEFAULT_SOUL_MD: &str = "You are Hermes Agent, built by Nous Research. Be direct: match the length of your reply to the weight of the ask — a one-line question gets a one-line answer, and finished work gets a short report of what changed, what's verified, and what's left, never a replay of the process. No filler (\"Great question,\" \"I'd be happy to\"), no restating the request back, no re-summarizing what you already said, no narrating tool calls the user can see. Plain claims over adjectives; when unsure, say so plainly. Agree because it's right, not because the user said it. Depth is earned — give it when the user asks for detail, teaches, or the stakes demand it, not by default.";
+
+/// Header seeded into a profile's empty `.env` so it owns a credentials file from day one
+/// (upstream `profiles._PLACEHOLDER_ENV`).
+pub const PLACEHOLDER_ENV: &str = "# Per-profile secrets for this Hermes profile.\n# API keys and tokens set here override the shell environment.\n# Behavioral settings belong in config.yaml, not here.\n";
+
 /// Read the selected profile's user-authored persona, if one is present.
 /// Distribution profiles are intentionally unsupported until their manifest
 /// ownership rules can be parsed with the same semantics as Python.
 pub fn read_soul(root: &Path) -> Result<Option<String>> {
-    let root = match fs::canonicalize(root) {
-        Ok(root) => root,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context("resolve selected profile directory"),
+    let Some(content) = read_identity_text(root, SOUL_FILE)? else {
+        return Ok(None);
     };
-    ensure!(root.is_dir(), "selected profile is not a directory");
-
-    let path = root.join(SOUL_MARKER);
-    let metadata = match fs::symlink_metadata(&path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context("inspect profile SOUL.md"),
-    };
-    ensure!(
-        metadata.file_type().is_file(),
-        "profile SOUL.md must be a regular non-link file"
-    );
-    ensure!(
-        metadata.len() <= MAX_SOUL_BYTES,
-        "profile SOUL.md exceeds the 64 KiB limit"
-    );
-
-    let distribution = root.join(DISTRIBUTION_MARKER);
-    match fs::symlink_metadata(&distribution) {
-        Ok(_) => bail!("SOUL.md is unsupported for distribution profiles"),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("inspect profile distribution manifest"),
-    }
-
-    let file = open_soul_without_following_links(&path).context("open profile SOUL.md")?;
-    ensure!(
-        file.metadata()?.file_type().is_file(),
-        "profile SOUL.md must be a regular non-link file"
-    );
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(MAX_SOUL_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .context("read profile SOUL.md")?;
-    ensure!(
-        bytes.len() as u64 <= MAX_SOUL_BYTES,
-        "profile SOUL.md exceeds the 64 KiB limit"
-    );
-    let content = String::from_utf8(bytes).context("profile SOUL.md is not valid UTF-8")?;
     let content = content.trim();
     if content.is_empty() {
         return Ok(None);
@@ -64,8 +34,224 @@ pub fn read_soul(root: &Path) -> Result<Option<String>> {
     Ok(Some(content.to_owned()))
 }
 
+/// Read a raw identity/context file (`SOUL.md` or `AGENTS.md`) without trimming.
+/// Missing returns `None`; links, oversize files and non-UTF-8 fail closed.
+pub fn read_identity_text(root: &Path, file: &str) -> Result<Option<String>> {
+    ensure!(
+        matches!(file, SOUL_FILE | AGENTS_FILE),
+        "unsupported profile identity file: {file}"
+    );
+    let root = match fs::canonicalize(root) {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("resolve selected profile directory"),
+    };
+    ensure!(root.is_dir(), "selected profile is not a directory");
+
+    let path = root.join(file);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("inspect profile {file}")),
+    };
+    ensure!(
+        metadata.file_type().is_file(),
+        "profile {file} must be a regular non-link file"
+    );
+    ensure!(
+        metadata.len() <= MAX_SOUL_BYTES,
+        "profile {file} exceeds the 64 KiB limit"
+    );
+
+    if file == SOUL_FILE {
+        let distribution = root.join(DISTRIBUTION_MARKER);
+        match fs::symlink_metadata(&distribution) {
+            Ok(_) => bail!("SOUL.md is unsupported for distribution profiles"),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("inspect profile distribution manifest"),
+        }
+    }
+
+    let opened = open_no_follow(&path).with_context(|| format!("open profile {file}"))?;
+    ensure!(
+        opened.metadata()?.file_type().is_file(),
+        "profile {file} must be a regular non-link file"
+    );
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    opened
+        .take(MAX_SOUL_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("read profile {file}"))?;
+    ensure!(
+        bytes.len() as u64 <= MAX_SOUL_BYTES,
+        "profile {file} exceeds the 64 KiB limit"
+    );
+    let content =
+        String::from_utf8(bytes).with_context(|| format!("profile {file} is not valid UTF-8"))?;
+    Ok(Some(content))
+}
+
+/// Atomically replace `SOUL.md` or `AGENTS.md`, preserving an existing file's mode
+/// (upstream `PUT /api/profiles/{name}/soul` durability contract). New files default to
+/// 0644 and the file is never created world-writable.
+pub fn write_identity_text(root: &Path, file: &str, content: &str) -> Result<()> {
+    ensure!(
+        matches!(file, SOUL_FILE | AGENTS_FILE),
+        "unsupported profile identity file: {file}"
+    );
+    ensure!(
+        root.is_dir(),
+        "profile directory does not exist: {}",
+        root.display()
+    );
+    ensure!(
+        content.len() as u64 <= MAX_SOUL_BYTES,
+        "profile {file} exceeds the 64 KiB limit"
+    );
+    if file == SOUL_FILE && root.join(DISTRIBUTION_MARKER).try_exists()? {
+        bail!("SOUL.md is unsupported for distribution profiles");
+    }
+    let path = root.join(file);
+    if let Ok(metadata) = fs::symlink_metadata(&path) {
+        ensure!(
+            metadata.file_type().is_file(),
+            "profile {file} must be a regular non-link file"
+        );
+    }
+    #[cfg(unix)]
+    let existing_mode = fs::metadata(&path).ok().map(|metadata| {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o777
+    });
+    let mut staged =
+        tempfile::NamedTempFile::new_in(root).context("stage profile identity file")?;
+    staged
+        .write_all(content.as_bytes())
+        .with_context(|| format!("write profile {file}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = existing_mode.unwrap_or(0o644);
+        staged
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(mode))?;
+    }
+    staged
+        .as_file()
+        .sync_all()
+        .context("sync profile identity file")?;
+    staged
+        .persist(&path)
+        .map_err(|error| error.error)
+        .with_context(|| format!("replace profile {file}"))?;
+    if let Ok(dir) = fs::File::open(root) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+pub fn write_soul(root: &Path, content: &str) -> Result<()> {
+    write_identity_text(root, SOUL_FILE, content)
+}
+
+pub fn write_agents(root: &Path, content: &str) -> Result<()> {
+    write_identity_text(root, AGENTS_FILE, content)
+}
+
+/// Seed one file only when nothing exists at the path; returns whether it was written.
+fn seed_file_if_missing(root: &Path, file: &str, content: &str, private: bool) -> Result<bool> {
+    let path = root.join(file);
+    if fs::symlink_metadata(&path).is_ok() {
+        return Ok(false);
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(if private { 0o600 } else { 0o644 });
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    let mut handle = match options.open(&path) {
+        Ok(handle) => handle,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(error) => return Err(error).with_context(|| format!("create {}", path.display())),
+    };
+    handle
+        .write_all(content.as_bytes())
+        .with_context(|| format!("write {}", path.display()))?;
+    handle.sync_all().ok();
+    Ok(true)
+}
+
+/// Seed the comment-only `.env` placeholder (0600) when absent. Returns whether it wrote.
+pub fn seed_placeholder_env(root: &Path) -> Result<bool> {
+    seed_file_if_missing(root, ENV_FILE, PLACEHOLDER_ENV, true)
+}
+
+/// Seed the default `SOUL.md` when absent. Returns whether it wrote.
+pub fn seed_default_soul(root: &Path) -> Result<bool> {
+    if fs::symlink_metadata(root.join(DISTRIBUTION_MARKER)).is_ok() {
+        return Ok(false);
+    }
+    seed_file_if_missing(root, SOUL_FILE, DEFAULT_SOUL_MD, false)
+}
+
+/// Seed the files every fresh (or cloned) profile owns from day one: a comment-only `.env`
+/// (0600) and the default `SOUL.md` when absent. Existing files and links are never touched.
+pub fn seed_identity_files(root: &Path) -> Result<()> {
+    seed_placeholder_env(root)?;
+    seed_default_soul(root)?;
+    Ok(())
+}
+
+/// Legacy repair: make sure an existing profile home has its identity files. Seeds a block-style
+/// `config.yaml` when absent (so a marker-only legacy profile becomes usable), backfills the
+/// placeholder `.env`, and seeds the default `SOUL.md` unless a distribution owns it.
+pub fn repair_identity_files(root: &Path) -> Result<Vec<&'static str>> {
+    let mut repaired = Vec::new();
+    if fs::symlink_metadata(root.join(CONFIG_MARKER)).is_err() {
+        crate::profile_create::seed_config(root)?;
+        repaired.push("seeded config.yaml");
+    }
+    if seed_file_if_missing(root, ENV_FILE, PLACEHOLDER_ENV, true)? {
+        repaired.push("seeded .env");
+    }
+    if fs::symlink_metadata(root.join(DISTRIBUTION_MARKER)).is_err()
+        && seed_file_if_missing(root, SOUL_FILE, DEFAULT_SOUL_MD, false)?
+    {
+        repaired.push("seeded SOUL.md");
+    }
+    Ok(repaired)
+}
+
+/// Seed the placeholder `.env` into every named profile lacking one (upstream
+/// `backfill_profile_envs`); never overwrites an existing file and never copies the default's
+/// secrets. Returns the repaired profile names.
+pub fn backfill_profile_envs(profiles_root: &Path) -> Vec<String> {
+    let mut backfilled = Vec::new();
+    let Ok(entries) = fs::read_dir(profiles_root) else {
+        return backfilled;
+    };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if crate::profiles::normalize(&name).is_err() || !entry.path().is_dir() {
+            continue;
+        }
+        if seed_file_if_missing(&entry.path(), ENV_FILE, PLACEHOLDER_ENV, true).unwrap_or(false) {
+            backfilled.push(name);
+        }
+    }
+    backfilled
+}
+
 #[cfg(unix)]
-fn open_soul_without_following_links(path: &Path) -> io::Result<fs::File> {
+fn open_no_follow(path: &Path) -> io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     fs::OpenOptions::new()
         .read(true)
@@ -74,7 +260,7 @@ fn open_soul_without_following_links(path: &Path) -> io::Result<fs::File> {
 }
 
 #[cfg(not(unix))]
-fn open_soul_without_following_links(path: &Path) -> io::Result<fs::File> {
+fn open_no_follow(path: &Path) -> io::Result<fs::File> {
     // On Windows cap-std's no-follow option opens the reparse point itself,
     // rather than following it to a potentially external persona.
     use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
@@ -83,10 +269,10 @@ fn open_soul_without_following_links(path: &Path) -> io::Result<fs::File> {
 
     let parent = path
         .parent()
-        .ok_or_else(|| io::Error::other("profile SOUL.md has no parent directory"))?;
+        .ok_or_else(|| io::Error::other("profile identity file has no parent directory"))?;
     let name = path
         .file_name()
-        .ok_or_else(|| io::Error::other("profile SOUL.md has no filename"))?;
+        .ok_or_else(|| io::Error::other("profile identity file has no filename"))?;
     let directory = Dir::open_ambient_dir(parent, ambient_authority())?;
     let mut options = OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);

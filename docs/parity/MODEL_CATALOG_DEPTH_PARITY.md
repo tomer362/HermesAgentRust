@@ -1,0 +1,183 @@
+# Model catalog, metadata, pricing and assignment depth
+
+Upstream source: pinned `403e2102` checkout of `NousResearch/hermes-agent`:
+`agent/models_dev.py`, `agent/model_metadata.py`, `hermes_cli/models.py`,
+`hermes_cli/models_pricing.py`, `hermes_cli/model_cost_guard.py`,
+`hermes_cli/model_data_policy_guard.py`, `hermes_cli/model_catalog.py`,
+`hermes_cli/model_assignment.py`, `hermes_cli/moa_config.py`,
+`hermes_cli/inventory.py`, `hermes_cli/model_picker_usage.py`,
+`hermes_cli/web_routers/models.py`, `hermes_cli/web_server_config.py`,
+`agent/account_usage_cache.py` and `agent/credential_pool_model_cooldowns.py`.
+
+This port adds a bounded, deterministic extension over the existing provider catalog,
+capability/context tables and dashboard model routes. No existing provider routing,
+credential resolution, auth gating, dashboard session routes or public path gate was
+changed.
+
+## What works
+
+### models.dev registry and cache (`crates/providers/src/models_dev.rs`)
+
+- Parses models.dev provider/model entries into `ModelInfo`, `ProviderInfo` and
+  `ModelCapabilitiesInfo` (reasoning/tools/vision/PDF/audio modalities, context/output/input
+  limits, input/output/cache pricing, release date, knowledge cutoff, status, open weights,
+  interleaved reasoning, `format_capabilities`).
+- Injectable `ModelsDevSource`: `FixtureModelsDevSource`, `LocalFileModelsDevSource` and
+  HTTPS/loopback-HTTP `HttpModelsDevSource` (no redirects, credential-free URL validation,
+  bounded body/timeout). `source_for_url` treats non-HTTP config values as local paths.
+- Disk cache `<profile>/models_dev_cache.json` (owner-only atomic write) with the upstream
+  4 h TTL and 5 min failed-fetch backoff; stale cache is served when no source is configured
+  or a refresh fails. Hot/read paths (`/api/model/info`, `/api/model/options`,
+  `hermes model`) are cache-only unless `models_dev.url` is explicitly configured.
+- Hermes→models.dev provider mapping (including `openrouter`, `openai-api`, `gemini`,
+  `xai-oauth`, etc.) plus custom `providers.<name>.catalog_provider` / legacy
+  `custom_providers[].catalog_provider` aliases.
+- Model lookup: exact, case-insensitive, `:cloud` / `-cloud` suffix fallback and OpenRouter
+  routing variants (`:nitro`, `:floor`, `:exacto`, `:online`) as a last resort.
+- Provider list helpers: `list_provider_models`, `list_agentic_models` (noise/hidden
+  filtering) and `merge_provider_catalog` honoring `MODELS_DEV_PREFERRED`; other providers
+  remain curated-only.
+- `model_overrides` canonical schema (`context_window`, `supports_tools`,
+  `supports_vision`, `supports_reasoning`, `model_family`): explicit provider+model patches
+  win; `_default` fills gaps only on catalog misses, matching upstream semantics.
+- `lookup_context` resolves override → catalog (skipping zero/unknown) → builtin metadata →
+  default override.
+
+### Catalog manifest source/cache (`crates/providers/src/catalog_manifest.rs`)
+
+- Injectable `CatalogManifestSource` (`FixtureManifestSource`, `LocalFileManifestSource`,
+  `HttpManifestSource`) over the existing manifest cache primitives in `live_catalog.rs`.
+- TTL/stale-while-offline disk cache, failure backoff, v1 manifest validation, provider
+  `(id, description)` rows, `default: true` selection and a `model_catalog.enabled/url`
+  config loader. Default remote URL is never dialed implicitly by read paths; a configured
+  local/override URL can be refreshed explicitly.
+
+### Pricing and selection guards (`crates/providers/src/pricing.rs`)
+
+- OpenRouter/AI Gateway pricing payload parsing (`prompt`/`completion` or `input`/`output`,
+  cache read/write, `original` sale chrome, `billing_mode`, `usage_multiplier`, `isFree`).
+- Per-token ↔ per-Mtok formatting (`$3.00`, sub-cent precision, `free`, `?`), sale discount
+  and `—100%` chrome, dashboard pricing rows.
+- models.dev cost conversion into per-token entries and formatted `{model: {input, output,
+  cache, free, ...}}` maps.
+- In-memory `PricingCache` keyed by endpoint root + non-secret SHA-256 credential
+  fingerprint, failed-fetch TTL (120 s), authenticated-preferred `peek`, clear, and an
+  injectable `fetch_with` callback seam (no network in this module).
+- Expensive-model confirmation (input > $20/M or output > $100/M, GPT-5.5 Pro confusion) and
+  Meta contributor data-training warning, combined into one selection warning.
+
+### Metadata/capability/pricing/context/alias enrichment
+
+- `catalog_metadata` composes per-row `capabilities`, `model_metadata`, `provider_metadata`,
+  `pricing`, `credential_pool`, `limit`, `usage`, `models_dev_id` and custom `aliases`.
+- `catalog` adds `MODEL_ALIASES`, `resolve_static_model_alias`, direct `model_aliases` /
+  `model.aliases` parsing and `provider_aliases_for`; `model_normalize` behavior is unchanged.
+- `/api/model/info` now resolves `auto_context_length` (models.dev/overrides → endpoint-scoped
+  → Bedrock/Codex fallback → family table → 256K) and models.dev/builtin/override capability
+  fields with the upstream six-field shape.
+
+### Credential pools, quota limits and usage windows
+
+- `pool::Pool::limit_state` reproduces account-vs-model cooldown states: every live entry
+  benched credential-wide → `{scope: "account", resets_at}`; otherwise models whose every
+  usable credential has an active model cooldown → `{scope: "models", models: {...}}`.
+  Entitlement benches are excluded from reset windows.
+- Read-only non-secret `credential_pool` summaries expose strategy, counts, entry state
+  (`ok|exhausted|dead`), request counts, cooldown timestamps and model cooldowns; tokens are
+  never serialized.
+- `usage_windows` reads/writes `<profile>/cache/account_usage.json` (snapshot shape matches
+  `hermes usage --json`, with optional `providers.<name>.accounts`), enforces the 15 min
+  staleness bound, parses epoch/ISO timestamps and derives non-secret account identities
+  (`fp:<sha256[:16]>`, Codex JWT `codex:<account>:<sub>`).
+- Model options attach `usage.windows` for single-account providers and per-account
+  `usage.accounts` rows (state `ready|limited|unknown|unavailable`, resets_at from live
+  cooldown or latest exhausted account-scoped window) for multi-entry pools. A dead
+  credential stays visible as `unavailable`; model-scoped window exhaustion never marks the
+  whole account limited.
+
+### Dashboard model routes (`crates/gateway/src/api_server/dashboard/models_admin.rs`)
+
+- `GET /api/model/info` (public, as upstream): offline context + capabilities.
+- `GET /api/model/options` (also `/api/providers`, `/api/models`, and the API-key
+  `/api/model/options`): provider rows now include models.dev merge for preferred providers,
+  manifest-curated OpenRouter/Nous rows when no static catalog exists, metadata/pricing/
+  capability maps, credential-pool/limit/usage summaries and custom aliases. `?refresh=1`
+  refreshes configured models.dev/model-catalog sources (never the default remote URL
+  implicitly).
+- `GET /api/model/recommended-default`: uses the merged cache-aware catalog.
+- `GET /api/model/auxiliary`: main `{provider, model}` plus the 11 canonical upstream
+  auxiliary slots (`vision`, `compression`, `approval`, `mcp`, `title_generation`, `review`,
+  `voice_chat`, `triage_specifier`, `kanban_decomposer`, `profile_describer`, `curator`)
+  with provider/model/base_url/reasoning_effort/local_endpoint.
+- `POST /api/model/set`: main scope preserved (comment-preserving writes, scalar-model
+  promotion, base_url unset/set, `stale_aux` + `gateway_tools` response fields) and now
+  rejects unconfirmed expensive/data-training choices unless `confirm_expensive_model`.
+  Auxiliary scope validates provider/model/base_url, supports single or all slots,
+  `reasoning_effort` (level or explicit clear), route-change credential pointer cleanup,
+  rejects unknown tasks, never accepts literal `api_key`, and supports
+  `task: "__reset__"` resetting slots to `auto`/empty.
+- `GET/PUT /api/model/moa`: normalized named/legacy preset config with reject-don't-repair
+  validation (incomplete slots, recursive `moa` provider → 422), write-time preservation of
+  `privacy_filter`, unknown top-level MoA settings and surviving preset metadata, legacy
+  flat update name/active preservation, flat compatibility fields and authoritative named
+  preset deletion. Persistence uses `document::set_text` under the shared profile write lock.
+- Per-session model assignment remains the existing `POST /api/sessions/{id}/model`
+  (`browser_model_lock` persisted in `session_metadata.model_config`), unchanged and covered
+  by existing tests.
+
+### Live provider probe seam (`crates/providers/src/live_catalog.rs`)
+
+- `ModelListingProbe` trait + `HttpModelListingProbe`; `provider_model_ids_with_probe`
+  accepts deterministic fixture/loopback probes. Existing `provider_model_ids` delegates to
+  it. Static/fallback catalog results merge cached models.dev rows for preferred providers
+  without network I/O. Existing LM Studio/Ollama request-time capability probe traits in
+  `probes.rs` are unchanged.
+
+### CLI
+
+- `hermes model --json` rows are enriched with the same `provider_metadata`,
+  `models_dev_id`, `capabilities`, `model_metadata`, `pricing`, `usage`,
+  `credential_pool` and `limit` summaries.
+- `hermes model` human output prints the current model's context window, capability summary
+  and input/output per-Mtok pricing when cached metadata knows it.
+- `hermes model --refresh` clears provider/manifest caches and refreshes configured
+  models.dev/model-catalog sources when their config URLs are overrides (local fixture or
+  custom URL); default remote URLs stay offline unless explicitly configured.
+- `hermes moa list/delete` and `hermes config` behavior is unchanged.
+
+## Deterministic tests
+
+- `crates/providers/tests/model_catalog_depth.rs`: fixture/local-source cache TTL/stale/
+  backoff, metadata/overrides/pricing/aliases, preferred merge, manifest cache/defaults,
+  credential-pool limit state (account/models/entitlement), single/multi-account usage
+  summaries and no-secret assertions.
+- `crates/providers/src/pricing.rs`, `models_dev` consumers, `catalog.rs` and
+  `crates/providers/src/live_catalog/tests.rs`: formatting/sale/guard, probe seam cache and
+  refresh behavior.
+- `crates/config/src/moa.rs`: normalization, validation, fanout coercion and merged-profile
+  preset preservation.
+- `crates/gateway/src/api_server/dashboard/models_admin_tests.rs`: loopback dashboard tests
+  for model info/options metadata, pool/limit/usage, auxiliary assignment/reset validation,
+  MoA GET/PUT validation/preservation and expensive/data-training confirmations.
+- `crates/cli/tests/model_cli.rs`: cached catalog/pricing/capability display in JSON and
+  human output.
+- Existing provider/dashboard/CLI tests were kept green; no test uses sleeps or external
+  network.
+
+## Remaining gaps
+
+- No full upstream models.dev background SWR refresh/ETag conditional GET; cache refresh is
+  explicit or config-URL driven.
+- Live pricing `/v1/models` fetchers (OpenRouter/Nous Portal/AI Gateway/Novita/Kilocode/
+  DeepInfra) are not wired to network; pricing in dashboard rows comes from models.dev
+  cache/config and the `PricingCache`/parser seam is available for future fetchers.
+- Account usage windows are read from the profile cache file; the background per-provider
+  fetchers and cache-warming threads are not ported (`hermes usage` remains the fetch path).
+- Plugin auxiliary task discovery is not dynamic in the dashboard; only the built-in slot
+  list is exposed. MoA interactive CLI `configure`, `save_traces`/trace runtime and
+  `privacy_filter` runtime behavior remain outside this module.
+- Per-session model locks do not add reasoning/service-tier hot-swap beyond the existing
+  `model_options` passthrough; live session recomputation remains with the runtime.
+- Dashboard model contract/state analytics routes (`/api/analytics/models`), provider OAuth,
+  custom-provider CRUD and full `/api/model/set` main switch normalization/catalog probing
+  remain recorded dashboard gaps.

@@ -3855,9 +3855,10 @@ fn check_local_file(path: &Path) -> io::Result<()> {
             {
                 use std::os::unix::fs::MetadataExt;
                 if metadata.nlink() != 1 {
-                    return Err(io::Error::other(
-                        "database and lock files cannot have hard links",
-                    ));
+                    return Err(io::Error::other(format!(
+                        "database and lock files cannot have hard links: {}",
+                        path.display()
+                    )));
                 }
             }
             Ok(())

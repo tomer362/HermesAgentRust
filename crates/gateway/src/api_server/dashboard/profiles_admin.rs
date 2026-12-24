@@ -7,12 +7,17 @@
 //! * `POST /api/profiles` — fresh create or `--clone` / `--clone-all` from a source profile;
 //! * `GET/POST /api/profiles/active` — sticky active profile read/switch (does not retarget the
 //!   running listener);
+//! * `PATCH /api/profiles/{name}` — rename (or set `display_name` for `default`);
+//! * `GET/PUT /api/profiles/{name}/soul` and `PUT /api/profiles/{name}/description` — persona and
+//!   metadata editing with atomic writes;
+//! * `POST /api/profiles/{name}/export`, `POST /api/profiles/import` and
+//!   `GET /api/profiles/{name}/desktop-overlay` — portable profile archives;
 //! * `DELETE /api/profiles/{name}` — simulated preview (`?dry_run=1` / `{"dry_run":true}`) vs
 //!   destructive delete guarded against `default` and the profile currently served by this
 //!   dashboard.
 //!
-//! Import/export, rename, SOUL/description/model editing and live multiplexer hot-serving remain
-//! explicit gaps recorded in `DASHBOARD_PARITY.md`.
+//! Model pinning, describe-auto and live multiplexer hot-serving remain explicit gaps recorded in
+//! `DASHBOARD_PARITY.md`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -27,9 +32,11 @@ use serde_json::{Value, json};
 use super::super::GatewayState;
 use super::{json_error, state_write_lock};
 use hermes_config::document;
+use hermes_config::profile_config::{SOUL_FILE, read_identity_text, write_identity_text};
 use hermes_config::profile_create::CreateOptions;
 use hermes_config::profile_meta::read_meta;
 use hermes_config::profile_remove::{gateway_running, stop_gateway};
+use hermes_config::profile_transfer;
 use hermes_config::profiles::{Profiles, normalize_name};
 
 fn state_root(profile_root: &Path) -> PathBuf {
@@ -309,6 +316,393 @@ pub(super) async fn create_profile(
 fn profiles_for_state_root(profile_root: &Path) -> Result<Profiles, (StatusCode, String)> {
     Profiles::at(state_root(profile_root))
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))
+}
+
+fn resolve_profile_dir(
+    profiles: &Profiles,
+    raw_name: &str,
+) -> Result<(String, PathBuf), (StatusCode, String)> {
+    let name =
+        normalize_name(raw_name).map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+    let dir = profiles.meta_dir(&name).map_err(|_| {
+        (
+            StatusCode::NOT_FOUND,
+            format!("Profile '{name}' does not exist."),
+        )
+    })?;
+    Ok((name, dir))
+}
+
+fn transfer_error_status(message: &str) -> StatusCode {
+    let lower = message.to_lowercase();
+    if lower.contains("no profile named")
+        || lower.contains("archive not found")
+        || lower.contains("does not exist")
+        || lower.contains("unavailable")
+    {
+        StatusCode::NOT_FOUND
+    } else if lower.contains("already exists") {
+        StatusCode::CONFLICT
+    } else if lower.contains("unsafe archive")
+        || lower.contains("unsupported archive")
+        || lower.contains("invalid")
+        || lower.contains("could not determine")
+        || lower.contains("must contain")
+        || lower.contains("cannot import")
+        || lower.contains("cannot delete")
+        || lower.contains("no safe automatic")
+        || lower.contains("symlink")
+        || lower.contains("archive is")
+        || lower.contains("archive has")
+        || lower.contains("archive root")
+    {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    }
+}
+
+/// `PATCH /api/profiles/{name}`.
+pub(super) async fn rename_profile(
+    State(state): State<GatewayState>,
+    AxumPath(raw_name): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    let Some(object) = parse_object(&body) else {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid JSON in request body");
+    };
+    let Some(new_name) = object.get("new_name").and_then(Value::as_str) else {
+        return json_error(StatusCode::BAD_REQUEST, "new_name is required");
+    };
+    let new_name = new_name.trim().to_owned();
+    let name = match normalize_name(&raw_name) {
+        Ok(name) => name,
+        Err(error) => return json_error(StatusCode::BAD_REQUEST, error.to_string()),
+    };
+    let current = current_profile(&state);
+    if name != "default" && name == current.to_ascii_lowercase() {
+        return json_error(
+            StatusCode::CONFLICT,
+            format!("Cannot rename profile '{name}': this dashboard is serving it."),
+        );
+    }
+    if name == "default" {
+        if new_name.is_empty() {
+            return json_error(StatusCode::BAD_REQUEST, "Display name cannot be empty.");
+        }
+        let root = state.profile_root.clone();
+        let cleaned = new_name.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
+            let profiles = profiles_for_state_root(&root)?;
+            let _guard = state_write_lock();
+            let cleaned = profiles
+                .set_display_name("default", &cleaned)
+                .map_err(|error| (StatusCode::BAD_REQUEST, format!("{error:#}")))?;
+            Ok(json!({
+                "ok": true,
+                "name": "default",
+                "display_name": cleaned,
+                "path": profiles.state_root().display().to_string(),
+            }))
+        })
+        .await;
+        return match result {
+            Ok(Ok(value)) => Json(value).into_response(),
+            Ok(Err((status, detail))) => json_error(status, detail),
+            Err(_) => json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to rename profile",
+            ),
+        };
+    }
+    let root = state.profile_root.clone();
+    let old_for_write = name.clone();
+    let new_for_write = new_name.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
+        let profiles = profiles_for_state_root(&root)?;
+        let (old_canon, old_dir) = profiles
+            .rename_preflight(&old_for_write, &new_for_write)
+            .map_err(|error| {
+                let message = format!("{error:#}");
+                let status = if message.contains("No profile named") {
+                    StatusCode::NOT_FOUND
+                } else if message.contains("already exists") {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                (status, message)
+            })?;
+        let _guard = state_write_lock();
+        if gateway_running(&old_dir) {
+            stop_gateway(&old_dir);
+        }
+        let new_dir = profiles
+            .rename(&old_canon, &new_for_write)
+            .map_err(|error| (StatusCode::BAD_REQUEST, format!("{error:#}")))?;
+        let retargeted = profiles.retarget_active(&old_canon, &new_for_write);
+        let new_canon = new_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| new_for_write.clone());
+        Ok(json!({
+            "ok": true,
+            "name": new_canon,
+            "path": new_dir.display().to_string(),
+            "active_retargeted": retargeted,
+        }))
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err((status, detail))) => json_error(status, detail),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to rename profile",
+        ),
+    }
+}
+
+/// `GET /api/profiles/{name}/soul`.
+pub(super) async fn get_profile_soul(
+    State(state): State<GatewayState>,
+    AxumPath(raw_name): AxumPath<String>,
+) -> Response {
+    let root = state.profile_root.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
+        let profiles = profiles_for_state_root(&root)?;
+        let (_, dir) = resolve_profile_dir(&profiles, &raw_name)?;
+        match read_identity_text(&dir, SOUL_FILE) {
+            Ok(Some(content)) => Ok(json!({"content": content, "exists": true})),
+            Ok(None) => Ok(json!({"content": "", "exists": false})),
+            Err(error) => Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Could not read SOUL.md: {error:#}"),
+            )),
+        }
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err((status, detail))) => json_error(status, detail),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to read SOUL.md"),
+    }
+}
+
+/// `PUT /api/profiles/{name}/soul`.
+pub(super) async fn update_profile_soul(
+    State(state): State<GatewayState>,
+    AxumPath(raw_name): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    let Some(object) = parse_object(&body) else {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid JSON in request body");
+    };
+    let Some(content) = object.get("content").and_then(Value::as_str) else {
+        return json_error(StatusCode::BAD_REQUEST, "content is required");
+    };
+    let content = content.to_owned();
+    let root = state.profile_root.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
+        let profiles = profiles_for_state_root(&root)?;
+        let (_, dir) = resolve_profile_dir(&profiles, &raw_name)?;
+        let _guard = state_write_lock();
+        write_identity_text(&dir, SOUL_FILE, &content).map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Could not write SOUL.md: {error:#}"),
+            )
+        })?;
+        Ok(json!({"ok": true}))
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err((status, detail))) => json_error(status, detail),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to write SOUL.md"),
+    }
+}
+
+/// `PUT /api/profiles/{name}/description`.
+pub(super) async fn update_profile_description(
+    State(state): State<GatewayState>,
+    AxumPath(raw_name): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    let Some(object) = parse_object(&body) else {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid JSON in request body");
+    };
+    let text = object
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let root = state.profile_root.clone();
+    let for_write = text.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
+        let profiles = profiles_for_state_root(&root)?;
+        profiles
+            .set_description(&raw_name, &for_write)
+            .map_err(|error| (StatusCode::BAD_REQUEST, format!("{error:#}")))?;
+        Ok(json!({"ok": true, "description": for_write, "description_auto": false}))
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err((status, detail))) => json_error(status, detail),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to update profile description",
+        ),
+    }
+}
+
+/// `POST /api/profiles/{name}/export`.
+pub(super) async fn export_profile(
+    State(state): State<GatewayState>,
+    AxumPath(raw_name): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    let object = if body.is_empty() {
+        None
+    } else {
+        match parse_object(&body) {
+            Some(object) => Some(object),
+            None => return json_error(StatusCode::BAD_REQUEST, "Invalid JSON in request body"),
+        }
+    };
+    let output = object
+        .as_ref()
+        .and_then(|object| object.get("output"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(PathBuf::from);
+    let root = state.profile_root.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
+        let profiles = profiles_for_state_root(&root)?;
+        let scrub = |text: &str| hermes_tools::redact::redact_sensitive_text(text, true);
+        let archive =
+            profile_transfer::export_profile(&profiles, &raw_name, output.as_deref(), &scrub)
+                .map_err(|error| {
+                    let message = format!("{error:#}");
+                    (transfer_error_status(&message), message)
+                })?;
+        Ok(json!({"ok": true, "archive": archive.display().to_string()}))
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err((status, detail))) => json_error(status, detail),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to export profile",
+        ),
+    }
+}
+
+/// `POST /api/profiles/import`.
+pub(super) async fn import_profile(State(state): State<GatewayState>, body: Bytes) -> Response {
+    let Some(object) = parse_object(&body) else {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid JSON in request body");
+    };
+    let Some(archive) = object
+        .get("archive")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+    else {
+        return json_error(StatusCode::BAD_REQUEST, "archive path is required");
+    };
+    let name = object
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let root = state.profile_root.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
+        let profiles = profiles_for_state_root(&root)?;
+        let _guard = state_write_lock();
+        let profile_dir = profile_transfer::import_profile(&profiles, &archive, name.as_deref())
+            .map_err(|error| {
+                let message = format!("{error:#}");
+                (transfer_error_status(&message), message)
+            })?;
+        let imported = profile_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+            .to_owned();
+        let overlay_path = profile_dir.join("desktop.json");
+        let desktop = if overlay_path.is_file() {
+            std::fs::read_to_string(&overlay_path)
+                .ok()
+                .and_then(|text| {
+                    serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok()
+                })
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
+        Ok(json!({
+            "ok": true,
+            "name": imported,
+            "path": profile_dir.display().to_string(),
+            "desktop": desktop,
+        }))
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err((status, detail))) => json_error(status, detail),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to import profile",
+        ),
+    }
+}
+
+/// `GET /api/profiles/{name}/desktop-overlay`.
+pub(super) async fn get_desktop_overlay(
+    State(state): State<GatewayState>,
+    AxumPath(raw_name): AxumPath<String>,
+) -> Response {
+    let root = state.profile_root.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
+        let profiles = profiles_for_state_root(&root)?;
+        let (_, dir) = resolve_profile_dir(&profiles, &raw_name)?;
+        let path = dir.join("desktop.json");
+        if !path.is_file() {
+            return Ok(json!({"exists": false, "desktop": null}));
+        }
+        let text = std::fs::read_to_string(&path).map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Could not read desktop.json: {error}"),
+            )
+        })?;
+        let desktop: Value =
+            serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|error| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Could not read desktop.json: {error}"),
+                )
+            })?;
+        Ok(json!({"exists": true, "desktop": desktop}))
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err((status, detail))) => json_error(status, detail),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to read desktop overlay",
+        ),
+    }
 }
 
 /// `GET /api/profiles/active`.

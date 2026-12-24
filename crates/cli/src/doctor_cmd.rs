@@ -212,6 +212,21 @@ pub async fn run(root: &Path, fix: bool, live: bool, ack: Option<&str>) -> Resul
             findings.ok("config.yaml parses");
             if let Ok(raw) = doc::parse_document(&source) {
                 check_config_drift(root, &raw, fix, &mut findings)?;
+                let structure = hermes_config::config_validation::validate_config_structure(&raw);
+                if !structure.is_empty() {
+                    println!();
+                    println!("◆ Config Structure");
+                    for issue in structure {
+                        if issue.severity == hermes_config::config_validation::Severity::Error {
+                            findings.fail(&issue.message, &issue.message);
+                        } else {
+                            findings.warn(&issue.message);
+                        }
+                        for line in issue.hint.lines() {
+                            findings.info(line);
+                        }
+                    }
+                }
             }
         }
         Err(error) => findings.fail(

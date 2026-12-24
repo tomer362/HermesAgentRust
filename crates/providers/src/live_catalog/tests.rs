@@ -185,3 +185,70 @@ fn static_fallback_prefers_curated_then_profile_fallback() {
     let zai = static_fallback_models("zai");
     assert!(!zai.is_empty());
 }
+
+struct FixtureProbe {
+    calls: Arc<Mutex<Vec<String>>>,
+    answer: Result<Vec<String>, String>,
+}
+
+#[async_trait::async_trait]
+impl ModelListingProbe for FixtureProbe {
+    async fn fetch(
+        &self,
+        provider: &str,
+        _base_url: &str,
+        api_key: &str,
+        _timeout_seconds: f64,
+    ) -> Result<Vec<String>, String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("{provider}:{api_key}"));
+        self.answer.clone()
+    }
+}
+
+#[tokio::test]
+async fn provider_model_ids_uses_injected_probe_and_caches_without_network() {
+    let root = tempdir().unwrap();
+    std::fs::write(
+        root.path().join("auth.json"),
+        json!({
+            "version": 1,
+            "credential_pool": {
+                "deepseek": [
+                    {"id": "c1", "label": "one", "auth_type": "api_key", "priority": 0, "source": "manual", "access_token": "tok-secret"}
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let probe = FixtureProbe {
+        calls: calls.clone(),
+        answer: Ok(vec!["live-one".to_owned()]),
+    };
+    let first = provider_model_ids_with_probe(root.path(), "deepseek", false, &probe).await;
+    assert_eq!(first.source, CatalogSource::Live);
+    assert_eq!(
+        first.models,
+        ["deepseek-flash", "deepseek-v4-pro", "live-one"]
+    );
+    assert_eq!(*calls.lock().unwrap(), ["deepseek:tok-secret"]);
+    let cached = provider_model_ids_with_probe(root.path(), "deepseek", false, &probe).await;
+    assert_eq!(cached.source, CatalogSource::Cache);
+    assert_eq!(cached.models, first.models);
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    let refreshed = provider_model_ids_with_probe(root.path(), "deepseek", true, &probe).await;
+    assert_eq!(refreshed.source, CatalogSource::Live);
+    assert_eq!(calls.lock().unwrap().len(), 2);
+
+    let failing = FixtureProbe {
+        calls: calls.clone(),
+        answer: Err("offline".to_owned()),
+    };
+    let fallback = provider_model_ids_with_probe(root.path(), "deepseek", true, &failing).await;
+    assert_eq!(fallback.source, CatalogSource::Cache);
+    assert_eq!(fallback.error.as_deref(), Some("offline"));
+}

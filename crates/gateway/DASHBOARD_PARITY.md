@@ -260,12 +260,19 @@ with `include_str!`; CI needs no Node toolchain.
   profiles or clones (`clone_from`, `clone_all`, `clone_from_default`,
   `no_skills`, `description`) via the existing staging create/clone API;
   `GET/POST /api/profiles/active` reads and updates the sticky active marker
-  without retargeting the running listener; `DELETE /api/profiles/{name}` removes a
+  without retargeting the running listener; `PATCH /api/profiles/{name}` renames
+  a named profile (stops its gateway, retargets active, refuses collisions and
+  the served profile) or sets `display_name` for `default`; `GET/PUT /api/profiles/{name}/soul`
+  reads/writes SOUL.md atomically (preserving mode); `PUT /api/profiles/{name}/description`
+  writes user-authored metadata; `POST /api/profiles/{name}/export`,
+  `POST /api/profiles/import` and `GET /api/profiles/{name}/desktop-overlay`
+  round-trip portable archives (credential exclusion + scrub, staged safe
+  extraction, optional desktop.json overlay); `DELETE /api/profiles/{name}` removes a
   named profile (stops its gateway, retargets the active marker to `default`) with
   destructive guards refusing `default` (400) and the profile currently served by
   this dashboard (409), plus a side-effect-free preview via `?dry_run=1` /
   `{"dry_run": true}`. `POST /api/profiles` also accepts `dry_run` for create/clone
-  validation.
+  validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecycle notes.
 - **Embedded UI**: `GET /`, `/login`, `/assets/dashboard.css`,
   `/assets/dashboard.js`, `/assets/login.js`, `/favicon.svg` / `/favicon.ico`
   implement token login, logout, status cards, session browser with transcript,
@@ -360,12 +367,21 @@ with `include_str!`; CI needs no Node toolchain.
   Dashboard SSE chat now requires an existing session and persists its run
   status/events in `sessions.sqlite3`; `GET /v1/runs/{run_id}` still authorizes
   with the API key or room grant rather than the dashboard cookie.
-- **Models**: offline canonical catalog + profile custom providers only; no live
-  provider probes, credential pools/quotas/usage windows, pricing/capability
-  metadata, models.dev merge, auxiliary/MoA slot editing, auxiliary scope on
-  `/api/model/set`, or model assignment side effects on live sessions (the
-  saved default applies to new sessions; per-session locks use
-  `/api/sessions/{id}/model`).
+- **Models**: the canonical catalog + profile custom providers now read an offline
+  models.dev disk cache (fixture/local/HTTP source seam, 4 h TTL/failure backoff, provider
+  `catalog_provider` aliases, `model_overrides`, capability/context/pricing/alias metadata),
+  the curated model-catalog manifest cache (injectable source seam), credential-pool limit
+  states and cached account-usage windows (`cache/account_usage.json`), and injectable live
+  model-listing probes. `/api/model/options` rows carry metadata/pricing/capabilities/pool/
+  usage summaries; `/api/model/info` resolves context/capabilities; `POST /api/model/set`
+  supports auxiliary scope (validation/reset) and expensive/data-policy confirmations;
+  `GET/PUT /api/model/moa` normalize/validate persisted presets; CLI `hermes model` shows
+  cached context/capabilities/pricing. Remaining gaps: no background models.dev/catalog
+  refresh or live pricing/usage fetchers (cache/config/manual refresh only), no dynamic
+  plugin auxiliary tasks, no MoA interactive CLI configure or privacy-filter runtime, no
+  live-session model hot-swap side effects (saved defaults apply to new sessions; per-session
+  locks use `/api/sessions/{id}/model`), and no analytics/custom-provider CRUD routes. See
+  `docs/parity/MODEL_CATALOG_DEPTH_PARITY.md`.
 - **Config / env write limits**: `PUT /api/config` does not support raw YAML
   editing/replacement, credential mirror rotation or secret lifecycle sync with
   `auth.json` credential pools/`config.yaml` mirrors after env set/delete, custom
@@ -393,13 +409,12 @@ with `include_str!`; CI needs no Node toolchain.
   `POST /api/webhooks/enable` (writes `platforms.webhook.enabled`). Backed by the shared
   `webhook/subscriptions.rs` ordered atomic 0600 store; `?profile=` selects a sibling profile
   when it exists. Enabling does not spawn a gateway restart (`needs_restart: true`).
-- **Profile administration limits**: rename, SOUL/description/model editing,
-  export/import, setup-command/open-terminal/describe-auto, desktop overlay,
-  alias/wrapper creation and live multiplexer hot-serving are not ported.
-  Profile create is bounded to the existing core create/clone behavior (no
-  credential mirroring, auth sharing, MCP server seeding, hub skill installs or
-  `keep_skills` filtering from upstream's provisioning chain). The listener still
-  serves one profile per process.
+- **Profile administration limits**: model pinning (`PUT /api/profiles/{name}/model`),
+  describe-auto, setup-command/open-terminal, wrapper alias creation/removal on rename/import
+  and live multiplexer hot-serving are not ported. Profile create is bounded to the
+  existing core create/clone behavior (no credential mirroring, auth sharing, MCP server
+  seeding, hub skill installs or `keep_skills` filtering from upstream's provisioning
+  chain). The listener still serves one profile per process.
 - **Dashboard plugins / themes**: plugin discovery/hub/install/assets and theme
   definitions/user theme discovery are not ported; only the built-in theme name
   list and active `dashboard.theme` value are returned. No `/ds-assets/`,
