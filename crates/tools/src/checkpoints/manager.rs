@@ -233,9 +233,20 @@ impl StoreLock {
 }
 
 /// Source-compatible helper for tests and hosts: a canonical absolute path.
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(stripped) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
 pub fn normalize_path(path: &Path) -> PathBuf {
     if let Ok(resolved) = fs::canonicalize(path) {
-        return resolved;
+        return strip_verbatim(resolved);
     }
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -263,9 +274,9 @@ pub fn normalize_path(path: &Path) -> PathBuf {
         for part in tail.iter().rev() {
             resolved.push(part);
         }
-        return resolved;
+        return strip_verbatim(resolved);
     }
-    lexical
+    strip_verbatim(lexical)
 }
 
 fn lexical_normalize(path: &Path) -> PathBuf {

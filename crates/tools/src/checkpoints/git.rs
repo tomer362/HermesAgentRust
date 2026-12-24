@@ -45,6 +45,18 @@ fn devnull() -> &'static OsStr {
 
 /// Build a git command with the store's environment. `working_dir` selects the shadow
 /// work tree; when absent (store initialization) only config isolation is applied.
+fn strip_verbatim(path: &Path) -> std::path::PathBuf {
+    let path = path.to_path_buf();
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(stripped) = text.strip_prefix(r"\\?\") {
+            return std::path::PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
 pub(crate) fn command(
     git: &str,
     args: &[&str],
@@ -68,14 +80,15 @@ pub(crate) fn command(
         command.env_remove(key);
     }
     if let Some(working_dir) = working_dir {
-        command.env("GIT_DIR", store);
-        command.env("GIT_WORK_TREE", working_dir);
-        command.current_dir(working_dir);
+        command.env("GIT_DIR", strip_verbatim(store));
+        command.env("GIT_WORK_TREE", strip_verbatim(working_dir));
+        command.current_dir(strip_verbatim(working_dir));
         if let Some(index_file) = index_file {
-            command.env("GIT_INDEX_FILE", index_file);
+            command.env("GIT_INDEX_FILE", strip_verbatim(index_file));
         }
     } else {
-        command.current_dir(store.parent().unwrap_or(store));
+        let store = strip_verbatim(store);
+        command.current_dir(store.parent().unwrap_or(&store));
     }
     for (key, value) in extra_env {
         command.env(key, value);
