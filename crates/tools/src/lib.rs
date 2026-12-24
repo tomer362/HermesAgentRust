@@ -9,6 +9,7 @@ pub mod binary_extensions;
 pub mod browser;
 pub mod catalog;
 pub mod clarify;
+pub mod command_runner;
 pub mod computer_use;
 pub mod connections;
 pub mod cronjob_manage;
@@ -21,6 +22,7 @@ pub mod directory;
 pub mod dispatcher;
 pub mod documents;
 pub mod execute_code;
+pub mod image_codec;
 pub mod image_generate;
 pub mod kanban;
 pub mod kanban_goal;
@@ -29,6 +31,7 @@ pub mod lsp;
 pub mod lsp_diagnostics;
 pub mod mcp;
 pub mod media;
+pub mod media_providers;
 pub mod memory_context;
 pub mod memory_provider;
 pub mod memory_review;
@@ -60,12 +63,14 @@ pub mod skills_list;
 pub mod skills_sync;
 pub mod skills_tool;
 pub mod speech;
+pub mod speech_command;
 pub mod terminal;
 pub mod threat_scan;
 pub mod todo;
 pub mod tool_names;
 pub mod toolset_scope;
 pub mod video_generate;
+pub mod video_probe;
 pub mod vision_analyze;
 pub mod web;
 pub mod workspace;
@@ -75,6 +80,11 @@ pub mod x_search;
 pub use dispatcher::{
     ExternalRequest, OPT_IN_TOOLSETS, PromptIdentity, TOOL_PIN_VERSION, ToolPinOutcome, Tools,
     cli_default_toolsets, join_prompt,
+};
+pub use media_providers::{
+    DiscoveredMediaPlugin, EnvManagedGateway, ImageGenProvider, ImageGenRequest, ManagedGateway,
+    ManagedRoute, MediaPluginKind, MediaProviderRegistry, NoManagedGateway, ProviderFailure,
+    SttProvider, SttRequest, TtsProvider, TtsRequest, VideoGenProvider, VideoGenRequest,
 };
 pub use memory_provider::{
     MemoryManager, MemoryProvider, MemoryProviderInit, MemoryProviderRegistry, ProviderToolContext,

@@ -41,7 +41,14 @@ without changing its validation, comment-preserving writes or per-runtime defaul
 - **Covered categories** (`crates/tools/src/post_setup.rs`): `web`, `image_gen`,
   `video_gen`, `tts`, `stt`, `x_search`, `browser`, `computer_use`, `vision`. Rows match the
   upstream provider names/badges for providers this port implements; no-key rows and rows
-  whose auth is owned by a post-setup hook are kept.
+  whose auth is owned by a post-setup hook are kept. The speech pickers include Mistral
+  (Voxtral TTS), DeepInfra TTS and STT Local command rows for the newly ported speech wire
+  subsets/command path.
+- **Configured media defaults**: `crates/tools/src/dispatcher.rs` and `crates/cli/src/tools_cmd.rs`
+  add `vision`, `image_gen` and `tts` to the CLI default toolset resolution when their config
+  sections are present (upstream `hermes-cli` core behavior), while unconfigured profiles keep
+  the legacy six-toolset snapshot and explicit `platform_toolsets.cli` lists remain allowlists.
+  Media toolset labels in `hermes tools list` describe the extended surfaces.
 
 ## Post-setup hooks (`crates/tools/src/post_setup.rs`)
 
@@ -123,7 +130,9 @@ without changing its validation, comment-preserving writes or per-runtime defaul
   checklist, plus upstream's MCP server filter display.
 - Full upstream `TOOL_CATEGORIES`/plugin provider catalogs, Nous subscription managed rows,
   provider model pickers (image/video/STT/vision model catalogs), shared-metrics menu row and
-  voice/model configuration panels.
+  voice/model configuration panels. Media plugin-provider rows are not injected into the
+  interactive picker; configured media toolsets default on in CLI resolution but provider/model
+  selection still requires config/edit or the existing provider rows.
 - Bundle expansion beyond `hermes`, `hermes-cli` and `hermes-<platform>` aliases (composite
   `debugging`/`safe`/`hermes-gateway` definitions), plugin toolsets, `known_plugin_toolsets`
   bookkeeping and the recently-shipped toolset auto-enable rule (`_RECENTLY_SHIPPED_TOOLSETS`

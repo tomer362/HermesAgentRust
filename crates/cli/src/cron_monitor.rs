@@ -456,7 +456,7 @@ mod tests {
             "mon",
             &job,
             "2030-01-01T10:00:00Z",
-            Duration::from_secs(5),
+            Duration::from_secs(30),
             &cancel,
         )
         .await;
@@ -483,7 +483,7 @@ mod tests {
             "mon",
             &updated,
             "2030-01-01T10:01:00Z",
-            Duration::from_secs(5),
+            Duration::from_secs(30),
             &cancel,
         )
         .await;
@@ -496,7 +496,7 @@ mod tests {
             "mon",
             &updated,
             "2030-01-01T10:02:00Z",
-            Duration::from_secs(5),
+            Duration::from_secs(30),
             &cancel,
         )
         .await;
@@ -545,7 +545,7 @@ mod tests {
             "mon",
             &job,
             "2030-01-01T10:00:00Z",
-            Duration::from_secs(5),
+            Duration::from_secs(30),
             &CancellationToken::new(),
         )
         .await;

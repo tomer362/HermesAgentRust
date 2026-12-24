@@ -388,6 +388,16 @@ async fn check_url(profile: &Path, url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Download a bounded HTTP(S) media URL through the shared SSRF/redirect/size policy.
+pub async fn download_url(
+    profile: &Path,
+    url: &str,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<(Vec<u8>, Option<String>), String> {
+    download(profile, url, max_bytes, timeout).await
+}
+
 async fn download(
     profile: &Path,
     url: &str,
