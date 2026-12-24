@@ -483,6 +483,13 @@ validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecy
   file boundary policies, `gh auth`/ship-info/PR routes, or any mutation
   (stage/unstage/revert/commit/push/worktree/branch switch); `git` filter
   discovery hardening is simplified.
+- **Webhook subscription admin**: `GET /api/webhooks` (redacted route summaries + base URL),
+  `POST /api/webhooks` (create/replace with generic default signature pin, explicit
+  `generic`/`github`/`gitlab`/`linear` pin validation, stored pin preserved on edit, secret
+  surfaced once), `DELETE /api/webhooks/{name}`, `PUT /api/webhooks/{name}/enabled`, and
+  `POST /api/webhooks/enable` (writes `platforms.webhook.enabled`). Backed by the shared
+  `webhook/subscriptions.rs` ordered atomic 0600 store; `?profile=` selects a sibling profile
+  when it exists. Enabling does not spawn a gateway restart (`needs_restart: true`).
 - **Profile administration limits**: model pinning (`PUT /api/profiles/{name}/model`),
   describe-auto, setup-command/open-terminal, wrapper alias creation/removal on rename/import
   and live multiplexer hot-serving are not ported. Profile create is bounded to the

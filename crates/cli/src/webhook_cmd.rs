@@ -5,145 +5,16 @@
 //! route-profile, cron-job-reference, signature and secret rules. The gateway-side webhook
 //! receiver is not part of this command.
 
-use std::fs;
 use std::path::Path;
-use std::sync::OnceLock;
 use std::time::SystemTime;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use hermes_config::document as doc;
-use hermes_tools::profile_config::read_config;
-use regex::Regex;
+use hermes_gateway::webhook::subscriptions::{
+    LOCK_FILE, SUBSCRIPTIONS_FILE, generate_secret, is_enabled as enabled, load_subscriptions,
+    route_url, save_subscriptions, valid_route_name,
+};
 use serde_json::{Map, Value, json};
-
-const SUBSCRIPTIONS_FILE: &str = "webhook_subscriptions.json";
-const LOCK_FILE: &str = ".webhook_subscriptions.lock";
-
-fn name_pattern() -> &'static Regex {
-    static NAME: OnceLock<Regex> = OnceLock::new();
-    NAME.get_or_init(|| {
-        Regex::new(r"^[a-z0-9][a-z0-9_-]*$").expect("webhook name pattern is valid")
-    })
-}
-
-fn subscriptions_path(root: &Path) -> std::path::PathBuf {
-    root.join(SUBSCRIPTIONS_FILE)
-}
-
-/// The subscriptions file as an insertion-ordered map (Python dicts keep file order, which
-/// `hermes webhook list` shows).
-#[derive(Default)]
-pub struct Subs(Vec<(String, Value)>);
-
-impl Subs {
-    fn get(&self, name: &str) -> Option<&Value> {
-        self.0
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value)
-    }
-    /// Python `d[name] = route`: an existing key keeps its position.
-    fn insert(&mut self, name: String, route: Value) {
-        match self.0.iter_mut().find(|(key, _)| *key == name) {
-            Some(slot) => slot.1 = route,
-            None => self.0.push((name, route)),
-        }
-    }
-    fn remove(&mut self, name: &str) -> Option<Value> {
-        let index = self.0.iter().position(|(key, _)| key == name)?;
-        Some(self.0.remove(index).1)
-    }
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-}
-
-impl IntoIterator for Subs {
-    type Item = (String, Value);
-    type IntoIter = std::vec::IntoIter<(String, Value)>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.into_iter()
-    }
-}
-
-impl serde::Serialize for Subs {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        let mut map = serializer.serialize_map(Some(self.0.len()))?;
-        for (name, route) in &self.0 {
-            map.serialize_entry(name, route)?;
-        }
-        map.end()
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for Subs {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = Subs;
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a JSON object")
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> std::result::Result<Subs, A::Error> {
-                let mut subs = Subs::default();
-                while let Some((key, value)) = map.next_entry::<String, Value>()? {
-                    subs.insert(key, value);
-                }
-                Ok(subs)
-            }
-        }
-        deserializer.deserialize_map(Visitor)
-    }
-}
-
-fn load_subscriptions(root: &Path) -> Subs {
-    let Ok(bytes) = fs::read(subscriptions_path(root)) else {
-        return Subs::default();
-    };
-    let text = String::from_utf8_lossy(&bytes);
-    let text = text.trim_start_matches('\u{feff}');
-    let mut subs: Subs = serde_json::from_str(text).unwrap_or_default();
-    subs.0.retain(|(_, route)| route.is_object());
-    subs
-}
-
-fn save_subscriptions(root: &Path, subscriptions: &Subs) -> Result<()> {
-    let text = serde_json::to_string_pretty(subscriptions)? + "\n";
-    let mut temporary = tempfile::NamedTempFile::new_in(root)?;
-    std::io::Write::write_all(&mut temporary, text.as_bytes())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        temporary
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    temporary
-        .persist(subscriptions_path(root))
-        .context("write webhook subscriptions")?;
-    Ok(())
-}
-
-fn webhook_config(root: &Path) -> Option<Value> {
-    let source = read_config(root).ok()?;
-    let config = doc::parse_document(&source).ok()?;
-    doc::get_path(&config, "platforms.webhook")
-        .ok()
-        .flatten()
-        .cloned()
-}
 
 fn setup_hint(root: &Path) -> String {
     format!(
@@ -153,96 +24,8 @@ fn setup_hint(root: &Path) -> String {
     )
 }
 
-fn enabled(root: &Path) -> bool {
-    webhook_config(root)
-        .and_then(|webhook| webhook.get("enabled").and_then(Value::as_bool))
-        .unwrap_or(false)
-}
-
-fn base_url(root: &Path) -> String {
-    let extra = webhook_config(root)
-        .and_then(|webhook| webhook.get("extra").cloned())
-        .unwrap_or(Value::Null);
-    let host = extra
-        .get("host")
-        .and_then(Value::as_str)
-        .filter(|host| !host.is_empty() && *host != "0.0.0.0" && *host != "::")
-        .unwrap_or("localhost");
-    let host = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]")
-    } else {
-        host.to_owned()
-    };
-    let port = extra.get("port").and_then(Value::as_u64).unwrap_or(8644);
-    format!("http://{host}:{port}")
-}
-
-fn route_url(root: &Path, name: &str, route: &Value) -> String {
-    let profile = route
-        .get("profile")
-        .and_then(Value::as_str)
-        .unwrap_or("default");
-    let prefix = if profile == "default" {
-        String::new()
-    } else {
-        format!("/p/{profile}")
-    };
-    format!("{}{prefix}/webhooks/{name}", base_url(root))
-}
-
-/// Python `secrets.token_urlsafe(32)`: 32 random bytes, unpadded base64url.
-fn generate_secret() -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut bytes = Vec::with_capacity(32);
-    bytes.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
-    bytes.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let n = chunk.iter().enumerate().fold(0u32, |acc, (i, byte)| {
-            acc | (u32::from(*byte) << (16 - 8 * i))
-        });
-        let symbols = chunk.len() + 1;
-        for i in 0..symbols {
-            out.push(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize] as char);
-        }
-    }
-    out
-}
-
 fn is_known_delivery_target(target: &str) -> bool {
-    const BUILTIN: [&str; 17] = [
-        "telegram",
-        "discord",
-        "slack",
-        "signal",
-        "sms",
-        "whatsapp",
-        "whatsapp_cloud",
-        "matrix",
-        "mattermost",
-        "email",
-        "bluebubbles",
-        "qqbot",
-        "api_server",
-        "teams",
-        "irc",
-        "google_chat",
-        "ntfy",
-    ];
-    // Platforms that left core for a catalog plugin (upstream `LEFT_CORE`).
-    const LEFT_CORE: [&str; 8] = [
-        "dingtalk",
-        "feishu",
-        "homeassistant",
-        "qqbot",
-        "wecom",
-        "wecom_callback",
-        "weixin",
-        "yuanbao",
-    ];
-    matches!(target, "log" | "github_comment")
-        || BUILTIN.contains(&target)
-        || LEFT_CORE.contains(&target)
+    hermes_gateway::webhook::is_known_delivery_target(target)
         || hermes_gateway::registry::PlatformRegistry::with_builtin().is_registered(target)
 }
 
@@ -443,7 +226,7 @@ pub fn subscribe(root: &Path, state_root: &Path, args: SubscribeArgs) -> Result<
     } else {
         deliver
     };
-    if !name_pattern().is_match(&name) {
+    if !valid_route_name(&name) {
         println!(
             "Error: Invalid name '{name}'. Use lowercase alphanumeric with hyphens/underscores."
         );

@@ -38,11 +38,59 @@ Discord/Slack/Telegram/WhatsApp Cloud/Matrix adapters and API routes are preserv
   through the gateway `GatewayMessenger` (`attach_messenger`). `deliver_only` routes direct-deliver
   the rendered prompt through the same messenger (200 delivered / 502 generic error).
 - Dynamic subscriptions reload from `<profile>/webhook_subscriptions.json` on request with static
-  routes taking precedence and invalid/blank-secret/disabled-scope entries skipped. MCP event
+  routes taking precedence and invalid/blank-secret/disabled-scope entries skipped; dynamic
+  `deliver` must be a string known target, and a non-string/null target is skipped. MCP event
   control envelopes are answered without an agent run: `verification` challenge echo,
   `terminated` removes the dynamic route and MCP cursor state, `gap` stores the fresh cursor, unknown
   `type` envelopes are acknowledged/ignored, occurrences dedupe on `eventId` (`mcp-event:<id>`),
   and `{data}` prompt rendering uses the whole payload with the 32k truncation note.
+- Route scripts (`webhook/scripts.rs`): resolve under `<profile>/scripts/` (or `~/.hermes/...`,
+  profile-home mapping, env expansion) with symlink/`..` escape rejection; `.sh`/`.bash` run via
+  bash (Git Bash probe on Windows), other scripts via the profile's Python (managed env or
+  venv), JSON payload on stdin, cwd script directory, scrubbed secret env with `HERMES_HOME`
+  set, timeout (`script_timeout_seconds`, default 30 s) with process-group kill, redacted
+  stdout/stderr. JSON-object stdout replaces the payload before prompt rendering; plain text is
+  attached as `script_output`; non-zero exit, empty/`[SILENT]` stdout, non-object JSON, or a
+  `[SILENT]`/`__hermes_ignore__` flag vetoes with `ignored reason=script`.
+- Cron triggers (`webhook/cron.rs`): `cron_job` routes return 202
+  `{status:accepted, cron_job, event, delivery_id}` immediately and queue the referenced job in
+  the routed profile's cron store with transient context (`This run was triggered by webhook
+  event ...`). The job's own prompt/skills/delivery apply (route skills are not injected); jobs
+  execute on the profile's scheduler tick rather than an in-process manual runner.
+- Outbound `github_comment` delivery (`webhook/delivery.rs`): validates `repo`
+  (`owner/name` charset) and positive `pr_number` before any CLI call, then runs
+  `gh pr comment <n> --repo <owner/name> --body <content>` off the async loop with a 30 s
+  timeout. Bare/default routes inherit the process env; `/p/<profile>/` routes drop inherited
+  `GH_TOKEN`/`GITHUB_TOKEN` and read only that profile's own secret scope (fail closed). Missing
+  `gh`, non-zero exits and timeouts return failures; `deliver_only` keeps the generic 502.
+- `mirror_to_session` (`webhook/mirror.rs` + `hermes_sqlite::session_mirror`): opt-in
+  successful cross-platform deliveries (including `deliver_only`) append
+  `[Webhook delivery: <route>]\n<content>` as a user-role message into the target chat's active
+  session in the routed profile's `sessions.sqlite3` (`find_session_for_origin` probes explicit
+  thread, General `1`, flat `""`, then self-keyed thread across SQLite metadata plus legacy
+  `gateway_routes.json`/`sessions.json`; ambiguous multi-user chats fail closed). Routes without
+  opt-in never touch the target transcript, and routed profiles never mirror into another
+  profile's store.
+- Route secret/signature/header/filter/auth parity: Standard Webhooks `webhook-*` headers only
+  commit to the Svix path when `webhook-signature` is present (GitLab's `webhook-id`/
+  `webhook-timestamp` metadata no longer shadows `X-Gitlab-Token`); profile roots for scripts,
+  skills, home channels, mirroring, cron triggers and GitHub tokens resolve to the routed
+  profile; filter values canonicalize sorted JSON, compare numeric ints/floats equally, support
+  dict-key `contains`/numeric `in`/`in_file`, and expand env/`~` in file paths. `Platform::send`
+  suppresses autonomous silence markers (own first/last line, bracketed opener, code-wrapped
+  marker) while still delivering mid-sentence mentions.
+- Durable delivery ledger (`hermes_sqlite::SqliteWebhookLedger`): when a profile root is
+  configured, delivery ids are recorded in `sessions.sqlite3` (`webhook_deliveries`, 1 h TTL,
+  bounded 4096 rows) alongside the in-memory hot cache, so replay protection survives adapter
+  restarts; failed admissions and undispatched coalesced batches release their durable ids so a
+  retry processes again.
+- Dashboard subscription endpoints (`api_server/dashboard/webhooks.rs` sharing
+  `webhook/subscriptions.rs` with `hermes webhook`): `GET /api/webhooks` (redacted summaries),
+  `POST /api/webhooks` (create/replace, generic default pin, preserves existing invalid/valid
+  pin on edit, secret surfaced once), `DELETE /api/webhooks/{name}`,
+  `PUT /api/webhooks/{name}/enabled`, and `POST /api/webhooks/enable` (writes
+  `platforms.webhook.enabled`; reports `needs_restart` without spawning a restart). The CLI
+  subscription store was moved onto the same ordered atomic 0600/locked module.
 
 ### Outbound hook webhooks (`crates/gateway/src/webhook/outbound.rs`)
 - `hooks.outbound` target parsing matching upstream rules (http(s) URL, known events only, matcher
@@ -115,8 +163,14 @@ Discord/Slack/Telegram/WhatsApp Cloud/Matrix adapters and API routes are preserv
   (unknown-route 404), event/filter ignores, accepted dispatch, duplicate delivery ids, rate
   limits; coalescing latest-wins/max-wait/unresolved-key/disconnect flush; `deliver_only` to a
   recorded platform through `GatewayMessenger`; MCP verification/gap/terminated/dynamic routes;
-  signature families; filter/prompt helpers; outbound config parsing, signed payload shape,
-  4xx/5xx/3xx retry behavior, safe mode, queue flush.
+  signature families (including GitLab unsigned preflight metadata and non-string dynamic
+  targets); filter/prompt helpers (numeric equality, dict `contains`); outbound config parsing,
+  signed payload shape, 4xx/5xx/3xx retry behavior, safe mode, queue flush; route script
+  resolution/escapes/transform/veto/timeout shape and loopback transform+veto; cron trigger 202
+  handoff context and default store queueing; `github_comment` validation, routed-profile token
+  resolution, injectable runner and real fake-`gh` subprocess args/failure mapping; mirrored
+  transcript rows per routed profile; durable delivery-id ledger across platform instances and
+  release; silence suppression; dashboard `/api/webhooks` CRUD/pin/enable flow.
 - Email: config/env parsing, address/header/body/automation helpers, DMARC/SPF/DKIM/alignment and
   topmost/authserv pinning, allowlist/self/automated/authentication gate, loopback fake IMAP +
   SMTP servers for inbound poll/dispatch/media caching, outbound threading/chunking/attachment
@@ -128,16 +182,19 @@ Discord/Slack/Telegram/WhatsApp Cloud/Matrix adapters and API routes are preserv
 
 ## Remaining gaps
 
-- Webhook ingress: route `script` filter/transform execution is not ported — a route configuring
-  a script currently vetoes with `ignored reason=script` (fail-closed) instead of running it;
-  `cron_job` triggers answer 501; `github_comment` delivery, `mirror_to_session`, and multiplex
-  `/p/<profile>/` serving with profile registries are not implemented. Route `skills` prompt
-  injection and profile `home_channel` fallback for delivery are now supported (see
-  `PLATFORM_MESSAGING_PARITY_NOTES.md`, adapter depth section).
-  Idempotency/rate limits/coalescer state are in-memory (no durable admission ledger, run
-  receipts, finalization recovery, or cross-restart replay protection). Dynamic subscription
-  reloading reads the file per request instead of stat caching; MCP event route creation/grant
-  storage is not ported. Legacy body-only V1 signatures are intentionally rejected.
+- Webhook ingress: route scripts run with a scrubbed env but do not forward the profile's
+  `terminal.env_passthrough` overlay and do not implement the Windows uv-venv site-packages
+  bootstrap; `cron_job` triggers queue through the profile scheduler rather than firing an
+  in-process agent run (`execute_job_for_event` equivalent); `/p/<profile>/` uses the routed
+  profile home for scripts/skills/home channel/cron/mirror/gh tokens, but the port still serves
+  one launch profile's listener without multiplexed profile adapter registries or shared-bot
+  target routing. Durable idempotency now survives restarts per profile, while rate limits,
+  coalescer windows and the durable admission ledger/run receipts/finalization recovery remain
+  in-memory (cross-restart coalescer flush and authority receipts are not ported). Dynamic
+  subscription reloading reads the file per request instead of stat caching; MCP event route
+  creation/grant storage is not ported. Legacy body-only V1 signatures are intentionally
+  rejected. Dashboard `POST /api/webhooks/enable` writes the config and reports
+  `needs_restart: true` without spawning `gateway restart`.
 - Outbound webhooks: parsing/dispatch is wired to `hermes hooks test` and exposed as a gateway
   library API, but agent-runtime lifecycle event emission points (`post_tool_call`,
   `on_session_end`, etc.) are not yet connected in the Rust runtime/CLI agent loop.
