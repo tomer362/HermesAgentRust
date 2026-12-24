@@ -251,8 +251,64 @@ impl TokenStorage {
             .join(format!("{}.meta.json", safe_filename(&self.server_name)))
     }
 
+    /// Quarantined token wrapper written when a refresh is terminally rejected.
+    pub fn quarantine_path(&self) -> PathBuf {
+        self.dir.join(format!(
+            "{}.quarantine.json",
+            safe_filename(&self.server_name)
+        ))
+    }
+
+    /// Cross-process advisory refresh fence (`create_new` lock file, stale after 120s).
+    pub fn refresh_fence_path(&self) -> PathBuf {
+        self.dir
+            .join(format!("{}.refresh.lock", safe_filename(&self.server_name)))
+    }
+
     pub fn has_cached_tokens(&self) -> bool {
         self.tokens_path().is_file()
+    }
+
+    pub fn is_quarantined(&self) -> bool {
+        self.quarantine_path().is_file()
+    }
+
+    /// Inspect the quarantine record without touching the raw token file.
+    pub fn load_quarantine(&self) -> Option<Value> {
+        let value = Self::read_json(&self.quarantine_path())?;
+        value.is_object().then_some(value)
+    }
+
+    /// Move the stored token file into `.quarantine.json` with a sanitized reason. Returns
+    /// `true` when a token file was quarantined. The reason is metadata only and is capped.
+    pub fn quarantine_tokens(&self, reason: &str) -> io::Result<bool> {
+        let tokens_path = self.tokens_path();
+        if !tokens_path.is_file() {
+            return Ok(false);
+        }
+        let token = Self::read_json(&tokens_path).unwrap_or(Value::Null);
+        let reason: String = super::content::sanitize_error(reason)
+            .chars()
+            .take(240)
+            .collect();
+        let record = json!({
+            "reason": reason,
+            "quarantined_at": now_unix(),
+            "token": token,
+        });
+        let text = serde_json::to_vec(&record)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        write_private(&self.quarantine_path(), &text)?;
+        let _ = fs::remove_file(&tokens_path);
+        *self
+            .loaded_issuer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        Ok(true)
+    }
+
+    pub fn clear_quarantine(&self) {
+        let _ = fs::remove_file(self.quarantine_path());
     }
 
     fn read_json(path: &Path) -> Option<Value> {
@@ -330,7 +386,10 @@ impl TokenStorage {
         }
         let text = serde_json::to_vec(&payload)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        write_private(&self.tokens_path(), &text)
+        write_private(&self.tokens_path(), &text)?;
+        // A fresh grant supersedes any prior quarantine marker.
+        self.clear_quarantine();
+        Ok(())
     }
 
     pub fn load_metadata(&self) -> Option<Value> {
@@ -405,6 +464,7 @@ impl TokenStorage {
             self.tokens_path(),
             self.client_info_path(),
             self.metadata_path(),
+            self.quarantine_path(),
         ] {
             if let (Some(name), Ok(bytes)) =
                 (path.file_name().and_then(|n| n.to_str()), fs::read(&path))
@@ -423,6 +483,7 @@ impl TokenStorage {
                 self.tokens_path(),
                 self.client_info_path(),
                 self.metadata_path(),
+                self.quarantine_path(),
             ]
             .iter()
             .any(|path| path.exists())
@@ -453,6 +514,7 @@ impl TokenStorage {
         for path in [
             Some(self.tokens_path()),
             Some(self.client_info_path()),
+            Some(self.quarantine_path()),
             Some(
                 self.dir
                     .join(format!("{}.cimd-off", safe_filename(&self.server_name))),
@@ -1179,6 +1241,86 @@ fn redirect_iss_matches(expected: &str, actual: &str) -> bool {
     false
 }
 
+const REFRESH_FENCE_STALE_SECS: f64 = 120.0;
+
+/// Advisory cross-process refresh fence; dropped (file removed) when the refresh finishes.
+struct RefreshFence {
+    path: PathBuf,
+}
+
+impl Drop for RefreshFence {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+impl TokenStorage {
+    fn fence_is_stale(path: &Path, now: f64) -> bool {
+        let Ok(text) = fs::read_to_string(path) else {
+            return true;
+        };
+        let timestamp = text
+            .lines()
+            .nth(1)
+            .and_then(|line| line.trim().parse::<f64>().ok());
+        match timestamp {
+            Some(stamp) if stamp.is_finite() => now - stamp > REFRESH_FENCE_STALE_SECS,
+            // Unreadable/legacy fence: fall back to file mtime.
+            _ => fs::metadata(path)
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|elapsed| now - elapsed.as_secs_f64() > REFRESH_FENCE_STALE_SECS)
+                .unwrap_or(true),
+        }
+    }
+
+    /// Try to take the advisory refresh fence. `Ok(None)` means another live process owns it.
+    fn try_acquire_refresh_fence(&self) -> Result<Option<RefreshFence>, String> {
+        let path = self.refresh_fence_path();
+        if let Some(parent) = path.parent() {
+            tighten_dir(parent)
+                .map_err(|error| format!("could not create OAuth token directory: {error}"))?;
+        }
+        for _ in 0..2 {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&path) {
+                Ok(mut file) => {
+                    use std::io::Write;
+                    let _ = writeln!(file, "{}\n{}", std::process::id(), now_unix());
+                    return Ok(Some(RefreshFence { path }));
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    if Self::fence_is_stale(&path, now_unix()) {
+                        let _ = fs::remove_file(&path);
+                        continue;
+                    }
+                    return Ok(None);
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "could not acquire OAuth refresh fence at {}: {error}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn token_changed(current: &OAuthToken, disk: &OAuthToken) -> bool {
+    disk.access_token != current.access_token
+        || disk.refresh_token != current.refresh_token
+        || disk.expires_at != current.expires_at
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn refresh_tokens(
     storage: &TokenStorage,
@@ -1188,6 +1330,34 @@ async fn refresh_tokens(
     current: &OAuthToken,
     timeout: std::time::Duration,
 ) -> Result<OAuthToken, String> {
+    let fence = match storage.try_acquire_refresh_fence()? {
+        Some(fence) => fence,
+        None => {
+            // Another process is refreshing: adopt a peer-rotated token from disk when valid.
+            if let Some(disk) = storage.load_tokens()
+                && token_changed(current, &disk)
+                && !disk.is_expired(now_unix(), 30.0)
+            {
+                return Ok(disk);
+            }
+            return Err(format!(
+                "OAuth token refresh for '{}' is already in progress in another process; retry after it finishes",
+                storage.server_name()
+            ));
+        }
+    };
+    // Re-read under the fence: a peer may have persisted a newer token generation.
+    let current = match storage.load_tokens() {
+        Some(disk) if token_changed(current, &disk) => {
+            if !disk.is_expired(now_unix(), 30.0) {
+                drop(fence);
+                return Ok(disk);
+            }
+            disk
+        }
+        _ => current.clone(),
+    };
+    let current = &current;
     let Some(refresh_token) = current
         .refresh_token
         .as_deref()
@@ -1270,12 +1440,31 @@ async fn refresh_tokens(
         if matches!(status, 400 | 401) && code == "invalid_client" && !preregistered {
             storage.poison_client_registration();
         }
+        let terminal = matches!(status, 400 | 401 | 403)
+            && matches!(
+                code.as_str(),
+                "invalid_grant"
+                    | "invalid_token"
+                    | "invalid_client"
+                    | "unauthorized_client"
+                    | "access_denied"
+            );
+        if terminal {
+            let reason = format!("HTTP {status}: {code}");
+            let _ = storage.quarantine_tokens(&reason);
+        }
         let mut message = token_response_error(status, &value, &text);
         message = message.replace(
             "OAuth token request rejected",
             "OAuth token refresh rejected",
         );
-        if code == "invalid_client" {
+        if terminal {
+            message.push_str(&format!(
+                "; stored OAuth tokens for '{}' were quarantined — run `hermes mcp login {}` to re-authorize this server",
+                storage.server_name(),
+                storage.server_name()
+            ));
+        } else if code == "invalid_client" {
             message.push_str(&format!(
                 "; run `hermes mcp login {}` to re-authorize this client",
                 storage.server_name()
@@ -1885,7 +2074,7 @@ async fn wait_for_callback(
 
 #[allow(clippy::too_many_arguments)]
 async fn wait_for_callback_or_paste(
-    listener: TcpListener,
+    listener: Option<TcpListener>,
     expected_state: &str,
     expected_issuer: Option<&str>,
     require_iss: bool,
@@ -1893,13 +2082,22 @@ async fn wait_for_callback_or_paste(
     prompt: &AuthorizationPrompt,
     paste: Option<PasteCallbackFn>,
 ) -> Result<CallbackResult, String> {
-    let listener_future = wait_for_callback(
-        listener,
-        expected_state,
-        expected_issuer,
-        require_iss,
-        timeout,
-    );
+    let has_listener = listener.is_some();
+    let listener_future = async {
+        match listener {
+            Some(listener) => {
+                wait_for_callback(
+                    listener,
+                    expected_state,
+                    expected_issuer,
+                    require_iss,
+                    timeout,
+                )
+                .await
+            }
+            None => std::future::pending::<Result<CallbackResult, String>>().await,
+        }
+    };
     tokio::pin!(listener_future);
     if let Some(paste_fn) = paste {
         let paste_future = async {
@@ -1923,8 +2121,10 @@ async fn wait_for_callback_or_paste(
             result = &mut listener_future => result,
             result = &mut paste_future => result,
         }
-    } else {
+    } else if has_listener {
         listener_future.await
+    } else {
+        Err("No OAuth callback receiver is available (loopback listener is disabled and no callback relay was provided)".to_owned())
     }
 }
 
@@ -2063,6 +2263,31 @@ pub async fn login_authorization_code_with_paste(
     prompt: Option<AuthorizationPromptFn>,
     paste: Option<PasteCallbackFn>,
 ) -> Result<LoginOutcome, String> {
+    login_authorization_code_with_paste_inner(
+        server_name,
+        server_url,
+        oauth,
+        storage,
+        prompt,
+        paste,
+        true,
+    )
+    .await
+}
+
+/// Shared browser login implementation. `bind_loopback = false` is used for
+/// session-backed remote callbacks where `oauth.redirect_uri` is client-owned and the
+/// callback is relayed through the paste channel.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn login_authorization_code_with_paste_inner(
+    server_name: &str,
+    server_url: &str,
+    oauth: &OAuthConfig,
+    storage: &TokenStorage,
+    prompt: Option<AuthorizationPromptFn>,
+    paste: Option<PasteCallbackFn>,
+    bind_loopback: bool,
+) -> Result<LoginOutcome, String> {
     let effective = apply_oauth_provider_defaults(oauth, server_name, server_url);
     let http = build_http_client(&effective)?;
     let meta =
@@ -2079,6 +2304,7 @@ pub async fn login_authorization_code_with_paste(
         timeout,
         prompt,
         paste,
+        bind_loopback,
     )
     .await;
     if outcome.is_err() {
@@ -2129,6 +2355,7 @@ async fn login_browser_inner(
     timeout: Duration,
     prompt: Option<AuthorizationPromptFn>,
     paste: Option<PasteCallbackFn>,
+    bind_loopback: bool,
 ) -> Result<LoginOutcome, String> {
     let cached = storage.load_client_info();
     let cached_redirect = cached
@@ -2150,16 +2377,30 @@ async fn login_browser_inner(
     } else {
         None
     };
-    let (listener, port) =
-        bind_callback_listener(oauth, cached_redirect.1, cimd_url.is_some()).await?;
-    let used_cimd = cimd_url.is_some() && CIMD_PORTS.contains(&port);
+    let (listener, port) = if bind_loopback {
+        let (listener, port) =
+            bind_callback_listener(oauth, cached_redirect.1, cimd_url.is_some()).await?;
+        (Some(listener), Some(port))
+    } else {
+        if oauth
+            .redirect_uri
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty())
+        {
+            return Err(
+                "A client-owned OAuth callback requires oauth.redirect_uri to be set".to_owned(),
+            );
+        }
+        (None, None)
+    };
+    let used_cimd = cimd_url.is_some() && port.is_some_and(|port| CIMD_PORTS.contains(&port));
     let cimd_url = cimd_url.filter(|_| used_cimd);
     let cached_uri = if oauth.redirect_port.is_none() && oauth.redirect_uri.is_none() {
         cached_redirect.0
     } else {
         None
     };
-    let redirect_uri = resolve_redirect_uri(oauth, port, &cached_uri);
+    let redirect_uri = resolve_redirect_uri(oauth, port.unwrap_or_default(), &cached_uri);
     let client_info = if let Some(cimd_url) = cimd_url.as_deref() {
         json!({
             "client_id": cimd_url,
@@ -2234,7 +2475,7 @@ async fn login_browser_inner(
     let prompt_payload = AuthorizationPrompt {
         authorization_url: authorization_url.clone(),
         redirect_uri: redirect_uri.clone(),
-        port,
+        port: port.unwrap_or_default(),
         flow: LoginFlow::Browser,
     };
     if let Some(handler) = prompt.as_ref() {
@@ -2676,11 +2917,34 @@ pub async fn access_token(
     force_refresh: bool,
 ) -> Result<String, String> {
     let current = storage.load_tokens().ok_or_else(|| {
+        if storage.is_quarantined() {
+            let reason = storage
+                .load_quarantine()
+                .and_then(|record| {
+                    record
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .map(|reason| {
+                    format!(
+                        " ({})",
+                        super::content::sanitize_error(&reason)
+                    )
+                })
+                .unwrap_or_default();
+            return format!(
+                "OAuth tokens for '{}' were quarantined{}; run `hermes mcp login {}` to re-authorize this server",
+                storage.server_name(),
+                reason,
+                storage.server_name()
+            );
+        }
         format!(
             "OAuth token not found for '{}' at {}; run `hermes mcp login {}` to authorize this server (tokens are stored at {})",
             storage.server_name(),
-            storage.server_name(),
             storage.tokens_path().display(),
+            storage.server_name(),
             storage.tokens_path().display()
         )
     })?;

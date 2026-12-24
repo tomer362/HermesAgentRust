@@ -1,0 +1,617 @@
+//! Session-backed interactive OAuth flows for gateway/RPC clients.
+//!
+//! Bounded port of upstream `tui_gateway/mcp_oauth_sessions.py` +
+//! `tools/connectors/mcp_oauth.py`: a flow starts in the background, publishes its
+//! authorization URL for the client to open, and can be polled, cancelled, or fed a
+//! client-captured redirect (`code`/`state`/`error`/`iss`) through the paste seam.
+//! Sessions are owned by `(profile, server)` so one profile cannot poll or cancel another's
+//! flow; tokens are persisted by the shared `TokenStorage` only on a successful grant.
+
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+use super::config::OAuthConfig;
+use super::content::sanitize_error;
+use super::oauth::{
+    self, AuthorizationPrompt, AuthorizationPromptFn, PasteCallbackFn, TokenStorage, now_unix,
+};
+
+pub const FLOW_TTL_SECS: f64 = 900.0;
+pub const MAX_PENDING_FLOWS: usize = 12;
+const AUTH_URL_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FlowStatus {
+    Pending,
+    Approved,
+    Error(String),
+}
+
+impl FlowStatus {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Error(_) => "error",
+        }
+    }
+
+    fn is_pending(&self) -> bool {
+        matches!(self, Self::Pending)
+    }
+}
+
+struct FlowEntry {
+    server_name: String,
+    profile_key: PathBuf,
+    auth_url: Mutex<Option<String>>,
+    status: Mutex<FlowStatus>,
+    created_at: f64,
+    callback_tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    task: Mutex<Option<JoinHandle<()>>>,
+    snapshot: BTreeMap<String, Vec<u8>>,
+    storage: TokenStorage,
+}
+
+impl FlowEntry {
+    fn status(&self) -> FlowStatus {
+        self.status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_error_if_pending(&self, message: impl Into<String>) -> bool {
+        let mut status = self
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !status.is_pending() {
+            return false;
+        }
+        *status = FlowStatus::Error(message.into());
+        true
+    }
+
+    fn abort_and_restore(&self) {
+        if let Some(task) = self
+            .task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            task.abort();
+        }
+        self.callback_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        self.storage.restore(&self.snapshot, false);
+    }
+
+    fn is_active(&self) -> bool {
+        self.status().is_pending()
+            && self
+                .task
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(|task| !task.is_finished())
+    }
+}
+
+struct FlowTable {
+    flows: Mutex<HashMap<String, Arc<FlowEntry>>>,
+}
+
+impl Drop for FlowTable {
+    fn drop(&mut self) {
+        let flows = std::mem::take(
+            &mut *self
+                .flows
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for entry in flows.into_values() {
+            if entry.status().is_pending() {
+                entry.abort_and_restore();
+            }
+        }
+    }
+}
+
+/// Process-local registry of session-backed OAuth flows. Shared by gateway RPC handlers;
+/// each profile/server pair has at most one active flow.
+#[derive(Clone)]
+pub struct OAuthFlowRegistry {
+    table: Arc<FlowTable>,
+    ttl_secs: f64,
+    max_pending: usize,
+}
+
+impl Default for OAuthFlowRegistry {
+    fn default() -> Self {
+        Self {
+            table: Arc::new(FlowTable {
+                flows: Mutex::new(HashMap::new()),
+            }),
+            ttl_secs: FLOW_TTL_SECS,
+            max_pending: MAX_PENDING_FLOWS,
+        }
+    }
+}
+
+impl OAuthFlowRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Test/tightened construction with explicit TTL and pending cap.
+    pub fn with_limits(ttl_secs: f64, max_pending: usize) -> Self {
+        Self {
+            table: Arc::new(FlowTable {
+                flows: Mutex::new(HashMap::new()),
+            }),
+            ttl_secs,
+            max_pending,
+        }
+    }
+
+    fn flows(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<FlowEntry>>> {
+        self.table
+            .flows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn gc(&self) {
+        let cutoff = now_unix() - self.ttl_secs;
+        let expired: Vec<Arc<FlowEntry>> = {
+            let mut flows = self.flows();
+            let keys: Vec<String> = flows
+                .iter()
+                .filter(|(_, entry)| entry.created_at < cutoff)
+                .map(|(key, _)| key.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| flows.remove(&key))
+                .collect()
+        };
+        for entry in expired {
+            if entry.status().is_pending() {
+                entry.abort_and_restore();
+            }
+        }
+    }
+
+    /// Start a background PKCE authorization-code flow and return once its authorization URL
+    /// has been built. `client_redirect_uri` pins a loopback client-owned callback and disables
+    /// the gateway-side listener; the client later relays the code via [`Self::deliver_callback_flow`].
+    pub async fn start_flow(
+        &self,
+        profile_home: &Path,
+        server_name: &str,
+        server_url: &str,
+        oauth: &OAuthConfig,
+        client_redirect_uri: Option<&str>,
+    ) -> Result<FlowStart, String> {
+        let client_redirect = match client_redirect_uri {
+            Some(uri) => Some(validate_client_redirect_uri(uri)?),
+            None => None,
+        };
+        self.gc();
+        let profile_key = profile_key(profile_home);
+        let storage = TokenStorage::new(server_name, Some(profile_home));
+        let snapshot = storage.snapshot();
+        let session_id = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        {
+            let flows = self.flows();
+            let active: Vec<&Arc<FlowEntry>> =
+                flows.values().filter(|entry| entry.is_active()).collect();
+            if active.len() >= self.max_pending {
+                return Err("Too many MCP OAuth flows are already in progress".to_owned());
+            }
+            if active
+                .iter()
+                .any(|entry| entry.server_name == server_name && entry.profile_key == profile_key)
+            {
+                return Err(format!(
+                    "MCP OAuth for '{server_name}' is already in progress"
+                ));
+            }
+        }
+        let mut effective = oauth.clone();
+        let bind_loopback = if let Some(uri) = &client_redirect {
+            effective.redirect_uri = Some(uri.clone());
+            effective.redirect_port = None;
+            false
+        } else {
+            true
+        };
+
+        let (url_tx, url_rx) = oneshot::channel::<AuthorizationPrompt>();
+        let url_tx = Arc::new(Mutex::new(Some(url_tx)));
+        let prompt: AuthorizationPromptFn = Arc::new(move |prompt: &AuthorizationPrompt| {
+            if let Some(sender) = url_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                let _ = sender.send(prompt.clone());
+            }
+            Ok(())
+        });
+        let (callback_tx, callback_rx) = mpsc::unbounded_channel::<String>();
+        let callback_rx = Arc::new(tokio::sync::Mutex::new(callback_rx));
+        let paste: PasteCallbackFn = Arc::new(move |_prompt: &AuthorizationPrompt| {
+            let receiver = Arc::clone(&callback_rx);
+            Box::pin(async move {
+                let mut guard = receiver.lock().await;
+                Ok(guard.recv().await)
+            }) as Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send>>
+        });
+
+        let entry = Arc::new(FlowEntry {
+            server_name: server_name.to_owned(),
+            profile_key,
+            auth_url: Mutex::new(None),
+            status: Mutex::new(FlowStatus::Pending),
+            created_at: now_unix(),
+            callback_tx: Mutex::new(Some(callback_tx)),
+            task: Mutex::new(None),
+            snapshot: snapshot.clone(),
+            storage: storage.clone(),
+        });
+        self.flows().insert(session_id.clone(), Arc::clone(&entry));
+
+        let task_entry = Arc::clone(&entry);
+        let task_storage = storage.clone();
+        let task_server = server_name.to_owned();
+        let task_url = server_url.to_owned();
+        let task_oauth = effective;
+        let task = tokio::spawn(async move {
+            let outcome = oauth::login_authorization_code_with_paste_inner(
+                &task_server,
+                &task_url,
+                &task_oauth,
+                &task_storage,
+                Some(prompt),
+                Some(paste),
+                bind_loopback,
+            )
+            .await;
+            match outcome {
+                Ok(_) => {
+                    let mut status = task_entry
+                        .status
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if status.is_pending() {
+                        *status = if task_storage.has_cached_tokens() {
+                            FlowStatus::Approved
+                        } else {
+                            FlowStatus::Error(
+                                "OAuth flow finished without obtaining a token".to_owned(),
+                            )
+                        };
+                    }
+                }
+                Err(error) => {
+                    task_entry.set_error_if_pending(sanitize_error(&error));
+                }
+            }
+        });
+        *entry
+            .task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task);
+
+        let prompt = match tokio::time::timeout(AUTH_URL_TIMEOUT, url_rx).await {
+            Ok(Ok(prompt)) => prompt,
+            Ok(Err(_)) => {
+                let message = match entry.status() {
+                    FlowStatus::Error(message) => message,
+                    _ => "MCP OAuth flow failed before authorization".to_owned(),
+                };
+                entry.abort_and_restore();
+                self.flows().remove(&session_id);
+                return Err(message);
+            }
+            Err(_) => {
+                entry.abort_and_restore();
+                self.flows().remove(&session_id);
+                return Err("Timed out waiting for MCP authorization URL".to_owned());
+            }
+        };
+        *entry
+            .auth_url
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(prompt.authorization_url.clone());
+        Ok(FlowStart {
+            session_id,
+            auth_url: prompt.authorization_url,
+            flow: "pkce",
+        })
+    }
+
+    fn lookup(
+        &self,
+        profile_home: &Path,
+        server_name: &str,
+        session_id: &str,
+    ) -> Result<Arc<FlowEntry>, String> {
+        self.gc();
+        let entry = self
+            .flows()
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| "OAuth session not found or expired".to_owned())?;
+        if entry.server_name != server_name {
+            return Err("server name mismatch for session".to_owned());
+        }
+        if entry.profile_key != profile_key(profile_home) {
+            return Err("profile mismatch for session".to_owned());
+        }
+        Ok(entry)
+    }
+
+    /// Poll a flow owned by this profile/server. Returns upstream-shaped JSON:
+    /// `{session_id, status: pending|approved|error, error_message, auth_url}` plus
+    /// `tools`/`tokens_present` on approval.
+    pub fn poll_flow(&self, profile_home: &Path, server_name: &str, session_id: &str) -> Value {
+        let entry = match self.lookup(profile_home, server_name, session_id) {
+            Ok(entry) => entry,
+            Err(error) => {
+                return json!({
+                    "session_id": session_id,
+                    "status": "error",
+                    "error_message": error,
+                    "auth_url": Value::Null,
+                });
+            }
+        };
+        let status = entry.status();
+        let auth_url = entry
+            .auth_url
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let error_message = match &status {
+            FlowStatus::Error(message) => Some(message.clone()),
+            _ => None,
+        };
+        let mut value = json!({
+            "session_id": session_id,
+            "status": status.as_str(),
+            "error_message": error_message,
+            "auth_url": auth_url,
+        });
+        if status == FlowStatus::Approved {
+            value["tools"] = json!([]);
+            value["tokens_present"] = json!(entry.storage.has_cached_tokens());
+        }
+        value
+    }
+
+    /// Cancel a flow owned by this profile/server. An already-approved flow is never revoked.
+    pub fn cancel_flow(&self, profile_home: &Path, server_name: &str, session_id: &str) -> Value {
+        let entry = match self.lookup(profile_home, server_name, session_id) {
+            Ok(entry) => entry,
+            Err(error) => {
+                return json!({"ok": false, "error_message": error});
+            }
+        };
+        let mut status = entry
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*status {
+            FlowStatus::Approved => json!({"ok": true, "status": "approved"}),
+            FlowStatus::Error(message) => json!({
+                "ok": true,
+                "status": "error",
+                "error_message": message,
+            }),
+            FlowStatus::Pending => {
+                *status = FlowStatus::Error("OAuth cancelled by user".to_owned());
+                drop(status);
+                entry.abort_and_restore();
+                json!({
+                    "ok": true,
+                    "status": "error",
+                    "error_message": "OAuth cancelled by user",
+                })
+            }
+        }
+    }
+
+    /// Relay a client-captured OAuth redirect into a pending flow's paste seam. The
+    /// underlying login validates `state`/issuer exactly like the loopback listener.
+    #[allow(clippy::too_many_arguments)]
+    pub fn deliver_callback_flow(
+        &self,
+        profile_home: &Path,
+        server_name: &str,
+        session_id: &str,
+        code: Option<&str>,
+        state: Option<&str>,
+        error: Option<&str>,
+        iss: Option<&str>,
+    ) -> Value {
+        let entry = match self.lookup(profile_home, server_name, session_id) {
+            Ok(entry) => entry,
+            Err(error) => return json!({"ok": false, "error_message": error}),
+        };
+        if !entry.status().is_pending() {
+            return json!({
+                "ok": false,
+                "error_message": "OAuth session is no longer awaiting a callback",
+            });
+        }
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        for (key, value) in [
+            ("code", code),
+            ("state", state),
+            ("error", error),
+            ("iss", iss),
+        ] {
+            if let Some(value) = value.filter(|value| !value.is_empty()) {
+                pairs.push((key.to_owned(), value.to_owned()));
+            }
+        }
+        if pairs.is_empty() {
+            return json!({
+                "ok": false,
+                "error_message": "OAuth callback requires code or error",
+            });
+        }
+        let encoded = pairs
+            .iter()
+            .map(|(key, value)| format!("{key}={}", percent_encode(value)))
+            .collect::<Vec<_>>()
+            .join("&");
+        let sender = entry
+            .callback_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let Some(sender) = sender else {
+            return json!({
+                "ok": false,
+                "error_message": "OAuth session is no longer awaiting a callback",
+            });
+        };
+        if sender.send(encoded).is_err() {
+            return json!({
+                "ok": false,
+                "error_message": "OAuth session is no longer awaiting a callback",
+            });
+        }
+        json!({"ok": true, "session_id": session_id})
+    }
+}
+
+/// Successful flow start payload (`{session_id, auth_url, flow: "pkce"}`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlowStart {
+    pub session_id: String,
+    pub auth_url: String,
+    pub flow: &'static str,
+}
+
+impl FlowStart {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "session_id": self.session_id,
+            "auth_url": self.auth_url,
+            "flow": self.flow,
+        })
+    }
+}
+
+/// Validate and normalize a client-supplied loopback redirect URI (HTTP only, loopback host,
+/// explicit port, no credentials/query/fragment). Empty path defaults to `/callback`.
+pub fn validate_client_redirect_uri(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "client_redirect_uri must be an http://127.0.0.1:<port>/callback URI".to_owned(),
+        );
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| "client_redirect_uri must be a valid loopback http URL".to_owned())?;
+    if parsed.scheme() != "http" {
+        return Err("client_redirect_uri must use http on a loopback address".to_owned());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("client_redirect_uri must not include credentials".to_owned());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("client_redirect_uri must not include a query or fragment".to_owned());
+    }
+    let host = parsed.host_str().unwrap_or("");
+    if !matches!(host, "127.0.0.1" | "localhost" | "::1") {
+        return Err("client_redirect_uri must target 127.0.0.1 or localhost".to_owned());
+    }
+    if parsed.port().is_none() {
+        return Err("client_redirect_uri must include an explicit port".to_owned());
+    }
+    let mut normalized = parsed;
+    if normalized.path().is_empty() || normalized.path() == "/" {
+        normalized.set_path("/callback");
+    }
+    Ok(normalized.to_string())
+}
+
+fn profile_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_and_normalizes_loopback_redirects() {
+        for (raw, expected) in [
+            (
+                "http://127.0.0.1:8412/callback",
+                "http://127.0.0.1:8412/callback",
+            ),
+            (
+                "http://localhost:60000/callback",
+                "http://localhost:60000/callback",
+            ),
+            ("http://127.0.0.1:9999", "http://127.0.0.1:9999/callback"),
+            (
+                "  http://127.0.0.1:8412/callback  ",
+                "http://127.0.0.1:8412/callback",
+            ),
+        ] {
+            assert_eq!(
+                validate_client_redirect_uri(raw).unwrap(),
+                expected,
+                "{raw}"
+            );
+        }
+        for raw in [
+            "https://127.0.0.1:8412/callback",
+            "http://evil.example.com:8412/callback",
+            "http://192.168.1.10:8412/callback",
+            "http://127.0.0.1/callback",
+            "http://user:pass@127.0.0.1:8412/callback",
+            "http://127.0.0.1:8412/callback?x=1",
+            "http://127.0.0.1:8412/callback#frag",
+            "javascript:alert(1)",
+            "",
+            "not a url",
+        ] {
+            assert!(validate_client_redirect_uri(raw).is_err(), "{raw}");
+        }
+    }
+}

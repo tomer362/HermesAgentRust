@@ -34,6 +34,7 @@
 
 pub mod backend;
 pub mod commands;
+mod mcp;
 pub mod protocol;
 pub mod replay;
 pub mod server;

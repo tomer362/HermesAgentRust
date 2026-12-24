@@ -10,18 +10,23 @@
 //!
 //! Gaps: the remote hosted connector gateway client and portal account APIs are not ported (the
 //! default [`NoHostedConnectors`] fails closed with upstream's "not available in this session"
-//! error); the bundled `optional-mcps/` catalog is not present, so MCP `install` always reports
-//! an empty catalog; interactive OAuth authorization and the blocking live card watcher are not
-//! ported (a desktop backend answers a single bounded card round-trip).
+//! error); MCP `install` reads manifests from `HERMES_OPTIONAL_MCPS`/checkout `optional-mcps/`
+//! and refuses git-bootstrap entries, interactive OAuth authorization and the blocking live card
+//! watcher are not ported (a desktop backend answers a single bounded card round-trip).
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use hermes_config::credentials::ProfileEnv;
 use hermes_config::document as doc;
 use serde_json::{Map, Value, json};
 
 use crate::desktop_ui::{DesktopBackend, NoDesktop};
+use crate::mcp::catalog::{
+    CatalogEntry, build_server_config, default_tools_filter, get_entry, inline_env_value,
+    list_catalog,
+};
 use crate::mcp::oauth::TokenStorage;
 use crate::profile_store;
 
@@ -633,7 +638,7 @@ impl ConnectionsTool {
                 names
             })
             .unwrap_or_default();
-        let catalog: Vec<String> = Vec::new();
+        let catalog: Vec<String> = list_catalog().into_iter().map(|entry| entry.name).collect();
         let allowed: HashSet<&str> = if action == "install" {
             catalog.iter().map(String::as_str).collect()
         } else {
@@ -767,6 +772,24 @@ impl ConnectionsTool {
                 }
                 "not_connected" => {}
                 _ => match action {
+                    "install" => match get_entry(name) {
+                        Some(entry) => match install_catalog_server(&self.profile, &entry) {
+                            Ok(()) => {
+                                row["state"] = json!("connected");
+                                row["detail"] = json!("installed");
+                                row["target_profile"] = json!(profile_name);
+                                row["tools"] = json!([]);
+                            }
+                            Err(detail) => {
+                                row["state"] = json!("failed");
+                                row["detail"] = json!(detail);
+                            }
+                        },
+                        None => {
+                            row["state"] = json!("failed");
+                            row["detail"] = json!("catalog entry is no longer available");
+                        }
+                    },
                     "enable" => match enable_mcp_server(&self.profile, name) {
                         Ok(()) => {
                             row["state"] = json!("connected");
@@ -812,6 +835,57 @@ impl ConnectionsTool {
         })
         .to_string()
     }
+}
+
+fn install_catalog_server(profile: &Path, entry: &CatalogEntry) -> Result<(), String> {
+    if entry.install.is_some() {
+        return Err(format!(
+            "catalog entry '{}' requires a git bootstrap install, which is not supported in this port",
+            entry.name
+        ));
+    }
+    let profile_env = ProfileEnv::load(profile);
+    let mut config = build_server_config(entry, None).map_err(|error| error.to_string())?;
+    for spec in &entry.auth.env {
+        let value = profile_env
+            .resolve(&spec.name, |var| std::env::var(var).ok())
+            .filter(|value| !value.is_empty())
+            .or_else(|| (!spec.default.is_empty()).then(|| spec.default.clone()));
+        match value {
+            Some(value) => {
+                if !spec.secret {
+                    inline_env_value(&mut config, &spec.name, &value);
+                }
+            }
+            None if spec.required => {
+                return Err(format!(
+                    "missing required environment variable {} for '{}'",
+                    spec.name, entry.name
+                ));
+            }
+            None => {}
+        }
+    }
+    config["enabled"] = json!(true);
+    if let Some(filter) = default_tools_filter(entry) {
+        config["tools"] = filter;
+    }
+    if !crate::mcp::security::validate_mcp_server_entry(&entry.name, &config).is_empty() {
+        return Err(format!(
+            "catalog entry '{}' rejected: suspicious command/args configuration",
+            entry.name
+        ));
+    }
+    profile_store::edit_config(profile, |source| {
+        doc::set_text(
+            source,
+            &format!("mcp_servers.{}", entry.name),
+            &config,
+            false,
+        )
+    })
+    .map_err(|error| format!("failed to install MCP server '{}': {error}", entry.name))?;
+    Ok(())
 }
 
 fn enable_mcp_server(profile: &Path, name: &str) -> Result<(), String> {
@@ -920,5 +994,71 @@ mod tests {
         ))
         .unwrap();
         assert!(validate_action("rename", &managed, &[]).is_none());
+    }
+
+    #[test]
+    fn catalog_install_writes_config_and_enforces_env_requirements() {
+        use crate::mcp::catalog::{AuthSpec, EnvVarSpec, ToolsSpec, TransportKind, TransportSpec};
+        let directory = tempfile::tempdir().unwrap();
+        let profile = directory.path();
+        std::fs::write(
+            profile.join("config.yaml"),
+            "model:\n  default: safe-model\n",
+        )
+        .unwrap();
+        let entry = CatalogEntry {
+            name: "demo".to_owned(),
+            description: "Demo".to_owned(),
+            source: String::new(),
+            transport: TransportSpec {
+                kind: TransportKind::Stdio,
+                command: Some("npx".to_owned()),
+                args: vec!["-y".to_owned(), "demo-mcp".to_owned()],
+                url: None,
+                version: None,
+                env: BTreeMap::new(),
+            },
+            auth: AuthSpec {
+                kind: "api_key".to_owned(),
+                env: vec![EnvVarSpec {
+                    name: "DEMO_LABEL".to_owned(),
+                    prompt: "Label".to_owned(),
+                    required: true,
+                    secret: false,
+                    default: String::new(),
+                }],
+                provider: None,
+                scopes: Vec::new(),
+                env_var: None,
+                oauth: BTreeMap::new(),
+            },
+            connector_slug: None,
+            tools: ToolsSpec {
+                default_enabled: Some(vec!["echo".to_owned()]),
+                default_excluded: None,
+            },
+            install: None,
+            post_install: String::new(),
+            manifest_path: profile.join("manifest.yaml"),
+        };
+        let error = install_catalog_server(profile, &entry).unwrap_err();
+        assert!(error.contains("DEMO_LABEL"), "{error}");
+        std::fs::write(profile.join(".env"), "DEMO_LABEL=inline-value\n").unwrap();
+        install_catalog_server(profile, &entry).unwrap();
+        let stored =
+            doc::parse_document(&std::fs::read_to_string(profile.join("config.yaml")).unwrap())
+                .unwrap();
+        assert_eq!(
+            doc::get_path(&stored, "mcp_servers.demo.command").unwrap(),
+            Some(&json!("npx"))
+        );
+        assert_eq!(
+            doc::get_path(&stored, "mcp_servers.demo.tools.include").unwrap(),
+            Some(&json!(["echo"]))
+        );
+        assert_eq!(
+            doc::get_path(&stored, "mcp_servers.demo.enabled").unwrap(),
+            Some(&json!(true))
+        );
     }
 }

@@ -5,8 +5,8 @@ Upstream sources at pinned `403e21026342e4fb5856fee10926213e10b9e678`:
 `tools/mcp/oauth_provider.py`, `tools/mcp/sampling.py`, `tools/mcp/elicitation_form.py`,
 `tools/mcp/schema.py`, `tools/mcp/schema_cache.py`, `tools/mcp/health.py`,
 `tools/mcp/handlers.py`, `tools/mcp/registration.py`, `hermes_cli/mcp_config.py`,
-`hermes_cli/mcp_security.py`, `tui_gateway/mcp_oauth_sessions.py` and
-`tests/tools/mcp/*`.
+`hermes_cli/mcp_catalog.py`, `hermes_cli/mcp_security.py`, `tui_gateway/mcp_oauth_sessions.py`,
+`tui_gateway/methods_tools.py` and `tests/tools/mcp/*`.
 
 This branch extends the previously merged bounded MCP client core while preserving existing
 stdio, Streamable HTTP and legacy HTTP+SSE behavior.
@@ -137,6 +137,58 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
     `validate_suspicious_mcp_server_entry` (suspicious entries are skipped with a warning before
     they can spawn; remote shape errors remain connect-time failures).
 
+## Implemented (catalog/presets, OAuth lifecycle/quarantine, protocol seams and RPC wiring)
+
+- **Presets and optional-MCP catalog** (`tools/src/mcp/catalog.rs`, `cli/src/mcp_cmd.rs`,
+  `cli/src/main.rs`, `tools/src/connections.rs`):
+  - Built-in `codex` preset (`codex mcp-server`), `hermes mcp presets [--json]`, `hermes mcp add
+    --preset <name>` (preset only fills transport when `--url`/`--command` are omitted; unknown
+    presets fail before probing).
+  - `hermes mcp catalog [--json]` and `hermes mcp install <identifier> [--env KEY=VALUE]` read
+    validated `manifest.yaml` entries from `HERMES_OPTIONAL_MCPS` or a checkout `optional-mcps/`
+    directory: manifest_version 1, stdio/http transports, auth `none|api_key|oauth`, env specs,
+    HTTP api_key `MCP_<NAME>_API_KEY` declaration contract, OAuth pre-registered block allowlist
+    plus declared `${VAR}` reference checks, `tools.default_enabled/default_excluded`, connector
+    slug and git install-block parsing; future/invalid manifests are skipped with diagnostics.
+  - Install keeps secret values out of `config.yaml` (`--env` secrets go to the profile `.env` and
+    config keeps `${VAR}`; non-secret values are inlined), preserves a prior user `tools` filter
+    on reinstall, validates suspicious entries, and refuses git-bootstrap installs. The model-facing
+    `manage_connections` MCP `install` action now resolves and writes catalog entries with the same
+    env boundary (missing required vars fail closed).
+- **Persistent OAuth refresh fence and quarantine** (`tools/src/mcp/oauth.rs`):
+  - Cross-process advisory refresh fence at `<profile>/mcp-tokens/<name>.refresh.lock`
+    (`create_new`, 0600, stale after 120s via timestamp content/mtime) held across token POST and
+    persistence. While fenced, a peer-rotated token on disk is reloaded/adopted; stale fences are
+    reclaimed; successful refresh/logout/remove release or delete the fence.
+  - Terminal refresh rejections (`invalid_grant`, `invalid_token`, `invalid_client`,
+    `unauthorized_client`, `access_denied`) move the token file into
+    `<name>.quarantine.json` (0600, sanitized reason + original token), remove the active token,
+    poison DCR registration on `invalid_client`, and return a bounded "quarantined; run login"
+    error without credential/body leakage. Subsequent calls fail closed without hitting the token
+    endpoint; `save_tokens` (successful login/refresh) clears quarantine; logout/remove delete it.
+- **Session-backed OAuth flows and RPC wiring** (`tools/src/mcp/oauth_session.rs`,
+  `rpc/src/mcp.rs`, `rpc/src/server.rs`):
+  - `OAuthFlowRegistry` with 900s TTL, 12 pending-flow cap, per-`(profile, server)` duplicate
+    exclusion, `start_flow`/`poll_flow`/`cancel_flow`/`deliver_callback_flow`, profile+server
+    ownership checks, loopback-only `client_redirect_uri` validation, snapshot rollback on
+    cancel/failure, in-flight task abort, and replay rejection. Server-hosted loopback flows use
+    the existing listener; client-owned callback flows skip binding and relay through the paste
+    seam with the same constant-time state/issuer validation.
+  - RPC methods `mcp.catalog`, `mcp.servers.list` (safe summary fields, redacted URLs, OAuth token
+    and quarantine presence), `mcp.servers.oauth.start`, `.poll`, `.cancel`, `.callback`, with
+    unknown-param validation and bounded error codes.
+- **Client protocol seams** (`tools/src/mcp/protocol.rs`, `tools/src/mcp/client.rs`):
+  - `FrameTransport` byte-frame trait, unified stdio transport, and `InMemoryTransport` +
+    `InMemoryServer` fake-server pair; `McpClient::connect_with_transport` runs the full
+    initialize/ping/notification/server-request/shutdown lifecycle without a child process.
+  - Session introspection (`is_initialized`, `protocol_version`, `capabilities`, `server_info`),
+    injectable `ServerRequestHandler` fallback for non-sampling/elicitation server requests
+    (unknown methods still fail closed with `-32601`), and shared incoming-frame handling for
+    notifications, pending responses, sampling/elicitation and custom requests.
+- **CLI OAuth add flow** (`cli/src/mcp_cmd.rs`): `hermes mcp add --auth oauth` runs the browser
+  PKCE/DCR/login dance with the stdin paste fallback (when no cached token exists) before probing
+  and saving; cached tokens skip re-login.
+
 ## Tests added
 
 - `crates/tools/tests/mcp_oauth_flow.rs` — local loopback fake authorization server:
@@ -162,10 +214,24 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   supervisor keepalive/fallback/failure, idle recycle/lazy revive, circuit breaker half-open,
   parking/probe/revive with injectable fake timers.
 - `crates/cli/tests/mcp_oauth_paste_cli.rs` — real CLI subprocess headless browser login via a
-  pasted redirect URL against a loopback fake authorization/MCP server.
-- Unit tests in `oauth.rs` (issuer acceptance matrix, redirect issuer quirks/Figma missing `iss`,
-  CIMD URL/eligibility, pasted redirect parsing), `events.rs` (route naming, refresh deadline,
-  backoff bounds, webhook secret), `security.rs` (remote shape/load-time filtering), and existing
+  pasted redirect URL against a loopback fake authorization/MCP server, plus `hermes mcp add
+  --auth oauth` running the login/paste/probe flow.
+- `crates/tools/tests/mcp_oauth_lifecycle.rs` — loopback token endpoint: terminal refresh
+  quarantine (0600 record, no secret leak, fail-closed second call, login clears), DCR
+  `invalid_client` poisoning, refresh fence busy/stale/peer-reload paths.
+- `crates/tools/tests/mcp_oauth_session.rs` — session registry client-callback relay, ownership
+  checks, cancel/restart, cap/duplicate limits, replay rejection, loopback callback flow, failed
+  state validation restoring state.
+- `crates/tools/tests/mcp_protocol.rs` — in-memory fake transport session lifecycle, sampling/
+  elicitation/custom server requests, notification broadcast, fail-closed unknown methods, close
+  propagation and idempotent shutdown.
+- `crates/cli/tests/mcp_catalog_cli.rs` — presets/catalog JSON + diagnostics, manifest install,
+  secret `.env` boundary, prior tools preservation, git/unknown refusals, quarantine logout,
+  `--preset codex` transport fill.
+- `crates/rpc/tests/mcp_rpc.rs` — catalog/list summaries with redaction, OAuth start/poll/
+  callback/cancel over RPC with loopback fake auth server and persisted tokens.
+- Unit tests in `catalog.rs` (manifest validation/config building/presets), `connections.rs`
+  (catalog install env boundary), `oauth_session.rs` (loopback redirect validation), and existing
   MCP capability/client/HTTP/CLI suites remain green.
 
 ## Remaining gaps
@@ -174,14 +240,15 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   builds its tools once, so a server still connecting at startup is missing until restart. The
   one-off `hermes cron tick` / `cron run` commands offer no tools at all, MCP included.
 
-- **OAuth (remaining gaps)**: cross-process advisory refresh lock fence (flock), dashboard/TUI
-  gateway callback relay sessions (`tui_gateway/mcp_oauth_sessions.py`), background "authorize
-  even if anonymous" login probe semantics (login mode), full CIMD document hosting/publishing and
+- **OAuth (remaining gaps)**: session-backed OAuth flow records are process-local (a gateway
+  restart drops pending flows; completed tokens/quarantine remain on disk), dashboard HTTP
+  callback routes (`hermes_cli/web_routers/mcp.py`) are not ported, background "authorize even if
+  anonymous" login probe semantics (login mode), full CIMD document hosting/publishing and
   cross-process pinned-port reservation (we bind the first available pinned port directly during
   login), provider-specific token/registration error humanizers beyond Figma, and device flow
   partial DCR state persistence (deliberately atomic).
 - **Interactive capabilities**: remote (HTTP/SSE) server-initiated sampling/elicitation
-  requests are not answered (stdio transport is supported); sampling tool-use loops,
+  requests are not answered (stdio/in-memory transports are supported); sampling tool-use loops,
   rate limiting / per-server audit metrics, model hint routing and allowed-model policies are
   integration responsibilities of the injected handler; form-field-by-field interactive
   prompting/curses form UI and approval-surface bridge are not ported.
@@ -196,6 +263,7 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   adoption/shared-connection identities, per-call in-flight cancellation, restart-storm cooldown,
   and global snapshot push registry; lifecycle decisions are available synchronously via
   `run_maintenance(now)` and an optional background task driven by injectable timers.
-- **CLI/dashboard**: catalog/picker/presets, curses tool checklist editing, and
-  `hermes mcp add --auth oauth` performing the interactive dance during `add` (it directs to
-  `hermes mcp login <name>`) are not ported.
+- **CLI/dashboard**: curses/picker tool checklist editing, catalog `suggest` metadata and
+  git-bootstrap catalog installs, and RPC `mcp.servers.add/remove/test/status` lifecycle methods
+  (catalog/list/OAuth start-poll-cancel-callback are wired; CLI add/remove/test/configure/install
+  remain available) are not ported.
