@@ -16,6 +16,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures_util::stream;
+use hermes_config::model::ReasoningConfig;
 use hermes_contracts::{TokenUsage, TurnEvent};
 use hermes_runtime::{CommittedTurn, Session, TurnError, TurnInput, TurnLimits, run_turn};
 use hermes_sqlite::{
@@ -210,6 +211,81 @@ struct RouteSpec {
 }
 
 #[derive(Clone, Debug, Default)]
+struct RuntimeOptions {
+    reasoning: Option<ReasoningConfig>,
+    service_tier: Option<String>,
+}
+
+const REASONING_EFFORTS: [&str; 7] = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+
+fn parse_runtime_options(body: &Value) -> RuntimeOptions {
+    let model_options = body.get("model_options").and_then(Value::as_object);
+    let field = |key: &str| -> Option<&Value> {
+        model_options
+            .and_then(|options| options.get(key))
+            .or_else(|| body.get(key))
+    };
+    let reasoning_value = field("reasoning");
+    let mut enabled: Option<bool> = None;
+    let mut effort: Option<String> = None;
+    if let Some(Value::Object(reasoning)) = reasoning_value {
+        enabled = reasoning.get("enabled").and_then(Value::as_bool);
+        effort = reasoning.get("effort").and_then(|value| match value {
+            Value::String(text) => {
+                let text = text.trim().to_ascii_lowercase();
+                (!text.is_empty()).then_some(text)
+            }
+            Value::Number(number) => Some(number.to_string()),
+            _ => None,
+        });
+    }
+    if let Some(legacy) = field("reasoning_effort") {
+        let text = match legacy {
+            Value::String(text) => text.trim().to_ascii_lowercase(),
+            Value::Bool(false) => "none".to_owned(),
+            Value::Null => String::new(),
+            other => python_str(other).trim().to_ascii_lowercase(),
+        };
+        if !text.is_empty() {
+            effort = Some(text);
+        }
+    }
+    let reasoning = if enabled == Some(false) || effort.as_deref() == Some("none") {
+        Some(ReasoningConfig::Disabled)
+    } else if let Some(effort) = effort
+        .as_deref()
+        .filter(|effort| REASONING_EFFORTS.contains(effort))
+    {
+        Some(ReasoningConfig::Effort(effort.to_owned()))
+    } else if enabled == Some(true) {
+        Some(ReasoningConfig::Effort("medium".to_owned()))
+    } else {
+        None
+    };
+    let service_tier = field("service_tier")
+        .and_then(|value| {
+            let tier = clean_runtime_id(Some(value), 32);
+            (!tier.is_empty()).then_some(tier)
+        })
+        .or_else(|| {
+            field("fast")
+                .is_some_and(|value| coerce_request_bool(Some(value)))
+                .then(|| "priority".to_owned())
+        });
+    RuntimeOptions {
+        reasoning,
+        service_tier,
+    }
+}
+
+fn reasoning_metadata(reasoning: &ReasoningConfig) -> Value {
+    match reasoning {
+        ReasoningConfig::Disabled => json!({"enabled": false}),
+        ReasoningConfig::Effort(effort) => json!({"enabled": true, "effort": effort}),
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 struct RuntimeRequest {
     requested_provider: String,
     requested_model: String,
@@ -217,6 +293,7 @@ struct RuntimeRequest {
     route_source: String,
     require_model_lock: bool,
     model_options: Map<String, Value>,
+    options: RuntimeOptions,
     persisted_lock: bool,
 }
 
@@ -265,8 +342,16 @@ fn runtime_request_from_body(state: &GatewayState, body: &Value) -> RuntimeReque
     let raw_model = clean_runtime_id(body.get("model").or_else(|| body.get("model_id")), 200);
     let raw_provider =
         clean_runtime_id(body.get("provider").or_else(|| body.get("provider_id")), 80);
+    let route_field = body.get("route");
+    let route_alias = match route_field {
+        Some(Value::String(text)) => clean_runtime_id(Some(&Value::String(text.clone())), 200),
+        Some(Value::Object(object)) => {
+            clean_runtime_id(object.get("alias").or_else(|| object.get("name")), 200)
+        }
+        _ => String::new(),
+    };
     let (prefixed_provider, split_model) = split_provider_prefixed_model(&raw_model);
-    let provider = if !raw_provider.is_empty() {
+    let mut provider = if !raw_provider.is_empty() {
         raw_provider
     } else {
         prefixed_provider
@@ -277,17 +362,47 @@ fn runtime_request_from_body(state: &GatewayState, body: &Value) -> RuntimeReque
         raw_model.clone()
     };
     let routes = model_routes(&state.profile_root);
-    let alias_route =
+    let mut route =
         resolve_route(&routes, Some(&raw_model)).or_else(|| resolve_route(&routes, Some(&model)));
-    let mut route = alias_route;
-    if model == state.model_name.as_ref() {
-        model = String::new();
+    if route.is_none() && !route_alias.is_empty() {
+        route = resolve_route(&routes, Some(&route_alias));
+        if route.is_some() && model.is_empty() {
+            model = route_alias.clone();
+        }
     }
     let mut route_source = if route.is_some() {
         "model_routes".to_owned()
     } else {
         "global".to_owned()
     };
+    if route.is_none()
+        && let Some(Value::Object(object)) = route_field
+    {
+        let route_model = clean_runtime_id(object.get("model"), 200);
+        let route_provider = clean_runtime_id(object.get("provider"), 80);
+        let route_base_url = clean_runtime_id(object.get("base_url"), 2048);
+        if !route_model.is_empty() || !route_provider.is_empty() || !route_base_url.is_empty() {
+            if model.is_empty() && !route_model.is_empty() {
+                model = route_model.clone();
+            }
+            if provider.is_empty() && !route_provider.is_empty() {
+                provider = route_provider.clone();
+            }
+            route = Some(RouteSpec {
+                model: (!route_model.is_empty()).then_some(route_model),
+                provider: (!route_provider.is_empty()).then_some(route_provider),
+                api_key: None,
+                base_url: (!route_base_url.is_empty()).then_some(route_base_url),
+            });
+            route_source = "raw_request".to_owned();
+        }
+    }
+    if route.is_none() && model.is_empty() && !route_alias.is_empty() {
+        model = route_alias;
+    }
+    if model == state.model_name.as_ref() {
+        model = String::new();
+    }
     if route.is_none() && !model.is_empty() {
         route = Some(RouteSpec {
             model: Some(model.clone()),
@@ -302,6 +417,7 @@ fn runtime_request_from_body(state: &GatewayState, body: &Value) -> RuntimeReque
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    let options = parse_runtime_options(body);
     RuntimeRequest {
         requested_provider: provider,
         requested_model: model,
@@ -309,6 +425,7 @@ fn runtime_request_from_body(state: &GatewayState, body: &Value) -> RuntimeReque
         route_source,
         require_model_lock: coerce_request_bool(body.get("require_model_lock")),
         model_options,
+        options,
         persisted_lock: false,
     }
 }
@@ -355,6 +472,19 @@ fn runtime_request_from_lock(
                 .cloned()
         })
         .unwrap_or_default();
+    let mut options_source = body.clone();
+    if options_source
+        .get("model_options")
+        .and_then(Value::as_object)
+        .is_none()
+        && let Some(object) = options_source.as_object_mut()
+    {
+        object.insert(
+            "model_options".to_owned(),
+            Value::Object(model_options.clone()),
+        );
+    }
+    let options = parse_runtime_options(&options_source);
     Some(RuntimeRequest {
         requested_provider: provider,
         requested_model: model.clone(),
@@ -362,6 +492,7 @@ fn runtime_request_from_lock(
         route_source: "session_model_lock".to_owned(),
         require_model_lock: true,
         model_options,
+        options,
         persisted_lock: true,
     })
 }
@@ -411,20 +542,27 @@ fn lock_payload(request: &RuntimeRequest, confirmed: bool) -> Value {
 }
 
 fn turn_route_for(request: &RuntimeRequest) -> Option<TurnRoute> {
-    let route = request.route.as_ref()?;
+    let route = request.route.as_ref();
+    if route.is_none()
+        && request.options.reasoning.is_none()
+        && request.options.service_tier.is_none()
+    {
+        return None;
+    }
     Some(TurnRoute {
         provider: route
-            .provider
-            .clone()
+            .and_then(|route| route.provider.clone())
             .filter(|provider| !provider.is_empty())
             .or_else(|| {
                 (!request.requested_provider.is_empty()).then(|| request.requested_provider.clone())
             }),
-        model: route.model.clone().or_else(|| {
+        model: route.and_then(|route| route.model.clone()).or_else(|| {
             (!request.requested_model.is_empty()).then(|| request.requested_model.clone())
         }),
-        base_url: route.base_url.clone(),
-        api_key: route.api_key.clone(),
+        base_url: route.and_then(|route| route.base_url.clone()),
+        api_key: route.and_then(|route| route.api_key.clone()),
+        reasoning: request.options.reasoning.clone(),
+        service_tier: request.options.service_tier.clone(),
     })
 }
 
@@ -485,7 +623,30 @@ fn effective_runtime(
     } else {
         request.route_source.as_str()
     };
-    sanitize_runtime_metadata(&provider, &model, request, route_source, lock_state)
+    let mut runtime =
+        sanitize_runtime_metadata(&provider, &model, request, route_source, lock_state);
+    if let Some(object) = runtime.as_object_mut() {
+        if let Some(reasoning) = request.options.reasoning.as_ref() {
+            object.insert("reasoning".to_owned(), reasoning_metadata(reasoning));
+        }
+        if let Some(service_tier) = request.options.service_tier.as_ref() {
+            object.insert("service_tier".to_owned(), json!(service_tier));
+        }
+    }
+    runtime
+}
+
+fn runtime_with_served_model(mut runtime: Value, served_model: &str) -> Value {
+    if let Some(object) = runtime.as_object_mut() {
+        let missing = object
+            .get("model")
+            .and_then(Value::as_str)
+            .is_none_or(|model| model.trim().is_empty());
+        if missing && !served_model.trim().is_empty() {
+            object.insert("model".to_owned(), json!(served_model.trim()));
+        }
+    }
+    runtime
 }
 
 fn attach_session_headers(response: &mut Response, session_id: &str, key: Option<HeaderValue>) {
@@ -1151,6 +1312,7 @@ async fn prepare_session_chat(
     session_id: &str,
     headers: &HeaderMap,
     body: &Bytes,
+    clarify_default: bool,
 ) -> Result<SessionChatContext, Response> {
     let session_key = session_key_header(headers)
         .map_err(|message| api_error(StatusCode::BAD_REQUEST, message, "invalid_request_error"))?;
@@ -1262,6 +1424,7 @@ async fn prepare_session_chat(
     let surfaces = TurnSurfaces {
         messaging_context: Some(messaging),
         bot_mode: Some(Arc::new(hermes_tools::messaging::BotModeRuntime::system())),
+        clarify_default,
         ..Default::default()
     };
     Ok(SessionChatContext {
@@ -1293,6 +1456,37 @@ fn usage_payload(usage: TokenUsage, runtime: Option<&Value>) -> Value {
     Value::Object(object)
 }
 
+const SESSION_CHAT_FINGERPRINT_KEYS: [&str; 17] = [
+    "session_id",
+    "message",
+    "input",
+    "system_message",
+    "instructions",
+    "model",
+    "model_id",
+    "provider",
+    "provider_id",
+    "route",
+    "model_options",
+    "reasoning_effort",
+    "service_tier",
+    "fast",
+    "require_model_lock",
+    "author",
+    "messages",
+];
+
+fn session_chat_fingerprint(session_id: &str, body: &Map<String, Value>) -> String {
+    let mut fingerprint_body = Value::Object(body.clone());
+    if let Some(object) = fingerprint_body.as_object_mut() {
+        object.insert("session_id".to_owned(), json!(session_id));
+    }
+    super::idempotency::request_fingerprint_with_keys(
+        &fingerprint_body,
+        &SESSION_CHAT_FINGERPRINT_KEYS,
+    )
+}
+
 /// `POST /api/sessions/{session_id}/chat`.
 pub(super) async fn chat(
     State(state): State<GatewayState>,
@@ -1303,6 +1497,27 @@ pub(super) async fn chat(
     if !authorized(&headers, &state.api_key) {
         return auth_error();
     }
+    chat_inner(state, session_id, headers, body, false).await
+}
+
+/// Dashboard-authenticated session chat: the caller already passed the dashboard gate/CSRF
+/// check, so the shared runtime applies model locks, request options and idempotency.
+pub(super) async fn chat_dashboard(
+    State(state): State<GatewayState>,
+    AxumPath(session_id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    chat_inner(state, session_id, headers, body, false).await
+}
+
+async fn chat_inner(
+    state: GatewayState,
+    session_id: String,
+    headers: HeaderMap,
+    body: Bytes,
+    clarify_default: bool,
+) -> Response {
     if let Some(response) = super::drain_refusal(&state.profile_root) {
         return response;
     }
@@ -1310,10 +1525,11 @@ pub(super) async fn chat(
     let Some(slot) = state.runs.begin_turn() else {
         return super::runs::limited(state.runs.limit());
     };
-    let context = match prepare_session_chat(&state, &session_id, &headers, &body).await {
-        Ok(context) => context,
-        Err(response) => return response,
-    };
+    let context =
+        match prepare_session_chat(&state, &session_id, &headers, &body, clarify_default).await {
+            Ok(context) => context,
+            Err(response) => return response,
+        };
     let lease = acquire_turn_lease(&state.profile_root, &session_id).await;
     let turn = super::messages::ChatTurn {
         system_prompt: context.system_prompt.clone(),
@@ -1346,12 +1562,17 @@ pub(super) async fn chat(
             surfaces,
         )
         .await;
+        if let Ok((session_id, _, _, _, _)) = &result
+            && let Ok(id) = session_id.parse::<hermes_contracts::SessionId>()
+        {
+            let _ = hermes_sqlite::set_session_identity(root.clone(), id, "api_server", None).await;
+        }
         result.map(
-            |(session_id, answer, usage, _reasoning)| CompletedSessionChat {
+            |(session_id, answer, usage, served_model, _reasoning)| CompletedSessionChat {
                 session_id,
                 answer,
                 usage,
-                runtime,
+                runtime: runtime_with_served_model(runtime, &served_model),
             },
         )
     };
@@ -1361,24 +1582,7 @@ pub(super) async fn chat(
         Some(key) => {
             let route_key =
                 super::idempotency::cache_key(&state.idempotency_scope, "session_chat", &key);
-            let mut fingerprint_body = Value::Object(body_for_fingerprint);
-            if let Some(object) = fingerprint_body.as_object_mut() {
-                object.insert("session_id".to_owned(), json!(session_id));
-            }
-            let fingerprint = super::idempotency::request_fingerprint_with_keys(
-                &fingerprint_body,
-                &[
-                    "session_id",
-                    "message",
-                    "input",
-                    "system_message",
-                    "instructions",
-                    "model",
-                    "provider",
-                    "model_options",
-                    "author",
-                ],
-            );
+            let fingerprint = session_chat_fingerprint(&session_id, &body_for_fingerprint);
             state
                 .session_chat_idempotency
                 .get_or_set(route_key, fingerprint, compute)
@@ -1420,6 +1624,12 @@ pub(super) struct CompletedSessionChat {
     runtime: Value,
 }
 
+/// Completed SSE frames for an `Idempotency-Key` replay of `/chat/stream`.
+#[derive(Clone)]
+pub(super) struct CachedSessionStream {
+    frames: Vec<(String, Value)>,
+}
+
 fn terminal_fields(status: &str) -> Map<String, Value> {
     [
         ("completed".to_owned(), json!(status == "completed")),
@@ -1440,16 +1650,70 @@ pub(super) async fn chat_stream(
     if !authorized(&headers, &state.api_key) {
         return auth_error();
     }
+    chat_stream_inner(state, session_id, headers, body, false).await
+}
+
+/// Dashboard-authenticated SSE chat: the caller already passed the dashboard gate/CSRF check.
+pub(super) async fn chat_stream_dashboard(
+    State(state): State<GatewayState>,
+    AxumPath(session_id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    chat_stream_inner(state, session_id, headers, body, true).await
+}
+
+fn replay_session_stream(
+    cached: CachedSessionStream,
+    session_id: &str,
+    session_key: Option<HeaderValue>,
+) -> Response {
+    let frames = stream::iter(cached.frames.into_iter().map(|(name, payload)| {
+        Ok::<_, std::convert::Infallible>(Event::default().event(name).data(payload.to_string()))
+    }));
+    let mut response = Sse::new(frames)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(10))
+                .text("keepalive"),
+        )
+        .into_response();
+    attach_session_headers(&mut response, session_id, session_key);
+    response
+        .headers_mut()
+        .insert("Idempotency-Replayed", HeaderValue::from_static("true"));
+    response
+}
+
+async fn chat_stream_inner(
+    state: GatewayState,
+    session_id: String,
+    headers: HeaderMap,
+    body: Bytes,
+    clarify_default: bool,
+) -> Response {
     if let Some(response) = super::drain_refusal(&state.profile_root) {
         return response;
     }
     let Some(slot) = state.runs.begin_turn() else {
         return super::runs::limited(state.runs.limit());
     };
-    let context = match prepare_session_chat(&state, &session_id, &headers, &body).await {
-        Ok(context) => context,
-        Err(response) => return response,
-    };
+    let context =
+        match prepare_session_chat(&state, &session_id, &headers, &body, clarify_default).await {
+            Ok(context) => context,
+            Err(response) => return response,
+        };
+    let stream_idempotency = idempotency_key_header(&headers).map(|key| {
+        (
+            super::idempotency::cache_key(&state.idempotency_scope, "session_chat_stream", &key),
+            session_chat_fingerprint(&session_id, &context.body),
+        )
+    });
+    if let Some((key, fingerprint)) = stream_idempotency.as_ref()
+        && let Some(cached) = state.session_stream_idempotency.lookup(key, fingerprint)
+    {
+        return replay_session_stream((*cached).clone(), &session_id, context.session_key.clone());
+    }
     let lease = acquire_turn_lease(&state.profile_root, &session_id).await;
     let session_key_response = context.session_key.clone();
     let session_id_parsed = match validate_session_id(&session_id) {
@@ -1459,6 +1723,13 @@ pub(super) async fn chat_stream(
     let message_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
     let run_id = format!("run_{}", uuid::Uuid::new_v4().simple());
     let runtime = context.runtime.clone();
+    let status_model = runtime
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .unwrap_or(state.model_name.as_ref())
+        .to_owned();
     let user_message = context.user_message.clone();
     let system_prompt = context.system_prompt.clone();
     let turn_route = context.turn_route.clone();
@@ -1476,7 +1747,7 @@ pub(super) async fn chat_stream(
     let cancel =
         state
             .runs
-            .register_session_stream(&owner_scope, &run_id, &session_id, &state.model_name);
+            .register_session_stream(&owner_scope, &run_id, &session_id, &status_model);
     let task_cancel = cancel.clone();
     let seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let session_id_for_frames = session_id.clone();
@@ -1511,8 +1782,20 @@ pub(super) async fn chat_stream(
         let _slot = slot;
         let _run_guard = guard;
         let _lease = lease;
-        let send = |name: &str, payload: Value| {
-            let _ = frames_tx.send(frame_for_task(name, payload));
+        let runs_for_task = Arc::clone(&state_for_task.runs);
+        let mut recorded: Vec<(String, Value)> = Vec::new();
+        let mut send = |name: &str, payload: Value| {
+            let (name, payload) = frame_for_task(name, payload);
+            let record = !(name.starts_with("run.") && name != "run.started")
+                && !matches!(
+                    name.as_str(),
+                    "done" | "approval.request" | "clarify.request"
+                );
+            if record && let Some(fields) = payload.as_object().cloned() {
+                runs_for_task.emit_named(&run_id_for_task_status, &name, fields);
+            }
+            recorded.push((name.clone(), payload.clone()));
+            let _ = frames_tx.send((name, payload));
         };
         state_for_task.runs.mark_running(&run_id_for_task_status);
         send(
@@ -1549,21 +1832,23 @@ pub(super) async fn chat_stream(
                 let mut terminal = terminal_fields("failed");
                 terminal.insert("error".to_owned(), json!(message));
                 terminal.insert("output".to_owned(), json!(""));
-                let mut run_payload = Value::Object(terminal.clone());
-                if let Some(object) = run_payload.as_object_mut() {
-                    object.insert("session_id".to_owned(), json!(session_id_for_task));
-                    object.insert("message_id".to_owned(), json!(message_id_for_task));
-                    object.insert("usage".to_owned(), json!({}));
-                    object.insert("runtime".to_owned(), json!({}));
-                }
+                terminal.insert("messages".to_owned(), json!([]));
+                terminal.insert("runtime".to_owned(), json!({}));
+                terminal.insert("usage".to_owned(), json!({}));
+                let mut run_payload = terminal.clone();
+                run_payload.insert("session_id".to_owned(), json!(session_id_for_task));
+                run_payload.insert("message_id".to_owned(), json!(message_id_for_task));
                 state_for_task
                     .runs
                     .finish(&run_id_for_task_status, "failed", terminal);
-                send("run.failed", run_payload);
+                state_for_task.runs.flush().await;
+                send("run.failed", Value::Object(run_payload));
                 send("done", json!({}));
+                drop(send);
                 return;
             }
         };
+        let completion_runtime = runtime_with_served_model(runtime.clone(), &prepared.model_name);
         send(
             "message.started",
             json!({"message": {"id": message_id_for_task, "role": "assistant"}}),
@@ -1636,6 +1921,14 @@ pub(super) async fn chat_stream(
                             .and_then(Value::as_str)
                             .unwrap_or("approval.request")
                             .to_owned();
+                        if name == "approval.request" {
+                            runs_for_task.waiting_for_approval(
+                                &run_id_for_task_status,
+                                prompt.clone(),
+                            );
+                        } else {
+                            runs_for_task.emit(&run_id_for_task_status, prompt.clone());
+                        }
                         send(&name, prompt);
                     }
                     result = &mut run, if outcome.is_none() => {
@@ -1650,13 +1943,22 @@ pub(super) async fn chat_stream(
             (outcome, usage)
         };
         if outcome.is_ok() {
+            if let Ok(id) = session_id_for_task.parse::<hermes_contracts::SessionId>() {
+                let _ = hermes_sqlite::set_session_identity(
+                    state_for_task.profile_root.clone(),
+                    id,
+                    "api_server",
+                    None,
+                )
+                .await;
+            }
             prepared.review_after_turn().await;
         }
         let turn_messages = {
             let all = prepared.session.inner.load().await.unwrap_or_default();
             turn_transcript_messages(&all)
         };
-        let runtime_meta = runtime;
+        let runtime_meta = completion_runtime;
         let effective_session_id = session_id_for_task;
         match outcome {
             Ok(committed) => {
@@ -1671,23 +1973,16 @@ pub(super) async fn chat_stream(
                 completed.insert("runtime".to_owned(), runtime_meta.clone());
                 completed.extend(terminal.clone());
                 send("assistant.completed", Value::Object(completed));
-                let mut run_payload = terminal.clone();
-                run_payload.insert("messages".to_owned(), json!(turn_messages));
-                run_payload.insert(
-                    "usage".to_owned(),
-                    usage_payload(usage, Some(&runtime_meta)),
-                );
-                run_payload.insert("runtime".to_owned(), runtime_meta.clone());
+                let usage_value = usage_payload(usage, Some(&runtime_meta));
                 let mut status = terminal;
-                status.insert(
-                    "usage".to_owned(),
-                    usage_payload(usage, Some(&runtime_meta)),
-                );
+                status.insert("messages".to_owned(), json!(turn_messages));
+                status.insert("usage".to_owned(), usage_value);
                 status.insert("runtime".to_owned(), runtime_meta.clone());
                 state_for_task
                     .runs
-                    .finish(&run_id_for_task_status, "completed", status);
-                send("run.completed", Value::Object(run_payload));
+                    .finish(&run_id_for_task_status, "completed", status.clone());
+                state_for_task.runs.flush().await;
+                send("run.completed", Value::Object(status));
             }
             Err(TurnError::Cancelled) => {
                 let terminal = terminal_fields("cancelled");
@@ -1697,23 +1992,16 @@ pub(super) async fn chat_stream(
                 completed.insert("content".to_owned(), json!("Operation interrupted."));
                 completed.insert("runtime".to_owned(), runtime_meta.clone());
                 send("assistant.completed", Value::Object(completed));
-                let mut run_payload = terminal.clone();
-                run_payload.insert("messages".to_owned(), json!(turn_messages));
-                run_payload.insert(
-                    "usage".to_owned(),
-                    usage_payload(usage, Some(&runtime_meta)),
-                );
-                run_payload.insert("runtime".to_owned(), runtime_meta.clone());
+                let usage_value = usage_payload(usage, Some(&runtime_meta));
                 let mut status = terminal;
-                status.insert(
-                    "usage".to_owned(),
-                    usage_payload(usage, Some(&runtime_meta)),
-                );
+                status.insert("messages".to_owned(), json!(turn_messages));
+                status.insert("usage".to_owned(), usage_value);
                 status.insert("runtime".to_owned(), runtime_meta.clone());
                 state_for_task
                     .runs
-                    .finish(&run_id_for_task_status, "cancelled", status);
-                send("run.cancelled", Value::Object(run_payload));
+                    .finish(&run_id_for_task_status, "cancelled", status.clone());
+                state_for_task.runs.flush().await;
+                send("run.cancelled", Value::Object(status));
             }
             Err(error) => {
                 let mut terminal = terminal_fields("failed");
@@ -1734,26 +2022,27 @@ pub(super) async fn chat_stream(
                 completed.insert("content".to_owned(), json!(""));
                 completed.insert("runtime".to_owned(), runtime_meta.clone());
                 send("assistant.completed", Value::Object(completed));
-                let mut run_payload = terminal.clone();
-                run_payload.insert("messages".to_owned(), json!(turn_messages));
-                run_payload.insert(
-                    "usage".to_owned(),
-                    usage_payload(usage, Some(&runtime_meta)),
-                );
-                run_payload.insert("runtime".to_owned(), runtime_meta.clone());
+                let usage_value = usage_payload(usage, Some(&runtime_meta));
                 let mut status = terminal;
-                status.insert(
-                    "usage".to_owned(),
-                    usage_payload(usage, Some(&runtime_meta)),
-                );
+                status.insert("messages".to_owned(), json!(turn_messages));
+                status.insert("usage".to_owned(), usage_value);
                 status.insert("runtime".to_owned(), runtime_meta.clone());
                 state_for_task
                     .runs
-                    .finish(&run_id_for_task_status, "failed", status);
-                send("run.failed", Value::Object(run_payload));
+                    .finish(&run_id_for_task_status, "failed", status.clone());
+                state_for_task.runs.flush().await;
+                send("run.failed", Value::Object(status));
             }
         }
         send("done", json!({}));
+        drop(send);
+        if let Some((key, fingerprint)) = stream_idempotency {
+            state_for_task.session_stream_idempotency.store(
+                key,
+                fingerprint,
+                CachedSessionStream { frames: recorded },
+            );
+        }
     });
     let stream = SessionSse {
         receiver: frames_rx,

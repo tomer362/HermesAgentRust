@@ -43,6 +43,7 @@ pub struct Responses {
     pub(super) system_prompt: Option<String>,
     base_url: String,
     pub(super) reasoning: Option<ReasoningConfig>,
+    pub(super) service_tier: Option<String>,
     pub(super) summary_model: Option<String>,
     headers: Vec<(String, String)>,
     tls: TlsConfig,
@@ -140,6 +141,7 @@ impl Responses {
             system_prompt,
             base_url: base_url.to_owned(),
             reasoning: None,
+            service_tier: None,
             summary_model: None,
             headers: Vec::new(),
             tls: TlsConfig::default(),
@@ -749,6 +751,9 @@ impl Responses {
             body["prompt_cache_retention"] = json!(retention);
         }
         apply_extra_body(&mut body, &self.extra_body);
+        if let Some(tier) = self.service_tier.as_deref() {
+            body["service_tier"] = json!(tier);
+        }
         super::record_request_trace(
             &self.request_trace,
             "codex_responses",

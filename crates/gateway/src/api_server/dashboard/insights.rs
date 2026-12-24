@@ -1,0 +1,313 @@
+//! Authenticated dashboard insights and usage analytics (`GET /api/insights`,
+//! `GET /api/analytics/usage`, `GET /api/analytics/models`).
+//!
+//! Bounded port of upstream `hermes_cli/web_routers/analytics.py` and the `hermes insights`
+//! report over the existing `hermes_sqlite::insights_report` core. Supports `days` (1-365,
+//! default 30) and optional `source` filtering; corrupt/unavailable stores answer a structured
+//! 503 `state_db_corrupt` instead of a traceback. Per-call route attribution, auxiliary-usage
+//! folding, per-task cost breakdown and daily usage series remain gaps (documented in
+//! `DASHBOARD_PARITY.md`).
+
+use std::collections::HashMap;
+
+use axum::Json;
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use hermes_sqlite::{
+    InsightsModel, InsightsOverview, InsightsReport, InsightsSkill, InsightsTool, insights_report,
+};
+use serde_json::{Value, json};
+
+use super::super::GatewayState;
+use super::{json_error, redact::redact_text};
+
+const DEFAULT_DAYS: u32 = 30;
+const MIN_DAYS: u32 = 1;
+const MAX_DAYS: u32 = 365;
+const MAX_SOURCE_CHARS: usize = 64;
+
+fn parse_days(query: &HashMap<String, String>) -> Result<u32, Response> {
+    let Some(raw) = query.get("days").map(|value| value.trim()) else {
+        return Ok(DEFAULT_DAYS);
+    };
+    if raw.is_empty() {
+        return Ok(DEFAULT_DAYS);
+    }
+    let days: i64 = raw.parse().map_err(|_| {
+        json_error(
+            StatusCode::BAD_REQUEST,
+            format!("days must be an integer between {MIN_DAYS} and {MAX_DAYS}"),
+        )
+    })?;
+    if !(i64::from(MIN_DAYS)..=i64::from(MAX_DAYS)).contains(&days) {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            format!("days must be between {MIN_DAYS} and {MAX_DAYS}"),
+        ));
+    }
+    Ok(days as u32)
+}
+
+fn parse_source(query: &HashMap<String, String>) -> Result<Option<String>, Response> {
+    let Some(raw) = query.get("source").map(|value| value.trim()) else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if raw.chars().count() > MAX_SOURCE_CHARS || raw.chars().any(char::is_control) {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "source must be at most {MAX_SOURCE_CHARS} characters without control characters"
+            ),
+        ));
+    }
+    Ok(Some(raw.to_owned()))
+}
+
+fn store_error(error: impl std::fmt::Display) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "detail": {
+                "error": "state_db_corrupt",
+                "message": format!(
+                    "Session store unavailable. {}",
+                    redact_text(&error.to_string())
+                ),
+            }
+        })),
+    )
+        .into_response()
+}
+
+async fn report_for(
+    root: std::path::PathBuf,
+    query: &HashMap<String, String>,
+) -> Result<InsightsReport, Response> {
+    let days = parse_days(query)?;
+    let source = parse_source(query)?;
+    let result =
+        tokio::task::spawn_blocking(move || insights_report(&root, days, source.as_deref())).await;
+    match result {
+        Ok(Ok(report)) => Ok(report),
+        Ok(Err(error)) => Err(store_error(error)),
+        Err(_) => Err(store_error("insights worker failed")),
+    }
+}
+
+fn overview_json(overview: &InsightsOverview) -> Value {
+    json!({
+        "total_sessions": overview.total_sessions,
+        "total_messages": overview.total_messages,
+        "total_tool_calls": overview.total_tool_calls,
+        "total_input_tokens": overview.total_input_tokens,
+        "total_output_tokens": overview.total_output_tokens,
+        "total_cache_read_tokens": overview.total_cache_read_tokens,
+        "total_cache_write_tokens": overview.total_cache_write_tokens,
+        "total_tokens": overview.total_tokens,
+        "estimated_cost": overview.estimated_cost,
+        "actual_cost": overview.actual_cost,
+        "total_hours": overview.total_hours,
+        "avg_session_duration": overview.avg_session_duration,
+        "avg_messages_per_session": overview.avg_messages_per_session,
+        "avg_tokens_per_session": overview.avg_tokens_per_session,
+        "user_messages": overview.user_messages,
+        "assistant_messages": overview.assistant_messages,
+        "tool_messages": overview.tool_messages,
+        "date_range_start": overview.date_range_start,
+        "date_range_end": overview.date_range_end,
+        "models_with_pricing": overview.models_with_pricing,
+        "models_without_pricing": overview.models_without_pricing,
+        "unknown_cost_sessions": overview.unknown_cost_sessions,
+        "included_cost_sessions": overview.included_cost_sessions,
+    })
+}
+
+fn model_json(model: &InsightsModel) -> Value {
+    json!({
+        "model": model.model,
+        "sessions": model.sessions,
+        "input_tokens": model.input_tokens,
+        "output_tokens": model.output_tokens,
+        "cache_read_tokens": model.cache_read_tokens,
+        "cache_write_tokens": model.cache_write_tokens,
+        "reasoning_tokens": model.reasoning_tokens,
+        "total_tokens": model.total_tokens,
+        "api_calls": model.api_calls,
+        "tool_calls": model.tool_calls,
+        "cost": model.cost,
+        "estimated_cost": model.cost,
+        "actual_cost": model.actual_cost,
+        "cost_status": model.cost_status,
+        "has_pricing": model.has_pricing,
+    })
+}
+
+fn tool_json(tool: &InsightsTool) -> Value {
+    json!({
+        "tool": tool.tool,
+        "count": tool.count,
+        "percentage": tool.percentage,
+    })
+}
+
+fn skill_json(skill: &InsightsSkill) -> Value {
+    json!({
+        "skill": skill.skill,
+        "view_count": skill.view_count,
+        "manage_count": skill.manage_count,
+        "total_count": skill.total_count,
+        "percentage": skill.percentage,
+        "last_used_at": skill.last_used_at,
+    })
+}
+
+fn report_json(report: &InsightsReport) -> Value {
+    let activity = &report.activity;
+    json!({
+        "days": report.days,
+        "source": report.source_filter,
+        "empty": report.empty,
+        "overview": overview_json(&report.overview),
+        "models": report.models.iter().map(model_json).collect::<Vec<_>>(),
+        "platforms": report.platforms.iter().map(|platform| json!({
+            "platform": platform.platform,
+            "sessions": platform.sessions,
+            "messages": platform.messages,
+            "total_tokens": platform.total_tokens,
+            "tool_calls": platform.tool_calls,
+        })).collect::<Vec<_>>(),
+        "tools": report.tools.iter().map(tool_json).collect::<Vec<_>>(),
+        "skills": {
+            "total_skill_loads": report.skills.total_skill_loads,
+            "total_skill_edits": report.skills.total_skill_edits,
+            "total_skill_actions": report.skills.total_skill_actions,
+            "distinct_skills_used": report.skills.distinct_skills_used,
+            "top_skills": report.skills.top_skills.iter().map(skill_json).collect::<Vec<_>>(),
+        },
+        "activity": {
+            "by_day": activity.by_day.iter().map(|(day, count)| json!({"day": day, "count": count})).collect::<Vec<_>>(),
+            "by_hour": activity.by_hour.iter().map(|(hour, count)| json!({"hour": hour, "count": count})).collect::<Vec<_>>(),
+            "busiest_day": {"day": activity.busiest_day.0, "count": activity.busiest_day.1},
+            "busiest_hour": {"hour": activity.busiest_hour.0, "count": activity.busiest_hour.1},
+            "active_days": activity.active_days,
+            "max_streak": activity.max_streak,
+        },
+        "top_sessions": report.top_sessions.iter().map(|session| json!({
+            "label": session.label,
+            "session_id": session.session_id,
+            "value": session.value,
+            "date": session.date,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// `GET /api/insights?days=30&source=...`.
+pub(super) async fn get_insights(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    match report_for(state.profile_root.clone(), &query).await {
+        Ok(report) => Json(report_json(&report)).into_response(),
+        Err(response) => response,
+    }
+}
+
+/// `GET /api/analytics/usage?days=30`.
+pub(super) async fn get_usage_analytics(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    match report_for(state.profile_root.clone(), &query).await {
+        Ok(report) => {
+            let overview = overview_json(&report.overview);
+            let totals = json!({
+                "total_sessions": report.overview.total_sessions,
+                "total_messages": report.overview.total_messages,
+                "total_tool_calls": report.overview.total_tool_calls,
+                "input_tokens": report.overview.total_input_tokens,
+                "output_tokens": report.overview.total_output_tokens,
+                "cache_read_tokens": report.overview.total_cache_read_tokens,
+                "reasoning_tokens": report.models.iter().map(|model| model.reasoning_tokens).sum::<u64>(),
+                "estimated_cost": report.overview.estimated_cost,
+                "actual_cost": report.overview.actual_cost,
+                "total_tokens": report.overview.total_tokens,
+                "distinct_models": report.models.len(),
+            });
+            Json(json!({
+                "daily": [],
+                "by_model": report.models.iter().map(model_json).collect::<Vec<_>>(),
+                "by_task": [],
+                "totals": totals,
+                "overview": overview,
+                "period_days": report.days,
+                "days": report.days,
+                "source": report.source_filter,
+                "empty": report.empty,
+                "skills": report.skills.top_skills.iter().map(skill_json).collect::<Vec<_>>(),
+                "tools": report.tools.iter().map(tool_json).collect::<Vec<_>>(),
+                "bounded_note": "Daily/task series and per-call route attribution are not ported.",
+            }))
+            .into_response()
+        }
+        Err(response) => response,
+    }
+}
+
+/// `GET /api/analytics/models?days=30`.
+pub(super) async fn get_models_analytics(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    match report_for(state.profile_root.clone(), &query).await {
+        Ok(report) => {
+            let models: Vec<Value> = report
+                .models
+                .iter()
+                .map(|model| {
+                    let mut row = model_json(model);
+                    row["provider"] = json!("");
+                    row["avg_tokens_per_session"] = json!(if model.sessions == 0 {
+                        0.0
+                    } else {
+                        (model.input_tokens + model.output_tokens) as f64 / model.sessions as f64
+                    });
+                    row
+                })
+                .collect();
+            let totals = json!({
+                "total_sessions": report.overview.total_sessions,
+                "input_tokens": report.overview.total_input_tokens,
+                "output_tokens": report.overview.total_output_tokens,
+                "cache_read_tokens": report.overview.total_cache_read_tokens,
+                "reasoning_tokens": report.models.iter().map(|model| model.reasoning_tokens).sum::<u64>(),
+                "estimated_cost": report.overview.estimated_cost,
+                "actual_cost": report.overview.actual_cost,
+                "total_tokens": report.overview.total_tokens,
+                "distinct_models": report.models.len(),
+            });
+            Json(json!({
+                "models": models,
+                "totals": totals,
+                "period_days": report.days,
+                "days": report.days,
+                "source": report.source_filter,
+                "empty": report.empty,
+            }))
+            .into_response()
+        }
+        Err(response) => response,
+    }
+}
+
+/// Dashboard router fragment for insights and analytics.
+pub(super) fn router() -> axum::Router<GatewayState> {
+    use axum::routing::get;
+    axum::Router::new()
+        .route("/api/insights", get(get_insights))
+        .route("/api/analytics/usage", get(get_usage_analytics))
+        .route("/api/analytics/models", get(get_models_analytics))
+}

@@ -8,6 +8,8 @@
     selectedSession: null,
     currentChatSession: null,
     chatStreaming: false,
+    chatRunId: null,
+    chatCards: new Map(),
     wsSocket: null,
     selected: new Set(),
   };
@@ -376,22 +378,188 @@
     return { event, data };
   }
 
+  function chatRequestOptions() {
+    const options = {};
+    const reasoning = ($("chat-reasoning") && $("chat-reasoning").value || "").trim();
+    if (reasoning) options.reasoning_effort = reasoning;
+    const tier = ($("chat-service-tier") && $("chat-service-tier").value || "").trim();
+    if (tier) options.service_tier = tier;
+    return options;
+  }
+
+  function chatRequestBody(text, forceLock) {
+    const body = { message: text };
+    const route = ($("chat-route") && $("chat-route").value || "").trim();
+    const provider = ($("chat-provider") && $("chat-provider").value || "").trim();
+    const model = ($("chat-model") && $("chat-model").value || "").trim();
+    if (route) body.route = route;
+    if (provider) body.provider = provider;
+    if (model) body.model = model;
+    const options = chatRequestOptions();
+    if (Object.keys(options).length) body.model_options = options;
+    if (forceLock || ($("chat-lock") && $("chat-lock").checked)) body.require_model_lock = true;
+    return body;
+  }
+
+  function updateChatStatus(text) {
+    setText($("chat-status"), text);
+  }
+
+  function appendChatCard(kind, data, runId) {
+    const transcript = $("chat-transcript");
+    const card = document.createElement("div");
+    card.className = "chat-card " + kind;
+    const requestId = data.request_id || data.prompt_id || "";
+    if (requestId) card.dataset.requestId = requestId;
+    const title = document.createElement("div");
+    title.className = "chat-card-title";
+    const detail = document.createElement("div");
+    detail.className = "chat-card-detail";
+    const actions = document.createElement("div");
+    actions.className = "chat-card-actions";
+    const note = document.createElement("div");
+    note.className = "chat-card-note small muted";
+    card.append(title, detail, actions, note);
+    transcript.append(card);
+    if (requestId) state.chatCards.set(requestId, card);
+    transcript.scrollTop = transcript.scrollHeight;
+    return { card, title, detail, actions, note, requestId, runId };
+  }
+
+  function resolveCard(requestId, noteText) {
+    const card = requestId ? state.chatCards.get(requestId) : null;
+    if (!card) return;
+    card.classList.add("resolved");
+    card.querySelectorAll("button, input").forEach((el) => { el.disabled = true; });
+    const note = card.querySelector(".chat-card-note");
+    if (note && noteText) note.textContent = noteText;
+  }
+
+  function renderApprovalCard(data, runId) {
+    const card = appendChatCard("approval", data, runId);
+    card.title.textContent = "Approval required";
+    card.detail.textContent = data.command || data.description || "A tool call needs approval.";
+    const choices = Array.isArray(data.choices) && data.choices.length
+      ? data.choices
+      : ["once", "session", "always", "deny"];
+    for (const choice of choices) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "secondary";
+      button.textContent = choice;
+      button.addEventListener("click", async () => {
+        if (!card.runId) return;
+        card.actions.querySelectorAll("button").forEach((el) => { el.disabled = true; });
+        card.note.textContent = "Sending " + choice + "…";
+        try {
+          const result = await api("/v1/runs/" + encodeURIComponent(card.runId) + "/approval", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ choice, request_id: card.requestId || undefined }),
+          });
+          resolveCard(card.requestId, "Approval answered: " + (result.choice || choice));
+          card.classList.add("resolved");
+        } catch (err) {
+          card.note.textContent = "Approval failed: " + err.message;
+          card.actions.querySelectorAll("button").forEach((el) => { el.disabled = false; });
+        }
+      });
+      card.actions.append(button);
+    }
+  }
+
+  function renderClarifyCard(data, runId) {
+    const card = appendChatCard("clarify", data, runId);
+    card.title.textContent = "Clarification needed";
+    card.detail.textContent = data.question || data.description || "";
+    if (data.multi_select) {
+      const hint = document.createElement("div");
+      hint.className = "small muted";
+      hint.textContent = "Multiple choices allowed (comma-separated).";
+      card.detail.append(hint);
+    }
+    const choices = Array.isArray(data.choices) ? data.choices : [];
+    const submitAnswer = async (answer) => {
+      if (!card.runId || !String(answer || "").trim()) return;
+      card.actions.querySelectorAll("button, input").forEach((el) => { el.disabled = true; });
+      card.note.textContent = "Sending answer…";
+      try {
+        const result = await api("/v1/runs/" + encodeURIComponent(card.runId) + "/clarify", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            request_id: card.requestId || undefined,
+            answer: String(answer),
+          }),
+        });
+        resolveCard(card.requestId, "Clarify answered: " + (result.status || "resolved"));
+        card.classList.add("resolved");
+      } catch (err) {
+        card.note.textContent = "Clarify failed: " + err.message;
+        card.actions.querySelectorAll("button, input").forEach((el) => { el.disabled = false; });
+      }
+    };
+    for (const choice of choices) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "secondary";
+      button.textContent = choice;
+      button.addEventListener("click", () => submitAnswer(choice));
+      card.actions.append(button);
+    }
+    const free = document.createElement("input");
+    free.type = "text";
+    free.placeholder = choices.length ? "Other answer…" : "Type an answer…";
+    const send = document.createElement("button");
+    send.type = "button";
+    send.className = "secondary";
+    send.textContent = "Send answer";
+    send.addEventListener("click", () => submitAnswer(free.value.trim()));
+    free.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        submitAnswer(free.value.trim());
+      }
+    });
+    card.actions.append(free, send);
+  }
+
+  function appendToolChip(assistantEl, name) {
+    const chip = document.createElement("span");
+    chip.className = "tool-chip";
+    chip.textContent = name || "tool";
+    assistantEl.parentElement.append(chip);
+    return chip;
+  }
+
   async function streamChat(sessionId, text) {
     const transcript = $("chat-transcript");
     const status = $("chat-status");
+    state.chatCards.clear();
+    state.chatRunId = null;
     addMessage(transcript, "user", text);
     const assistantEl = addMessage(transcript, "assistant", "");
-    status.textContent = "Streaming…";
+    updateChatStatus("Starting…");
+    const idempotencyKey = (window.crypto && typeof window.crypto.randomUUID === "function")
+      ? window.crypto.randomUUID()
+      : String(Date.now()) + "-" + Math.random().toString(16).slice(2);
     const response = await fetch("/api/sessions/" + encodeURIComponent(sessionId) + "/chat/stream", {
       method: "POST",
       credentials: "same-origin",
-      headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
-      body: JSON.stringify({ message: text }),
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: JSON.stringify(chatRequestBody(text, false)),
     });
     if (response.status === 401) { showLogin(); return; }
     if (!response.ok) {
       let detail = response.status + " " + response.statusText;
-      try { const body = await response.json(); detail = body.detail || detail; } catch (_) {}
+      try {
+        const body = await response.json();
+        detail = (body.error && body.error.message) || body.detail || detail;
+      } catch (_) {}
       throw new Error(detail);
     }
     const reader = response.body.getReader();
@@ -399,6 +567,7 @@
     let buffer = "";
     let content = "";
     let streamError = null;
+    let finalStatus = "Completed";
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
@@ -410,10 +579,38 @@
         const parsed = parseSseBlock(block);
         if (!parsed) continue;
         const { event, data } = parsed;
-        if (event === "assistant.delta" && data && data.delta) {
+        if (event === "run.started" && data) {
+          state.chatRunId = data.run_id || null;
+          if (state.chatRunId) {
+            $("chat-stop").classList.remove("hidden");
+            updateChatStatus("Running · " + state.chatRunId);
+          }
+        } else if (event === "message.started" && data) {
+          updateChatStatus("Streaming…" + (state.chatRunId ? " · " + state.chatRunId : ""));
+        } else if (event === "assistant.delta" && data && data.delta) {
           content += data.delta;
           assistantEl.textContent = content;
           transcript.scrollTop = transcript.scrollHeight;
+        } else if (event === "tool.started" && data) {
+          appendToolChip(assistantEl, data.tool_name || "tool");
+          updateChatStatus("Running tool: " + (data.tool_name || "tool"));
+        } else if ((event === "tool.completed" || event === "tool.failed") && data) {
+          const failed = event === "tool.failed";
+          const chip = appendToolChip(assistantEl, (data.tool_name || "tool") + (failed ? " ✗" : " ✓"));
+          if (failed) chip.classList.add("failed");
+          updateChatStatus("Tool " + (failed ? "failed: " : "completed: ") + (data.tool_name || "tool"));
+        } else if ((event === "approval.request" || event === "clarify.request") && data) {
+          const runId = data.run_id || state.chatRunId;
+          if (runId) {
+            state.chatRunId = runId;
+            $("chat-stop").classList.remove("hidden");
+          }
+          if (event === "approval.request") renderApprovalCard(data, runId);
+          else renderClarifyCard(data, runId);
+          updateChatStatus(event === "approval.request" ? "Waiting for approval…" : "Waiting for clarification…");
+        } else if (event === "approval.responded" && data) {
+          resolveCard(data.request_id, "Approval answered: " + (data.choice || ""));
+          updateChatStatus("Approval answered: " + (data.choice || ""));
         } else if (event === "assistant.completed" && data) {
           if (typeof data.content === "string") {
             content = data.content;
@@ -422,21 +619,32 @@
           const id = data.session_id || sessionId;
           state.currentChatSession = id;
           $("chat-session").value = id;
-        } else if (event === "tool.started" && data) {
-          const chip = document.createElement("span");
-          chip.className = "tool-chip";
-          chip.textContent = data.tool_name || "tool";
-          assistantEl.parentElement.append(chip);
+        } else if (event === "run.completed" && data) {
+          finalStatus = "Completed";
+          if (typeof data.output === "string" && data.output) {
+            content = data.output;
+            assistantEl.textContent = content;
+          }
+        } else if (event === "run.cancelled" && data) {
+          finalStatus = "Cancelled";
+          if (!content) assistantEl.textContent = "Operation interrupted.";
+        } else if (event === "run.failed" && data) {
+          finalStatus = "Failed";
+          if (data.error) streamError = data.error;
         } else if (event === "error" && data) {
           streamError = data.message || "Stream failed";
+        } else if (event === "done") {
+          break;
         }
       }
     }
+    $("chat-stop").classList.add("hidden");
+    state.chatRunId = null;
     if (streamError) {
       assistantEl.textContent = (content ? content + "\n\n" : "") + "Error: " + streamError;
       status.textContent = "Failed";
     } else {
-      status.textContent = "Completed";
+      status.textContent = finalStatus;
     }
   }
 
@@ -762,6 +970,40 @@
         if (!/already exists/i.test(String(err.message))) throw err;
       }
     }
+    $("chat-model-lock").addEventListener("click", async () => {
+      let id = $("chat-session").value.trim();
+      if (!id) {
+        id = newSessionId();
+        $("chat-session").value = id;
+      }
+      state.currentChatSession = id;
+      try {
+        await ensureSessionExists(id);
+        const result = await api("/api/sessions/" + encodeURIComponent(id) + "/model", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(chatRequestBody("", true)),
+        });
+        const runtime = result.runtime || {};
+        updateChatStatus("Model lock: " + [runtime.provider, runtime.model, runtime.model_lock].filter(Boolean).join(" · "));
+      } catch (err) {
+        updateChatStatus("Model lock failed: " + err.message);
+      }
+    });
+    $("chat-stop").addEventListener("click", async () => {
+      const runId = state.chatRunId;
+      if (!runId) return;
+      try {
+        await api("/v1/runs/" + encodeURIComponent(runId) + "/stop", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        });
+        updateChatStatus("Stopping…");
+      } catch (err) {
+        updateChatStatus("Stop failed: " + err.message);
+      }
+    });
     $("chat-new").addEventListener("click", async () => {
       const id = newSessionId();
       $("chat-session").value = id;
