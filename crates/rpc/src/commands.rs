@@ -28,6 +28,8 @@ pub const COMMANDS: &[CommandDef] = &[
     CommandDef { name: "title", description: "Set a title for the current session", category: "Session", aliases: &[], args_hint: "[name]" },
     CommandDef { name: "stop", description: "Interrupt the running turn", category: "Session", aliases: &["interrupt"], args_hint: "" },
     CommandDef { name: "goal", description: "Set a standing goal Hermes works on across turns", category: "Session", aliases: &[], args_hint: "[text | show | add <criterion> | remove <N|all> | subgoals | pause | resume | clear | status]" },
+    CommandDef { name: "loop", description: "Re-run a prompt on a recurring interval in this session", category: "Session", aliases: &[], args_hint: "[interval] <prompt> [--times N] [--forever] [--later] [--until <condition>] | status | pause | resume | stop" },
+    CommandDef { name: "heartbeat", description: "Set a recurring session heartbeat instruction", category: "Session", aliases: &["hb"], args_hint: "[every <interval> <prompt> | status | pause | resume | stop]" },
     CommandDef { name: "model", description: "Switch model (session-scoped; --provider name)", category: "Configuration", aliases: &[], args_hint: "[model|reset] [--provider name]" },
     CommandDef { name: "reasoning", description: "Manage reasoning effort", category: "Configuration", aliases: &[], args_hint: "[level]" },
     CommandDef { name: "approvals", description: "Show or set the persistent dangerous-command approval mode", category: "Configuration", aliases: &[], args_hint: "[manual|smart|off]" },

@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 pub mod approval;
+pub mod automation;
+pub mod auxiliary_config;
 pub mod auxiliary_task;
 pub mod browser;
 pub mod code_execution;

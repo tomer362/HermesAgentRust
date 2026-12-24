@@ -40,6 +40,22 @@ pub const GOAL_ALREADY_SEEN_KICK: &str =
 
 pub const JUDGE_SYSTEM_PROMPT: &str = "You are a strict judge evaluating whether an autonomous agent has achieved a user's stated goal. Decide one of four verdicts: DONE (the goal is fully satisfied with concrete evidence), BLOCKED (genuinely unachievable or needs user input), WAIT (not done, gated on a running process or a fixed backoff), or CONTINUE (not done, a concrete next step exists). Reply ONLY with a single JSON object on one line: {\"verdict\": \"done|blocked|continue|wait\", \"reason\": \"...\"} plus wait_on_session/wait_on_pid/wait_for_seconds for WAIT. The legacy shape {\"done\": true|false, \"reason\": \"...\"} is still accepted.";
 
+/// System prompt for `/goal draft <objective>` (upstream `DRAFT_CONTRACT_SYSTEM_PROMPT`).
+pub const DRAFT_CONTRACT_SYSTEM_PROMPT: &str = "You turn a user's plain-language objective into a structured completion contract for an autonomous coding agent. The contract has five fields:\n- outcome: the single end state that must be true when done\n- verification: the specific test / command / artifact that PROVES the outcome (must be concrete and checkable)\n- constraints: what must NOT change or regress\n- boundaries: which files, dirs, tools, or systems are in scope\n- stop_when: the condition under which the agent should stop and ask for human input instead of pushing on\n\nInfer sensible, specific values from the objective and any project context implied by it. Prefer concrete verification (a named test command, a build, a benchmark) over vague phrases. Keep each field to one or two sentences. If a field genuinely cannot be inferred, use an empty string for it.\n\nReply ONLY with a single JSON object on one line:\n{\"outcome\": \"...\", \"verification\": \"...\", \"constraints\": \"...\", \"boundaries\": \"...\", \"stop_when\": \"...\"}";
+
+/// User-role content for `/goal draft` (upstream `draft_contract` truncates at 4000 chars).
+pub fn draft_contract_prompt(objective: &str) -> String {
+    format!("Objective:\n{}", truncate(objective.trim(), 4000))
+}
+
+/// Parse the judge-model JSON contract reply; `None` when absent, malformed or empty.
+pub fn parse_drafted_contract(raw: &str) -> Option<GoalContract> {
+    let data = extract_json_object(raw)?;
+    let value = Value::Object(data);
+    let contract = GoalContract::from_value(Some(&value));
+    (!contract.is_empty()).then_some(contract)
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default)]
 pub struct GoalContract {
@@ -562,6 +578,34 @@ pub trait GoalJudge: Send + Sync {
     fn judge(&self, request: &GoalJudgeRequest<'_>) -> Result<String, JudgeError>;
 }
 
+/// Async judge seam used by production hosts (the auxiliary model call is async). The same
+/// prompt text a synchronous [`GoalJudge`] would receive is passed as `(system, user)`.
+#[async_trait::async_trait]
+pub trait AsyncGoalJudge: Send + Sync {
+    async fn judge_prompt(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+    ) -> Result<String, JudgeError>;
+}
+
+pub struct FnAsyncGoalJudge<F>(pub F);
+
+#[async_trait::async_trait]
+impl<F, Fut> AsyncGoalJudge for FnAsyncGoalJudge<F>
+where
+    F: Fn(String, String) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Result<String, JudgeError>> + Send,
+{
+    async fn judge_prompt(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+    ) -> Result<String, JudgeError> {
+        (self.0)(system_prompt.to_owned(), user_prompt.to_owned()).await
+    }
+}
+
 pub struct FnGoalJudge<F>(pub F);
 
 impl<F> GoalJudge for FnGoalJudge<F>
@@ -995,6 +1039,40 @@ impl GoalDecision {
     }
 }
 
+struct JudgePrompt {
+    goal: String,
+    last_response: String,
+    subgoals: Vec<String>,
+    contract: Option<GoalContract>,
+    background: Vec<BackgroundProcess>,
+    active_delegations: usize,
+    now: f64,
+    user_prompt: String,
+}
+
+impl JudgePrompt {
+    fn request(&self) -> GoalJudgeRequest<'_> {
+        GoalJudgeRequest {
+            goal: &self.goal,
+            last_response: &self.last_response,
+            subgoals: &self.subgoals,
+            contract: self.contract.as_ref(),
+            background: &self.background,
+            active_delegations: self.active_delegations,
+            now: self.now,
+        }
+    }
+}
+
+enum EvalBoundary {
+    Decision(GoalDecision),
+    Skipped {
+        verdict: GoalVerdict,
+        reason: String,
+    },
+    Judge(JudgePrompt),
+}
+
 /// Per-session goal state + continuation decisions. State is persisted under upstream's
 /// `goal:<session_id>` key; the clock, probes, judge and gate runner are all injectable.
 pub struct GoalManager {
@@ -1393,6 +1471,22 @@ impl GoalManager {
         self.blocks_idle_wakeup()
     }
 
+    /// Upstream `_maybe_resume_parked_goal`: an active goal with a wait barrier that has lifted
+    /// returns its next continuation prompt once (the barrier is lazily cleared by `is_waiting`).
+    pub fn take_parked_resume(&mut self) -> Option<String> {
+        let state = self.state.as_ref()?;
+        if state.status != "active" {
+            return None;
+        }
+        let parked = state.waiting_on_pid.is_some()
+            || state.waiting_on_session.is_some()
+            || state.waiting_until > 0.0;
+        if !parked || self.is_waiting() {
+            return None;
+        }
+        self.next_continuation_prompt()
+    }
+
     fn check_gates(&mut self, runner: &dyn GateRunner) -> Option<(GoalDecision, bool)> {
         let state = self.state.as_ref()?;
         if state.gates.is_empty() {
@@ -1560,32 +1654,37 @@ impl GoalManager {
         self.pause_decision(&paused_reason, verdict, reason, &message)
     }
 
-    /// Run quality gates + judge and update persisted state. Mirrors upstream
-    /// `GoalManager.evaluate_after_turn`; both user turns and continuations consume budget.
-    pub fn evaluate_after_turn(
+    /// Snapshot everything a judge call needs without holding a borrow across an async call.
+    fn begin_evaluation(
         &mut self,
-        judge: &dyn GoalJudge,
         gates: &dyn GateRunner,
         last_response: &str,
         background: &[BackgroundProcess],
         active_delegations: usize,
-    ) -> GoalDecision {
+    ) -> EvalBoundary {
         let Some(state_snapshot) = self.state.clone() else {
-            return GoalDecision::new(None, false, None, "inactive", "no active goal", "");
+            return EvalBoundary::Decision(GoalDecision::new(
+                None,
+                false,
+                None,
+                "inactive",
+                "no active goal",
+                "",
+            ));
         };
         if state_snapshot.status != "active" {
-            return GoalDecision::new(
+            return EvalBoundary::Decision(GoalDecision::new(
                 Some(&state_snapshot.status),
                 false,
                 None,
                 "inactive",
                 "no active goal",
                 "",
-            );
+            ));
         }
         if self.is_waiting() {
             let state = self.state.as_ref().expect("active after is_waiting");
-            return self.waiting_decision(state);
+            return EvalBoundary::Decision(self.waiting_decision(state));
         }
         let now = self.clock.now();
         {
@@ -1602,65 +1701,81 @@ impl GoalManager {
                     (state.turns_used, state.max_turns)
                 };
                 if turns_used >= max_turns {
-                    return self.budget_pause(
+                    return EvalBoundary::Decision(self.budget_pause(
                         "gate_failed",
                         &decision.reason,
                         " (a quality gate is still failing)",
-                    );
+                    ));
                 }
                 decision.status = Some("active".to_owned());
             }
-            return decision;
+            return EvalBoundary::Decision(decision);
         }
 
         let snapshot = self.state.as_ref().expect("active state");
-        let request = GoalJudgeRequest {
-            goal: &snapshot.goal,
-            last_response,
-            subgoals: &snapshot.subgoals,
-            contract: snapshot.has_contract().then_some(&snapshot.contract),
-            background,
+        if snapshot.goal.trim().is_empty() {
+            return EvalBoundary::Skipped {
+                verdict: GoalVerdict::Skipped,
+                reason: "empty goal".to_owned(),
+            };
+        }
+        if last_response.trim().is_empty() {
+            return EvalBoundary::Skipped {
+                verdict: GoalVerdict::Continue,
+                reason: "empty response (nothing to evaluate)".to_owned(),
+            };
+        }
+        let prompt = JudgePrompt {
+            goal: snapshot.goal.clone(),
+            last_response: last_response.to_owned(),
+            subgoals: snapshot.subgoals.clone(),
+            contract: snapshot.has_contract().then(|| snapshot.contract.clone()),
+            background: background.to_vec(),
             active_delegations,
             now,
+            user_prompt: String::new(),
         };
-        let (verdict, reason, parse_failed, wait_directive, transport_failed) =
-            if snapshot.goal.trim().is_empty() {
+        let user_prompt = prompt.request().user_prompt();
+        EvalBoundary::Judge(JudgePrompt {
+            user_prompt,
+            ..prompt
+        })
+    }
+
+    fn judge_result(
+        raw: Result<String, JudgeError>,
+    ) -> (GoalVerdict, String, bool, Option<WaitDirective>, bool) {
+        match raw {
+            Ok(raw) => {
+                let parsed = parse_judge_response(&raw);
                 (
-                    GoalVerdict::Skipped,
-                    "empty goal".to_owned(),
-                    false,
-                    None,
+                    parsed.verdict,
+                    parsed.reason,
+                    parsed.parse_failed,
+                    parsed.wait_directive,
                     false,
                 )
-            } else if last_response.trim().is_empty() {
-                (
-                    GoalVerdict::Continue,
-                    "empty response (nothing to evaluate)".to_owned(),
-                    false,
-                    None,
-                    false,
-                )
-            } else {
-                match judge.judge(&request) {
-                    Ok(raw) => {
-                        let parsed = parse_judge_response(&raw);
-                        (
-                            parsed.verdict,
-                            parsed.reason,
-                            parsed.parse_failed,
-                            parsed.wait_directive,
-                            false,
-                        )
-                    }
-                    Err(error) => (
-                        GoalVerdict::Continue,
-                        format!("judge error: {}", error.message),
-                        false,
-                        None,
-                        error.transport,
-                    ),
-                }
-            };
+            }
+            Err(error) => (
+                GoalVerdict::Continue,
+                format!("judge error: {}", error.message),
+                false,
+                None,
+                error.transport,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_evaluation(
+        &mut self,
+        verdict: GoalVerdict,
+        reason: String,
+        parse_failed: bool,
+        wait_directive: Option<WaitDirective>,
+        transport_failed: bool,
+        active_delegations: usize,
+    ) -> GoalDecision {
         {
             let state = self.state.as_mut().expect("active state");
             state.last_verdict = Some(verdict.as_str().to_owned());
@@ -1756,6 +1871,70 @@ impl GoalManager {
             &reason,
             &format!("↻ Continuing toward goal ({turns_used}/{max_turns}): {reason}"),
         )
+    }
+
+    /// Run quality gates + judge and update persisted state. Mirrors upstream
+    /// `GoalManager.evaluate_after_turn`; both user turns and continuations consume budget.
+    pub fn evaluate_after_turn(
+        &mut self,
+        judge: &dyn GoalJudge,
+        gates: &dyn GateRunner,
+        last_response: &str,
+        background: &[BackgroundProcess],
+        active_delegations: usize,
+    ) -> GoalDecision {
+        match self.begin_evaluation(gates, last_response, background, active_delegations) {
+            EvalBoundary::Decision(decision) => decision,
+            EvalBoundary::Skipped { verdict, reason } => {
+                self.finish_evaluation(verdict, reason, false, None, false, active_delegations)
+            }
+            EvalBoundary::Judge(prompt) => {
+                let request = prompt.request();
+                let raw = judge.judge(&request);
+                let (verdict, reason, parse_failed, wait_directive, transport_failed) =
+                    Self::judge_result(raw);
+                self.finish_evaluation(
+                    verdict,
+                    reason,
+                    parse_failed,
+                    wait_directive,
+                    transport_failed,
+                    active_delegations,
+                )
+            }
+        }
+    }
+
+    /// Async variant used by CLI/RPC hosts with a production auxiliary client.
+    pub async fn evaluate_after_turn_async(
+        &mut self,
+        judge: &dyn AsyncGoalJudge,
+        gates: &dyn GateRunner,
+        last_response: &str,
+        background: &[BackgroundProcess],
+        active_delegations: usize,
+    ) -> GoalDecision {
+        match self.begin_evaluation(gates, last_response, background, active_delegations) {
+            EvalBoundary::Decision(decision) => decision,
+            EvalBoundary::Skipped { verdict, reason } => {
+                self.finish_evaluation(verdict, reason, false, None, false, active_delegations)
+            }
+            EvalBoundary::Judge(prompt) => {
+                let raw = judge
+                    .judge_prompt(JUDGE_SYSTEM_PROMPT, &prompt.user_prompt)
+                    .await;
+                let (verdict, reason, parse_failed, wait_directive, transport_failed) =
+                    Self::judge_result(raw);
+                self.finish_evaluation(
+                    verdict,
+                    reason,
+                    parse_failed,
+                    wait_directive,
+                    transport_failed,
+                    active_delegations,
+                )
+            }
+        }
     }
 
     pub fn next_continuation_prompt(&self) -> Option<String> {
