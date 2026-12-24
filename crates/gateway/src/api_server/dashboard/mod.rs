@@ -1666,9 +1666,27 @@ pub(super) fn router(state: GatewayState) -> Router {
             "/api/profiles/active",
             get(profiles_admin::get_active_profile).post(profiles_admin::set_active_profile),
         )
+        .route("/api/profiles/import", post(profiles_admin::import_profile))
         .route(
             "/api/profiles/{name}",
-            axum::routing::delete(profiles_admin::delete_profile),
+            axum::routing::patch(profiles_admin::rename_profile)
+                .delete(profiles_admin::delete_profile),
+        )
+        .route(
+            "/api/profiles/{name}/soul",
+            get(profiles_admin::get_profile_soul).put(profiles_admin::update_profile_soul),
+        )
+        .route(
+            "/api/profiles/{name}/description",
+            put(profiles_admin::update_profile_description),
+        )
+        .route(
+            "/api/profiles/{name}/export",
+            post(profiles_admin::export_profile),
+        )
+        .route(
+            "/api/profiles/{name}/desktop-overlay",
+            get(profiles_admin::get_desktop_overlay),
         )
         .route("/api/memory", get(memory::status))
         .route("/api/memory/provider", put(memory::select_provider))
@@ -2867,11 +2885,12 @@ async fn session_chat(
         Err(error) => return gateway_turn_error(&error),
     };
     let (sender, mut receiver) = mpsc::channel(16);
+    let input = prepared.input_text(&turn.user_message);
     let task = run_turn(
         &mut prepared.session,
         &mut prepared.model,
         &prepared.tools,
-        TurnInput::New(turn.user_message.clone()),
+        TurnInput::New(input),
         sender,
         CancellationToken::new(),
         TurnLimits {
@@ -3180,6 +3199,7 @@ async fn session_chat_stream(
         let _slot = slot;
         let _lease = lease;
         runs_for_task.mark_running(&run_id_for_task);
+        let content = prepared.input_text(&content);
         let result = run_turn(
             &mut prepared.session,
             &mut prepared.model,

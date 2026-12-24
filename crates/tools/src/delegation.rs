@@ -24,10 +24,12 @@ use hermes_runtime::subagent::{
     ChildAgent, ChildRequest, DelegationLimits, SubagentHost, SubagentRole,
 };
 use hermes_sqlite::SqliteSession;
+use serde_json::{Value, json};
 
 use crate::dispatcher::Tools;
 use crate::profile_config::read_config;
 use crate::registry::Toolset;
+use crate::terminal::background::Registry as BackgroundRegistry;
 use crate::workspace::Workspace;
 use crate::write_file::ApprovalContext;
 
@@ -52,6 +54,9 @@ pub struct DelegationHostOptions {
     /// Parent approval context inherited by children (non-interactive: deny unless the
     /// inherited mode approves or `delegation.subagent_auto_approve` is enabled).
     pub approval_context: ApprovalContext,
+    /// Shared parent process registry view so child background processes can be handed off
+    /// to the parent and teardown can account orphans.
+    pub process_registry: Option<BackgroundRegistry>,
 }
 
 pub struct DelegationHost {
@@ -70,6 +75,8 @@ pub struct DelegationHost {
     fixture: Option<FixtureDelegation>,
     compaction: Option<CompactionPolicy>,
     approval_context: ApprovalContext,
+    process_registry: Option<BackgroundRegistry>,
+    process_parent: Mutex<(String, String)>,
     setup_lock: tokio::sync::Mutex<()>,
 }
 
@@ -91,6 +98,8 @@ impl DelegationHost {
             fixture: options.fixture,
             compaction: options.compaction,
             approval_context: options.approval_context,
+            process_registry: options.process_registry,
+            process_parent: Mutex::new((String::new(), String::new())),
             setup_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -177,6 +186,40 @@ impl SubagentHost for DelegationHost {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(session_id.to_owned());
     }
 
+    fn set_process_parent(&self, parent_owner: &str, parent_session_key: &str) {
+        *self
+            .process_parent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            (parent_owner.to_owned(), parent_session_key.to_owned());
+    }
+
+    fn child_process_report(&self, subagent_id: &str) -> Value {
+        let Some(registry) = &self.process_registry else {
+            return json!({});
+        };
+        let mut report = serde_json::Map::new();
+        let handed = registry.handed_off_processes(subagent_id);
+        if !handed.is_empty() {
+            report.insert("handed_off_processes".to_owned(), json!(handed));
+        }
+        let leftover = registry.running_owned_by(subagent_id);
+        if !leftover.is_empty() {
+            report.insert("orphaned_processes".to_owned(), json!(leftover));
+        }
+        let unread = registry.unread_completions_owned_by(subagent_id);
+        if !unread.is_empty() {
+            report.insert("unread_completions".to_owned(), json!(unread));
+        }
+        Value::Object(report)
+    }
+
+    fn release_child_processes(&self, subagent_id: &str) {
+        if let Some(registry) = &self.process_registry {
+            registry.kill_owned_by(subagent_id, "agent_close");
+        }
+    }
+
     fn spill_summary(&self, task_index: usize, summary: &str) -> Option<String> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let directory = self.profile.join("cache").join("delegation");
@@ -206,10 +249,40 @@ impl SubagentHost for DelegationHost {
             .workspace_root
             .as_ref()
             .and_then(|root| Workspace::open(root, &self.workspace_state).ok());
-        let child_tools = Tools::new(false, &selected, workspace, &self.profile)
+        let mut child_tools = Tools::new(false, &selected, workspace, &self.profile)
             .with_mcp_tools(self.mcp_tools.iter().cloned())
             .with_approval_context(self.approval_context)
             .as_delegated_child();
+        let (parent_owner, parent_session_key) = {
+            let stored = self
+                .process_parent
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let fallback = self.parent_session_id().unwrap_or_default();
+            if stored.0.is_empty() && stored.1.is_empty() {
+                (fallback.clone(), fallback)
+            } else {
+                (
+                    if stored.0.is_empty() {
+                        fallback.clone()
+                    } else {
+                        stored.0
+                    },
+                    if stored.1.is_empty() {
+                        fallback
+                    } else {
+                        stored.1
+                    },
+                )
+            }
+        };
+        let child_process_view = self.process_registry.as_ref().map(|registry| {
+            registry.child_view_for(&request.subagent_id, &parent_owner, &parent_session_key)
+        });
+        if let Some(view) = child_process_view.clone() {
+            child_tools = child_tools.with_process_registry(view);
+        }
         let child_tools = if delegation.subagent_auto_approve {
             child_tools.auto_approve_external()
         } else {
@@ -332,7 +405,9 @@ impl SubagentHost for DelegationHost {
             fixture: self.fixture.clone(),
             compaction: self.compaction.clone(),
             approval_context: self.approval_context,
+            process_registry: child_process_view,
         }));
+        child_host.set_process_parent(&request.subagent_id, &parent_session_key);
         let child_tools = child_tools.with_delegation_host(child_host);
         let mut model = model;
         if let Ok(definitions) = child_tools.definitions() {
@@ -380,5 +455,113 @@ mod tests {
         assert!(!orchestrator.contains(&Toolset::MEMORY));
         assert!(!orchestrator.contains(&Toolset::CLARIFY));
         assert!(!orchestrator.contains(&Toolset::CRONJOB));
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn child_process_report_covers_orphans_handoffs_and_unread_completions() {
+        use crate::terminal::background::Registry as ProcessRegistry;
+        use hermes_exec::{ExecBackend, LocalBackend, SpawnOptions};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ProcessRegistry::default();
+        registry.set_async_notifications(true);
+        let parent = registry.scoped_with_session("parent-1", "chat-1");
+        let host = DelegationHost::new(DelegationHostOptions {
+            profile: dir.path().to_path_buf(),
+            workspace_root: Some(dir.path().to_path_buf()),
+            workspace_state: dir.path().to_path_buf(),
+            toolsets: Vec::new(),
+            mcp_tools: Vec::new(),
+            depth: 0,
+            parent_session_id: Some("parent-1".to_owned()),
+            parent_model: "mock".to_owned(),
+            parent_provider: None,
+            parent_base_url: String::new(),
+            parent_mode: ApiMode::ChatCompletions,
+            parent_api_key: None,
+            fixture: None,
+            compaction: None,
+            approval_context: ApprovalContext::SingleQuery,
+            process_registry: Some(parent.clone()),
+        });
+        host.set_process_parent("parent-1", "chat-1");
+        let backend: Arc<dyn ExecBackend> = Arc::new(LocalBackend);
+
+        let child = parent.child_view_for("sa-child-1", "parent-1", "chat-1");
+        let running = child
+            .spawn_with_options(
+                &backend,
+                "sleep 30",
+                dir.path(),
+                false,
+                SpawnOptions {
+                    notify_on_complete: true,
+                    session_key: "chat-1".to_owned(),
+                    ..SpawnOptions::default()
+                },
+            )
+            .unwrap();
+        let orphaned = host.child_process_report("sa-child-1");
+        assert_eq!(
+            orphaned["orphaned_processes"][0]["session_id"],
+            running.id()
+        );
+        let handed = child.handoff(running.id(), "CI watcher for PR 1");
+        assert_eq!(handed["status"], "handed_off", "{handed}");
+        let report = host.child_process_report("sa-child-1");
+        assert_eq!(
+            report["handed_off_processes"][0]["session_id"],
+            running.id()
+        );
+        assert!(report.get("orphaned_processes").is_none(), "{report}");
+        let killed = parent.kill(running.id()).await;
+        assert_eq!(killed["status"], "killed", "{killed}");
+        host.release_child_processes("sa-child-1");
+
+        let unread_view = parent.child_view_for("sa-unread", "parent-1", "chat-1");
+        let unread = unread_view
+            .spawn_with_options(
+                &backend,
+                "echo UNREAD_RESULT",
+                dir.path(),
+                false,
+                SpawnOptions {
+                    notify_on_complete: true,
+                    session_key: "chat-1".to_owned(),
+                    ..SpawnOptions::default()
+                },
+            )
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let listing = unread_view.list();
+            let exited = listing["processes"].as_array().is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry["session_id"] == unread.id() && entry["status"] == "exited")
+            });
+            if exited {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "process did not exit"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let unread_report = host.child_process_report("sa-unread");
+        assert_eq!(
+            unread_report["unread_completions"][0]["session_id"],
+            unread.id()
+        );
+        assert!(
+            unread_report["unread_completions"][0]["output_tail"]
+                .as_str()
+                .unwrap()
+                .contains("UNREAD_RESULT"),
+            "{unread_report}"
+        );
+        host.release_child_processes("sa-unread");
     }
 }

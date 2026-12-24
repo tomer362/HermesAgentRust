@@ -7,9 +7,13 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use hermes_config::document as doc;
+use hermes_config::profile_config::{
+    AGENTS_FILE, SOUL_FILE, read_identity_text, write_identity_text,
+};
 use hermes_config::profile_create::CreateOptions;
 use hermes_config::profile_meta::{format_label, read_meta};
 use hermes_config::profile_remove::{GatewayStop, gateway_running, stop_gateway};
+use hermes_config::profile_transfer;
 use serde_json::Value;
 
 use crate::profile_alias;
@@ -524,5 +528,105 @@ pub fn alias(profiles: &Profiles, name: &str, alias_name: Option<&str>, remove: 
             println!("No alias '{alias}' found to remove.");
         }
         Err(message) => die(&format!("Error: {message}"), 1, false),
+    }
+}
+
+pub fn export(profiles: &Profiles, name: &str, output: Option<PathBuf>) {
+    let scrub = |text: &str| hermes_tools::redact::redact_sensitive_text(text, true);
+    match profile_transfer::export_profile(profiles, name, output.as_deref(), &scrub) {
+        Ok(path) => println!("\u{2713} Exported '{name}' to {}", path.display()),
+        Err(error) => die(&format!("Error: {error:#}"), 1, false),
+    }
+}
+
+pub fn import(profiles: &Profiles, archive: &Path, name: Option<&str>) {
+    match profile_transfer::import_profile(profiles, archive, name) {
+        Ok(profile_dir) => {
+            let imported = profile_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("")
+                .to_owned();
+            println!(
+                "\u{2713} Imported profile '{imported}' at {}",
+                profile_dir.display()
+            );
+            if profile_alias::check_alias_collision(&imported).is_none()
+                && let Ok(Some(wrapper)) = profile_alias::create_wrapper_script(&imported, None)
+            {
+                println!("  Wrapper created: {}", wrapper.display());
+            }
+            println!();
+        }
+        Err(error) => die(&format!("Error: {error:#}"), 1, false),
+    }
+}
+
+pub struct SoulArgs {
+    pub name: String,
+    pub text: Option<String>,
+    pub file: Option<PathBuf>,
+    pub agents: bool,
+}
+
+pub fn soul(profiles: &Profiles, args: SoulArgs) {
+    if args.text.is_some() && args.file.is_some() {
+        die(
+            "profile soul: --text is mutually exclusive with --file",
+            2,
+            true,
+        );
+    }
+    let dir = match profiles.meta_dir(&args.name) {
+        Ok(dir) if dir.is_dir() => dir,
+        _ => die(
+            &format!("Error: Profile '{}' does not exist.", args.name),
+            1,
+            false,
+        ),
+    };
+    let file = if args.agents { AGENTS_FILE } else { SOUL_FILE };
+    if let Some(text) = args.text.as_deref() {
+        match write_identity_text(&dir, file, text) {
+            Ok(()) => println!("{file} updated for '{}'.", args.name),
+            Err(error) => die(&format!("Error: {error:#}"), 1, false),
+        }
+        return;
+    }
+    if let Some(path) = args.file.as_deref() {
+        match std::fs::read_to_string(path) {
+            Ok(text) => match write_identity_text(&dir, file, &text) {
+                Ok(()) => println!("{file} updated for '{}'.", args.name),
+                Err(error) => die(&format!("Error: {error:#}"), 1, false),
+            },
+            Err(error) => die(
+                &format!("Error: read {}: {error}", path.display()),
+                1,
+                false,
+            ),
+        }
+        return;
+    }
+    match read_identity_text(&dir, file) {
+        Ok(Some(content)) => print!("{content}"),
+        Ok(None) => println!("(no {file} set for '{}')", args.name),
+        Err(error) => die(&format!("Error: {error:#}"), 1, false),
+    }
+}
+
+pub fn repair(profiles: &Profiles, name: Option<&str>) {
+    let report = guard(profiles.repair(name));
+    if report.repaired.is_empty() && report.removed_staging.is_empty() {
+        println!("\u{2713} No profile repairs needed.");
+        return;
+    }
+    for (profile, repairs) in &report.repaired {
+        println!("\u{2713} Repaired '{profile}': {}", repairs.join(", "));
+    }
+    for path in &report.removed_staging {
+        println!(
+            "\u{2713} Removed stale staging directory {}",
+            path.display()
+        );
     }
 }
