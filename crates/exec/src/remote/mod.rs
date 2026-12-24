@@ -25,6 +25,9 @@ pub struct RemoteRequest {
     pub timeout: u64,
     pub login: bool,
     pub env: Vec<(String, String)>,
+    /// Optional stdin payload (remote file ships carry base64 content here so secrets never
+    /// enter command arguments).
+    pub stdin_data: Option<String>,
 }
 
 /// Result of one remote command.
@@ -144,6 +147,7 @@ impl SandboxBackend {
             timeout: spec.timeout,
             login: spec.login,
             env: spec.env.clone(),
+            stdin_data: None,
         }
     }
 }

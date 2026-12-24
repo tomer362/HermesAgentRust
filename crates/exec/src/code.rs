@@ -1,27 +1,31 @@
 //! Python code execution for the `execute_code` tool: the session kernel, its RPC transport
-//! and the execution-backend seam.
+//! and the execution-backend seams.
 //!
-//! Ports the bounded local session-kernel subset of upstream `tools/code_kernel.py`,
-//! `tools/code_execution_env.py`, `tools/code_execution_rpc.py` and
+//! Ports the bounded session-kernel subset of upstream `tools/code_kernel.py`,
+//! `tools/code_execution_env.py`, `tools/code_execution_rpc.py`,
+//! `tools/code_execution_lifecycle.py`, `tools/code_kernel_remote.py` and
 //! `tools/code_execution_tool.py`:
 //!
-//! * one persistent Python child per `(owner, mode, interpreter, cwd, sandbox tools)` keeps
-//!   interpreter state across cells (`reset` discards it; a timeout/kernel exit drops it);
+//! * one persistent local Python child per `(owner, mode, interpreter, cwd, sandbox tools)` keeps
+//!   interpreter state across cells (`reset` discards it; a timeout/interrupt/kernel exit drops it);
 //! * the kernel protocol is newline JSON requests on stdin and sentinel-framed JSON replies on
-//!   stdout, with fd-level child output captured as raw bytes;
-//! * tool calls from `hermes_tools` go over a loopback-TCP JSON-line RPC bridge with a
-//!   constant-time token check, an allowed-tool intersection, a per-cell call budget, blocking
-//!   of terminal background parameters, and per-cell tool-error reporting;
-//! * the child environment is scrubbed of credential-shaped names and non-allowlisted
-//!   `HERMES_*` variables;
-//! * [`CodeExecutionBackend`] is the seam for a future remote sandbox backend; the local
-//!   implementation is [`LocalPythonBackend`].
+//!   stdout, with fd-level child output captured as raw bytes, stale-imported-module warnings and
+//!   a runner-side >1 MB stdout spill republished owner-only by the host;
+//! * tool calls from `hermes_tools` go over a loopback-TCP JSON-line RPC bridge (local) or the
+//!   remote file-RPC poller; both share constant-time token checks, an allowed-tool intersection,
+//!   a per-cell call budget, blocking of terminal background parameters and per-cell tool-error
+//!   reporting;
+//! * [`RemoteCodeBackend`] drives a remote session kernel over the injectable
+//!   [`crate::remote::SandboxRunner`] seam and fails open to per-call script shipping;
+//! * the child environment is scrubbed with credential policy, explicit passthrough opt-ins,
+//!   operational `HERMES_*`, Windows essentials and delegated-child Kanban fences;
+//! * [`lifecycle`] holds the gateway-lifecycle AST guard and [`process`] holds process-tree
+//!   teardown (POSIX group / Windows `taskkill /T`) and the fail-open parent watchdog helpers.
 //!
-//! Bounded gaps (also recorded in the parity ledger): remote backends / file-RPC transport,
-//! stale-imported-module warnings, interrupted-cell signalling, runner-side >1 MB stdout spill,
-//! the gateway-lifecycle AST guard, Windows parent-process watchdog / process-tree teardown,
-//! and full env-passthrough
-//! scope resolution are not ported here.
+//! Bounded gaps (also recorded in the parity ledger): real Docker/SSH SDK adapters for the
+//! remote kernel (inject a [`crate::remote::SandboxRunner`]), skill/secret-scope passthrough
+//! hydration, per-call remote stdout spill, and gateway-supervision environments beyond the
+//! port's pid-file gateway.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -40,6 +44,34 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+pub mod env;
+pub mod lifecycle;
+pub mod process;
+pub mod remote;
+pub mod runner;
+
+pub use env::{
+    ChildEnvPolicy, HERMES_CHILD_ALLOWED, SAFE_ENV_PREFIXES, SECRET_SUBSTRINGS,
+    WINDOWS_ESSENTIAL_ENV_VARS, filter_env_passthrough, is_provider_credential, is_secret_env_name,
+    scrub_child_env, scrub_child_env_with_policy,
+};
+pub use lifecycle::{
+    HOST_INTERPRETER_KILL_REJECTION, contains_gateway_lifecycle_command,
+    contains_gateway_lifecycle_command_for, contains_host_interpreter_kill, is_inert_python,
+    lifecycle_guard_rejection, lifecycle_guard_rejection_for,
+};
+pub use process::{
+    PARENT_WATCHDOG_ENV, ProcessTree, SystemProcessTree, TreeSignal, parent_watchdog_env,
+    shared_system_tree, windows_taskkill_args,
+};
+pub use remote::{RemoteCodeBackend, poll_file_rpc_once, private_dirs_command};
+pub use runner::{
+    RUNNER_CELL_SOURCE, RpcTransport, generate_hermes_tools_module,
+    generate_hermes_tools_module_with_transport, kernel_runner_source, remote_kernel_runner_source,
+};
+
+use env::resolve_python;
+
 /// Tools allowed inside the sandbox; intersected with the session's enabled tools.
 pub const SANDBOX_ALLOWED_TOOLS: &[&str] = &[
     "web_search",
@@ -56,10 +88,14 @@ pub const MAX_STDOUT_BYTES: usize = 50_000;
 /// Host stderr capture cap from upstream `MAX_STDERR_BYTES`.
 pub const MAX_STDERR_BYTES: usize = 10_000;
 /// Runner-side Python-level capture cap from upstream `_RUNNER_CAPTURE_BYTES`.
-const RUNNER_CAPTURE_LIMIT: usize = 1_000_000;
+pub(crate) const RUNNER_CAPTURE_LIMIT: usize = 1_000_000;
+/// Runner-side cap on the full-stdout spill, in characters (upstream `_RUNNER_SPILL_CHARS`).
+pub(crate) const RUNNER_SPILL_CHARS: usize = 5_000_000;
+/// Read bound for a cell spill file, in bytes (4 bytes per UTF-8 scalar + marker).
+pub(crate) const CELL_SPILL_READ_CAP: usize = 4 * RUNNER_SPILL_CHARS + 4096;
 
 /// Terminal parameters that must not be used from ephemeral sandbox scripts.
-const TERMINAL_BLOCKED_PARAMS: &[&str] = &[
+pub(crate) const TERMINAL_BLOCKED_PARAMS: &[&str] = &[
     "background",
     "pty",
     "notify",
@@ -82,6 +118,9 @@ pub struct KernelMetadata {
     pub execution_count: u64,
     pub state_reset: bool,
     pub ended: bool,
+    pub remote: bool,
+    pub state_lost: bool,
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +128,7 @@ pub enum CellStatus {
     Success,
     Error,
     Timeout,
+    Interrupted,
     KernelDied,
 }
 
@@ -102,7 +142,13 @@ pub struct CellOutcome {
     pub exit_code: i64,
     pub tool_calls_made: usize,
     pub tool_errors: Vec<ToolError>,
-    pub kernel: KernelMetadata,
+    pub kernel: Option<KernelMetadata>,
+    /// Dotted module names imported earlier and edited on disk since (validated by the host).
+    pub stale_modules: Vec<String>,
+    /// Raw full stdout from the runner-side >1 MB spill (host sanitizes and republishes it).
+    pub stdout_spill_text: Option<String>,
+    /// Optional user-safe interruption reason (`[execution interrupted — reason]`).
+    pub interrupt_reason: Option<String>,
 }
 
 /// A host-side tool dispatcher exposed to sandbox scripts through `hermes_tools._call`.
@@ -123,6 +169,10 @@ pub struct CodeRequest<'a> {
     pub kernel_idle_timeout: u64,
     pub reset: bool,
     pub bridge: &'a dyn ToolBridge,
+    pub cancel: Option<CancellationToken>,
+    pub interrupt_reason: Option<&'a str>,
+    /// Resolved `terminal.env_passthrough` values for the active profile.
+    pub env_passthrough: BTreeMap<String, String>,
 }
 
 /// The sandbox/backend seam. `LocalPythonBackend` runs the session kernel on this host; a
@@ -136,437 +186,6 @@ pub trait CodeExecutionBackend: Send + Sync {
     fn reset_owner(&self, owner: &str);
 
     fn shutdown(&self);
-}
-
-// ---------------------------------------------------------------------------
-// hermes_tools.py generator
-// ---------------------------------------------------------------------------
-
-struct ToolStub {
-    name: &'static str,
-    signature: &'static str,
-    docstring: &'static str,
-    args_expr: &'static str,
-}
-
-const TOOL_STUBS: &[ToolStub] = &[
-    ToolStub {
-        name: "web_search",
-        signature: "query: str, limit: int = 5",
-        docstring: r#""""Search the web. Returns dict with data.web list of {url, title, description}.""""#,
-        args_expr: r#"{"query": query, "limit": limit}"#,
-    },
-    ToolStub {
-        name: "web_extract",
-        signature: "urls: list, char_limit: int = None",
-        docstring: r#""""Extract content from URLs (no LLM summarization). Returns dict with results list of {url, title, content, error}. Pages over char_limit (default 15000) are head+tail truncated with the full text stored on disk; the content footer gives the path. content is markdown.""""#,
-        args_expr: r#"{"urls": urls, "char_limit": char_limit}"#,
-    },
-    ToolStub {
-        name: "read_file",
-        signature: "path: str, offset: int = 1, limit: int = 2000",
-        docstring: r#""""Read a file (1-indexed lines). Returns dict with "content" and "total_lines".""""#,
-        args_expr: r#"{"path": path, "offset": offset, "limit": limit}"#,
-    },
-    ToolStub {
-        name: "write_file",
-        signature: "path: str, content: str, cross_profile: bool = False",
-        docstring: r#""""Write content to a file (always overwrites). Returns dict with status.""""#,
-        args_expr: r#"{"path": path, "content": content, "cross_profile": cross_profile}"#,
-    },
-    ToolStub {
-        name: "search_files",
-        signature: r#"pattern: str, target: str = "content", path: str = ".", file_glob: str = None, limit: int = 50, offset: int = 0, output_mode: str = "content", context: int = 0, order: str = "discovery""#,
-        docstring: r#""""Search file contents (target="content") or find files by name (target="files"). Returns dict with "matches".""""#,
-        args_expr: r#"{"pattern": pattern, "target": target, "path": path, "file_glob": file_glob, "limit": limit, "offset": offset, "output_mode": output_mode, "context": context, "order": order}"#,
-    },
-    ToolStub {
-        name: "patch",
-        signature: "path: str = None, old_string: str = None, new_string: str = None, replace_all: bool = False, mode: str = None, patch: str = None, cross_profile: bool = False",
-        docstring: r#""""Targeted find-and-replace (path + old_string + new_string) or a V4A multi-file patch (patch alone). Returns dict with status.""""#,
-        args_expr: r#"{"path": path, "old_string": old_string, "new_string": new_string, "replace_all": replace_all, "mode": mode, "patch": patch, "cross_profile": cross_profile}"#,
-    },
-    ToolStub {
-        name: "terminal",
-        signature: "command: str, timeout: int = None, workdir: str = None",
-        docstring: r#""""Run a shell command (foreground only). Returns dict with "output" and "exit_code".""""#,
-        args_expr: r#"{"command": command, "timeout": timeout, "workdir": workdir}"#,
-    },
-];
-
-const COMMON_HELPERS: &str = r#"
-# ---------------------------------------------------------------------------
-# Convenience helpers (avoid common scripting pitfalls)
-# ---------------------------------------------------------------------------
-
-def json_parse(text: str):
-    """Parse JSON tolerant of control characters and UTF-8 BOM (strict=False)."""
-    if isinstance(text, str) and text.startswith("\ufeff"):
-        text = text[1:]
-    return json.loads(text, strict=False)
-
-
-def shell_quote(s: str) -> str:
-    """Shell-escape a string for safe interpolation into commands."""
-    return shlex.quote(s)
-
-
-def retry(fn, max_attempts=3, delay=2):
-    """Retry a function up to max_attempts times with exponential backoff."""
-    last_err = None
-    for attempt in range(max_attempts):
-        try:
-            return fn()
-        except Exception as e:
-            last_err = e
-            if attempt < max_attempts - 1:
-                time.sleep(delay * (2 ** attempt))
-    raise last_err
-
-"#;
-
-const SOCKET_CLIENT: &str = r#"
-def _connect():
-    global _sock
-    if _sock is None:
-        endpoint = os.environ["HERMES_RPC_SOCKET"]
-        if endpoint.startswith("tcp://"):
-            host_port = endpoint[len("tcp://"):]
-            host, _, port = host_port.rpartition(":")
-            _sock = socket.create_connection((host or "127.0.0.1", int(port)), timeout=300)
-            _sock.settimeout(300)
-        else:
-            _sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            _sock.connect(endpoint)
-            _sock.settimeout(300)
-    return _sock
-
-
-def _call(tool_name, args):
-    request = json.dumps({
-        "tool": tool_name,
-        "args": args,
-        "token": os.environ.get("HERMES_RPC_TOKEN", ""),
-    }) + "\n"
-    attempts = 2 if os.environ.get("HERMES_RPC_PERSISTENT") == "1" else 1
-    with _call_lock:
-        for attempt in range(attempts):
-            try:
-                conn = _connect()
-                conn.sendall(request.encode())
-                buf = b""
-                while True:
-                    chunk = conn.recv(65536)
-                    if not chunk:
-                        raise RuntimeError("Agent process disconnected")
-                    buf += chunk
-                    if buf.endswith(b"\n"):
-                        break
-                break
-            except (OSError, RuntimeError):
-                global _sock
-                try:
-                    if _sock is not None:
-                        _sock.close()
-                except OSError:
-                    pass
-                _sock = None
-                if attempt + 1 >= attempts:
-                    raise
-    raw = buf.decode().strip()
-    result = json.loads(raw)
-    if isinstance(result, str):
-        try:
-            return json.loads(result)
-        except (json.JSONDecodeError, TypeError):
-            return result
-    return result
-"#;
-
-/// Source of the generated `hermes_tools.py` for the sandbox tool intersection, matching
-/// upstream `generate_hermes_tools_module`.
-pub fn generate_hermes_tools_module(enabled_tools: &BTreeSet<String>) -> String {
-    let mut source = String::new();
-    // The header is written literally (the docstring quotes above are Rust-escaped).
-    source.push_str("\"\"\"Auto-generated Hermes tools RPC stubs.\"\"\"\n");
-    source.push_str("import json, os, socket, shlex, threading, time\n\n");
-    source.push_str("_sock = None\n_call_lock = threading.Lock()\n");
-    source.push_str(COMMON_HELPERS);
-    source.push_str(SOCKET_CLIENT);
-    source.push('\n');
-    let mut lines: Vec<String> = Vec::new();
-    for stub in TOOL_STUBS {
-        if !enabled_tools.contains(stub.name) {
-            continue;
-        }
-        let doc = stub.docstring;
-        lines.push(format!(
-            "def {}({}):\n    {}\n    return _call({:?}, {})\n",
-            stub.name, stub.signature, doc, stub.name, stub.args_expr
-        ));
-    }
-    source.push_str(&lines.join(""));
-    source
-}
-
-// ---------------------------------------------------------------------------
-// Kernel runner source (Python)
-// ---------------------------------------------------------------------------
-
-fn kernel_runner_source() -> String {
-    format!(
-        r#""""Auto-generated Hermes session-kernel runner. One exec cell per request."""
-import contextlib
-import io
-import json
-import os
-import sys
-import traceback
-
-_SENTINEL = os.environ["HERMES_KERNEL_SENTINEL"]
-_CAPTURE_LIMIT = {RUNNER_CAPTURE_LIMIT}
-_real_stdout = sys.stdout
-GLOBALS = {{"__name__": "__main__", "__builtins__": __builtins__}}
-
-
-def _clip(text):
-    return (text, False) if len(text) <= _CAPTURE_LIMIT else (text[:_CAPTURE_LIMIT], True)
-
-
-def run_cell(request, execution_count):
-    out, err = io.StringIO(), io.StringIO()
-    status, trace = "ok", ""
-    try:
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            exec(compile(request["code"], "<cell>", "exec"), GLOBALS)
-    except SystemExit as exc:
-        status, trace = "exit", "SystemExit: " + repr(exc.code)
-    except BaseException:
-        status, trace = "error", traceback.format_exc()
-    stdout_text, stdout_clipped = _clip(out.getvalue())
-    stderr_text, stderr_clipped = _clip(err.getvalue())
-    return {{
-        "id": request.get("id", ""),
-        "status": status,
-        "stdout": stdout_text,
-        "stderr": stderr_text,
-        "stdout_clipped": stdout_clipped,
-        "stderr_clipped": stderr_clipped,
-        "traceback": trace,
-        "execution_count": execution_count,
-    }}
-
-
-def _reply(payload):
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    _real_stdout.buffer.write(("\n" + _SENTINEL + " " + str(len(body)) + "\n").encode("utf-8"))
-    _real_stdout.buffer.write(body)
-    _real_stdout.buffer.flush()
-
-
-def main():
-    execution_count = 0
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            request = json.loads(line)
-        except ValueError:
-            continue
-        execution_count += 1
-        payload = run_cell(request, execution_count)
-        _reply(payload)
-        if payload["status"] == "exit":
-            break
-
-
-if __name__ == "__main__":
-    main()
-"#
-    )
-}
-
-// ---------------------------------------------------------------------------
-// Environment scrubbing and interpreter selection
-// ---------------------------------------------------------------------------
-
-const SAFE_ENV_PREFIXES: &[&str] = &[
-    "PATH",
-    "HOME",
-    "USER",
-    "LANG",
-    "LC_",
-    "TERM",
-    "TMPDIR",
-    "TMP",
-    "TEMP",
-    "SHELL",
-    "LOGNAME",
-    "XDG_",
-    "PYTHONPATH",
-    "VIRTUAL_ENV",
-    "CONDA",
-];
-const SECRET_SUBSTRINGS: &[&str] = &[
-    "KEY",
-    "TOKEN",
-    "SECRET",
-    "PASSWORD",
-    "CREDENTIAL",
-    "PASSWD",
-    "AUTH",
-    "DSN",
-    "WEBHOOK",
-    "CREDS",
-    "BEARER",
-    "APIKEY",
-    "COOKIE",
-];
-const HERMES_CHILD_ALLOWED: &[&str] = &[
-    "HERMES_HOME",
-    "HERMES_PROFILE",
-    "HERMES_CONFIG",
-    "HERMES_ENV",
-    "HERMES_DELEGATED_CHILD_CONTEXT",
-];
-
-/// Windows-only names the CRT and Winsock need before a child can even call
-/// `socket.socket()` (`WinError 10106` when `SystemRoot`/`mswsock.dll` lookup is lost) or
-/// start `cmd.exe` / resolve its own profile paths. The secret-substring block still runs
-/// first so credential-shaped names can never ride the allowlist.
-const WINDOWS_ESSENTIAL_ENV_VARS: &[&str] = &[
-    "SYSTEMROOT",
-    "SYSTEMDRIVE",
-    "WINDIR",
-    "COMSPEC",
-    "PATHEXT",
-    "OS",
-    "PROCESSOR_ARCHITECTURE",
-    "NUMBER_OF_PROCESSORS",
-    "PUBLIC",
-    "ALLUSERSPROFILE",
-    "PROGRAMDATA",
-    "PROGRAMFILES",
-    "PROGRAMFILES(X86)",
-    "PROGRAMW6432",
-    "APPDATA",
-    "LOCALAPPDATA",
-    "USERPROFILE",
-    "USERDOMAIN",
-    "USERNAME",
-    "HOMEDRIVE",
-    "HOMEPATH",
-    "COMPUTERNAME",
-];
-
-/// Upstream `is_secret_env_name`: credential-shaped names blocked regardless of allowlists.
-pub fn is_secret_env_name(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    SECRET_SUBSTRINGS
-        .iter()
-        .any(|fragment| upper.contains(fragment))
-}
-
-/// Upstream `_scrub_child_env` subset: passthrough is not ported, so every non-safe name is
-/// dropped; safe prefixes, the exact operational `HERMES_*` names and (on Windows) the OS
-/// essential names pass after the secret substring block. `TZ` passes for the child timezone.
-pub fn scrub_child_env<I>(source: I) -> BTreeMap<String, String>
-where
-    I: IntoIterator<Item = (String, String)>,
-{
-    scrub_child_env_for(source, cfg!(windows))
-}
-
-/// Platform-parameterised scrub used by tests to pin Windows behaviour on every host.
-pub(crate) fn scrub_child_env_for<I>(source: I, is_windows: bool) -> BTreeMap<String, String>
-where
-    I: IntoIterator<Item = (String, String)>,
-{
-    let mut scrubbed = BTreeMap::new();
-    for (name, value) in source {
-        if is_secret_env_name(&name) {
-            continue;
-        }
-        // Windows environment names are case-insensitive and commonly mixed-case in the
-        // block (`SystemRoot`, `Path`, `ComSpec`); compare upper-cased and store the canonical
-        // uppercase spelling so our own later inserts cannot create duplicate names differing
-        // only by case. POSIX names stay case-sensitive as upstream does.
-        let upper = name.to_ascii_uppercase();
-        let safe_prefix = SAFE_ENV_PREFIXES
-            .iter()
-            .any(|prefix| name.starts_with(prefix) || (is_windows && upper.starts_with(prefix)));
-        let hermes_allowed = HERMES_CHILD_ALLOWED.contains(&name.as_str())
-            || (is_windows && HERMES_CHILD_ALLOWED.contains(&upper.as_str()));
-        let windows_essential = is_windows && WINDOWS_ESSENTIAL_ENV_VARS.contains(&upper.as_str());
-        let tz = name == "TZ" || (is_windows && upper == "TZ");
-        if safe_prefix || hermes_allowed || windows_essential || tz {
-            scrubbed.insert(if is_windows { upper } else { name }, value);
-        }
-    }
-    scrubbed
-}
-
-fn find_on_path(names: &[&str]) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        for name in names {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-            #[cfg(windows)]
-            {
-                let exe = dir.join(format!("{name}.exe"));
-                if exe.is_file() {
-                    return Some(exe);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn project_interpreter() -> Option<PathBuf> {
-    for variable in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
-        let Some(prefix) = std::env::var_os(variable) else {
-            continue;
-        };
-        let prefix = PathBuf::from(prefix);
-        let candidates = if cfg!(windows) {
-            vec![prefix.join("Scripts").join("python.exe")]
-        } else {
-            vec![
-                prefix.join("bin").join("python"),
-                prefix.join("bin").join("python3"),
-            ]
-        };
-        if let Some(found) = candidates.into_iter().find(|path| path.is_file()) {
-            return Some(found);
-        }
-    }
-    None
-}
-
-fn resolve_python(mode: ExecutionMode, override_path: Option<&Path>) -> Result<PathBuf, String> {
-    if let Some(path) = override_path {
-        if path.is_file() {
-            return Ok(path.to_path_buf());
-        }
-        return Err(format!(
-            "Python 3 is not available at the configured interpreter {}.",
-            path.display()
-        ));
-    }
-    let interpreter = if mode == ExecutionMode::Project {
-        project_interpreter()
-    } else {
-        None
-    }
-    .or_else(|| find_on_path(&["python3", "python"]));
-    interpreter.ok_or_else(|| {
-        "Python 3 is not available in the local terminal environment. Install Python to use execute_code.".to_owned()
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -710,9 +329,10 @@ struct Kernel {
     stderr: RawBuffer,
     listener: Option<TcpListener>,
     token: String,
-    _staging: TempDir,
+    staging: TempDir,
     execution_count: u64,
     pid: u32,
+    process_tree: Arc<dyn ProcessTree>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -726,15 +346,13 @@ impl Kernel {
 
     async fn terminate(mut self) {
         if self.pid != 0 {
-            // Close stdin first, then TERM the group and wait briefly before KILL.
+            // Close stdin first, then TERM the tree and wait briefly before KILL.
             self.stdin.take();
-            #[cfg(unix)]
-            crate::local::signal_group(self.pid, crate::Signal::Term);
+            self.process_tree.signal(self.pid, TreeSignal::Term);
             if let Some(child) = self.child.as_mut() {
                 let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             }
-            #[cfg(unix)]
-            crate::local::signal_group(self.pid, crate::Signal::Kill);
+            self.process_tree.signal(self.pid, TreeSignal::Kill);
             if let Some(child) = self.child.as_mut() {
                 let _ = child.start_kill();
                 let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
@@ -749,8 +367,7 @@ impl Kernel {
 impl Drop for Kernel {
     fn drop(&mut self) {
         if self.pid != 0 {
-            #[cfg(unix)]
-            crate::local::signal_group(self.pid, crate::Signal::Kill);
+            self.process_tree.signal(self.pid, TreeSignal::Kill);
         }
         self.stdin.take();
         if let Some(child) = self.child.as_mut() {
@@ -767,6 +384,8 @@ struct SpawnConfig<'a> {
     cwd: &'a Path,
     enabled_tools: &'a BTreeSet<String>,
     python: PathBuf,
+    env_passthrough: &'a BTreeMap<String, String>,
+    process_tree: Arc<dyn ProcessTree>,
 }
 
 async fn spawn_kernel(config: SpawnConfig<'_>) -> Result<Kernel, String> {
@@ -796,7 +415,18 @@ async fn spawn_kernel(config: SpawnConfig<'_>) -> Result<Kernel, String> {
     );
     let sentinel = format!("@@HERMES-KERNEL-{}@@", uuid::Uuid::new_v4().simple());
 
-    let mut child_env = scrub_child_env(std::env::vars());
+    let mut source: BTreeMap<String, String> = std::env::vars().collect();
+    for (name, value) in config.env_passthrough {
+        source.insert(name.clone(), value.clone());
+    }
+    let policy = ChildEnvPolicy {
+        passthrough: config.env_passthrough.keys().cloned().collect(),
+        toolchain: BTreeSet::new(),
+    };
+    let mut child_env = scrub_child_env_with_policy(source, &policy, cfg!(windows));
+    if let Some((key, value)) = parent_watchdog_env(cfg!(windows), std::process::id()) {
+        child_env.insert(key.to_owned(), value);
+    }
     child_env.insert(
         "HERMES_RPC_SOCKET".into(),
         format!("tcp://127.0.0.1:{port}"),
@@ -843,6 +473,8 @@ async fn spawn_kernel(config: SpawnConfig<'_>) -> Result<Kernel, String> {
         .kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let mut child = command.spawn().map_err(|error| {
         format!(
             "could not start the Python session kernel with {}: {error}",
@@ -882,9 +514,10 @@ async fn spawn_kernel(config: SpawnConfig<'_>) -> Result<Kernel, String> {
         stderr: stderr_buffer,
         listener: Some(listener),
         token,
-        _staging: staging,
+        staging,
         execution_count: 0,
         pid,
+        process_tree: config.process_tree,
         tasks: vec![stdout_task, stderr_task],
     })
 }
@@ -893,26 +526,27 @@ async fn spawn_kernel(config: SpawnConfig<'_>) -> Result<Kernel, String> {
 // RPC server per cell
 // ---------------------------------------------------------------------------
 
-struct RpcRequest {
-    line: String,
-    reply: oneshot::Sender<String>,
+pub(crate) struct RpcRequest {
+    pub(crate) line: String,
+    pub(crate) reply: oneshot::Sender<String>,
 }
 
-struct RpcState<'a> {
-    token: &'a str,
-    allowed: &'a BTreeSet<String>,
-    max_tool_calls: usize,
-    counter: &'a mut usize,
-    log: &'a mut Vec<LogEntry>,
-    bridge: &'a dyn ToolBridge,
+pub(crate) struct RpcState<'a> {
+    pub(crate) token: &'a str,
+    pub(crate) allowed: &'a BTreeSet<String>,
+    pub(crate) max_tool_calls: usize,
+    pub(crate) counter: &'a mut usize,
+    pub(crate) log: &'a mut Vec<LogEntry>,
+    pub(crate) bridge: &'a dyn ToolBridge,
 }
 
-struct LogEntry {
-    tool: String,
-    error: Option<String>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogEntry {
+    pub tool: String,
+    pub error: Option<String>,
 }
 
-fn tool_error(message: &str) -> String {
+pub(crate) fn tool_error(message: &str) -> String {
     json!({"error": message}).to_string()
 }
 
@@ -927,7 +561,7 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
-fn rpc_token_ok(request: &Value, token: &str) -> bool {
+pub(crate) fn rpc_token_ok(request: &Value, token: &str) -> bool {
     if token.is_empty() {
         return false;
     }
@@ -935,7 +569,7 @@ fn rpc_token_ok(request: &Value, token: &str) -> bool {
     constant_time_eq(supplied.as_bytes(), token.as_bytes())
 }
 
-fn result_error(result: &str) -> Option<String> {
+pub(crate) fn result_error(result: &str) -> Option<String> {
     if !result.starts_with('{') || !result.contains("\"error\"") {
         return None;
     }
@@ -947,7 +581,7 @@ fn result_error(result: &str) -> Option<String> {
     Some(error.chars().take(300).collect())
 }
 
-async fn handle_rpc_line(line: &str, state: &mut RpcState<'_>) -> String {
+pub(crate) async fn handle_rpc_line(line: &str, state: &mut RpcState<'_>) -> String {
     let request: Value = match serde_json::from_str(line) {
         Ok(value) => value,
         Err(error) => return tool_error(&format!("Invalid RPC request: {error}")),
@@ -995,6 +629,7 @@ enum CellLoopEnd {
     Payload(Value),
     Timeout,
     Closed,
+    Interrupted,
 }
 
 async fn drive_cell(
@@ -1002,10 +637,22 @@ async fn drive_cell(
     mut rpc_rx: mpsc::UnboundedReceiver<RpcRequest>,
     timeout: u64,
     rpc: &mut RpcState<'_>,
+    cancel: Option<CancellationToken>,
 ) -> CellLoopEnd {
     let bounded = async {
         loop {
+            if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                return CellLoopEnd::Interrupted;
+            }
+            let cancel_wait = async {
+                match cancel.as_ref() {
+                    Some(token) => token.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
             tokio::select! {
+                biased;
+                _ = cancel_wait => return CellLoopEnd::Interrupted,
                 payload = responses.recv() => match payload {
                     Some(payload) => return CellLoopEnd::Payload(payload),
                     None => return CellLoopEnd::Closed,
@@ -1037,24 +684,130 @@ fn make_kernel_metadata(
         execution_count,
         state_reset,
         ended,
+        remote: false,
+        state_lost: false,
+        note: None,
     }
 }
 
-#[cfg(unix)]
-fn kill_group(pid: u32) {
-    crate::local::signal_group(pid, crate::Signal::Kill);
+fn interrupted_outcome(
+    kernel: Option<KernelMetadata>,
+    stdout: String,
+    stderr: String,
+    tool_calls_made: usize,
+    tool_errors: Vec<ToolError>,
+    interrupt_reason: Option<String>,
+) -> CellOutcome {
+    CellOutcome {
+        status: CellStatus::Interrupted,
+        stdout,
+        stderr,
+        traceback: String::new(),
+        error: Some(
+            "Interrupted; the session kernel was killed and its state was lost.".to_owned(),
+        ),
+        exit_code: -1,
+        tool_calls_made,
+        tool_errors,
+        kernel,
+        stale_modules: Vec::new(),
+        stdout_spill_text: None,
+        interrupt_reason,
+    }
+}
+
+/// Keep only dotted Python-identifier module names from the runner payload (bounded).
+pub fn stale_module_names(payload: &Value) -> Vec<String> {
+    let Some(items) = payload.get("stale_modules").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && part
+                .chars()
+                .next()
+                .is_some_and(|ch| ch == '_' || ch.is_alphabetic())
+            && part.chars().all(|ch| ch == '_' || ch.is_alphanumeric())
+    };
+    let mut names: Vec<String> = Vec::new();
+    for item in items {
+        let Some(name) = item.as_str() else {
+            continue;
+        };
+        if name.is_empty()
+            || name.len() > 200
+            || !name.split('.').all(valid_part)
+            || names.iter().any(|existing| existing == name)
+        {
+            continue;
+        }
+        names.push(name.to_owned());
+        if names.len() >= 64 {
+            break;
+        }
+    }
+    names
+}
+
+fn read_cell_spill(kernel: &Kernel, payload: &Value) -> Option<String> {
+    let raw = payload.get("stdout_spill_path").and_then(Value::as_str)?;
+    if raw.is_empty() {
+        return None;
+    }
+    let raw_path = Path::new(raw);
+    let staging = kernel.staging.path();
+    let parent = raw_path.parent()?;
+    let file_name = raw_path.file_name()?;
+    let real_staging = std::fs::canonicalize(staging).ok()?;
+    let real_parent = std::fs::canonicalize(parent).ok()?;
+    if real_parent != real_staging {
+        return None;
+    }
+    let candidate = staging.join(file_name);
+    let metadata = std::fs::symlink_metadata(&candidate).ok()?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.len() > CELL_SPILL_READ_CAP as u64
+    {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(&candidate).ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() || opened.len() > CELL_SPILL_READ_CAP as u64 {
+        return None;
+    }
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    file.take(CELL_SPILL_READ_CAP as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let _ = std::fs::remove_file(&candidate);
+    if bytes.len() > CELL_SPILL_READ_CAP {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    Some(text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned())
 }
 
 struct CellAbort {
     pid: u32,
     completed: bool,
+    process_tree: Arc<dyn ProcessTree>,
 }
 
 impl CellAbort {
-    fn new(pid: u32) -> Self {
+    fn new(pid: u32, process_tree: Arc<dyn ProcessTree>) -> Self {
         Self {
             pid,
             completed: false,
+            process_tree,
         }
     }
 
@@ -1066,8 +819,7 @@ impl CellAbort {
 impl Drop for CellAbort {
     fn drop(&mut self) {
         if !self.completed && self.pid != 0 {
-            #[cfg(unix)]
-            kill_group(self.pid);
+            self.process_tree.signal(self.pid, TreeSignal::Kill);
         }
     }
 }
@@ -1127,6 +879,7 @@ pub struct LocalPythonBackend {
     cwd: PathBuf,
     python_override: Option<PathBuf>,
     entries: Mutex<HashMap<KernelKey, RegistryEntry>>,
+    process_tree: Arc<dyn ProcessTree>,
 }
 
 impl LocalPythonBackend {
@@ -1135,12 +888,19 @@ impl LocalPythonBackend {
             cwd: cwd.into(),
             python_override: None,
             entries: Mutex::new(HashMap::new()),
+            process_tree: shared_system_tree(),
         }
     }
 
     /// Pin the interpreter (tests use a fake or explicit python path).
     pub fn with_python(mut self, python: impl Into<PathBuf>) -> Self {
         self.python_override = Some(python.into());
+        self
+    }
+
+    /// Inject a process-tree signalling implementation (tests record teardown ordering).
+    pub fn with_process_tree(mut self, process_tree: Arc<dyn ProcessTree>) -> Self {
+        self.process_tree = process_tree;
         self
     }
 
@@ -1202,6 +962,26 @@ impl LocalPythonBackend {
         slot: &mut Option<Kernel>,
         exposed_state_reset: &mut bool,
     ) -> Result<CellOutcome, String> {
+        if request
+            .cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            let had = slot.is_some();
+            let execution_count = slot.as_ref().map_or(0, |kernel| kernel.execution_count + 1);
+            if let Some(kernel) = slot.take() {
+                kernel.terminate().await;
+            }
+            *exposed_state_reset = had;
+            return Ok(interrupted_outcome(
+                Some(make_kernel_metadata(false, had, execution_count, false)),
+                String::new(),
+                String::new(),
+                0,
+                Vec::new(),
+                request.interrupt_reason.map(str::to_owned),
+            ));
+        }
         let mut state_reset = false;
         if let Some(existing) = slot.as_mut() {
             let dead = !existing.alive() || existing.listener.is_none();
@@ -1221,6 +1001,8 @@ impl LocalPythonBackend {
                 cwd: &self.cwd,
                 enabled_tools: request.sandbox_tools,
                 python,
+                env_passthrough: &request.env_passthrough,
+                process_tree: Arc::clone(&self.process_tree),
             };
             *slot = Some(spawn_kernel(context).await?);
         }
@@ -1253,9 +1035,9 @@ impl LocalPythonBackend {
                 format!("could not flush the cell to the Python session kernel: {error}")
             })?;
 
-        let cancel = CancellationToken::new();
+        let rpc_cancel = CancellationToken::new();
         let (rpc_tx, rpc_rx) = mpsc::unbounded_channel::<RpcRequest>();
-        let accept_cancel = cancel.clone();
+        let accept_cancel = rpc_cancel.clone();
         let accept_task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -1322,9 +1104,16 @@ impl LocalPythonBackend {
             log: &mut log,
             bridge: request.bridge,
         };
-        let mut abort = CellAbort::new(kernel.pid);
-        let server = RpcServerGuard::new(cancel, accept_task);
-        let loop_end = drive_cell(&mut kernel.responses, rpc_rx, request.timeout, &mut rpc).await;
+        let mut abort = CellAbort::new(kernel.pid, Arc::clone(&kernel.process_tree));
+        let server = RpcServerGuard::new(rpc_cancel, accept_task);
+        let loop_end = drive_cell(
+            &mut kernel.responses,
+            rpc_rx,
+            request.timeout,
+            &mut rpc,
+            request.cancel.clone(),
+        )
+        .await;
         abort.complete();
         let recovered_listener = server.finish().await;
         kernel.listener = recovered_listener;
@@ -1343,7 +1132,7 @@ impl LocalPythonBackend {
             .collect();
 
         let mut discard_kernel = false;
-        let mut ended = false;
+        let interrupt_reason = request.interrupt_reason.map(str::to_owned);
         let outcome = match loop_end {
             CellLoopEnd::Timeout => {
                 discard_kernel = true;
@@ -1358,8 +1147,34 @@ impl LocalPythonBackend {
                     exit_code: -1,
                     tool_calls_made: counter,
                     tool_errors,
-                    kernel: make_kernel_metadata(reused, state_reset, execution_count, false),
+                    kernel: Some(make_kernel_metadata(
+                        reused,
+                        state_reset,
+                        execution_count,
+                        false,
+                    )),
+                    stale_modules: Vec::new(),
+                    stdout_spill_text: None,
+                    interrupt_reason: None,
                 }
+            }
+            CellLoopEnd::Interrupted => {
+                discard_kernel = true;
+                kernel.execution_count += 1;
+                let execution_count = kernel.execution_count;
+                interrupted_outcome(
+                    Some(make_kernel_metadata(
+                        reused,
+                        state_reset,
+                        execution_count,
+                        false,
+                    )),
+                    raw_text,
+                    stderr_raw,
+                    counter,
+                    tool_errors,
+                    interrupt_reason,
+                )
             }
             CellLoopEnd::Closed => {
                 discard_kernel = true;
@@ -1380,100 +1195,89 @@ impl LocalPythonBackend {
                     exit_code: -1,
                     tool_calls_made: counter,
                     tool_errors,
-                    kernel: make_kernel_metadata(reused, state_reset, execution_count, false),
+                    kernel: Some(make_kernel_metadata(
+                        reused,
+                        state_reset,
+                        execution_count,
+                        false,
+                    )),
+                    stale_modules: Vec::new(),
+                    stdout_spill_text: None,
+                    interrupt_reason: None,
                 }
             }
-            CellLoopEnd::Payload(payload) => match payload
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-            {
-                "kernel-eof" | "protocol-error" => {
-                    discard_kernel = true;
-                    kernel.execution_count += 1;
-                    let execution_count = kernel.execution_count;
-                    let detail = stderr_raw.trim();
-                    let error = if payload.get("status").and_then(Value::as_str)
-                        == Some("protocol-error")
-                    {
-                        "The session kernel died while running the cell: protocol error.".to_owned()
-                    } else if detail.is_empty() {
-                        "The session kernel died while running the cell.".to_owned()
-                    } else {
-                        format!("The session kernel died while running the cell: {detail}")
-                    };
-                    CellOutcome {
-                        status: CellStatus::KernelDied,
-                        stdout: raw_text,
-                        stderr: stderr_raw,
-                        traceback: String::new(),
-                        error: Some(error),
-                        exit_code: -1,
-                        tool_calls_made: counter,
-                        tool_errors,
-                        kernel: make_kernel_metadata(reused, state_reset, execution_count, false),
+            CellLoopEnd::Payload(payload) => {
+                match payload.get("status").and_then(Value::as_str).unwrap_or("") {
+                    "kernel-eof" | "protocol-error" => {
+                        discard_kernel = true;
+                        kernel.execution_count += 1;
+                        let execution_count = kernel.execution_count;
+                        let detail = stderr_raw.trim();
+                        let error = if payload.get("status").and_then(Value::as_str)
+                            == Some("protocol-error")
+                        {
+                            "The session kernel died while running the cell: protocol error."
+                                .to_owned()
+                        } else if detail.is_empty() {
+                            "The session kernel died while running the cell.".to_owned()
+                        } else {
+                            format!("The session kernel died while running the cell: {detail}")
+                        };
+                        CellOutcome {
+                            status: CellStatus::KernelDied,
+                            stdout: raw_text,
+                            stderr: stderr_raw,
+                            traceback: String::new(),
+                            error: Some(error),
+                            exit_code: -1,
+                            tool_calls_made: counter,
+                            tool_errors,
+                            kernel: Some(make_kernel_metadata(
+                                reused,
+                                state_reset,
+                                execution_count,
+                                false,
+                            )),
+                            stale_modules: Vec::new(),
+                            stdout_spill_text: None,
+                            interrupt_reason: None,
+                        }
                     }
-                }
-                cell_status => {
-                    let execution_count = payload
-                        .get("execution_count")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(kernel.execution_count + 1);
-                    kernel.execution_count = execution_count;
-                    let payload_stdout = payload
-                        .get("stdout")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    let stdout = format!("{payload_stdout}{raw_text}");
-                    let payload_stderr = payload
-                        .get("stderr")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    let stderr = format!("{payload_stderr}{stderr_raw}");
-                    let traceback = payload
-                        .get("traceback")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    match cell_status {
-                        "ok" => CellOutcome {
-                            status: CellStatus::Success,
-                            stdout,
-                            stderr,
-                            traceback,
-                            error: None,
-                            exit_code: 0,
-                            tool_calls_made: counter,
-                            tool_errors,
-                            kernel: make_kernel_metadata(
-                                reused,
-                                state_reset,
-                                execution_count,
-                                false,
-                            ),
-                        },
-                        "error" => CellOutcome {
-                            status: CellStatus::Error,
-                            stdout,
-                            stderr,
-                            traceback,
-                            error: None,
-                            exit_code: 1,
-                            tool_calls_made: counter,
-                            tool_errors,
-                            kernel: make_kernel_metadata(
-                                reused,
-                                state_reset,
-                                execution_count,
-                                false,
-                            ),
-                        },
-                        "exit" => {
-                            discard_kernel = true;
-                            ended = true;
-                            CellOutcome {
+                    cell_status => {
+                        let stale_modules = stale_module_names(&payload);
+                        let stdout_spill_text = if payload
+                            .get("stdout_clipped")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                        {
+                            read_cell_spill(kernel, &payload)
+                        } else {
+                            None
+                        };
+                        let execution_count = payload
+                            .get("execution_count")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(kernel.execution_count + 1);
+                        kernel.execution_count = execution_count;
+                        let payload_stdout = payload
+                            .get("stdout")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let stdout = format!("{payload_stdout}{raw_text}");
+                        let payload_stderr = payload
+                            .get("stderr")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let stderr = format!("{payload_stderr}{stderr_raw}");
+                        let traceback = payload
+                            .get("traceback")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        match cell_status {
+                            "ok" => CellOutcome {
                                 status: CellStatus::Success,
                                 stdout,
                                 stderr,
@@ -1482,40 +1286,87 @@ impl LocalPythonBackend {
                                 exit_code: 0,
                                 tool_calls_made: counter,
                                 tool_errors,
-                                kernel: make_kernel_metadata(
-                                    reused,
-                                    state_reset,
-                                    execution_count,
-                                    true,
-                                ),
-                            }
-                        }
-                        _ => {
-                            discard_kernel = true;
-                            CellOutcome {
-                                status: CellStatus::KernelDied,
-                                stdout,
-                                stderr,
-                                traceback,
-                                error: Some(
-                                    "The session kernel died while running the cell.".to_owned(),
-                                ),
-                                exit_code: -1,
-                                tool_calls_made: counter,
-                                tool_errors,
-                                kernel: make_kernel_metadata(
+                                kernel: Some(make_kernel_metadata(
                                     reused,
                                     state_reset,
                                     execution_count,
                                     false,
-                                ),
+                                )),
+                                stale_modules,
+                                stdout_spill_text,
+                                interrupt_reason: None,
+                            },
+                            "error" => CellOutcome {
+                                status: CellStatus::Error,
+                                stdout,
+                                stderr,
+                                traceback,
+                                error: None,
+                                exit_code: 1,
+                                tool_calls_made: counter,
+                                tool_errors,
+                                kernel: Some(make_kernel_metadata(
+                                    reused,
+                                    state_reset,
+                                    execution_count,
+                                    false,
+                                )),
+                                stale_modules,
+                                stdout_spill_text,
+                                interrupt_reason: None,
+                            },
+                            "exit" => {
+                                discard_kernel = true;
+                                CellOutcome {
+                                    status: CellStatus::Success,
+                                    stdout,
+                                    stderr,
+                                    traceback,
+                                    error: None,
+                                    exit_code: 0,
+                                    tool_calls_made: counter,
+                                    tool_errors,
+                                    kernel: Some(make_kernel_metadata(
+                                        reused,
+                                        state_reset,
+                                        execution_count,
+                                        true,
+                                    )),
+                                    stale_modules,
+                                    stdout_spill_text,
+                                    interrupt_reason: None,
+                                }
+                            }
+                            _ => {
+                                discard_kernel = true;
+                                CellOutcome {
+                                    status: CellStatus::KernelDied,
+                                    stdout,
+                                    stderr,
+                                    traceback,
+                                    error: Some(
+                                        "The session kernel died while running the cell."
+                                            .to_owned(),
+                                    ),
+                                    exit_code: -1,
+                                    tool_calls_made: counter,
+                                    tool_errors,
+                                    kernel: Some(make_kernel_metadata(
+                                        reused,
+                                        state_reset,
+                                        execution_count,
+                                        false,
+                                    )),
+                                    stale_modules,
+                                    stdout_spill_text,
+                                    interrupt_reason: None,
+                                }
                             }
                         }
                     }
                 }
-            },
+            }
         };
-        let _ = ended;
         if discard_kernel && let Some(kernel) = slot.take() {
             kernel.terminate().await;
         }
@@ -1530,6 +1381,30 @@ impl CodeExecutionBackend for LocalPythonBackend {
     }
 
     async fn execute(&self, request: CodeRequest<'_>) -> Result<CellOutcome, String> {
+        if request
+            .cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            let had = {
+                let entries = self
+                    .entries
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                entries.keys().any(|key| key.0 == request.owner)
+            };
+            if had {
+                self.reset_owner(request.owner);
+            }
+            return Ok(interrupted_outcome(
+                Some(make_kernel_metadata(false, had, 0, false)),
+                String::new(),
+                String::new(),
+                0,
+                Vec::new(),
+                request.interrupt_reason.map(str::to_owned),
+            ));
+        }
         let python = resolve_python(request.mode, self.python_override.as_deref())?;
         let key: KernelKey = (
             request.owner.to_owned(),
@@ -1630,102 +1505,6 @@ mod tests {
     }
 
     #[test]
-    fn generated_module_has_stubs_for_allowed_tools_only() {
-        let enabled = tools(&["read_file", "terminal"]);
-        let source = generate_hermes_tools_module(&enabled);
-        assert!(source.contains("def read_file("));
-        assert!(source.contains("def terminal("));
-        assert!(!source.contains("def write_file("));
-        assert!(source.contains("def json_parse(text: str):"));
-        assert!(source.contains("def shell_quote(s: str) -> str:"));
-        assert!(source.contains("def retry(fn, max_attempts=3, delay=2):"));
-    }
-
-    #[test]
-    fn env_scrubbing_blocks_credentials_and_keeps_safe_names() {
-        let source = [
-            ("OPENAI_API_KEY", "secret"),
-            ("MY_TOKEN", "secret"),
-            ("DB_PASSWORD", "secret"),
-            ("HERMES_BASE_URL", "dropped"),
-            ("HERMES_PROFILE", "kept"),
-            ("PATH", "/usr/bin"),
-            ("TZ", "UTC"),
-        ]
-        .into_iter()
-        .map(|(name, value)| (name.to_owned(), value.to_owned()));
-        let scrubbed = scrub_child_env(source);
-        assert!(!scrubbed.contains_key("OPENAI_API_KEY"));
-        assert!(!scrubbed.contains_key("MY_TOKEN"));
-        assert!(!scrubbed.contains_key("DB_PASSWORD"));
-        assert!(!scrubbed.contains_key("HERMES_BASE_URL"));
-        assert_eq!(
-            scrubbed.get("HERMES_PROFILE").map(String::as_str),
-            Some("kept")
-        );
-        assert_eq!(scrubbed.get("PATH").map(String::as_str), Some("/usr/bin"));
-        assert_eq!(scrubbed.get("TZ").map(String::as_str), Some("UTC"));
-    }
-
-    #[test]
-    fn windows_essential_env_survives_scrubbing_without_leaking_credentials() {
-        let source = [
-            ("SystemRoot", r"C:\Windows"),
-            ("Path", r"C:\Windows\System32;C:\Python"),
-            ("ComSpec", r"C:\Windows\System32\cmd.exe"),
-            ("USERPROFILE", r"C:\Users\runner"),
-            ("APPDATA", r"C:\Users\runner\AppData\Roaming"),
-            ("LOCALAPPDATA", r"C:\Users\runner\AppData\Local"),
-            ("PROGRAMFILES(X86)", r"C:\Program Files (x86)"),
-            ("TEMP", r"C:\Users\runner\AppData\Local\Temp"),
-            ("OPENAI_API_KEY", "secret"),
-            ("SYSTEMROOT_KEY", "secret"),
-            ("USERPROFILE_TOKEN", "secret"),
-            ("HERMES_BASE_URL", "dropped"),
-            ("hermes_profile", "kept"),
-        ]
-        .into_iter()
-        .map(|(name, value)| (name.to_owned(), value.to_owned()));
-        let scrubbed = scrub_child_env_for(source, true);
-        assert_eq!(
-            scrubbed.get("SYSTEMROOT").map(String::as_str),
-            Some(r"C:\Windows")
-        );
-        assert_eq!(
-            scrubbed.get("PATH").map(String::as_str),
-            Some(r"C:\Windows\System32;C:\Python")
-        );
-        assert_eq!(
-            scrubbed.get("COMSPEC").map(String::as_str),
-            Some(r"C:\Windows\System32\cmd.exe")
-        );
-        assert!(scrubbed.contains_key("USERPROFILE"));
-        assert!(scrubbed.contains_key("APPDATA"));
-        assert!(scrubbed.contains_key("LOCALAPPDATA"));
-        assert!(scrubbed.contains_key("PROGRAMFILES(X86)"));
-        assert!(scrubbed.contains_key("TEMP"));
-        assert_eq!(
-            scrubbed.get("HERMES_PROFILE").map(String::as_str),
-            Some("kept")
-        );
-        for blocked in [
-            "OPENAI_API_KEY",
-            "SYSTEMROOT_KEY",
-            "USERPROFILE_TOKEN",
-            "HERMES_BASE_URL",
-        ] {
-            assert!(!scrubbed.contains_key(blocked), "{blocked}");
-        }
-        // POSIX must not inherit Windows-only essentials it never had before.
-        let unix_source = [("SystemRoot", r"C:\Windows"), ("Path", "/usr/bin")]
-            .into_iter()
-            .map(|(name, value)| (name.to_owned(), value.to_owned()));
-        let unix = scrub_child_env_for(unix_source, false);
-        assert!(!unix.contains_key("SystemRoot"));
-        assert!(!unix.contains_key("Path"));
-    }
-
-    #[test]
     fn token_check_is_exact() {
         let request = json!({"token": "abc"});
         assert!(rpc_token_ok(&request, "abc"));
@@ -1772,7 +1551,7 @@ mod tests {
     }
 
     fn python() -> Option<PathBuf> {
-        find_on_path(&["python3", "python"])
+        env::find_on_path(&["python3", "python"])
     }
 
     fn backend(python: &Path) -> LocalPythonBackend {
@@ -1796,6 +1575,9 @@ mod tests {
             kernel_idle_timeout: 1800,
             reset: false,
             bridge,
+            cancel: None,
+            interrupt_reason: None,
+            env_passthrough: BTreeMap::new(),
         }
     }
 
@@ -1815,23 +1597,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(first.status, CellStatus::Success, "{first:?}");
-        assert!(!first.kernel.reused);
+        assert!(!first.kernel.as_ref().unwrap().reused);
         let second = backend
             .execute(request(&owner, "print(x + 1)", &enabled, &bridge))
             .await
             .unwrap();
         assert_eq!(second.status, CellStatus::Success, "{second:?}");
         assert!(second.stdout.contains("42"), "{second:?}");
-        assert!(second.kernel.reused);
-        assert_eq!(second.kernel.execution_count, 2);
+        assert!(second.kernel.as_ref().unwrap().reused);
+        assert_eq!(second.kernel.as_ref().unwrap().execution_count, 2);
 
         let mut reset_request = request(&owner, "print(x + 1)", &enabled, &bridge);
         reset_request.reset = true;
         let reset = backend.execute(reset_request).await.unwrap();
         assert_eq!(reset.status, CellStatus::Error, "{reset:?}");
         assert!(reset.traceback.contains("NameError"), "{reset:?}");
-        assert!(reset.kernel.state_reset);
-        assert!(!reset.kernel.reused);
+        assert!(reset.kernel.as_ref().unwrap().state_reset);
+        assert!(!reset.kernel.as_ref().unwrap().reused);
         backend.shutdown();
     }
 
@@ -1860,7 +1642,7 @@ mod tests {
             .execute(request(&owner, "print(a)", &enabled, &bridge))
             .await
             .unwrap();
-        assert!(after.kernel.reused);
+        assert!(after.kernel.as_ref().unwrap().reused);
         assert!(after.stdout.contains("7"), "{after:?}");
         backend.shutdown();
     }
@@ -1891,7 +1673,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fresh.status, CellStatus::Success, "{fresh:?}");
-        assert!(!fresh.kernel.reused);
+        assert!(!fresh.kernel.as_ref().unwrap().reused);
         assert!(fresh.stdout.contains("alive"));
 
         let exited = backend
@@ -1904,12 +1686,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(exited.status, CellStatus::Success, "{exited:?}");
-        assert!(exited.kernel.ended);
+        assert!(exited.kernel.as_ref().unwrap().ended);
         let respawned = backend
             .execute(request(&owner, "print('respawned')", &enabled, &bridge))
             .await
             .unwrap();
-        assert!(!respawned.kernel.reused);
+        assert!(!respawned.kernel.as_ref().unwrap().reused);
         assert!(respawned.stdout.contains("respawned"));
         backend.shutdown();
     }
@@ -2011,5 +1793,385 @@ subprocess.run([sys.executable, "-c", "print('raw-passthrough')"])
             .await
             .unwrap_err();
         assert!(error.contains("Python 3 is not available"), "{error}");
+    }
+
+    struct RecordingTree {
+        signals: Mutex<Vec<(u32, TreeSignal)>>,
+    }
+
+    impl ProcessTree for RecordingTree {
+        fn signal(&self, pid: u32, signal: TreeSignal) -> bool {
+            self.signals.lock().unwrap().push((pid, signal));
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_request_returns_interrupted_without_spawning_python() {
+        let backend = LocalPythonBackend::new(std::env::temp_dir())
+            .with_python(std::path::Path::new("/definitely/not/a/python"));
+        let enabled = tools(&[]);
+        let bridge = StaticBridge {
+            result: tool_error("none"),
+        };
+        let token = CancellationToken::new();
+        token.cancel();
+        let mut req = request("cancelled", "print(1)", &enabled, &bridge);
+        req.cancel = Some(token);
+        req.interrupt_reason = Some("user stop");
+        let outcome = backend.execute(req).await.unwrap();
+        assert_eq!(outcome.status, CellStatus::Interrupted, "{outcome:?}");
+        assert_eq!(outcome.interrupt_reason.as_deref(), Some("user stop"));
+        assert!(
+            outcome
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Interrupted; the session kernel was killed")
+        );
+        assert_eq!(outcome.exit_code, -1);
+        assert!(!outcome.kernel.as_ref().unwrap().reused);
+    }
+
+    struct CancellingBridge {
+        cancel: CancellationToken,
+        seen: Mutex<Vec<(String, Value)>>,
+    }
+
+    #[async_trait]
+    impl ToolBridge for CancellingBridge {
+        async fn dispatch(&self, tool: &str, args: Value) -> String {
+            self.seen.lock().unwrap().push((tool.to_owned(), args));
+            self.cancel.cancel();
+            json!({"ok": true}).to_string()
+        }
+    }
+
+    #[tokio::test]
+    async fn real_python_mid_cell_cancellation_kills_kernel_and_loses_state() {
+        let Some(python) = python() else {
+            return;
+        };
+        let backend = backend(&python);
+        let enabled = tools(&["read_file"]);
+        let token = CancellationToken::new();
+        let bridge = CancellingBridge {
+            cancel: token.clone(),
+            seen: Mutex::default(),
+        };
+        let owner = format!("test-{}", uuid::Uuid::new_v4().simple());
+        let code = "from hermes_tools import read_file\nread_file('a.txt')\nimport time\ntime.sleep(30)\nprint('after')\n";
+        let mut req = request(&owner, code, &enabled, &bridge);
+        req.cancel = Some(token);
+        let outcome = backend.execute(req).await.unwrap();
+        assert_eq!(outcome.status, CellStatus::Interrupted, "{outcome:?}");
+        assert!(!outcome.stdout.contains("after"), "{outcome:?}");
+        assert_eq!(outcome.exit_code, -1);
+        assert_eq!(bridge.seen.lock().unwrap().len(), 1);
+        assert_eq!(bridge.seen.lock().unwrap()[0].0, "read_file");
+
+        let fresh = backend
+            .execute(request(&owner, "print('alive')", &tools(&[]), &bridge))
+            .await
+            .unwrap();
+        assert_eq!(fresh.status, CellStatus::Success, "{fresh:?}");
+        assert!(!fresh.kernel.as_ref().unwrap().reused);
+        assert!(fresh.stdout.contains("alive"));
+        backend.shutdown();
+    }
+
+    #[tokio::test]
+    async fn real_python_edited_module_is_named_once_and_reload_picks_it_up() {
+        let Some(python) = python() else {
+            return;
+        };
+        let backend = backend(&python);
+        let enabled = tools(&[]);
+        let bridge = StaticBridge {
+            result: tool_error("none"),
+        };
+        let module_dir = tempfile::tempdir().unwrap();
+        let module_path = module_dir.path().join("editme_mod.py");
+        std::fs::write(&module_path, "def answer():\n    return 'old'\n").unwrap();
+        let dir_repr = format!("{:?}", module_dir.path().to_string_lossy().to_string());
+        let owner = format!("test-{}", uuid::Uuid::new_v4().simple());
+        let import_code =
+            format!("import sys\nsys.path.insert(0, {dir_repr})\nimport editme_mod\n");
+        let first = backend
+            .execute(request(&owner, &import_code, &enabled, &bridge))
+            .await
+            .unwrap();
+        assert_eq!(first.status, CellStatus::Success, "{first:?}");
+        assert!(first.stale_modules.is_empty());
+
+        std::fs::write(&module_path, "def answer():\n    return 'new'\n").unwrap();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&module_path)
+            .unwrap();
+        file.set_modified(SystemTime::now() + Duration::from_secs(30))
+            .unwrap();
+        let second = backend
+            .execute(request(
+                &owner,
+                "import editme_mod\nprint(editme_mod.answer())",
+                &enabled,
+                &bridge,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(second.status, CellStatus::Success, "{second:?}");
+        assert!(second.stdout.contains("old"), "{second:?}");
+        assert_eq!(second.stale_modules, vec!["editme_mod".to_owned()]);
+
+        let third = backend
+            .execute(request(
+                &owner,
+                "import editme_mod\nprint(editme_mod.answer())",
+                &enabled,
+                &bridge,
+            ))
+            .await
+            .unwrap();
+        assert!(third.stale_modules.is_empty(), "{third:?}");
+        assert!(third.stdout.contains("old"));
+
+        let reloaded = backend
+            .execute(request(
+                &owner,
+                "import importlib, editme_mod\nimportlib.reload(editme_mod)\nprint(editme_mod.answer())",
+                &enabled,
+                &bridge,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(reloaded.status, CellStatus::Success, "{reloaded:?}");
+        assert!(reloaded.stdout.contains("new"), "{reloaded:?}");
+        assert!(reloaded.stale_modules.is_empty(), "{reloaded:?}");
+        backend.shutdown();
+    }
+
+    #[tokio::test]
+    async fn runner_side_spill_preserves_full_output_redacted_later_and_cleans_raw_file() {
+        let Some(python) = python() else {
+            return;
+        };
+        let backend = backend(&python);
+        let enabled = tools(&[]);
+        let bridge = StaticBridge {
+            result: tool_error("none"),
+        };
+        let owner = format!("test-{}", uuid::Uuid::new_v4().simple());
+        let probe = backend
+            .execute(request(
+                &owner,
+                "import os\nprint(os.environ['HERMES_KERNEL_SPILL_DIR'])",
+                &enabled,
+                &bridge,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(probe.status, CellStatus::Success, "{probe:?}");
+        let spill_dir = probe.stdout.trim().to_owned();
+        let secret = "SECRET_MARKER_AFTER_CLIP";
+        let code = format!("print('x' * 1_050_000)\nprint('\\x1b[31m{secret}\\x1b[0m')\n");
+        let result = backend
+            .execute(request(&owner, &code, &enabled, &bridge))
+            .await
+            .unwrap();
+        assert_eq!(result.status, CellStatus::Success, "{result:?}");
+        let full = result
+            .stdout_spill_text
+            .as_deref()
+            .expect("runner spill text");
+        assert!(full.len() > 1_050_000, "{}", full.len());
+        assert!(full.contains(secret), "{full:?}");
+        assert!(
+            !std::path::Path::new(&format!("{spill_dir}/cell_000002_stdout.txt")).exists(),
+            "raw spill copy must be removed after host read"
+        );
+        backend.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runner_side_spill_refuses_preplanted_symlink() {
+        let Some(python) = python() else {
+            return;
+        };
+        let backend = backend(&python);
+        let enabled = tools(&[]);
+        let bridge = StaticBridge {
+            result: tool_error("none"),
+        };
+        let owner = format!("test-{}", uuid::Uuid::new_v4().simple());
+        let probe = backend
+            .execute(request(
+                &owner,
+                "import os\nprint(os.environ['HERMES_KERNEL_SPILL_DIR'])",
+                &enabled,
+                &bridge,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(probe.status, CellStatus::Success, "{probe:?}");
+        let spill_dir = probe.stdout.trim().to_owned();
+        let victim_dir = tempfile::tempdir().unwrap();
+        let victim = victim_dir.path().join("victim.txt");
+        std::fs::write(&victim, "keep me").unwrap();
+        std::os::unix::fs::symlink(
+            &victim,
+            std::path::Path::new(&spill_dir).join("cell_000002_stdout.txt"),
+        )
+        .unwrap();
+        let result = backend
+            .execute(request(&owner, "print('x' * 1_050_000)", &enabled, &bridge))
+            .await
+            .unwrap();
+        assert_eq!(result.status, CellStatus::Success, "{result:?}");
+        assert!(result.stdout_spill_text.is_none());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+        backend.shutdown();
+    }
+
+    #[tokio::test]
+    async fn real_python_project_strict_modes_and_env_passthrough() {
+        let Some(python) = python() else {
+            return;
+        };
+        let workspace = tempfile::tempdir().unwrap();
+        let backend = LocalPythonBackend::new(workspace.path()).with_python(&python);
+        let enabled = tools(&[]);
+        let bridge = StaticBridge {
+            result: tool_error("none"),
+        };
+        let strict_owner = format!("test-{}", uuid::Uuid::new_v4().simple());
+        let strict = backend
+            .execute(request(
+                &strict_owner,
+                "import os\nprint(os.getcwd())",
+                &enabled,
+                &bridge,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(strict.status, CellStatus::Success, "{strict:?}");
+        let strict_cwd = std::fs::canonicalize(strict.stdout.trim()).unwrap();
+        let workspace_cwd = std::fs::canonicalize(workspace.path()).unwrap();
+        assert_ne!(strict_cwd, workspace_cwd);
+        assert!(
+            strict_cwd.to_string_lossy().contains("hermes_kernel_"),
+            "{}",
+            strict_cwd.display()
+        );
+
+        let project_owner = format!("test-{}", uuid::Uuid::new_v4().simple());
+        let mut project_req = request(
+            &project_owner,
+            "import os\nprint(os.getcwd())",
+            &enabled,
+            &bridge,
+        );
+        project_req.mode = ExecutionMode::Project;
+        let project = backend.execute(project_req).await.unwrap();
+        assert_eq!(project.status, CellStatus::Success, "{project:?}");
+        let project_cwd = std::fs::canonicalize(project.stdout.trim()).unwrap();
+        assert_eq!(project_cwd, workspace_cwd);
+
+        let env_owner = format!("test-{}", uuid::Uuid::new_v4().simple());
+        let mut env_req = request(
+            &env_owner,
+            "import os\nprint(os.environ.get('TENOR_API_KEY'))\nprint(os.environ.get('OPENAI_API_KEY'))",
+            &enabled,
+            &bridge,
+        );
+        env_req
+            .env_passthrough
+            .insert("TENOR_API_KEY".into(), "fixture-value".into());
+        env_req
+            .env_passthrough
+            .insert("OPENAI_API_KEY".into(), "sk-secret".into());
+        let env_result = backend.execute(env_req).await.unwrap();
+        assert_eq!(env_result.status, CellStatus::Success, "{env_result:?}");
+        let lines: Vec<&str> = env_result.stdout.lines().collect();
+        assert_eq!(
+            lines.first().copied(),
+            Some("fixture-value"),
+            "{env_result:?}"
+        );
+        assert_eq!(lines.get(1).copied(), Some("None"), "{env_result:?}");
+        backend.shutdown();
+    }
+
+    #[tokio::test]
+    async fn rpc_blocks_terminal_background_params_and_enforces_call_budget() {
+        let enabled = tools(&["terminal"]);
+        let bridge = Recorder {
+            seen: Mutex::default(),
+        };
+        let mut counter = 0usize;
+        let mut log: Vec<LogEntry> = Vec::new();
+        let mut state = RpcState {
+            token: "tok",
+            allowed: &enabled,
+            max_tool_calls: 1,
+            counter: &mut counter,
+            log: &mut log,
+            bridge: &bridge,
+        };
+        let line = json!({
+            "token": "tok",
+            "tool": "terminal",
+            "args": {
+                "command": "echo hi",
+                "background": true,
+                "pty": true,
+                "notify": true,
+                "notify_on_complete": true,
+                "watch_patterns": ["x"],
+                "heartbeat": 60,
+                "persist_on_release": true,
+                "timeout": 2,
+            }
+        })
+        .to_string();
+        let response = handle_rpc_line(&line, &mut state).await;
+        assert!(response.contains("unknown"), "{response}");
+        assert_eq!(*state.counter, 1);
+        {
+            let seen = bridge.seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            let args = seen[0].1.as_object().unwrap();
+            for blocked in TERMINAL_BLOCKED_PARAMS {
+                assert!(!args.contains_key(*blocked), "{blocked}");
+            }
+            assert_eq!(args["command"], "echo hi");
+        }
+        let over = handle_rpc_line(&line, &mut state).await;
+        assert!(over.contains("Tool call limit reached (1)"), "{over}");
+        assert_eq!(*state.counter, 1);
+        assert_eq!(bridge.seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn cell_abort_signals_process_tree_unless_completed() {
+        let tree = Arc::new(RecordingTree {
+            signals: Mutex::new(Vec::new()),
+        });
+        {
+            let _abort = CellAbort::new(4242, tree.clone());
+        }
+        assert_eq!(
+            *tree.signals.lock().unwrap(),
+            vec![(4242, TreeSignal::Kill)]
+        );
+        {
+            let mut completed = CellAbort::new(4242, tree.clone());
+            completed.complete();
+        }
+        assert_eq!(
+            *tree.signals.lock().unwrap(),
+            vec![(4242, TreeSignal::Kill)]
+        );
     }
 }

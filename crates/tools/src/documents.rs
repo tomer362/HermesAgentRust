@@ -1,9 +1,17 @@
 //! Structured document extraction for `read_file`, ported from upstream
-//! `tools/read_extract.py`: Jupyter notebooks, DOCX and XLSX packages (walked
-//! without external converters), and SQLite schema overviews.
-//!
-//! Optional anydoc formats (PDF, legacy Office, ODF, RTF, EPUB) are not
-//! converted in this port; `.pdf` still falls through to the raw text read.
+//! `tools/read_extract.py` and extended with offline, pure-Rust converters:
+//! Jupyter notebooks, DOCX/XLSX/PPTX packages, SQLite schema overviews,
+//! PDF text layers, OpenDocument packages, RTF, EPUB and legacy OLE Office
+//! documents. External converters are an injectable seam; the default path
+//! never performs network access or installs packages. See
+//! `docs/parity/DOCUMENT_EXTRACTION_PARITY.md` for the parity ledger.
+
+mod epub;
+mod legacy_office;
+mod odf;
+mod pdf;
+mod pptx;
+mod rtf;
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write as _};
@@ -11,6 +19,7 @@ use std::sync::LazyLock;
 
 use flate2::read::DeflateDecoder;
 use regex::Regex;
+use serde::Serialize;
 use serde_json::Value;
 
 pub const MAX_DOCUMENT_BYTES: usize = 50 * 1024 * 1024;
@@ -21,6 +30,30 @@ const SQLITE_PREVIEW_ROWS: usize = 5;
 const SQLITE_MAX_TABLES: usize = 200;
 const SQLITE_CELL_CHARS: usize = 80;
 const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
+
+/// Extensions converted in this port without any external dependency.
+pub const BUILTIN_DOCUMENT_EXTENSIONS: &[&str] = &[
+    ".ipynb", ".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm", ".ppsx", ".ppsm", ".doc",
+    ".xls", ".ppt", ".pps", ".pot", ".odt", ".ods", ".odp", ".rtf", ".epub", ".pdf", ".db",
+    ".sqlite", ".sqlite3",
+];
+
+/// Legacy/optional formats an injected converter may handle like upstream's anydoc.
+pub const ANYDOC_EXTENSIONS: &[&str] = &[
+    ".doc", ".docm", ".ppt", ".pps", ".pot", ".pptx", ".pptm", ".ppsx", ".ppsm", ".xls", ".xlsm",
+    ".xlsb", ".odt", ".ods", ".odp", ".rtf", ".epub", ".pdf",
+];
+
+/// Formats that need an injected converter because no pure-Rust extractor ships here.
+pub const CONVERTER_ONLY_EXTENSIONS: &[&str] = &[".xlsb"];
+
+/// Binary document formats whose extraction failures are surfaced to the caller
+/// instead of falling through to a raw text read.
+const BINARY_DOCUMENT_EXTENSIONS: &[&str] = &[
+    ".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm", ".ppsx", ".ppsm", ".doc", ".xls",
+    ".xlsb", ".ppt", ".pps", ".pot", ".odt", ".ods", ".odp", ".rtf", ".epub", ".pdf", ".db",
+    ".sqlite", ".sqlite3",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractionError(pub String);
@@ -37,28 +70,90 @@ fn extraction_error(message: impl Into<String>) -> ExtractionError {
     ExtractionError(message.into())
 }
 
+/// Offline-safe metadata describing which converter produced extracted text.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ConversionMetadata {
+    pub format: String,
+    pub converter: String,
+    pub offline: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pages: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub empty_pages: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+}
+
+impl ConversionMetadata {
+    fn builtin(format: &str, converter: &str) -> Self {
+        Self {
+            format: format.trim_start_matches('.').to_owned(),
+            converter: converter.to_owned(),
+            offline: true,
+            pages: None,
+            empty_pages: None,
+            truncated: None,
+        }
+    }
+}
+
+/// Result of converting one document: bounded text plus converter metadata.
+#[derive(Debug, Clone)]
+pub struct ExtractedDocument {
+    pub text: String,
+    pub metadata: ConversionMetadata,
+}
+
+/// Injectable converter seam for optional/legacy formats (upstream `anydoc`).
+/// Implementations must be offline-safe to advertise `offline() == true`.
+pub trait DocumentConverter: Send + Sync {
+    fn name(&self) -> &str;
+    fn offline(&self) -> bool {
+        true
+    }
+    fn convert(&self, data: &[u8], path: &str, format: &str) -> Result<String, ExtractionError>;
+}
+
 pub fn is_extractable_document(path: &str) -> bool {
-    matches!(
-        extension(path).as_str(),
-        ".ipynb" | ".docx" | ".xlsx" | ".db" | ".sqlite" | ".sqlite3"
-    )
+    let ext = extension(path);
+    BUILTIN_DOCUMENT_EXTENSIONS.contains(&ext.as_str())
+}
+
+/// Known documents including converter-only legacy formats, so `read_file`
+/// can surface a clear unavailable-converter error instead of a generic
+/// binary refusal.
+pub fn is_convertible_document(path: &str) -> bool {
+    let ext = extension(path);
+    is_extractable_document(path) || CONVERTER_ONLY_EXTENSIONS.contains(&ext.as_str())
 }
 
 pub fn is_binary_document_path(path: &str) -> bool {
-    matches!(
-        extension(path).as_str(),
-        ".docx" | ".xlsx" | ".db" | ".sqlite" | ".sqlite3"
-    )
+    let ext = extension(path);
+    BINARY_DOCUMENT_EXTENSIONS.contains(&ext.as_str())
+}
+
+pub fn is_converter_only_document(path: &str) -> bool {
+    let ext = extension(path);
+    CONVERTER_ONLY_EXTENSIONS.contains(&ext.as_str())
 }
 
 fn extension(path: &str) -> String {
-    match path.rfind('.') {
-        Some(index) => path[index..].to_ascii_lowercase(),
+    let filename = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    match filename.rfind('.') {
+        Some(index) => filename[index..].to_ascii_lowercase(),
         None => String::new(),
     }
 }
 
 pub fn extract_document_bytes(data: &[u8], path: &str) -> Result<String, ExtractionError> {
+    extract_document(data, path, None).map(|document| document.text)
+}
+
+pub fn extract_document(
+    data: &[u8],
+    path: &str,
+    converter: Option<&dyn DocumentConverter>,
+) -> Result<ExtractedDocument, ExtractionError> {
     if data.len() > MAX_DOCUMENT_BYTES {
         return Err(extraction_error(format!(
             "Document too large to convert ({} bytes, limit is {})",
@@ -66,15 +161,98 @@ pub fn extract_document_bytes(data: &[u8], path: &str) -> Result<String, Extract
             comma_number(MAX_DOCUMENT_BYTES)
         )));
     }
-    match extension(path).as_str() {
-        ".ipynb" => extract_notebook(data, path),
-        ".docx" => extract_docx(data),
-        ".xlsx" => extract_xlsx(data),
-        ".db" | ".sqlite" | ".sqlite3" => extract_sqlite(data),
-        _ => Err(extraction_error(format!(
-            "Unsupported document type: {path:?}"
-        ))),
+    let ext = extension(path);
+    if let Some(converter) = converter
+        && ANYDOC_EXTENSIONS.contains(&ext.as_str())
+    {
+        let text = converter.convert(data, path, ext.trim_start_matches('.'))?;
+        let text = finalize_text(&text)?;
+        return Ok(ExtractedDocument {
+            text,
+            metadata: ConversionMetadata {
+                format: ext.trim_start_matches('.').to_owned(),
+                converter: converter.name().to_owned(),
+                offline: converter.offline(),
+                pages: None,
+                empty_pages: None,
+                truncated: None,
+            },
+        });
     }
+    let format = ext.trim_start_matches('.').to_owned();
+    let (text, metadata) = match ext.as_str() {
+        ".ipynb" => (
+            extract_notebook(data, path)?,
+            ConversionMetadata::builtin(&format, "builtin-notebook"),
+        ),
+        ".docx" | ".docm" => (
+            extract_docx(data)?,
+            ConversionMetadata::builtin(&format, "builtin-ooxml"),
+        ),
+        ".xlsx" | ".xlsm" => (
+            extract_xlsx(data)?,
+            ConversionMetadata::builtin(&format, "builtin-ooxml"),
+        ),
+        ".pptx" | ".pptm" | ".ppsx" | ".ppsm" => (
+            pptx::extract(data)?,
+            ConversionMetadata::builtin(&format, "builtin-ooxml"),
+        ),
+        ".odt" | ".ods" | ".odp" => (
+            odf::extract(data, &ext)?,
+            ConversionMetadata::builtin(&format, "builtin-odf"),
+        ),
+        ".rtf" => (
+            rtf::extract(data)?,
+            ConversionMetadata::builtin(&format, "builtin-rtf"),
+        ),
+        ".epub" => (
+            epub::extract(data)?,
+            ConversionMetadata::builtin(&format, "builtin-epub"),
+        ),
+        ".pdf" => {
+            let extracted = pdf::extract(data, path)?;
+            let mut metadata = ConversionMetadata::builtin(&format, "builtin-pdf");
+            metadata.pages = Some(extracted.pages);
+            metadata.empty_pages = Some(extracted.empty_pages);
+            metadata.truncated = extracted.truncated.then_some(true);
+            (extracted.text, metadata)
+        }
+        ".doc" | ".xls" | ".ppt" | ".pps" | ".pot" => (
+            legacy_office::extract(data, &ext)?,
+            ConversionMetadata::builtin(&format, "builtin-legacy-office"),
+        ),
+        ".db" | ".sqlite" | ".sqlite3" => (
+            extract_sqlite(data)?,
+            ConversionMetadata::builtin(&format, "builtin-sqlite"),
+        ),
+        _ if CONVERTER_ONLY_EXTENSIONS.contains(&ext.as_str()) => {
+            return Err(converter_unavailable_error(path, &ext));
+        }
+        _ => {
+            return Err(extraction_error(format!(
+                "Unsupported document type: {path:?}"
+            )));
+        }
+    };
+    Ok(ExtractedDocument {
+        text: finalize_text(&text)?,
+        metadata,
+    })
+}
+
+fn finalize_text(text: &str) -> Result<String, ExtractionError> {
+    if text.trim().is_empty() {
+        return Err(extraction_error("Document contains no extractable text"));
+    }
+    let mut trimmed = text.trim_end_matches(['\n', '\r']).to_owned();
+    trimmed.push('\n');
+    Ok(trimmed)
+}
+
+fn converter_unavailable_error(path: &str, ext: &str) -> ExtractionError {
+    extraction_error(format!(
+        "Cannot convert {path:?}: {ext} needs the optional anydoc converter, which is not available in this offline build (no automatic network conversion or install is attempted). Convert the file yourself via terminal (for example `libreoffice --headless --convert-to txt`) or supply a converter explicitly."
+    ))
 }
 
 // ---------------------------------------------------------------------------

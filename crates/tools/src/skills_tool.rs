@@ -74,7 +74,7 @@ pub(crate) enum J {
 }
 
 impl J {
-    fn from_value(value: &Value) -> Self {
+    pub(crate) fn from_value(value: &Value) -> Self {
         match value {
             Value::Null => Self::Null,
             Value::Bool(flag) => Self::B(*flag),
@@ -236,7 +236,7 @@ impl SkillsTool {
             .into_iter()
             .map(|meta| {
                 let frontmatter = self
-                    .read_skill_text(&meta.path)
+                    .read_skill_text(&meta.root, &meta.path)
                     .map(|text| split_frontmatter(&text).0)
                     .unwrap_or_default();
                 Entry {
@@ -258,6 +258,7 @@ impl SkillsTool {
                     description: skill.description.clone(),
                     category: Some("plugin".to_owned()),
                     path: format!("{}/{}", skill.namespace, skill.name),
+                    root: self.profile.join("skills"),
                 },
                 load_name: skill.qualified_name.clone(),
                 frontmatter: skill.frontmatter.clone(),
@@ -278,9 +279,13 @@ impl SkillsTool {
         Ok(entries)
     }
 
-    fn open_skill_dir(&self, relative: &str) -> std::io::Result<Dir> {
-        let profile = Dir::open_ambient_dir(&self.profile, ambient_authority())?;
-        let mut directory = profile.open_dir_nofollow(OsStr::new("skills"))?;
+    fn open_skill_dir_at(&self, root: &Path, relative: &str) -> std::io::Result<Dir> {
+        let mut directory = if root == self.profile.join("skills") {
+            let profile = Dir::open_ambient_dir(&self.profile, ambient_authority())?;
+            profile.open_dir_nofollow(OsStr::new("skills"))?
+        } else {
+            Dir::open_ambient_dir(root, ambient_authority())?
+        };
         for component in Path::new(relative).components() {
             let Component::Normal(name) = component else {
                 return Err(std::io::Error::other("invalid skill path"));
@@ -290,9 +295,9 @@ impl SkillsTool {
         Ok(directory)
     }
 
-    fn read_skill_text(&self, relative: &str) -> Result<String, String> {
+    fn read_skill_text(&self, root: &Path, relative: &str) -> Result<String, String> {
         let directory = self
-            .open_skill_dir(relative)
+            .open_skill_dir_at(root, relative)
             .map_err(|error| error.to_string())?;
         let bytes = read_skill_bytes(&directory).map_err(|error| format!("{error:#}"))?;
         Ok(String::from_utf8_lossy(&bytes)
@@ -314,15 +319,19 @@ impl SkillsTool {
             .to_owned())
     }
 
-    /// Upstream `_find_skill`: a directory name, then a path under the skills root, then a
-    /// frontmatter name held by exactly one skill. Returns the skill's relative path.
-    pub(crate) fn find(&self, name: &str) -> Option<String> {
+    /// A resolved skill location: the root it lives under plus its relative path in that root.
+    pub(crate) fn find_location(&self, name: &str) -> Option<crate::skill_manage::SkillLocation> {
         let entries = self.catalog().ok()?;
+        let make = |entry: &Entry| crate::skill_manage::SkillLocation {
+            root: entry.meta.root.clone(),
+            rel: entry.meta.path.clone(),
+            dir_name: dir_name(&entry.meta.path),
+        };
         if let Some(entry) = entries
             .iter()
             .find(|e| dir_name(&e.meta.path) == name || e.meta.path == name)
         {
-            return Some(entry.meta.path.clone());
+            return Some(make(entry));
         }
         let mut named = entries.iter().filter(|e| {
             e.frontmatter
@@ -331,7 +340,13 @@ impl SkillsTool {
                 .is_some_and(|n| n.chars().take(64).collect::<String>() == name)
         });
         let first = named.next()?;
-        named.next().is_none().then(|| first.meta.path.clone())
+        named.next().is_none().then(|| make(first))
+    }
+
+    /// Upstream `_find_skill`: a directory name, then a path under the skills root, then a
+    /// frontmatter name held by exactly one skill. Returns the skill's relative path.
+    pub(crate) fn find(&self, name: &str) -> Option<String> {
+        self.find_location(name).map(|location| location.rel)
     }
 
     /// `skills_list(category=None)`: name, description and category only.
@@ -437,7 +452,10 @@ impl SkillsTool {
             Ok(entry) => entry,
             Err(response) => return response,
         };
-        let content = match (&entry.plugin_dir, self.read_skill_text(&entry.meta.path)) {
+        let content = match (
+            &entry.plugin_dir,
+            self.read_skill_text(&entry.meta.root, &entry.meta.path),
+        ) {
             (Some(directory), _) => match self.read_plugin_skill_text(directory) {
                 Ok(content) => content,
                 Err(error) => {
@@ -479,7 +497,7 @@ impl SkillsTool {
         }
         let directory_result = match &entry.plugin_dir {
             Some(path) => self.open_plugin_skill_dir(path),
-            None => self.open_skill_dir(&entry.meta.path),
+            None => self.open_skill_dir_at(&entry.meta.root, &entry.meta.path),
         };
         let Ok(directory) = directory_result else {
             return fail(format!("Failed to read skill '{name}'."), Vec::new());
@@ -512,9 +530,11 @@ impl SkillsTool {
                     .collect(),
             )
         };
+        let local_root = self.profile.join("skills");
+        let is_local = entry.plugin_dir.is_none() && entry.meta.root == local_root;
         let mut result = vec![
             ("success", J::B(true)),
-            ("name", J::S(resolved)),
+            ("name", J::S(resolved.clone())),
             (
                 "description",
                 J::S(
@@ -531,14 +551,22 @@ impl SkillsTool {
                 "path",
                 J::S(match &entry.plugin_dir {
                     Some(directory) => directory.join("SKILL.md").display().to_string(),
-                    None => format!("{}/SKILL.md", entry.meta.path),
+                    None if is_local => format!("{}/SKILL.md", entry.meta.path),
+                    None => entry
+                        .meta
+                        .root
+                        .join(&entry.meta.path)
+                        .join("SKILL.md")
+                        .display()
+                        .to_string(),
                 }),
             ),
             (
                 "skill_dir",
                 J::S(match &entry.plugin_dir {
                     Some(directory) => directory.display().to_string(),
-                    None => skills_dir.join(&entry.meta.path).display().to_string(),
+                    None if is_local => skills_dir.join(&entry.meta.path).display().to_string(),
+                    None => entry.meta.root.join(&entry.meta.path).display().to_string(),
                 }),
             ),
             ("linked_files", linked_json),
@@ -558,6 +586,7 @@ impl SkillsTool {
         if let Some(metadata) = metadata.filter(|m| m.is_object()) {
             result.push(("metadata", J::from_value(metadata)));
         }
+        crate::skill_usage::bump_view(&self.profile, &resolved);
         render(J::O(result))
     }
 

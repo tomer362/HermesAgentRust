@@ -537,7 +537,15 @@ impl Terminal {
         else {
             return ApprovalDecision::Approved;
         };
-        let verdict = self.judge(session, &request.command, context, prompt).await;
+        let verdict = self
+            .judge(
+                session,
+                &request.command,
+                request.workdir.as_deref(),
+                context,
+                prompt,
+            )
+            .await;
         if let Ok(mut verdicts) = self.verdicts.lock() {
             verdicts.insert(call.id.clone(), verdict);
         }
@@ -548,9 +556,16 @@ impl Terminal {
         &self,
         session: &hermes_contracts::SessionId,
         command: &str,
+        workdir: Option<&Path>,
         context: ApprovalContext,
         prompt: Option<(&SessionApprovals<'_>, &dyn ApprovalPrompt)>,
     ) -> Verdict {
+        let lock_cwd = workdir.unwrap_or(&self.cwd);
+        if let Some(reason) =
+            crate::skill_lock::command_refusal(&self.profile, command, &lock_cwd.to_string_lossy())
+        {
+            return Verdict::Block(reason);
+        }
         if let Some(description) = guard::hardline(command) {
             return Verdict::Block(format!(
                 "BLOCKED (hardline): {description}. This command is on the unconditional blocklist and cannot be executed via the agent — not even with --yolo, /yolo, approvals.mode=off, or cron approve mode. If you genuinely need to run it, run it yourself in a terminal outside the agent."
@@ -881,6 +896,14 @@ impl Terminal {
             Ok(request) => request,
             Err(result) => return result,
         };
+        let lock_cwd = request.workdir.clone().unwrap_or_else(|| self.cwd.clone());
+        if let Some(reason) = crate::skill_lock::command_refusal(
+            &self.profile,
+            &request.command,
+            &lock_cwd.to_string_lossy(),
+        ) {
+            return error_json(&reason, Some("blocked"));
+        }
         if let Some(description) = guard::hardline(&request.command) {
             return error_json(
                 &format!(
@@ -1536,6 +1559,39 @@ mod tests {
         // A promoted call still refuses shell-level backgrounding.
         assert!(request(&json!({"command": "nohup ls", "timeout": 601}), cwd).is_err());
     }
+    #[tokio::test]
+    async fn locked_skill_blocks_terminal_writes_through_the_programmatic_path() {
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path().join("profile");
+        let skill = profile.join("skills/demo");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: demo\ndescription: Demo.\n---\nBody\n",
+        )
+        .unwrap();
+        assert!(crate::skill_usage::set_locked(&profile, "demo", true));
+        let workspace = temporary.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let terminal = Terminal::new(workspace, profile.clone());
+        let call = hermes_contracts::ToolCall {
+            id: "1".into(),
+            name: TOOL.into(),
+            arguments: json!({
+                "command": format!("echo x > {}", skill.join("SKILL.md").display())
+            }),
+        };
+        let result = terminal.invoke_programmatic(&call).await;
+        let value: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(value["status"], "blocked");
+        assert!(value["error"].as_str().unwrap().contains("locked"));
+        assert!(
+            std::fs::read_to_string(skill.join("SKILL.md"))
+                .unwrap()
+                .contains("Body")
+        );
+    }
+
     #[test]
     fn profile_timeout_sets_the_default_for_calls_without_one() {
         let temporary = tempfile::tempdir().unwrap();
