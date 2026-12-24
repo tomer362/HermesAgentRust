@@ -2488,6 +2488,7 @@ async fn run() -> Result<()> {
                 host_mode,
             );
             let approval_context = tools.approval_context();
+            let process_registry = tools.process_registry_root().map(|r| (*r).clone());
             let host = std::sync::Arc::new(hermes_tools::delegation::DelegationHost::new(
                 hermes_tools::delegation::DelegationHostOptions {
                     profile: root.clone(),
@@ -2507,6 +2508,7 @@ async fn run() -> Result<()> {
                         .and_then(FixtureModel::delegation_schedule),
                     compaction: compaction.clone(),
                     approval_context,
+                    process_registry,
                 },
             ));
             let host_dyn: Arc<dyn hermes_runtime::subagent::SubagentHost> = host.clone();
