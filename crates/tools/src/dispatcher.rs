@@ -549,6 +549,8 @@ pub struct Tools {
     tool_search: Option<ToolSearchConfig>,
     /// Optional lifecycle hooks wired into the native turn loop (plugin host).
     turn_hooks: Option<Arc<dyn TurnHooks>>,
+    /// Transparent filesystem checkpoint manager (not a model-facing tool).
+    checkpoint_manager: Option<Arc<crate::checkpoints::CheckpointManager>>,
 }
 
 /// What a trusted prompt shows for one external call, and its grant identity.
@@ -620,6 +622,7 @@ impl Tools {
             session_id: None,
             tool_search: None,
             turn_hooks: None,
+            checkpoint_manager: None,
         };
         tools.refresh_media_seams();
         tools
@@ -1003,6 +1006,109 @@ impl Tools {
     /// The workspace root the file/terminal tools are scoped to, when built with one.
     pub fn workspace_root(&self) -> Option<&Path> {
         self.workspace_root.as_deref()
+    }
+
+    /// Attach the transparent filesystem checkpoint manager (upstream
+    /// `AIAgent._checkpoint_mgr`). Pre-tool snapshots and agent-write ledger updates happen in
+    /// the dispatcher, so every CLI/RPC/gateway turn that builds `Tools` gets them.
+    pub fn with_checkpoint_manager(
+        mut self,
+        manager: Arc<crate::checkpoints::CheckpointManager>,
+    ) -> Self {
+        self.checkpoint_manager = Some(manager);
+        self
+    }
+
+    pub fn checkpoint_manager(&self) -> Option<Arc<crate::checkpoints::CheckpointManager>> {
+        self.checkpoint_manager.clone()
+    }
+
+    /// Reset per-turn checkpoint dedup and advance the session/turn metadata counter.
+    pub fn begin_turn(&self) {
+        if let Some(manager) = &self.checkpoint_manager {
+            manager.begin_turn();
+        }
+    }
+
+    fn checkpoint_before_tool(&self, call: &ToolCall) {
+        let Some(manager) = &self.checkpoint_manager else {
+            return;
+        };
+        if !manager.enabled() {
+            return;
+        }
+        match self.selected(&call.name) {
+            Some(Tool::WriteFile { workspace, .. }) => {
+                let dir = manager.get_working_dir_for_path(workspace.root_path());
+                let _ = manager.ensure_checkpoint(&dir.to_string_lossy(), "before write_file");
+            }
+            Some(Tool::Patch { workspace, .. }) => {
+                let dir = manager.get_working_dir_for_path(workspace.root_path());
+                let _ = manager.ensure_checkpoint(&dir.to_string_lossy(), "before patch");
+            }
+            Some(Tool::Terminal(terminal)) => {
+                let command = call
+                    .arguments
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if !crate::checkpoints::is_destructive_command(command) {
+                    return;
+                }
+                let cwd = call
+                    .arguments
+                    .get("workdir")
+                    .and_then(Value::as_str)
+                    .filter(|cwd| !cwd.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| terminal.session_cwd());
+                let dir = manager.get_working_dir_for_path(&cwd);
+                let preview: String = command.chars().take(60).collect();
+                let _ = manager.ensure_checkpoint(
+                    &dir.to_string_lossy(),
+                    &format!("before terminal: {preview}"),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn record_checkpoint_writes(&self, call: &ToolCall, output: &str) {
+        let Some(manager) = &self.checkpoint_manager else {
+            return;
+        };
+        if !manager.enabled() {
+            return;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(output) else {
+            return;
+        };
+        if value.get("error").is_some() {
+            return;
+        }
+        match self.selected(&call.name) {
+            Some(Tool::WriteFile { .. }) => {
+                if let Some(path) = value.get("resolved_path").and_then(Value::as_str) {
+                    manager.record_agent_write(Path::new(path));
+                }
+            }
+            Some(Tool::Patch { .. }) => {
+                if value.get("success").and_then(Value::as_bool) == Some(false) {
+                    return;
+                }
+                for key in ["files_modified", "files_created"] {
+                    if let Some(paths) = value.get(key).and_then(Value::as_array) {
+                        for path in paths.iter().filter_map(Value::as_str) {
+                            manager.record_agent_write(Path::new(path));
+                        }
+                    }
+                }
+                if let Some(path) = value.get("resolved_path").and_then(Value::as_str) {
+                    manager.record_agent_write(Path::new(path));
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Inject the media provider registry (plugin/fake image, video, TTS and STT providers)
@@ -2188,6 +2294,7 @@ impl Tools {
         if let Some(payload) = pruned_argument_error(&call.name, &call.arguments) {
             return Ok(payload);
         }
+        self.checkpoint_before_tool(call);
         let result = match self.selected(&call.name) {
             Some(Tool::FixtureEcho) => echo_text(call).map(str::to_owned),
             Some(Tool::TodoList) => Ok(todo::invoke(&call.arguments, history)),
@@ -2310,12 +2417,15 @@ impl Tools {
             None => Err(io::Error::other("cannot dispatch an unavailable tool").into()),
         };
         match result {
-            Ok(output) => Ok(flag_unknown_args(
-                output,
-                &normalized.canonical,
-                &normalized.unknown,
-                &normalized.valid,
-            )),
+            Ok(output) => {
+                self.record_checkpoint_writes(call, &output);
+                Ok(flag_unknown_args(
+                    output,
+                    &normalized.canonical,
+                    &normalized.unknown,
+                    &normalized.valid,
+                ))
+            }
             Err(error) => Err(error),
         }
     }

@@ -553,3 +553,86 @@ fn checkpoints_prune_sweeps_stale_tmp_packs_inside_the_store() {
     assert!(fresh.exists());
     assert!(other.exists());
 }
+
+/// The checkpoint manager's store is readable by `hermes checkpoints` and its orphan prune
+/// removes both the project ref and the per-session metadata refs.
+#[cfg(unix)]
+#[test]
+fn checkpoints_cli_reports_and_prunes_manager_created_store() {
+    let git_ok = Command::new("git")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !git_ok {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    let project = temp.path().join("managed-project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("app.txt"), "hello\n").unwrap();
+    let manager = hermes_tools::checkpoints::CheckpointManager::from_profile(
+        &profile,
+        hermes_tools::checkpoints::CheckpointSettings {
+            enabled: true,
+            ..hermes_tools::checkpoints::CheckpointSettings::default()
+        },
+        Some("cli-session"),
+    );
+    manager.begin_turn();
+    assert!(manager.ensure_checkpoint(&project.to_string_lossy(), "before write_file"));
+    let hash = hermes_tools::checkpoints::project_hash(&project);
+    let status = cli(&state, &["checkpoints"]);
+    assert!(status.status.success(), "{}", stderr(&status));
+    let text = stdout(&status);
+    assert!(text.contains("Projects:        1"), "{text}");
+    assert!(text.contains("managed-project"), "{text}");
+    assert!(text.contains("live"), "{text}");
+
+    let store = profile.join("checkpoints").join("store");
+    let meta_refs_before = Command::new("git")
+        .arg(format!("--git-dir={}", store.display()))
+        .args(["for-each-ref", "--format=%(refname)", "refs/hermes-meta"])
+        .output()
+        .unwrap();
+    assert!(
+        !String::from_utf8_lossy(&meta_refs_before.stdout)
+            .trim()
+            .is_empty()
+    );
+
+    std::fs::remove_dir_all(&project).unwrap();
+    let pruned = cli(&state, &["checkpoints", "prune", "--force"]);
+    assert!(pruned.status.success(), "{}", stderr(&pruned));
+    let text = stdout(&pruned);
+    assert!(text.contains("Deleted orphan:  1"), "{text}");
+    assert!(
+        !profile
+            .join("checkpoints/store/projects")
+            .join(format!("{hash}.json"))
+            .exists()
+    );
+    let refs = Command::new("git")
+        .arg(format!("--git-dir={}", store.display()))
+        .args(["for-each-ref", "--format=%(refname)", "refs/hermes"])
+        .output()
+        .unwrap();
+    assert!(
+        !String::from_utf8_lossy(&refs.stdout).contains(&hash),
+        "{}",
+        String::from_utf8_lossy(&refs.stdout)
+    );
+    let meta_refs = Command::new("git")
+        .arg(format!("--git-dir={}", store.display()))
+        .args(["for-each-ref", "--format=%(refname)", "refs/hermes-meta"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&meta_refs.stdout).trim().is_empty(),
+        "{}",
+        String::from_utf8_lossy(&meta_refs.stdout)
+    );
+}

@@ -383,6 +383,31 @@ fn say(json: bool, text: &str) {
     }
 }
 
+/// The directory filesystem checkpoints target: the open workspace, else `TERMINAL_CWD`, else
+/// the process cwd (matching upstream's classic CLI).
+fn checkpoint_cwd(repl: &Repl) -> std::path::PathBuf {
+    repl.tools
+        .inner
+        .workspace_root()
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("TERMINAL_CWD").map(PathBuf::from))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+fn summarize_paths(paths: &[String]) -> String {
+    let limit = 5;
+    let mut shown = paths
+        .iter()
+        .take(limit)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if paths.len() > limit {
+        shown.push_str(&format!(" (+{} more)", paths.len() - limit));
+    }
+    shown
+}
+
 enum Flow {
     Continue,
     /// `/retry`: send this text to the model as the next user message.
@@ -434,6 +459,8 @@ struct Repl {
     memory_manager: Option<Arc<std::sync::Mutex<hermes_tools::memory_provider::MemoryManager>>>,
     /// Live background subagent registry for `/agents` and notice draining.
     subagents: Option<Arc<BackgroundSubagentRegistry>>,
+    /// Transparent filesystem checkpoint manager (when `checkpoints.enabled`).
+    checkpoints: Option<Arc<hermes_tools::checkpoints::CheckpointManager>>,
 }
 
 struct PickerProvider {
@@ -871,6 +898,10 @@ impl Repl {
             "retry" => self.retry().await,
             "undo" => {
                 self.undo(args).await?;
+                Ok(Flow::Continue)
+            }
+            "rollback" => {
+                self.rollback(args).await?;
                 Ok(Flow::Continue)
             }
             "history" => {
@@ -2389,6 +2420,9 @@ impl Repl {
         self.tools.approvals =
             SessionApprovals::with_shared_grants(id, self.timeout, Arc::clone(&self.grants) as _);
         self.session = session;
+        if let Some(manager) = &self.checkpoints {
+            manager.set_session_id(self.session.id().as_str());
+        }
         if let Some(manager) = &self.memory_manager {
             hermes_tools::memory_provider::with_manager(manager, |manager| {
                 manager.on_session_switch(&new_session_id, "", true, false);
@@ -2714,6 +2748,9 @@ impl Repl {
         );
         let previous_session_id = self.session.id().to_string();
         self.session = session;
+        if let Some(manager) = &self.checkpoints {
+            manager.set_session_id(self.session.id().as_str());
+        }
         if let Some(manager) = &self.memory_manager {
             hermes_tools::memory_provider::with_manager(manager, |manager| {
                 manager.on_session_switch(id.as_str(), &previous_session_id, false, false);
@@ -2820,6 +2857,7 @@ impl Repl {
             say(self.json, "(._.) No user message found to undo.");
             return Ok(());
         }
+        let undo_since = self.undo_span_before(turns).await;
         let rewound = match self.session.rewind_user_turns(turns).await {
             Ok(rewound) => rewound,
             Err(error) => {
@@ -2862,6 +2900,261 @@ impl Repl {
             self.json,
             &format!("  {remaining} message(s) remaining in history."),
         );
+        if let (Some(manager), Some(since)) = (&self.checkpoints, undo_since) {
+            let cwd = checkpoint_cwd(self);
+            if let Some(hint) = hermes_tools::checkpoints::undo_hint_payload(
+                Some(manager),
+                &cwd.to_string_lossy(),
+                Some(since),
+            ) {
+                say(self.json, &format!("  {}", hint.text));
+            }
+        }
+        Ok(())
+    }
+
+    /// Active stored rows with timestamps, parsed as messages plus user-turn indices.
+    async fn transcript_stamps(
+        &self,
+    ) -> Option<(Vec<hermes_tools::checkpoints::UndoMessageStamp>, Vec<usize>)> {
+        let rows =
+            hermes_sqlite::session_export_messages(self.root.clone(), self.session.id().clone())
+                .await
+                .ok()?;
+        let mut stamps = Vec::with_capacity(rows.len());
+        let mut user_indices = Vec::new();
+        for row in &rows {
+            let Ok(message) = serde_json::from_str::<Message>(&row.payload) else {
+                continue;
+            };
+            if matches!(message, Message::User { .. }) {
+                user_indices.push(stamps.len());
+            }
+            stamps.push(hermes_tools::checkpoints::UndoMessageStamp {
+                timestamp: row.timestamp,
+                compaction_summary: false,
+            });
+        }
+        Some((stamps, user_indices))
+    }
+
+    async fn undo_span_before(&self, turns: usize) -> Option<f64> {
+        let (stamps, user_indices) = self.transcript_stamps().await?;
+        if user_indices.is_empty() {
+            return None;
+        }
+        let cut = user_indices.len().saturating_sub(turns.max(1));
+        let target_index = user_indices[cut];
+        let target_timestamp = stamps.get(target_index).and_then(|stamp| stamp.timestamp);
+        hermes_tools::checkpoints::undo_span_start(
+            target_timestamp,
+            stamps[..target_index].iter().map(|stamp| stamp.timestamp),
+        )
+    }
+
+    /// `/rollback [diff] <N|hash> [<file>|--all]` — list, diff, or restore checkpoints.
+    async fn rollback(&mut self, args: &str) -> Result<()> {
+        let Some(manager) = self.checkpoints.clone() else {
+            for line in [
+                "Checkpoints are not enabled.",
+                "Enable with: hermes --checkpoints",
+                "Or in config.yaml: checkpoints: { enabled: true }",
+            ] {
+                say(self.json, &format!("  {line}"));
+            }
+            return Ok(());
+        };
+        if !manager.enabled() {
+            say(self.json, "  Checkpoints are not enabled.");
+            return Ok(());
+        }
+        let cwd = checkpoint_cwd(self);
+        let cwd_string = cwd.to_string_lossy().into_owned();
+        let words: Vec<&str> = args.split_whitespace().collect();
+        let restore_all = words
+            .iter()
+            .any(|word| matches!(word.to_ascii_lowercase().as_str(), "--all" | "--force"));
+        let args: Vec<&str> = words
+            .into_iter()
+            .filter(|word| !matches!(word.to_ascii_lowercase().as_str(), "--all" | "--force"))
+            .collect();
+        if args.is_empty() {
+            let checkpoints = manager.list_checkpoints(&cwd_string);
+            if checkpoints.is_empty() {
+                let all = manager.list_all_checkpoints();
+                if !all.is_empty() {
+                    say(
+                        self.json,
+                        &format!(
+                            "  No checkpoints for {cwd_string} \u{2014} showing all directories."
+                        ),
+                    );
+                    say(
+                        self.json,
+                        &hermes_tools::checkpoints::format_checkpoint_list(&all, "all directories"),
+                    );
+                    return Ok(());
+                }
+            }
+            say(
+                self.json,
+                &hermes_tools::checkpoints::format_checkpoint_list(&checkpoints, &cwd_string),
+            );
+            return Ok(());
+        }
+        let is_diff = args[0].eq_ignore_ascii_case("diff");
+        if is_diff && args.len() < 2 {
+            say(self.json, "  Usage: /rollback diff <N>");
+            return Ok(());
+        }
+        let checkpoints = manager.list_checkpoints(&cwd_string);
+        if checkpoints.is_empty() {
+            say(
+                self.json,
+                &format!("  No checkpoints found for {cwd_string}"),
+            );
+            return Ok(());
+        }
+        let target = args[if is_diff { 1 } else { 0 }];
+        let target_hash =
+            match hermes_tools::checkpoints::resolve_checkpoint_ref(&checkpoints, target) {
+                Ok(hash) => hash,
+                Err(error) => {
+                    say(self.json, &format!("  {error}"));
+                    return Ok(());
+                }
+            };
+        if is_diff {
+            let result = manager.diff(&cwd_string, &target_hash);
+            if !result.success {
+                say(
+                    self.json,
+                    &format!(
+                        "  \u{274c} {}",
+                        result
+                            .error
+                            .unwrap_or_else(|| "Could not generate diff".into())
+                    ),
+                );
+                return Ok(());
+            }
+            if result.stat.is_empty() && result.diff.is_empty() {
+                say(self.json, "  No changes since this checkpoint.");
+                return Ok(());
+            }
+            if !result.stat.is_empty() {
+                say(self.json, &format!("\n{}", result.stat));
+            }
+            if !result.diff.is_empty() {
+                let lines: Vec<&str> = result.diff.lines().collect();
+                if lines.len() > 80 {
+                    say(self.json, &format!("\n{}", lines[..80].join("\n")));
+                    say(
+                        self.json,
+                        &format!("  ... ({} more lines, showing first 80)", lines.len() - 80),
+                    );
+                } else {
+                    say(self.json, &format!("\n{}", result.diff));
+                }
+            }
+            return Ok(());
+        }
+        let file_path = args.get(1).copied();
+        let taken =
+            hermes_tools::checkpoints::checkpoint_taken_at(&manager, &cwd_string, &target_hash);
+        let safe = !restore_all && file_path.is_none();
+        let result = manager.restore(&cwd_string, &target_hash, file_path, safe);
+        if !result.success {
+            say(
+                self.json,
+                &format!(
+                    "  \u{274c} {}",
+                    result.error.unwrap_or_else(|| "Restore failed".into())
+                ),
+            );
+            return Ok(());
+        }
+        let restored_to = result.restored_to.unwrap_or_default();
+        let reason = result.reason.unwrap_or_default();
+        match file_path {
+            Some(file) => say(
+                self.json,
+                &format!("  \u{2705} Restored {file} from checkpoint {restored_to}: {reason}"),
+            ),
+            None => say(
+                self.json,
+                &format!("  \u{2705} Restored to checkpoint {restored_to}: {reason}"),
+            ),
+        }
+        if let Some(skipped) = result
+            .skipped_user_edits
+            .as_ref()
+            .filter(|files| !files.is_empty())
+        {
+            say(
+                self.json,
+                &format!(
+                    "  \u{21b7} Kept your hand-edits: {}",
+                    summarize_paths(skipped)
+                ),
+            );
+            say(self.json, "  Use /rollback <N> --all to restore those too.");
+        }
+        if let Some(oversize) = result
+            .skipped_oversize
+            .as_ref()
+            .filter(|files| !files.is_empty())
+        {
+            say(
+                self.json,
+                &format!(
+                    "  \u{21b7} Kept (too large for checkpoints, no stored copy to revert to): {}",
+                    summarize_paths(oversize)
+                ),
+            );
+        }
+        if let Some(failed) = result
+            .failed_deletes
+            .as_ref()
+            .filter(|files| !files.is_empty())
+        {
+            say(
+                self.json,
+                &format!(
+                    "  \u{26a0}\u{fe0f} Could not remove (left in place): {}",
+                    summarize_paths(failed)
+                ),
+            );
+        }
+        say(
+            self.json,
+            "  A pre-rollback snapshot was saved automatically.",
+        );
+        if file_path.is_none() {
+            self.rollback_chat_turn(taken).await?;
+        }
+        Ok(())
+    }
+
+    async fn rollback_chat_turn(&mut self, taken: Option<(f64, bool)>) -> Result<()> {
+        let Some((stamps, user_indices)) = self.transcript_stamps().await else {
+            return Ok(());
+        };
+        if !hermes_tools::checkpoints::rollback_rewinds_newest_turn(&stamps, &user_indices, taken) {
+            return Ok(());
+        }
+        if self.session.rewind_user_turns(1).await.is_ok() {
+            if let Some(manager) = &self.memory_manager {
+                let session_id = self.session.id().to_string();
+                hermes_tools::memory_provider::with_manager(manager, |manager| {
+                    manager.on_session_switch(&session_id, "", false, true);
+                });
+            }
+            say(
+                self.json,
+                "  Chat turn undone to match restored file state.",
+            );
+        }
         Ok(())
     }
 
@@ -4835,6 +5128,10 @@ pub async fn run(setup: Setup) -> Result<()> {
     let session_yolo = Arc::new(AtomicBool::new(false));
     tools.use_session_yolo(Arc::clone(&session_yolo));
     tools.scope_process_registry(session.id());
+    let checkpoints = tools.checkpoint_manager();
+    if let Some(manager) = &checkpoints {
+        manager.set_session_id(session.id().as_str());
+    }
     let tools = InteractiveTools {
         inner: tools,
         session_yolo,
@@ -4876,6 +5173,7 @@ pub async fn run(setup: Setup) -> Result<()> {
         plugin_host,
         memory_manager,
         subagents,
+        checkpoints,
     };
     let tty = io::stdin().is_terminal();
     let mut delete = false;
@@ -4980,6 +5278,7 @@ pub async fn run(setup: Setup) -> Result<()> {
         repl.model.set_api_note(repl.pending_note.take());
         repl.agent_started = true;
         repl.upgrade_cache_tier_if_paused();
+        repl.tools.inner.begin_turn();
         let result = {
             let mut tracked =
                 hermes_providers::prompt_cache_lifecycle::PromptCacheTrackingSession::new(

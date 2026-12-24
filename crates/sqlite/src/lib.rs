@@ -3556,9 +3556,9 @@ pub async fn seed_session(
         let calls = tool_call_total(&messages) as u64;
         if !messages.is_empty() {
             let mut insert = transaction
-                .prepare("INSERT INTO messages(session_id, payload) VALUES (?1, ?2)")?;
+                .prepare("INSERT INTO messages(session_id, payload, timestamp) VALUES (?1, ?2, ?3)")?;
             for message in &messages {
-                insert.execute(params![id.as_str(), serde_json::to_string(message)?])?;
+                insert.execute(params![id.as_str(), serde_json::to_string(message)?, now])?;
             }
             bump_session_counters(&transaction, id.as_str(), count(appended), count(calls))?;
         }
@@ -4839,6 +4839,9 @@ impl SqliteSession {
         let appended_calls = count(tool_call_total(messages) as u64);
         let path = self.db_path.clone();
         let id = self.id.to_string();
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |elapsed| elapsed.as_secs_f64());
         let finished_call = finished_call.map(str::to_owned);
         // Keep a reference to the lease until this worker exits, even if its awaiter is dropped.
         let lock = Arc::clone(&self.lock);
@@ -4856,10 +4859,11 @@ impl SqliteSession {
                 }
             }
             {
-                let mut insert = transaction
-                    .prepare("INSERT INTO messages(session_id, payload) VALUES (?1, ?2)")?;
+                let mut insert = transaction.prepare(
+                    "INSERT INTO messages(session_id, payload, timestamp) VALUES (?1, ?2, ?3)",
+                )?;
                 for payload in payloads {
-                    insert.execute(params![id, payload])?;
+                    insert.execute(params![id, payload, timestamp])?;
                 }
             }
             bump_session_counters(&transaction, &id, appended, appended_calls)?;

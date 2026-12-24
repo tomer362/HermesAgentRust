@@ -290,6 +290,7 @@ impl TurnRunner for ProfileBackend {
                 timeout: clarify_timeout,
             }));
         }
+        tools.begin_turn();
         let approvals = match SqliteApprovalGrants::open(self.profile_root.clone()).await {
             Ok(grants) => SessionApprovals::with_shared_grants(
                 request.session_id.clone(),
@@ -593,6 +594,13 @@ impl ProfileBackend {
         }
         let mut tools = Tools::new(self.fixture.is_some(), &toolsets, workspace, &root)
             .with_mcp_tools(mcp.tools);
+        if let Some(manager) = hermes_tools::checkpoints::CheckpointManager::from_profile_config(
+            &root,
+            &raw_config,
+            Some(request.session_id.as_str()),
+        ) {
+            tools = tools.with_checkpoint_manager(manager);
+        }
         if let Some(search_config) = hermes_tools::deferral::config_from_yaml(&raw_config) {
             tools = tools.with_tool_search(search_config);
         }

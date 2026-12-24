@@ -490,6 +490,11 @@ impl GatewayRouter {
                 self.stop(&key, &platform, &event).await;
                 return;
             }
+            if command == "/rollback" {
+                let reply = self.rollback_reply(&key, &args).await;
+                self.send_reply(&platform, &event, &reply).await;
+                return;
+            }
             if command == "/queue" {
                 let payload = args.trim().to_owned();
                 if payload.is_empty() && event.media.is_empty() {
@@ -525,6 +530,143 @@ impl GatewayRouter {
         }
         self.admit(key, platform, event, InboundCommand::Auto, resumed)
             .await;
+    }
+
+    async fn rollback_reply(&self, key: &str, arg: &str) -> String {
+        let profile_root = self.profile_root.clone();
+        let session_id = self
+            .routes
+            .get(key)
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| key.to_owned());
+        let cwd = std::env::var_os("TERMINAL_CWD")
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let arg = arg.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let source = hermes_config::profile_config::read_config(&profile_root)
+                .unwrap_or_default();
+            let Some(manager) =
+                hermes_tools::checkpoints::CheckpointManager::from_profile_config(
+                    &profile_root,
+                    &source,
+                    Some(&session_id),
+                )
+            else {
+                return "Checkpoints are not enabled.\nEnable in config.yaml:\n```\ncheckpoints:\n  enabled: true\n```".to_owned();
+            };
+            let cwd = cwd.to_string_lossy().into_owned();
+            let tokens: Vec<&str> = arg.split_whitespace().collect();
+            let restore_all = tokens.iter().any(|token| {
+                matches!(token.to_ascii_lowercase().as_str(), "--all" | "--force")
+            });
+            let args: Vec<&str> = tokens
+                .into_iter()
+                .filter(|token| {
+                    !matches!(token.to_ascii_lowercase().as_str(), "--all" | "--force")
+                })
+                .collect();
+            if args.is_empty() {
+                return hermes_tools::checkpoints::format_checkpoint_list(
+                    &manager.list_checkpoints(&cwd),
+                    &cwd,
+                );
+            }
+            if args[0].eq_ignore_ascii_case("diff") {
+                if args.len() < 2 {
+                    return "Usage: /rollback diff <N>".to_owned();
+                }
+                let checkpoints = manager.list_checkpoints(&cwd);
+                if checkpoints.is_empty() {
+                    return format!("No checkpoints found for {cwd}");
+                }
+                let hash = match hermes_tools::checkpoints::resolve_checkpoint_ref(
+                    &checkpoints,
+                    args[1],
+                ) {
+                    Ok(hash) => hash,
+                    Err(error) => return error,
+                };
+                let result = manager.diff(&cwd, &hash);
+                if !result.success {
+                    return format!(
+                        "\u{274c} {}",
+                        result.error.unwrap_or_else(|| "Could not generate diff".into())
+                    );
+                }
+                if result.stat.is_empty() && result.diff.is_empty() {
+                    return "No changes since this checkpoint.".to_owned();
+                }
+                let mut output = String::new();
+                if !result.stat.is_empty() {
+                    output.push_str(&result.stat);
+                    output.push('\n');
+                }
+                if !result.diff.is_empty() {
+                    let lines: Vec<&str> = result.diff.lines().collect();
+                    output.push_str(&lines[..lines.len().min(80)].join("\n"));
+                }
+                return output.trim().to_owned();
+            }
+            let checkpoints = manager.list_checkpoints(&cwd);
+            if checkpoints.is_empty() {
+                return format!("No checkpoints found for {cwd}");
+            }
+            let hash = match hermes_tools::checkpoints::resolve_checkpoint_ref(
+                &checkpoints,
+                args[0],
+            ) {
+                Ok(hash) => hash,
+                Err(error) => return error,
+            };
+            let file_path = args.get(1).copied();
+            let safe = !restore_all && file_path.is_none();
+            let result = manager.restore(&cwd, &hash, file_path, safe);
+            if !result.success {
+                return format!(
+                    "\u{274c} {}",
+                    result.error.unwrap_or_else(|| "Restore failed".into())
+                );
+            }
+            let restored_to = result.restored_to.unwrap_or_default();
+            let reason = result.reason.unwrap_or_default();
+            let mut output = match file_path {
+                Some(file) => format!(
+                    "\u{2705} Restored {file} from checkpoint {restored_to}: {reason}"
+                ),
+                None => format!("Restored to checkpoint {restored_to}: {reason}"),
+            };
+            output.push_str("\nA pre-rollback snapshot was saved automatically.");
+            for (field, label) in [
+                (&result.skipped_user_edits, "\u{21b7} Kept your hand-edits"),
+                (
+                    &result.skipped_oversize,
+                    "\u{21b7} Kept (too large for checkpoints, no stored copy to revert to)",
+                ),
+                (&result.failed_deletes, "\u{26a0}\u{fe0f} Could not remove (left in place)"),
+            ] {
+                if let Some(files) = field.as_ref().filter(|files| !files.is_empty()) {
+                    let mut shown = files
+                        .iter()
+                        .take(5)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if files.len() > 5 {
+                        shown.push_str(&format!(" (+{} more)", files.len() - 5));
+                    }
+                    output.push('\n');
+                    output.push_str(&format!("{label}: {shown}"));
+                    if label.contains("hand-edits") {
+                        output.push_str("\nUse /rollback <N> --all to restore those too.");
+                    }
+                }
+            }
+            output
+        })
+        .await
+        .unwrap_or_else(|_| TURN_ERROR_REPLY.to_owned())
     }
 
     async fn send_reply(&self, platform: &Arc<dyn Platform>, event: &MessageEvent, text: &str) {

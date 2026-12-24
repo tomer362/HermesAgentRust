@@ -2633,6 +2633,13 @@ async fn run() -> Result<()> {
                 .map_err(anyhow::Error::from_boxed)
                 .context("open session")?;
             let session_id = session.id().to_string();
+            if let Some(manager) = hermes_tools::checkpoints::CheckpointManager::from_profile_config(
+                &root,
+                &profiles::read_config(&root)?,
+                Some(&session_id),
+            ) {
+                tools = tools.with_checkpoint_manager(manager);
+            }
             let clock_store = std::sync::Arc::new(
                 hermes_providers::prompt_cache_lifecycle::MemoryClockStore::new(),
             );
@@ -2696,6 +2703,7 @@ async fn run() -> Result<()> {
                 .await?;
             } else {
                 let input = query.map_or(TurnInput::Retry, TurnInput::New);
+                tools.begin_turn();
                 let result = {
                     let mut tracked =
                         hermes_providers::prompt_cache_lifecycle::PromptCacheTrackingSession::new(
