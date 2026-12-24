@@ -598,28 +598,29 @@ pub fn dashboard_workspace_listing(profile: &Path) -> Result<Value, String> {
                 archived,
             ) = row.map_err(|error| error.to_string())?;
             let mut folders = Vec::new();
-            if table_exists("project_folders") {
-                if let Ok(mut folder_statement) = connection.prepare(
+            if table_exists("project_folders")
+                && let Ok(mut folder_statement) = connection.prepare(
                     "SELECT path, COALESCE(label, ''), COALESCE(is_primary, 0), COALESCE(added_at, 0)
                      FROM project_folders WHERE project_id = ?1
                      ORDER BY is_primary DESC, added_at ASC",
-                ) && let Ok(folder_rows) = folder_statement.query_map([&id], |row| {
+                )
+                && let Ok(folder_rows) = folder_statement.query_map([&id], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, i64>(2)?,
                         row.get::<_, i64>(3)?,
                     ))
-                }) {
-                    for folder in folder_rows.flatten() {
-                        let (folder_path, label, is_primary, added_at) = folder;
-                        folders.push(json!({
-                            "path": folder_path,
-                            "label": if label.is_empty() { Value::Null } else { json!(label) },
-                            "is_primary": is_primary != 0,
-                            "added_at": added_at,
-                        }));
-                    }
+                })
+            {
+                for folder in folder_rows.flatten() {
+                    let (folder_path, label, is_primary, added_at) = folder;
+                    folders.push(json!({
+                        "path": folder_path,
+                        "label": if label.is_empty() { Value::Null } else { json!(label) },
+                        "is_primary": is_primary != 0,
+                        "added_at": added_at,
+                    }));
                 }
             }
             let primary = if primary_path.is_empty() {
@@ -646,34 +647,35 @@ pub fn dashboard_workspace_listing(profile: &Path) -> Result<Value, String> {
             }));
         }
     }
-    if table_exists("discovered_repos") {
-        if let Ok(mut statement) = connection.prepare(
+    if table_exists("discovered_repos")
+        && let Ok(mut statement) = connection.prepare(
             "SELECT root, COALESCE(label, ''), COALESCE(last_seen, 0)
              FROM discovered_repos ORDER BY last_seen DESC",
-        ) && let Ok(rows) = statement.query_map([], |row| {
+        )
+        && let Ok(rows) = statement.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, i64>(2)?,
             ))
-        }) {
-            for row in rows.flatten() {
-                let (root, label, last_seen) = row;
-                let label = if label.is_empty() {
-                    Path::new(&root)
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or(root.as_str())
-                        .to_owned()
-                } else {
-                    label
-                };
-                repos.push(json!({
-                    "root": root,
-                    "label": label,
-                    "last_seen": last_seen,
-                }));
-            }
+        })
+    {
+        for row in rows.flatten() {
+            let (root, label, last_seen) = row;
+            let label = if label.is_empty() {
+                Path::new(&root)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(root.as_str())
+                    .to_owned()
+            } else {
+                label
+            };
+            repos.push(json!({
+                "root": root,
+                "label": label,
+                "last_seen": last_seen,
+            }));
         }
     }
     Ok(json!({"projects": projects, "repos": repos}))

@@ -821,10 +821,10 @@ async fn run_keepalive_pty(
     let (session, created) = match attached_result {
         Ok(result) => result,
         Err(error) => {
-            if !marker_preexisting {
-                if let (Some(channel), Some(path)) = (channel.as_deref(), marker_path.as_deref()) {
-                    pty::discard_marker(&markers, Some(channel), path);
-                }
+            if !marker_preexisting
+                && let (Some(channel), Some(path)) = (channel.as_deref(), marker_path.as_deref())
+            {
+                pty::discard_marker(&markers, Some(channel), path);
             }
             send_pty_start_failure(socket, format!("Chat unavailable: {error}")).await;
             return;
@@ -834,10 +834,10 @@ async fn run_keepalive_pty(
         if let (Some(channel), Some(path)) = (channel.as_deref(), marker_path.as_deref()) {
             pty::ensure_marker_mapping(&markers, channel, path);
         }
-    } else if !marker_preexisting {
-        if let (Some(channel), Some(path)) = (channel.as_deref(), marker_path.as_deref()) {
-            pty::discard_marker(&markers, Some(channel), path);
-        }
+    } else if !marker_preexisting
+        && let (Some(channel), Some(path)) = (channel.as_deref(), marker_path.as_deref())
+    {
+        pty::discard_marker(&markers, Some(channel), path);
     }
 
     let (mut sink, mut incoming) = socket.split();

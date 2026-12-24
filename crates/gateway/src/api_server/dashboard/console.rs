@@ -344,13 +344,12 @@ fn rejection_for(tokens: &[String]) -> Option<String> {
             "`hermes {first}` is not available in Hermes Console."
         ));
     }
-    if let Some(second) = tokens.get(1) {
-        if let Some((_, _, message)) = BLOCKED_PAIRS
+    if let Some(second) = tokens.get(1)
+        && let Some((_, _, message)) = BLOCKED_PAIRS
             .iter()
             .find(|(head, tail, _)| *head == first && *tail == second.as_str())
-        {
-            return Some((*message).to_owned());
-        }
+    {
+        return Some((*message).to_owned());
     }
     None
 }
