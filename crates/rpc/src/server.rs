@@ -432,6 +432,11 @@ impl RpcServer {
             "subagent.steer" => self.subagent_steer(params)?,
             "subagent.interrupt" => self.subagent_interrupt(params)?,
             "subagent.continue" => self.subagent_continue(params)?,
+            "bot_relay.roster.sync" => self.bot_relay_roster_sync(params)?,
+            "bot_relay.outbox.drain" => self.bot_relay_outbox_drain(params)?,
+            "bot_relay.reply" => self.bot_relay_reply(params)?,
+            "bot_relay.deliver" => self.bot_relay_deliver(params)?,
+            "bot_delivery.list" => self.bot_delivery_list(params)?,
             "prompt.submit" => {
                 return self.prompt_submit(request, peer).await;
             }
@@ -5993,6 +5998,138 @@ fn format_skills_list_text(rows: &[(String, String, String)]) -> String {
     lines.join("\n")
 }
 
+impl RpcServer {
+    fn bot_install_root(&self) -> PathBuf {
+        hermes_tools::messaging::roster::install_root(&self.inner.profile_root)
+    }
+
+    fn bot_relay_roster_sync(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let root = self.bot_install_root();
+        let agents = params
+            .get("agents")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let count = hermes_tools::messaging::relay::write_remote_roster(&root, &agents, now_secs())
+            .map_err(|error| RpcError::new(5090, error))?;
+        Ok(json!({"count": count}))
+    }
+
+    fn bot_relay_outbox_drain(&self, _params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let root = self.bot_install_root();
+        let envelopes: Vec<Value> =
+            hermes_tools::messaging::relay::claim_pending_envelopes(&root, now_secs())
+                .into_iter()
+                .map(|envelope| envelope.to_value())
+                .collect();
+        Ok(json!({"envelopes": envelopes}))
+    }
+
+    fn bot_relay_reply(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let id = param_string(params, "id");
+        if id.is_empty() {
+            return Err(RpcError::new(4093, "id required"));
+        }
+        let root = self.bot_install_root();
+        let reply = params
+            .get("reply")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let error = params
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let reason = params
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        hermes_tools::messaging::relay::write_reply(&root, &id, reply, error, reason, now_secs())
+            .map_err(|message| {
+            if message.contains("invalid envelope id") {
+                RpcError::new(4094, message)
+            } else {
+                RpcError::new(5095, message)
+            }
+        })?;
+        Ok(json!({"ok": true}))
+    }
+
+    fn bot_relay_deliver(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let id = param_string(params, "id");
+        if !hermes_tools::messaging::dm::valid_delivery_id(&id) {
+            return Err(RpcError::new(4090, "invalid_params")
+                .with_data(json!({"reason": "invalid_params"})));
+        }
+        let profile = param_string(params, "profile");
+        let valid = !profile.is_empty()
+            && profile.len() <= 64
+            && profile
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric())
+            && profile
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-');
+        let message = params
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !valid || message.trim().is_empty() {
+            return Err(RpcError::new(4090, "invalid_params")
+                .with_data(json!({"reason": "invalid_params"})));
+        }
+        let root = self.bot_install_root();
+        let roster = hermes_tools::messaging::roster::discover_roster(&self.inner.profile_root);
+        let resolved = if profile.eq_ignore_ascii_case("hermes") {
+            roster.profile_for_handle("hermes")
+        } else {
+            profile.to_lowercase()
+        };
+        if !roster
+            .profiles
+            .iter()
+            .any(|profile| profile.name == resolved)
+        {
+            return Err(
+                RpcError::new(4092, format!("no profile '{profile}' on this gateway"))
+                    .with_data(json!({"reason": "unknown_profile"})),
+            );
+        }
+        // The Desktop relay forwards to the target profile's canonical Bot Chat authority. This
+        // port has no long-lived profile authority process; fail closed with the typed refusal the
+        // sender retries on instead of spawning an unsupervised CLI turn.
+        let _ = root;
+        Err(RpcError::new(5094, "profile authority is not ready")
+            .with_data(json!({"reason": "runtime_unavailable"})))
+    }
+
+    fn bot_delivery_list(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let root = self.bot_install_root();
+        let roster = hermes_tools::messaging::roster::discover_roster(&self.inner.profile_root);
+        let profile = params
+            .get("profile")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("default");
+        let resolved = if profile.eq_ignore_ascii_case("hermes") {
+            roster.profile_for_handle("hermes")
+        } else {
+            profile.to_lowercase()
+        };
+        if !roster.profiles.iter().any(|entry| entry.name == resolved) {
+            return Err(
+                RpcError::new(4092, format!("no profile '{profile}' on this gateway"))
+                    .with_data(json!({"reason": "unknown_profile"})),
+            );
+        }
+        let rows =
+            hermes_tools::messaging::dm::list_sender_deliveries(&root, &resolved, now_secs(), None)
+                .map_err(|error| RpcError::new(5096, error))?;
+        Ok(json!({"sender": resolved, "deliveries": rows}))
+    }
+}
+
 fn config_flag(root: &Path, path: &str) -> bool {
     let raw = hermes_config::profile_config::read_config(root).unwrap_or_default();
     let merged = hermes_config::document::merged_config(&raw).unwrap_or(Value::Null);
@@ -6139,6 +6276,19 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
         "subagent.steer" => Some(&["session_id", "profile", "subagent_id", "text"]),
         "subagent.interrupt" => Some(&["session_id", "profile", "subagent_id"]),
         "subagent.continue" => Some(&["session_id", "profile", "subagent_id", "message"]),
+        "bot_relay.roster.sync" => Some(&["agents"]),
+        "bot_relay.outbox.drain" => Some(&[]),
+        "bot_relay.reply" => Some(&["id", "reply", "error", "reason"]),
+        "bot_relay.deliver" => Some(&[
+            "id",
+            "profile",
+            "message",
+            "from_profile",
+            "from_handle",
+            "from_connection",
+            "author",
+        ]),
+        "bot_delivery.list" => Some(&["profile"]),
         "session.close" => Some(&["session_id", "profile"]),
         "session.delete" => Some(&["session_id", "profile"]),
         "session.active_list" => Some(&["profile", "current_session_id"]),
