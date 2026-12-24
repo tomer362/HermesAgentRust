@@ -553,11 +553,15 @@ fn plugins_local_git_archive_install_update_and_fake_git_seam() {
             .contains("version: 3.0.0")
     );
     assert_eq!(
-        fs::read_to_string(target.join("config.yaml")).unwrap(),
+        fs::read_to_string(target.join("config.yaml"))
+            .unwrap()
+            .replace("\r\n", "\n"),
         "user: value\n"
     );
     assert_eq!(
-        fs::read_to_string(target.join("data/state.txt")).unwrap(),
+        fs::read_to_string(target.join("data/state.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
         "keep me\n"
     );
     let metadata: Value = serde_json::from_str(
