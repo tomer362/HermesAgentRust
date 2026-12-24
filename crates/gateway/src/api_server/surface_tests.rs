@@ -44,6 +44,7 @@ fn test_state() -> (TempDir, GatewayState) {
         runs: Arc::new(super::runs::RunRegistry::durable(0, root.clone()).unwrap()),
         idempotency: Arc::new(IdempotencyCache::new()),
         session_chat_idempotency: Arc::new(IdempotencyCache::new()),
+        session_stream_idempotency: Arc::new(IdempotencyCache::new()),
         responses: Arc::new(SqliteResponseStore::open(root.clone()).unwrap()),
         response_locks: Arc::new(ResponseLocks::default()),
         processes: Arc::default(),

@@ -150,6 +150,20 @@ impl ChatModel {
         Ok(self)
     }
 
+    /// Apply a per-request service-tier override on routes that carry one (`chat_completions`,
+    /// `codex_responses`). Other wire adapters keep their existing request shape.
+    pub fn set_service_tier(&mut self, service_tier: Option<String>) {
+        let service_tier = service_tier
+            .map(|tier| tier.trim().to_owned())
+            .filter(|tier| !tier.is_empty());
+        match self {
+            Self::Fixture(_) => {}
+            Self::Completions(model) => model.service_tier = service_tier,
+            Self::Messages(_) | Self::Bedrock(_) | Self::Gemini(_) => {}
+            Self::Responses(model) => model.service_tier = service_tier,
+        }
+    }
+
     /// Merge a custom provider's `extra_body` into every request body.
     pub fn with_extra_body(mut self, extra_body: Option<serde_json::Value>) -> Self {
         let extra_body = extra_body
@@ -448,6 +462,7 @@ pub struct Completions {
     system_prompt: Option<String>,
     reasoning_route: reasoning_replay::ChatRoute,
     reasoning: Option<hermes_config::model::ReasoningConfig>,
+    service_tier: Option<String>,
     summary_model: Option<String>,
     headers: Vec<(String, String)>,
     tls: TlsConfig,
@@ -501,6 +516,7 @@ impl Completions {
             system_prompt,
             reasoning_route,
             reasoning: None,
+            service_tier: None,
             summary_model: None,
             headers: Vec::new(),
             tls: TlsConfig::default(),
@@ -886,6 +902,9 @@ impl Completions {
         }
         policy.apply_to_body(&mut body);
         apply_extra_body(&mut body, &self.extra_body);
+        if let Some(tier) = self.service_tier.as_deref() {
+            body["service_tier"] = json!(tier);
+        }
         if let Some(trace) = &self.request_trace {
             trace.record(
                 "chat_completions",

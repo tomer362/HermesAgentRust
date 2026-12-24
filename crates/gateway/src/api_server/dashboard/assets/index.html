@@ -86,8 +86,40 @@
       <button type="button" id="chat-ws-connect" class="secondary">Connect WS</button>
       <span id="chat-ws-state" class="muted small">SSE</span>
     </div>
+    <div class="chat-options" aria-label="Chat runtime options">
+      <label>Route <input id="chat-route" type="text" placeholder="model_routes alias"></label>
+      <label>Provider <input id="chat-provider" type="text" placeholder="provider"></label>
+      <label>Model <input id="chat-model" type="text" placeholder="model id"></label>
+      <label>Reasoning
+        <select id="chat-reasoning">
+          <option value="">profile default</option>
+          <option value="none">none</option>
+          <option value="minimal">minimal</option>
+          <option value="low">low</option>
+          <option value="medium">medium</option>
+          <option value="high">high</option>
+          <option value="xhigh">xhigh</option>
+          <option value="max">max</option>
+          <option value="ultra">ultra</option>
+        </select>
+      </label>
+      <label>Service tier
+        <select id="chat-service-tier">
+          <option value="">profile default</option>
+          <option value="normal">normal</option>
+          <option value="priority">priority</option>
+          <option value="fast">fast</option>
+          <option value="ultrafast">ultrafast</option>
+        </select>
+      </label>
+      <label class="chat-check"><input id="chat-lock" type="checkbox"> Lock session model</label>
+      <button type="button" id="chat-model-lock" class="secondary">Apply model lock</button>
+    </div>
     <div id="chat-transcript" class="chat-transcript" aria-live="polite"></div>
-    <div id="chat-status" class="muted"></div>
+    <div class="chat-status-row">
+      <div id="chat-status" class="muted"></div>
+      <button type="button" id="chat-stop" class="secondary hidden">Stop run</button>
+    </div>
     <form id="chat-form" class="chat-form">
       <textarea id="chat-input" rows="3" placeholder="Write a message…" required></textarea>
       <button type="submit">Send</button>
