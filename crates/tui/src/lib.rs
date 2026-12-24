@@ -13,7 +13,9 @@ pub mod app;
 pub mod client;
 pub mod clipboard;
 pub mod markdown;
+pub mod marker;
 pub mod protocol;
+pub mod sidecar;
 pub mod theme;
 pub mod transport;
 pub mod ui;
@@ -24,6 +26,8 @@ pub use app::{
     SlashCommandDef, StreamingTurn, TranscriptEntry, plan_gateway_recovery,
 };
 pub use client::{ClientIncoming, RpcClient, RpcConnection, spawn_client};
+pub use marker::write_active_session_file;
+pub use sidecar::SidecarPublisher;
 pub use theme::{Theme, ThemeName};
 pub use transport::{
     BoxedFrameIo, ChildStdioIo, FrameIo, StdioFrameIo, TransportError, WebSocketFrameIo,

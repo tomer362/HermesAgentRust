@@ -10,7 +10,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -51,10 +51,13 @@ use super::{
 
 mod audit;
 mod config_admin;
+mod console;
 mod env;
 mod memory;
 mod oidc;
 mod profiles_admin;
+mod pty;
+mod scope;
 mod session_depth;
 pub(super) use session_depth::{
     compat_bulk_delete, compat_empty_count, compat_empty_delete, compat_import,
@@ -63,6 +66,7 @@ pub(super) use session_depth::{
 };
 mod skills_admin;
 mod tools_admin;
+mod workspaces;
 mod ws;
 
 static STATE_WRITE_LOCK: Mutex<()> = Mutex::new(());
@@ -150,11 +154,19 @@ struct SessionRecord {
 struct TicketClaims {
     provider: &'static str,
     identity: Identity,
+    socket: Option<String>,
+    profile: Option<String>,
+    session_id: Option<String>,
 }
 
 struct TicketRecord {
     expires_at: Instant,
     claims: TicketClaims,
+}
+
+struct WsConnectionRecord {
+    session_id: Option<String>,
+    cancel: CancellationToken,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -174,6 +186,12 @@ pub(super) struct DashboardState {
     login_attempts: Mutex<HashMap<String, VecDeque<Instant>>>,
     reveal_attempts: Mutex<VecDeque<Instant>>,
     event_channels: Mutex<HashMap<String, tokio::sync::broadcast::Sender<String>>>,
+    pty_markers: pty::MarkerMap,
+    pty_registry: pty::PtyRegistry,
+    terminal_runner: Arc<dyn pty::TerminalRunner>,
+    internal_credential: Mutex<Option<String>>,
+    ws_connections: Mutex<HashMap<u64, WsConnectionRecord>>,
+    next_ws_connection: AtomicU64,
 }
 
 impl DashboardState {
@@ -197,6 +215,21 @@ impl DashboardState {
         explicit_token: bool,
         oidc: Option<Arc<oidc::OidcClient>>,
     ) -> Self {
+        Self::with_token_and_runner(
+            token,
+            explicit_token,
+            oidc,
+            Arc::new(pty::ExecTerminalRunner::local()),
+        )
+    }
+
+    pub(in crate::api_server::dashboard) fn with_token_and_runner(
+        token: String,
+        explicit_token: bool,
+        oidc: Option<Arc<oidc::OidcClient>>,
+        terminal_runner: Arc<dyn pty::TerminalRunner>,
+    ) -> Self {
+        let pty_registry = pty::PtyRegistry::new(Arc::clone(&terminal_runner));
         Self {
             token: Arc::from(token),
             explicit_token,
@@ -211,7 +244,101 @@ impl DashboardState {
             login_attempts: Mutex::default(),
             reveal_attempts: Mutex::default(),
             event_channels: Mutex::default(),
+            pty_markers: Arc::new(Mutex::default()),
+            pty_registry,
+            terminal_runner,
+            internal_credential: Mutex::default(),
+            ws_connections: Mutex::default(),
+            next_ws_connection: AtomicU64::new(1),
         }
+    }
+
+    pub(in crate::api_server::dashboard) fn pty_registry(&self) -> &pty::PtyRegistry {
+        &self.pty_registry
+    }
+
+    pub(in crate::api_server::dashboard) fn pty_markers(&self) -> pty::MarkerMap {
+        Arc::clone(&self.pty_markers)
+    }
+
+    pub(in crate::api_server::dashboard) fn terminal_runner(&self) -> Arc<dyn pty::TerminalRunner> {
+        Arc::clone(&self.terminal_runner)
+    }
+
+    /// Credential a server-spawned PTY child uses for `/api/ws` and `/api/pub`: the
+    /// process-lifetime internal credential when auth is required, otherwise the deployment token.
+    pub(in crate::api_server::dashboard) fn sidecar_credential(&self) -> (&'static str, String) {
+        if self.auth_required() {
+            ("internal", self.internal_credential())
+        } else {
+            ("token", self.token.to_string())
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::api_server::dashboard) fn internal_credential_for_test(&self) -> String {
+        self.internal_credential()
+    }
+
+    fn internal_credential(&self) -> String {
+        let mut slot = self
+            .internal_credential
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(random_secret());
+        }
+        slot.clone().unwrap_or_default()
+    }
+
+    fn internal_credential_matches(&self, candidate: &str) -> bool {
+        let slot = self
+            .internal_credential
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.as_deref().is_some_and(|expected| {
+            !candidate.is_empty() && bool::from(candidate.as_bytes().ct_eq(expected.as_bytes()))
+        })
+    }
+
+    fn register_ws_connection(&self, session_id: Option<String>) -> (u64, CancellationToken) {
+        let id = self.next_ws_connection.fetch_add(1, Ordering::Relaxed);
+        let cancel = CancellationToken::new();
+        let mut connections = self
+            .ws_connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        connections.insert(
+            id,
+            WsConnectionRecord {
+                session_id,
+                cancel: cancel.clone(),
+            },
+        );
+        (id, cancel)
+    }
+
+    fn unregister_ws_connection(&self, id: u64) {
+        let mut connections = self
+            .ws_connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        connections.remove(&id);
+    }
+
+    fn revoke_session_connections(&self, session_id: &str) -> usize {
+        let connections = self
+            .ws_connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut closed = 0;
+        for record in connections.values() {
+            if record.session_id.as_deref() == Some(session_id) {
+                record.cancel.cancel();
+                closed += 1;
+            }
+        }
+        closed
     }
 
     pub(super) fn oidc(&self) -> Option<Arc<oidc::OidcClient>> {
@@ -439,11 +566,23 @@ impl DashboardState {
         }
     }
 
+    #[allow(dead_code)]
     fn mint_ticket(&self, principal: &Principal) -> String {
         self.mint_ticket_with_ttl(principal, Duration::from_secs(TICKET_TTL_SECONDS))
     }
 
+    #[allow(dead_code)]
     fn mint_ticket_with_ttl(&self, principal: &Principal, ttl: Duration) -> String {
+        self.mint_ticket_scoped(principal, None, None, ttl)
+    }
+
+    fn mint_ticket_scoped(
+        &self,
+        principal: &Principal,
+        socket: Option<String>,
+        profile: Option<String>,
+        ttl: Duration,
+    ) -> String {
         let ticket = random_secret();
         let now = Instant::now();
         let mut tickets = self
@@ -463,6 +602,9 @@ impl DashboardState {
                 claims: TicketClaims {
                     provider: principal.provider,
                     identity: principal.identity.clone(),
+                    socket,
+                    profile,
+                    session_id: principal.session_id.clone(),
                 },
             },
         );
@@ -471,18 +613,26 @@ impl DashboardState {
 
     fn consume_ticket(&self, ticket: &str) -> Result<TicketClaims, &'static str> {
         let now = Instant::now();
-        let mut tickets = self
-            .tickets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        tickets.retain(|_, record| record.expires_at > now);
-        let Some(record) = tickets.remove(ticket) else {
-            return Err("ticket_invalid");
+        let claims = {
+            let mut tickets = self
+                .tickets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tickets.retain(|_, record| record.expires_at > now);
+            let Some(record) = tickets.remove(ticket) else {
+                return Err("ticket_invalid");
+            };
+            if record.expires_at <= now {
+                return Err("ticket_invalid");
+            }
+            record.claims
         };
-        if record.expires_at <= now {
-            return Err("ticket_invalid");
+        if let Some(session_id) = claims.session_id.as_deref()
+            && self.session_record(session_id).is_none()
+        {
+            return Err("invalid_or_expired_session");
         }
-        Ok(record.claims)
+        Ok(claims)
     }
 }
 
@@ -533,6 +683,7 @@ pub(super) struct Principal {
     pub(super) provider: &'static str,
     pub(super) via_cookie: bool,
     pub(super) identity: Identity,
+    pub(super) session_id: Option<String>,
 }
 
 impl Principal {
@@ -541,6 +692,7 @@ impl Principal {
             provider: "session-token",
             via_cookie,
             identity: Identity::local(),
+            session_id: None,
         }
     }
 }
@@ -644,6 +796,7 @@ fn authenticate(state: &DashboardState, headers: &HeaderMap) -> AuthOutcome {
                     provider: record.provider,
                     via_cookie: true,
                     identity: record.identity,
+                    session_id: Some(candidate),
                 });
             }
         }
@@ -868,6 +1021,7 @@ async fn refresh_cookie_session(state: &GatewayState, headers: &HeaderMap) -> Re
                     provider: record.provider,
                     via_cookie: true,
                     identity,
+                    session_id: Some(session_id.clone()),
                 },
                 session_id,
             }
@@ -883,6 +1037,7 @@ async fn refresh_cookie_session(state: &GatewayState, headers: &HeaderMap) -> Re
                 ],
             );
             state.dashboard.revoke_session(&session_id);
+            state.dashboard.revoke_session_connections(&session_id);
             RefreshOutcome::Rejected
         }
         Err(oidc::OidcError::Unreachable(reason)) => {
@@ -1635,6 +1790,7 @@ pub(super) fn router(state: GatewayState) -> Router {
             "/api/memory/providers/{name}/config",
             get(memory::get_provider_config).put(memory::put_provider_config),
         )
+        .route("/api/chat/workspaces", get(workspaces::get_chat_workspaces))
         .route("/api/auth/providers", get(auth_providers))
         .route("/api/auth/me", get(auth_me))
         .route("/api/auth/ws-ticket", post(ws_ticket))
@@ -1871,10 +2027,16 @@ async fn auth_logout(
         );
     }
     let mut revoked = Vec::new();
+    let mut revoked_sessions = Vec::new();
     for candidate in session_cookie_candidates(&headers) {
         if let Some(record) = state.dashboard.revoke_session(&candidate) {
+            revoked_sessions.push(candidate);
             revoked.push(record);
         }
+    }
+    let mut closed_sockets = 0usize;
+    for session_id in &revoked_sessions {
+        closed_sockets += state.dashboard.revoke_session_connections(session_id);
     }
     let provider = revoked
         .first()
@@ -1891,6 +2053,7 @@ async fn auth_logout(
             ("provider", json!(provider)),
             ("user_id", json!(user_id)),
             ("ip", json!(client.0)),
+            ("sockets", json!(closed_sockets)),
         ],
     );
     if let Some(client) = state.dashboard.oidc() {
@@ -1937,7 +2100,51 @@ async fn ws_ticket(
     State(state): State<GatewayState>,
     Extension(principal): Extension<Principal>,
     Extension(client): Extension<ClientAddr>,
-) -> Json<Value> {
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let body_object = if body.is_empty() {
+        Map::new()
+    } else {
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(Value::Object(object)) => object,
+            Ok(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid JSON in request body"),
+            Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid JSON in request body"),
+        }
+    };
+    let field = |name: &str| -> Option<String> {
+        query
+            .get(name)
+            .map(|value| value.trim().to_owned())
+            .or_else(|| {
+                body_object
+                    .get(name)
+                    .and_then(Value::as_str)
+                    .map(|value| value.trim().to_owned())
+            })
+            .filter(|value| !value.is_empty())
+    };
+    let socket = match field("socket") {
+        None => None,
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "gateway" | "ws" => Some("gateway".to_owned()),
+            "pty" | "console" | "pub" | "events" => Some(raw.to_ascii_lowercase()),
+            other => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("Unknown WebSocket socket: {other}"),
+                );
+            }
+        },
+    };
+    let profile = match field("profile") {
+        None => None,
+        Some(raw) if raw.eq_ignore_ascii_case("current") => None,
+        Some(raw) => match scope::resolve_requested(&state, Some(&raw), false) {
+            Ok(resolved) => Some(resolved.name),
+            Err(error) => return json_error(error.status(), error.detail()),
+        },
+    };
     audit::log(
         &state.profile_root,
         "ws_ticket_minted",
@@ -1945,12 +2152,20 @@ async fn ws_ticket(
             ("provider", json!(principal.provider)),
             ("user_id", json!(principal.identity.user_id)),
             ("ip", json!(client.0)),
+            ("socket", json!(socket)),
+            ("profile", json!(profile)),
         ],
     );
     Json(json!({
-        "ticket": state.dashboard.mint_ticket(&principal),
+        "ticket": state.dashboard.mint_ticket_scoped(
+            &principal,
+            socket,
+            profile,
+            Duration::from_secs(TICKET_TTL_SECONDS),
+        ),
         "ttl_seconds": TICKET_TTL_SECONDS,
     }))
+    .into_response()
 }
 
 // ---------------------------------------------------------------------------

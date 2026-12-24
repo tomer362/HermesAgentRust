@@ -539,6 +539,148 @@ fn resolve_project(connection: &Connection, token: &str) -> Result<Option<Projec
     }))
 }
 
+/// Read the profile's `projects.db` (when present) into the dashboard chat workspace picker
+/// shape: active projects with their folders plus cached discovered git roots. Missing tables
+/// or an absent store contribute empty lists; this never creates the database.
+pub fn dashboard_workspace_listing(profile: &Path) -> Result<Value, String> {
+    let path = profile.join("projects.db");
+    let mut projects = Vec::new();
+    let mut repos = Vec::new();
+    if !path.is_file() {
+        return Ok(json!({"projects": projects, "repos": repos}));
+    }
+    let connection = Connection::open(&path).map_err(|error| error.to_string())?;
+    let table_exists = |name: &str| -> bool {
+        connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [name],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+    };
+    if table_exists("projects") {
+        let mut statement = connection
+            .prepare(
+                "SELECT id, slug, name, COALESCE(description, ''), COALESCE(icon, ''),
+                        COALESCE(color, ''), COALESCE(board_slug, ''), COALESCE(primary_path, ''),
+                        created_at, COALESCE(archived, 0)
+                 FROM projects WHERE COALESCE(archived, 0) = 0 ORDER BY created_at ASC",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, i64>(9)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        for row in rows {
+            let (
+                id,
+                slug,
+                name,
+                description,
+                icon,
+                color,
+                board_slug,
+                primary_path,
+                created_at,
+                archived,
+            ) = row.map_err(|error| error.to_string())?;
+            let mut folders = Vec::new();
+            if table_exists("project_folders")
+                && let Ok(mut folder_statement) = connection.prepare(
+                    "SELECT path, COALESCE(label, ''), COALESCE(is_primary, 0), COALESCE(added_at, 0)
+                     FROM project_folders WHERE project_id = ?1
+                     ORDER BY is_primary DESC, added_at ASC",
+                )
+                && let Ok(folder_rows) = folder_statement.query_map([&id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                })
+            {
+                for folder in folder_rows.flatten() {
+                    let (folder_path, label, is_primary, added_at) = folder;
+                    folders.push(json!({
+                        "path": folder_path,
+                        "label": if label.is_empty() { Value::Null } else { json!(label) },
+                        "is_primary": is_primary != 0,
+                        "added_at": added_at,
+                    }));
+                }
+            }
+            let primary = if primary_path.is_empty() {
+                folders
+                    .first()
+                    .and_then(|folder| folder.get("path"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            } else {
+                Some(primary_path)
+            };
+            projects.push(json!({
+                "id": id,
+                "slug": slug,
+                "name": name,
+                "description": if description.is_empty() { Value::Null } else { json!(description) },
+                "icon": if icon.is_empty() { Value::Null } else { json!(icon) },
+                "color": if color.is_empty() { Value::Null } else { json!(color) },
+                "board_slug": if board_slug.is_empty() { Value::Null } else { json!(board_slug) },
+                "primary_path": primary,
+                "folders": folders,
+                "created_at": created_at,
+                "archived": archived != 0,
+            }));
+        }
+    }
+    if table_exists("discovered_repos")
+        && let Ok(mut statement) = connection.prepare(
+            "SELECT root, COALESCE(label, ''), COALESCE(last_seen, 0)
+             FROM discovered_repos ORDER BY last_seen DESC",
+        )
+        && let Ok(rows) = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+    {
+        for row in rows.flatten() {
+            let (root, label, last_seen) = row;
+            let label = if label.is_empty() {
+                Path::new(&root)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(root.as_str())
+                    .to_owned()
+            } else {
+                label
+            };
+            repos.push(json!({
+                "root": root,
+                "label": label,
+                "last_seen": last_seen,
+            }));
+        }
+    }
+    Ok(json!({"projects": projects, "repos": repos}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
