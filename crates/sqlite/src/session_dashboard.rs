@@ -598,13 +598,10 @@ fn compression_tip(
 ) -> String {
     let mut current = id.to_owned();
     let mut seen: HashSet<String> = HashSet::from([id.to_owned()]);
-    loop {
-        let Some(next) = children
-            .get(&current)
-            .and_then(|list| list.iter().find(|candidate| !seen.contains(*candidate)))
-        else {
-            break;
-        };
+    while let Some(next) = children
+        .get(&current)
+        .and_then(|list| list.iter().find(|candidate| !seen.contains(*candidate)))
+    {
         if !seen.insert(next.clone()) {
             break;
         }
@@ -874,10 +871,8 @@ pub fn dashboard_list_sessions(
                     return false;
                 }
             }
-            "exclude" => {
-                if session.archived && !(session.pinned && query.pinned != Some(false)) {
-                    return false;
-                }
+            "exclude" if session.archived && !(session.pinned && query.pinned != Some(false)) => {
+                return false;
             }
             _ => {}
         }
@@ -1880,6 +1875,7 @@ pub fn dashboard_session_messages_around(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn dashboard_session_messages(
     root: &Path,
     session_id: &str,
@@ -1994,10 +1990,10 @@ fn receipt_digest(
         "payload": payload,
         "expected_revision": expected_revision,
     });
-    if let Some(generation) = expected_generation {
-        if let Some(object) = fingerprint.as_object_mut() {
-            object.insert("expected_generation".to_owned(), json!(generation));
-        }
+    if let Some(generation) = expected_generation
+        && let Some(object) = fingerprint.as_object_mut()
+    {
+        object.insert("expected_generation".to_owned(), json!(generation));
     }
     sha256_hex(canonical_json(&fingerprint).as_bytes())
 }
@@ -3046,21 +3042,18 @@ fn validate_import_message(message: &Value, index: usize) -> Result<(), String> 
         ));
     }
     let message_path = format!("session.messages[{index}]");
-    if let Some(content) = object.get("content") {
-        match content {
-            Value::Number(number) => {
-                if number.as_i64().is_none() && number.as_u64().is_some() {
-                    return Err(format!(
-                        "{message_path}.content is outside SQLite's integer range"
-                    ));
-                }
-                if let Some(value) = number.as_f64()
-                    && !value.is_finite()
-                {
-                    return Err(format!("non-finite number at {message_path}.content"));
-                }
-            }
-            _ => {}
+    if let Some(content) = object.get("content")
+        && let Value::Number(number) = content
+    {
+        if number.as_i64().is_none() && number.as_u64().is_some() {
+            return Err(format!(
+                "{message_path}.content is outside SQLite's integer range"
+            ));
+        }
+        if let Some(value) = number.as_f64()
+            && !value.is_finite()
+        {
+            return Err(format!("non-finite number at {message_path}.content"));
         }
     }
     for field in [

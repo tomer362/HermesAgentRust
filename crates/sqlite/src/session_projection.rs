@@ -106,10 +106,8 @@ fn dict_text(content: &Value, inline_images: bool) -> String {
         return text_part_text(content).unwrap_or("").to_owned();
     }
     if IMAGE_PART_TYPES.contains(&kind.as_str()) || kind == "input_image" {
-        if inline_images {
-            if let Some(url) = image_url(content).filter(|url| valid_image_url(url)) {
-                return url.to_owned();
-            }
+        if inline_images && let Some(url) = image_url(content).filter(|url| valid_image_url(url)) {
+            return url.to_owned();
         }
         return "[image]".to_owned();
     }
@@ -356,14 +354,13 @@ pub fn extract_steer_text(content: &Value) -> Option<String> {
     }
     let start = if let Some(index) = text.find(STEER_MARKER_OPEN) {
         index + STEER_MARKER_OPEN.len()
-    } else if let Some(index) = text.find(STEER_FALLBACK_OPEN) {
+    } else {
+        let index = text.find(STEER_FALLBACK_OPEN)?;
         text[index..]
             .find('\n')
             .map_or(index + STEER_FALLBACK_OPEN.len(), |offset| {
                 index + offset + 1
             })
-    } else {
-        return None;
     };
     let end = text[start..]
         .find(STEER_MARKER_CLOSE)

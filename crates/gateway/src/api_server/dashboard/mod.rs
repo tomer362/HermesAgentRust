@@ -2906,10 +2906,7 @@ fn parse_session_chat_body(body: &[u8]) -> Result<(String, Option<String>), Resp
     ))
 }
 
-async fn require_existing_session(
-    state: &GatewayState,
-    session_id: &str,
-) -> Result<(), Response> {
+async fn require_existing_session(state: &GatewayState, session_id: &str) -> Result<(), Response> {
     let root = state.profile_root.clone();
     let id = session_id.to_owned();
     match tokio::task::spawn_blocking(move || get_session_api(&root, &id)).await {

@@ -514,7 +514,11 @@ pub fn sanitize_title(title: &str) -> Result<Option<String>> {
     Ok(Some(collapsed))
 }
 
-pub(crate) fn resolve_title_conflict(connection: &Connection, session_id: &str, title: &str) -> Result<()> {
+pub(crate) fn resolve_title_conflict(
+    connection: &Connection,
+    session_id: &str,
+    title: &str,
+) -> Result<()> {
     let conflict: Option<(String, Option<String>, i64, i64, i64, i64)> = connection
         .query_row(
             "SELECT session_id, end_reason, COALESCE(message_count, 0), COALESCE(archived, 0), \

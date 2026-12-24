@@ -502,10 +502,7 @@ async fn off_loop<T: Send + 'static>(
         .map_err(|error| SessionResourceError::Store(error.to_string()))?
 }
 
-async fn acquire_turn_lease(
-    root: &Path,
-    session_id: &str,
-) -> Option<hermes_sqlite::SessionLease> {
+async fn acquire_turn_lease(root: &Path, session_id: &str) -> Option<hermes_sqlite::SessionLease> {
     let root = root.to_path_buf();
     let id = session_id.to_owned();
     tokio::task::spawn_blocking(move || hermes_sqlite::acquire_session_lease(&root, &id))
