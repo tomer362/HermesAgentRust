@@ -11,7 +11,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use hermes_config::approval::{ApprovalPolicy, UnattendedMode};
@@ -406,6 +406,8 @@ pub struct Terminal {
     backend: BackendCache,
     /// Durable session cwd, updated from the shell wrapper's cwd marker after each command.
     session_cwd: Mutex<PathBuf>,
+    /// Current chat session id/key used to share durable cwd across turns and tools rebuilds.
+    session_key: Mutex<String>,
     /// Persistent shell snapshot state, keyed by the backend key.
     shell: Mutex<Option<(String, Arc<ShellState>)>>,
     /// Injectable cloud-sandbox runners (SDK adapter or test fake), by backend name.
@@ -414,6 +416,11 @@ pub struct Terminal {
 
 fn parse_terminal_config(source: &str) -> TerminalConfig {
     TerminalConfig::parse_with_env(source, hermes_config::credentials::get).unwrap_or_default()
+}
+
+fn session_cwd_store() -> &'static Mutex<HashMap<String, PathBuf>> {
+    static STORE: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn profile_name_for(profile: &Path) -> String {
@@ -467,11 +474,11 @@ impl Terminal {
             .map(|source| parse_terminal_config(&source))
             .unwrap_or_default()
             .timeout;
-        let registry = Arc::new(background::Registry::with_checkpoint(
-            profile.join("processes.json"),
-        ));
+        let registry = Arc::new(background::Registry::with_profile(&profile));
+        let _ = registry.restore_completed_results();
         Self {
             session_cwd: Mutex::new(cwd.clone()),
+            session_key: Mutex::new(String::new()),
             cwd,
             profile,
             verdicts: Mutex::default(),
@@ -481,6 +488,48 @@ impl Terminal {
             backend: Mutex::default(),
             shell: Mutex::default(),
             runners: Mutex::default(),
+        }
+    }
+
+    /// Bind the durable session cwd to a chat session id (or clear/load it on resume).
+    pub fn use_session_scope(&self, session_key: &str) {
+        if let Ok(mut key) = self.session_key.lock() {
+            *key = session_key.to_owned();
+        }
+        if session_key.is_empty() {
+            return;
+        }
+        let restored = session_cwd_store()
+            .lock()
+            .ok()
+            .and_then(|store| {
+                store
+                    .get(&format!("{}\0{session_key}", self.profile.display()))
+                    .cloned()
+            })
+            .unwrap_or_else(|| self.cwd.clone());
+        if let Ok(mut cwd) = self.session_cwd.lock() {
+            *cwd = restored;
+        }
+    }
+
+    fn record_session_cwd(&self, cwd: &Path) {
+        if let Ok(mut session) = self.session_cwd.lock() {
+            *session = cwd.to_path_buf();
+        }
+        let key = self
+            .session_key
+            .lock()
+            .ok()
+            .map(|key| key.clone())
+            .unwrap_or_default();
+        if !key.is_empty()
+            && let Ok(mut store) = session_cwd_store().lock()
+        {
+            store.insert(
+                format!("{}\0{key}", self.profile.display()),
+                cwd.to_path_buf(),
+            );
         }
     }
 
@@ -951,7 +1000,8 @@ impl Terminal {
             .workdir
             .clone()
             .unwrap_or_else(|| self.session_cwd());
-        let host_cwd = if explicit_workdir {
+        let local_backend = backend.name() == "local";
+        let host_cwd = if explicit_workdir || !local_backend {
             host_cwd
         } else {
             usable_cwd(&host_cwd, &self.cwd)
@@ -1008,18 +1058,21 @@ impl Terminal {
                     }
                     if let Some(observed) = parsed.cwd
                         && !explicit_workdir
-                        && backend.name() == "local"
                     {
-                        let before =
-                            std::fs::canonicalize(&host_cwd).unwrap_or_else(|_| host_cwd.clone());
-                        let after = std::fs::canonicalize(&observed)
-                            .unwrap_or_else(|_| PathBuf::from(&observed));
-                        if after != before {
+                        if local_backend {
+                            let before = std::fs::canonicalize(&host_cwd)
+                                .unwrap_or_else(|_| host_cwd.clone());
+                            let after = std::fs::canonicalize(&observed)
+                                .unwrap_or_else(|_| PathBuf::from(&observed));
+                            if after != before {
+                                changed_cwd = Some(observed.clone());
+                            }
+                        } else if observed != cwd_string {
+                            // Remote/container observed cwd is already in backend coordinates;
+                            // record it so the next turn starts there and echo the change.
                             changed_cwd = Some(observed.clone());
                         }
-                        if let Ok(mut session) = self.session_cwd.lock() {
-                            *session = PathBuf::from(observed);
-                        }
+                        self.record_session_cwd(Path::new(&observed));
                     }
                     pipeline_status = parsed.pipeline_status;
                 }
@@ -1164,6 +1217,8 @@ const ASYNC_UNSUPPORTED_NOTE: &str = "notify_on_complete / watch_patterns are no
 
 const PROMOTED_NOTE_POLL_ONLY: &str = "Requested foreground timeout {requested}s exceeds the {cap}s cap, so this command was started as a tracked background process instead of being refused. Do NOT re-run it. This session cannot receive completion notifications, so poll it with process_manage(action=\"poll\", session_id=...) until it exits.";
 
+const SUBAGENT_NOTIFY_NOTE: &str = "You are a subagent: this process's completion notice will NOT reach your parent, and the process is killed when you finish. Before you finish, either wait for it (process_manage wait), kill it, or hand it to your parent with process_manage(action='handoff', session_id=..., data='<purpose>') so the parent receives its completion. For CI watchers prefer returning the fact (PR number, SHA) and letting the parent watch.";
+
 const PTY_DISABLED_REASON: &str = "PTY disabled for this command because it expects piped stdin/EOF (for example gh auth login --with-token). For local background processes, call process_manage(action='close') after writing so it receives EOF.";
 
 /// Upstream's `_command_requires_pipe_stdin`: `gh auth login --with-token` waits for EOF on
@@ -1191,11 +1246,29 @@ impl Terminal {
     ) -> String {
         let pty_disabled = options.pty && command_requires_pipe_stdin(command);
         let effective_pty = options.pty && !pty_disabled;
+        let async_ok = self.registry.async_notifications();
+        let delegated = self.registry.delegated_child();
+        let mut route = self.registry.route();
+        if async_ok && route.interval <= 0 && !route.platform.is_empty() {
+            route.interval = 5;
+        }
+        let wants_notify = options.notify || options.heartbeat > 0;
         let spawn_options = SpawnOptions {
-            notify_on_complete: options.notify || options.heartbeat > 0,
-            watch_patterns: options.watch_patterns.clone(),
-            heartbeat_seconds: options.heartbeat,
+            notify_on_complete: async_ok && wants_notify,
+            watch_patterns: if async_ok {
+                options.watch_patterns.clone()
+            } else {
+                Vec::new()
+            },
+            heartbeat_seconds: if async_ok && !delegated {
+                options.heartbeat
+            } else {
+                0
+            },
             persist_on_release: options.persist,
+            session_key: self.registry.session_key().to_owned(),
+            parent_session_id: self.registry.parent_session_id(),
+            route,
         };
         let process = match self.registry.spawn_with_options(
             backend,
@@ -1230,13 +1303,30 @@ impl Terminal {
         if !options.notify && !options.patterns {
             result["hint"] = json!(SILENT_BACKGROUND_HINT);
         }
-        if options.notify || options.patterns {
-            result["notify_on_complete"] = json!(false);
-            result["notify_unsupported"] = json!(ASYNC_UNSUPPORTED_NOTE);
-        }
-        if options.heartbeat > 0 {
-            result["heartbeat_ignored"] =
-                json!("heartbeat needs notify=true delivery, which this session cannot receive");
+        if async_ok {
+            if wants_notify {
+                if delegated {
+                    result["notify_on_complete"] = json!(false);
+                    result["subagent_note"] = json!(SUBAGENT_NOTIFY_NOTE);
+                } else {
+                    result["notify_on_complete"] = json!(true);
+                    if options.heartbeat > 0 {
+                        result["heartbeat_seconds"] = json!(process.heartbeat_seconds());
+                    }
+                }
+            }
+            if options.patterns {
+                result["watch_patterns"] = json!(process.watch_patterns());
+            }
+        } else {
+            if options.notify || options.patterns {
+                result["notify_on_complete"] = json!(false);
+                result["notify_unsupported"] = json!(ASYNC_UNSUPPORTED_NOTE);
+            }
+            if options.heartbeat > 0 {
+                result["heartbeat_ignored"] =
+                    json!("heartbeat needs notify=true delivery, which this session cannot receive");
+            }
         }
         if let Some(requested) = options.promoted_from {
             result["promoted_from_foreground"] = json!(

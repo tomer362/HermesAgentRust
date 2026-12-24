@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -425,4 +426,120 @@ async fn rpc_profile_backend_keeps_joined_delegation_default() {
         .find(|payload| payload.contains("rpc child"))
         .unwrap_or_else(|| panic!("joined child result missing from {payloads:?}"));
     assert!(joined.contains("results") && joined.contains("completed"));
+}
+
+struct NoticeRunner {
+    pending: Mutex<VecDeque<(Value, String)>>,
+    texts: Mutex<Vec<String>>,
+    runs: Mutex<usize>,
+}
+
+impl NoticeRunner {
+    fn new() -> Self {
+        Self {
+            pending: Mutex::new(VecDeque::new()),
+            texts: Mutex::new(Vec::new()),
+            runs: Mutex::new(0),
+        }
+    }
+
+    fn push_notice(&self, sid: &str) {
+        self.pending.lock().unwrap().push_back((
+            json!({"type": "completion", "session_id": sid}),
+            format!("[IMPORTANT: Background process {sid} completed normally (exit code 0).]"),
+        ));
+    }
+}
+
+#[async_trait]
+impl TurnRunner for NoticeRunner {
+    fn drain_turn_notifications(&self, _session_id: &str) -> Vec<(Value, String)> {
+        self.pending.lock().unwrap().drain(..).collect()
+    }
+
+    async fn run(
+        &self,
+        request: TurnRunRequest,
+        _events: mpsc::Sender<TurnEvent>,
+        _cancel: CancellationToken,
+    ) -> Result<TurnOutcome, TurnFailure> {
+        self.texts.lock().unwrap().push(request.text);
+        let run = {
+            let mut runs = self.runs.lock().unwrap();
+            let current = *runs;
+            *runs += 1;
+            current
+        };
+        if run == 0 {
+            self.push_notice("proc_after_turn");
+        }
+        Ok(TurnOutcome {
+            response: format!("reply-{run}"),
+            usage: TokenUsage::default(),
+            model: "fake".to_owned(),
+            provider: "fake".to_owned(),
+            transcript: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn rpc_drains_completion_notices_at_admission_and_after_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let runner = Arc::new(NoticeRunner::new());
+    let server = RpcServer::new(
+        dir.path().to_path_buf(),
+        Arc::clone(&runner) as Arc<dyn TurnRunner>,
+    );
+    let mut wire = Wire::connect(server).await;
+    let created = wire
+        .result("session.create", json!({"title": "Notices"}))
+        .await;
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+    let submitted = wire
+        .result(
+            "prompt.submit",
+            json!({"session_id": sid, "text": "first prompt"}),
+        )
+        .await;
+    assert_eq!(submitted, json!({"status": "streaming"}));
+    let first = wire.wait_completion().await;
+    assert_eq!(first["status"], json!("complete"));
+    assert_eq!(first["text"], json!("reply-0"));
+    // The completion notice queued during the turn starts its own follow-up turn.
+    let second = wire.wait_completion().await;
+    assert_eq!(second["status"], json!("complete"));
+    assert_eq!(second["text"], json!("reply-1"));
+    {
+        let texts = runner.texts.lock().unwrap();
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert_eq!(texts[0], "first prompt");
+        assert!(
+            texts[1].contains("[IMPORTANT: Background process proc_after_turn"),
+            "{}",
+            texts[1]
+        );
+    }
+
+    // A notice pending at user-turn admission is drained into that prompt instead of being lost.
+    runner.push_notice("proc_before_admit");
+    let submitted = wire
+        .result(
+            "prompt.submit",
+            json!({"session_id": sid, "text": "second prompt"}),
+        )
+        .await;
+    assert_eq!(submitted, json!({"status": "streaming"}));
+    let third = wire.wait_completion().await;
+    assert_eq!(third["text"], json!("reply-2"));
+    {
+        let texts = runner.texts.lock().unwrap();
+        assert_eq!(texts.len(), 3, "{texts:?}");
+        assert!(
+            texts[2].contains("[IMPORTANT: Background process proc_before_admit"),
+            "{}",
+            texts[2]
+        );
+        assert!(texts[2].contains("second prompt"));
+    }
 }

@@ -10,6 +10,7 @@
 //! The gateway shares one root across requests and hands each request a view scoped to its
 //! session, so ids are per-session.
 
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -49,6 +50,15 @@ pub const WATCH_GLOBAL_WINDOW_SECONDS: f64 = 10.0;
 pub const WATCH_GLOBAL_COOLDOWN_SECONDS: f64 = 30.0;
 /// Heartbeat floor (`HEARTBEAT_MIN_SECONDS`).
 pub const HEARTBEAT_MIN_SECONDS: i64 = 60;
+/// Consecutive unchanged wait/poll observations before auto-promoting to notify-on-complete.
+pub const PROMOTE_AFTER_WAIT_POLL: u32 = 2;
+/// Bound on per-process wait/poll observation state (`_MAX_TRACKED`).
+pub const MAX_WAIT_OBSERVATIONS: usize = 512;
+/// Subagent handoffs per child (`_MAX_HANDOFFS_PER_CHILD`).
+pub const MAX_HANDOFFS_PER_CHILD: usize = 3;
+/// Completed-result receipt retention (`RESULT_RETENTION_SECONDS`, `MAX_RETAINED_RESULTS`).
+pub const RESULT_RETENTION_SECONDS: f64 = 7.0 * 24.0 * 60.0 * 60.0;
+pub const MAX_RETAINED_RESULTS: usize = 64;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -188,6 +198,19 @@ struct State {
     watch_consecutive_strikes: u32,
 }
 
+/// Watcher/gateway routing metadata copied onto process events and the checkpoint.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WatcherRoute {
+    pub platform: String,
+    pub chat_id: String,
+    pub user_id: String,
+    pub user_name: String,
+    pub thread_id: String,
+    pub message_id: String,
+    /// Gateway poll interval (0 = no watcher armed).
+    pub interval: i64,
+}
+
 /// Options for starting a tracked background process.
 #[derive(Clone, Debug, Default)]
 pub struct SpawnOptions {
@@ -199,6 +222,33 @@ pub struct SpawnOptions {
     pub heartbeat_seconds: i64,
     /// Skip agent-lifecycle cleanup (`persist_on_release`).
     pub persist_on_release: bool,
+    /// Gateway conversation routing key (defaults to the spawning view's owner/session).
+    pub session_key: String,
+    /// Spawning conversation session id, persisted on completed-result receipts.
+    pub parent_session_id: String,
+    /// Watcher/gateway route fields copied onto watch/heartbeat/completion events.
+    pub route: WatcherRoute,
+}
+
+/// Wait/poll auto-notification policy (`terminal.process_wait_auto_notify`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaitPolicy {
+    /// Feature enabled by profile config.
+    pub enabled: bool,
+    /// The caller's session can receive an async completion at all.
+    pub deliverable: bool,
+    /// The completion for this process would route to this caller.
+    pub caller_receives_completion: bool,
+}
+
+impl Default for WaitPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            deliverable: false,
+            caller_receives_completion: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -211,8 +261,14 @@ struct GlobalWatch {
 
 pub struct Process {
     id: String,
-    /// The conversation that started it (`owner_task_id`); empty when unowned.
-    owner: String,
+    /// The conversation/task that started it (`owner_task_id`); moved by handoff.
+    owner: Mutex<String>,
+    /// Gateway conversation routing key (`session_key`); moved by handoff.
+    session_key: Mutex<String>,
+    parent_session_id: String,
+    handoff_note: Mutex<String>,
+    handed_off_from: Mutex<Option<String>>,
+    route: WatcherRoute,
     command: String,
     cwd: String,
     pid: u32,
@@ -230,6 +286,9 @@ pub struct Process {
     global_watch: Arc<Mutex<GlobalWatch>>,
     persist_on_release: bool,
     detached: bool,
+    /// Loaded from a completed-result receipt; never pruned by the live TTL/cap and
+    /// not a live process handle.
+    retained: bool,
     host_start_time: Option<i64>,
     state: Mutex<State>,
     exit: watch::Sender<bool>,
@@ -255,17 +314,38 @@ impl Process {
         self.notices.enqueue(redacted(self.redactor, event));
     }
 
+    fn owner(&self) -> String {
+        lock(&self.owner).clone()
+    }
+
+    fn session_key(&self) -> String {
+        lock(&self.session_key).clone()
+    }
+
     fn watch_event_base(&self, kind: &str) -> Value {
-        json!({
+        let owner = self.owner();
+        let mut event = json!({
             "event_id": uuid::Uuid::new_v4().simple().to_string(),
             "type": kind,
             "started_at": self.started_at,
+            "parent_session_id": self.parent_session_id,
             "session_id": self.id,
-            "session_key": "",
-            "task_id": self.owner,
-            "owner_task_id": self.owner,
+            "session_key": self.session_key(),
+            "task_id": owner,
+            "owner_task_id": owner,
             "command": self.command,
-        })
+            "platform": self.route.platform,
+            "chat_id": self.route.chat_id,
+            "user_id": self.route.user_id,
+            "user_name": self.route.user_name,
+            "thread_id": self.route.thread_id,
+            "message_id": self.route.message_id,
+        });
+        let note = lock(&self.handoff_note).clone();
+        if !note.is_empty() {
+            event["handoff_note"] = json!(note);
+        }
+        event
     }
 
     fn global_watch_event(
@@ -513,26 +593,47 @@ impl Process {
         let completion = if state.notify_on_complete && !state.completion_published {
             state.completion_published = true;
             let chars = state.buffer.chars;
+            let owner = self.owner();
             let mut event = json!({
                 "type": "completion",
+                "event_id": uuid::Uuid::new_v4().simple().to_string(),
+                "started_at": self.started_at,
+                "parent_session_id": self.parent_session_id,
                 "session_id": self.id,
-                "owner_task_id": self.owner,
+                "session_key": self.session_key(),
+                "task_id": owner,
+                "owner_task_id": owner,
                 "command": self.command,
+                "platform": self.route.platform,
+                "chat_id": self.route.chat_id,
+                "user_id": self.route.user_id,
+                "user_name": self.route.user_name,
+                "thread_id": self.route.thread_id,
+                "message_id": self.route.message_id,
                 "exit_code": code,
                 "completion_reason": reason,
                 "termination_source": source,
                 "output": strip_ansi(last_chars(&state.buffer.text, COMPLETION_OUTPUT_CHARS)),
             });
+            let note = lock(&self.handoff_note).clone();
+            if !note.is_empty() {
+                event["handoff_note"] = json!(note);
+            }
             if chars > COMPLETION_OUTPUT_CHARS {
                 event["output_cut"] = json!(chars - COMPLETION_OUTPUT_CHARS);
             }
-            Some(event)
+            Some(redacted(self.redactor, event))
         } else {
             None
         };
         drop(state);
+        // Persist the completed-result receipt before publishing the completion notice, as
+        // upstream `_move_to_finished` does; receipt errors never block live delivery.
+        if let Some(shared) = self.shared.upgrade() {
+            shared.save_completed_result(self);
+        }
         if let Some(event) = completion {
-            self.enqueue(event);
+            self.notices.enqueue(event);
         }
         // Release finished handles now rather than at TTL prune (upstream
         // `_release_finished_handles`): a blocking reader still holding its clone keeps the
@@ -610,6 +711,7 @@ impl Process {
         let host_start_time = self
             .host_start_time
             .or_else(|| self.probe.start_time(self.pid));
+        let owner = self.owner();
         Some(json!({
             "session_id": self.id,
             "command": (self.redactor)(&self.command),
@@ -618,9 +720,18 @@ impl Process {
             "host_start_time": host_start_time,
             "cwd": self.cwd,
             "started_at": self.started_at,
-            "task_id": self.owner,
-            "owner_task_id": self.owner,
-            "session_key": "",
+            "task_id": owner,
+            "owner_task_id": owner,
+            "session_key": self.session_key(),
+            "parent_session_id": self.parent_session_id,
+            "handoff_note": lock(&self.handoff_note).clone(),
+            "watcher_platform": self.route.platform,
+            "watcher_chat_id": self.route.chat_id,
+            "watcher_user_id": self.route.user_id,
+            "watcher_user_name": self.route.user_name,
+            "watcher_thread_id": self.route.thread_id,
+            "watcher_message_id": self.route.message_id,
+            "watcher_interval": self.route.interval,
             "notify_on_complete": state.notify_on_complete,
             "watch_patterns": self.watch_patterns,
             "heartbeat_seconds": state.heartbeat_seconds,
@@ -658,6 +769,76 @@ impl Process {
 
     pub fn heartbeat_seconds(&self) -> i64 {
         self.heartbeat_interval()
+    }
+
+    pub fn owner_task_id(&self) -> String {
+        self.owner()
+    }
+
+    pub fn session_key_value(&self) -> String {
+        self.session_key()
+    }
+
+    pub fn started_at(&self) -> f64 {
+        self.started_at
+    }
+
+    pub fn exit_code(&self) -> Option<i64> {
+        lock(&self.state).exit_code
+    }
+
+    pub fn output_tail(&self, count: usize) -> String {
+        self.tail(count)
+    }
+
+    pub fn command_text(&self) -> String {
+        (self.redactor)(&self.command)
+    }
+
+    fn total_chars(&self) -> usize {
+        lock(&self.state).total_chars
+    }
+
+    /// `_claim_notify_if_running`: flip notify-on-complete under the state lock; False
+    /// when the exit already claimed the process (so no completion would be queued).
+    fn claim_notify_if_running(&self) -> bool {
+        let mut state = lock(&self.state);
+        if state.exited {
+            return false;
+        }
+        state.notify_on_complete = true;
+        true
+    }
+
+    fn receipt_record(&self) -> Value {
+        let state = lock(&self.state);
+        let owner = self.owner();
+        let command = redacted(
+            self.redactor,
+            json!({"command": self.command}),
+        )["command"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        let output = strip_ansi(&state.buffer.text);
+        let output = (self.redactor)(&output);
+        json!({
+            "id": self.id,
+            "command": command,
+            "cwd": self.cwd,
+            "task_id": owner,
+            "owner_task_id": owner,
+            "session_key": self.session_key(),
+            "parent_session_id": self.parent_session_id,
+            "started_at": self.started_at,
+            "completed_at": state.exited_at,
+            "exited_at": state.exited_at,
+            "exit_code": state.exit_code,
+            "completion_reason": state.reason,
+            "termination_source": state.source,
+            "notify_on_complete": state.notify_on_complete,
+            "output": output,
+        })
     }
 
     /// Test seam for delivering a chunk without a live pipe.
@@ -698,6 +879,7 @@ struct Settings {
     clock: Arc<dyn Clock>,
     probe: Arc<dyn ProcessProbe>,
     checkpoint: Option<PathBuf>,
+    results_dir: Option<PathBuf>,
     redactor: Redactor,
 }
 
@@ -706,6 +888,8 @@ struct Shared {
     notices: Arc<NoticeLifecycle>,
     settings: Mutex<Settings>,
     global_watch: Arc<Mutex<GlobalWatch>>,
+    wait_observations: Mutex<VecDeque<(String, usize, u32)>>,
+    poll_observed: Mutex<HashSet<String>>,
 }
 
 impl Shared {
@@ -722,14 +906,21 @@ impl Shared {
         let Some(path) = settings.checkpoint.clone() else {
             return;
         };
-        let entries: Vec<Value> = {
+        let (entries, known): (Vec<Value>, HashSet<String>) = {
             let inner = lock(&self.inner);
-            inner
+            let known = inner
                 .processes
                 .iter()
+                .map(|process| process.id.clone())
+                .collect();
+            let entries = inner
+                .processes
+                .iter()
+                .filter(|process| !process.retained)
                 .filter(|process| !only_persisted || process.persist_on_release)
                 .filter_map(|process| process.checkpoint_entry())
-                .collect()
+                .collect();
+            (entries, known)
         };
         if entries.is_empty() && !path.exists() {
             return;
@@ -742,6 +933,57 @@ impl Shared {
         }
         let lock_path = PathBuf::from(format!("{}.lock", path.display()));
         let _file_lock = hermes_config::file_lock::FileLock::acquire(&lock_path).ok();
+        // Read-merge-write: keep live foreign handoffs another interpreter wrote to this same
+        // checkpoint file (another profile/worker's still-running PID) instead of dropping them.
+        let mut entries = entries;
+        let _ = only_persisted;
+        if let Ok(text) = fs::read_to_string(&path)
+            && let Ok(Value::Array(existing)) =
+                serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
+        {
+            for entry in existing {
+                let Some(obj) = entry.as_object() else {
+                    continue;
+                };
+                let Some(session_id) = obj.get("session_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                if known.contains(session_id) {
+                    continue;
+                }
+                if entries
+                    .iter()
+                    .any(|item| item.get("session_id").and_then(Value::as_str) == Some(session_id))
+                {
+                    continue;
+                }
+                let scope = obj
+                    .get("pid_scope")
+                    .and_then(Value::as_str)
+                    .unwrap_or("host");
+                let pid = obj
+                    .get("pid")
+                    .and_then(Value::as_u64)
+                    .and_then(|pid| u32::try_from(pid).ok())
+                    .unwrap_or(0);
+                if scope != "host" || pid == 0 {
+                    continue;
+                }
+                let expected_start = obj
+                    .get("host_start_time")
+                    .and_then(Value::as_i64)
+                    .or_else(|| {
+                        obj.get("host_start_time")
+                            .and_then(Value::as_f64)
+                            .map(|value| value as i64)
+                    });
+                if Registry::detached_fate(settings.probe.as_ref(), pid, expected_start)
+                    == "running"
+                {
+                    entries.push(Value::Object(obj.clone()));
+                }
+            }
+        }
         let Ok(mut temporary) = tempfile::NamedTempFile::new_in(parent) else {
             return;
         };
@@ -761,6 +1003,85 @@ impl Shared {
         }
         let _ = temporary.persist(&path);
     }
+
+    fn save_completed_result(&self, process: &Process) {
+        if process.retained {
+            return;
+        }
+        let settings = self.settings();
+        let Some(directory) = settings.results_dir.clone() else {
+            return;
+        };
+        let record = process.receipt_record();
+        let Some(id) = record.get("id").and_then(Value::as_str).map(str::to_owned) else {
+            return;
+        };
+        if fs::create_dir_all(&directory).is_err() {
+            return;
+        }
+        let path = directory.join(format!("{id}.json"));
+        let Ok(mut temporary) = tempfile::NamedTempFile::new_in(&directory) else {
+            return;
+        };
+        let Ok(body) = serde_json::to_vec(&record) else {
+            return;
+        };
+        use std::io::Write;
+        if temporary.write_all(&body).is_err() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = temporary
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        let _ = temporary.persist(&path);
+        self.prune_results(&directory, settings.clock.now());
+    }
+
+    fn prune_results(&self, directory: &Path, now: f64) {
+        let Ok(entries) = fs::read_dir(directory) else {
+            return;
+        };
+        let cutoff = now - RESULT_RETENTION_SECONDS;
+        let mut retained: Vec<(f64, String, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("proc_") || !name.ends_with(".json") {
+                continue;
+            }
+            let completed_at = fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| {
+                    serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok()
+                })
+                .and_then(|value| value.get("completed_at").and_then(Value::as_f64))
+                .or_else(|| {
+                    entry
+                        .metadata()
+                        .ok()
+                        .and_then(|metadata| metadata.modified().ok())
+                        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+                        .map(|elapsed| elapsed.as_secs_f64())
+                })
+                .unwrap_or(0.0);
+            if completed_at < cutoff {
+                let _ = fs::remove_file(&path);
+            } else {
+                retained.push((completed_at, name, path));
+            }
+        }
+        retained.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+        });
+        for (_, _, path) in retained.into_iter().skip(MAX_RETAINED_RESULTS) {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 /// A process registry plus the caller identity it acts for.
@@ -773,6 +1094,8 @@ impl Shared {
 pub struct Registry {
     shared: Arc<Shared>,
     owner: String,
+    session_key: String,
+    parent_session_id: String,
     kill_on_drop: bool,
 }
 
@@ -786,11 +1109,16 @@ impl Default for Registry {
                     clock: Arc::new(SystemClock),
                     probe: Arc::new(HostProcessProbe),
                     checkpoint: None,
+                    results_dir: None,
                     redactor: no_redaction,
                 }),
                 global_watch: Arc::new(Mutex::new(GlobalWatch::default())),
+                wait_observations: Mutex::new(VecDeque::new()),
+                poll_observed: Mutex::new(HashSet::new()),
             }),
             owner: String::new(),
+            session_key: String::new(),
+            parent_session_id: String::new(),
             kill_on_drop: true,
         }
     }
@@ -800,7 +1128,12 @@ fn spawn_process(seed: ProcessSeed) -> Arc<Process> {
     let (exit, _) = watch::channel(false);
     Arc::new(Process {
         id: seed.id,
-        owner: seed.owner,
+        owner: Mutex::new(seed.owner),
+        session_key: Mutex::new(seed.session_key),
+        parent_session_id: seed.parent_session_id,
+        handoff_note: Mutex::new(seed.handoff_note),
+        handed_off_from: Mutex::new(None),
+        route: seed.route,
         command: seed.command,
         cwd: seed.cwd,
         pid: seed.pid,
@@ -818,6 +1151,7 @@ fn spawn_process(seed: ProcessSeed) -> Arc<Process> {
         global_watch: seed.global_watch,
         persist_on_release: seed.persist_on_release,
         detached: seed.detached,
+        retained: seed.retained,
         host_start_time: seed.host_start_time,
         state: Mutex::new(State {
             buffer: Buffer::default(),
@@ -849,6 +1183,10 @@ fn spawn_process(seed: ProcessSeed) -> Arc<Process> {
 struct ProcessSeed {
     id: String,
     owner: String,
+    session_key: String,
+    parent_session_id: String,
+    handoff_note: String,
+    route: WatcherRoute,
     command: String,
     cwd: String,
     pid: u32,
@@ -866,6 +1204,7 @@ struct ProcessSeed {
     global_watch: Arc<Mutex<GlobalWatch>>,
     persist_on_release: bool,
     detached: bool,
+    retained: bool,
     host_start_time: Option<i64>,
     notify_on_complete: bool,
     heartbeat_seconds: i64,
@@ -910,6 +1249,37 @@ impl Registry {
         self
     }
 
+    pub fn set_results_dir(&mut self, path: impl Into<PathBuf>) {
+        lock(&self.shared.settings).results_dir = Some(path.into());
+    }
+
+    pub fn with_results_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        self.set_results_dir(path);
+        self
+    }
+
+    pub fn results_dir(&self) -> Option<PathBuf> {
+        lock(&self.shared.settings).results_dir.clone()
+    }
+
+    pub fn with_session_key(mut self, session_key: impl Into<String>) -> Self {
+        self.session_key = session_key.into();
+        self
+    }
+
+    pub fn with_parent_session_id(mut self, parent_session_id: impl Into<String>) -> Self {
+        self.parent_session_id = parent_session_id.into();
+        self
+    }
+
+    pub fn owner_id(&self) -> &str {
+        &self.owner
+    }
+
+    pub fn session_key_id(&self) -> &str {
+        &self.session_key
+    }
+
     pub fn checkpoint_path(&self) -> Option<PathBuf> {
         lock(&self.shared.settings).checkpoint.clone()
     }
@@ -921,15 +1291,36 @@ impl Registry {
 
     /// A view of the same processes acting for `owner` (a gateway session id).
     pub fn scoped(&self, owner: &str) -> Self {
+        let session_key = if self.session_key.is_empty() {
+            owner.to_owned()
+        } else {
+            self.session_key.clone()
+        };
+        let parent_session_id = if self.parent_session_id.is_empty() {
+            session_key.clone()
+        } else {
+            self.parent_session_id.clone()
+        };
         Self {
             shared: Arc::clone(&self.shared),
             owner: owner.to_owned(),
+            session_key,
+            parent_session_id,
             kill_on_drop: false,
         }
     }
 
+    /// A view scoped to `owner` whose spawned processes carry `session_key` for routing.
+    pub fn scoped_with_session(&self, owner: &str, session_key: &str) -> Self {
+        let mut view = self.scoped(owner);
+        view.session_key = session_key.to_owned();
+        view.parent_session_id = session_key.to_owned();
+        view
+    }
+
     fn allows(&self, process: &Process) -> bool {
-        self.owner.is_empty() || process.owner.is_empty() || self.owner == process.owner
+        let owner = process.owner();
+        self.owner.is_empty() || owner.is_empty() || self.owner == owner
     }
 
     /// Start `command` on `backend` and track it (pipe mode).
@@ -982,8 +1373,30 @@ impl Registry {
             0
         };
         let notify_on_complete = options.notify_on_complete || heartbeat_seconds > 0;
+        let session_key = if options.session_key.is_empty() {
+            if self.session_key.is_empty() {
+                self.owner.clone()
+            } else {
+                self.session_key.clone()
+            }
+        } else {
+            options.session_key.clone()
+        };
+        let parent_session_id = if options.parent_session_id.is_empty() {
+            if self.parent_session_id.is_empty() {
+                session_key.clone()
+            } else {
+                self.parent_session_id.clone()
+            }
+        } else {
+            options.parent_session_id.clone()
+        };
         let process = spawn_process(ProcessSeed {
             owner: self.owner.clone(),
+            session_key,
+            parent_session_id,
+            handoff_note: String::new(),
+            route: options.route.clone(),
             id: format!("proc_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
             command: command.to_owned(),
             cwd: cwd.display().to_string(),
@@ -1002,6 +1415,7 @@ impl Registry {
             global_watch: Arc::clone(&self.shared.global_watch),
             persist_on_release: options.persist_on_release,
             detached: false,
+            retained: false,
             host_start_time,
             notify_on_complete,
             heartbeat_seconds,
@@ -1177,13 +1591,71 @@ impl Registry {
                 .get("started_at")
                 .and_then(Value::as_f64)
                 .unwrap_or_else(|| settings.clock.now());
-            let process = spawn_process(ProcessSeed {
-                id: session_id.to_owned(),
-                owner: obj
-                    .get("owner_task_id")
+            let route = WatcherRoute {
+                platform: obj
+                    .get("watcher_platform")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned(),
+                chat_id: obj
+                    .get("watcher_chat_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                user_id: obj
+                    .get("watcher_user_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                user_name: obj
+                    .get("watcher_user_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                thread_id: obj
+                    .get("watcher_thread_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                message_id: obj
+                    .get("watcher_message_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                interval: obj
+                    .get("watcher_interval")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+            };
+            let owner = obj
+                .get("owner_task_id")
+                .or_else(|| obj.get("task_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let session_key = obj
+                .get("session_key")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .filter(|key| !key.is_empty())
+                .unwrap_or_else(|| owner.clone());
+            let parent_session_id = obj
+                .get("parent_session_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| session_key.clone());
+            let process = spawn_process(ProcessSeed {
+                id: session_id.to_owned(),
+                owner,
+                session_key,
+                parent_session_id,
+                handoff_note: obj
+                    .get("handoff_note")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                route,
                 command: obj
                     .get("command")
                     .and_then(Value::as_str)
@@ -1209,6 +1681,7 @@ impl Registry {
                 global_watch: Arc::clone(&self.shared.global_watch),
                 persist_on_release,
                 detached: true,
+                retained: false,
                 host_start_time: expected_start,
                 notify_on_complete,
                 heartbeat_seconds,
@@ -1218,6 +1691,186 @@ impl Registry {
         }
         self.shared.write_checkpoint();
         recovered
+    }
+
+    fn result_visible_to(&self, record: &Value) -> bool {
+        if self.owner.is_empty() {
+            return true;
+        }
+        let field = |key: &str| record.get(key).and_then(Value::as_str).unwrap_or("");
+        field("parent_session_id") == self.owner
+            || field("owner_task_id") == self.owner
+            || field("session_key") == self.owner
+    }
+
+    /// Restore read-only completed-result receipts into memory (`load_completed_results`).
+    /// Receipts never replay notifications or become live process handles.
+    pub fn restore_completed_results(&self) -> usize {
+        let settings = self.shared.settings();
+        let Some(directory) = settings.results_dir.clone() else {
+            return 0;
+        };
+        self.shared.prune_results(&directory, settings.clock.now());
+        let Ok(entries) = fs::read_dir(&directory) else {
+            return 0;
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension().and_then(|ext| ext.to_str()) == Some("json")
+                    && path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("proc_"))
+            })
+            .collect();
+        paths.sort();
+        let mut restored = 0usize;
+        for path in paths {
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(record) =
+                serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
+            else {
+                continue;
+            };
+            let Some(id) = record.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("");
+            if id != stem
+                || id.len() <= "proc_".len()
+                || !id.starts_with("proc_")
+                || !id
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            {
+                continue;
+            }
+            if !self.result_visible_to(&record) {
+                continue;
+            }
+            {
+                let inner = lock(&self.shared.inner);
+                if inner.processes.iter().any(|process| process.id == id) {
+                    continue;
+                }
+            }
+            let owner = record
+                .get("owner_task_id")
+                .or_else(|| record.get("task_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let session_key = record
+                .get("session_key")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .filter(|key| !key.is_empty())
+                .unwrap_or_else(|| owner.clone());
+            let parent_session_id = record
+                .get("parent_session_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_default();
+            let reason = match record
+                .get("completion_reason")
+                .and_then(Value::as_str)
+                .unwrap_or("exited")
+            {
+                "killed" => "killed",
+                "lost" => "lost",
+                _ => "exited",
+            };
+            let source = match record
+                .get("termination_source")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+            {
+                "process.kill" => "process.kill",
+                "kill_all" => "kill_all",
+                "agent_close" => "agent_close",
+                "gateway_turn_timeout" => "gateway_turn_timeout",
+                "backend_lost" => "backend_lost",
+                _ => "",
+            };
+            let started_at = record
+                .get("started_at")
+                .and_then(Value::as_f64)
+                .unwrap_or_else(|| settings.clock.now());
+            let exited_at = record
+                .get("completed_at")
+                .or_else(|| record.get("exited_at"))
+                .and_then(Value::as_f64)
+                .unwrap_or(started_at);
+            let exit_code = record.get("exit_code").and_then(Value::as_i64);
+            let notify_on_complete = record
+                .get("notify_on_complete")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let output = record
+                .get("output")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let process = spawn_process(ProcessSeed {
+                id: id.to_owned(),
+                owner,
+                session_key,
+                parent_session_id,
+                handoff_note: String::new(),
+                route: WatcherRoute::default(),
+                command: record
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_owned(),
+                cwd: record
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                pid: 0,
+                backend: Arc::new(crate::LocalBackend),
+                pty: false,
+                control: None,
+                pty_fallback: None,
+                started_at,
+                clock: Arc::clone(&settings.clock),
+                probe: Arc::clone(&settings.probe),
+                notices: Arc::clone(&self.shared.notices),
+                redactor: settings.redactor,
+                shared: Arc::downgrade(&self.shared),
+                watch_patterns: Vec::new(),
+                global_watch: Arc::clone(&self.shared.global_watch),
+                persist_on_release: false,
+                detached: true,
+                retained: true,
+                host_start_time: None,
+                notify_on_complete,
+                heartbeat_seconds: 0,
+            });
+            {
+                let mut state = lock(&process.state);
+                state.exited = true;
+                state.exit_code = exit_code;
+                state.reason = reason;
+                state.source = source;
+                state.exited_at = exited_at;
+                state.completion_published = true;
+                state.buffer = Buffer {
+                    chars: output.chars().count(),
+                    text: output.clone(),
+                };
+                state.total_chars = output.chars().count();
+            }
+            process.exit.send_replace(true);
+            lock(&self.shared.inner).processes.push(process);
+            restored += 1;
+        }
+        restored
     }
 
     /// Exact id, else a unique prefix (`proc_4dae` or bare `4dae`); never a guess.
@@ -1278,7 +1931,9 @@ impl Registry {
                     "command": last_chars_front(&process.command, 200),
                     "cwd": process.cwd,
                     "pid": process.pid,
-                    "owner_task_id": process.owner,
+                    "owner_task_id": process.owner(),
+                    "session_key": process.session_key(),
+                    "parent_session_id": process.parent_session_id,
                     "started_at": started,
                     "uptime_seconds": process.uptime(),
                     "status": if state.exited { "exited" } else { "running" },
@@ -1326,6 +1981,7 @@ impl Registry {
         result["output_preview"] = json!(process.tail(1000));
         if process.exited() {
             process.exit_fields(&mut result);
+            lock(&self.shared.poll_observed).insert(process.id().to_owned());
             if acknowledge {
                 self.shared.notices.mark_consumed(process.id());
             }
@@ -1492,15 +2148,301 @@ impl Registry {
         owns_event: Option<&dyn Fn(&Value) -> bool>,
         surface_child: bool,
     ) -> Vec<(Value, String)> {
+        self.drain_notifications_with_options(session_key, owns_event, surface_child, true)
+    }
+
+    /// Drain notices with explicit CLI-inline dedup: `skip_poll_observed` skips completions
+    /// whose exit was already observed by a plain poll() on this session (upstream CLI drain
+    /// semantics; gateway/tui watchers pass false so a status check never suppresses a wake).
+    pub fn drain_notifications_with_options(
+        &self,
+        session_key: &str,
+        owns_event: Option<&dyn Fn(&Value) -> bool>,
+        surface_child: bool,
+        skip_poll_observed: bool,
+    ) -> Vec<(Value, String)> {
         let redactor = self.shared.settings().redactor;
+        let poll_observed = if skip_poll_observed {
+            Some(lock(&self.shared.poll_observed).clone())
+        } else {
+            None
+        };
         drain_notice_events(&self.shared.notices, session_key, owns_event, surface_child)
             .into_iter()
             .filter_map(|(event, _)| {
                 let event = redacted(redactor, event);
+                if event.get("type").and_then(Value::as_str).unwrap_or("completion") == "completion"
+                    && poll_observed.as_ref().is_some_and(|observed| {
+                        event
+                            .get("session_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| observed.contains(id))
+                    })
+                {
+                    return None;
+                }
                 let text = format_process_notification(&event)?;
                 Some((event, text))
             })
             .collect()
+    }
+
+    /// Whether a process spawned by one of `owners` still has a notification on its way:
+    /// running notifying process, retained exit before publication, queued or in-flight event.
+    pub fn awaits_notification(&self, owners: &[String]) -> bool {
+        self.refresh_detached();
+        let processes = lock(&self.shared.inner).processes.clone();
+        let running = |owner: &str| {
+            processes.iter().any(|process| {
+                let state = lock(&process.state);
+                process.owner() == owner
+                    && !state.exited
+                    && (state.notify_on_complete
+                        || (!process.watch_patterns.is_empty() && !state.watch_disabled))
+            })
+        };
+        let retained = |owner: &str| {
+            processes.iter().any(|process| {
+                let state = lock(&process.state);
+                process.owner() == owner
+                    && state.notify_on_complete
+                    && state.exited
+                    && !state.completion_published
+            })
+        };
+        self.shared
+            .notices
+            .awaits_notification(owners, running, retained)
+    }
+
+    /// Stop every running process owned by `owner` (`agent_close` child teardown skips
+    /// `persist_on_release` jobs). Returns the number signalled.
+    pub fn kill_owned_by(&self, owner: &str, source: &'static str) -> usize {
+        let lifecycle = matches!(source, "kill_all" | "gateway_turn_timeout" | "agent_close");
+        let processes = lock(&self.shared.inner).processes.clone();
+        let mut stopped = 0usize;
+        for process in processes {
+            if process.owner() != owner || process.retained {
+                continue;
+            }
+            if lifecycle && process.persist_on_release {
+                continue;
+            }
+            let (exited, orphans) = {
+                let state = lock(&process.state);
+                (state.exited, state.orphans)
+            };
+            if exited && !orphans {
+                continue;
+            }
+            process.backend.signal(process.pid, Signal::Kill);
+            stopped += 1;
+        }
+        stopped
+    }
+
+    /// Running processes whose raw spawning owner is `owner`.
+    pub fn running_owned_by(&self, owner: &str) -> Vec<Value> {
+        let now = self.shared.settings().clock.now();
+        let processes = lock(&self.shared.inner).processes.clone();
+        processes
+            .iter()
+            .filter(|process| process.owner() == owner && !process.retained && !process.exited())
+            .map(|process| {
+                json!({
+                    "session_id": process.id,
+                    "command": (self.shared.settings().redactor)(&process.command),
+                    "runtime_seconds": (now - process.started_at).max(0.0) as u64,
+                })
+            })
+            .collect()
+    }
+
+    /// Exited notify-on-complete processes of `owner` whose result nobody consumed or observed.
+    pub fn unread_completions_owned_by(&self, owner: &str) -> Vec<Value> {
+        let processes = lock(&self.shared.inner).processes.clone();
+        let consumed = lock(&self.shared.poll_observed).clone();
+        processes
+            .iter()
+            .filter_map(|process| {
+                if process.owner() != owner || process.retained {
+                    return None;
+                }
+                let (exited, notify, exit_code) = {
+                    let state = lock(&process.state);
+                    (state.exited, state.notify_on_complete, state.exit_code)
+                };
+                if !exited
+                    || !notify
+                    || exit_code.is_none()
+                    || self.shared.notices.is_consumed(&process.id)
+                    || consumed.contains(&process.id)
+                {
+                    return None;
+                }
+                Some(json!({
+                    "session_id": process.id,
+                    "command": (self.shared.settings().redactor)(&process.command),
+                    "exit_code": exit_code,
+                    "output_tail": process.tail(600),
+                }))
+            })
+            .collect()
+    }
+
+    /// Processes handed off to `parent` by a child (`handoff_note` riders).
+    pub fn handed_off_from(&self, child_owner: &str) -> Vec<Value> {
+        let processes = lock(&self.shared.inner).processes.clone();
+        processes
+            .iter()
+            .filter(|process| {
+                lock(&process.handed_off_from).as_deref() == Some(child_owner)
+            })
+            .map(|process| {
+                json!({
+                    "session_id": process.id,
+                    "command": (self.shared.settings().redactor)(&process.command),
+                    "note": lock(&process.handoff_note).clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// `transfer_ownership`: hand a running process to another owner, moving its routing
+    /// metadata and handoff note so the completion notice lands in the parent's chat.
+    pub fn transfer_ownership(
+        &self,
+        session_id: &str,
+        from_owner: &str,
+        to_owner: &str,
+        to_session_key: &str,
+        note: &str,
+    ) -> Option<Arc<Process>> {
+        let process = self.get(session_id)?;
+        if process.exited() {
+            return None;
+        }
+        {
+            let mut owner = lock(&process.owner);
+            if *owner != from_owner {
+                return None;
+            }
+            *owner = to_owner.to_owned();
+        }
+        *lock(&process.session_key) = to_session_key.to_owned();
+        *lock(&process.handoff_note) = note.to_owned();
+        *lock(&process.handed_off_from) = Some(from_owner.to_owned());
+        self.shared.write_checkpoint();
+        Some(process)
+    }
+
+    fn wait_observation_count(&self, process: &Process) -> u32 {
+        let total = process.total_chars();
+        let mut observations = lock(&self.shared.wait_observations);
+        let position = observations
+            .iter()
+            .position(|(id, _, _)| id == &process.id);
+        let (last_total, count) = position
+            .map(|index| {
+                let (_, last_total, count) = observations.remove(index).unwrap();
+                (last_total, count)
+            })
+            .unwrap_or((0, 0));
+        let count = if total == last_total { count + 1 } else { 0 };
+        observations.push_back((process.id.clone(), total, count));
+        while observations.len() > MAX_WAIT_OBSERVATIONS {
+            observations.pop_front();
+        }
+        count
+    }
+
+    fn forget_wait_observation(&self, session_id: &str) {
+        lock(&self.shared.wait_observations)
+            .retain(|(id, _, _)| id != session_id);
+    }
+
+    /// Post-process one `process_manage` wait/poll result (`apply_wait_poll_policy`):
+    /// after two consecutive observations with no new output, promote the silent process to
+    /// `notify_on_complete` and tell the model to stop polling. `policy` carries the profile's
+    /// `terminal.process_wait_auto_notify`, delivery support, and caller ownership.
+    pub async fn apply_wait_poll_policy(
+        &self,
+        action: &str,
+        session_id: &str,
+        mut result: Value,
+        policy: &WaitPolicy,
+    ) -> Value {
+        if !result.is_object() || !policy.enabled {
+            return result;
+        }
+        let Some(process) = self.get(session_id) else {
+            return result;
+        };
+        let running = match action {
+            "wait" => result.get("status").and_then(Value::as_str) == Some("timeout"),
+            "poll" => result.get("status").and_then(Value::as_str) == Some("running"),
+            _ => false,
+        };
+        if !running {
+            if action != "wait" && action != "poll"
+                || result.get("status").and_then(Value::as_str) != Some("interrupted")
+            {
+                self.forget_wait_observation(process.id());
+            }
+            return result;
+        }
+        if process.exited() {
+            self.forget_wait_observation(process.id());
+            return if action == "poll" {
+                self.poll_acknowledge(process.id(), false)
+            } else {
+                self.wait(process.id(), Some(1)).await
+            };
+        }
+        if !policy.deliverable || !policy.caller_receives_completion {
+            return result;
+        }
+        let count = self.wait_observation_count(&process);
+        if count < PROMOTE_AFTER_WAIT_POLL {
+            return result;
+        }
+        if !process.notify_on_complete() {
+            if !process.claim_notify_if_running() {
+                self.forget_wait_observation(process.id());
+                return if action == "poll" {
+                    self.poll_acknowledge(process.id(), false)
+                } else {
+                    self.wait(process.id(), Some(1)).await
+                };
+            }
+            self.shared.write_checkpoint();
+        }
+        let note = format!(
+            "The process is still running and has printed nothing new since your last check. Hermes has turned on \
+             notify_on_complete for it: when it exits, a message with its exit code and final output starts a new turn \
+             automatically, even after you end this turn. Do NOT call process_manage wait or poll on {} again, and do \
+             not sleep or loop to wait for it. If you have other work, do it now; otherwise end your turn with a \
+             one-line status and report the result when the completion message arrives.",
+            process.id
+        );
+        result["notify_on_complete"] = json!(true);
+        if action == "wait" {
+            let prefix = result
+                .get("timeout_note")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let clamp = if prefix.starts_with("Requested wait") {
+                prefix
+                    .split_once(". Wait window")
+                    .map_or_else(String::new, |(head, _)| format!("{head}. "))
+            } else {
+                String::new()
+            };
+            result["timeout_note"] = json!(format!("{clamp}{note}"));
+        } else {
+            result["note"] = json!(note);
+        }
+        redacted(self.shared.settings().redactor, result)
     }
 
     /// Send raw bytes to a running PTY process's stdin (no newline appended).
@@ -1707,15 +2649,21 @@ fn prune(inner: &mut Inner, current: f64) {
     let expired: Vec<String> = inner
         .processes
         .iter()
-        .filter(|p| p.exited() && current - p.started_at > FINISHED_TTL_SECONDS)
+        .filter(|p| !p.retained && p.exited() && current - p.started_at > FINISHED_TTL_SECONDS)
         .map(|p| p.id.clone())
         .collect();
     let mut remove = expired.clone();
-    if inner.processes.len() - expired.len() >= MAX_PROCESSES
+    let live_count = inner.processes.iter().filter(|p| !p.retained).count();
+    let expired_live = inner
+        .processes
+        .iter()
+        .filter(|p| !p.retained && expired.contains(&p.id))
+        .count();
+    if live_count - expired_live >= MAX_PROCESSES
         && let Some(oldest) = inner
             .processes
             .iter()
-            .filter(|p| p.exited() && !expired.contains(&p.id))
+            .filter(|p| !p.retained && p.exited() && !expired.contains(&p.id))
             .min_by(|a, b| a.started_at.total_cmp(&b.started_at))
     {
         remove.push(oldest.id.clone());
@@ -2714,6 +3662,7 @@ mod depth_tests {
                     watch_patterns: vec!["READY".to_owned()],
                     heartbeat_seconds: 60,
                     persist_on_release: true,
+                    ..SpawnOptions::default()
                 },
             )
             .unwrap();
@@ -2838,5 +3787,419 @@ mod depth_tests {
         assert_eq!(acknowledged["status"], "exited");
         assert!(registry.is_completion_consumed(process.id()));
         assert!(registry.drain_notifications("", false).is_empty());
+    }
+    #[tokio::test]
+    async fn wait_poll_auto_promotes_after_two_unchanged_checks_and_respects_policy() {
+        let clock = Arc::new(ManualClock::new(100.0));
+        let registry = Registry::default().with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+        let backend = FakeBackend::new("fake", 701);
+        let dyn_backend: Arc<dyn ExecBackend> = backend.clone();
+        let process = registry
+            .spawn_with_options(
+                &dyn_backend,
+                "sleep 30",
+                Path::new("/tmp"),
+                false,
+                SpawnOptions::default(),
+            )
+            .unwrap();
+        let policy = WaitPolicy {
+            enabled: true,
+            deliverable: true,
+            caller_receives_completion: true,
+        };
+        let first = registry
+            .apply_wait_poll_policy("poll", process.id(), registry.poll(process.id()), &policy)
+            .await;
+        assert_eq!(first["status"], "running");
+        assert!(!process.notify_on_complete());
+        assert!(first.get("notify_on_complete").is_none());
+
+        let second = registry
+            .apply_wait_poll_policy("poll", process.id(), registry.poll(process.id()), &policy)
+            .await;
+        assert_eq!(second["status"], "running");
+        assert_eq!(second["notify_on_complete"], true, "{second}");
+        assert!(process.notify_on_complete());
+        assert!(
+            second["note"]
+                .as_str()
+                .unwrap()
+                .contains("Do NOT call process_manage wait or poll"),
+            "{second}"
+        );
+
+        // New output resets the unchanged counter; policy opt-out/deliverability keep plain polling.
+        let backend2 = FakeBackend::new("fake", 702);
+        let dyn_backend2: Arc<dyn ExecBackend> = backend2.clone();
+        let silent = registry
+            .spawn_with_options(
+                &dyn_backend2,
+                "sleep 31",
+                Path::new("/tmp"),
+                false,
+                SpawnOptions::default(),
+            )
+            .unwrap();
+        let disabled = WaitPolicy {
+            enabled: false,
+            ..policy
+        };
+        for _ in 0..3 {
+            let result = registry
+                .apply_wait_poll_policy(
+                    "poll",
+                    silent.id(),
+                    registry.poll(silent.id()),
+                    &disabled,
+                )
+                .await;
+            assert!(result.get("notify_on_complete").is_none());
+        }
+        let undeliverable = WaitPolicy {
+            deliverable: false,
+            ..policy
+        };
+        for _ in 0..3 {
+            let result = registry
+                .apply_wait_poll_policy(
+                    "poll",
+                    silent.id(),
+                    registry.poll(silent.id()),
+                    &undeliverable,
+                )
+                .await;
+            assert!(result.get("notify_on_complete").is_none());
+        }
+        let not_mine = WaitPolicy {
+            caller_receives_completion: false,
+            ..policy
+        };
+        for _ in 0..3 {
+            let result = registry
+                .apply_wait_poll_policy(
+                    "poll",
+                    silent.id(),
+                    registry.poll(silent.id()),
+                    &not_mine,
+                )
+                .await;
+            assert!(result.get("notify_on_complete").is_none());
+        }
+        assert!(!silent.notify_on_complete());
+        // Output changes reset the unchanged streak before promotion.
+        silent.append_output("progress\n");
+        for _ in 0..3 {
+            let result = registry
+                .apply_wait_poll_policy(
+                    "poll",
+                    silent.id(),
+                    registry.poll(silent.id()),
+                    &policy,
+                )
+                .await;
+            let _ = result;
+        }
+        assert!(silent.notify_on_complete());
+
+        // Completion published exactly once, then wait consumes it; consumed drain is empty.
+        backend.exit(0);
+        wait_exit(&process).await;
+        let drained = registry.drain_notifications("", false);
+        assert_eq!(drained.len(), 1, "{drained:?}");
+        assert_eq!(drained[0].0["type"], "completion");
+        let waited = registry.wait(process.id(), Some(1)).await;
+        assert_eq!(waited["status"], "exited");
+        assert!(registry.is_completion_consumed(process.id()));
+        assert!(registry.drain_notifications("", false).is_empty());
+    }
+
+    #[tokio::test]
+    async fn wait_poll_exit_racing_promotion_returns_the_exit_instead_of_promising() {
+        let registry = Registry::default();
+        let backend = FakeBackend::new("fake", 711);
+        let dyn_backend: Arc<dyn ExecBackend> = backend.clone();
+        let process = registry
+            .spawn_with_options(
+                &dyn_backend,
+                "true",
+                Path::new("/tmp"),
+                false,
+                SpawnOptions::default(),
+            )
+            .unwrap();
+        let policy = WaitPolicy {
+            enabled: true,
+            deliverable: true,
+            caller_receives_completion: true,
+        };
+        let running = registry.poll(process.id());
+        assert_eq!(running["status"], "running");
+        let stale = registry
+            .apply_wait_poll_policy("poll", process.id(), running, &policy)
+            .await;
+        assert!(stale.get("notify_on_complete").is_none());
+        backend.exit(0);
+        wait_exit(&process).await;
+        let raced = registry
+            .apply_wait_poll_policy(
+                "poll",
+                process.id(),
+                json!({"status": "running", "session_id": process.id()}),
+                &policy,
+            )
+            .await;
+        assert_eq!(raced["status"], "exited", "{raced}");
+        assert!(!process.notify_on_complete());
+        assert!(registry.drain_notifications("", false).is_empty());
+    }
+
+    #[tokio::test]
+    async fn handoff_moves_owner_routing_and_handoff_note_for_completion() {
+        let child = Registry::default().scoped_with_session("sa-child-1", "chat-parent");
+        let backend = FakeBackend::new("fake", 721);
+        let dyn_backend: Arc<dyn ExecBackend> = backend.clone();
+        let process = child
+            .spawn_with_options(
+                &dyn_backend,
+                "echo handed",
+                Path::new("/tmp"),
+                false,
+                SpawnOptions {
+                    notify_on_complete: true,
+                    session_key: "chat-parent".to_owned(),
+                    route: WatcherRoute {
+                        platform: "telegram".to_owned(),
+                        chat_id: "42".to_owned(),
+                        interval: 5,
+                        ..WatcherRoute::default()
+                    },
+                    ..SpawnOptions::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            child
+                .transfer_ownership(process.id(), "other", "parent-1", "chat-parent", "x")
+                .is_none()
+        );
+        let handed = child
+            .transfer_ownership(
+                process.id(),
+                "sa-child-1",
+                "parent-1",
+                "chat-parent",
+                "CI watcher for PR 1",
+            )
+            .unwrap();
+        assert_eq!(handed.owner_task_id(), "parent-1");
+        assert_eq!(handed.session_key_value(), "chat-parent");
+        let handed_list = child.handed_off_from("sa-child-1");
+        assert_eq!(handed_list[0]["note"], "CI watcher for PR 1");
+
+        process.append_output("green\n");
+        backend.exit(0);
+        wait_exit(&process).await;
+        let drained = child.drain_notifications_with_options("chat-parent", None, false, false);
+        assert_eq!(drained.len(), 1, "{drained:?}");
+        let (event, text) = &drained[0];
+        assert_eq!(event["owner_task_id"], "parent-1");
+        assert_eq!(event["session_key"], "chat-parent");
+        assert_eq!(event["handoff_note"], "CI watcher for PR 1");
+        assert_eq!(event["platform"], "telegram");
+        assert_eq!(event["chat_id"], "42");
+        assert!(text.contains("Handed off to you by a subagent"));
+        assert!(text.contains("CI watcher for PR 1"));
+        // Handoff refuses an already-exited process.
+        assert!(
+            child
+                .transfer_ownership(process.id(), "parent-1", "parent-1", "chat-parent", "x")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn completed_result_receipts_are_redacted_scoped_restored_and_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let results_dir = dir.path().join("logs").join("process-results");
+        let clock = Arc::new(ManualClock::new(1000.0));
+        let registry = Registry::with_redactor(|text| text.replace("secret-token", "[redacted]"))
+            .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+            .with_results_dir(&results_dir)
+            .scoped_with_session("owner-1", "owner-1");
+        let backend = FakeBackend::new("fake", 731);
+        let dyn_backend: Arc<dyn ExecBackend> = backend.clone();
+        let process = registry
+            .spawn_with_options(
+                &dyn_backend,
+                "echo secret-token",
+                Path::new("/tmp"),
+                false,
+                SpawnOptions {
+                    notify_on_complete: true,
+                    ..SpawnOptions::default()
+                },
+            )
+            .unwrap();
+        process.append_output("secret-token ok\n");
+        backend.exit(3);
+        wait_exit(&process).await;
+        let path = results_dir.join(format!("{}.json", process.id()));
+        let stored = fs::read_to_string(&path).unwrap();
+        assert!(!stored.contains("secret-token"), "{stored}");
+        assert!(stored.contains("[redacted]"));
+        assert!(stored.contains("\"completed_at\":1000.0"), "{stored}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let fresh = Registry::with_redactor(|text| text.replace("secret-token", "[redacted]"))
+            .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+            .with_results_dir(&results_dir);
+        assert_eq!(fresh.restore_completed_results(), 1);
+        let owner = fresh.scoped_with_session("owner-1", "owner-1");
+        let polled = owner.poll(process.id());
+        assert_eq!(polled["status"], "exited", "{polled}");
+        assert_eq!(polled["exit_code"], 3);
+        let log = owner.read_log(process.id(), None, 200);
+        assert!(log["output"].as_str().unwrap().contains("[redacted] ok"));
+        let listed = owner.list();
+        assert_eq!(listed["processes"].as_array().unwrap().len(), 1);
+        // Receipts are read-only snapshots: no notification replays.
+        assert!(owner.drain_notifications("owner-1", false).is_empty());
+        // Another conversation cannot see the retained result.
+        let other = fresh.scoped_with_session("owner-2", "owner-2");
+        assert_eq!(other.poll(process.id())["status"], "not_found");
+        assert!(other.list()["processes"].as_array().unwrap().is_empty());
+
+        // Expired receipts are pruned on the next save (7-day retention).
+        clock.set(1000.0 + RESULT_RETENTION_SECONDS + 5.0);
+        let backend2 = FakeBackend::new("fake", 732);
+        let dyn_backend2: Arc<dyn ExecBackend> = backend2.clone();
+        let second = registry
+            .spawn_with_options(
+                &dyn_backend2,
+                "echo two",
+                Path::new("/tmp"),
+                false,
+                SpawnOptions::default(),
+            )
+            .unwrap();
+        backend2.exit(0);
+        wait_exit(&second).await;
+        assert!(!path.exists(), "expired receipt was not pruned");
+        assert!(results_dir.join(format!("{}.json", second.id())).exists());
+    }
+
+    #[tokio::test]
+    async fn checkpoint_preserves_foreign_live_entries_and_recovers_routing_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkpoint = dir.path().join("processes.json");
+        let probe = Arc::new(FakeProbe::default());
+        probe.set(8081, true, Some(111));
+        probe.set(8082, true, Some(222));
+        let clock = Arc::new(ManualClock::new(2000.0));
+        let registry = Registry::default()
+            .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+            .with_process_probe(Arc::clone(&probe) as Arc<dyn ProcessProbe>)
+            .with_checkpoint(&checkpoint);
+        fs::write(
+            &checkpoint,
+            serde_json::to_string(&json!([{
+                "session_id": "proc_foreign80",
+                "command": "other-profile-job",
+                "pid": 8081,
+                "pid_scope": "host",
+                "host_start_time": 111
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+        let backend = FakeBackend::new("fake", 8082);
+        let dyn_backend: Arc<dyn ExecBackend> = backend.clone();
+        let child = registry.scoped_with_session("sa-child-7", "chat-9");
+        let process = child
+            .spawn_with_options(
+                &dyn_backend,
+                "sleep 99",
+                Path::new("/tmp"),
+                false,
+                SpawnOptions {
+                    notify_on_complete: true,
+                    session_key: "chat-9".to_owned(),
+                    parent_session_id: "parent-9".to_owned(),
+                    route: WatcherRoute {
+                        platform: "telegram".to_owned(),
+                        chat_id: "42".to_owned(),
+                        thread_id: "7".to_owned(),
+                        interval: 5,
+                        ..WatcherRoute::default()
+                    },
+                    ..SpawnOptions::default()
+                },
+            )
+            .unwrap();
+        child
+            .transfer_ownership(process.id(), "sa-child-7", "parent-9", "chat-9", "watch CI")
+            .unwrap();
+        let entries: Vec<Value> =
+            serde_json::from_str(&fs::read_to_string(&checkpoint).unwrap()).unwrap();
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry["session_id"] == "proc_foreign80"),
+            "{entries:?}"
+        );
+        let local = entries
+            .iter()
+            .find(|entry| entry["session_id"] == process.id())
+            .expect("spawned entry");
+        assert_eq!(local["owner_task_id"], "parent-9");
+        assert_eq!(local["session_key"], "chat-9");
+        assert_eq!(local["parent_session_id"], "parent-9");
+        assert_eq!(local["handoff_note"], "watch CI");
+        assert_eq!(local["watcher_platform"], "telegram");
+        assert_eq!(local["watcher_chat_id"], "42");
+        assert_eq!(local["watcher_thread_id"], "7");
+        assert_eq!(local["watcher_interval"], 5);
+
+        // A dead foreign entry is dropped on the next write.
+        probe.set(8081, false, Some(111));
+        registry.write_checkpoint();
+        let entries: Vec<Value> =
+            serde_json::from_str(&fs::read_to_string(&checkpoint).unwrap()).unwrap();
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| entry["session_id"] == "proc_foreign80"),
+            "{entries:?}"
+        );
+
+        // Restart recovers the live process with its routing/handoff metadata; killing it
+        // publishes the completion to the parent's session key with the handoff note.
+        let restarted = Registry::default()
+            .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+            .with_process_probe(Arc::clone(&probe) as Arc<dyn ProcessProbe>)
+            .with_checkpoint(&checkpoint);
+        let restarted_backend = FakeBackend::new("fake", 8082);
+        let restarted_dyn: Arc<dyn ExecBackend> = restarted_backend.clone();
+        assert_eq!(restarted.recover_from_checkpoint(&restarted_dyn), 1);
+        let listed = restarted.list();
+        let recovered = &listed["processes"][0];
+        assert_eq!(recovered["owner_task_id"], "parent-9", "{listed}");
+        assert_eq!(recovered["session_key"], "chat-9");
+        let recovered_process = restarted.get(process.id()).unwrap();
+        recovered_process.append_output("done\n");
+        recovered_process.mark_exited(0);
+        let drained = restarted.drain_notifications_with_options("chat-9", None, false, false);
+        assert_eq!(drained.len(), 1, "{drained:?}");
+        assert_eq!(drained[0].0["owner_task_id"], "parent-9");
+        assert_eq!(drained[0].0["handoff_note"], "watch CI");
+        assert_eq!(drained[0].0["platform"], "telegram");
+        assert_eq!(drained[0].0["chat_id"], "42");
+        assert_eq!(drained[0].0["thread_id"], "7");
     }
 }

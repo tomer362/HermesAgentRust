@@ -654,3 +654,88 @@ fn over_cap_foreground_timeouts_are_promoted_to_background() {
             .contains("exceeds the 600s cap")
     );
 }
+
+#[test]
+fn interactive_cli_runs_a_completion_notice_turn_for_a_background_process() {
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc;
+
+    let fixture = Fixture::new("{}\n");
+    let replies = fixture.root.join("notify.json");
+    std::fs::write(
+        &replies,
+        json!([
+            {"reply":{"type":"tool_calls","calls":[
+                {"id":"bg1","name":"terminal","arguments":{
+                    "command":"echo NOTIFY_DONE","background":true,"notify":true
+                }}
+            ]}},
+            {"reply":{"type":"text","chunks":["started"]}},
+            {"reply":{"type":"text","chunks":["noticed"]}}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let mut child = fixture
+        .command()
+        .args(["chat", "--fixture"])
+        .arg(&replies)
+        .args(["--toolset", "terminal", "--workspace"])
+        .arg(&fixture.home)
+        .arg("--json")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (sender, receiver) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = sender.send(line);
+        }
+    });
+    stdin.write_all(b"start\n").unwrap();
+    stdin.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut session = None;
+    let mut saw_noticed = false;
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let Ok(line) = receiver.recv_timeout(remaining) else {
+            break;
+        };
+        let Ok(event) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if let Some(id) = event["session_id"].as_str() {
+            session = Some(id.to_owned());
+        }
+        if event["response"] == "noticed" {
+            saw_noticed = true;
+            break;
+        }
+    }
+    drop(stdin);
+    let _ = child.wait();
+    assert!(saw_noticed, "interactive CLI never ran the completion-notice turn");
+    let session = session.expect("committed session id");
+    let messages = fixture.transcript(&session);
+    assert!(
+        messages.iter().any(|message| {
+            message["role"] == "user"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("[IMPORTANT: Background process")
+                        && text.contains("NOTIFY_DONE"))
+        }),
+        "{messages:?}"
+    );
+    assert!(
+        messages.iter().any(|message| {
+            message["role"] == "assistant" && message["content"] == "noticed"
+        }),
+        "{messages:?}"
+    );
+}
