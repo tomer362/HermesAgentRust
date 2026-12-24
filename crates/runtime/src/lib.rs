@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod approval;
+pub mod automation;
 pub mod clock;
 pub mod compaction;
 pub mod completion_notices;
@@ -8,6 +9,7 @@ pub mod cron_expression;
 pub mod cron_planning;
 pub mod goal;
 pub mod heartbeat;
+pub mod loops;
 pub mod monitoring;
 pub mod pricing;
 pub mod reliability;
@@ -175,6 +177,56 @@ impl TextOutput<'_> {
         }));
         emit(self.events, TurnEvent::Usage { counts: usage }).await
     }
+}
+
+/// Collect one assistant reply with no tools/history helpers (one-shot auxiliary calls such as
+/// the goal judge). Returns the visible text and optional provider usage; a tool-call reply keeps
+/// only its text content.
+pub async fn complete_text(
+    model: &mut (impl Model + ?Sized),
+    messages: &[Message],
+) -> Result<(String, Option<TokenUsage>), AdapterError> {
+    let (events, mut receiver) = mpsc::channel(64);
+    let drain = tokio::spawn(async move { while receiver.recv().await.is_some() {} });
+    let mut output = TextOutput {
+        events: &events,
+        response: String::new(),
+        prompt_tokens: None,
+        usage: None,
+    };
+    let reply = model.reply(messages, &mut output).await;
+    let streamed = output.response;
+    let usage = output.usage;
+    drop(events);
+    let _ = drain.await;
+    let reply = reply.map_err(|error| -> AdapterError { error })?;
+    let text = match reply {
+        ModelReply::Text { chunks, .. } => {
+            let chunks = chunks.concat();
+            if streamed.is_empty() {
+                chunks
+            } else if chunks.is_empty() {
+                streamed
+            } else {
+                format!("{streamed}{chunks}")
+            }
+        }
+        ModelReply::ToolCalls { content, .. } => content
+            .unwrap_or_default()
+            .chars()
+            .chain(streamed.chars())
+            .collect(),
+        ModelReply::Truncated { text, .. } => {
+            if streamed.is_empty() {
+                text
+            } else if text.is_empty() {
+                streamed
+            } else {
+                format!("{streamed}{text}")
+            }
+        }
+    };
+    Ok((text, usage))
 }
 
 #[derive(Clone, Copy)]
