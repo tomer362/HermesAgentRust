@@ -563,20 +563,17 @@ fn expand_home(path: &str, env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    let Ok(metadata) = fs::metadata(path) else {
-        return false;
-    };
-    if !metadata.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
+        let Ok(metadata) = fs::metadata(path) else {
+            return false;
+        };
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
     }
 }
 
@@ -634,7 +631,7 @@ fn find_lightpanda_binary(profile: &Path, env: &dyn Fn(&str) -> Option<String>) 
     #[cfg(windows)]
     {
         let _ = (profile, env);
-        return None;
+        None
     }
     #[cfg(not(windows))]
     {
