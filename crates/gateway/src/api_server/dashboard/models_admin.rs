@@ -1,0 +1,1407 @@
+//! Dashboard model catalog, metadata, credential-pool/quota/usage summaries and model
+//! assignment routes (`hermes_cli/web_routers/models.py` + `hermes_cli/inventory.py` +
+//! `hermes_cli/web_server_config.py`).
+//!
+//! Bounded port:
+//! * `GET /api/model/info` — offline context/capability resolution (models.dev disk cache,
+//!   builtin metadata, `model_overrides`, context-length tables);
+//! * `GET /api/model/options` / `/api/providers` / `/api/models` — provider rows enriched with
+//!   models.dev metadata/pricing/capabilities, credential-pool summaries/limits, cached usage
+//!   windows and aliases;
+//! * `GET /api/model/recommended-default`;
+//! * `GET /api/model/auxiliary`, `POST /api/model/set` (main + auxiliary scopes);
+//! * `GET/PUT /api/model/moa` (normalized presets, reject-don't-repair validation).
+//!
+//! All writes go through the comment-preserving config editor under the shared profile write
+//! lock; literal API keys are rejected and never persisted.
+
+use std::path::Path;
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use hermes_config::auxiliary_task::{DASHBOARD_AUX_TASK_SLOTS, is_dashboard_aux_task};
+use hermes_config::document;
+use hermes_config::moa::{normalize_moa_config, validate_moa_payload};
+use hermes_config::model::ModelConfig;
+use hermes_config::profile_config::read_config;
+use hermes_providers::capabilities::EFFORT_LADDER;
+use hermes_providers::pool::{Pool, Strategy};
+use hermes_providers::{
+    catalog, catalog_manifest, catalog_metadata, context_lengths, models_dev, pricing,
+    usage_windows,
+};
+use serde_json::{Map, Value, json};
+
+use super::super::GatewayState;
+use super::{json_error, query_bool, query_value, state_write_lock, write_profile_config};
+
+const MAX_MODEL_ASSIGNMENT_BODY_BYTES: usize = 64 * 1024;
+const MAX_MOA_BODY_BYTES: usize = 256 * 1024;
+const MAX_MODEL_NAME_CHARS: usize = 256;
+const MAX_PROVIDER_CHARS: usize = 128;
+const MAX_BASE_URL_CHARS: usize = 2048;
+
+fn now_epoch() -> f64 {
+    chrono::Utc::now().timestamp_millis() as f64 / 1000.0
+}
+
+fn has_control(text: &str) -> bool {
+    text.chars().any(char::is_control)
+}
+
+/// `(model, provider, base_url, config_context_length)` from a merged/raw config.
+pub(super) fn model_fields(config: &Value) -> (String, String, String, u64) {
+    let Some(model) = config.get("model") else {
+        return (String::new(), String::new(), String::new(), 0);
+    };
+    match model {
+        Value::String(name) => (name.clone(), String::new(), String::new(), 0),
+        Value::Object(object) => {
+            let name = object
+                .get("default")
+                .or_else(|| object.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let provider = object
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let base_url = object
+                .get("base_url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let context_length = object
+                .get("context_length")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            (name, provider, base_url, context_length)
+        }
+        _ => (String::new(), String::new(), String::new(), 0),
+    }
+}
+
+fn merged_config_for(root: &Path) -> Value {
+    let raw = read_config(root).unwrap_or_default();
+    document::merged_config_for_profile(root, &raw).unwrap_or_else(|_| json!({}))
+}
+
+fn registry_for(root: &Path, config: &Value, now: f64, refresh: bool) -> Value {
+    models_dev::load_models_dev_from_config(root, config, now, refresh)
+}
+
+fn auto_context_length(
+    registry: &Value,
+    config: &Value,
+    model: &str,
+    provider: &str,
+    base_url: &str,
+) -> u64 {
+    if model.trim().is_empty() {
+        return 0;
+    }
+    if let Some(context) = models_dev::lookup_context(registry, provider, model, Some(config)) {
+        return context;
+    }
+    context_lengths::get_model_context_length(model, provider, base_url, None)
+}
+
+/// `GET /api/model/info` (public dashboard path, matching upstream).
+pub(super) async fn model_info(State(state): State<GatewayState>) -> Json<Value> {
+    let root = state.profile_root.as_path();
+    let raw = read_config(root).unwrap_or_default();
+    let config = document::merged_config_for_profile(root, &raw).unwrap_or_else(|_| json!({}));
+    let (model, provider, base_url, config_context_length) = model_fields(&config);
+    if model.is_empty() {
+        return Json(json!({
+            "model": "",
+            "provider": provider,
+            "auto_context_length": 0,
+            "config_context_length": 0,
+            "effective_context_length": 0,
+            "capabilities": {},
+        }));
+    }
+    let now = now_epoch();
+    let registry = registry_for(root, &config, now, false);
+    let auto_context_length = auto_context_length(&registry, &config, &model, &provider, &base_url);
+    let effective_context_length = if config_context_length > 0 {
+        config_context_length
+    } else {
+        auto_context_length
+    };
+    let capabilities =
+        models_dev::get_model_capabilities(&registry, &provider, &model, Some(&config))
+            .map_or_else(
+                || json!({}),
+                |caps| {
+                    json!({
+                        "supports_tools": caps.supports_tools,
+                        "supports_vision": caps.supports_vision,
+                        "supports_reasoning": caps.supports_reasoning,
+                        "context_window": caps.context_window,
+                        "max_output_tokens": caps.max_output_tokens,
+                        "model_family": caps.model_family,
+                    })
+                },
+            );
+    Json(json!({
+        "model": model,
+        "provider": provider,
+        "auto_context_length": auto_context_length,
+        "config_context_length": config_context_length,
+        "effective_context_length": effective_context_length,
+        "capabilities": capabilities,
+    }))
+}
+
+fn credential_present(name: &str) -> bool {
+    hermes_config::credentials::get(name)
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false)
+}
+
+fn provider_has_pool(root: &Path, provider: &str) -> bool {
+    Pool::load(root, provider, Strategy::for_profile(root, provider))
+        .ok()
+        .is_some_and(|pool| !pool.is_empty())
+}
+
+fn provider_has_oauth_credential(root: &Path, provider: &str) -> bool {
+    hermes_providers::oauth::stored_credential(root, provider)
+        .is_some_and(|credential| !credential.runtime_key().trim().is_empty())
+}
+
+fn custom_provider_aliases(name: &str, slug: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in [name, slug] {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
+        let dashed = lower.replace(' ', "-");
+        for value in [lower, dashed.clone()] {
+            if !out.contains(&value) {
+                out.push(value.clone());
+            }
+            if !value.starts_with("custom:") {
+                let prefixed = format!("custom:{value}");
+                if !out.contains(&prefixed) {
+                    out.push(prefixed);
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn row_metadata_fields(
+    row: &mut Map<String, Value>,
+    root: &Path,
+    registry: &Value,
+    config: &Value,
+    usage_cache: &usage_windows::UsageCache,
+    provider: &str,
+    pool_provider: &str,
+    models: &[String],
+    now: f64,
+) -> Option<Value> {
+    row.insert(
+        "models_dev_id".to_owned(),
+        Value::String(
+            models_dev::provider_models_dev_id(provider, Some(config)).unwrap_or_default(),
+        ),
+    );
+    if let Some(metadata) =
+        catalog_metadata::provider_metadata_json(registry, provider, Some(config))
+    {
+        row.insert("provider_metadata".to_owned(), metadata);
+    }
+    let capabilities = catalog_metadata::capabilities_map(registry, provider, models, Some(config));
+    if capabilities.as_object().is_some_and(|map| !map.is_empty()) {
+        row.insert("capabilities".to_owned(), capabilities);
+    }
+    let metadata = catalog_metadata::model_metadata_map(registry, provider, models, Some(config));
+    if metadata.as_object().is_some_and(|map| !map.is_empty()) {
+        row.insert("model_metadata".to_owned(), metadata);
+    }
+    let pricing = catalog_metadata::pricing_map(registry, provider, models, Some(config));
+    if pricing.as_object().is_some_and(|map| !map.is_empty()) {
+        row.insert("pricing".to_owned(), pricing);
+    }
+    let usage = catalog_metadata::usage_summary(root, pool_provider, usage_cache, now);
+    if let Some(usage) = &usage {
+        row.insert("usage".to_owned(), usage.clone());
+    }
+    let has_plan_usage = usage
+        .as_ref()
+        .is_some_and(|usage| usage.get("plan_usage").is_some());
+    if let Some((summary, limit)) =
+        catalog_metadata::pool_summary_and_limit(root, pool_provider, models, now)
+    {
+        row.insert("credential_pool".to_owned(), summary);
+        if !has_plan_usage && let Some(limit) = limit {
+            row.insert("limit".to_owned(), limit);
+        }
+    }
+    None
+}
+
+/// `GET /api/model/options`: authenticated provider/model rows enriched with metadata.
+pub(super) async fn model_options(State(state): State<GatewayState>, uri: Uri) -> Json<Value> {
+    let query = uri.query();
+    let include_unconfigured = query_bool(query, "include_unconfigured", false);
+    let explicit_only = query_bool(query, "explicit_only", false);
+    let refresh = query_bool(query, "refresh", false);
+    Json(model_options_payload_full(
+        &state,
+        include_unconfigured,
+        explicit_only,
+        refresh,
+    ))
+}
+
+pub(super) fn model_options_payload(
+    state: &GatewayState,
+    include_unconfigured: bool,
+    explicit_only: bool,
+) -> Value {
+    model_options_payload_full(state, include_unconfigured, explicit_only, false)
+}
+
+pub(super) fn model_options_payload_full(
+    state: &GatewayState,
+    include_unconfigured: bool,
+    explicit_only: bool,
+    refresh: bool,
+) -> Value {
+    let root = state.profile_root.as_path();
+    let profile_env = hermes_config::credentials::ProfileEnv::load(root);
+    let credential_is_set = |name: &str| {
+        profile_env
+            .resolve(name, |variable| std::env::var(variable).ok())
+            .is_some_and(|value| !value.trim().is_empty())
+            || credential_present(name)
+    };
+    let raw = read_config(root).unwrap_or_default();
+    let config = document::merged_config_for_profile(root, &raw).unwrap_or_else(|_| json!({}));
+    let (current_model, current_provider, current_base_url, _) = model_fields(&config);
+    let model_config = ModelConfig::parse_for_profile(root, &raw).unwrap_or_default();
+    let now = now_epoch();
+    let registry = registry_for(root, &config, now, refresh);
+    if refresh {
+        let _ = catalog_manifest::load_manifest_from_config(root, &config, now, true);
+    }
+    let usage_cache = usage_windows::load_usage_cache(root);
+    let mut rows: Vec<Value> = Vec::new();
+    let effective_provider = if !current_provider.is_empty() {
+        current_provider.clone()
+    } else if !current_base_url.is_empty() {
+        hermes_providers::registry::infer_provider_from_url(&current_base_url)
+            .map(|profile| profile.name.to_owned())
+            .unwrap_or_else(|| "custom".to_owned())
+    } else {
+        String::new()
+    };
+    let current_slug = catalog::normalize_provider(&effective_provider);
+    for entry in catalog::canonical_providers() {
+        let profile = hermes_providers::registry::profile(entry.slug);
+        let mut env_vars: Vec<&str> = match profile {
+            Some(profile) => {
+                let mut vars = vec![profile.key_env];
+                vars.extend(hermes_providers::registry::credential_envs(profile));
+                vars
+            }
+            None => Vec::new(),
+        };
+        if let Some(data) = hermes_providers::provider_data::provider_data(entry.slug) {
+            for name in data.env_vars {
+                if !env_vars.contains(name) {
+                    env_vars.push(name);
+                }
+            }
+        }
+        let authenticated = env_vars.iter().any(|name| credential_is_set(name))
+            || profile
+                .is_some_and(|profile| !hermes_providers::registry::requires_credential(profile))
+            || provider_has_pool(root, entry.slug)
+            || provider_has_oauth_credential(root, entry.slug);
+        let is_current = !current_slug.is_empty() && current_slug == entry.slug;
+        if explicit_only || (!include_unconfigured && !authenticated && !is_current) {
+            continue;
+        }
+        let mut models: Vec<String> = catalog::static_catalog(entry.slug)
+            .iter()
+            .map(|model| (*model).to_owned())
+            .collect();
+        let mut model_descriptions = Map::new();
+        if models.is_empty()
+            && let Some(manifest_rows) =
+                catalog_manifest::cached_provider_rows(root, entry.slug, now)
+        {
+            for (id, description) in &manifest_rows {
+                if !description.is_empty() {
+                    model_descriptions.insert(id.clone(), Value::String(description.clone()));
+                }
+            }
+            models = manifest_rows.into_iter().map(|(id, _)| id).collect();
+        }
+        if models.is_empty() {
+            models = models_dev::list_provider_models(&registry, entry.slug, Some(&config));
+        } else {
+            models =
+                models_dev::merge_provider_catalog(&registry, entry.slug, &models, Some(&config));
+        }
+        let default_model = {
+            let configured = catalog::default_model_for_provider(entry.slug);
+            if configured.is_empty() {
+                models.first().cloned().unwrap_or_default()
+            } else {
+                configured
+            }
+        };
+        let mut row = Map::new();
+        row.insert("slug".to_owned(), Value::String(entry.slug.to_owned()));
+        row.insert("name".to_owned(), Value::String(entry.label.to_owned()));
+        row.insert("label".to_owned(), Value::String(entry.label.to_owned()));
+        row.insert(
+            "description".to_owned(),
+            Value::String(entry.description.to_owned()),
+        );
+        row.insert("provider".to_owned(), Value::String(entry.slug.to_owned()));
+        row.insert("models".to_owned(), json!(models));
+        row.insert("default_model".to_owned(), Value::String(default_model));
+        row.insert("authenticated".to_owned(), Value::Bool(authenticated));
+        row.insert("is_current".to_owned(), Value::Bool(is_current));
+        row.insert("is_user_defined".to_owned(), Value::Bool(false));
+        row.insert(
+            "key_env".to_owned(),
+            Value::String(env_vars.first().copied().unwrap_or("").to_owned()),
+        );
+        row.insert("env_vars".to_owned(), json!(env_vars));
+        row.insert("source".to_owned(), Value::String("built-in".to_owned()));
+        if !model_descriptions.is_empty() {
+            row.insert(
+                "model_descriptions".to_owned(),
+                Value::Object(model_descriptions),
+            );
+        }
+        row_metadata_fields(
+            &mut row,
+            root,
+            &registry,
+            &config,
+            &usage_cache,
+            entry.slug,
+            entry.slug,
+            &models,
+            now,
+        );
+        rows.push(Value::Object(row));
+    }
+    // Configured custom provider entries (`providers:` / `custom_providers:`).
+    for entry in &model_config.custom_providers.entries {
+        let inline_key = entry
+            .api_key
+            .as_deref()
+            .is_some_and(|key| !key.trim().is_empty());
+        let key_env = entry.key_env.as_deref().unwrap_or("");
+        let pool_key = entry
+            .provider_key
+            .clone()
+            .unwrap_or_else(|| hermes_providers::pool::custom_pool_key(&entry.name, None));
+        let authenticated = inline_key
+            || (!key_env.is_empty() && credential_is_set(key_env))
+            || provider_has_pool(root, &pool_key);
+        let is_current = current_provider.eq_ignore_ascii_case(&entry.name)
+            || entry
+                .provider_key
+                .as_deref()
+                .is_some_and(|key| current_provider.eq_ignore_ascii_case(key))
+            || (!current_base_url.is_empty() && current_base_url == entry.base_url);
+        if explicit_only || (!include_unconfigured && !authenticated && !is_current) {
+            continue;
+        }
+        let slug = entry
+            .provider_key
+            .clone()
+            .unwrap_or_else(|| entry.name.clone());
+        let model = entry.model.clone().unwrap_or_default();
+        let mut models = Vec::new();
+        if !model.is_empty() {
+            models.push(model.clone());
+        }
+        models.extend(entry.models.keys().cloned());
+        let default_model = if model.is_empty() {
+            models.first().cloned().unwrap_or_default()
+        } else {
+            model
+        };
+        let mut row = Map::new();
+        row.insert("slug".to_owned(), Value::String(slug.clone()));
+        row.insert("name".to_owned(), Value::String(entry.name.clone()));
+        row.insert("label".to_owned(), Value::String(entry.name.clone()));
+        row.insert(
+            "description".to_owned(),
+            Value::String(entry.base_url.clone()),
+        );
+        row.insert("provider".to_owned(), Value::String(slug.clone()));
+        row.insert("models".to_owned(), json!(models));
+        row.insert("default_model".to_owned(), Value::String(default_model));
+        row.insert("authenticated".to_owned(), Value::Bool(authenticated));
+        row.insert("is_current".to_owned(), Value::Bool(is_current));
+        row.insert("is_user_defined".to_owned(), Value::Bool(true));
+        row.insert("key_env".to_owned(), Value::String(key_env.to_owned()));
+        row.insert(
+            "env_vars".to_owned(),
+            if key_env.is_empty() {
+                json!([])
+            } else {
+                json!([key_env])
+            },
+        );
+        row.insert("source".to_owned(), Value::String("config".to_owned()));
+        row.insert("api_url".to_owned(), Value::String(entry.base_url.clone()));
+        row.insert(
+            "aliases".to_owned(),
+            json!(custom_provider_aliases(&entry.name, &slug)),
+        );
+        row_metadata_fields(
+            &mut row,
+            root,
+            &registry,
+            &config,
+            &usage_cache,
+            &slug,
+            &pool_key,
+            &models,
+            now,
+        );
+        rows.push(Value::Object(row));
+    }
+    // Preserve the saved current route even when its credential is unset.
+    if !current_model.is_empty()
+        && !effective_provider.is_empty()
+        && !rows.iter().any(|row| row["slug"] == effective_provider)
+    {
+        let models = vec![current_model.clone()];
+        let mut row = Map::new();
+        row.insert("slug".to_owned(), Value::String(effective_provider.clone()));
+        row.insert(
+            "name".to_owned(),
+            Value::String(catalog::provider_label(&effective_provider)),
+        );
+        row.insert(
+            "label".to_owned(),
+            Value::String(catalog::provider_label(&effective_provider)),
+        );
+        row.insert("description".to_owned(), Value::String(String::new()));
+        row.insert(
+            "provider".to_owned(),
+            Value::String(effective_provider.clone()),
+        );
+        row.insert("models".to_owned(), json!(models));
+        row.insert(
+            "default_model".to_owned(),
+            Value::String(current_model.clone()),
+        );
+        row.insert("authenticated".to_owned(), Value::Bool(false));
+        row.insert("is_current".to_owned(), Value::Bool(true));
+        row.insert(
+            "is_user_defined".to_owned(),
+            Value::Bool(
+                current_base_url.contains("127.0.0.1") || current_base_url.contains("localhost"),
+            ),
+        );
+        row.insert("key_env".to_owned(), Value::String(String::new()));
+        row.insert("env_vars".to_owned(), json!([]));
+        row.insert(
+            "source".to_owned(),
+            Value::String("configured-current".to_owned()),
+        );
+        if !current_base_url.is_empty() {
+            row.insert(
+                "api_url".to_owned(),
+                Value::String(current_base_url.clone()),
+            );
+        }
+        row_metadata_fields(
+            &mut row,
+            root,
+            &registry,
+            &config,
+            &usage_cache,
+            &effective_provider,
+            &effective_provider,
+            &models,
+            now,
+        );
+        rows.push(Value::Object(row));
+    }
+    json!({
+        "providers": rows,
+        "model": current_model,
+        "provider": current_provider,
+    })
+}
+
+/// `GET /api/model/recommended-default`.
+pub(super) async fn recommended_default(
+    State(state): State<GatewayState>,
+    uri: Uri,
+) -> Json<Value> {
+    let provider = query_value(uri.query(), "provider")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let root = state.profile_root.as_path();
+    let config = merged_config_for(root);
+    let (current_model, current_provider, _, _) = model_fields(&config);
+    let slug = if provider.is_empty() {
+        catalog::normalize_provider(&current_provider)
+    } else {
+        catalog::normalize_provider(&provider)
+    };
+    let now = now_epoch();
+    let registry = registry_for(root, &config, now, false);
+    let mut models: Vec<String> = catalog::static_catalog(&slug)
+        .iter()
+        .map(|model| (*model).to_owned())
+        .collect();
+    if models.is_empty() {
+        models = models_dev::list_provider_models(&registry, &slug, Some(&config));
+    } else {
+        models = models_dev::merge_provider_catalog(&registry, &slug, &models, Some(&config));
+    }
+    let model = if !models.is_empty() {
+        catalog::pick_silent_default_model(&models, &slug)
+    } else if slug == catalog::normalize_provider(&current_provider) {
+        current_model
+    } else {
+        String::new()
+    };
+    Json(json!({
+        "provider": slug,
+        "model": model,
+        "free_tier": null,
+    }))
+}
+
+/// `GET /api/model/auxiliary`.
+pub(super) async fn get_auxiliary(State(state): State<GatewayState>) -> Json<Value> {
+    let root = state.profile_root.as_path();
+    let config = merged_config_for(root);
+    let aux = config
+        .get("auxiliary")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut tasks = Vec::new();
+    for slot in DASHBOARD_AUX_TASK_SLOTS {
+        let slot_cfg = aux.get(slot).and_then(Value::as_object);
+        let provider = slot_cfg
+            .and_then(|cfg| cfg.get("provider"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("auto");
+        let model = slot_cfg
+            .and_then(|cfg| cfg.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let base_url = slot_cfg
+            .and_then(|cfg| cfg.get("base_url"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let reasoning_effort = slot_cfg
+            .and_then(|cfg| cfg.get("reasoning_effort"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|effort| !effort.is_empty());
+        tasks.push(json!({
+            "task": slot,
+            "provider": provider,
+            "model": model,
+            "base_url": base_url,
+            "reasoning_effort": reasoning_effort,
+            "local_endpoint": catalog_metadata::is_local_server(base_url, provider),
+        }));
+    }
+    let (model, provider, _, _) = model_fields(&config);
+    Json(json!({
+        "tasks": tasks,
+        "main": {"provider": provider, "model": model},
+    }))
+}
+
+/// `GET /api/model/moa`.
+pub(super) async fn get_moa(State(state): State<GatewayState>) -> Json<Value> {
+    let root = state.profile_root.as_path();
+    let raw = read_config(root).unwrap_or_default();
+    let config = document::merged_config_for_profile(root, &raw).unwrap_or_else(|_| json!({}));
+    let moa = config.get("moa").cloned().unwrap_or(Value::Null);
+    Json(normalize_moa_config(&moa))
+}
+
+fn validate_base_url(url: &str) -> Result<(), String> {
+    if url.is_empty() {
+        return Ok(());
+    }
+    if url.chars().count() > MAX_BASE_URL_CHARS || has_control(url) {
+        return Err("base_url is invalid or too long".to_owned());
+    }
+    let parsed =
+        reqwest::Url::parse(url).map_err(|_| "base_url must be an http(s) URL".to_owned())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("base_url must be an http(s) URL".to_owned());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("base_url must not embed credentials".to_owned());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("base_url must not carry a query or fragment".to_owned());
+    }
+    Ok(())
+}
+
+fn reasoning_effort_value(body: &Map<String, Value>) -> Result<Option<Option<String>>, String> {
+    let Some(value) = body.get("reasoning_effort") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(Some(None));
+    }
+    let Some(text) = value.as_str() else {
+        return Err(
+            "reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max, ultra"
+                .to_owned(),
+        );
+    };
+    let normalized = text.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Ok(Some(None));
+    }
+    if EFFORT_LADDER.contains(&normalized.as_str()) {
+        Ok(Some(Some(normalized)))
+    } else {
+        Err(
+            "reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, max, ultra"
+                .to_owned(),
+        )
+    }
+}
+
+fn set_leaf(updated: &mut String, key: &str, value: &Value) -> Result<(), String> {
+    *updated = document::set_text(updated, key, value, false)
+        .map_err(|error| format!("Failed to update {key}: {error:#}"))?;
+    Ok(())
+}
+
+fn unset_leaf(updated: &mut String, key: &str) -> Result<(), String> {
+    if let Some(next) = document::unset_text(updated, key)
+        .map_err(|error| format!("Failed to update {key}: {error:#}"))?
+    {
+        *updated = next;
+    }
+    Ok(())
+}
+
+fn set_slot_field(
+    updated: &mut String,
+    slot: &str,
+    field: &str,
+    value: &str,
+) -> Result<(), String> {
+    set_leaf(
+        updated,
+        &format!("auxiliary.{slot}.{field}"),
+        &Value::String(value.to_owned()),
+    )
+}
+
+fn unset_slot_fields(updated: &mut String, slot: &str, fields: &[&str]) -> Result<(), String> {
+    for field in fields {
+        unset_leaf(updated, &format!("auxiliary.{slot}.{field}"))?;
+    }
+    Ok(())
+}
+
+fn apply_auxiliary_assignment(
+    root: &Path,
+    body: &Map<String, Value>,
+) -> Result<Value, (StatusCode, String)> {
+    let task = body
+        .get("task")
+        .and_then(Value::as_str)
+        .map(|task| task.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if task == "__reset__" {
+        let raw = read_config(root)
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))?;
+        let mut updated = raw;
+        for slot in DASHBOARD_AUX_TASK_SLOTS {
+            set_slot_field(&mut updated, slot, "provider", "auto")
+                .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+            set_slot_field(&mut updated, slot, "model", "")
+                .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+            unset_slot_fields(
+                &mut updated,
+                slot,
+                &[
+                    "reasoning_effort",
+                    "base_url",
+                    "api_key",
+                    "api",
+                    "key_env",
+                    "api_key_env",
+                    "api_mode",
+                ],
+            )
+            .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        }
+        write_profile_config(root, &updated)
+            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        return Ok(json!({"ok": true, "scope": "auxiliary", "reset": true}));
+    }
+    let provider = body
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    if provider.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "provider required for auxiliary".to_owned(),
+        ));
+    }
+    if provider.chars().count() > MAX_PROVIDER_CHARS || has_control(&provider) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "provider is invalid or too long".to_owned(),
+        ));
+    }
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    if model.chars().count() > MAX_MODEL_NAME_CHARS || has_control(&model) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "model is invalid or too long".to_owned(),
+        ));
+    }
+    let base_url = body
+        .get("base_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    validate_base_url(&base_url).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    let effort =
+        reasoning_effort_value(body).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    let targets: Vec<String> = if task.is_empty() {
+        DASHBOARD_AUX_TASK_SLOTS
+            .iter()
+            .map(|slot| (*slot).to_owned())
+            .collect()
+    } else if is_dashboard_aux_task(&task) {
+        vec![task]
+    } else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("unknown auxiliary task: {task}"),
+        ));
+    };
+    let raw = read_config(root)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))?;
+    let parsed = document::parse_document(&raw).unwrap_or_else(|_| json!({}));
+    let mut updated = raw;
+    let new_provider_lower = provider.to_ascii_lowercase();
+    for slot in &targets {
+        let prev = parsed
+            .get("auxiliary")
+            .and_then(|aux| aux.get(slot))
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let prev_provider = prev
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(|value| value.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let prev_base_url = prev
+            .get("base_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let keeps_old_url = base_url.is_empty()
+            && (new_provider_lower == prev_provider
+                || new_provider_lower == "custom"
+                || prev_base_url.is_empty());
+        let route_changed = new_provider_lower != prev_provider
+            || (!base_url.is_empty() && base_url != prev_base_url);
+        if route_changed {
+            unset_slot_fields(
+                &mut updated,
+                slot,
+                &["api_key", "api", "key_env", "api_key_env", "api_mode"],
+            )
+            .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        }
+        set_slot_field(&mut updated, slot, "provider", &provider)
+            .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        set_slot_field(&mut updated, slot, "model", &model)
+            .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        if !base_url.is_empty() {
+            set_slot_field(&mut updated, slot, "base_url", &base_url)
+                .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        } else if !keeps_old_url {
+            unset_slot_fields(&mut updated, slot, &["base_url"])
+                .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        }
+        match &effort {
+            None => {}
+            Some(None) => {
+                let has_default_effort = document::defaults()
+                    .get("auxiliary")
+                    .and_then(|aux| aux.get(slot.as_str()))
+                    .and_then(|slot_cfg| slot_cfg.get("reasoning_effort"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|effort| !effort.trim().is_empty());
+                if has_default_effort {
+                    set_slot_field(&mut updated, slot, "reasoning_effort", "")
+                        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+                } else {
+                    unset_slot_fields(&mut updated, slot, &["reasoning_effort"])
+                        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+                }
+            }
+            Some(Some(level)) => {
+                set_slot_field(&mut updated, slot, "reasoning_effort", level)
+                    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+            }
+        }
+    }
+    write_profile_config(root, &updated)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    let mut result = Map::new();
+    result.insert("ok".to_owned(), Value::Bool(true));
+    result.insert("scope".to_owned(), Value::String("auxiliary".to_owned()));
+    result.insert("tasks".to_owned(), json!(targets));
+    result.insert("provider".to_owned(), Value::String(provider));
+    result.insert("model".to_owned(), Value::String(model));
+    if let Some(Some(level)) = effort {
+        result.insert("reasoning_effort".to_owned(), Value::String(level));
+    }
+    Ok(Value::Object(result))
+}
+
+fn stale_aux_pins(config: &Value, new_provider: &str) -> Vec<Value> {
+    let aux = config
+        .get("auxiliary")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let new_provider = new_provider.trim().to_ascii_lowercase();
+    let mut stale = Vec::new();
+    for slot in DASHBOARD_AUX_TASK_SLOTS {
+        let Some(slot_cfg) = aux.get(slot).and_then(Value::as_object) else {
+            continue;
+        };
+        let provider = slot_cfg
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if provider.is_empty()
+            || matches!(provider.to_ascii_lowercase().as_str(), "auto" | "main")
+            || provider.to_ascii_lowercase() == new_provider
+        {
+            continue;
+        }
+        let base_url = slot_cfg
+            .get("base_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if catalog_metadata::is_local_server(base_url, provider) {
+            continue;
+        }
+        stale.push(json!({
+            "task": slot,
+            "provider": provider,
+            "model": slot_cfg
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or(""),
+        }));
+    }
+    stale
+}
+
+/// `POST /api/model/set` (main + auxiliary scopes).
+pub(super) async fn model_set(State(state): State<GatewayState>, body: Bytes) -> Response {
+    if body.len() > MAX_MODEL_ASSIGNMENT_BODY_BYTES {
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Model assignment body is too large",
+        );
+    }
+    let Ok(Value::Object(body)) = serde_json::from_slice::<Value>(&body) else {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid JSON in request body");
+    };
+    let scope = body
+        .get("scope")
+        .and_then(Value::as_str)
+        .unwrap_or("main")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(scope.as_str(), "main" | "auxiliary") {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "scope must be 'main' or 'auxiliary'",
+        );
+    }
+    if body
+        .get("api_key")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "api_key updates are not supported; set credentials in the profile .env",
+        );
+    }
+    let root = state.profile_root.clone();
+    if scope == "auxiliary" {
+        let result = tokio::task::spawn_blocking(move || {
+            let _guard = state_write_lock();
+            apply_auxiliary_assignment(&root, &body)
+        })
+        .await;
+        return match result {
+            Ok(Ok(value)) => Json(value).into_response(),
+            Ok(Err((status, message))) => json_error(status, message),
+            Err(_) => json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to save model assignment",
+            ),
+        };
+    }
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    if model.is_empty() || model.chars().count() > MAX_MODEL_NAME_CHARS || has_control(&model) {
+        return json_error(StatusCode::BAD_REQUEST, "model is required");
+    }
+    let provider = body
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    if provider.chars().count() > MAX_PROVIDER_CHARS || has_control(&provider) {
+        return json_error(StatusCode::BAD_REQUEST, "provider is invalid or too long");
+    }
+    let base_url = body
+        .get("base_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    if let Err(message) = validate_base_url(&base_url) {
+        return json_error(StatusCode::BAD_REQUEST, message);
+    }
+    let confirm_expensive = body
+        .get("confirm_expensive_model")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !confirm_expensive {
+        let root_for_warning = state.profile_root.clone();
+        let model_for_warning = model.clone();
+        let provider_for_warning = provider.clone();
+        let warning = tokio::task::spawn_blocking(move || {
+            let config = merged_config_for(&root_for_warning);
+            let now = now_epoch();
+            let registry = registry_for(&root_for_warning, &config, now, false);
+            let info = models_dev::get_model_info(
+                &registry,
+                &provider_for_warning,
+                &model_for_warning,
+                Some(&config),
+            );
+            pricing::combined_selection_warning(
+                &model_for_warning,
+                &provider_for_warning,
+                info.as_ref(),
+            )
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(warning) = warning {
+            return Json(json!({
+                "ok": false,
+                "scope": "main",
+                "provider": provider,
+                "model": model,
+                "confirm_required": true,
+                "confirm_message": warning.message,
+                "warning": warning.to_json(),
+            }))
+            .into_response();
+        }
+    }
+    let root = state.profile_root.clone();
+    let model_for_write = model.clone();
+    let provider_for_write = provider.clone();
+    let base_url_for_write = base_url.clone();
+    let result = tokio::task::spawn_blocking(
+        move || -> Result<Result<(), (StatusCode, String)>, String> {
+            let _guard = state_write_lock();
+            let raw = read_config(&root).map_err(|error| format!("{error:#}"))?;
+            let parsed = document::parse_document(&raw).unwrap_or_else(|_| json!({}));
+            let mut updated = if parsed.get("model").is_some_and(Value::is_string) {
+                let existing = parsed
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let value = json!({"default": existing});
+                document::set_text(&raw, "model", &value, true)
+                    .map_err(|error| format!("{error:#}"))?
+            } else {
+                raw.clone()
+            };
+            updated = document::set_text(
+                &updated,
+                "model.default",
+                &Value::String(model_for_write),
+                false,
+            )
+            .map_err(|error| format!("{error:#}"))?;
+            if provider_for_write.is_empty() {
+                if let Some(next) = document::unset_text(&updated, "model.provider")
+                    .map_err(|error| format!("{error:#}"))?
+                {
+                    updated = next;
+                }
+            } else {
+                updated = document::set_text(
+                    &updated,
+                    "model.provider",
+                    &Value::String(provider_for_write),
+                    false,
+                )
+                .map_err(|error| format!("{error:#}"))?;
+            }
+            if base_url_for_write.is_empty() {
+                if let Some(next) = document::unset_text(&updated, "model.base_url")
+                    .map_err(|error| format!("{error:#}"))?
+                {
+                    updated = next;
+                }
+            } else {
+                updated = document::set_text(
+                    &updated,
+                    "model.base_url",
+                    &Value::String(base_url_for_write),
+                    false,
+                )
+                .map_err(|error| format!("{error:#}"))?;
+            }
+            if let Err(message) = write_profile_config(&root, &updated) {
+                return Ok(Err((StatusCode::INTERNAL_SERVER_ERROR, message)));
+            }
+            Ok(Ok(()))
+        },
+    )
+    .await;
+    match result {
+        Ok(Ok(Ok(()))) => {
+            let config = merged_config_for(&state.profile_root);
+            let new_provider = if provider.is_empty() {
+                let (_, configured_provider, base_url, _) = model_fields(&config);
+                if !configured_provider.is_empty() {
+                    configured_provider
+                } else if !base_url.is_empty() {
+                    hermes_providers::registry::infer_provider_from_url(&base_url)
+                        .map(|profile| profile.name.to_owned())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                }
+            } else {
+                provider.clone()
+            };
+            let stale_aux = stale_aux_pins(&config, &new_provider);
+            Json(json!({
+                "ok": true,
+                "scope": "main",
+                "provider": provider,
+                "model": model,
+                "base_url": base_url,
+                "gateway_tools": [],
+                "stale_aux": stale_aux,
+            }))
+            .into_response()
+        }
+        Ok(Ok(Err((status, message)))) => json_error(
+            status,
+            format!("Failed to save model assignment: {message}"),
+        ),
+        Ok(Err(message)) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to save model assignment: {message}"),
+        ),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to save model assignment",
+        ),
+    }
+}
+
+fn moa_flat_preset(payload: &Map<String, Value>) -> Map<String, Value> {
+    const FLAT_KEYS: [&str; 10] = [
+        "reference_models",
+        "aggregator",
+        "reference_temperature",
+        "aggregator_temperature",
+        "reference_timeout",
+        "degraded_reference_policy",
+        "fanout",
+        "enabled",
+        "privacy_filter",
+        "default_preset",
+    ];
+    let _ = FLAT_KEYS;
+    let mut preset = Map::new();
+    for key in [
+        "reference_models",
+        "aggregator",
+        "reference_temperature",
+        "aggregator_temperature",
+        "reference_timeout",
+        "degraded_reference_policy",
+        "fanout",
+        "enabled",
+    ] {
+        if let Some(value) = payload.get(key) {
+            preset.insert(key.to_owned(), value.clone());
+        }
+    }
+    preset
+}
+
+/// `PUT /api/model/moa`.
+pub(super) async fn put_moa(State(state): State<GatewayState>, body: Bytes) -> Response {
+    if body.len() > MAX_MOA_BODY_BYTES {
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "MoA config body is too large",
+        );
+    }
+    let Ok(Value::Object(payload)) = serde_json::from_slice::<Value>(&body) else {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid JSON in request body");
+    };
+    if payload
+        .get("api_key")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "api_key updates are not supported; set credentials in the profile .env",
+        );
+    }
+    let root = state.profile_root.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
+        let _guard = state_write_lock();
+        let raw = read_config(&root)
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))?;
+        let parsed = document::parse_document(&raw).unwrap_or_else(|_| json!({}));
+        let existing_moa = parsed
+            .get("moa")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let named_presets = payload
+            .get("presets")
+            .and_then(Value::as_object)
+            .filter(|presets| !presets.is_empty())
+            .cloned();
+        let legacy_flat_update = named_presets.is_none();
+        let mut raw_payload = Map::new();
+        if let Some(presets) = named_presets {
+            raw_payload.insert("presets".to_owned(), Value::Object(presets));
+            if let Some(value) = payload.get("default_preset") {
+                raw_payload.insert("default_preset".to_owned(), value.clone());
+            }
+            if let Some(value) = payload.get("active_preset") {
+                raw_payload.insert("active_preset".to_owned(), value.clone());
+            }
+        } else {
+            raw_payload = moa_flat_preset(&payload);
+        }
+        if let Some(privacy) = existing_moa.get("privacy_filter") {
+            raw_payload.insert("privacy_filter".to_owned(), privacy.clone());
+        } else if let Some(privacy) = payload.get("privacy_filter") {
+            raw_payload.insert("privacy_filter".to_owned(), privacy.clone());
+        }
+        let problems = validate_moa_payload(&Value::Object(raw_payload.clone()));
+        if !problems.is_empty() {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("Invalid MoA config: {}", problems.join("; ")),
+            ));
+        }
+        let mut normalized = normalize_moa_config(&Value::Object(raw_payload));
+        let Some(normalized_object) = normalized.as_object_mut() else {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to normalize MoA config".to_owned(),
+            ));
+        };
+        // Preserve existing top-level MoA settings not owned by the normalizer.
+        for (key, value) in &existing_moa {
+            if !normalized_object.contains_key(key) {
+                normalized_object.insert(key.clone(), value.clone());
+            }
+        }
+        // Preserve unknown metadata on surviving presets while keeping names authoritative.
+        let existing_presets = existing_moa
+            .get("presets")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut new_presets = normalized_object
+            .get("presets")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if legacy_flat_update && !existing_presets.is_empty() {
+            let synthesized_default = normalized_object
+                .get("default_preset")
+                .and_then(Value::as_str)
+                .unwrap_or("default")
+                .to_owned();
+            let existing_default = existing_moa
+                .get("default_preset")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| existing_presets.contains_key(*name))
+                .map(str::to_owned)
+                .or_else(|| existing_presets.keys().next().cloned())
+                .unwrap_or_else(|| synthesized_default.clone());
+            let updated_preset = new_presets
+                .remove(&synthesized_default)
+                .or_else(|| new_presets.values().next().cloned())
+                .unwrap_or_else(|| json!({}));
+            let mut merged_presets = existing_presets.clone();
+            let mut merged_preset = merged_presets
+                .get(&existing_default)
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(updated) = updated_preset.as_object() {
+                for (key, value) in updated {
+                    merged_preset.insert(key.clone(), value.clone());
+                }
+            }
+            merged_presets.insert(existing_default.clone(), Value::Object(merged_preset));
+            new_presets = merged_presets;
+            normalized_object.insert(
+                "default_preset".to_owned(),
+                Value::String(existing_default.clone()),
+            );
+            let existing_active = existing_moa
+                .get("active_preset")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| new_presets.contains_key(*name))
+                .map(str::to_owned)
+                .unwrap_or_default();
+            normalized_object.insert("active_preset".to_owned(), Value::String(existing_active));
+        } else {
+            for (name, preset) in new_presets.iter_mut() {
+                let Some(existing_preset) = existing_presets.get(name).and_then(Value::as_object)
+                else {
+                    continue;
+                };
+                let Some(preset_object) = preset.as_object_mut() else {
+                    continue;
+                };
+                for (key, value) in existing_preset {
+                    if !preset_object.contains_key(key) {
+                        preset_object.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+        normalized_object.insert("presets".to_owned(), Value::Object(new_presets));
+        // Flat compatibility fields mirror the (possibly renamed) default preset.
+        let default_name = normalized_object
+            .get("default_preset")
+            .and_then(Value::as_str)
+            .unwrap_or("default")
+            .to_owned();
+        if let Some(default_preset) = normalized_object
+            .get("presets")
+            .and_then(|presets| presets.get(&default_name))
+            .and_then(Value::as_object)
+            .cloned()
+        {
+            for key in [
+                "reference_models",
+                "aggregator",
+                "reference_temperature",
+                "aggregator_temperature",
+                "reference_timeout",
+                "degraded_reference_policy",
+                "fanout",
+                "enabled",
+            ] {
+                if let Some(value) = default_preset.get(key) {
+                    normalized_object.insert(key.to_owned(), value.clone());
+                }
+            }
+        }
+        let updated =
+            document::set_text(&raw, "moa", &Value::Object(normalized_object.clone()), true)
+                .map_err(|error| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        format!("Failed to update moa: {error:#}"),
+                    )
+                })?;
+        write_profile_config(&root, &updated)
+            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        let mut result = normalized_object.clone();
+        result.insert("ok".to_owned(), Value::Bool(true));
+        Ok(Value::Object(result))
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err((status, message))) => json_error(status, message),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to save MoA config",
+        ),
+    }
+}
