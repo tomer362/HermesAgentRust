@@ -588,10 +588,10 @@ pub fn repair_official(
     {
         let items: Vec<&str> = backed.iter().filter_map(Value::as_str).collect();
         println!("Backed up: {}", items.join(", "));
-        if let Some(dir) = result.get("backup_dir").and_then(Value::as_str) {
-            if !dir.is_empty() {
-                println!("Backup dir: {dir}");
-            }
+        if let Some(dir) = result.get("backup_dir").and_then(Value::as_str)
+            && !dir.is_empty()
+        {
+            println!("Backup dir: {dir}");
         }
     }
     Ok(())
