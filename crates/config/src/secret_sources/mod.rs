@@ -930,7 +930,7 @@ pub fn hydrate_with_registry(
 ) -> Hydration {
     let (report, values) = run_sources(root, registry, now_unix, only);
     publish_applied_values(root, values.clone());
-    crate::vault::register_secret_source_values_for(&profile_key(root), &values);
+    crate::vault::publish_secret_source_values_for(&profile_key(root), "secret-sources", &values);
     Hydration {
         applied_names: report.provenance.keys().cloned().collect(),
         report,

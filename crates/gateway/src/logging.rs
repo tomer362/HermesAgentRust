@@ -65,7 +65,9 @@ pub fn append_with_limits(
         format!(" [{session}]")
     };
     let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S,%3f");
-    let message = hermes_tools::redact::file_line(message);
+    let message = hermes_tools::redact::redact_log_urls(
+        &hermes_tools::redact::redact_sensitive_text(message, true),
+    );
     let line = format!("{timestamp} {level}{tag} {name}: {message}\n");
     let current = fs::metadata(&path).map_or(0, |metadata| metadata.len());
     if max_bytes > 0 && current > 0 && current + line.len() as u64 > max_bytes {

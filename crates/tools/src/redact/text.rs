@@ -1,27 +1,21 @@
 //! Free-text credential redaction for display boundaries (upstream
-//! `agent/redact.py::redact_sensitive_text(force=True)`): private-key blocks, vendor-prefixed
-//! tokens, ENV / JSON / CLI-flag assignments with upstream's keyword and opaque-value gates,
-//! bearer headers, database and URL userinfo passwords.
+//! `agent/redact.py::redact_sensitive_text`): private-key blocks, vendor-prefixed and
+//! control/CSI-split tokens, ENV / YAML / dotted / spaced-config / JSON / Python-repr /
+//! credential-store / cookie / labelled-field assignments, bearer and secret/cookie headers,
+//! Telegram/Zhipu/Discord tokens, database and URL credentials, connection strings and Azure
+//! `AccountKey`/`SharedAccessSignature` keys, JWTs, Webapp sign-in links, Signal/E.164 phone
+//! numbers, force-only `NAME=user:pass` / `//user:pass@host` shapes, opt-in strict URL and
+//! form-body passes, and exact-value redaction for vault/secret-source registries.
 //!
-//! Bounded slice ported: private-key blocks, vendor prefixes, ENV / JSON / CLI-flag assignments,
-//! Authorization / secret-header / cookie headers, Telegram, Zhipu and Discord tokens, database
-//! URL, DB query-password, webhook and bare-token URL credentials, userinfo passwords,
-//! keyword/value connection strings (ADO.NET / ODBC / libpq), JWTs, the force-only
-//! `NAME=user:pass` and `//user:pass@host` shapes, and the exact-value redaction registry for
-//! vault/secret-source values resolved in this process (`hermes_config::vault`).
-//!
-//! Not ported (no caller needs them for command-text display): the YAML / spaced-config /
-//! dotted-config / Python-repr / credential-store / labelled-field / cookie-assignment
-//! assignment passes, PGP / PuTTY / base64-PEM key formats, control-character-split token
-//! masking, the Webapp sign-in link and Signal phone passes, the `redact_url_credentials` strict
-//! URL pass and form-body pass, `file_read` / `code_file` / `secret_file` modes, Telegram's
-//! escape-spelling boundaries, Azure `AccountKey` keys, and the `$(secret-reader ...)` /
-//! Helm-template reference forms in `is_reference_value`. The exact-value registry is
-//! process-scoped rather than per-profile-keyed and does not split PEM fragments per line.
+//! `file_read`, `code_file` and `secret_file` mode distinctions follow upstream: file reads use
+//! non-reusable sentinels and skip assignments unless the source is classified secret-bearing;
+//! `secret_file` wins over `code_file` so classified files never fail open.
 
 use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
+
+use super::{provider_tokens, references};
 
 fn re(pattern: &str) -> Regex {
     Regex::new(pattern).expect("redaction pattern is valid")
@@ -65,11 +59,6 @@ static DOCKER_LOGIN_P: LazyLock<Regex> = LazyLock::new(|| {
 });
 static BEARER: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?i)\b(bearer\s+)([A-Za-z0-9._~+/=\-]{8,})"));
-static JSON_FIELD: LazyLock<Regex> = LazyLock::new(|| {
-    re(
-        r#"(?i)("[A-Za-z0-9_\-]*(?:api_?key|token|secret|password|passwd|credential|authorization|private_?key|access_?key)[A-Za-z0-9_\-]*")\s*:\s*"([^"]+)""#,
-    )
-});
 static DB_CONNSTR: LazyLock<Regex> = LazyLock::new(|| {
     re(
         r"(?i)((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?)://[^:\s]*:)([^@\s:]+(?::[^@\s:/][^@\s:]*)*)(@)",
@@ -99,8 +88,20 @@ fn file_mask() -> Masker {
     Box::new(super::provider_tokens::nonreusable)
 }
 
+static REDACTION_MARKER: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"^(?:\*{3}|«redacted(?::[^»\s]*|-secret)»|\[REDACTED(?: PRIVATE KEY\])?)$")
+});
+
+/// Upstream `_is_redaction_marker` full match: an earlier pass's marker is skipped, while
+/// `***MyRealPass9` or `«redacted:ghp_…» tail` still carries cleartext and is masked.
 fn is_marker(value: &str) -> bool {
-    value == "***" || value.starts_with("«redacted") || value.starts_with("[REDACTED")
+    REDACTION_MARKER.is_match(value)
+}
+
+/// Upstream assignment guard: only a value that IS `***` or starts with the sentinel is
+/// already masked; a sentinel followed by cleartext is not.
+fn already_redacted(value: &str) -> bool {
+    value == "***" || value.starts_with("«redacted")
 }
 
 static DSN_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
@@ -150,9 +151,17 @@ fn password_key(key: &str) -> bool {
             .any(|word| matches!(word.as_str(), "pass" | "pw"))
 }
 
+fn glued_credential_env(key: &str) -> bool {
+    let key = key.trim_matches(['"', '\'']);
+    ["PGPASSWORD", "MYSQL_PWD", "SSHPASS"]
+        .iter()
+        .any(|name| key.eq_ignore_ascii_case(name))
+}
+
 fn has_secret_keyword(key: &str) -> bool {
     let lower = key.to_lowercase();
-    password_key(key)
+    glued_credential_env(key)
+        || password_key(key)
         || ["token", "secret", "credential", "apikey"]
             .iter()
             .any(|word| lower.ends_with(word))
@@ -165,7 +174,19 @@ fn has_secret_keyword(key: &str) -> bool {
 }
 
 /// Upstream `_STRONG_KEY_KEYWORD_RE`: credential-specific names regardless of value length.
+fn is_qualified_key_name(key: &str) -> bool {
+    let words = key_name_words(key);
+    words.len() >= 2
+        && words.last().is_some_and(|word| word == "key")
+        && words[..words.len() - 1]
+            .iter()
+            .any(|word| KEY_SECRET_QUALIFIERS.contains(&word.as_str()))
+}
+
 fn strong_key(key: &str) -> bool {
+    if is_qualified_key_name(key) {
+        return true;
+    }
     let words = key_tokens(key);
     words.iter().any(|word| {
         matches!(
@@ -177,7 +198,9 @@ fn strong_key(key: &str) -> bool {
             pair[0].as_str(),
             "api" | "auth" | "access" | "refresh" | "session" | "id" | "bearer"
         ) && matches!(pair[1].as_str(), "key" | "token")
-    })
+    }) || words
+        .windows(2)
+        .any(|pair| pair[0] == "key" && pair[1] == "material")
 }
 
 fn looks_opaque(value: &str) -> bool {
@@ -205,7 +228,7 @@ fn looks_opaque(value: &str) -> bool {
 
 /// Upstream `_should_redact_assignment`.
 fn should_redact(key: &str, value: &str, check_keyword: bool) -> bool {
-    if ENV_LOOKUP.is_match(value) || is_marker(value) {
+    if ENV_LOOKUP.is_match(value) || already_redacted(value) {
         return false;
     }
     if CONFIG_LITERALS.contains(&value.to_lowercase().as_str()) {
@@ -226,7 +249,7 @@ fn should_redact(key: &str, value: &str, check_keyword: bool) -> bool {
             return false;
         }
     }
-    password || strong_key(key) || looks_opaque(value)
+    password || strong_key(key) || glued_credential_env(key) || looks_opaque(value)
 }
 
 fn assignment(captures: &Captures<'_>, check_keyword: bool, mask: &Masker) -> String {
@@ -249,8 +272,14 @@ fn assignment(captures: &Captures<'_>, check_keyword: bool, mask: &Masker) -> St
 
 static JWT: LazyLock<Regex> =
     LazyLock::new(|| re(r"eyJ[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_=-]{4,}){0,2}"));
-static TELEGRAM: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(^|[^A-Za-z_\d])(bot)?(\d{8,}):([-A-Za-z0-9_]{30,})"));
+static TELEGRAM: LazyLock<Regex> = LazyLock::new(|| {
+    re(concat!(
+        r"(?P<boundary>\\[nrtbfv]|\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|",
+        r"\\U[0-9a-fA-F]{8}|%[0-9a-fA-F]{2}|",
+        r"(?P<csi>(?:\x1b|\\x1b|\\u001[bB]|\\033)\[[0-?]*[ -/]*[@-~]))?",
+        r"(?P<bot>bot)?(?P<id>\d{8,}):(?P<body>[-A-Za-z0-9_]{30,})"
+    ))
+});
 static ZHIPU: LazyLock<Regex> =
     LazyLock::new(|| re(r"(^|[^A-Za-z0-9_.\-])([0-9a-f]{32}\.[A-Za-z0-9]{16,})"));
 static DISCORD: LazyLock<Regex> = LazyLock::new(|| {
@@ -261,11 +290,6 @@ const SECRET_HEADERS: &str =
 static HEADER_LINE: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
         r"(?im)(^[ \t]*(?:[<>][ \t]+)?{SECRET_HEADERS}[ \t]*:[ \t]*)([^\r\n]+)"
-    ))
-});
-static HEADER_INLINE: LazyLock<Regex> = LazyLock::new(|| {
-    re(&format!(
-        r#"(?i)({SECRET_HEADERS}[ \t]*:[ \t]*)([^\s"';&|<>()`\\]+)"#
     ))
 });
 static HEADER_QUOTED: LazyLock<Regex> = LazyLock::new(|| {
@@ -285,22 +309,18 @@ static COOKIE_QUOTED: LazyLock<Regex> = LazyLock::new(|| {
 });
 static COOKIE_INLINE: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r#"(?i)(\b(?:Set-)?Cookie:[ \t]*)([!#$%&'*+\-.^_`|~0-9A-Za-z]+=(?:"[^"\r\n]*"|[^\s;\\"'`]*)(?:;[ \t]*[!#$%&'*+\-.^_`|~0-9A-Za-z]+=(?:"[^"\r\n]*"|[^\s;\\"'`]*))*)"#,
+        r#"(?i)(\b(?:Set-)?Cookie:[ \t]*)([!#$%&'*+\-.^_`|~0-9A-Za-z]+=(?:"[^"\r\n]*"|[^\s;\\"`]*)(?:;[ \t]*[!#$%&'*+\-.^_`|~0-9A-Za-z]+=(?:"[^"\r\n]*"|[^\s;\\"`]*))*)"#,
     )
 });
-static AUTH_HEADER: LazyLock<Regex> =
-    LazyLock::new(|| re(r#"(?i)((?:Proxy-)?Authorization:\s*)(`?[A-Za-z][\w.+-]*\s+)?([^\s"']+)"#));
-static REFERENCE_VALUE: LazyLock<Regex> = LazyLock::new(|| {
-    re(
-        r"^(?:\\?\$\{[A-Za-z_][\w.:$-]*\}|\$[A-Z_][A-Z0-9_]*|\$env:[A-Za-z_]\w*|\{[A-Za-z_][\w.]*\}|%(?:\([A-Za-z_]\w*\))?s|%[A-Z_][A-Z0-9_]*%|(?:\$env|process\.env|import\.meta\.env)\.[A-Za-z_]\w*|\{\{[^{}]*\}\}|<[A-Za-z][\w.-]*>)[`)\]},;]*$",
-    )
+static AUTH_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    re(r#"(?i)((?:Proxy-)?Authorization:\s*)(`?[A-Za-z][\w.+-]*\s+)?(\$\([^)\r\n]*\)|[^\s"']+)"#)
 });
 static MASKED_VALUE: LazyLock<Regex> =
     LazyLock::new(|| re(r"^(?:\*{3}|«redacted(?::[^»\s]*|-secret)»|\[REDACTED\])(?:\s|$)"));
 
 /// Upstream `is_reference_value` (variable references and placeholders, not credentials).
 fn is_reference_value(value: &str) -> bool {
-    REFERENCE_VALUE.is_match(value.trim().trim_matches(['"', '\'']))
+    references::is_reference_value(value)
 }
 
 fn header_line(captures: &Captures<'_>) -> String {
@@ -322,25 +342,20 @@ const AUTH_SCHEMES: [&str; 8] = [
 ];
 
 fn redact_headers(text: &str) -> String {
+    let source = text;
     let mut text = HEADER_LINE.replace_all(text, header_line).into_owned();
     text = HEADER_QUOTED
         .replace_all(&text, |c: &Captures<'_>| {
-            if is_reference_value(&c[3]) {
+            if is_reference_value(&c[3])
+                || references::reference_at(source, c.get(3).map_or(0, |m| m.start()))
+            {
                 c[0].to_owned()
             } else {
                 format!("{}{}***{}", &c[1], &c[2], &c[4])
             }
         })
         .into_owned();
-    text = HEADER_INLINE
-        .replace_all(&text, |c: &Captures<'_>| {
-            if is_reference_value(&c[2]) || MASKED_VALUE.is_match(&c[2]) {
-                c[0].to_owned()
-            } else {
-                format!("{}***", &c[1])
-            }
-        })
-        .into_owned();
+    text = redact_secret_header_inline(&text);
     text = COOKIE_LINE.replace_all(&text, header_line).into_owned();
     text = COOKIE_QUOTED
         .replace_all(&text, |c: &Captures<'_>| format!("{}***{}", &c[1], &c[3]))
@@ -350,38 +365,202 @@ fn redact_headers(text: &str) -> String {
         .into_owned()
 }
 
+static HEADER_INLINE_PREFIX: LazyLock<Regex> =
+    LazyLock::new(|| re(&format!(r"(?i){SECRET_HEADERS}[ \t]*:[ \t]*")));
+
+fn redact_secret_header_inline(text: &str) -> String {
+    if !text.contains(':') {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut position = 0usize;
+    for found in HEADER_INLINE_PREFIX.find_iter(text) {
+        if found.start() < position {
+            continue;
+        }
+        let value_start = found.end();
+        if value_start >= text.len() {
+            continue;
+        }
+        let rest = &text[value_start..];
+        let first = rest.chars().next().expect("non-empty");
+        if matches!(first, '\n' | '\r' | '"' | '\'') {
+            continue;
+        }
+        let mut cursor = value_start;
+        // Leading grouping/operator characters belong to the value only when a value char
+        // follows (`&opaque…` is one credential; `&& ls` is shell syntax).
+        while cursor < text.len() {
+            let ch = text[cursor..].chars().next().expect("char boundary");
+            if !matches!(ch, '<' | '(' | '&' | ';' | '|') {
+                break;
+            }
+            let after = cursor + ch.len_utf8();
+            let next = text[after..].chars().next();
+            if next.is_none_or(|next| {
+                next.is_whitespace() || matches!(next, ';' | '&' | '|' | '<' | '>' | '(' | ')')
+            }) {
+                break;
+            }
+            cursor = after;
+        }
+        let mut end = cursor;
+        while end < text.len() {
+            let ch = text[end..].chars().next().expect("char boundary");
+            if ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | '(' | ')' | '`' | '\\') {
+                break;
+            }
+            if matches!(ch, ';' | '&' | '|') {
+                let after = end + ch.len_utf8();
+                let next = text[after..].chars().next();
+                if next.is_none_or(|next| {
+                    next.is_whitespace() || matches!(next, ';' | '&' | '|' | '<' | '>' | '(' | ')')
+                }) {
+                    break;
+                }
+            }
+            end += ch.len_utf8();
+        }
+        if end == value_start {
+            continue;
+        }
+        let value = &text[value_start..end];
+        if MASKED_VALUE.is_match(value)
+            || is_reference_value(value)
+            || references::reference_at(text, value_start)
+        {
+            continue;
+        }
+        // A substitution whose arguments are the literal credential leaks if only `$(` is
+        // masked: consume through its closing parenthesis so the literal is masked too.
+        if value.starts_with("$(") {
+            let mut depth = 0usize;
+            let mut scan = end;
+            while scan < text.len() {
+                let ch = text[scan..].chars().next().expect("char boundary");
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth = depth.saturating_sub(1);
+                        scan += ch.len_utf8();
+                        if depth == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    '\n' | '\r' | '"' | '\'' => break,
+                    _ => {}
+                }
+                scan += ch.len_utf8();
+            }
+            end = scan.max(end);
+        }
+        out.push_str(&text[position..value_start]);
+        out.push_str("***");
+        position = end;
+    }
+    if position == 0 {
+        return text.to_owned();
+    }
+    out.push_str(&text[position..]);
+    out
+}
+
 fn redact_authorization(text: &str) -> String {
     if !text.to_lowercase().contains("uthorization") {
         return text.to_owned();
     }
+    let source = text;
     AUTH_HEADER
         .replace_all(text, |c: &Captures<'_>| {
             let value = &c[3];
-            // A scheme word with no token after it is not a credential.
-            if c.get(2).is_none() && AUTH_SCHEMES.contains(&value.to_lowercase().as_str()) {
+            // A scheme word with no token after it (possibly followed only by closing
+            // punctuation) is not a credential.
+            let bare_scheme = value.trim_end_matches(['`', ')', ']', ',', '.', ';', ':', '!', '?']);
+            if c.get(2).is_none() && AUTH_SCHEMES.contains(&bare_scheme.to_lowercase().as_str()) {
                 return c[0].to_owned();
             }
-            if is_reference_value(value) {
+            let value_start = c.get(3).map_or(0, |m| m.start());
+            // A regex whitespace class right after the colon (`Authorization:\s*`) is this
+            // pattern's own source, not a header credential.
+            if source[value_start..].starts_with("\\s")
+                && source[value_start + 2..]
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| matches!(ch, '*' | '+' | '?'))
+            {
                 return c[0].to_owned();
             }
-            format!(
-                "{}{}{}",
-                &c[1],
-                c.get(2).map_or("", |m| m.as_str()),
+            if is_reference_value(value)
+                || (value.starts_with("$(") && references::reference_at(source, value_start))
+            {
+                return c[0].to_owned();
+            }
+            let masked = if value.starts_with("$(") {
+                "***".to_owned()
+            } else {
                 mask_token(value)
-            )
+            };
+            format!("{}{}{}", &c[1], c.get(2).map_or("", |m| m.as_str()), masked)
         })
         .into_owned()
 }
 
+fn telegram_boundary_valid(
+    boundary: Option<&str>,
+    csi: bool,
+    token_start: usize,
+    source: &str,
+) -> bool {
+    if let Some(boundary) = boundary {
+        if csi {
+            return true;
+        }
+        if boundary.starts_with("\\") && boundary.len() == 2 {
+            // `\n`, `\t`, `\r`, `\b`, `\f`, `\v` decode to control characters.
+            return true;
+        }
+        let hex = if let Some(rest) = boundary.strip_prefix('%') {
+            rest
+        } else if boundary.starts_with("\\x")
+            || boundary.starts_with("\\u")
+            || boundary.starts_with("\\U")
+        {
+            boundary.get(2..).unwrap_or("")
+        } else {
+            return false;
+        };
+        let Ok(value) = u32::from_str_radix(hex, 16) else {
+            return true;
+        };
+        if value > 0x10FFFF {
+            return false;
+        }
+        let Some(ch) = char::from_u32(value) else {
+            return false;
+        };
+        return !(ch.is_ascii_alphabetic() || ch == '_' || ch.is_numeric());
+    }
+    match source[..token_start].chars().next_back() {
+        Some(ch) => !(ch.is_ascii_alphanumeric() || ch == '_' || ch.is_numeric()),
+        None => true,
+    }
+}
+
 fn redact_telegram(text: &str) -> String {
+    let source = text;
     TELEGRAM
         .replace_all(text, |c: &Captures<'_>| {
+            let whole = c.get(0).expect("telegram match");
+            let boundary = c.name("boundary").map(|m| m.as_str());
+            if !telegram_boundary_valid(boundary, c.name("csi").is_some(), whole.start(), source) {
+                return whole.as_str().to_owned();
+            }
             format!(
                 "{}{}{}:***",
-                &c[1],
-                c.get(2).map_or("", |m| m.as_str()),
-                &c[3]
+                boundary.unwrap_or(""),
+                c.name("bot").map_or("", |m| m.as_str()),
+                &c["id"]
             )
         })
         .into_owned()
@@ -536,13 +715,19 @@ static BARE_TOKEN_URL: LazyLock<Regex> = LazyLock::new(|| {
     re(r#"(?i)((?:https?|wss?|git|ssh|ftp|ftps|sftp)://)([^\s:@/"]{8,})(@[^\s]+)"#)
 });
 
-/// Upstream `_redact_url_credentials` (`code_file=False`): DB connection-string passwords,
-/// DB URL query passwords, incoming-webhook secrets, bare-token and `user:pass` userinfo.
-fn redact_url_credentials(text: &str, file_read: bool) -> String {
+/// Upstream `_redact_url_credentials`: DB connection-string passwords, DB URL query passwords,
+/// incoming-webhook secrets, bare-token and `user:pass` URL userinfo.
+fn redact_url_credentials(text: &str, code_file: bool, file_read: bool) -> String {
     let mut text = DB_CONNSTR
         .replace_all(text, |c: &Captures<'_>| {
+            // code_file: a pure `{...}` password is an f-string template reference
+            // (`f"postgresql://{user}:{pass}@{host}"`), not a literal credential.
+            let password = &c[2];
+            if code_file && password.starts_with('{') && password.ends_with('}') {
+                return c[0].to_owned();
+            }
             // Password-only docs URLs (`redis://:<password>@`) keep their placeholder.
-            if c[1].ends_with("://:") && DSN_PLACEHOLDER.is_match(&c[2]) {
+            if c[1].ends_with("://:") && DSN_PLACEHOLDER.is_match(password) {
                 c[0].to_owned()
             } else {
                 format!("{}***{}", &c[1], &c[3])
@@ -588,12 +773,16 @@ fn redact_url_credentials(text: &str, file_read: bool) -> String {
 
 // ---- secret-file YAML / credential-store passes ----
 
+const YAML_CFG_NAMES: &str = r"(?:api[ _.\-]?key|token|secret|passwd|password|credential|client[ _.\-]?key[ _.\-]?data|(?:private|signing|encryption|master|hmac)[ _.\-]?key)";
 static YAML_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
-    re(concat!(
-        r"(?im)^([ \t]*(?:[0-9]+(?:[|:\-]|\t)[ \t]*)?",
-        r"[A-Za-z0-9_.\-]*(?:api[ _.\-]?key|token|secret|passwd|password|credential|auth)[A-Za-z0-9_.\-]*+)",
-        r"(:[ \t]+)",
-        r#"("(?:\\.|[^"\\\r\n])*"|'(?:''|[^'\r\n])*'|['"][^\r\n]*|[^\s&]+)"#,
+    re(&format!(
+        concat!(
+            r"(?im)^([ \t]*(?:[0-9]+(?:[|:\-]|\t)[ \t]*)?",
+            r"[A-Za-z0-9_.\-]*{names}[A-Za-z0-9_.\-]*+)",
+            r"(:[ \t]+)",
+            r#"("(?:\\.|[^"\\\r\n])*"|'(?:''|[^'\r\n])*'|['"][^\r\n]*|[^\s&]+)"#,
+        ),
+        names = YAML_CFG_NAMES,
     ))
 });
 
@@ -613,6 +802,7 @@ fn placeholder_scalar(value: &str) -> bool {
 }
 
 fn redact_yaml_assignments(text: &str, mask: &Masker) -> String {
+    let source = text;
     YAML_ASSIGN
         .replace_all(text, |c: &Captures<'_>| {
             let key = &c[1];
@@ -628,6 +818,22 @@ fn redact_yaml_assignments(text: &str, mask: &Masker) -> String {
             if quote.is_some() && inner.is_empty() {
                 return c[0].to_owned();
             }
+            if quote.is_none() {
+                // A bare template/placeholder value can contain spaces (`{{ secrets.KEY }}`,
+                // `$(cat key.txt)`, `<your key>`), which the scalar match stopped at. Judge the
+                // whole rest of the scalar line before masking.
+                let value_start = c.get(3).map_or(0, |m| m.start());
+                let eol = source[value_start..]
+                    .find('\n')
+                    .map_or(source.len(), |offset| value_start + offset);
+                let rest = source[value_start..eol].trim_end_matches(['\r', ' ', '\t']);
+                if (rest.starts_with("{{") && rest.ends_with("}}"))
+                    || is_reference_value(rest)
+                    || placeholder_scalar(rest)
+                {
+                    return c[0].to_owned();
+                }
+            }
             if placeholder_scalar(raw) || !should_redact(key, inner, true) {
                 return c[0].to_owned();
             }
@@ -639,18 +845,18 @@ fn redact_yaml_assignments(text: &str, mask: &Masker) -> String {
         .into_owned()
 }
 
-static NPM_AUTH: LazyLock<Regex> = LazyLock::new(|| {
-    re(
-        r#"(?m)(:_(?:authToken|auth|password)[ \t]*=[ \t]*)(?:"?\$\{\w+\??\}"?[ \t\r]*$)?(\S(?:[^\r\n]*\S)?)"#,
-    )
-});
+static NPM_AUTH: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?m)(:_(?:authToken|auth|password)[ \t]*=[ \t]*)(\S(?:[^\r\n]*\S)?)"));
+static NPM_REFERENCE: LazyLock<Regex> = LazyLock::new(|| re(r##"^"?\$\{\w+\??\}"?[ \t\r]*$"##));
 static INI_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
     re(
         r"(?im)^([ \t]*(?:[0-9]+(?:[|:\-]|\t)[ \t]*)?[A-Za-z0-9_.\-]*(?:api[ _.\-]?key|token|secret|passwd|password|credential|auth)[A-Za-z0-9_.\-]*+)[ \t]*[=:][ \t]*(\S(?:[^\r\n]*\S)?)",
     )
 });
 static PGPASS_LINE: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?m)^([ \t]*(?:[0-9]+(?:[|:\-]|\t)[ \t]*)?(?:[^:\s=#]*:){2}(?:[^:\s]*:){2})(\S[^\r\n]*)")
+    re(
+        r#"(?m)^([ \t]*(?:[0-9]+(?:[|:\-]|\t)[ \t]*)?(?:[^:\s=#{}"]*:){2}(?:[^:\s]*:){2})(\S[^\r\n]*)"#,
+    )
 });
 static NETRC_LINE: LazyLock<Regex> = LazyLock::new(|| {
     re(
@@ -735,18 +941,10 @@ fn redact_credential_store(text: &str, mask: &Masker) -> String {
     text = NPM_AUTH
         .replace_all(&text, |c: &Captures<'_>| {
             let value = &c[2];
-            let trimmed = value.trim_matches(['"', '\'']);
-            let reference = trimmed.starts_with("${")
-                && (trimmed.ends_with('}'))
-                && !trimmed.chars().any(char::is_whitespace);
-            if value.starts_with("${")
-                || reference
-                || value.starts_with("«redacted")
-                || value == "***"
-            {
+            if NPM_REFERENCE.is_match(value) || value.starts_with("«redacted") || value == "***" {
                 return c[0].to_owned();
             }
-            format!("{}{}", &c[1], mask(trimmed))
+            format!("{}{}", &c[1], mask(value))
         })
         .into_owned();
     text = PGPASS_LINE
@@ -775,6 +973,677 @@ fn local_key(key: &str) -> &str {
         }
     }
     trimmed
+}
+
+// ---- Azure connection-string keys (`redact_connstr.py`) ----
+
+static AZURE_GATE: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)(?:AccountKey|SharedAccessKey|SharedAccessSignature)"));
+static AZURE_KEY: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)(AccountKey|SharedAccessKey|SharedAccessSignature)([ \t]*=[ \t]*)"));
+
+fn azure_allowed_boundary(previous: Option<char>) -> bool {
+    match previous {
+        None => true,
+        Some(ch) => matches!(ch, ';' | ',' | '?' | '&' | '\'' | '"') || ch.is_whitespace(),
+    }
+}
+
+fn sas_value_end(source: &str, start: usize) -> usize {
+    let mut cursor = start;
+    let bytes = source.as_bytes();
+    while cursor < source.len() {
+        let mut segment_end = cursor;
+        while segment_end < source.len() {
+            let ch = source[segment_end..].chars().next().expect("char boundary");
+            if ch == '&'
+                || ch == ';'
+                || ch == ')'
+                || ch == ','
+                || ch == '`'
+                || ch == '|'
+                || ch == '\''
+                || ch == '"'
+                || ch.is_whitespace()
+            {
+                break;
+            }
+            segment_end += ch.len_utf8();
+        }
+        let segment = &source[cursor..segment_end];
+        if segment.to_ascii_lowercase().starts_with("sig=") {
+            return segment_end;
+        }
+        if segment_end < source.len() && bytes[segment_end] == b'&' {
+            cursor = segment_end + 1;
+            continue;
+        }
+        return segment_end;
+    }
+    start
+}
+
+fn account_key_value_end(source: &str, start: usize) -> usize {
+    let mut cursor = start;
+    while cursor < source.len() {
+        let ch = source[cursor..].chars().next().expect("char boundary");
+        if ch.is_whitespace() || matches!(ch, ';' | '\'' | '"' | '&') {
+            break;
+        }
+        cursor += ch.len_utf8();
+    }
+    cursor
+}
+
+fn looks_like_spaced_azure_value(source: &str, value_start: usize, value_end: usize) -> bool {
+    let value = &source[value_start..value_end];
+    let data = value.trim_end_matches('=');
+    value.len() - data.len() <= 2
+        && data.len() >= 16
+        && data
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '+' || ch == '/')
+        && data.chars().any(|ch| ch.is_ascii_digit())
+        && source[value_end..]
+            .chars()
+            .next()
+            .is_none_or(|ch| !(ch.is_alphanumeric() || matches!(ch, '_' | '.' | '(')))
+}
+
+/// Upstream `_CONNSTR_SECRET_KEY_RE`: Azure `AccountKey=` / `SharedAccessKey=` /
+/// `SharedAccessSignature=` values. Spaced `AccountKey = ...` only counts when the value is a
+/// 16+ char base64 run carrying a digit, so source identifiers such as
+/// `this.accountKey = settings.StorageAccountKey` stay byte-identical.
+fn redact_azure_connection_keys(text: &str, mask: &Masker) -> String {
+    if !AZURE_GATE.is_match(text) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut position = 0usize;
+    for captures in AZURE_KEY.captures_iter(text) {
+        let whole = captures.get(0).expect("azure key match");
+        if whole.start() < position {
+            continue;
+        }
+        let key = &captures[1];
+        let separator = &captures[2];
+        let previous = text[..whole.start()].chars().next_back();
+        if !azure_allowed_boundary(previous) {
+            continue;
+        }
+        let value_start = whole.end();
+        let sas = key.eq_ignore_ascii_case("SharedAccessSignature");
+        let value_end = if sas {
+            sas_value_end(text, value_start)
+        } else {
+            account_key_value_end(text, value_start)
+        };
+        if value_end <= value_start {
+            continue;
+        }
+        let spaced = separator.chars().any(|ch| ch == ' ' || ch == '\t');
+        if spaced && !looks_like_spaced_azure_value(text, value_start, value_end) {
+            continue;
+        }
+        let value = &text[value_start..value_end];
+        out.push_str(&text[position..value_start]);
+        out.push_str(&mask(value));
+        position = value_end;
+    }
+    if position == 0 {
+        return text.to_owned();
+    }
+    out.push_str(&text[position..]);
+    out
+}
+
+// ---- cookie / labelled-field / dotted-config assignment passes ----
+
+static COOKIE_ASSIGN_KEY: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)((?:[A-Za-z0-9]+_)*cookie)[ \t]*=[ \t]*"));
+
+fn cookie_value_is_credential(value: &str, qualified: bool) -> bool {
+    if value.starts_with("«redacted") {
+        return false;
+    }
+    let key = if qualified { "session_token" } else { "cookie" };
+    (value.contains('=') && !value.starts_with('$')) || should_redact(key, value, false)
+}
+
+fn redact_cookie_assignments(text: &str, mask: &Masker) -> String {
+    if !text.to_ascii_lowercase().contains("cookie") {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut position = 0usize;
+    for captures in COOKIE_ASSIGN_KEY.captures_iter(text) {
+        let whole = captures.get(0).expect("cookie key match");
+        if whole.start() < position {
+            continue;
+        }
+        let previous = text[..whole.start()].chars().next_back();
+        if previous.is_some_and(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '?' | '&')) {
+            continue;
+        }
+        let key = &captures[1];
+        let value_start = whole.end();
+        if text[value_start..].starts_with('=') {
+            continue;
+        }
+        let qualified = key.contains('_');
+        let coerced = text[value_start..].chars().next();
+        let Some(first) = coerced else {
+            continue;
+        };
+        if first == '=' || first == '\n' || first == '\r' {
+            continue;
+        }
+        let (value, replacement_end, quote) = if first == '\'' || first == '"' {
+            let mut cursor = value_start + first.len_utf8();
+            let mut closed = None;
+            while cursor < text.len() {
+                let ch = text[cursor..].chars().next().expect("char boundary");
+                if ch == '\\' {
+                    cursor += 1;
+                    if cursor < text.len() {
+                        cursor += text[cursor..]
+                            .chars()
+                            .next()
+                            .expect("char boundary")
+                            .len_utf8();
+                    }
+                    continue;
+                }
+                if ch == first {
+                    closed = Some(cursor);
+                    break;
+                }
+                cursor += ch.len_utf8();
+            }
+            let Some(close) = closed else {
+                continue;
+            };
+            let mut end = close + first.len_utf8();
+            let next = text[end..].chars().next();
+            let joined = next.is_some_and(|ch| {
+                !ch.is_whitespace()
+                    && !matches!(
+                        ch,
+                        ';' | ',' | '&' | '|' | '<' | '>' | '(' | ')' | '\n' | '\r'
+                    )
+            });
+            if joined {
+                let mut tail = end;
+                while tail < text.len() {
+                    let ch = text[tail..].chars().next().expect("char boundary");
+                    if ch.is_whitespace()
+                        || matches!(ch, ';' | ',' | '&' | '|' | '<' | '>' | '(' | ')')
+                    {
+                        break;
+                    }
+                    tail += ch.len_utf8();
+                }
+                end = tail;
+                (text[value_start..end].to_owned(), end, String::new())
+            } else {
+                let inner_start = value_start + first.len_utf8();
+                (text[inner_start..close].to_owned(), end, first.to_string())
+            }
+        } else {
+            let mut end = value_start;
+            while end < text.len() {
+                let ch = text[end..].chars().next().expect("char boundary");
+                if ch.is_whitespace()
+                    || matches!(
+                        ch,
+                        ';' | ',' | '&' | '|' | '<' | '>' | '(' | ')' | '\\' | '`'
+                    )
+                    || matches!(ch, '\'' | '"')
+                {
+                    break;
+                }
+                end += ch.len_utf8();
+            }
+            if end == value_start {
+                continue;
+            }
+            (text[value_start..end].to_owned(), end, String::new())
+        };
+        if !cookie_value_is_credential(&value, qualified) {
+            continue;
+        }
+        let masked = if quote.is_empty() && value.starts_with('\'') {
+            // Joined shell word: mask the whole word without inventing quotes.
+            mask(&value)
+        } else {
+            format!("{quote}{}{quote}", mask(&value))
+        };
+        out.push_str(&text[position..value_start]);
+        out.push_str(&masked);
+        position = replacement_end;
+    }
+    if position == 0 {
+        return text.to_owned();
+    }
+    out.push_str(&text[position..]);
+    out
+}
+
+static LABELLED_FIELD: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(
+        concat!(
+            r"(?im)^([ \t]{{0,64}}(?:[0-9]+(?:[|:\-]|\t)[ \t]*)?(?:db[ \t]{{1,8}})?field[ \t]{{1,8}}",
+            r"[A-Za-z0-9_.\-]{{0,64}}{names}[A-Za-z0-9_.\-]{{0,64}})",
+            r"(:[ \t]{{0,16}}(?:[A-Za-z][A-Za-z0-9_\[\],.]{{0,63}}[ \t]{{0,16}}=[ \t]{{0,16}})?)",
+            r#"("(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:''|[^'\r\n])*'|['"][^\r\n]*|<[^<>\r\n]{{1,128}}>|\$\{{[^}}\r\n]{{1,128}}\}}|[^\s&]+)"#,
+        ),
+        names = YAML_CFG_NAMES,
+    ))
+});
+
+/// Script output for 1Password-style labelled dumps (`field password: CONCEALED = "v"`):
+/// script output is not source code, so this pass is not gated on code_file.
+fn redact_labelled_fields(text: &str, mask: &Masker) -> String {
+    if !text.contains(':') || !text.to_ascii_lowercase().contains("field") {
+        return text.to_owned();
+    }
+    LABELLED_FIELD
+        .replace_all(text, |c: &Captures<'_>| {
+            let key = &c[1];
+            let separator = &c[2];
+            let raw = &c[3];
+            let quote = raw.chars().next().filter(|quote| {
+                matches!(quote, '"' | '\'') && raw.len() >= 2 && raw.ends_with(*quote)
+            });
+            let inner = match quote {
+                Some(quote) => &raw[quote.len_utf8()..raw.len() - quote.len_utf8()],
+                None => raw,
+            };
+            if inner.is_empty()
+                || placeholder_scalar(raw)
+                || (inner.starts_with("{{") && inner.ends_with("}}"))
+                || DSN_PLACEHOLDER.is_match(inner)
+            {
+                return c[0].to_owned();
+            }
+            if !has_secret_keyword(key) {
+                return c[0].to_owned();
+            }
+            let policy_key = if separator.contains('=') && !password_key(key) {
+                "api_token"
+            } else {
+                key
+            };
+            if !should_redact(policy_key, inner, true) {
+                return c[0].to_owned();
+            }
+            match quote {
+                Some(quote) => format!("{key}{separator}{quote}{}{quote}", mask(inner)),
+                None => format!("{key}{separator}{}", mask(inner)),
+            }
+        })
+        .into_owned()
+}
+
+static DOTTED_ASSIGN: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?P<key>[A-Za-z0-9_.\-]+\.[A-Za-z0-9_.\-]+)=(?P<value>[^\s&]+)"));
+static ANCHORED_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"(?m)^(?P<lead>[ \t]*(?:[0-9]+(?:[|:\-]|\t)[ \t]*)?(?:export[ \t]+)?)(?P<key>[A-Za-z0-9_\-]+)=(?P<value>[^\s&]+)",
+    )
+});
+
+fn split_assignment_value(raw: &str) -> (String, String) {
+    let mut chars = raw.chars();
+    if let Some(first) = chars.next()
+        && matches!(first, '"' | '\'')
+        && raw.len() > first.len_utf8()
+        && raw.ends_with(first)
+    {
+        return (
+            first.to_string(),
+            raw[first.len_utf8()..raw.len() - first.len_utf8()].to_owned(),
+        );
+    }
+    (String::new(), raw.to_owned())
+}
+
+fn redact_assignments_with_key(text: &str, regex: &Regex, mask: &Masker, dotted: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut position = 0usize;
+    for captures in regex.captures_iter(text) {
+        let whole = captures.get(0).expect("assignment match");
+        if whole.start() < position {
+            continue;
+        }
+        let key_match = captures.name("key");
+        let key = if dotted {
+            key_match.map_or("", |m| m.as_str())
+        } else {
+            captures.name("key").map_or("", |m| m.as_str())
+        };
+        if dotted
+            && whole.start() > 0
+            && text[..whole.start()]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-'))
+        {
+            continue;
+        }
+        if !key_names_secret(key, dotted) {
+            continue;
+        }
+        if key.eq_ignore_ascii_case("credential_process")
+            && has_ini_section_before(text, whole.start())
+        {
+            continue;
+        }
+        let raw = captures.name("value").map_or("", |m| m.as_str());
+        let (quote, inner) = split_assignment_value(raw);
+        if inner.is_empty() || !should_redact(key, &inner, true) {
+            continue;
+        }
+        let replacement = if dotted {
+            format!("{key}={quote}{}{quote}", mask(&inner))
+        } else {
+            let lead = captures.name("lead").map_or("", |m| m.as_str());
+            format!("{lead}{key}={quote}{}{quote}", mask(&inner))
+        };
+        out.push_str(&text[position..whole.start()]);
+        out.push_str(&replacement);
+        position = whole.end();
+    }
+    if position == 0 {
+        return text.to_owned();
+    }
+    out.push_str(&text[position..]);
+    out
+}
+
+fn redact_dotted_assignments(text: &str, mask: &Masker) -> String {
+    let mut text = redact_assignments_with_key(text, &DOTTED_ASSIGN, mask, true);
+    text = redact_assignments_with_key(&text, &ANCHORED_ASSIGN, mask, false);
+    text
+}
+
+// ---- JSON / escaped-JSON / header-JSON assignment passes ----
+
+const JSON_KEY_NAMES: &str = concat!(
+    r"(?:api_?key|apikey|token|secret|password|pgpassword|mysql_pwd|sshpass|",
+    r"access_token|refresh_token|auth_token|bearer|secret_value|raw_secret|",
+    r"secret_input|key_material|client[_.\-]?key[_.\-]?data|authorization|",
+    r"private_?key|access_?key|credentials?|",
+    r"[\w.\-]*(?:secret|private|signing|encryption|encrypt|master|hmac|symmetric|access)[_.\-]?(?:key|Key|KEY))"
+);
+
+static JSON_FIELD_V2: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(
+        r#"(?i)("(?:{JSON_KEY_NAMES})"\s*:\s*")(?P<value>(?:\\[^\r\n]|[^"\\\r\n])+)""#
+    ))
+});
+static JSON_FIELD_ESCAPED: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(
+        r#"(?i)(?P<open>\\+)"(?P<key>(?:{JSON_KEY_NAMES}))(?P<key_close>\\+)"(?P<sep>\s*:\s*)(?P<vopen>\\+)"(?P<value>[^"\\]+)(?P<vclose>\\+)""#
+    ))
+});
+static JSON_ANY_FIELD: LazyLock<Regex> = LazyLock::new(|| {
+    re(r#""(?P<key>[A-Za-z0-9_.\-]{1,128})"\s*:\s*"(?P<value>(?:[^"\\\n]|\\.)+)""#)
+});
+static JSON_ANY_FIELD_ESCAPED: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r#"(?P<open>\\+)"(?P<key>[A-Za-z0-9_.\-]{1,128})(?P<key_close>\\+)"(?P<sep>\s*:\s*)(?P<vopen>\\+)"(?P<value>[^"\\\n]+)(?P<vclose>\\+)""#,
+    )
+});
+static JSON_VALUE_SUFFIX: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)[_.\-]?(?:value)$"));
+static SECRET_HEADER_JSON: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r#"(?i)("(?:x-api-key|x-goog-api-key|api-key|apikey|x-api-token|x-auth-token|x-access-token)"\s*:\s*")((?:\\[^\r\n]|[^"\\\r\n])+)(")"#,
+    )
+});
+static COOKIE_HEADER_JSON: LazyLock<Regex> =
+    LazyLock::new(|| re(r#"(?i)("(?:Set-)?Cookie"\s*:\s*")((?:\\[^\r\n]|[^"\\\r\n])*)(")"#));
+
+fn mask_json_string_value(raw: &str, mask: &Masker) -> String {
+    match serde_json::from_str::<String>(&format!("\"{raw}\"")) {
+        Ok(decoded) => {
+            let masked = mask(&decoded);
+            serde_json::to_string(&masked)
+                .ok()
+                .and_then(|encoded| {
+                    encoded
+                        .strip_prefix('"')
+                        .and_then(|e| e.strip_suffix('"'))
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| mask(raw))
+        }
+        Err(_) => mask(raw),
+    }
+}
+
+fn json_field_secret(key: &str, value: &str) -> bool {
+    should_redact(key, value, false)
+}
+
+fn json_affixed_key_secret(key: &str, value: &str) -> bool {
+    if JSON_KEY_NAMES_FULL.is_match(key) {
+        return false;
+    }
+    if placeholder_scalar(value) || DSN_PLACEHOLDER.is_match(value) || is_placeholder(value) {
+        return false;
+    }
+    let stripped = JSON_VALUE_SUFFIX.replace(key, "");
+    if !is_secret_field_name(&stripped) {
+        return false;
+    }
+    should_redact(key, value, true)
+}
+
+fn redact_json_assignments(text: &str, mask: &Masker) -> String {
+    let mut text = JSON_FIELD_V2
+        .replace_all(text, |c: &Captures<'_>| {
+            let prefix = &c[1];
+            let key = prefix
+                .trim_start_matches('"')
+                .split('"')
+                .next()
+                .unwrap_or("");
+            let value = &c[2];
+            if json_field_secret(key, value) {
+                format!("{prefix}{}\"", mask_json_string_value(value, mask))
+            } else {
+                c[0].to_owned()
+            }
+        })
+        .into_owned();
+    text = JSON_FIELD_ESCAPED
+        .replace_all(&text, |c: &Captures<'_>| {
+            let open = &c["open"];
+            if open.len() != c["key_close"].len()
+                || open.len() != c["vopen"].len()
+                || open.len() != c["vclose"].len()
+            {
+                return c[0].to_owned();
+            }
+            let key = &c["key"];
+            let value = &c["value"];
+            if !json_field_secret(key, value) {
+                return c[0].to_owned();
+            }
+            format!(
+                "{open}\"{key}{key_close}\"{sep}{vopen}\"{masked}{vclose}\"",
+                open = open,
+                key = key,
+                key_close = &c["key_close"],
+                sep = &c["sep"],
+                vopen = &c["vopen"],
+                masked = mask(value),
+                vclose = &c["vclose"],
+            )
+        })
+        .into_owned();
+    text = JSON_ANY_FIELD
+        .replace_all(&text, |c: &Captures<'_>| {
+            let key = &c["key"];
+            let value = &c["value"];
+            if !json_affixed_key_secret(key, value) {
+                return c[0].to_owned();
+            }
+            let whole = c.get(0).expect("json field");
+            let value_start = c.name("value").expect("value").start() - whole.start();
+            let prefix = &whole.as_str()[..value_start];
+            format!("{prefix}{}\"", mask_json_string_value(value, mask))
+        })
+        .into_owned();
+    JSON_ANY_FIELD_ESCAPED
+        .replace_all(&text, |c: &Captures<'_>| {
+            let open = &c["open"];
+            if open.len() != c["key_close"].len()
+                || open.len() != c["vopen"].len()
+                || open.len() != c["vclose"].len()
+            {
+                return c[0].to_owned();
+            }
+            let key = &c["key"];
+            let value = &c["value"];
+            if !json_affixed_key_secret(key, value) {
+                return c[0].to_owned();
+            }
+            format!(
+                "{open}\"{key}{key_close}\"{sep}{vopen}\"{masked}{vclose}\"",
+                open = open,
+                key = key,
+                key_close = &c["key_close"],
+                sep = &c["sep"],
+                vopen = &c["vopen"],
+                masked = mask(value),
+                vclose = &c["vclose"],
+            )
+        })
+        .into_owned()
+}
+
+fn redact_header_json_assignments(text: &str, mask: &Masker) -> String {
+    let mut text = SECRET_HEADER_JSON
+        .replace_all(text, |c: &Captures<'_>| {
+            let value = &c[2];
+            if is_marker(value)
+                || value.starts_with("«redacted")
+                || ENV_LOOKUP.is_match(value)
+                || is_reference_value(value)
+                || DSN_PLACEHOLDER.is_match(value)
+            {
+                c[0].to_owned()
+            } else {
+                format!("{}{}\"", &c[1], mask_json_string_value(value, mask))
+            }
+        })
+        .into_owned();
+    text = COOKIE_HEADER_JSON
+        .replace_all(&text, |c: &Captures<'_>| {
+            let value = &c[2];
+            if cookie_value_is_credential(value, false) {
+                format!("{}{}\"", &c[1], mask_json_string_value(value, mask))
+            } else {
+                c[0].to_owned()
+            }
+        })
+        .into_owned();
+    text
+}
+
+fn redact_assignments(text: &str, mask: &Masker) -> String {
+    let mut text = text.to_owned();
+    if text.contains('=') {
+        text = redact_cookie_assignments(&text, mask);
+        if !text.contains("://") {
+            text = redact_spaced_cfg_assignments(&text, mask);
+        }
+        text = ENV_UPPER
+            .replace_all(&text, |c: &Captures<'_>| assignment(c, true, mask))
+            .into_owned();
+        if !text.contains("://") {
+            text = ENV_LOWER
+                .replace_all(&text, |c: &Captures<'_>| assignment(c, true, mask))
+                .into_owned();
+            text = redact_dotted_assignments(&text, mask);
+            text = redact_spaced_cfg_assignments(&text, mask);
+        }
+    }
+    if text.contains(':') && text.contains('"') {
+        text = redact_header_json_assignments(&text, mask);
+        text = redact_json_assignments(&text, mask);
+    }
+    if text.contains(':') && text.contains('\'') {
+        text = redact_python_repr_fields(&text);
+    }
+    if text.contains(':') && !text.contains("://") {
+        text = redact_yaml_assignments(&text, mask);
+    }
+    text
+}
+
+// ---- Webapp sign-in link and Signal/E.164 phone passes ----
+
+static WEBAPP_LINK_CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"((?:hermes-session=|/webapp/launch#(?:[^\s#]*?&)?ticket=))([A-Za-z0-9_-]{20,})")
+});
+static SIGNAL_PHONE: LazyLock<Regex> = LazyLock::new(|| re(r"(\+[1-9][0-9]{6,14})"));
+
+fn redact_webapp_links(text: &str) -> String {
+    if !text.contains("hermes-session=") && !text.contains("/webapp/launch#") {
+        return text.to_owned();
+    }
+    let source = text;
+    WEBAPP_LINK_CREDENTIAL
+        .replace_all(text, |c: &Captures<'_>| {
+            let whole = c.get(0).expect("webapp link");
+            let prefix = c.get(1).expect("prefix").as_str();
+            if prefix == "hermes-session="
+                && whole.start() > 0
+                && let Some(previous) = source[..whole.start()].chars().next_back()
+                && (previous.is_ascii_alphanumeric() || matches!(previous, '_' | '-'))
+            {
+                return whole.as_str().to_owned();
+            }
+            format!("{prefix}***")
+        })
+        .into_owned()
+}
+
+fn redact_phone_number(phone: &str) -> String {
+    let chars: Vec<char> = phone.chars().collect();
+    let keep = if chars.len() <= 8 { 2 } else { 4 };
+    let head: String = chars.iter().take(keep).collect();
+    let tail: String = chars[chars.len() - keep..].iter().collect();
+    format!("{head}****{tail}")
+}
+
+fn redact_signal_phones(text: &str) -> String {
+    if !text.contains('+') {
+        return text.to_owned();
+    }
+    let source = text;
+    SIGNAL_PHONE
+        .replace_all(text, |c: &Captures<'_>| {
+            let whole = c.get(0).expect("phone");
+            if whole.start() > 0
+                && let Some(previous) = source[..whole.start()].chars().next_back()
+                && (previous.is_ascii_alphanumeric()
+                    || previous.is_numeric()
+                    || matches!(previous, '_' | '.'))
+            {
+                return whole.as_str().to_owned();
+            }
+            if let Some(next) = source[whole.end()..].chars().next()
+                && (next.is_ascii_alphanumeric() || next.is_numeric())
+            {
+                return whole.as_str().to_owned();
+            }
+            redact_phone_number(whole.as_str())
+        })
+        .into_owned()
 }
 
 // ---- force-only NAME=user:pass ----
@@ -932,7 +1801,30 @@ fn kv_value_end(line: &[char], start: usize, semicolon: bool) -> usize {
     j.min(n)
 }
 
-fn redact_kv_line(line: &str) -> String {
+static FORMAT_SLOT_CANDIDATE: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^\{\s*(?:[A-Za-z0-9_](?:[^;{}@$&#!]|![rsa])*)?\s*\}$"));
+
+fn is_format_slot_value(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed == "{}" {
+        return true;
+    }
+    let Some(captures) = FORMAT_SLOT_CANDIDATE.captures(trimmed) else {
+        return false;
+    };
+    let body = captures.get(0).map_or("", |m| m.as_str());
+    // Reject `!` conversions other than !r/!s/!a; the regex already allows only those.
+    let inside = body.trim_matches(['{', '}']);
+    let mut chars = inside.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '!' && !matches!(chars.next(), Some('r' | 's' | 'a')) {
+            return false;
+        }
+    }
+    true
+}
+
+fn redact_kv_line(line: &str, code_file: bool) -> String {
     if !KV_GATE.is_match(line) || !KV_COMPANION.is_match(line) {
         return line.to_owned();
     }
@@ -964,6 +1856,16 @@ fn redact_kv_line(line: &str) -> String {
         scanned = value_end;
         let first = value.chars().next().expect("non-empty");
         let last = value.chars().last().expect("non-empty");
+        let bare = value.trim_matches(['"', '\'']);
+        if code_file
+            && (bare.starts_with('{') || bare.starts_with("${"))
+            && bare.ends_with('}')
+            && (!semicolon || bare.starts_with("${") || is_format_slot_value(bare))
+            && !KV_PW.is_match(&value)
+        {
+            // Templates, not credentials: `Password={0}`, `Password=${DB_PASS}`, `{pw}`.
+            continue;
+        }
         let masked = if first == '{' && semicolon {
             "{***}".to_owned()
         } else if (first == '"' || first == '\'') && value.chars().count() > 1 && last == first {
@@ -982,8 +1884,10 @@ fn redact_kv_line(line: &str) -> String {
     out
 }
 
-fn redact_kv_connection_strings(text: &str) -> String {
-    text.split_inclusive('\n').map(redact_kv_line).collect()
+fn redact_kv_connection_strings(text: &str, code_file: bool) -> String {
+    text.split_inclusive('\n')
+        .map(|line| redact_kv_line(line, code_file))
+        .collect()
 }
 
 // ---- private-key formats (PEM/partial, PGP, PuTTY, base64 PEM) ----
@@ -1719,6 +2623,17 @@ fn redact_form_body(text: &str) -> String {
         .join("&")
 }
 
+/// Full redaction option surface (upstream `redact_sensitive_text` keyword arguments).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RedactOptions {
+    pub force: bool,
+    pub code_file: bool,
+    pub file_read: bool,
+    pub secret_file: bool,
+    pub redact_url_credentials: bool,
+    pub keep_phone_numbers: bool,
+}
+
 /// Redact credential-shaped text. `force` mirrors upstream's `force=True` (the safety-boundary
 /// mode): it additionally masks scheme-less `//user:password@host` network paths.
 pub fn redact_sensitive_text(text: &str, force: bool) -> String {
@@ -1748,11 +2663,28 @@ pub fn redact_sensitive_text_options(
     )
 }
 
+/// Redact with every upstream option, including the phone-number opt-out.
+pub fn redact_sensitive_text_full(text: &str, options: RedactOptions) -> String {
+    redact_impl(
+        text,
+        options.force,
+        options.code_file,
+        options.file_read,
+        options.secret_file,
+        options.redact_url_credentials,
+        options.keep_phone_numbers,
+    )
+}
+
 /// Redact file content returned to the agent (`file_read=True`): prefix-matched
 /// credentials become a non-reusable sentinel and source/config assignments are
 /// left alone unless the source is classified as secret-bearing.
 pub fn redact_file_text(text: &str, secret_file: bool) -> String {
     redact_impl(text, false, false, true, secret_file, false, false)
+}
+
+pub(crate) fn redact_strict_urls(text: &str) -> String {
+    redact_strict_url_credentials(text)
 }
 
 static ENV_DUMP_LINE: LazyLock<Regex> =
@@ -1806,6 +2738,143 @@ pub fn redact_code_output(output: &str) -> String {
     result
 }
 
+static PYTEST_DIAGNOSTIC_LINE: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^(?P<prefix>[ \t]*E[ \t]{2,})(?P<body>.*)$"));
+static PYTHON_EXCEPTION_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"^(?P<prefix>(?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*(?:Error|Exception|Warning):[ \t]*)(?P<body>.*)$",
+    )
+});
+
+/// Mask repr fields only on pytest/error lines in source-preserving output.
+pub(crate) fn redact_python_diagnostic_repr_fields(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for segment in text.split_inclusive('\n') {
+        let (line, ending) = if let Some(stripped) = segment.strip_suffix("\r\n") {
+            (stripped, "\r\n")
+        } else if let Some(stripped) = segment.strip_suffix('\n') {
+            (stripped, "\n")
+        } else {
+            (segment, "")
+        };
+        let rendered = if let Some(captures) = PYTEST_DIAGNOSTIC_LINE
+            .captures(line)
+            .or_else(|| PYTHON_EXCEPTION_LINE.captures(line))
+        {
+            format!(
+                "{}{}",
+                &captures["prefix"],
+                redact_python_repr_fields(&captures["body"])
+            )
+        } else {
+            line.to_owned()
+        };
+        out.push_str(&rendered);
+        out.push_str(ending);
+    }
+    out
+}
+
+static FLAG_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
+    re(concat!(
+        r"^(?:(?:[A-Z][A-Z_]*|[a-z]{1,8}|[a-z]{1,8}_[a-z]{1,8}|[a-z]{1,8}[A-Z][a-z]{1,8})[\]).,:;]*",
+        r"|[-\[(<].*|[a-z][\w-]*=.*|\S*(?:xxx|XXX|\.\.\.))$"
+    ))
+});
+
+fn is_flag_placeholder(value: &str, quoted: bool, has_equals: bool) -> bool {
+    if quoted || has_equals {
+        return false;
+    }
+    FLAG_PLACEHOLDER.is_match(value)
+}
+
+fn is_flag_path_reference(flag: &str, value: &str) -> bool {
+    if password_key(flag)
+        || !(value.starts_with('/')
+            || value.starts_with('~')
+            || value.starts_with("./")
+            || value.starts_with("../"))
+    {
+        return false;
+    }
+    !value.split('/').any(is_opaque_path_segment)
+}
+
+fn is_opaque_path_segment(segment: &str) -> bool {
+    segment.chars().count() >= 16
+        && !segment.contains('.')
+        && segment.chars().any(|ch| ch.is_ascii_lowercase())
+        && segment.chars().any(|ch| ch.is_ascii_uppercase())
+        && segment.chars().any(|ch| ch.is_ascii_digit())
+}
+
+fn redact_cli_flags(text: &str, masker: &Masker) -> String {
+    if !text.contains('-') {
+        return text.to_owned();
+    }
+    let source = text;
+    let flag = |c: &Captures<'_>| {
+        let raw_value = &c[4];
+        let trimmed = raw_value.trim_matches(['"', '\'']);
+        let flagged = &c[2];
+        let separator = &c[3];
+        let has_equals = separator.contains('=');
+        let quoted = raw_value.starts_with(['"', '\'']);
+        if trimmed.is_empty()
+            || trimmed.chars().all(|ch| ch.is_ascii_digit())
+            || trimmed.starts_with(['$', '<', '{', '%'])
+            || is_marker(trimmed)
+            || is_flag_placeholder(trimmed, quoted, has_equals)
+            || is_flag_path_reference(flagged, trimmed)
+        {
+            return c[0].to_owned();
+        }
+        if trimmed == "[REDACTED" {
+            let end = c.get(4).expect("flag value").end();
+            if source
+                .get(end..)
+                .is_some_and(|rest| rest.starts_with(" PRIVATE KEY]"))
+            {
+                return c[0].to_owned();
+            }
+        }
+        if has_equals && quoted {
+            let quote = raw_value.chars().next().unwrap_or('"');
+            format!(
+                "{}{}{}{quote}{}{quote}",
+                &c[1],
+                flagged,
+                separator,
+                masker(trimmed)
+            )
+        } else {
+            format!("{}{}{}{}", &c[1], flagged, separator, masker(trimmed))
+        }
+    };
+    let mut text = CLI_FLAG.replace_all(text, flag).into_owned();
+    text = DOCKER_LOGIN_P
+        .replace_all(&text, |c: &Captures<'_>| {
+            let raw = &c[2];
+            let trimmed = raw.trim_matches(['"', '\'']);
+            if trimmed.is_empty()
+                || trimmed.starts_with(['$', '<', '{', '%'])
+                || is_marker(trimmed)
+                || (raw
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| !matches!(ch, '"' | '\''))
+                    && FLAG_PLACEHOLDER.is_match(trimmed))
+            {
+                c[0].to_owned()
+            } else {
+                format!("{}{}", &c[1], masker(trimmed))
+            }
+        })
+        .into_owned();
+    text
+}
+
 fn redact_impl(
     text: &str,
     force: bool,
@@ -1818,56 +2887,29 @@ fn redact_impl(
     if text.is_empty() {
         return String::new();
     }
+    // Vault/secret-source exact values are a hard model-egress boundary; scrub them first so
+    // shape passes cannot partially transform a registered opaque value before the exact match.
+    let text = hermes_config::vault::redact_registered_values_for_active(text);
     let code_file = (code_file || file_read) && !secret_file;
     let file_mask = file_mask();
     let reusable: Masker = Box::new(reusable_mask);
     let masker: &Masker = if file_read { &file_mask } else { &reusable };
-    let mut text = redact_private_keys(text);
-    text = super::provider_tokens::mask(&text).into_owned();
+    let mut text = redact_private_keys(&text);
+    text = provider_tokens::mask(&text).into_owned();
+    if text.contains('.') {
+        text = redact_zhipu(&text, masker);
+        text = redact_discord(&text, masker);
+    }
     if secret_file {
         text = redact_credential_store(&text, masker);
     }
     if !code_file {
-        if text.contains('=') {
-            if !text.contains("://") {
-                text = redact_spaced_cfg_assignments(&text, masker);
-            }
-            text = ENV_UPPER
-                .replace_all(&text, |c: &Captures<'_>| assignment(c, true, masker))
-                .into_owned();
-            if !text.contains("://") {
-                text = ENV_LOWER
-                    .replace_all(&text, |c: &Captures<'_>| assignment(c, true, masker))
-                    .into_owned();
-            }
-        }
-        if text.contains(':') && !text.contains("://") {
-            text = redact_yaml_assignments(&text, masker);
-        }
-        if text.contains(':') && text.contains('\'') {
-            text = redact_python_repr_fields(&text);
-        }
+        text = redact_assignments(&text, masker);
     }
-    if text.contains('-') {
-        let flag = |c: &Captures<'_>| {
-            let value = &c[4];
-            if is_marker(value.trim_matches(['"', '\''])) {
-                return c[0].to_owned();
-            }
-            format!(
-                "{}{}{}{}",
-                &c[1],
-                &c[2],
-                &c[3],
-                masker(value.trim_matches(['"', '\'']))
-            )
-        };
-        text = CLI_FLAG.replace_all(&text, flag).into_owned();
-        text = DOCKER_LOGIN_P
-            .replace_all(&text, |c: &Captures<'_>| {
-                format!("{}{}", &c[1], masker(&c[2]))
-            })
-            .into_owned();
+    text = redact_cli_flags(&text, masker);
+    text = redact_labelled_fields(&text, masker);
+    if force && text.contains('=') {
+        text = redact_basic_pairs(&text);
     }
     text = BEARER
         .replace_all(&text, |c: &Captures<'_>| {
@@ -1878,39 +2920,14 @@ fn redact_impl(
             }
         })
         .into_owned();
-    if !code_file && text.contains(':') && text.contains('"') {
-        text = JSON_FIELD
-            .replace_all(&text, |c: &Captures<'_>| {
-                if should_redact(&c[1], &c[2], false)
-                    || (has_secret_keyword(&c[1].replace('"', ""))
-                        && !is_marker(&c[2])
-                        && !is_placeholder(&c[2]))
-                {
-                    format!("{}: \"{}\"", &c[1], masker(&c[2]))
-                } else {
-                    c[0].to_owned()
-                }
-            })
-            .into_owned();
-    }
-    if force && text.contains('=') {
-        text = redact_basic_pairs(&text);
-    }
     text = redact_authorization(&text);
     if text.contains(':') {
         text = redact_headers(&text);
         text = redact_telegram(&text);
     }
     if text.contains("://") {
-        text = redact_url_credentials(&text, file_read);
+        text = redact_url_credentials(&text, code_file, file_read);
     }
-    if strict_url_credentials {
-        text = redact_strict_url_credentials(&text);
-    }
-    if text.contains('&') && text.contains('=') {
-        text = redact_form_body(&text);
-    }
-    let _ = keep_phone_numbers;
     if force && text.contains("//") {
         text = NETWORK_PATH
             .replace_all(&text, |c: &Captures<'_>| {
@@ -1922,23 +2939,28 @@ fn redact_impl(
             })
             .into_owned();
     }
+    if AZURE_GATE.is_match(&text) {
+        text = redact_azure_connection_keys(&text, masker);
+    }
     if KV_GATE.is_match(&text) {
-        text = redact_kv_connection_strings(&text);
+        text = redact_kv_connection_strings(&text, code_file);
     }
     if text.contains("eyJ") {
         text = JWT
             .replace_all(&text, |c: &Captures<'_>| mask_token(&c[0]))
             .into_owned();
     }
-    if text.contains('.') {
-        text = redact_zhipu(&text, masker);
-        text = redact_discord(&text, masker);
+    text = redact_webapp_links(&text);
+    if strict_url_credentials {
+        text = redact_strict_url_credentials(&text);
     }
-    // Exact-value scrub of secrets resolved from the profile vault (and other registered
-    // secret-source values), mirroring upstream `redact_registered_vault_values` /
-    // `redact_secret_source_values`. Runs last so arbitrary opaque values are caught even when
-    // no shape pattern matches.
-    hermes_config::vault::redact_registered_values(&text)
+    if text.contains('&') && text.contains('=') {
+        text = redact_form_body(&text);
+    }
+    if !keep_phone_numbers {
+        text = redact_signal_phones(&text);
+    }
+    text
 }
 
 #[cfg(test)]

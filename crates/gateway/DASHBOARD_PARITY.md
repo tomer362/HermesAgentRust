@@ -79,12 +79,18 @@ with `include_str!`; CI needs no Node toolchain.
   `GET /api/config/schema`, `GET /api/model/info`, `GET /api/dashboard/themes`,
   `GET /api/dashboard/plugins`.
 - **Sessions**: `GET /api/sessions` (limit/offset/order/archived/source/
-  min_messages/full filters, `sessions` + `data` + `total` + `storage`),
+  sources/exclude_sources/cwd_prefix/title/pinned/min_messages/include_children/
+  include_subagents/include_hidden/full filters, compression-chain collapse to
+  the live tip, pinned backfill, `sessions` + `data` + `total` + `storage`; a
+  malformed/uninitialized store answers the structured `state_db_corrupt` 503),
   `GET /api/sessions/stats`, `GET /api/sessions/{id}` (exact id, title or unique
   prefix resolution; both top-level row and `session` object),
-  `GET /api/sessions/{id}/messages` (limit/offset/order validation, normalized
-  stored `Message` rows to OpenAI-style wire rows, pagination envelope), and
-  `POST /api/sessions/{id}/chat` synchronous completion.
+  `GET /api/sessions/{id}/messages` (limit/offset/order/include_compacted/
+  inline_images validation, normalized stored `Message` rows, compression
+  lineage, pagination envelope), `POST /api/sessions/{id}/chat` synchronous
+  completion, and `GET /api/sessions/search` (id prefix/substring first, FTS5
+  content matches, title backfill, source filters, compression-lineage dedupe
+  and live-tip projection).
 - **Session mutations**: dashboard-authenticated `POST /api/sessions` (create),
   `PATCH /api/sessions/{id}` (rename/title, pin, archive, hidden, unread,
   end_reason), `DELETE /api/sessions/{id}`, `POST /api/sessions/{id}/fork`,
@@ -93,9 +99,42 @@ with `include_str!`; CI needs no Node toolchain.
   and `GET /api/sessions/{id}/status` (derived lifecycle/status projection).
   Dashboard requests reuse the same bounded SQLite session-resource rules as
   the API-key gateway routes (title conflict validation, deleted-id tombstone
-  fence, orphaned children, on-disk session snapshot cleanup) and resolve
-  exact id / title / unique prefix targets. Gateway API-key callers keep the
-  existing `/api/sessions` behavior.
+  fence, orphaned children, on-disk `session_<id>.json` / `request_dump_*` /
+  `gateway_routes.json` cleanup) and resolve exact id / title / unique prefix
+  targets. Gateway API-key callers keep the existing `/api/sessions` behavior.
+- **Session depth / maintenance**: `GET /api/sessions/{id}/mutation-snapshot`
+  reports the persisted `runtime_revision` / `runtime_generation` (absent ids
+  are revision 0); `PATCH` and `DELETE` accept `request_id` +
+  `expected_revision` (+ optional `expected_generation`) and replay an exact
+  stored receipt, refuse a conflicting digest (`admission_conflict`), stale
+  revision (`revision_conflict`) or generation (`stale_generation`), while
+  identity-less dashboard writes remain accepted for existing clients.
+  `DELETE` takes the whole compression/delegate target walk, returns
+  `deleted_ids`, answers `already_absent` for a genuinely absent id, and obeys
+  active turn leases (`409 session_busy`). `POST /api/sessions/bulk-delete`
+  (500-id cap, whole compression chain, `skipped_active`), `GET
+  /api/sessions/empty/count`, `DELETE /api/sessions/empty`, `POST
+  /api/sessions/owner-backfill`, `POST /api/sessions/import` (25 MiB route cap,
+  structured per-entry validation, tombstone refusal, skipped-existing,
+  duplicate/parent-cycle handling, revision receipt), `POST
+  /api/sessions/prune` (dry-run preview with `matched`/`skipped_open`/bounds and
+  destructive run, attribute filters, pinned spare, whole-lineage pruning,
+  active-lease skip), and `GET /api/sessions/{id}/latest-descendant` (cycle-safe
+  continuation walk excluding branch/delegate/reset/tool children) are ported.
+  Chat routes now require an existing session row (create one first), acquire a
+  bounded SQLite turn lease for the turn, and dashboard SSE chat registers a
+  durable run status row pollable through `GET /v1/runs/{run_id}` (API-key/room
+  auth) and recoverable as `interrupted` after an owner restart.
+- **Message / timeline projections**: `GET /api/sessions/{id}/messages`,
+  `GET /api/sessions/{id}/timeline` (human prompts only, 500-row page, stable
+  first-row cursor, `total`/`has_more`/`next_cursor`) and `GET
+  /api/sessions/{id}/messages/around` (bounded 120-row display jump anchored at
+  a visible prompt) share the display projection: compaction handoff
+  replacement/hiding, untyped `[System:` scaffold hiding, steer-marker and
+  withheld-prompt `display_content`, failed-turn typing, bridge
+  `tool_call_labels` (`tool_search`/`tool_describe`/`tool_call`),
+  `inline_images=false` image stripping via `[image]`, and display-row
+  dedupe/ordering across active/compaction-archived rows.
 - **Chat streaming**: `POST /api/sessions/{id}/chat/stream` emits named SSE
   events (`run.started`, `message.started`, `assistant.delta`,
   `tool.started`, `tool.completed`, `approval.request`, `assistant.completed`,
@@ -279,33 +318,42 @@ with `include_str!`; CI needs no Node toolchain.
   writes the profile served by this gateway only. Profile administration routes
   manage the host's profile directory/active marker, but the running listener
   keeps serving its own profile.
-- **Session mutations**: create/rename/pin/archive/delete/export/fork/model-lock
-  and status are ported, but there are still no import/prune/bulk-delete/
-  mutation-snapshot/revision-receipt/search/timeline/around routes and no
-  simulated-vs-destructive profile rule (`?profile=` is ignored). Chat routes
-  still accept a new session id and auto-create it (upstream requires an
-  existing row first). Compression-chain projection, hidden/child lineage
-  rules, newest-descendant resolution, active-session lease guards and lifecycle
-  maintenance are not ported; export emits the session row plus active and
-  compacted messages in storage order rather than upstream's streaming
-  keyset-paged JSON encoder.
-- **Message projection**: stored Rust `Message` payloads are normalized to
-  OpenAI-style wire rows; upstream display-only projections (compaction summary
-  replacement, scaffold hiding, steer/withheld prompt text, tool labels,
-  `display_content`, inline image stripping) and invalid-image validation are
-  not ported. Message IDs are the local SQLite sequence, timestamps come from the
-  stored column, and compaction lineage is not merged into one transcript.
-- **Session listing approximations**: `sources`/`exclude_sources`/`cwd_prefix`/
-  title/search filters, pinned backfill, compression-tip projection, subagent
-  rules, and corrupt-store `storage` state are not implemented. Sorting by
-  `created` uses `started_at` with last-active fallback; listing reads up to
-  100k rows to compute an exact total.
+- **Session mutation limits**: receipts live in the profile `sessions.sqlite3`
+  (`session_mutation_receipts`), not the gateway authority/state-meta receipt
+  log; there is no WS `session.mutate` transport, profile-switch rule,
+  simulated-vs-destructive `?profile=` semantics, or gateway-owner offline
+  reservation (`?profile=` is ignored). Identity-less legacy dashboard PATCH/
+  DELETE remain accepted; import requires a receipt identity. `prune` and
+  `bulk-delete` delete rows directly rather than through the authority epoch.
+  Export still emits the session row plus active/compacted messages in storage
+  order rather than upstream's streaming keyset-paged JSON encoder. Active
+  leases are SQLite turn leases (300 s TTL, not renewed, no compression-lock/
+  worker/turn-admission table) acquired by this process's chat routes; external
+  or crashed owners expire by TTL. Newest-descendant follows non-fork parent
+  edges with cycle protection.
+- **Message projection limits**: commentary history projection
+  (`project_history_commentary`/`display_commentary`/`display_reasoning`) and
+  some localized tool verbs/previews are simplified; stored-image validation
+  covers the chat request multimodal validator and `inline_images=false`
+  stripping rather than rejecting every malformed historical image part.
+  Message IDs are the local SQLite sequence, timestamps come from the stored
+  column/fallback, and timeline display identity is computed in Rust over the
+  current session rows rather than the Python durable display index. The
+  API-key gateway `/api/sessions/{id}/messages` route keeps its existing wire
+  shape; rich projections apply on the dashboard route.
+- **Session listing approximations**: `sessions_index` computes compression-tip
+  collapse, pinned backfill, hidden/child/subagent filtering and exact totals in
+  Rust over the store rows (bounded by page size in the store, not SQL LIMIT
+  queries); sorting by `created` uses `started_at` with last-active fallback.
+  Corrupt stores return a structured 503 rather than a `{profile: "corrupt"}`
+  storage map on a 200 page.
 - **Chat runtime limits**: no model lock, route/provider overrides, reasoning or
   service-tier options, idempotency keys, live-owner bot-chat handoff, turn
   transcript messages in `run.completed`, or approval answer plumbing from the
   SSE client (approval events are forwarded but the UI has no approval card).
-  `/api/sessions/{id}/chat/stream` auto-creates missing sessions and emits no
-  durable `/v1/runs` status entry.
+  Dashboard SSE chat now requires an existing session and persists its run
+  status/events in `sessions.sqlite3`; `GET /v1/runs/{run_id}` still authorizes
+  with the API key or room grant rather than the dashboard cookie.
 - **Models**: offline canonical catalog + profile custom providers only; no live
   provider probes, credential pools/quotas/usage windows, pricing/capability
   metadata, models.dev merge, auxiliary/MoA slot editing, auxiliary scope on

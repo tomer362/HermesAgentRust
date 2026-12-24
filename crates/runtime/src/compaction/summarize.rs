@@ -157,7 +157,8 @@ fn payload_failure_suffix(payload: &Map<String, Value>) -> String {
     failure_suffix(error, "FAILED")
 }
 
-fn result_failure_suffix(content: &str) -> String {
+/// `_result_failure_suffix`: a refused/failed call carries its outcome into the stub.
+pub(super) fn result_failure_suffix(content: &str) -> String {
     payload_failure_suffix(&json_dict(content))
 }
 
@@ -347,11 +348,14 @@ pub(super) fn skill_pruned_marker(skill_name: &str) -> String {
     )
 }
 
-/// `_is_summary_stub`: an existing one-line prune summary (or lean-tail demotion stub, not ported).
+/// `_is_summary_stub`: an existing one-line prune summary or lean-tail demotion stub.
 pub(super) fn is_summary_stub(content: &str) -> bool {
-    content.starts_with('[')
+    let content = super::lean::without_skill_safety_rule(content);
+    let content = content.as_str();
+    (content.starts_with('[')
         && (content.contains(" chars)") || content.contains(" chars result)"))
-        && content.chars().count() < 400
+        && content.chars().count() < 400)
+        || super::lean::is_demoted_stub(content)
 }
 
 /// `_skill_view_failed`: a `skill_view` that loaded nothing.

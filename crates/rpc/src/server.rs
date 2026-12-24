@@ -155,6 +155,7 @@ struct Inner {
     peers: Mutex<HashMap<u64, Peer>>,
     next_peer_id: AtomicU64,
     requests: ServerRequestRegistry,
+    mcp_flows: hermes_tools::mcp::OAuthFlowRegistry,
     subagents: Arc<Mutex<Option<Arc<hermes_runtime::subagent::BackgroundSubagentRegistry>>>>,
 }
 
@@ -204,6 +205,7 @@ impl RpcServer {
                 peers: Mutex::new(HashMap::new()),
                 next_peer_id: AtomicU64::new(1),
                 requests: ServerRequestRegistry::default(),
+                mcp_flows: hermes_tools::mcp::OAuthFlowRegistry::new(),
                 subagents,
             }),
         }
@@ -397,6 +399,21 @@ impl RpcServer {
             "model.options" => self.model_options(params).await?,
             "tools.list" => self.tools_list(params, true).await?,
             "toolsets.list" => self.tools_list(params, false).await?,
+            "mcp.catalog" => crate::mcp::catalog(&self.inner.profile_root, params)?,
+            "mcp.servers.list" => crate::mcp::servers_list(&self.inner.profile_root, params)?,
+            "mcp.servers.oauth.start" => {
+                crate::mcp::oauth_start(&self.inner.profile_root, &self.inner.mcp_flows, params)
+                    .await?
+            }
+            "mcp.servers.oauth.poll" => {
+                crate::mcp::oauth_poll(&self.inner.profile_root, &self.inner.mcp_flows, params)?
+            }
+            "mcp.servers.oauth.cancel" => {
+                crate::mcp::oauth_cancel(&self.inner.profile_root, &self.inner.mcp_flows, params)?
+            }
+            "mcp.servers.oauth.callback" => {
+                crate::mcp::oauth_callback(&self.inner.profile_root, &self.inner.mcp_flows, params)?
+            }
             "skills.manage" => self.skills_manage(params).await?,
             "skills.reload" => self.skills_reload(params).await?,
             "commands.catalog" => self.commands_catalog(params).await?,
@@ -1315,6 +1332,41 @@ impl RpcServer {
                 .unwrap_or(20),
             context_length: context_length.unwrap_or(256_000),
             max_tokens: config.as_ref().and_then(|config| config.max_tokens),
+            tail_mode: hermes_runtime::compaction::TailMode::parse(
+                config
+                    .as_ref()
+                    .and_then(|config| config.compression.tail_mode.as_deref())
+                    .unwrap_or("lean"),
+            ),
+            summary_target_ratio: config
+                .as_ref()
+                .and_then(|config| config.compression.target_ratio)
+                .unwrap_or(0.20),
+            min_tail_user_messages: config
+                .as_ref()
+                .and_then(|config| config.compression.min_tail_user_messages)
+                .unwrap_or(1),
+            model_thresholds: config
+                .as_ref()
+                .map(|config| config.compression.model_thresholds.clone())
+                .unwrap_or_default(),
+            model: config.as_ref().and_then(|config| config.model.clone()),
+            provider: config.as_ref().and_then(|config| config.provider.clone()),
+            micro_compact: config
+                .as_ref()
+                .and_then(|config| config.compression.micro_compact)
+                .unwrap_or(false),
+            codex_responses_native: config
+                .as_ref()
+                .and_then(|config| config.compression.codex_responses_native)
+                .unwrap_or(false),
+            codex_responses_compact_threshold: config
+                .as_ref()
+                .and_then(|config| config.compression.codex_responses_compact_threshold),
+            checkpoint_required: config
+                .as_ref()
+                .and_then(|config| config.compression.checkpoint_required)
+                .unwrap_or(false),
             ..CompactionPolicy::default()
         };
         let mut messages = state.messages.clone();
@@ -6040,6 +6092,20 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
             "refresh",
         ]),
         "tools.list" | "toolsets.list" => Some(&["session_id", "profile"]),
+        "mcp.catalog" | "mcp.servers.list" => Some(&["profile"]),
+        "mcp.servers.oauth.start" => Some(&["profile", "name", "client_redirect_uri"]),
+        "mcp.servers.oauth.poll" | "mcp.servers.oauth.cancel" => {
+            Some(&["profile", "name", "session_id"])
+        }
+        "mcp.servers.oauth.callback" => Some(&[
+            "profile",
+            "name",
+            "session_id",
+            "code",
+            "state",
+            "error",
+            "iss",
+        ]),
         "skills.manage" => Some(&["profile", "action", "query", "page", "page_size"]),
         "skills.reload" => Some(&["session_id", "profile"]),
         "commands.catalog" => Some(&["session_id", "profile"]),

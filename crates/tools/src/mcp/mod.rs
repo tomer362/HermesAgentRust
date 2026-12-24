@@ -6,17 +6,22 @@
 //! OAuth token storage/refresh, TLS client certificates, proxy bypass/options, URL/header
 //! fail-closed validation, reconnect/retry policy, `initialize` / `tools/list` pagination /
 //! `tools/call`, resources/prompts discovery and utility tools, server notification refresh,
-//! injectable sampling/elicitation handlers, interactive OAuth (PKCE loopback, DCR, device flow),
-//! schema caching, a bounded multi-server supervisor and the shared per-profile connections that
-//! CLI, gateway, RPC and cron sessions draw their tools from.
+//! injectable sampling/elicitation handlers, interactive OAuth (PKCE loopback, DCR, device flow,
+//! session-backed flow registry, refresh fence/quarantine), schema caching, preset/catalog
+//! manifests, an injectable frame-transport seam with an in-memory fake server, a bounded
+//! multi-server supervisor and the shared per-profile connections that CLI, gateway, RPC and
+//! cron sessions draw their tools from.
 
 pub mod cache;
+pub mod catalog;
 pub mod client;
 pub mod config;
 pub mod content;
 pub mod events;
 pub mod interactive;
 pub mod oauth;
+pub mod oauth_session;
+pub mod protocol;
 pub mod registry;
 pub mod schema;
 pub mod security;
@@ -30,6 +35,13 @@ mod tests;
 pub use cache::{
     CACHE_FILENAME, cache_path, config_fingerprint, get_cached_entry, tools_from_cache_entry,
     utility_tools_from_cache_entry, write_cache_entry,
+};
+pub use catalog::{
+    AuthSpec, CatalogDiagnostic, CatalogEntry, CatalogError, DiagnosticKind, EnvVarSpec,
+    InstallSpec, Preset, ToolsSpec, TransportKind, TransportSpec, build_server_config,
+    builtin_presets, catalog_diagnostics, catalog_root, default_tools_filter, env_key_for_server,
+    find_preset, get_entry, get_entry_in, inline_env_value, list_catalog, list_catalog_in,
+    parse_manifest,
 };
 pub use client::{
     ClientOptions, InitializeResult, ListedPrompt, ListedResource, ListedTool, MAX_FRAME_BYTES,
@@ -49,10 +61,10 @@ pub use events::{
 };
 pub use interactive::{
     AsyncFnSamplingHandler, ElicitationAction, ElicitationHandler, ElicitationRequest,
-    ElicitationResponse, FnElicitationHandler, FnSamplingHandler, InteractiveMetrics,
-    SafeElicitationPolicy, SamplingHandler, SamplingRequest, SamplingResponse,
-    ScriptedSamplingHandler, format_elicitation_summary, safe_consent_content,
-    validate_sampling_response,
+    ElicitationResponse, FnElicitationHandler, FnSamplingHandler, FnServerRequestHandler,
+    InteractiveMetrics, SafeElicitationPolicy, SamplingHandler, SamplingRequest, SamplingResponse,
+    ScriptedSamplingHandler, ServerRequestHandler, format_elicitation_summary,
+    safe_consent_content, validate_sampling_response,
 };
 pub use oauth::{
     AuthorizationPrompt, AuthorizationPromptFn, CIMD_CLIENT_METADATA_URL, CIMD_PORTS,
@@ -62,6 +74,11 @@ pub use oauth::{
     login_authorization_code, login_authorization_code_with_paste, login_device,
     metadata_issuer_allowed, parse_pasted_redirect, pkce_s256, redact_url, safe_filename,
 };
+pub use oauth_session::{
+    FLOW_TTL_SECS, FlowStart, FlowStatus, MAX_PENDING_FLOWS, OAuthFlowRegistry,
+    validate_client_redirect_uri,
+};
+pub use protocol::{FrameTransport, InMemoryServer, InMemoryTransport};
 pub use registry::{McpServerConnection, McpTool, McpToolSet, builtin_tool_names};
 pub use schema::{
     AdaptedTool, adapt_server_tools, adapt_tool, adapt_utility_tool, normalize_input_schema,

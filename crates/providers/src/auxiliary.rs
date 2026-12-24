@@ -116,6 +116,12 @@ fn apply_at(
     });
     model
         .with_summary_model(config.summary_model.clone())
+        .with_native_compaction(
+            config.codex_responses_native.unwrap_or(false),
+            config.codex_responses_compact_threshold,
+            None,
+            config.checkpoint_required.unwrap_or(false),
+        )
         .with_auxiliary(route)
 }
 

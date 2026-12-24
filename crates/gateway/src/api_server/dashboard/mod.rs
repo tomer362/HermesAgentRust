@@ -32,7 +32,7 @@ use hermes_providers::catalog;
 use hermes_runtime::{TurnError, TurnInput, TurnLimits, run_turn};
 use hermes_sqlite::{
     SessionFilters, SessionTargetLookup, get_session_api, list_sessions, lookup_session_target,
-    session_export_messages, session_export_metadata, session_messages_api, session_stats,
+    session_messages_api, session_stats,
 };
 use hermes_tools::registry::{self, TOOLSETS};
 use serde::Deserialize;
@@ -58,6 +58,12 @@ mod oidc;
 mod profiles_admin;
 mod pty;
 mod scope;
+mod session_depth;
+pub(super) use session_depth::{
+    compat_bulk_delete, compat_empty_count, compat_empty_delete, compat_import,
+    compat_latest_descendant, compat_mutation_snapshot, compat_owner_backfill, compat_prune,
+    compat_session_messages_around, compat_session_timeline, compat_sessions_search,
+};
 mod skills_admin;
 mod tools_admin;
 mod workspaces;
@@ -1278,7 +1284,7 @@ pub(super) async fn compat_sessions_list(
     if let Err(response) = gate_check(&state, &Method::GET, uri.path(), uri.query(), &headers) {
         return finish_dashboard_response(response, uri.path());
     }
-    let response = sessions_index(State(state), uri.clone()).await;
+    let response = session_depth::sessions_index_depth(state, uri.clone()).await;
     finish_dashboard_response(response, uri.path())
 }
 
@@ -1291,11 +1297,7 @@ pub(super) async fn compat_session_get(
     if use_gateway_session_handler(&state, &headers) {
         return super::sessions::get(State(state), Path(session_id), headers).await;
     }
-    if let Err(response) = gate_check(&state, &Method::GET, uri.path(), uri.query(), &headers) {
-        return finish_dashboard_response(response, uri.path());
-    }
-    let response = session_detail(State(state), Path(session_id)).await;
-    finish_dashboard_response(response, uri.path())
+    session_depth::compat_session_detail(State(state), Path(session_id), headers, uri).await
 }
 
 pub(super) async fn compat_session_messages(
@@ -1309,11 +1311,7 @@ pub(super) async fn compat_session_messages(
         return super::sessions::messages(State(state), Path(session_id), Query(query), headers)
             .await;
     }
-    if let Err(response) = gate_check(&state, &Method::GET, uri.path(), uri.query(), &headers) {
-        return finish_dashboard_response(response, uri.path());
-    }
-    let response = session_messages(State(state), Path(session_id), uri.clone()).await;
-    finish_dashboard_response(response, uri.path())
+    session_depth::compat_session_messages(State(state), Path(session_id), headers, uri).await
 }
 
 pub(super) async fn compat_session_chat(
@@ -1408,16 +1406,7 @@ pub(super) async fn compat_session_patch(
     if use_gateway_session_handler(&state, &headers) {
         return super::sessions::patch(State(state), Path(session_id), headers, body).await;
     }
-    if let Err(response) = gate_check(&state, &Method::PATCH, uri.path(), uri.query(), &headers) {
-        return finish_dashboard_response(response, uri.path());
-    }
-    let resolved = match dashboard_target(&state, &session_id).await {
-        Ok(id) => id,
-        Err(response) => return finish_dashboard_response(response, uri.path()),
-    };
-    let auth = internal_auth_headers(&state);
-    let response = super::sessions::patch(State(state), Path(resolved), auth, body).await;
-    finish_dashboard_response(response, uri.path())
+    session_depth::compat_session_patch(State(state), Path(session_id), headers, uri, body).await
 }
 
 pub(super) async fn compat_session_delete(
@@ -1429,16 +1418,7 @@ pub(super) async fn compat_session_delete(
     if use_gateway_session_handler(&state, &headers) {
         return super::sessions::delete(State(state), Path(session_id), headers).await;
     }
-    if let Err(response) = gate_check(&state, &Method::DELETE, uri.path(), uri.query(), &headers) {
-        return finish_dashboard_response(response, uri.path());
-    }
-    let resolved = match dashboard_target(&state, &session_id).await {
-        Ok(id) => id,
-        Err(response) => return finish_dashboard_response(response, uri.path()),
-    };
-    let auth = internal_auth_headers(&state);
-    let response = super::sessions::delete(State(state), Path(resolved), auth).await;
-    finish_dashboard_response(response, uri.path())
+    session_depth::compat_session_delete(State(state), Path(session_id), headers, uri).await
 }
 
 pub(super) async fn compat_session_fork(
@@ -3074,222 +3054,6 @@ fn resolve_profile(root: &std::path::Path, target: &str) -> Result<String, Respo
     }
 }
 
-fn session_meta_row(
-    id: &str,
-    entry: Option<&hermes_sqlite::SessionListingEntry>,
-    meta: Option<&hermes_sqlite::SessionExportMetadata>,
-    profile: &str,
-    now: f64,
-) -> Value {
-    let last_active = meta
-        .and_then(|meta| meta.last_active)
-        .or_else(|| entry.map(|entry| entry.last_active))
-        .unwrap_or(0.0);
-    let started_at = meta.and_then(|meta| meta.started_at);
-    let ended_at = meta.and_then(|meta| meta.ended_at);
-    let message_count = meta
-        .map(|meta| meta.message_count)
-        .filter(|count| *count > 0)
-        .or_else(|| entry.map(|entry| entry.message_count))
-        .unwrap_or(0);
-    let title = entry
-        .and_then(|entry| entry.title.clone())
-        .or_else(|| meta.and_then(|meta| meta.title.clone()));
-    let source = entry
-        .and_then(|entry| entry.source.clone())
-        .or_else(|| meta.and_then(|meta| meta.source.clone()));
-    json!({
-        "id": id,
-        "session_id": id,
-        "source": source,
-        "model": meta.and_then(|meta| meta.model.clone()),
-        "title": title,
-        "started_at": started_at,
-        "ended_at": ended_at,
-        "end_reason": meta.and_then(|meta| meta.end_reason.clone()),
-        "message_count": message_count,
-        "tool_call_count": meta.map(|meta| meta.tool_call_count).unwrap_or(0),
-        "input_tokens": meta.map(|meta| meta.input_tokens).unwrap_or(0),
-        "output_tokens": meta.map(|meta| meta.output_tokens).unwrap_or(0),
-        "cache_read_tokens": meta.map(|meta| meta.cache_read_tokens).unwrap_or(0),
-        "cache_write_tokens": meta.map(|meta| meta.cache_write_tokens).unwrap_or(0),
-        "reasoning_tokens": meta.map(|meta| meta.reasoning_tokens).unwrap_or(0),
-        "estimated_cost_usd": meta.and_then(|meta| meta.estimated_cost_usd),
-        "actual_cost_usd": meta.and_then(|meta| meta.actual_cost_usd),
-        "api_call_count": meta.map(|meta| meta.api_call_count).unwrap_or(0),
-        "parent_session_id": meta.and_then(|meta| meta.parent_session_id.clone()),
-        "last_active": last_active,
-        "preview": entry.and_then(|entry| entry.preview.clone()).unwrap_or_default(),
-        "pinned": entry.map(|entry| entry.pinned).unwrap_or_else(|| meta.is_some_and(|meta| meta.pinned)),
-        "archived": entry.map(|entry| entry.archived).unwrap_or_else(|| meta.is_some_and(|meta| meta.archived)),
-        "hidden": false,
-        "workspace": entry.and_then(|entry| entry.workspace.clone()),
-        "cwd": meta.and_then(|meta| meta.cwd.clone()),
-        "git_branch": meta.and_then(|meta| meta.git_branch.clone()),
-        "git_repo_root": meta.and_then(|meta| meta.git_repo_root.clone()),
-        "profile": profile,
-        "is_default_profile": profile == "default",
-        "is_active": ended_at.is_none() && now - last_active < 300.0,
-        "has_system_prompt": meta.is_some_and(|meta| meta.system_prompt.is_some()),
-        "has_model_config": meta.is_some_and(|meta| meta.model_config.is_some()),
-    })
-}
-
-async fn sessions_index(State(state): State<GatewayState>, uri: Uri) -> Response {
-    let query = uri.query();
-    let archived = query_value(query, "archived").unwrap_or_else(|| "exclude".to_owned());
-    if !matches!(archived.as_str(), "exclude" | "only" | "include") {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "archived must be one of: exclude, only, include",
-        );
-    }
-    let order = query_value(query, "order").unwrap_or_else(|| "created".to_owned());
-    if !matches!(order.as_str(), "created" | "recent") {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "order must be one of: created, recent",
-        );
-    }
-    let limit = match parse_nonnegative_i64(query_value(query, "limit").as_deref(), 20, 100) {
-        Ok(value) => value as usize,
-        Err(()) => {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "limit must be a non-negative integer",
-            );
-        }
-    };
-    let offset = match parse_nonnegative_i64(query_value(query, "offset").as_deref(), 0, 1_000_000)
-    {
-        Ok(value) => value as usize,
-        Err(()) => {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "offset must be a non-negative integer",
-            );
-        }
-    };
-    let min_messages =
-        match parse_nonnegative_i64(query_value(query, "min_messages").as_deref(), 0, 1_000_000) {
-            Ok(value) => value,
-            Err(()) => {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    "min_messages must be a non-negative integer",
-                );
-            }
-        };
-    let full = parse_bool_text(query_value(query, "full").as_deref());
-    let source = query_value(query, "source").filter(|value| !value.trim().is_empty());
-    let filters = SessionFilters {
-        limit: 100_000,
-        show_all: true,
-        source: source.clone(),
-        min_messages: Some(min_messages),
-        include_archived: true,
-        ..SessionFilters::default()
-    };
-    let entries = match list_sessions(&state.profile_root, &filters) {
-        Ok(entries) => entries,
-        Err(_) => {
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to list sessions");
-        }
-    };
-    let profile = state
-        .profile_name
-        .clone()
-        .unwrap_or_else(|| "default".to_owned());
-    let now = unix_now();
-    let mut rows = Vec::new();
-    for entry in entries {
-        let hidden_source = matches!(
-            entry.source.as_deref(),
-            Some("kanban" | "subagent" | "tool")
-        );
-        if source.is_none() && hidden_source {
-            continue;
-        }
-        if archived == "exclude" && entry.archived {
-            continue;
-        }
-        if archived == "only" && !entry.archived {
-            continue;
-        }
-        let Ok(id) = entry.session_id.parse::<hermes_contracts::SessionId>() else {
-            continue;
-        };
-        let meta = session_export_metadata(state.profile_root.clone(), id)
-            .await
-            .ok()
-            .flatten();
-        let mut row = session_meta_row(
-            &entry.session_id,
-            Some(&entry),
-            meta.as_ref(),
-            &profile,
-            now,
-        );
-        if full && let Some(meta) = &meta {
-            if let Some(system_prompt) = &meta.system_prompt {
-                row["system_prompt"] = json!(system_prompt);
-            }
-            if let Some(model_config) = &meta.model_config {
-                row["model_config"] =
-                    serde_json::from_str(model_config).unwrap_or_else(|_| json!(model_config));
-            }
-        }
-        rows.push(row);
-    }
-    if order == "recent" {
-        rows.sort_by(|left, right| {
-            right["last_active"]
-                .as_f64()
-                .unwrap_or(0.0)
-                .partial_cmp(&left["last_active"].as_f64().unwrap_or(0.0))
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| {
-                    left["id"]
-                        .as_str()
-                        .unwrap_or("")
-                        .cmp(right["id"].as_str().unwrap_or(""))
-                })
-        });
-    } else {
-        rows.sort_by(|left, right| {
-            right["started_at"]
-                .as_f64()
-                .unwrap_or_else(|| right["last_active"].as_f64().unwrap_or(0.0))
-                .partial_cmp(
-                    &left["started_at"]
-                        .as_f64()
-                        .unwrap_or_else(|| left["last_active"].as_f64().unwrap_or(0.0)),
-                )
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| {
-                    left["id"]
-                        .as_str()
-                        .unwrap_or("")
-                        .cmp(right["id"].as_str().unwrap_or(""))
-                })
-        });
-    }
-    let total = rows.len();
-    let page: Vec<Value> = rows.into_iter().skip(offset).take(limit).collect();
-    let page_for_data = page.clone();
-    Json(json!({
-        "object": "list",
-        "sessions": page,
-        "data": page_for_data,
-        "total": total,
-        "limit": limit,
-        "offset": offset,
-        "has_more": offset + limit < total,
-        "storage": {},
-    }))
-    .into_response()
-}
-
 async fn sessions_stats(State(state): State<GatewayState>) -> Response {
     match session_stats(&state.profile_root) {
         Ok(stats) => {
@@ -3313,245 +3077,6 @@ async fn sessions_stats(State(state): State<GatewayState>) -> Response {
             "Failed to read session stats",
         ),
     }
-}
-
-async fn session_detail(
-    State(state): State<GatewayState>,
-    Path(session_id): Path<String>,
-) -> Response {
-    let start = match validate_session_id(&session_id) {
-        Ok(id) => id,
-        Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
-    };
-    let resolved = match resolve_profile(&state.profile_root, start.as_str()) {
-        Ok(id) => id,
-        Err(response) => return response,
-    };
-    let Ok(id) = resolved.parse::<hermes_contracts::SessionId>() else {
-        return json_error(StatusCode::NOT_FOUND, "Session not found");
-    };
-    let meta = match session_export_metadata(state.profile_root.clone(), id).await {
-        Ok(Some(meta)) => meta,
-        Ok(None) => return json_error(StatusCode::NOT_FOUND, "Session not found"),
-        Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to read session"),
-    };
-    let profile = state
-        .profile_name
-        .clone()
-        .unwrap_or_else(|| "default".to_owned());
-    let mut row = session_meta_row(&resolved, None, Some(&meta), &profile, unix_now());
-    row["system_prompt"] = meta
-        .system_prompt
-        .as_ref()
-        .map(|value| json!(value))
-        .unwrap_or(Value::Null);
-    row["model_config"] = meta
-        .model_config
-        .as_ref()
-        .map(|value| serde_json::from_str(value).unwrap_or_else(|_| json!(value)))
-        .unwrap_or(Value::Null);
-    let mut object = match row {
-        Value::Object(object) => object,
-        _ => Map::new(),
-    };
-    object.insert("object".to_owned(), json!("hermes.session"));
-    let session = Value::Object(object.clone());
-    object.insert("session".to_owned(), session);
-    Json(Value::Object(object)).into_response()
-}
-
-fn normalize_stored_message(
-    session_id: &str,
-    sequence: i64,
-    timestamp: Option<f64>,
-    payload: &str,
-) -> Value {
-    let parsed =
-        serde_json::from_str::<Value>(payload).unwrap_or_else(|_| json!({"content": payload}));
-    let role = parsed
-        .get("role")
-        .and_then(Value::as_str)
-        .unwrap_or("assistant");
-    let mut out = Map::new();
-    out.insert("id".to_owned(), json!(sequence));
-    out.insert("session_id".to_owned(), json!(session_id));
-    out.insert("timestamp".to_owned(), json!(timestamp));
-    out.insert("active".to_owned(), json!(1));
-    out.insert("compacted".to_owned(), json!(0));
-    out.insert("observed".to_owned(), json!(1));
-    out.insert("token_count".to_owned(), Value::Null);
-    out.insert("finish_reason".to_owned(), Value::Null);
-    if role == "assistant_tool_calls" {
-        out.insert("role".to_owned(), json!("assistant"));
-        out.insert(
-            "content".to_owned(),
-            parsed.get("content").cloned().unwrap_or_else(|| json!("")),
-        );
-        let calls: Vec<Value> = parsed
-            .get("calls")
-            .and_then(Value::as_array)
-            .map(|calls| {
-                calls
-                    .iter()
-                    .map(|call| {
-                        let id = call.get("id").and_then(Value::as_str).unwrap_or("");
-                        let name = call
-                            .get("name")
-                            .or_else(|| {
-                                call.get("function")
-                                    .and_then(|function| function.get("name"))
-                            })
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        let arguments = call
-                            .get("arguments")
-                            .or_else(|| {
-                                call.get("function")
-                                    .and_then(|function| function.get("arguments"))
-                            })
-                            .cloned()
-                            .unwrap_or_else(|| json!({}));
-                        let arguments_text = match arguments {
-                            Value::String(text) => text,
-                            other => other.to_string(),
-                        };
-                        json!({
-                            "id": id,
-                            "type": "function",
-                            "function": {"name": name, "arguments": arguments_text},
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        out.insert("tool_calls".to_owned(), Value::Array(calls));
-    } else if role == "assistant" {
-        out.insert("role".to_owned(), json!("assistant"));
-        out.insert(
-            "content".to_owned(),
-            parsed.get("content").cloned().unwrap_or_else(|| json!("")),
-        );
-        if let Some(reasoning) = parsed
-            .get("reasoning")
-            .filter(|value| value.as_array().is_some_and(|items| !items.is_empty()))
-        {
-            out.insert("reasoning".to_owned(), reasoning.clone());
-        }
-    } else if role == "tool" {
-        out.insert("role".to_owned(), json!("tool"));
-        out.insert(
-            "content".to_owned(),
-            parsed.get("content").cloned().unwrap_or_else(|| json!("")),
-        );
-        if let Some(tool_call_id) = parsed.get("tool_call_id") {
-            out.insert("tool_call_id".to_owned(), tool_call_id.clone());
-        }
-    } else {
-        out.insert("role".to_owned(), json!(role));
-        out.insert(
-            "content".to_owned(),
-            parsed.get("content").cloned().unwrap_or_else(|| json!("")),
-        );
-        for key in ["tool_call_id", "tool_calls", "tool_name", "display_kind"] {
-            if let Some(value) = parsed.get(key) {
-                out.insert(key.to_owned(), value.clone());
-            }
-        }
-    }
-    Value::Object(out)
-}
-
-async fn session_messages(
-    State(state): State<GatewayState>,
-    Path(session_id): Path<String>,
-    uri: Uri,
-) -> Response {
-    let query = uri.query();
-    let order = query_value(query, "order");
-    if let Some(order) = order.as_deref()
-        && !matches!(order, "oldest" | "latest")
-    {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "order must be one of: oldest, latest",
-        );
-    }
-    let raw_limit = query_value(query, "limit");
-    let raw_offset = query_value(query, "offset");
-    let requested_limit = match raw_limit.as_deref() {
-        None => None,
-        Some(raw) => match raw.trim().parse::<i64>() {
-            Ok(value) if value >= 0 => Some(value.min(500) as usize),
-            _ => {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    "limit and offset must be non-negative integers",
-                );
-            }
-        },
-    };
-    let offset = match raw_offset.as_deref() {
-        None => 0usize,
-        Some(raw) => match raw.trim().parse::<i64>() {
-            Ok(value) if value >= 0 => value as usize,
-            _ => {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    "limit and offset must be non-negative integers",
-                );
-            }
-        },
-    };
-    let start = match validate_session_id(&session_id) {
-        Ok(id) => id,
-        Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
-    };
-    let resolved = match resolve_profile(&state.profile_root, start.as_str()) {
-        Ok(id) => id,
-        Err(response) => return response,
-    };
-    let Ok(id) = resolved.parse::<hermes_contracts::SessionId>() else {
-        return json_error(StatusCode::NOT_FOUND, "Session not found");
-    };
-    let rows = match session_export_messages(state.profile_root.clone(), id).await {
-        Ok(rows) => rows,
-        Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to read messages"),
-    };
-    let default_page = requested_limit.is_none();
-    let latest_page = order.as_deref() == Some("latest") || (order.is_none() && default_page);
-    let limit = requested_limit.unwrap_or(500);
-    let total = rows.len();
-    let selected: Vec<_> = if latest_page {
-        let end = total.saturating_sub(offset);
-        let begin = end.saturating_sub(limit);
-        rows.into_iter().skip(begin).take(end - begin).collect()
-    } else {
-        rows.into_iter().skip(offset).take(limit).collect()
-    };
-    let messages: Vec<Value> = selected
-        .iter()
-        .map(|row| normalize_stored_message(&resolved, row.sequence, row.timestamp, &row.payload))
-        .collect();
-    let returned = messages.len();
-    let messages_for_data = messages.clone();
-    let profile = state
-        .profile_name
-        .clone()
-        .unwrap_or_else(|| "default".to_owned());
-    Json(json!({
-        "object": "list",
-        "session_id": resolved,
-        "profile": profile,
-        "messages": messages,
-        "data": messages_for_data,
-        "pagination": {
-            "limit": limit,
-            "offset": offset,
-            "order": order.unwrap_or_else(|| if latest_page { "latest".to_owned() } else { "oldest".to_owned() }),
-            "returned": returned,
-        },
-    }))
-    .into_response()
 }
 
 fn parse_session_chat_body(body: &[u8]) -> Result<(String, Option<String>), Response> {
@@ -3601,6 +3126,41 @@ fn parse_session_chat_body(body: &[u8]) -> Result<(String, Option<String>), Resp
     ))
 }
 
+async fn require_existing_session(state: &GatewayState, session_id: &str) -> Result<(), Response> {
+    let root = state.profile_root.clone();
+    let id = session_id.to_owned();
+    match tokio::task::spawn_blocking(move || get_session_api(&root, &id)).await {
+        Ok(Ok(Some(_))) => Ok(()),
+        Ok(Ok(None)) => Err(openai_gateway_error(
+            StatusCode::NOT_FOUND,
+            &format!("Session not found: {session_id}"),
+            "session_not_found",
+        )),
+        Ok(Err(_)) => Err(openai_gateway_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Session database unavailable",
+            "session_db_unavailable",
+        )),
+        Err(_) => Err(openai_gateway_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal server error",
+            "internal_error",
+        )),
+    }
+}
+
+async fn acquire_turn_lease(
+    state: &GatewayState,
+    session_id: &str,
+) -> Option<hermes_sqlite::SessionLease> {
+    let root = state.profile_root.clone();
+    let id = session_id.to_owned();
+    tokio::task::spawn_blocking(move || hermes_sqlite::acquire_session_lease(&root, &id))
+        .await
+        .ok()
+        .and_then(Result::ok)
+}
+
 async fn session_chat(
     State(state): State<GatewayState>,
     Path(session_id): Path<String>,
@@ -3612,6 +3172,10 @@ async fn session_chat(
             return openai_gateway_error(StatusCode::BAD_REQUEST, message, "invalid_session_id");
         }
     };
+    if let Err(response) = require_existing_session(&state, &session_id).await {
+        return response;
+    }
+    let _lease = acquire_turn_lease(&state, &session_id).await;
     let (user_message, system_prompt) = match parse_session_chat_body(&body) {
         Ok(parsed) => parsed,
         Err(response) => return response,
@@ -3884,6 +3448,10 @@ async fn session_chat_stream(
             return openai_gateway_error(StatusCode::BAD_REQUEST, message, "invalid_session_id");
         }
     };
+    if let Err(response) = require_existing_session(&state, &session_id).await {
+        return response;
+    }
+    let lease = acquire_turn_lease(&state, &session_id).await;
     let (user_message, system_prompt) = match parse_session_chat_body(&body) {
         Ok(parsed) => parsed,
         Err(response) => return response,
@@ -3931,14 +3499,25 @@ async fn session_chat_stream(
         run_id: completion_id,
     };
     let calls = Arc::clone(&prepared.tools.calls);
-    let cancel = CancellationToken::new();
+    let cancel = state.runs.register_session_stream(
+        &state.idempotency_scope,
+        &run_id,
+        &resolved_session_id,
+        &state.model_name,
+    );
     let task_cancel = cancel.clone();
+    let runs_for_task = Arc::clone(&state.runs);
+    let run_id_for_task = run_id.clone();
+    let message_id_for_task = message_id.clone();
+    let session_id_for_task = resolved_session_id.clone();
     let (sender, receiver) = mpsc::channel(16);
     let content = turn.user_message.clone();
     let profile_root = state.profile_root.clone();
     let identity_session = resolved_session_id.clone();
     let task = tokio::spawn(async move {
         let _slot = slot;
+        let _lease = lease;
+        runs_for_task.mark_running(&run_id_for_task);
         let result = run_turn(
             &mut prepared.session,
             &mut prepared.model,
@@ -3953,6 +3532,25 @@ async fn session_chat_stream(
             },
         )
         .await;
+        let mut status_fields = Map::new();
+        status_fields.insert("session_id".to_owned(), json!(session_id_for_task));
+        status_fields.insert("message_id".to_owned(), json!(message_id_for_task));
+        let (status, output, error) = match &result {
+            Ok(committed) => ("completed", Some(committed.response.clone()), None),
+            Err(TurnError::Cancelled) => ("cancelled", None, None),
+            Err(_) => (
+                "failed",
+                None,
+                Some("The configured model request failed".to_owned()),
+            ),
+        };
+        if let Some(output) = output {
+            status_fields.insert("output".to_owned(), json!(output));
+        }
+        if let Some(error) = error {
+            status_fields.insert("error".to_owned(), json!(error));
+        }
+        runs_for_task.finish(&run_id_for_task, status, status_fields);
         if result.is_ok() {
             if let Ok(id) = identity_session.parse::<hermes_contracts::SessionId>() {
                 let _ =
@@ -4004,5 +3602,7 @@ async fn session_chat_stream(
 #[cfg(test)]
 mod admin_tests;
 
+#[cfg(test)]
+mod session_tests;
 #[cfg(test)]
 mod tests;

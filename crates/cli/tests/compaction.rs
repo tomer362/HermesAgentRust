@@ -521,6 +521,85 @@ fn completion(content: &str, finish: &str) -> Value {
 }
 
 #[test]
+fn interactive_manual_compress_preview_then_apply_uses_fixture_model_and_persists_compaction() {
+    use std::process::Stdio;
+
+    let directory = TempDir::new().expect("temporary profile");
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    std::fs::write(
+        root.join("state/config.yaml"),
+        "model: {context_length: 100000}\ncompression: {protect_first_n: 0, protect_last_n: 1}\n",
+    )
+    .unwrap();
+    let big = format!("assistant reply {}", "a".repeat(8_000));
+    let steps = json!([
+        reply(&big),
+        reply(&big),
+        reply(&big),
+        {"summary": "## Historical Task Snapshot\nNone. This session contains no user-authored turns.\n\n## Goal\nSCRIPTED MANUAL SUMMARY"}
+    ]);
+    let fixture = root.join("interactive.json");
+    std::fs::write(&fixture, steps.to_string()).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(root.join("state"))
+        .args(["chat", "--fixture"])
+        .arg(&fixture)
+        .args(["--toolset", "todo"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.as_mut().unwrap();
+    stdin
+        .write_all(
+            b"first question\nsecond question\nthird question\n/compress --preview\n/compress\n",
+        )
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stdout.contains("Preview — no changes made."), "{stdout}");
+    assert!(stdout.contains("Would compress"), "{stdout}");
+    assert!(stdout.contains("Compressed:"), "out={stdout}\nerr={stderr}");
+    let session = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("Session "))
+        .expect("session id on stderr")
+        .to_owned();
+    let connection = rusqlite::Connection::open(root.join("state/sessions.sqlite3")).unwrap();
+    let (covered, payload): (i64, String) = connection
+        .query_row(
+            "SELECT covered, payload FROM compactions WHERE session_id = ?1",
+            [&session],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(covered, 6);
+    assert!(payload.contains("SCRIPTED MANUAL SUMMARY"), "{payload}");
+    // Stored rows are kept; the compaction only changes the model's view.
+    let transcript_output = run(root, &["transcript", &session]);
+    let messages: Vec<Value> = serde_json::from_str(text(&transcript_output)).unwrap();
+    assert_eq!(messages.len(), 6);
+    let guard: String = connection
+        .query_row(
+            "SELECT payload FROM compaction_guards WHERE session_id = ?1",
+            [&session],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(guard.contains("\"verify_pending\":true"), "{guard}");
+    assert!(guard.contains("\"cooldown_until\":0.0"), "{guard}");
+}
+
+#[test]
 fn a_failed_summary_model_is_retried_once_on_the_main_model() {
     let summary = "## Historical Task Snapshot\nStale task\n\n## Goal\nMAIN MODEL SUMMARY";
     let (requests, _, _directory) = scripted_endpoint(

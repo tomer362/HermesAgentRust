@@ -255,3 +255,127 @@ fn cli_browser_login_accepts_pasted_redirect_url_when_headless() {
     assert_eq!(tokens["hermes_issuer"], json!(base));
     assert!(profile.join("mcp-tokens").join("dev.client.json").exists());
 }
+
+#[test]
+fn cli_add_auth_oauth_runs_pkce_flow_with_paste_fallback() {
+    let (base, state) = spawn_server();
+    let temporary = TempDir::new().unwrap();
+    let home = temporary.path().join("home");
+    let profile = home.join("profiles").join("coder");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join("config.yaml"),
+        "model:\n  default: safe-model\n",
+    )
+    .unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(&home)
+        .arg("--profile")
+        .arg("coder")
+        .args([
+            "mcp",
+            "add",
+            "dev",
+            "--url",
+            &format!("{base}/mcp"),
+            "--auth",
+            "oauth",
+            "--connect-timeout",
+            "5",
+        ])
+        .env("HERMES_MCP_NO_BROWSER", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut collected = String::new();
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            collected.push_str(&line);
+            collected.push('\n');
+            let _ = sender.send(line);
+        }
+        collected
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut collected = String::new();
+        for line in BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            collected.push_str(&line);
+            collected.push('\n');
+        }
+        collected
+    });
+
+    let mut authorization_url = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match receiver.recv_timeout(remaining.min(Duration::from_millis(500))) {
+            Ok(line) => {
+                let trimmed = line.trim();
+                if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+                    && trimmed.contains("/authorize?")
+                {
+                    authorization_url = Some(trimmed.to_owned());
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let authorization_url = authorization_url.expect("CLI did not print an authorization URL");
+    let parsed = reqwest::Url::parse(&authorization_url).unwrap();
+    let query: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+    *state.challenge.lock().unwrap() = query.get("code_challenge").cloned();
+    let paste_state = query.get("state").cloned().unwrap();
+    let redirect_uri = query.get("redirect_uri").cloned().unwrap();
+    let pasted = format!("{redirect_uri}?code=cli-paste-code&state={paste_state}");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(format!("{pasted}\n").as_bytes())
+        .unwrap();
+    child.stdin.as_mut().unwrap().flush().unwrap();
+    // Close stdin so the post-login tool-selection prompt accepts its default (enable all).
+    drop(child.stdin.take());
+
+    let status = child.wait().unwrap();
+    let collected = reader.join().unwrap();
+    let errors = stderr_reader.join().unwrap();
+    let combined = format!("{collected}\n{errors}");
+    assert!(status.success(), "{combined}");
+    assert!(combined.contains("Authenticated"), "{combined}");
+    assert!(combined.contains("Saved 'dev'"), "{combined}");
+
+    let config: Value = hermes_config::document::parse_document(
+        &std::fs::read_to_string(profile.join("config.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        *hermes_config::document::get_path(&config, "mcp_servers.dev.auth")
+            .unwrap()
+            .unwrap(),
+        json!("oauth")
+    );
+    assert_eq!(
+        *hermes_config::document::get_path(&config, "mcp_servers.dev.enabled")
+            .unwrap()
+            .unwrap(),
+        json!(true)
+    );
+    let tokens: Value = serde_json::from_str(
+        &std::fs::read_to_string(profile.join("mcp-tokens").join("dev.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tokens["access_token"], json!("cli-paste-access"));
+}

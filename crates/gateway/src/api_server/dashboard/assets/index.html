@@ -55,10 +55,17 @@
     <div class="split">
       <div class="panel">
         <div class="panel-head">
-          <input id="sessions-filter" type="search" placeholder="Filter by title or id">
+          <input id="sessions-filter" type="search" placeholder="Filter by title or id (Enter to search)">
           <button type="button" id="sessions-reload" class="secondary">Reload</button>
           <button type="button" id="sessions-new" class="secondary">New session</button>
         </div>
+        <div class="panel-head session-admin">
+          <button type="button" id="sessions-prune" class="secondary">Prune old</button>
+          <button type="button" id="sessions-delete-empty" class="secondary">Delete empty</button>
+          <button type="button" id="sessions-delete-selected" class="secondary">Delete selected</button>
+          <label class="button-link import-label">Import JSON<input id="sessions-import-file" type="file" accept="application/json,.json" hidden></label>
+        </div>
+        <p id="sessions-status" class="muted small"></p>
         <ul id="sessions-list" class="list"></ul>
       </div>
       <div class="panel">

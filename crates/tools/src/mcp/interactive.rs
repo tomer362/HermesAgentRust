@@ -302,6 +302,28 @@ pub trait ElicitationHandler: Send + Sync {
     async fn elicit(&self, request: ElicitationRequest) -> Result<ElicitationResponse, McpError>;
 }
 
+/// Injectable fallback for server-initiated JSON-RPC requests outside sampling/elicitation.
+/// Unknown methods fail closed with `-32601` when no handler is installed.
+#[async_trait]
+pub trait ServerRequestHandler: Send + Sync {
+    async fn handle(&self, method: &str, params: &Value) -> Result<Value, McpError>;
+}
+
+/// Closure-backed custom server-request handler.
+pub struct FnServerRequestHandler<F>(pub F)
+where
+    F: Fn(&str, &Value) -> Result<Value, McpError> + Send + Sync;
+
+#[async_trait]
+impl<F> ServerRequestHandler for FnServerRequestHandler<F>
+where
+    F: Fn(&str, &Value) -> Result<Value, McpError> + Send + Sync,
+{
+    async fn handle(&self, method: &str, params: &Value) -> Result<Value, McpError> {
+        (self.0)(method, params)
+    }
+}
+
 /// Closure-backed sampling handler for tests and embedders.
 pub struct FnSamplingHandler<F>(pub F)
 where
