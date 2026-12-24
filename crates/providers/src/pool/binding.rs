@@ -36,6 +36,26 @@ impl Binding {
         }))
     }
 
+    /// Lease from `provider`'s pool; when the pool is empty, fall back to the provider's stored
+    /// OAuth singleton (`providers.<provider>`), as upstream's runtime resolvers do.
+    pub fn attach_or_stored(profile_root: &Path, provider: &str) -> std::io::Result<Option<Self>> {
+        if let Some(binding) = Self::attach(profile_root, provider)? {
+            return Ok(Some(binding));
+        }
+        let Some(current) = crate::oauth::stored_credential(profile_root, provider) else {
+            return Ok(None);
+        };
+        if current.runtime_key().trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            root: profile_root.to_owned(),
+            provider: provider.to_owned(),
+            strategy: Strategy::for_profile(profile_root, provider),
+            current,
+        }))
+    }
+
     pub fn provider(&self) -> &str {
         &self.provider
     }
@@ -63,7 +83,7 @@ impl Binding {
     }
 
     async fn refresh(&mut self) -> Option<String> {
-        match oauth::refresh_credential(&self.current).await {
+        match oauth::refresh_credential_for_root(Some(&self.root), &self.current).await {
             Ok(updated) => {
                 if let Err(error) = self.pool().and_then(|mut pool| pool.update(&updated)) {
                     eprintln!("credential pool: could not save the refreshed credential: {error}");

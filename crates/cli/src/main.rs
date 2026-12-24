@@ -2150,7 +2150,12 @@ async fn run() -> Result<()> {
                     &profile_config
                 };
                 let api_mode_arg = api_mode.map(ApiMode::from);
-                let custom = providers::main_route(config, base_url.as_deref(), api_mode_arg);
+                let custom = providers::main_route_for_profile(
+                    Some(&root),
+                    config,
+                    base_url.as_deref(),
+                    api_mode_arg,
+                );
                 let base_url = base_url
                     .clone()
                     .or_else(|| custom.as_ref().map(|route| route.base_url.clone()))
@@ -2226,8 +2231,12 @@ async fn run() -> Result<()> {
                 } else {
                     &profile_config
                 };
-                let custom =
-                    providers::main_route(config, base_url.as_deref(), api_mode.map(ApiMode::from));
+                let custom = providers::main_route_for_profile(
+                    Some(&root),
+                    config,
+                    base_url.as_deref(),
+                    api_mode.map(ApiMode::from),
+                );
                 let identity_model = model
                     .clone()
                     .or_else(|| config.model.clone())
@@ -2288,8 +2297,13 @@ async fn run() -> Result<()> {
                         &profile_config
                     };
                     let api_mode = api_mode.map(ApiMode::from);
-                    let custom = providers::main_route(config, base_url.as_deref(), api_mode)
-                        .map(|route| route.with_session_id(Some(id.as_str())));
+                    let custom = providers::main_route_for_profile(
+                        Some(&root),
+                        config,
+                        base_url.as_deref(),
+                        api_mode,
+                    )
+                    .map(|route| route.with_session_id(Some(id.as_str())));
                     let base_url = base_url
                         .or_else(|| custom.as_ref().map(|route| route.base_url.clone()))
                         .or(config.base_url.clone())

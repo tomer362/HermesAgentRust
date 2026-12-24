@@ -4,6 +4,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant as StdInstant};
 
 use serde_json::{Map, Value, json};
@@ -11,6 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::Instant;
 
 use super::AuthError;
+use super::store::{self, ActiveMode};
 use crate::pool::{AUTH_TYPE_OAUTH, Credential};
 
 pub const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -27,6 +29,7 @@ pub const PORT_BUSY_CODE: &str = "codex_browser_port_busy";
 pub const RATE_LIMITED_CODE: &str = "codex_rate_limited";
 pub const DEVICE_CODE_SOURCE: &str = "manual:device_code";
 pub const LOOPBACK_PKCE_SOURCE: &str = "manual:loopback_pkce";
+pub const CLI_IMPORT_SOURCE: &str = "manual:codex_cli";
 pub const AUTH_BODY_MAX_BYTES: usize = 1024 * 1024;
 
 const DEVICE_POLL_MAX_SECONDS: u64 = 15 * 60;
@@ -741,6 +744,270 @@ pub async fn refresh_credential(credential: &Credential) -> Result<Credential, A
     updated.last_error_message = None;
     updated.last_error_reset_at = None;
     Ok(updated)
+}
+
+/// `auth.adopt_external_logins` (default true) for the active profile.
+pub fn adopt_external_logins() -> bool {
+    let Some(root) = hermes_config::credentials::active_root() else {
+        return true;
+    };
+    hermes_config::profile_config::read_config(&root)
+        .ok()
+        .and_then(|text| hermes_config::document::parse_document(&text).ok())
+        .and_then(|config| config["auth"]["adopt_external_logins"].as_bool())
+        .unwrap_or(true)
+}
+
+/// The Codex CLI auth file: `HERMES_CODEX_CLI_AUTH_PATH`, `$CODEX_HOME/auth.json`, else
+/// `~/.codex/auth.json`.
+pub fn cli_auth_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("HERMES_CODEX_CLI_AUTH_PATH")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+    {
+        return Some(path);
+    }
+    if let Some(home) = std::env::var("CODEX_HOME")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    {
+        return Some(PathBuf::from(home).join("auth.json"));
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    Some(PathBuf::from(home).join(".codex").join("auth.json"))
+}
+
+/// Read `tokens.{access_token,refresh_token}` from a Codex CLI `auth.json` when the access token
+/// is not already expired (`_import_codex_cli_tokens`; never writes).
+pub fn import_cli_tokens_from(path: &Path) -> Option<Map<String, Value>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let document: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    let tokens = document.get("tokens")?.as_object()?.clone();
+    let access = tokens
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)?;
+    let refresh = tokens
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)?;
+    if is_expiring(&access, 0.0) {
+        return None;
+    }
+    let mut normalized = tokens;
+    normalized.insert("access_token".into(), Value::String(access));
+    normalized.insert("refresh_token".into(), Value::String(refresh));
+    Some(normalized)
+}
+
+/// Read the configured Codex CLI login, if valid.
+pub fn import_cli_tokens() -> Option<Map<String, Value>> {
+    import_cli_tokens_from(&cli_auth_path()?)
+}
+
+/// A fresh pool login from the Codex CLI login file (`hermes auth add openai-codex --from-cli`).
+pub fn cli_import_login() -> Option<(PathBuf, CodexLogin)> {
+    let path = cli_auth_path()?;
+    let tokens = import_cli_tokens_from(&path)?;
+    let login = CodexLogin::from_tokens(&tokens, base_url(), CLI_IMPORT_SOURCE);
+    Some((path, login))
+}
+
+fn jwt_claims(token: &str) -> Option<Value> {
+    let payload = token.split('.').nth(1)?;
+    let decoded = base64url_decode(payload)?;
+    serde_json::from_slice(&decoded).ok()
+}
+
+/// `_codex_principal_identity`: `(chatgpt_account_id, chatgpt_user_id|sub)` from the access JWT.
+pub fn principal_identity(token: &str) -> Option<(String, String)> {
+    let claims = jwt_claims(token)?;
+    let auth = claims.get("https://api.openai.com/auth")?;
+    let account = auth
+        .get("chatgpt_account_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())?;
+    let subject = auth
+        .get("chatgpt_user_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .or_else(|| {
+            claims
+                .get("sub")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+        })?;
+    Some((account.to_owned(), subject.to_owned()))
+}
+
+fn cli_recovery_allowed(observed_access: &str, imported_access: &str) -> bool {
+    let Some(known) = principal_identity(observed_access) else {
+        return true;
+    };
+    principal_identity(imported_access).is_none_or(|imported| imported == known)
+}
+
+/// Adopt a valid Codex CLI token pair after a terminal refresh refusal, preserving the refresh
+/// token chain when the CLI login belongs to the same ChatGPT workspace.
+pub fn recover_from_cli(credential: &Credential) -> Option<Credential> {
+    if !adopt_external_logins() {
+        return None;
+    }
+    let tokens = import_cli_tokens()?;
+    let access = tokens
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())?;
+    if !cli_recovery_allowed(&credential.access_token, access) {
+        return None;
+    }
+    let login = CodexLogin::from_tokens(&tokens, base_url(), DEVICE_CODE_SOURCE);
+    let mut updated = pool_credential(&login, credential.label.clone());
+    updated.id.clone_from(&credential.id);
+    updated.priority = credential.priority;
+    updated.request_count = credential.request_count;
+    updated.source.clone_from(&credential.source);
+    updated.base_url = credential.base_url.clone().or(updated.base_url.clone());
+    Some(updated)
+}
+
+/// Persisted `providers.openai-codex` block (`_save_codex_tokens` shape).
+pub fn provider_state_from_login(login: &CodexLogin, label: Option<&str>) -> Value {
+    let mut state = Map::new();
+    state.insert(
+        "tokens".to_owned(),
+        json!({
+            "access_token": login.access_token,
+            "refresh_token": login.refresh_token,
+        }),
+    );
+    state.insert(
+        "last_refresh".to_owned(),
+        Value::String(login.last_refresh.clone()),
+    );
+    state.insert("auth_mode".to_owned(), Value::String("chatgpt".to_owned()));
+    if let Some(label) = label.map(str::trim).filter(|label| !label.is_empty()) {
+        state.insert("label".to_owned(), Value::String(label.to_owned()));
+    }
+    Value::Object(state)
+}
+
+/// Persist a Codex login into `providers.openai-codex`.
+pub fn save_provider_state(
+    root: &Path,
+    login: &CodexLogin,
+    label: Option<&str>,
+    active: ActiveMode,
+) -> std::io::Result<()> {
+    store::save_provider_state(
+        root,
+        "openai-codex",
+        &provider_state_from_login(login, label),
+        active,
+    )
+}
+
+/// Reconstruct a pool credential from a stored `providers.openai-codex` singleton.
+pub fn credential_from_state(state: &Value) -> Option<Credential> {
+    let tokens = state.get("tokens")?;
+    let access = tokens
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())?;
+    let refresh = tokens
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())?;
+    let login = CodexLogin {
+        access_token: access.to_owned(),
+        refresh_token: refresh.to_owned(),
+        base_url: state
+            .get("base_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(base_url),
+        last_refresh: state
+            .get("last_refresh")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| chrono::Utc::now().to_rfc3339()),
+        source: "device_code",
+    };
+    let label = state
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .unwrap_or("openai-codex")
+        .to_owned();
+    let mut credential = pool_credential(&login, label);
+    credential.expires_at = jwt_exp(access)
+        .and_then(|exp| chrono::DateTime::from_timestamp(exp as i64, 0))
+        .map(|at| at.to_rfc3339());
+    Some(credential)
+}
+
+/// Update `providers.openai-codex` after a refresh only when it still holds the previous pair
+/// (or the previous credential is the device-code singleton).
+pub fn update_provider_state(
+    root: &Path,
+    previous: &Credential,
+    updated: &Credential,
+) -> std::io::Result<bool> {
+    let Some(existing) = store::load_provider_state(root, "openai-codex") else {
+        return Ok(false);
+    };
+    let existing_access = existing
+        .get("tokens")
+        .and_then(|tokens| tokens.get("access_token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !existing_access.is_empty() && existing_access != previous.access_token.trim() {
+        return Ok(false);
+    }
+    let mut state = existing.as_object().cloned().unwrap_or_default();
+    let refresh = updated
+        .refresh_token
+        .clone()
+        .unwrap_or_else(|| previous.refresh_token.clone().unwrap_or_default());
+    state.insert(
+        "tokens".to_owned(),
+        json!({"access_token": updated.access_token, "refresh_token": refresh}),
+    );
+    if let Some(last_refresh) = updated.last_refresh.clone() {
+        state.insert("last_refresh".to_owned(), Value::String(last_refresh));
+    }
+    state.insert("auth_mode".to_owned(), Value::String("chatgpt".to_owned()));
+    if !updated.label.trim().is_empty() && !state.contains_key("label") {
+        state.insert("label".to_owned(), Value::String(updated.label.clone()));
+    }
+    store::save_provider_state(
+        root,
+        "openai-codex",
+        &Value::Object(state),
+        ActiveMode::Keep,
+    )?;
+    Ok(true)
+}
+
+/// Upstream leaves the Codex singleton for the next explicit login rather than deleting it on a
+/// pool refresh failure; this hook keeps that behaviour explicit.
+pub fn quarantine_provider_state(_root: &Path, _previous: &Credential) -> std::io::Result<()> {
+    Ok(())
 }
 
 fn random_state() -> String {

@@ -8,8 +8,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use hermes_config::document as doc;
-use serde_json::json;
 
 /// The project root to act on; `None` after printing upstream's message (the command exits 0).
 fn project_root(explicit: Option<&str>) -> Result<Option<PathBuf>> {
@@ -56,33 +54,6 @@ fn expand_home(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-fn trusted_dirs(text: &str) -> Vec<String> {
-    doc::parse_document(text)
-        .ok()
-        .and_then(|config| {
-            doc::get_path(&config, "skills.trusted_project_dirs")
-                .ok()
-                .flatten()
-                .cloned()
-        })
-        .map(|value| match value {
-            serde_json::Value::Array(entries) => entries
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .collect(),
-            // A bare string is one entry (upstream wraps a non-list in a list), never split.
-            serde_json::Value::String(text) => vec![text],
-            _ => Vec::new(),
-        })
-        .unwrap_or_default()
-}
-
-fn same(entry: &str, root: &Path) -> bool {
-    let entry = expand_home(entry);
-    fs::canonicalize(&entry).unwrap_or(entry) == root
-}
-
 fn count_project_skills(root: &Path) -> usize {
     let mut count = 0;
     for base in [".hermes/skills", ".agents/skills"] {
@@ -118,16 +89,10 @@ pub fn trust(profile: &Path, explicit: Option<&str>) -> Result<()> {
     let Some(root) = project_root(explicit)? else {
         return Ok(());
     };
-    let text = crate::profiles::read_config(profile)?;
-    let mut trusted = trusted_dirs(&text);
-    if trusted.iter().any(|entry| same(entry, &root)) {
-        println!("Already trusted: {}", root.display());
-    } else {
-        trusted.push(root.display().to_string());
-        let updated = doc::set_text(&text, "skills.trusted_project_dirs", &json!(trusted), false)
-            .context("write skills.trusted_project_dirs")?;
-        crate::config_cmd::write_config(profile, &updated)?;
+    if hermes_tools::skills_admin::trust_project_dir(profile, &root)? {
         println!("Trusted: {}", root.display());
+    } else {
+        println!("Already trusted: {}", root.display());
     }
     let count = count_project_skills(&root);
     if count > 0 {
@@ -149,21 +114,11 @@ pub fn untrust(profile: &Path, explicit: Option<&str>) -> Result<()> {
     let Some(root) = project_root(explicit)? else {
         return Ok(());
     };
-    let text = crate::profiles::read_config(profile)?;
-    let trusted = trusted_dirs(&text);
-    let kept = trusted
-        .iter()
-        .filter(|entry| !same(entry, &root))
-        .cloned()
-        .collect::<Vec<_>>();
-    if kept.len() == trusted.len() {
+    if hermes_tools::skills_admin::untrust_project_dir(profile, &root)? {
+        println!("Untrusted: {}", root.display());
+        println!("Project skills from this repo will no longer load.");
+    } else {
         println!("{} was not trusted.", root.display());
-        return Ok(());
     }
-    let updated = doc::set_text(&text, "skills.trusted_project_dirs", &json!(kept), false)
-        .context("write skills.trusted_project_dirs")?;
-    crate::config_cmd::write_config(profile, &updated)?;
-    println!("Untrusted: {}", root.display());
-    println!("Project skills from this repo will no longer load.");
     Ok(())
 }

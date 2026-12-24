@@ -47,6 +47,7 @@ pub mod session_search;
 pub mod setup_beat;
 pub mod skill_manage;
 pub mod skill_review;
+pub mod skills_admin;
 pub mod skills_list;
 pub mod skills_tool;
 pub mod speech;

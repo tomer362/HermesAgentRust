@@ -759,6 +759,121 @@ pub async fn refresh_credential_at(
     Ok(updated)
 }
 
+/// Reconstruct a pool credential from a stored flat `providers.minimax-oauth` block.
+pub fn credential_from_state(state: &Value) -> Option<Credential> {
+    let text = |key: &str| {
+        state
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let access = text("access_token")?;
+    let refresh = text("refresh_token")?;
+    let region = text("region").unwrap_or_else(|| "global".to_owned());
+    let (portal_default, inference_default) = endpoints(&region);
+    let login = MinimaxLogin {
+        provider: "minimax-oauth".to_owned(),
+        region,
+        portal_base_url: text("portal_base_url").unwrap_or(portal_default),
+        inference_base_url: text("inference_base_url").unwrap_or(inference_default),
+        client_id: text("client_id").unwrap_or_else(|| CLIENT_ID.to_owned()),
+        scope: text("scope").unwrap_or_else(|| SCOPE.to_owned()),
+        token_type: text("token_type").unwrap_or_else(|| "Bearer".to_owned()),
+        access_token: access,
+        refresh_token: refresh,
+        resource_url: text("resource_url"),
+        obtained_at: text("obtained_at").unwrap_or_else(|| chrono::Utc::now().to_rfc3339()),
+        expires_at: text("expires_at")
+            .unwrap_or_else(|| (chrono::Utc::now() + chrono::TimeDelta::hours(1)).to_rfc3339()),
+        expires_in: state.get("expires_in").and_then(Value::as_u64).unwrap_or(0),
+    };
+    let label = text("label").unwrap_or_else(|| "minimax-oauth".to_owned());
+    let mut credential = pool_credential(&login, label);
+    credential.base_url = Some(login.inference_base_url.clone());
+    credential.inference_base_url = Some(login.inference_base_url);
+    Some(credential)
+}
+
+/// Update `providers.minimax-oauth` after a refresh when it still holds the previous token.
+pub fn update_provider_state(
+    root: &std::path::Path,
+    previous: &Credential,
+    updated: &Credential,
+) -> std::io::Result<bool> {
+    let Some(mut state) = store::load_provider_state(root, "minimax-oauth") else {
+        return Ok(false);
+    };
+    let existing_access = state
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !existing_access.is_empty() && existing_access != previous.access_token.trim() {
+        return Ok(false);
+    }
+    let Some(map) = state.as_object_mut() else {
+        return Ok(false);
+    };
+    map.insert(
+        "access_token".into(),
+        Value::String(updated.access_token.clone()),
+    );
+    if let Some(refresh) = updated.refresh_token.clone() {
+        map.insert("refresh_token".into(), Value::String(refresh));
+    }
+    if let Some(expires_at) = updated.expires_at.clone() {
+        map.insert("expires_at".into(), Value::String(expires_at));
+    }
+    for key in ["obtained_at", "expires_in", "token_type", "resource_url"] {
+        if let Some(value) = updated.extra.get(key).filter(|value| !value.is_null()) {
+            map.insert(key.to_owned(), value.clone());
+        }
+    }
+    store::save_provider_state(root, "minimax-oauth", &state, ActiveMode::Keep)?;
+    Ok(true)
+}
+
+/// Remove dead token material from the MiniMax singleton after a terminal refresh refusal.
+pub fn quarantine_provider_state(
+    root: &std::path::Path,
+    previous: &Credential,
+) -> std::io::Result<()> {
+    let Some(mut state) = store::load_provider_state(root, "minimax-oauth") else {
+        return Ok(());
+    };
+    let existing_access = state
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !existing_access.is_empty() && existing_access != previous.access_token.trim() {
+        return Ok(());
+    }
+    if let Some(map) = state.as_object_mut() {
+        for key in [
+            "access_token",
+            "refresh_token",
+            "expires_at",
+            "expires_in",
+            "obtained_at",
+        ] {
+            map.remove(key);
+        }
+        map.insert(
+            "last_auth_error".into(),
+            json!({
+                "provider": "minimax-oauth",
+                "reason": "runtime_refresh_failure",
+                "relogin_required": true,
+                "at": chrono::Utc::now().to_rfc3339(),
+            }),
+        );
+    }
+    store::save_provider_state(root, "minimax-oauth", &state, ActiveMode::Keep)
+}
+
 /// Refresh a pooled MiniMax credential.
 pub async fn refresh_credential(credential: &Credential) -> Result<Credential, AuthError> {
     refresh_credential_at(credential, 15.0, true).await

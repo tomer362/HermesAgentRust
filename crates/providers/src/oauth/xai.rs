@@ -929,6 +929,178 @@ pub fn is_xai_credential(credential: &Credential) -> bool {
             .is_some_and(|url| url.contains("x.ai")))
 }
 
+/// Reconstruct a pool credential from a stored `providers.xai-oauth` block.
+pub fn credential_from_state(state: &Value) -> Option<Credential> {
+    let tokens = state.get("tokens")?;
+    let access = field_text(tokens, "access_token");
+    if access.is_empty() {
+        return None;
+    }
+    let refresh = field_text(tokens, "refresh_token");
+    if refresh.is_empty() {
+        return None;
+    }
+    let discovery_endpoint = state
+        .get("discovery")
+        .and_then(|discovery| discovery.get("token_endpoint"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|endpoint| !endpoint.is_empty())
+        .map(str::to_owned);
+    let token_endpoint = discovery_endpoint
+        .or_else(|| {
+            state
+                .get("token_endpoint")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|endpoint| !endpoint.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    let token_type = {
+        let value = field_text(tokens, "token_type");
+        if value.is_empty() {
+            "Bearer".to_owned()
+        } else {
+            value
+        }
+    };
+    let state_base_url = field_text(state, "base_url");
+    let last_refresh = {
+        let value = field_text(state, "last_refresh");
+        if value.is_empty() {
+            chrono::Utc::now().to_rfc3339()
+        } else {
+            value
+        }
+    };
+    let login = XaiLogin {
+        access_token: access,
+        refresh_token: refresh,
+        id_token: field_text(tokens, "id_token"),
+        expires_in: tokens.get("expires_in").and_then(Value::as_u64),
+        token_type,
+        token_endpoint,
+        base_url: state_base_url.trim_end_matches('/').to_owned(),
+        last_refresh,
+        source: DEVICE_CODE_SOURCE.to_owned(),
+    };
+    let base = if login.base_url.is_empty() {
+        base_url()
+    } else {
+        login.base_url.clone()
+    };
+    let label = field_text(state, "label");
+    let login = XaiLogin {
+        base_url: base,
+        ..login
+    };
+    let mut credential = pool_credential(
+        &login,
+        if label.is_empty() {
+            "xai-oauth".to_owned()
+        } else {
+            label
+        },
+    );
+    if credential.expires_at.is_none() {
+        credential.expires_at = state
+            .get("expires_at")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+    }
+    Some(credential)
+}
+
+/// Update `providers.xai-oauth` after a refresh when it still holds the previous token.
+pub fn update_provider_state(
+    root: &std::path::Path,
+    previous: &Credential,
+    updated: &Credential,
+) -> std::io::Result<bool> {
+    let Some(mut state) = store::load_provider_state(root, "xai-oauth") else {
+        return Ok(false);
+    };
+    let existing_access = state
+        .get("tokens")
+        .and_then(|tokens| tokens.get("access_token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !existing_access.is_empty() && existing_access != previous.access_token.trim() {
+        return Ok(false);
+    }
+    let tokens = state
+        .get_mut("tokens")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "missing tokens"))?;
+    tokens.insert(
+        "access_token".into(),
+        Value::String(updated.access_token.clone()),
+    );
+    if let Some(refresh) = updated.refresh_token.clone() {
+        tokens.insert("refresh_token".into(), Value::String(refresh));
+    }
+    if let Some(id_token) = updated.extra.get("id_token").and_then(Value::as_str) {
+        tokens.insert("id_token".into(), Value::String(id_token.to_owned()));
+    }
+    if let Some(token_type) = updated.extra.get("token_type").and_then(Value::as_str) {
+        tokens.insert("token_type".into(), Value::String(token_type.to_owned()));
+    }
+    if let Some(last_refresh) = updated.last_refresh.clone() {
+        state["last_refresh"] = Value::String(last_refresh);
+    }
+    if let Some(endpoint) = updated
+        .extra
+        .get("token_endpoint")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            updated
+                .extra
+                .get("discovery")
+                .and_then(|discovery| discovery.get("token_endpoint"))
+                .and_then(Value::as_str)
+        })
+    {
+        state["token_endpoint"] = Value::String(endpoint.to_owned());
+        state["discovery"] = json!({"token_endpoint": endpoint});
+    }
+    store::save_provider_state(root, "xai-oauth", &state, ActiveMode::Keep)?;
+    Ok(true)
+}
+
+/// Remove dead token material from the xAI singleton after a terminal refresh refusal.
+pub fn quarantine_provider_state(
+    root: &std::path::Path,
+    previous: &Credential,
+) -> std::io::Result<()> {
+    let Some(mut state) = store::load_provider_state(root, "xai-oauth") else {
+        return Ok(());
+    };
+    let existing_access = state
+        .get("tokens")
+        .and_then(|tokens| tokens.get("access_token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !existing_access.is_empty() && existing_access != previous.access_token.trim() {
+        return Ok(());
+    }
+    if let Some(map) = state.as_object_mut() {
+        map.remove("tokens");
+        map.insert(
+            "last_auth_error".into(),
+            json!({
+                "provider": "xai-oauth",
+                "reason": "runtime_refresh_failure",
+                "relogin_required": true,
+                "at": chrono::Utc::now().to_rfc3339(),
+            }),
+        );
+    }
+    store::save_provider_state(root, "xai-oauth", &state, ActiveMode::Keep)
+}
+
 /// Refresh a pooled xAI credential.
 pub async fn refresh_credential(credential: &Credential) -> Result<Credential, AuthError> {
     let cached = credential
