@@ -13,6 +13,7 @@ mod clipboard_cmd;
 mod compaction;
 mod completion;
 mod config_cmd;
+mod config_interactive;
 mod connectors_cmd;
 mod context_cmd;
 mod cron_doctor;
@@ -48,6 +49,7 @@ mod memory_host;
 mod migrate_xai;
 mod moa_cmd;
 mod model_cmd;
+mod model_setup;
 mod monitoring_cmd;
 mod pairing_cmd;
 mod peer_cmd;
@@ -57,6 +59,7 @@ mod profile_alias;
 mod profile_cmd;
 mod profile_info;
 mod profiles;
+mod prompt;
 mod prompt_size;
 mod qmd_export;
 mod refresh_prompts;
@@ -69,6 +72,7 @@ mod sessions_filters;
 mod sessions_import;
 mod sessions_repair_prompts;
 mod sessions_retitle;
+mod setup_cmd;
 mod skills_hub_cmd;
 mod skills_opt;
 mod skills_tap;
@@ -694,6 +698,27 @@ enum Action {
     Fallback {
         #[command(subcommand)]
         action: Option<FallbackAction>,
+    },
+    /// Interactive setup wizard.
+    Setup {
+        /// Run a specific setup section instead of the full wizard.
+        #[arg(value_parser = ["model", "tts", "terminal", "gateway", "tools", "telemetry", "agent"])]
+        section: Option<String>,
+        /// Non-interactive mode (print configuration commands).
+        #[arg(long)]
+        non_interactive: bool,
+        /// Reset configuration to defaults.
+        #[arg(long)]
+        reset: bool,
+        /// Re-run the full wizard, showing current values as defaults (compat alias).
+        #[arg(long)]
+        reconfigure: bool,
+        /// On existing installs: only prompt for missing or unset items.
+        #[arg(long)]
+        quick: bool,
+        /// One-shot Nous Portal setup.
+        #[arg(long)]
+        portal: bool,
     },
     /// Print a shell completion script for bash, zsh or fish.
     Completion {
@@ -1816,7 +1841,7 @@ enum MoaAction {
     /// Show current MoA model slots.
     #[command(visible_alias = "ls")]
     List,
-    /// Interactively pick MoA models (not ported).
+    /// Interactively pick MoA models.
     #[command(visible_alias = "config")]
     Configure { name: Option<String> },
     /// Delete a MoA preset.
@@ -4043,9 +4068,7 @@ async fn run() -> Result<()> {
             match action {
                 Some(MoaAction::Delete { name }) => moa_cmd::delete(&root, &name)?,
                 Some(MoaAction::Configure { name }) => {
-                    let _ = name;
-                    println!("interactive MoA configure is not ported");
-                    std::process::exit(1);
+                    moa_cmd::configure(&root, name.as_deref()).await?;
                 }
                 Some(MoaAction::List) | None => moa_cmd::list(&root)?,
             }
@@ -4366,6 +4389,28 @@ async fn run() -> Result<()> {
             if code != 0 {
                 std::process::exit(code);
             }
+        }
+        Action::Setup {
+            section,
+            non_interactive,
+            reset,
+            reconfigure,
+            quick,
+            portal,
+        } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            setup_cmd::run(
+                &root,
+                setup_cmd::SetupOptions {
+                    section,
+                    non_interactive,
+                    reset,
+                    reconfigure,
+                    quick,
+                    portal,
+                },
+            )
+            .await?;
         }
         Action::Completion { shell } => {
             println!("{}", completion::script(shell, &profiles_dir));

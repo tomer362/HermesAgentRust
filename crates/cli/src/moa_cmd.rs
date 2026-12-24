@@ -1,8 +1,9 @@
-//! `hermes moa` — list and delete Mixture-of-Agents presets.
+//! `hermes moa` — list, configure and delete Mixture-of-Agents presets.
 //!
 //! Ports the local config slice of upstream `hermes_cli/moa_cmd.py`: named presets with
-//! reference models and an aggregator, the default/active preset, and deletion rules. The
-//! interactive `configure` picker and `/moa` runtime remain gaps.
+//! reference models and an aggregator, the default/active preset, the interactive
+//! `configure` slot picker (`moa_cmd/configure.rs`) and deletion rules. The `/moa` runtime
+//! remains a gap.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -13,6 +14,8 @@ use hermes_tools::profile_config::read_config;
 use saphyr::{Scalar, Yaml, YamlLoader};
 use saphyr_parser::Parser;
 use serde_json::{Value, json};
+
+mod configure;
 
 #[derive(Clone, Debug, Default)]
 struct Slot {
@@ -339,4 +342,41 @@ pub fn delete(root: &Path, name: &str) -> Result<()> {
         .context("write config.yaml")?;
     println!("Deleted MoA preset: {name}");
     Ok(())
+}
+
+/// One configured preset as shown by the `hermes model` MoA flow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PickerPreset {
+    pub name: String,
+    pub is_default: bool,
+    pub aggregator_provider: String,
+    pub aggregator_model: String,
+    pub reference_count: usize,
+}
+
+pub(crate) fn picker_presets(root: &Path) -> Result<Vec<PickerPreset>> {
+    let config = load(root)?;
+    let names = if config.order.is_empty() {
+        config.presets.keys().cloned().collect::<Vec<_>>()
+    } else {
+        config.order.clone()
+    };
+    Ok(names
+        .into_iter()
+        .filter_map(|name| {
+            let preset = config.presets.get(&name)?;
+            Some(PickerPreset {
+                is_default: name == config.default_preset,
+                aggregator_provider: preset.aggregator.provider.clone(),
+                aggregator_model: preset.aggregator.model.clone(),
+                reference_count: preset.reference_models.len(),
+                name,
+            })
+        })
+        .collect())
+}
+
+pub(crate) async fn configure(root: &Path, name: Option<&str>) -> Result<()> {
+    let mut console = crate::prompt::Console::stdio();
+    configure::run_with_console(root, name, &mut console).await
 }
