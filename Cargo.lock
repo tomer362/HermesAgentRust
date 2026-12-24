@@ -998,6 +998,8 @@ dependencies = [
  "cap-fs-ext",
  "cap-std",
  "chrono",
+ "chrono-tz",
+ "flate2",
  "hex",
  "libc",
  "regex",
