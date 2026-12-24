@@ -75,8 +75,10 @@ with the TUI bridge in `crates/tui/src/{marker,sidecar}.rs` and `app.rs`/`main.r
 
 - **ACP WebSocket relay (`/api/acp`)**: feature-gated into the same dashboard auth/security
   path (`is_ws_path`), ticket `socket=acp` scoping, 16-connection cap, served profile only, and
-  a dashboard-gated `GET /api/acp/sessions` relay snapshot. Frames bridge through
-  `hermes-acp`'s stdio server core with multi-viewer broadcast/replay/end semantics; see
+  a dashboard-gated `GET /api/acp/sessions` relay snapshot (including per-session
+  `pending_permissions` quorum cards). Frames bridge through `hermes-acp`'s stdio server core
+  with multi-viewer broadcast/replay/end semantics, permission quorum settlement across viewers,
+  slash-command routing and model/service-tier config inventory; see
   `docs/parity/ACP_SERVER_PARITY.md`.
 
 ## Tests
@@ -111,8 +113,8 @@ with the TUI bridge in `crates/tui/src/{marker,sidecar}.rs` and `app.rs`/`main.r
   REPL); unknown non-Hermes lines execute via the local shell fallback.
 - Workspace picker returns cached `discovered_repos` only (no filesystem repo
   scanning or session-derived roots; `scan=1` is accepted but does not scan).
-- WebSocket: `/api/acp` is a bounded in-process relay (no upstream `GatewayACPAgent` RPC
-  projection/permission quorum yet); no host-terminal/audio socket routes, Webapp browser-credential
+- WebSocket: `/api/acp` is a bounded in-process relay with multi-viewer permission quorum and
+  slash/config inventory (no upstream `GatewayACPAgent` RPC projection yet); no host-terminal/audio socket routes, Webapp browser-credential
   generation rotation tracking, cross-gateway event relay, or RPC
   `close_on_disconnect` session reaping. Logout revocation covers cookie
   sessions and tickets minted under them, not deployment-token sockets.

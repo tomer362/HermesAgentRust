@@ -442,7 +442,15 @@ async fn initialize_session_new_prompt_streams_updates_and_usage() {
         .filter_map(|mode| mode["id"].as_str())
         .collect();
     assert_eq!(mode_ids, vec!["default", "accept_edits", "dont_ask"]);
-    assert!(created["result"].get("configOptions").is_none());
+    let config_options = created["result"]["configOptions"].as_array().unwrap();
+    let option_ids: Vec<&str> = config_options
+        .iter()
+        .filter_map(|option| option["id"].as_str())
+        .collect();
+    assert!(option_ids.contains(&"edit_approval_policy"));
+    assert!(option_ids.contains(&"model"));
+    assert!(option_ids.contains(&"reasoning_effort"));
+    assert!(!option_ids.contains(&"service_tier"));
     assert_eq!(
         created["result"]["models"]["currentModelId"],
         "fake:fake-model"
@@ -532,7 +540,14 @@ async fn initialize_session_new_prompt_streams_updates_and_usage() {
             json!({"sessionId": session_id, "configId": "edit_approval_policy", "value": "workspace_session"}),
         )
         .await;
-    assert_eq!(config["result"], json!({"configOptions": []}));
+    let options = config["result"]["configOptions"].as_array().unwrap();
+    assert_eq!(
+        options
+            .iter()
+            .find(|option| option["id"] == "edit_approval_policy")
+            .unwrap()["currentValue"],
+        "workspace_session"
+    );
     let (model, _) = wire
         .request(
             "session/set_model",

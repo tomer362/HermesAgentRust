@@ -153,8 +153,9 @@ intact. All API-key routes use constant-time bearer checks and fail closed.
     state, active turns, queued/session ownership), drives the idle-exit hook from
     `gateway.unmanaged_idle_exit_seconds` (0 disables), and `/health/detailed` exposes an
     `ownership` object with runtime sessions and durable-run counts.
-- **Hosted-room runtime (`crates/sqlite/src/hosted_room_{log,driver,attachments}.rs`,
-  `crates/gateway/src/hosted_room.rs`, `crates/gateway/src/api_server/rooms.rs`)**
+- **Hosted-room runtime (`crates/sqlite/src/hosted_room_{log,driver,attachments,context}.rs`,
+  `crates/rpc/src/{roomlink,groups,groups_discussion}.rs`, `crates/gateway/src/hosted_room.rs`,
+  `crates/gateway/src/api_server/rooms.rs`)**
   - Durable room identity and append-only event log with monotonic sequence allocation,
     idempotent event replay, cursor checks, disband tombstones and compare-and-swap authority-epoch
     claims. Authority claims revoke older peer grant reservations and grant verification now checks
@@ -162,11 +163,43 @@ intact. All API-key routes use constant-time bearer checks and fail closed.
   - Driver lease acquisition/renewal/release fenced by room authority epoch and monotonic
     process/lease generations; queued task admission/start/settle/cancel plus recovery that marks
     abandoned running attempts `indeterminate` instead of silently re-running them.
+  - Room settings (`room.context_set`): purpose/notes validation, routing modes
+    (`everyone`/`lead`/`auto`), lead-seated check, omitted-routing preservation and replayable
+    updates read back by `groups.state`.
+  - Stop/Continue/Retry/Discard actions: `groups.stop` appends the idempotent
+    `room.stop_requested` fence and cancels queued/deferred tasks or moves running/indeterminate
+    attempts to durable `stopping`; `groups.continue` validates a paused `room.activity` bounded
+    discussion (stop/newer-thread fences, max 5 Continues) and appends `room.continued`;
+    `groups.retry` requeues an exact deferred attempt; `groups.discard` cancels an exact
+    indeterminate attempt and replays idempotently. `groups.state` projects retry/discard
+    pending actions, live member activity and peer route statuses.
   - Attachment manifest/task-manifest policy (identifier, basename, MIME/kind, per-file/per-message
     limits), MIME-byte sniffing, private SHA-256 blob store, upload idempotency, commit to event
-    with frozen recipients, verified reads and a viewer authority-epoch fence.
-  - Direct-only RoomLink catalog/link-mode policy (relay/overlay/pull/desktop refused), moved into
-    `hosted_room.rs` and used by the grant catalog and dispatch validation.
+    with frozen recipients (rollback on failed event append), verified reads and a viewer
+    authority-epoch fence. `groups.attachment.upload`/`.download` and `groups.send` attachment
+    commitments are exposed over RPC.
+  - Shared RoomLink module (`hermes_rpc::roomlink`, also re-exported by `gateway::hosted_room`):
+    direct-only link-mode policy, endpoint validation, installation signing secret, canonical
+    catalog/execution-policy digests, scoped HMAC grants, reservation/revocation primitives and
+    catalog validation. Both `/v1/room-members/*` HTTP grants and RPC `groups.peer.invite|revoke`
+    mint/verify the same tokens; grants minted on one surface work on the other.
+  - Peer route registration (`groups.peer.register`, bounded): target URL/catalog/grant-scope
+    validation, loopback/HTTP probe of the target's `/v1/room-members/capabilities` (5 s timeout,
+    no redirects, catalog and scope equality checks), route persistence in
+    `shared-state.db` (`hosted_room_peer_routes`) with stable cancellation/trace identity across
+    re-registration, status projection in `groups.state`, and route cleanup on disband.
+  - `groups.changed` push seam (`crates/rpc/src/server.rs`): room/task mutations broadcast a
+    session-less `groups.changed` event naming the moved `room_ids` and a monotonic
+    `broadcast_id` derived from the replay epoch; `gateway.ready` advertises `change_events: true`.
+  - Discussion planner basics (`crates/rpc/src/groups_discussion.rs`): pure deterministic roster
+    validation (2–6 members, unique ids/handles/profiles, reserved `@all`/`@everyone`), mention
+    resolution, pending-discussion selection, `(pass)` handling, watermarks from terminal events,
+    round/message ceilings, Continue budgets, deterministic `dtask:`/turn coordinates, prompt
+    rendering with room context, and auto-routing pending/fallback decisions; pause/fence helpers
+    back `groups.continue`.
+- **HTTP/RPC grant cross-checks**: `crates/gateway/src/api_server/surface_tests.rs` verifies grants
+  minted via RPC `groups.peer.invite` work on HTTP `/v1/room-members/capabilities` and grants
+  minted via HTTP invitation can be revoked via RPC `groups.peer.revoke`.
 
 ### Tests
 - `crates/gateway/src/router/tests.rs`: `/queue`+`/steer` command flow, steer injection with no
@@ -174,8 +207,16 @@ intact. All API-key routes use constant-time bearer checks and fail closed.
   ownership and session metadata identity.
 - `crates/gateway/src/{continuity,hosted_room,routes}.rs` and `crates/sqlite/src/hosted_room_*.rs`
   unit tests for drain staleness, ownership tracker, direct/relay link policy, room-log authority
-  claims, driver recovery/epoch fencing, attachment policy/read/viewer fences.
-- `crates/gateway/src/api_server/surface_tests.rs`: `/health/detailed` ownership projection.
+  claims, context validation/routing/replay, driver recovery/epoch fencing, attachment
+  policy/read/viewer fences.
+- `crates/gateway/src/api_server/surface_tests.rs`: `/health/detailed` ownership projection, room
+  grant invite/capabilities/refresh/revoke/dispatch, and HTTP↔RPC grant interoperability.
+- `crates/rpc/src/{roomlink,groups_discussion}.rs` unit tests (grant round-trip/catalog digest
+  validation, planner roster/mentions/pass/rounds/Continue budget, link policy).
+- `crates/rpc/tests/groups.rs`: room log/rename/disband, driver lease/task state machine, context,
+  attachment upload/send/download, Continue, Stop, Retry/Discard coordinates and approve
+  fail-closed, peer invite/revoke/reservation, fake-peer loopback `groups.peer.register` with route
+  identity preservation and scope/protocol refusals, and `groups.changed` loopback stdio push.
 - `crates/cli/tests/gateway_continuity.rs`: loopback Telegram+provider tests for `/new`, queue,
   `/steer` fallback, drain gating and restart resume, plus a loopback API-server test for
   hosted-room authority-epoch fencing and relay denial.
@@ -185,18 +226,24 @@ intact. All API-key routes use constant-time bearer checks and fail closed.
   delegation auto-resume tick and home-channel shutdown notices are not ported; this slice provides
   the persisted queue/resume hooks, tracker and refusal gate.
 - Hosted-room driver/attachment paths are bounded library primitives exercised by tests and grant
-  authority checks; the TUI gateway relay/driver runtime, WebSocket attachment routes and full
-  policy checkpoint/discussion projections remain open.
-- Hosted-room depth extension (`crates/rpc/src/groups.rs`, `crates/sqlite/src/hosted_room_{log,driver}.rs`,
-  `crates/rpc/tests/groups.rs`): `groups.capabilities|list|create|state|send|rename|log|disband`
-  and `groups.authority.claim` are now served over the authenticated TUI JSON-RPC dispatcher
-  (stdio and `/api/ws`), backed by SQLite room listing, atomic rename (`room.renamed` event),
-  server-owned `message.user` actor/event-id hashing, payload validation, replayable disband and
-  authority claim lookup. `groups.driver` exposes lease acquire/renew/release/recover and task
-  admit/list/get/start/settle/cancel/two-phase cancel/resolve/requeue/defer; release now checks
-  the room's live authority epoch. Full upstream hosted-room service worker (Discussions,
-  RoomLink peer routing/grant network routes, replication/promote/demote, attachments over RPC,
-  context/stop/approve/retry/continue and read-receipt policy checkpoints) remains open.
+  authority checks; the background hosted-room service worker/lease keeper, WebSocket attachment
+  routes, task-input materialization into member turns and full policy checkpoint/receipt
+  projections remain open.
+- Hosted-room depth extension (`crates/rpc/src/{roomlink,groups,groups_discussion}.rs`,
+  `crates/sqlite/src/{hosted_room_log,hosted_room_driver,hosted_room_attachments,hosted_room_context,hosted_rooms}.rs`,
+  `crates/rpc/tests/groups.rs`): `groups.capabilities|list|create|state|send|rename|context|log|
+  disband|stop|continue|retry|approve|discard|attachment.upload|attachment.download|
+  peer.invite|peer.revoke|peer.register` and `groups.authority.claim` are served over the
+  authenticated TUI JSON-RPC dispatcher (stdio and `/api/ws`), backed by SQLite room listing,
+  atomic rename, server-owned `message.user` actor/event-id hashing, payload validation,
+  replayable disband and authority claim lookup. `groups.approve` validates exact coordinates but
+  fails closed (`room_approval_not_pending`) because this standalone backend has no live room
+  approval waiter; task member matching uses the driver's stored target profile until the
+  target-member column is added. Still open: full upstream hosted-room Discussions service worker
+  and publication plans (planner is a pure module, not a running driver), replication
+  (`groups.replicate`/`replica_state`) and promote/demote, peer runs HTTP dispatch/stop/approve
+  transport and network route revocation on disband, full `groups.driver` clock injection,
+  `groups.send` auto-starting/advancing a driver, and broad event-kind/actor validation parity.
 
 
 ## Approval transport and live waiter binding slice

@@ -29,6 +29,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::commands as slash_commands;
 use crate::content::{NormalizedPrompt, normalize_prompt_blocks, prompt_display_text};
 use crate::editor_mcp::{EditorMcpSelection, validate_editor_mcp};
 use crate::fs::{FsCapability, LocalFsCapability};
@@ -37,6 +38,11 @@ use crate::permissions::{
     ApprovalPrompt, PermissionOutcome, PermissionRequest, build_permission_tool_call,
     build_request_permission_params, close_permission_tool_call, map_outcome_to_choice,
     next_permission_tool_call_id, parse_permission_response,
+};
+use crate::session_config::{
+    EDIT_APPROVAL_POLICY_CONFIG_ID, REASONING_CONFIG_ID, SERVICE_TIER_CONFIG_ID,
+    config_options as build_config_options, mode_for_policy, model_state as build_model_state,
+    reasoning_value, service_tier_supported, service_tier_value,
 };
 use crate::protocol::{
     AUTH_REQUIRED, PROTOCOL_VERSION, RpcError, RpcRequest, acp_error, acp_invalid_params,
@@ -149,13 +155,12 @@ pub const MODES: &[(&str, &str, &str)] = &[
     ),
 ];
 const DEFAULT_MODE: &str = "default";
-const EDIT_APPROVAL_POLICY_CONFIG_ID: &str = "edit_approval_policy";
 
-fn mode_for_policy(policy: &str) -> &'static str {
+fn mode_for_policy_compat(policy: &str) -> &'static str {
     match policy.trim() {
         "workspace_session" => "accept_edits",
         "session" => "dont_ask",
-        _ => DEFAULT_MODE,
+        _ => mode_for_policy(policy),
     }
 }
 
@@ -280,6 +285,8 @@ struct SessionInner {
     provider: String,
     config: HashMap<String, String>,
     history: Vec<Message>,
+    title: Option<String>,
+    usage: TokenUsage,
     running: bool,
     cancel: Option<CancellationToken>,
     current_prompt_text: String,
@@ -301,6 +308,8 @@ impl SessionInner {
             provider: route.provider.clone(),
             config: HashMap::new(),
             history: Vec::new(),
+            title: None,
+            usage: TokenUsage::default(),
             running: false,
             cancel: None,
             current_prompt_text: String::new(),
@@ -357,6 +366,12 @@ struct PendingClientRequest {
     session_id: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+struct PendingPermission {
+    session_id: String,
+    viewers: Vec<u64>,
+}
+
 struct Connection {
     id: u64,
     tx: mpsc::UnboundedSender<Value>,
@@ -410,15 +425,14 @@ impl Connection {
         let _ = pending.sender.send(result);
     }
 
-    async fn request(
+    fn start_request(
         &self,
         method: &str,
         params: Value,
         session_id: Option<&str>,
-        timeout: Duration,
-    ) -> Result<Value, ClientRequestError> {
+    ) -> Option<(String, oneshot::Receiver<Result<Value, RpcError>>)> {
         if self.closed.is_cancelled() {
-            return Err(ClientRequestError::Unavailable);
+            return None;
         }
         let id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
         let key = Value::from(id).to_string();
@@ -438,8 +452,25 @@ impl Connection {
         });
         if self.tx.send(frame).is_err() {
             lock(&self.pending).remove(&key);
-            return Err(ClientRequestError::Unavailable);
+            return None;
         }
+        Some((key, receiver))
+    }
+
+    fn withdraw_request(&self, key: &str) {
+        lock(&self.pending).remove(key);
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Value, ClientRequestError> {
+        let Some((key, receiver)) = self.start_request(method, params, session_id) else {
+            return Err(ClientRequestError::Unavailable);
+        };
         match tokio::time::timeout(timeout, receiver).await {
             Err(_) => {
                 lock(&self.pending).remove(&key);
@@ -478,6 +509,7 @@ struct Inner {
     client_capabilities: Mutex<ClientCapabilities>,
     unacked: Mutex<UnackedState>,
     lost: Mutex<LostState>,
+    pending_permissions: Mutex<HashMap<String, PendingPermission>>,
 }
 
 #[derive(Clone)]
@@ -500,6 +532,7 @@ impl AcpServer {
                 client_capabilities: Mutex::new(ClientCapabilities::default()),
                 unacked: Mutex::new(UnackedState::default()),
                 lost: Mutex::new(LostState::default()),
+                pending_permissions: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -551,6 +584,7 @@ impl AcpServer {
     pub fn relay_snapshot(&self) -> Value {
         let connections = lock(&self.inner.connections).len();
         let viewers = lock(&self.inner.viewers).clone();
+        let pending_permissions = lock(&self.inner.pending_permissions).clone();
         let replay = lock(&self.inner.replay);
         let sessions = lock(&self.inner.sessions);
         let mut rows: Vec<Value> = sessions
@@ -566,11 +600,28 @@ impl AcpServer {
                         ids
                     })
                     .unwrap_or_default();
+                let mut permission_rows: Vec<Value> = pending_permissions
+                    .iter()
+                    .filter(|(_, pending)| pending.session_id == *session_id)
+                    .map(|(tool_call_id, pending)| {
+                        json!({
+                            "tool_call_id": tool_call_id,
+                            "viewers": pending.viewers,
+                        })
+                    })
+                    .collect();
+                permission_rows.sort_by(|left, right| {
+                    left["tool_call_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .cmp(right["tool_call_id"].as_str().unwrap_or_default())
+                });
                 json!({
                     "session_id": session_id,
                     "viewers": viewer_ids,
                     "running": inner.running,
                     "editor_mcp": inner.editor_mcp.as_ref().map(EditorMcpSelection::meta),
+                    "pending_permissions": permission_rows,
                     "replay": {
                         "latest_seq": replay_row.map_or(0, |ring| ring.next_seq),
                         "evicted_through": replay_row.map_or(0, |ring| ring.evicted_through),
@@ -699,10 +750,11 @@ impl AcpServer {
     }
 
     fn viewer_connections(&self, session_id: &str) -> Vec<Arc<Connection>> {
-        let ids: Vec<u64> = lock(&self.inner.viewers)
+        let mut ids: Vec<u64> = lock(&self.inner.viewers)
             .get(session_id)
             .map(|ids| ids.iter().copied().collect())
             .unwrap_or_default();
+        ids.sort_unstable();
         let connections = lock(&self.inner.connections);
         ids.into_iter()
             .filter_map(|id| connections.get(&id).cloned())
@@ -850,18 +902,27 @@ impl AcpServer {
         } else {
             provider.trim()
         };
-        let choice = if provider.is_empty() || provider == "fixture" {
-            model.to_owned()
-        } else {
-            format!("{provider}:{model}")
+        build_model_state(model, provider, self.inner.config.profile_root.as_deref())
+    }
+
+    fn session_config_options(&self, session: &SessionState) -> Vec<Value> {
+        let inner = lock(&session.inner);
+        let models = self.model_state(&inner.model, &inner.provider);
+        build_config_options(models.as_ref(), &inner.mode, &inner.config)
+    }
+
+    fn broadcast_config_update(&self, session_id: &str) {
+        let Some(session) = self.get_session(session_id) else {
+            return;
         };
-        Some(json!({
-            "currentModelId": choice,
-            "availableModels": [{
-                "modelId": choice,
-                "name": model,
-            }],
-        }))
+        let options = self.session_config_options(&session);
+        self.broadcast_session_update(
+            session_id,
+            json!({
+                "sessionUpdate": "config_option_update",
+                "configOptions": options,
+            }),
+        );
     }
 
     fn provenance_meta(&self, acp_session_id: &str) -> Value {
@@ -880,7 +941,7 @@ impl AcpServer {
     }
 
     fn session_response(&self, session: &SessionState) -> Value {
-        let (cwd, model, provider, mode, editor_mcp) = {
+        let (cwd, model, provider, mode, editor_mcp, config) = {
             let inner = lock(&session.inner);
             (
                 inner.cwd.clone(),
@@ -888,15 +949,19 @@ impl AcpServer {
                 inner.provider.clone(),
                 inner.mode.clone(),
                 inner.editor_mcp.clone(),
+                inner.config.clone(),
             )
         };
         let _ = cwd;
+        let models = self.model_state(&model, &provider);
+        let options = build_config_options(models.as_ref(), &mode, &config);
         let mut response = Map::new();
         response.insert("sessionId".to_owned(), json!(session.id));
         response.insert("modes".to_owned(), modes_value(&mode));
-        if let Some(models) = self.model_state(&model, &provider) {
-            response.insert("models".to_owned(), models);
+        if let Some(models) = &models {
+            response.insert("models".to_owned(), models.clone());
         }
+        response.insert("configOptions".to_owned(), json!(options));
         let mut meta = self.provenance_meta(&session.id);
         if let Some(hermes) = meta.get_mut("hermes").and_then(Value::as_object_mut) {
             hermes.insert("relay".to_owned(), self.replay_meta(&session.id));
@@ -1582,6 +1647,14 @@ impl AcpServer {
         };
         lock(&session.inner).mode = normalized.to_owned();
         self.retire_unacked(session_id);
+        self.broadcast_session_update(
+            session_id,
+            json!({
+                "sessionUpdate": "current_mode_update",
+                "currentModeId": normalized,
+            }),
+        );
+        self.broadcast_config_update(session_id);
         Ok(json!({}))
     }
 
@@ -1589,37 +1662,126 @@ impl AcpServer {
         &self,
         params: &Map<String, Value>,
     ) -> Result<Value, RpcError> {
-        let session_id = required_string(params, "sessionId")?;
+        let session_id = required_string(params, "sessionId")?.to_owned();
         let config_id = required_string(params, "configId")?;
         let value = params.get("value").cloned().unwrap_or(Value::Null);
-        let Some(session) = self.get_session(session_id) else {
+        let Some(session) = self.get_session(&session_id) else {
             return Err(acp_invalid_params(format!(
                 "session/{session_id} not found"
             )));
         };
-        if config_id == EDIT_APPROVAL_POLICY_CONFIG_ID {
-            if let Some(policy) = value.as_str() {
-                lock(&session.inner).mode = mode_for_policy(policy).to_owned();
+        match config_id {
+            EDIT_APPROVAL_POLICY_CONFIG_ID => {
+                if let Some(policy) = value.as_str() {
+                    lock(&session.inner).mode = mode_for_policy_compat(policy).to_owned();
+                }
             }
-        } else {
-            let value_text = match value {
-                Value::String(text) => text,
-                other => other.to_string(),
-            };
-            lock(&session.inner)
-                .config
-                .insert(config_id.to_owned(), value_text);
+            "model" => {
+                let Some(model_id) = value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                else {
+                    return Err(acp_invalid_params(
+                        "invalid params: model config value must be a non-empty string",
+                    ));
+                };
+                self.apply_model_choice(&session, model_id);
+            }
+            REASONING_CONFIG_ID => {
+                let Some(level) = value.as_str() else {
+                    return Err(acp_invalid_params(
+                        "invalid params: reasoning_effort must be a string",
+                    ));
+                };
+                if !reasoning_value(level) {
+                    return Err(acp_invalid_params(format!(
+                        "invalid params: unsupported reasoning effort: {level}"
+                    )));
+                }
+                let mut inner = lock(&session.inner);
+                if level == "default" {
+                    inner.config.remove(REASONING_CONFIG_ID);
+                } else {
+                    inner
+                        .config
+                        .insert(REASONING_CONFIG_ID.to_owned(), level.to_owned());
+                }
+            }
+            SERVICE_TIER_CONFIG_ID => {
+                let Some(level) = value.as_str() else {
+                    return Err(acp_invalid_params(
+                        "invalid params: service_tier must be a string",
+                    ));
+                };
+                let (model, provider) = {
+                    let inner = lock(&session.inner);
+                    (inner.model.clone(), inner.provider.clone())
+                };
+                if !service_tier_supported(&model, &provider)
+                    || !service_tier_value(level)
+                {
+                    return Err(acp_invalid_params(format!(
+                        "invalid params: service tier {level} is not available on this route"
+                    )));
+                }
+                lock(&session.inner)
+                    .config
+                    .insert(SERVICE_TIER_CONFIG_ID.to_owned(), level.to_owned());
+            }
+            other => {
+                let value_text = match value {
+                    Value::String(text) => text,
+                    other => other.to_string(),
+                };
+                lock(&session.inner)
+                    .config
+                    .insert(other.to_owned(), value_text);
+            }
         }
-        self.retire_unacked(session_id);
-        Ok(json!({ "configOptions": [] }))
+        self.retire_unacked(&session_id);
+        if config_id == EDIT_APPROVAL_POLICY_CONFIG_ID {
+            let mode = lock(&session.inner).mode.clone();
+            self.broadcast_session_update(
+                &session_id,
+                json!({
+                    "sessionUpdate": "current_mode_update",
+                    "currentModeId": mode,
+                }),
+            );
+        }
+        let options = self.session_config_options(&session);
+        self.broadcast_session_update(
+            &session_id,
+            json!({
+                "sessionUpdate": "config_option_update",
+                "configOptions": options,
+            }),
+        );
+        Ok(json!({ "configOptions": options }))
+    }
+
+    fn apply_model_choice(&self, session: &SessionState, model_id: &str) {
+        let model_id = model_id.trim();
+        let mut inner = lock(&session.inner);
+        if let Some((provider, model)) = model_id.split_once(':')
+            && !provider.trim().is_empty()
+            && !model.trim().is_empty()
+        {
+            inner.provider = provider.trim().to_owned();
+            inner.model = model.trim().to_owned();
+        } else {
+            inner.model = model_id.to_owned();
+        }
+        self.retire_unacked(&session.id);
     }
 
     async fn session_set_model(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
         let session_id = required_string(params, "sessionId")?;
         if let Some(session) = self.get_session(session_id) {
             let model_id = required_string(params, "modelId")?;
-            lock(&session.inner).model = model_id.to_owned();
-            self.retire_unacked(session_id);
+            self.apply_model_choice(&session, model_id);
+            self.broadcast_config_update(session_id);
             Ok(json!({}))
         } else {
             Ok(Value::Null)
@@ -1639,9 +1801,18 @@ impl AcpServer {
                 token.cancel();
             }
         }
-        if let Some(connection) = self.current_connection() {
+        let mut connections: Vec<Arc<Connection>> =
+            lock(&self.inner.connections).values().cloned().collect();
+        if let Some(connection) = self.current_connection()
+            && !connections.iter().any(|existing| existing.id == connection.id)
+        {
+            connections.push(connection);
+        }
+        for connection in connections {
             connection.cancel_session(session_id);
         }
+        lock(&self.inner.pending_permissions)
+            .retain(|_, pending| pending.session_id != session_id);
         self.logger()
             .info(&format!("Cancelled session {session_id}"));
     }
@@ -1702,64 +1873,138 @@ impl AcpServer {
                 }
             };
         }
-        let Some(connection) = self.prompt_connection(session_id) else {
+        let mut candidates: Vec<Arc<Connection>> = Vec::new();
+        if let Some(connection) = lock(&self.inner.prompt_connections)
+            .get(session_id)
+            .cloned()
+        {
+            candidates.push(connection);
+        }
+        for connection in self.viewer_connections(session_id) {
+            if !candidates.iter().any(|existing| existing.id == connection.id) {
+                candidates.push(connection);
+            }
+        }
+        if candidates.is_empty()
+            && let Some(connection) = self.current_connection()
+        {
+            candidates.push(connection);
+        }
+        if candidates.is_empty() {
             return PromptChoice::Unavailable;
-        };
+        }
         let tool_call_id = next_permission_tool_call_id();
         let tool_call = build_permission_tool_call(&permission_request, &tool_call_id);
         let params =
             build_request_permission_params(&permission_request, &tool_call_id, &tool_call);
-        match connection
-            .request(
+        let (sender, mut receiver) =
+            mpsc::unbounded_channel::<(u64, String, Result<Value, ClientRequestError>)>();
+        let mut handles = Vec::new();
+        let mut pending_keys: Vec<(Arc<Connection>, String)> = Vec::new();
+        let mut viewers = Vec::new();
+        for connection in candidates {
+            let Some((key, response)) = connection.start_request(
                 "session/request_permission",
-                params,
+                params.clone(),
                 Some(session_id),
-                timeout,
-            )
-            .await
-        {
-            Err(ClientRequestError::Timeout) => {
-                self.send_permission_close(&connection, session_id, &tool_call_id, false);
-                PromptChoice::TimedOut
+            ) else {
+                continue;
+            };
+            viewers.push(connection.id);
+            pending_keys.push((Arc::clone(&connection), key.clone()));
+            let sender = sender.clone();
+            let id = connection.id;
+            handles.push(tokio::spawn(async move {
+                let result = match response.await {
+                    Ok(Ok(value)) => Ok(value),
+                    Ok(Err(error)) => Err(ClientRequestError::Rpc(error)),
+                    Err(_) => Err(ClientRequestError::Unavailable),
+                };
+                let _ = sender.send((id, key, result));
+            }));
+        }
+        drop(sender);
+        let outstanding = pending_keys.len();
+        if outstanding == 0 {
+            return PromptChoice::Unavailable;
+        }
+        lock(&self.inner.pending_permissions).insert(
+            tool_call_id.clone(),
+            PendingPermission {
+                session_id: session_id.to_owned(),
+                viewers,
+            },
+        );
+        enum QuorumOutcome {
+            Value(Value),
+            Exhausted { rpc_error: bool },
+        }
+        let outcome = tokio::time::timeout(timeout, async {
+            let mut remaining = outstanding;
+            let mut rpc_error = false;
+            while remaining > 0 {
+                match receiver.recv().await {
+                    Some((_id, _key, Ok(value))) => return QuorumOutcome::Value(value),
+                    Some((_id, _key, Err(ClientRequestError::Rpc(_)))) => {
+                        rpc_error = true;
+                        remaining -= 1;
+                    }
+                    Some((_id, _key, Err(_))) => {
+                        remaining -= 1;
+                    }
+                    None => break,
+                }
             }
-            Err(ClientRequestError::Unavailable) => {
-                self.send_permission_close(&connection, session_id, &tool_call_id, false);
-                PromptChoice::Unavailable
-            }
-            Err(ClientRequestError::Rpc(error)) => {
-                self.logger().warn(&format!(
-                    "Permission request failed on session {session_id}: {}",
-                    error.message
-                ));
-                self.send_permission_close(&connection, session_id, &tool_call_id, false);
-                PromptChoice::Deny
-            }
-            Ok(result) => {
-                let outcome = parse_permission_response(&result);
-                let allowed: Vec<String> = permission_request
-                    .options()
-                    .into_iter()
-                    .map(|option| option.option_id)
-                    .collect();
+            QuorumOutcome::Exhausted { rpc_error }
+        })
+        .await;
+        for (connection, key) in &pending_keys {
+            connection.withdraw_request(key);
+        }
+        for handle in &handles {
+            handle.abort();
+        }
+        lock(&self.inner.pending_permissions).remove(&tool_call_id);
+        let allowed: Vec<String> = permission_request
+            .options()
+            .into_iter()
+            .map(|option| option.option_id)
+            .collect();
+        match outcome {
+            Ok(QuorumOutcome::Value(value)) => {
+                let outcome = parse_permission_response(&value);
                 let choice = if matches!(outcome, PermissionOutcome::Cancelled) {
                     PromptChoice::Deny
                 } else {
                     map_outcome_to_choice(&outcome, &allowed)
                 };
                 self.send_permission_close(
-                    &connection,
                     session_id,
                     &tool_call_id,
                     outcome.is_allowed(),
                 );
                 choice
             }
+            Ok(QuorumOutcome::Exhausted { rpc_error }) => {
+                self.send_permission_close(session_id, &tool_call_id, false);
+                if rpc_error {
+                    self.logger().warn(&format!(
+                        "Permission request failed on session {session_id}"
+                    ));
+                    PromptChoice::Deny
+                } else {
+                    PromptChoice::Unavailable
+                }
+            }
+            Err(_) => {
+                self.send_permission_close(session_id, &tool_call_id, false);
+                PromptChoice::TimedOut
+            }
         }
     }
 
     fn send_permission_close(
         &self,
-        _connection: &Connection,
         session_id: &str,
         tool_call_id: &str,
         allowed: bool,
@@ -1864,7 +2109,6 @@ impl AcpServer {
                     };
                     answers.insert(question.qid.clone(), answer);
                     self.send_permission_close(
-                        &connection,
                         &session_id,
                         &tool_call_id,
                         outcome.is_allowed(),
@@ -2000,11 +2244,11 @@ impl AcpServer {
         };
         self.attach_viewer(&session_id, connection.id);
         let cwd = lock(&session.inner).cwd.clone();
-        let normalized = normalize_prompt_blocks(prompt_value, Some(&cwd))?;
+        let mut normalized = normalize_prompt_blocks(prompt_value, Some(&cwd))?;
         if normalized.is_empty() {
             return Ok(PromptCompletion::simple(json!({"stopReason": "end_turn"})));
         }
-        let text = normalized.text.clone();
+        let mut text = normalized.text.clone();
         let trimmed = text.trim();
         if normalized.text_only && trimmed.starts_with("/discard") {
             let target = trimmed.trim_start_matches("/discard").trim().to_owned();
@@ -2030,6 +2274,31 @@ impl AcpServer {
                 -32000,
                 self.unknown_recovery(&session_id, &admission_id, false),
             ));
+        }
+        if normalized.text_only
+            && let Some((command, argument)) = slash_commands::parse_command(&text)
+        {
+            match self
+                .run_slash_command(&session, connection, &command, &argument)
+                .await
+            {
+                SlashOutcome::Answer(reply) => {
+                    self.emit_quick_reply(connection, &session, &reply);
+                    return Ok(PromptCompletion::simple(json!({"stopReason": "end_turn"})));
+                }
+                SlashOutcome::Submit(replacement) => {
+                    let replacement = replacement.trim().to_owned();
+                    if replacement.is_empty() {
+                        self.emit_quick_reply(connection, &session, "Empty prompt.");
+                        return Ok(PromptCompletion::simple(json!({"stopReason": "end_turn"})));
+                    }
+                    text = replacement;
+                    normalized = normalize_prompt_blocks(
+                        &json!([{"type": "text", "text": text}]),
+                        Some(&cwd),
+                    )?;
+                }
+            }
         }
         // Claim the turn or steer/queue behind a running turn.
         let busy = {
@@ -2283,6 +2552,7 @@ impl AcpServer {
             inner.running = false;
             inner.cancel = None;
             inner.active_input_id = None;
+            inner.usage = accumulate_usage(inner.usage, usage);
             if was_cancelled && inner.interrupted_prompt_text.is_empty() {
                 inner.interrupted_prompt_text = inner.current_prompt_text.clone();
             }
@@ -2334,6 +2604,292 @@ impl AcpServer {
             input_id: Some(input_id),
             fingerprint: Some(fingerprint),
         })
+    }
+
+    async fn run_slash_command(
+        &self,
+        session: &Arc<SessionState>,
+        _connection: &Connection,
+        command: &str,
+        arg: &str,
+    ) -> SlashOutcome {
+        let snapshot = {
+            let inner = lock(&session.inner);
+            (
+                inner.running,
+                inner.model.clone(),
+                inner.provider.clone(),
+                inner.cwd.clone(),
+                inner.title.clone(),
+                inner.usage,
+                inner.history.clone(),
+            )
+        };
+        let (running, model, provider, cwd, title, usage, history) = snapshot;
+        let busy = |name: &str| {
+            SlashOutcome::Answer(format!(
+                "⏳ Session is busy; /{name} only works while the session is idle. Wait for the current response or cancel first."
+            ))
+        };
+        match command {
+            "help" => SlashOutcome::Answer(slash_commands::help_text()),
+            "version" => {
+                SlashOutcome::Answer(format!("Hermes Agent v{}", self.inner.config.version))
+            }
+            "tools" => SlashOutcome::Answer(slash_commands::tools_text()),
+            "status" => {
+                let running_label = if running { "running" } else { "idle" };
+                let mut lines = vec![
+                    format!("Session: {}", session.id),
+                    format!("Cwd: {}", cwd.display()),
+                    format!("Model: {model}"),
+                    format!("Provider: {}", if provider.is_empty() { "auto" } else { &provider }),
+                    format!("State: {running_label}"),
+                    format!("Messages: {}", history.len()),
+                ];
+                if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
+                    lines.insert(1, format!("Title: {title}"));
+                }
+                SlashOutcome::Answer(lines.join("\n"))
+            }
+            "usage" => {
+                let total = usage
+                    .input_tokens
+                    .saturating_add(usage.output_tokens);
+                if total == 0
+                    && usage.cache_read_tokens == 0
+                    && usage.cache_write_tokens == 0
+                    && usage.reasoning_tokens == 0
+                {
+                    return SlashOutcome::Answer("No token usage recorded yet.".to_owned());
+                }
+                let mut lines = vec![
+                    format!("Input tokens: {}", usage.input_tokens),
+                    format!("Output tokens: {}", usage.output_tokens),
+                    format!("Total tokens: {total}"),
+                ];
+                if usage.cache_read_tokens > 0 {
+                    lines.push(format!("Cache read tokens: {}", usage.cache_read_tokens));
+                }
+                if usage.cache_write_tokens > 0 {
+                    lines.push(format!(
+                        "Cache write tokens: {}",
+                        usage.cache_write_tokens
+                    ));
+                }
+                if usage.reasoning_tokens > 0 {
+                    lines.push(format!("Reasoning tokens: {}", usage.reasoning_tokens));
+                }
+                SlashOutcome::Answer(lines.join("\n"))
+            }
+            "context" => {
+                let mut user = 0usize;
+                let mut assistant = 0usize;
+                let mut tool = 0usize;
+                let mut chars = 0usize;
+                for message in &history {
+                    match message {
+                        Message::User { content } => {
+                            user += 1;
+                            chars += content.len();
+                        }
+                        Message::Assistant { content, .. } => {
+                            assistant += 1;
+                            chars += content.len();
+                        }
+                        Message::AssistantToolCalls { content, .. } => {
+                            assistant += 1;
+                            chars += content.as_deref().unwrap_or("").len();
+                        }
+                        Message::Tool { content, .. } => {
+                            tool += 1;
+                            chars += content.len();
+                        }
+                    }
+                }
+                let count = history.len();
+                let mut lines = vec![
+                    if count == 0 {
+                        "Conversation is empty (no messages yet).".to_owned()
+                    } else {
+                        format!("Conversation: {count} messages")
+                    },
+                ];
+                lines.push(format!(
+                    "  user: {user}, assistant: {assistant}, tool: {tool}"
+                ));
+                lines.push(format!("Model: {model}"));
+                lines.push(format!(
+                    "Provider: {}",
+                    if provider.is_empty() { "auto" } else { &provider }
+                ));
+                let approx_tokens = chars.div_ceil(4);
+                if approx_tokens > 0 {
+                    lines.push(format!("Context usage: ~{approx_tokens} tokens"));
+                }
+                lines.push("Tip: run /compress to compress manually before the threshold.".to_owned());
+                SlashOutcome::Answer(lines.join("\n"))
+            }
+            "model" => {
+                if running {
+                    return busy("model");
+                }
+                if arg.trim().is_empty() {
+                    return SlashOutcome::Answer(format!(
+                        "Current model: {model}\nProvider: {}",
+                        if provider.is_empty() { "auto" } else { &provider }
+                    ));
+                }
+                self.apply_model_choice(session, arg);
+                self.broadcast_config_update(&session.id);
+                let (new_model, new_provider) = {
+                    let inner = lock(&session.inner);
+                    (inner.model.clone(), inner.provider.clone())
+                };
+                self.logger().info(&format!(
+                    "Session {}: model switched to {new_model}",
+                    session.id
+                ));
+                SlashOutcome::Answer(format!(
+                    "Model switched to: {new_model}\nProvider: {}",
+                    if new_provider.is_empty() {
+                        "auto"
+                    } else {
+                        &new_provider
+                    }
+                ))
+            }
+            "reset" => {
+                if running {
+                    return busy("reset");
+                }
+                {
+                    let mut inner = lock(&session.inner);
+                    inner.history.clear();
+                    inner.message_ids.close();
+                }
+                self.retire_unacked(&session.id);
+                SlashOutcome::Answer("Conversation history cleared.".to_owned())
+            }
+            "compress" => {
+                if running {
+                    return busy("compress");
+                }
+                SlashOutcome::Answer(
+                    "Context compression is not available in this ACP session; use `hermes chat` for manual /compress."
+                        .to_owned(),
+                )
+            }
+            "steer" => {
+                let guidance = arg.trim();
+                if guidance.is_empty() {
+                    return SlashOutcome::Answer("Usage: /steer <guidance>".to_owned());
+                }
+                if running {
+                    let pushed = lock(&session.inner).steer.push(guidance);
+                    if pushed {
+                        let preview: String = guidance.chars().take(80).collect();
+                        let suffix = if guidance.chars().count() > 80 { "..." } else { "" };
+                        return SlashOutcome::Answer(format!(
+                            "⏩ Steer queued for the active turn: {preview}{suffix}"
+                        ));
+                    }
+                }
+                SlashOutcome::Submit(guidance.to_owned())
+            }
+            "queue" => {
+                let prompt = arg.trim();
+                if prompt.is_empty() {
+                    return SlashOutcome::Answer("Usage: /queue <prompt>".to_owned());
+                }
+                if running {
+                    let mut inner = lock(&session.inner);
+                    if inner.queued.len() >= MAX_QUEUED_PROMPTS {
+                        return SlashOutcome::Answer("session prompt queue is full".to_owned());
+                    }
+                    inner.queued.push_back(prompt.to_owned());
+                    let count = inner.queued.len();
+                    return SlashOutcome::Answer(format!("Queued for the next turn. ({count} queued)"));
+                }
+                SlashOutcome::Submit(prompt.to_owned())
+            }
+            "title" => {
+                if running {
+                    return busy("title");
+                }
+                if arg.trim().is_empty() {
+                    return SlashOutcome::Answer(
+                        title.unwrap_or_else(|| "No title set.".to_owned()),
+                    );
+                }
+                let new_title = arg.trim().to_owned();
+                lock(&session.inner).title = Some(new_title.clone());
+                self.broadcast_session_update(
+                    &session.id,
+                    json!({"sessionUpdate": "session_info_update", "title": new_title}),
+                );
+                SlashOutcome::Answer(format!("Session title set: {new_title}"))
+            }
+            "undo" => {
+                if running {
+                    return busy("undo");
+                }
+                let turns = if arg.trim().is_empty() {
+                    1usize
+                } else {
+                    match arg.trim().parse::<usize>() {
+                        Ok(value) if value > 0 => value,
+                        _ => return SlashOutcome::Answer("Usage: /undo [N]".to_owned()),
+                    }
+                };
+                let mut inner = lock(&session.inner);
+                let user_indices: Vec<usize> = inner
+                    .history
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, message)| {
+                        matches!(message, Message::User { .. }).then_some(index)
+                    })
+                    .collect();
+                if user_indices.is_empty() {
+                    return SlashOutcome::Answer("No user message to undo.".to_owned());
+                }
+                let start = user_indices[user_indices.len().saturating_sub(turns)];
+                let removed = inner.history.len() - start;
+                inner.history.truncate(start);
+                inner.message_ids.close();
+                SlashOutcome::Answer(format!(
+                    "Undid {turns} turn(s) ({removed} message(s))."
+                ))
+            }
+            "retry" => {
+                if running {
+                    return busy("retry");
+                }
+                let last = {
+                    let inner = lock(&session.inner);
+                    inner.history.iter().enumerate().rev().find_map(
+                        |(index, message)| match message {
+                            Message::User { content } => Some((index, content.clone())),
+                            _ => None,
+                        },
+                    )
+                };
+                let Some((index, content)) = last else {
+                    return SlashOutcome::Answer("No user message to retry.".to_owned());
+                };
+                if slash_commands::parse_command(&content).is_some() {
+                    return SlashOutcome::Answer("Cannot retry a slash command.".to_owned());
+                }
+                {
+                    let mut inner = lock(&session.inner);
+                    inner.history.truncate(index);
+                    inner.message_ids.close();
+                }
+                SlashOutcome::Submit(content)
+            }
+            other => SlashOutcome::Answer(format!("Unknown command: /{other}")),
+        }
     }
 
     fn emit_quick_reply(&self, _connection: &Connection, session: &SessionState, text: &str) {
@@ -2438,6 +2994,13 @@ impl AcpServer {
             connection.close();
         }
         lock(&self.inner.prompt_connections).retain(|_, connection| connection.id != connection_id);
+        {
+            let mut pending = lock(&self.inner.pending_permissions);
+            pending.retain(|_, permission| {
+                permission.viewers.retain(|id| *id != connection_id);
+                !permission.viewers.is_empty()
+            });
+        }
         let connections_empty = lock(&self.inner.connections).is_empty();
         let owned_sessions: Vec<String> = {
             let mut viewers = lock(&self.inner.viewers);
@@ -2533,6 +3096,11 @@ impl AcpServer {
     }
 }
 
+enum SlashOutcome {
+    Answer(String),
+    Submit(String),
+}
+
 #[derive(Debug)]
 struct PromptCompletion {
     result: Value,
@@ -2561,6 +3129,23 @@ fn token_usage_nonzero(usage: TokenUsage) -> bool {
         || usage.cache_write_tokens > 0
         || usage.reasoning_tokens > 0
         || usage.cache_write_1h_tokens > 0
+}
+
+fn accumulate_usage(total: TokenUsage, add: TokenUsage) -> TokenUsage {
+    TokenUsage {
+        input_tokens: total.input_tokens.saturating_add(add.input_tokens),
+        output_tokens: total.output_tokens.saturating_add(add.output_tokens),
+        cache_read_tokens: total
+            .cache_read_tokens
+            .saturating_add(add.cache_read_tokens),
+        cache_write_tokens: total
+            .cache_write_tokens
+            .saturating_add(add.cache_write_tokens),
+        reasoning_tokens: total.reasoning_tokens.saturating_add(add.reasoning_tokens),
+        cache_write_1h_tokens: total
+            .cache_write_1h_tokens
+            .saturating_add(add.cache_write_1h_tokens),
+    }
 }
 
 fn usage_json(usage: TokenUsage) -> Option<Value> {
@@ -2785,11 +3370,33 @@ where
             });
             continue;
         }
+        let method = request.method.clone();
         let response = match server.handle_request(&connection, &request).await {
             Ok(result) => acp_success(request.id.clone(), result),
             Err(error) => acp_error(request.id.clone(), &error),
         };
+        let attach_session_id = if matches!(
+            method.as_str(),
+            "session/new" | "session/load" | "session/resume" | "session/fork"
+        ) {
+            response
+                .pointer("/result/sessionId")
+                .and_then(Value::as_str)
+                .filter(|session_id| !session_id.is_empty())
+                .map(str::to_owned)
+        } else {
+            None
+        };
         connection.send_frame(response);
+        if let Some(session_id) = attach_session_id {
+            connection.send_notification(
+                "session/update",
+                json!({
+                    "sessionId": session_id,
+                    "update": slash_commands::available_commands_update(),
+                }),
+            );
+        }
     }
     let ended = server.detach_connection(connection_id);
     server.mark_sessions_ended(ended).await;

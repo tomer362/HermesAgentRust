@@ -10,6 +10,7 @@ mod cron_notepad;
 mod delivery_ledger;
 mod delivery_queue;
 mod hosted_room_attachments;
+mod hosted_room_context;
 mod hosted_room_driver;
 mod hosted_room_log;
 mod hosted_rooms;
@@ -65,15 +66,20 @@ pub use hosted_room_attachments::{
     AttachmentData, AttachmentManifestEntry, AttachmentRecord,
     MAX_ATTACHMENT_BYTES as MAX_HOSTED_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_MESSAGE,
     MAX_MESSAGE_ATTACHMENT_BYTES, MAX_TASK_ATTACHMENT_BYTES, MAX_TASK_ATTACHMENTS,
-    UNCOMMITTED_TTL_SECONDS, commit_attachment_message, put_attachment, read_attachment,
-    validate_manifest, validate_task_manifest,
+    UNCOMMITTED_TTL_SECONDS, abort_attachment_commit, commit_attachment_message, put_attachment,
+    read_attachment, validate_manifest, validate_task_manifest,
+};
+pub use hosted_room_context::{
+    CONTEXT_EVENT_KIND, MAX_NOTES_BYTES, MAX_PURPOSE_CHARS, ROUTING_MODES, context_from_payload,
+    room_context, set_hosted_room_context, validate_context,
 };
 pub use hosted_room_driver::{
     DriverLease, DriverRecovery, DriverTaskAttempt, DriverTaskId, acquire_driver_lease,
     admit_driver_task, begin_driver_task_cancel, cancel_driver_task, complete_driver_task_cancel,
-    defer_indeterminate_driver_task, get_driver_task, list_driver_tasks, recover_driver_tasks,
-    release_driver_lease, renew_driver_lease, requeue_indeterminate_driver_task,
-    resolve_indeterminate_driver_task, settle_driver_task, start_driver_task,
+    defer_indeterminate_driver_task, discard_hosted_room_task, get_driver_task, list_driver_tasks,
+    recover_driver_tasks, release_driver_lease, renew_driver_lease,
+    requeue_indeterminate_driver_task, resolve_indeterminate_driver_task, retry_hosted_room_task,
+    settle_driver_task, start_driver_task, stop_hosted_room_work,
 };
 pub use hosted_room_log::{
     HostedRoomEvent, HostedRoomRecord, append_hosted_room_event, claim_hosted_room_authority,
@@ -82,8 +88,9 @@ pub use hosted_room_log::{
     rename_hosted_room,
 };
 pub use hosted_rooms::{
-    RoomGrantScope, peer_room_grant_is_current, reserve_peer_room, revoke_room_grant_scope,
-    room_grant_is_revoked, shared_state_path,
+    HostedRoomPeerRoute, RoomGrantScope, delete_peer_routes, existing_peer_route, list_peer_routes,
+    peer_room_grant_is_current, reserve_peer_room, revoke_room_grant_scope,
+    room_grant_is_revoked, save_peer_route, shared_state_path,
 };
 pub use insights::{
     InsightsActivity, InsightsModel, InsightsOverview, InsightsPlatform, InsightsReport,

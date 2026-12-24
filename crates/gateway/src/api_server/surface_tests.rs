@@ -955,6 +955,98 @@ async fn room_grants_invite_capabilities_refresh_revoke_and_fail_closed() {
 }
 
 #[tokio::test]
+async fn room_grants_minted_and_revoked_across_http_and_rpc() {
+    let (_directory, state) = test_state();
+    let app = app(state.clone());
+
+    let capabilities = state
+        .ws_chat
+        .dispatch(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "groups.capabilities",
+            "params": {}
+        }))
+        .await
+        .expect("capabilities response");
+    assert_eq!(capabilities["result"]["room_link"]["enabled"], true);
+    assert_eq!(capabilities["result"]["room_link"]["profile"], "tester");
+
+    // A grant minted over RPC is accepted by the HTTP capabilities route.
+    let invited = state
+        .ws_chat
+        .dispatch(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "groups.peer.invite",
+            "params": {
+                "room_id": "room-rpc",
+                "home_install_id": "install-home",
+                "authority_gateway_id": "gateway-home",
+                "authority_epoch": 1,
+                "member_id": "member-rpc",
+                "ttl_seconds": 3600
+            }
+        }))
+        .await
+        .expect("invite response");
+    assert!(invited.get("error").is_none(), "{invited}");
+    let rpc_grant = invited["result"]["grant"].as_str().unwrap().to_owned();
+    let rpc_auth = format!("HermesRoom {rpc_grant}");
+    let (status, body, _) = request_headers(
+        &app,
+        Method::GET,
+        "/v1/room-members/capabilities",
+        &[("authorization", &rpc_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["room_id"], "room-rpc");
+    assert_eq!(body["member_id"], "member-rpc");
+
+    // A grant minted over HTTP can be revoked over RPC, fencing both routes.
+    let (status, body, _) = request(
+        &app,
+        Method::POST,
+        "/v1/room-members/invitations",
+        Some(KEY),
+        Some(json!({
+            "room_id": "room-http",
+            "home_install_id": "install-home",
+            "authority_gateway_id": "gateway-home",
+            "authority_epoch": 1,
+            "member_id": "member-http"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let http_grant = body["grant"].as_str().unwrap().to_owned();
+    let revoked = state
+        .ws_chat
+        .dispatch(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "groups.peer.revoke",
+            "params": {"grant": http_grant}
+        }))
+        .await
+        .expect("revoke response");
+    assert_eq!(revoked["result"]["revoked"], true, "{revoked}");
+    let http_auth = format!("HermesRoom {http_grant}");
+    let (status, body, _) = request_headers(
+        &app,
+        Method::GET,
+        "/v1/room-members/capabilities",
+        &[("authorization", &http_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["code"], "room_reauthorization_required");
+}
+
+#[tokio::test]
 async fn room_dispatch_requires_grant_and_is_scoped_on_runs() {
     let (_directory, state) = test_state();
     let app = app(state);

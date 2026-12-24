@@ -91,6 +91,64 @@ fn param_string(params: &Map<String, Value>, key: &str) -> String {
         .unwrap_or_default()
 }
 
+fn groups_changed_rooms(
+    method: &str,
+    params: &Map<String, Value>,
+    result: &Value,
+) -> Option<Option<Vec<String>>> {
+    let rooms = |room_id: String| {
+        if room_id.is_empty() {
+            None
+        } else {
+            Some(vec![room_id])
+        }
+    };
+    let from_params = || rooms(param_string(params, "room_id"));
+    let from_pointer = |pointer: &str| {
+        rooms(
+            result
+                .pointer(pointer)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        )
+    };
+    match method {
+        "groups.create" | "groups.rename" => {
+            Some(from_pointer("/room/room_id").or_else(from_params))
+        }
+        "groups.send" | "groups.context" | "groups.continue" => {
+            Some(from_pointer("/event/room_id").or_else(from_params))
+        }
+        "groups.stop" | "groups.disband" | "groups.retry" | "groups.discard"
+        | "groups.approve" | "groups.peer.register" => Some(from_params()),
+        "groups.driver" => {
+            let action = param_string(params, "action");
+            if !matches!(
+                action.as_str(),
+                "task.admit"
+                    | "task.start"
+                    | "task.settle"
+                    | "task.cancel"
+                    | "task.cancel.begin"
+                    | "task.cancel.complete"
+                    | "task.resolve"
+                    | "task.requeue"
+                    | "task.defer"
+            ) {
+                return None;
+            }
+            Some(
+                from_pointer("/task/room_id")
+                    .or_else(|| from_pointer("/attempt/identity/room_id"))
+                    .or_else(|| from_pointer("/lease/room_id"))
+                    .or_else(from_params),
+            )
+        }
+        _ => None,
+    }
+}
+
 fn default_cwd() -> String {
     std::env::var("TERMINAL_CWD")
         .ok()
@@ -157,6 +215,7 @@ struct Inner {
     requests: ServerRequestRegistry,
     mcp_flows: hermes_tools::mcp::OAuthFlowRegistry,
     subagents: Arc<Mutex<Option<Arc<hermes_runtime::subagent::BackgroundSubagentRegistry>>>>,
+    groups_broadcast_counter: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -207,6 +266,7 @@ impl RpcServer {
                 requests: ServerRequestRegistry::default(),
                 mcp_flows: hermes_tools::mcp::OAuthFlowRegistry::new(),
                 subagents,
+                groups_broadcast_counter: AtomicU64::new(1),
             }),
         }
     }
@@ -259,12 +319,62 @@ impl RpcServer {
     pub fn ready_frame(&self, websocket: bool) -> Value {
         let mut payload = Map::new();
         payload.insert("skin".to_owned(), json!({}));
-        payload.insert("change_events".to_owned(), json!(false));
+        payload.insert("change_events".to_owned(), json!(true));
         payload.insert("replay_epoch".to_owned(), json!(self.replay_epoch()));
         if websocket {
             payload.insert("heartbeat".to_owned(), json!(true));
         }
         event_frame("gateway.ready", None, Some(Value::Object(payload)))
+    }
+
+    /// Broadcast one `groups.changed` push frame to every connected socket. `room_ids` names the
+    /// rooms that moved; `None` asks every open room view to re-read process-wide state.
+    pub fn broadcast_groups_changed(&self, room_ids: Option<Vec<String>>) -> Value {
+        let payload = match room_ids {
+            Some(ids) if !ids.is_empty() => {
+                let mut ids = ids;
+                ids.sort();
+                ids.dedup();
+                json!({"room_ids": ids})
+            }
+            _ => json!({}),
+        };
+        let counter = self
+            .inner
+            .groups_broadcast_counter
+            .fetch_add(1, Ordering::Relaxed);
+        let mut payload = payload;
+        if let Some(object) = payload.as_object_mut() {
+            object.insert(
+                "broadcast_id".to_owned(),
+                json!(format!("{}:{counter}", self.replay_epoch())),
+            );
+        }
+        let frame = event_frame("groups.changed", None, Some(payload));
+        let peers: Vec<(u64, Peer)> = lock(&self.inner.peers)
+            .iter()
+            .map(|(id, peer)| (*id, peer.clone()))
+            .collect();
+        let mut dropped = Vec::new();
+        for (id, peer) in peers {
+            match peer.tx.try_send(frame.clone()) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    peer.closed.cancel();
+                    dropped.push(id);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => dropped.push(id),
+            }
+        }
+        if !dropped.is_empty() {
+            let mut registry = lock(&self.inner.peers);
+            for id in &dropped {
+                if let Some(peer) = registry.remove(id) {
+                    peer.closed.cancel();
+                }
+            }
+        }
+        frame
     }
 
     pub(crate) fn open_peer(&self, capacity: usize) -> (Peer, mpsc::Receiver<Value>) {
@@ -438,7 +548,11 @@ impl RpcServer {
             "bot_relay.deliver" => self.bot_relay_deliver(params)?,
             "bot_delivery.list" => self.bot_delivery_list(params)?,
             method if method.starts_with("groups.") => {
-                crate::groups::handle(&self.inner.profile_root, method, params)?
+                let result = crate::groups::handle(&self.inner.profile_root, method, params).await?;
+                if let Some(room_ids) = groups_changed_rooms(method, params, &result) {
+                    let _ = self.broadcast_groups_changed(room_ids);
+                }
+                result
             }
             "prompt.submit" => {
                 return self.prompt_submit(request, peer).await;

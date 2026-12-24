@@ -1240,6 +1240,321 @@ pub fn requeue_indeterminate_driver_task(
     Ok(view)
 }
 
+/// Stop a room: append the idempotent `room.stop_requested` fence and cancel stoppable tasks.
+///
+/// Queued/deferred tasks are cancelled directly; running/indeterminate tasks enter the durable
+/// two-phase `stopping` state under the next cancel generation. Already-stopping tasks keep their
+/// persisted cancellation and count as targeted while the fence is new. Returns the target count.
+pub fn stop_hosted_room_work(
+    profile_root: &Path,
+    room_id: &str,
+    expected_gateway_id: &str,
+    expected_epoch: i64,
+    cancel_id: &str,
+    now: f64,
+) -> Result<i64, String> {
+    let cancel_id = validate_identifier(cancel_id, "cancel_id")?;
+    let room_id = validate_identifier(room_id, "room_id")?;
+    let actor_json = json!({"kind": "gateway", "id": expected_gateway_id}).to_string();
+    let payload_json = json!({"cancel_id": cancel_id}).to_string();
+    let digest: String = {
+        use sha2::Digest;
+        sha2::Sha256::digest(cancel_id.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    };
+    let event_id = format!("room-stop:{}", &digest[..32]);
+    let event = crate::hosted_room_log::append_hosted_room_event(
+        profile_root,
+        &room_id,
+        &event_id,
+        "room.stop_requested",
+        &actor_json,
+        &payload_json,
+        expected_gateway_id,
+        expected_epoch,
+        None,
+        now,
+    )?;
+    let mut connection = open_driver_db(profile_root)?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(store_error)?;
+    require_room_authority(
+        &transaction,
+        &room_id,
+        expected_gateway_id,
+        expected_epoch,
+    )?;
+    let mut statement = transaction
+        .prepare(
+            "SELECT task_id, thread_id, turn_id, status, cancel_generation, source_event_seq, \
+             cancel_id FROM hosted_room_driver_tasks WHERE room_id = ?1 AND status IN \
+             ('queued', 'running', 'indeterminate', 'stopping', 'deferred') \
+             ORDER BY admitted_order ASC",
+        )
+        .map_err(store_error)?;
+    let rows: Vec<(String, String, String, String, i64, i64, Option<String>)> = statement
+        .query_map([&room_id], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+            ))
+        })
+        .map_err(store_error)?
+        .collect::<Result<_, _>>()
+        .map_err(store_error)?;
+    drop(statement);
+    let mut cancelled = 0i64;
+    for (task_id, thread_id, turn_id, status, cancel_generation, source_event_seq, existing_cancel) in
+        rows
+    {
+        if source_event_seq >= event.seq {
+            continue;
+        }
+        match status.as_str() {
+            "queued" | "deferred" => {
+                transaction
+                    .execute(
+                        "UPDATE hosted_room_driver_tasks SET status = 'cancelled', \
+                         cancel_generation = cancel_generation + 1, cancel_id = ?5, \
+                         terminal_at = ?6, updated_at = ?6 WHERE room_id = ?1 AND task_id = ?2 \
+                         AND thread_id = ?3 AND turn_id = ?4 AND status IN ('queued', 'deferred')",
+                        params![room_id, task_id, thread_id, turn_id, cancel_id, now],
+                    )
+                    .map_err(store_error)?;
+                cancelled += 1;
+            }
+            "running" | "indeterminate" => {
+                transaction
+                    .execute(
+                        "UPDATE hosted_room_driver_tasks SET status = 'stopping', \
+                         cancel_generation = cancel_generation + 1, cancel_id = ?5, \
+                         updated_at = ?6 WHERE room_id = ?1 AND task_id = ?2 \
+                         AND thread_id = ?3 AND turn_id = ?4 AND status IN ('running', 'indeterminate')",
+                        params![room_id, task_id, thread_id, turn_id, cancel_id, now],
+                    )
+                    .map_err(store_error)?;
+                cancelled += 1;
+            }
+            "stopping" => {
+                // Join the already persisted stop generation rather than minting another one.
+                let _ = (cancel_generation, existing_cancel);
+                cancelled += 1;
+            }
+            _ => {}
+        }
+    }
+    transaction.commit().map_err(store_error)?;
+    Ok(cancelled)
+}
+
+/// Retry one `deferred` attempt after explicit user confirmation.
+pub fn retry_hosted_room_task(
+    profile_root: &Path,
+    room_id: &str,
+    expected_gateway_id: &str,
+    expected_epoch: i64,
+    task_id: &str,
+    member_id: Option<&str>,
+    execution_generation: Option<i64>,
+    now: f64,
+) -> Result<Value, String> {
+    let room_id = validate_identifier(room_id, "room_id")?;
+    let task_id = validate_identifier(task_id, "task_id")?;
+    if let Some(member_id) = member_id {
+        validate_identifier(member_id, "member_id")?;
+    }
+    if let Some(generation) = execution_generation
+        && generation < 1
+    {
+        return Err("execution_generation must be a positive integer".to_owned());
+    }
+    let mut connection = open_driver_db(profile_root)?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(store_error)?;
+    require_room_authority(
+        &transaction,
+        &room_id,
+        expected_gateway_id,
+        expected_epoch,
+    )?;
+    let row: Option<(String, String, String, String, String, i64, i64)> = transaction
+        .query_row(
+            "SELECT task_id, thread_id, turn_id, target_profile, status, execution_generation, \
+             cancel_generation FROM hosted_room_driver_tasks WHERE room_id = ?1 AND task_id = ?2 \
+             ORDER BY admitted_order ASC LIMIT 1",
+            params![room_id, task_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(store_error)?;
+    let Some((task_id, thread_id, turn_id, target_profile, status, generation, cancel_generation)) =
+        row
+    else {
+        return Err("no retryable room task matches task_id".to_owned());
+    };
+    if member_id.is_some_and(|member| member != target_profile) {
+        return Err("stale_generation".to_owned());
+    }
+    if execution_generation.is_some_and(|expected| expected != generation) {
+        return Err("stale_generation".to_owned());
+    }
+    let identity = DriverTaskId {
+        room_id: room_id.clone(),
+        task_id,
+        thread_id,
+        turn_id,
+    };
+    if status == "queued" {
+        let mut replay = task_view(&transaction, &identity)?
+            .ok_or_else(|| "driver task not found".to_owned())?;
+        if let Some(object) = replay.as_object_mut() {
+            object.insert("idempotent".to_owned(), json!(true));
+        }
+        return Ok(replay);
+    }
+    if status == "indeterminate" {
+        return Err("unknown_execution".to_owned());
+    }
+    if status != "deferred" {
+        return Err("stale_generation".to_owned());
+    }
+    let _ = cancel_generation;
+    transaction
+        .execute(
+            "UPDATE hosted_room_driver_tasks SET status = 'queued', run_gateway_id = NULL, \
+             run_process_generation = NULL, run_lease_generation = NULL, cancel_id = NULL, \
+             result_json = NULL, updated_at = ?5 WHERE room_id = ?1 AND task_id = ?2 \
+             AND thread_id = ?3 AND turn_id = ?4 AND status = 'deferred'",
+            params![room_id, identity.task_id, identity.thread_id, identity.turn_id, now],
+        )
+        .map_err(store_error)?;
+    let mut view = task_view(&transaction, &identity)?
+        .ok_or_else(|| "requeued task could not be reloaded".to_owned())?;
+    if let Some(object) = view.as_object_mut() {
+        object.insert("idempotent".to_owned(), json!(false));
+    }
+    transaction.commit().map_err(store_error)?;
+    Ok(view)
+}
+
+/// Discard one exact `indeterminate` attempt after explicit user confirmation.
+#[allow(clippy::too_many_arguments)]
+pub fn discard_hosted_room_task(
+    profile_root: &Path,
+    room_id: &str,
+    expected_gateway_id: &str,
+    expected_epoch: i64,
+    task_id: &str,
+    member_id: &str,
+    execution_generation: i64,
+    now: f64,
+) -> Result<(Value, bool), String> {
+    let room_id = validate_identifier(room_id, "room_id")?;
+    let task_id = validate_identifier(task_id, "task_id")?;
+    let member_id = validate_identifier(member_id, "member_id")?;
+    if execution_generation < 1 {
+        return Err("execution_generation must be a positive integer".to_owned());
+    }
+    let cancel_id = format!("discard:{execution_generation}");
+    let mut connection = open_driver_db(profile_root)?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(store_error)?;
+    require_room_authority(
+        &transaction,
+        &room_id,
+        expected_gateway_id,
+        expected_epoch,
+    )?;
+    let row: Option<(String, String, String, String, i64, String, Option<String>)> = transaction
+        .query_row(
+            "SELECT task_id, thread_id, turn_id, target_profile, execution_generation, status, \
+             cancel_id FROM hosted_room_driver_tasks WHERE room_id = ?1 AND task_id = ?2 \
+             ORDER BY admitted_order ASC LIMIT 1",
+            params![room_id, task_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(store_error)?;
+    let Some((task_id, thread_id, turn_id, target_profile, generation, status, existing_cancel)) =
+        row
+    else {
+        return Err("stale_generation".to_owned());
+    };
+    if target_profile != member_id || generation != execution_generation {
+        return Err("stale_generation".to_owned());
+    }
+    let identity = DriverTaskId {
+        room_id,
+        task_id,
+        thread_id,
+        turn_id,
+    };
+    if status == "cancelled" && existing_cancel.as_deref() == Some(cancel_id.as_str()) {
+        let mut replay = task_view(&transaction, &identity)?
+            .ok_or_else(|| "driver task not found".to_owned())?;
+        if let Some(object) = replay.as_object_mut() {
+            object.insert("idempotent".to_owned(), json!(true));
+        }
+        return Ok((replay, true));
+    }
+    if status != "indeterminate" {
+        return Err("stale_generation".to_owned());
+    }
+    transaction
+        .execute(
+            "UPDATE hosted_room_driver_tasks SET status = 'cancelled', \
+             cancel_generation = cancel_generation + 1, cancel_id = ?5, terminal_at = ?6, \
+             updated_at = ?6 WHERE room_id = ?1 AND task_id = ?2 AND thread_id = ?3 \
+             AND turn_id = ?4 AND status = 'indeterminate'",
+            params![
+                identity.room_id,
+                identity.task_id,
+                identity.thread_id,
+                identity.turn_id,
+                cancel_id,
+                now
+            ],
+        )
+        .map_err(store_error)?;
+    let mut view = task_view(&transaction, &identity)?
+        .ok_or_else(|| "discarded task could not be reloaded".to_owned())?;
+    if let Some(object) = view.as_object_mut() {
+        object.insert("idempotent".to_owned(), json!(false));
+    }
+    transaction.commit().map_err(store_error)?;
+    Ok((view, false))
+}
+
 /// Fence an uncertain attempt as `deferred` with a retryable reason; the same deferral replays.
 #[allow(clippy::too_many_arguments)]
 pub fn defer_indeterminate_driver_task(
