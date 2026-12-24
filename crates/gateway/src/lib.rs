@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod api_server;
+pub mod approval;
 pub mod authz;
 pub mod background_review;
 pub mod chunking;

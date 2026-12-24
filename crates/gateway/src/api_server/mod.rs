@@ -26,7 +26,7 @@ use hermes_contracts::{Message, TokenUsage, TurnEvent};
 use hermes_providers::ChatModel;
 use hermes_providers::prompt_cache_lifecycle::ClockStore as _;
 use hermes_providers::{ApiMode, auxiliary, custom as providers};
-use hermes_runtime::approval::{ApprovalRequest, ApprovalScope, SessionApprovals};
+use hermes_runtime::approval::{ApprovalPrompt, ApprovalRequest, ApprovalScope, SessionApprovals};
 use hermes_runtime::{
     AdapterError, ApprovalDecision, CommittedTurn, Session, ToolDispatcher, ToolPreparation,
     TurnError, TurnInput, TurnLimits, run_turn, run_turn_steered,
@@ -1167,6 +1167,8 @@ struct TurnSurfaces {
     /// Messaging turns expose the clarify tool from the default bundle; API streams require an
     /// explicit `platform_toolsets` opt-in so their advertised tool list stays unchanged.
     clarify_default: bool,
+    /// Approval prompt surface for turns that are not API streams (messaging turns).
+    approval: Option<Arc<dyn ApprovalPrompt>>,
     messenger: Option<Arc<dyn hermes_tools::messaging::PlatformMessenger>>,
     messaging_context: Option<hermes_tools::messaging::MessagingContext>,
 }
@@ -1353,6 +1355,7 @@ struct GatewayTools {
 }
 
 /// What a streamed request hands to its turn so a tool call can prompt its client.
+#[derive(Clone)]
 struct StreamSetup {
     registry: Arc<ApprovalRegistry>,
     clarify: Arc<crate::clarify::ClarifyRegistry>,
@@ -1378,7 +1381,7 @@ impl ToolDispatcher for GatewayTools {
             let prompt = self.approval.as_ref().map(|stream| {
                 (
                     &stream.approvals,
-                    &stream.prompt as &dyn hermes_runtime::approval::ApprovalPrompt,
+                    stream.prompt.as_ref() as &dyn ApprovalPrompt,
                 )
             });
             return self.inner.approve_terminal(session, call, prompt).await;
@@ -1406,7 +1409,7 @@ impl ToolDispatcher for GatewayTools {
         };
         stream
             .approvals
-            .decide(session, &question, Some(&stream.prompt))
+            .decide(session, &question, Some(stream.prompt.as_ref()))
             .await
     }
 
@@ -1481,6 +1484,11 @@ async fn prepare_gateway_turn_with_surfaces(
 ) -> Result<PreparedGatewayTurn> {
     let mut surfaces = surfaces;
     let streaming = stream.is_some();
+    let approval_timeout = if streaming || surfaces.approval.is_some() {
+        Some(hermes_tools::write_file::prompt_timeout(profile_root.to_path_buf()).await)
+    } else {
+        None
+    };
     if let Some(stream) = stream.as_ref()
         && surfaces.clarify.is_none()
     {
@@ -1872,25 +1880,32 @@ async fn prepare_gateway_turn_with_surfaces(
         &config.custom_providers,
         &config.native,
     );
-    if let Some(stream) = stream {
+    if let Some(timeout) = approval_timeout {
+        let prompt: Arc<dyn ApprovalPrompt> = if let Some(stream) = stream.as_ref() {
+            Arc::new(SsePrompt {
+                registry: Arc::clone(&stream.registry),
+                run_id: stream.run_id.clone(),
+                session_id: session.id().to_string(),
+                timeout_seconds: timeout.as_secs(),
+                events: stream.events.clone(),
+            })
+        } else {
+            surfaces
+                .approval
+                .clone()
+                .expect("an approval surface is present when approval_timeout is set")
+        };
         let grants = hermes_sqlite::SqliteApprovalGrants::open(profile_root.to_path_buf())
             .await
             .map_err(anyhow::Error::from_boxed)
             .context("open profile approval store")?;
-        let timeout = hermes_tools::write_file::prompt_timeout(profile_root.to_path_buf()).await;
         tools.approval = Some(StreamApprovals {
             approvals: SessionApprovals::with_shared_grants(
                 session.id().clone(),
                 timeout,
                 Arc::new(grants),
             ),
-            prompt: SsePrompt {
-                registry: stream.registry,
-                run_id: stream.run_id,
-                session_id: session.id().to_string(),
-                timeout_seconds: timeout.as_secs(),
-                events: stream.events,
-            },
+            prompt,
         });
     }
     // A resumed session supplies its own history; request history only seeds a fresh one.
@@ -2046,6 +2061,7 @@ impl AgentTurnRunner {
         let surfaces = TurnSurfaces {
             clarify: request.clarify.clone(),
             clarify_default: true,
+            approval: request.approval.clone(),
             messenger: self.messenger.clone(),
             messaging_context: Some(messaging),
         };
@@ -2923,6 +2939,7 @@ mod tests {
         let surfaces = TurnSurfaces {
             clarify: Some(Arc::new(FakeClarify)),
             clarify_default: true,
+            approval: None,
             messenger: Some(Arc::new(FakeMessenger)),
             messaging_context: Some(hermes_tools::messaging::MessagingContext {
                 allowed_targets: vec!["telegram:2".to_owned()],

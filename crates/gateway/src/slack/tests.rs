@@ -1607,3 +1607,119 @@ async fn clarify_block_action_resolves_live_registry_and_refuses_unauthorized() 
     );
     assert!(registry.get_pending("cid1").is_none());
 }
+
+#[tokio::test]
+async fn shared_approval_blocks_authorize_resolve_and_retire_card() {
+    let (fake, base) = server().await;
+    let adapter =
+        Arc::new(platform(&base).with_env(|name| {
+            (name == "SLACK_ALLOWED_USERS").then(|| "U_OWNER,U_GUEST".to_owned())
+        }));
+    assert!(adapter.connect().await.unwrap());
+    let registry = Arc::new(crate::approval::ApprovalRegistry::default());
+    adapter.attach_approval_registry(registry.clone());
+    let request_id = registry.register_pending(crate::approval::NewApproval {
+        session_key: "sess-shared",
+        tool_name: "terminal",
+        description: "rm -rf /important",
+        allow_once: true,
+        allow_session: true,
+        allow_permanent: true,
+        smart_denied: false,
+        authority: crate::approval::ApprovalAuthority {
+            requester_id: "U_OWNER".to_owned(),
+            requester_name: "Owner".to_owned(),
+            chat_type: "group".to_owned(),
+            approvers: vec!["U_OWNER".to_owned()],
+        },
+        source: None,
+    });
+    let card = crate::approval::ApprovalCard {
+        request_id: request_id.clone(),
+        session_key: "sess-shared".to_owned(),
+        command: "rm -rf /important".to_owned(),
+        description: Some("dangerous".to_owned()),
+        allow_once: true,
+        allow_session: true,
+        allow_permanent: true,
+        smart_denied: false,
+        timeout: Duration::from_secs(90),
+    };
+    let approval = adapter.send_approval_card("C1", &card, None).await;
+    assert!(approval.success);
+    let ts = approval.message_id.unwrap();
+    let posted = fake.bodies("chat.postMessage").pop().unwrap();
+    let blocks = posted["blocks"].clone();
+    let payload = |user: &str, name: &str| {
+        json!({
+            "type": "block_actions",
+            "channel": {"id": "C1"},
+            "user": {"id": user, "name": name},
+            "message": {"ts": ts, "blocks": blocks.clone()},
+            "actions": [{"action_id": "hermes_approve_once", "value": "sess-shared"}],
+        })
+    };
+    // Allowed member but not the requester: silent refusal leaves the request pending.
+    let updates_before = fake.bodies("chat.update").len();
+    assert!(
+        adapter
+            .handle_block_actions(&payload("U_GUEST", "guest"))
+            .await
+            .is_none()
+    );
+    assert_eq!(fake.bodies("chat.update").len(), updates_before);
+    assert!(registry.get_pending(&request_id).is_some());
+    assert!(adapter.interaction_decisions().is_empty());
+
+    let decision = adapter
+        .handle_block_actions(&payload("U_OWNER", "owner"))
+        .await
+        .unwrap();
+    assert_eq!(decision["choice"], json!("once"));
+    assert_eq!(decision["session_key"], json!("sess-shared"));
+    assert!(registry.get_pending(&request_id).is_none());
+    let update = fake.bodies("chat.update").pop().unwrap();
+    assert!(
+        update["blocks"]
+            .to_string()
+            .contains("Approved once by owner")
+    );
+    assert!(!update["blocks"].to_string().contains("hermes_approve_once"));
+
+    // Retiring a timed-out card rewrites it with a context notice and no action buttons.
+    let second = registry.register_pending(crate::approval::NewApproval {
+        session_key: "sess-shared",
+        tool_name: "terminal",
+        description: "second command",
+        allow_once: true,
+        allow_session: true,
+        allow_permanent: true,
+        smart_denied: false,
+        authority: crate::approval::ApprovalAuthority::default(),
+        source: None,
+    });
+    let card = crate::approval::ApprovalCard {
+        request_id: second.clone(),
+        session_key: "sess-shared".to_owned(),
+        command: "second command".to_owned(),
+        description: None,
+        allow_once: true,
+        allow_session: true,
+        allow_permanent: true,
+        smart_denied: false,
+        timeout: Duration::from_secs(90),
+    };
+    assert!(adapter.send_approval_card("C1", &card, None).await.success);
+    registry.settle_timeout(&second);
+    adapter
+        .retire_approval_card(&second, crate::approval::APPROVAL_CANCELLED_NOTICE)
+        .await;
+    let update = fake.bodies("chat.update").pop().unwrap();
+    assert_eq!(update["blocks"][1]["type"], json!("context"));
+    assert!(
+        update["blocks"][1]["elements"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(crate::approval::APPROVAL_CANCELLED_NOTICE)
+    );
+}
