@@ -1,35 +1,69 @@
 //! The model-facing `vision_analyze` and `video_analyze` tools.
 //!
-//! Ports the bounded OpenAI-compatible auxiliary-vision slice of `tools/vision_tools.py` and
-//! `tools/image_source.py`: file/URL/data-URL validation, credential-read blocking, base64
-//! request payloads (`image_url` / `video_url` content parts), provider response parsing and
-//! upstream error classification. Provider endpoint/model/key are injectable through
-//! `auxiliary.vision` config and the legacy `AUXILIARY_*` / provider environment variables.
+//! Ports the bounded multimodal slice of `tools/vision_tools.py`,
+//! `tools/vision_tools_image_prep.py` and `tools/image_source.py`: file/URL/data-URL
+//! validation, credential-read blocking, region crop + downscale disclosure, base64 request
+//! payloads (`image_url` / `video_url` content parts), native Anthropic Messages and Gemini
+//! `generateContent` request shapes, video container metadata parsing and optional frame
+//! extraction through an injectable command seam. Provider endpoint/model/key are injectable
+//! through `auxiliary.vision` config and the legacy `AUXILIARY_*` / provider environment
+//! variables.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
 
+use crate::command_runner::{CommandRunner, ProcessCommandRunner};
+use crate::image_codec::{self, CropOffset, ScaleInfo};
 use crate::media::{self, MediaKind, pretty, resolve_media, timeout_secs};
+use crate::video_probe::{self, MAX_EXTRACTED_FRAMES};
 
 pub const VISION_TOOL: &str = "vision_analyze";
 pub const VIDEO_TOOL: &str = "video_analyze";
 const MAX_BASE64_BYTES: usize = 20 * 1024 * 1024;
 const MAX_VIDEO_BASE64_BYTES: usize = 50 * 1024 * 1024;
+const RESIZE_TARGET_BYTES: usize = 5 * 1024 * 1024;
 const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 const DEFAULT_OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 const DEFAULT_XAI_BASE_URL: &str = "https://api.x.ai/v1";
+const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+#[derive(Clone, Debug)]
+struct MediaPart {
+    mime: String,
+    base64: String,
+}
+
+#[derive(Clone, Debug)]
+struct VisionPayload {
+    prompt: String,
+    parts: Vec<MediaPart>,
+    video_url_part: bool,
+}
 
 pub struct VisionAnalyze {
     profile: PathBuf,
+    command_runner: Arc<dyn CommandRunner>,
 }
 
 impl VisionAnalyze {
     pub fn new(profile: &Path) -> Self {
         Self {
             profile: profile.to_owned(),
+            command_runner: Arc::new(ProcessCommandRunner),
+        }
+    }
+
+    pub fn with_command_runner(&self, runner: Arc<dyn CommandRunner>) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            command_runner: runner,
         }
     }
 
@@ -51,6 +85,7 @@ impl VisionAnalyze {
                 "OPENROUTER_API_KEY",
                 "GEMINI_API_KEY",
                 "GOOGLE_API_KEY",
+                "ANTHROPIC_API_KEY",
                 "XAI_API_KEY",
             ]
             .iter()
@@ -99,6 +134,12 @@ impl VisionAnalyze {
                     "question": {
                         "type": "string",
                         "description": "Your specific question about the video. The AI will describe what happens in the video and answer your question."
+                    },
+                    "frame_count": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_EXTRACTED_FRAMES,
+                        "description": "Optional: extract this many evenly-spaced PNG frames via ffmpeg and analyze the frames as images instead of sending the video container."
                     }
                 },
                 "required": ["video_url", "question"]
@@ -115,18 +156,28 @@ impl VisionAnalyze {
             .get("question")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if let Some(region) = arguments.get("region") {
-            let valid = region.as_array().is_some_and(|items| {
-                items.len() == 4
-                    && items.iter().all(Value::is_i64)
-                    && items[0].as_i64().unwrap() < items[2].as_i64().unwrap()
-                    && items[1].as_i64().unwrap() < items[3].as_i64().unwrap()
-            });
-            if !valid {
-                let error = "Error analyzing image: region must be [x1, y1, x2, y2] with x1 < x2 and y1 < y2";
-                return error_envelope("image", error, None);
+        let region_values: Option<[i64; 4]> = match arguments.get("region") {
+            None | Some(Value::Null) => None,
+            Some(region) => {
+                let valid = region.as_array().is_some_and(|items| {
+                    items.len() == 4
+                        && items.iter().all(Value::is_i64)
+                        && items[0].as_i64().unwrap() < items[2].as_i64().unwrap()
+                        && items[1].as_i64().unwrap() < items[3].as_i64().unwrap()
+                });
+                if !valid {
+                    let error = "Error analyzing image: region must be [x1, y1, x2, y2] with x1 < x2 and y1 < y2";
+                    return error_envelope("image", error, None);
+                }
+                let items = region.as_array().unwrap();
+                Some([
+                    items[0].as_i64().unwrap(),
+                    items[1].as_i64().unwrap(),
+                    items[2].as_i64().unwrap(),
+                    items[3].as_i64().unwrap(),
+                ])
             }
-        }
+        };
         let prompt = format!(
             "Fully describe and explain everything about this image, then answer the following question:\n\n{question}"
         );
@@ -144,7 +195,63 @@ impl VisionAnalyze {
                 return error_envelope("image", &format!("Error analyzing image: {error}"), None);
             }
         };
-        let data = media::data_url(&resolved.bytes, &resolved.mime);
+        let mut bytes = resolved.bytes;
+        let mut mime = resolved.mime;
+        let mut crop_offset: Option<CropOffset> = None;
+        if let Some([x1, y1, x2, y2]) = region_values {
+            let (image, _) = match image_codec::decode_image(&bytes) {
+                Ok(image) => image,
+                Err(_) => {
+                    return error_envelope(
+                        "image",
+                        "Error analyzing image: region cropping requires a decodable PNG or BMP image in this port; convert the image to PNG and retry, or omit the region parameter.",
+                        None,
+                    );
+                }
+            };
+            let clamped_x = x1.clamp(0, image.width() as i64) as u32;
+            let clamped_y = y1.clamp(0, image.height() as i64) as u32;
+            let clamped_x2 = x2.clamp(0, image.width() as i64) as u32;
+            let clamped_y2 = y2.clamp(0, image.height() as i64) as u32;
+            let cropped = match image.crop(x1, y1, x2, y2) {
+                Ok(cropped) => cropped,
+                Err(error) => {
+                    return error_envelope(
+                        "image",
+                        &format!("Error analyzing image: {error}"),
+                        None,
+                    );
+                }
+            };
+            bytes = match image_codec::encode_png(&cropped) {
+                Ok(encoded) => encoded,
+                Err(error) => {
+                    return error_envelope(
+                        "image",
+                        &format!("Error analyzing image: Failed to crop region: {error}"),
+                        None,
+                    );
+                }
+            };
+            mime = "image/png".to_owned();
+            crop_offset = Some(CropOffset {
+                x: clamped_x,
+                y: clamped_y,
+                width: clamped_x2.saturating_sub(clamped_x),
+                height: clamped_y2.saturating_sub(clamped_y),
+            });
+        }
+        let mut scale_info: Option<ScaleInfo> = None;
+        let mut data = media::data_url(&bytes, &mime);
+        if data.len() > MAX_BASE64_BYTES
+            && let Ok((resized, resized_mime, scale)) =
+                image_codec::resize_for_vision(&bytes, &mime, MAX_BASE64_BYTES, None)
+        {
+            bytes = resized;
+            mime = resized_mime;
+            scale_info = scale;
+            data = media::data_url(&bytes, &mime);
+        }
         if data.len() > MAX_BASE64_BYTES {
             let error = format!(
                 "Error analyzing image: Image too large for API: base64 payload is {:.1} MB (limit 20 MB). Use a smaller JPEG/PNG and retry.",
@@ -153,18 +260,55 @@ impl VisionAnalyze {
             return error_envelope("image", &error, None);
         }
         let model = self.resolve_model(false);
+        let provider = self.provider_name();
         let (base_url, api_key) = self.provider_endpoint();
-        let messages = media_messages(&prompt, "image_url", &data);
-        let result = match self
+        let encoded = BASE64.encode(&bytes);
+        let part = MediaPart {
+            mime: mime.clone(),
+            base64: encoded,
+        };
+        let mut payload = VisionPayload {
+            prompt: prompt.clone(),
+            parts: vec![part],
+            video_url_part: false,
+        };
+        let mut result = self
             .call_vision(
+                &provider,
                 &base_url,
                 api_key.as_deref(),
                 &model,
-                messages,
+                &payload,
                 config.vision.timeout_secs,
+                false,
             )
-            .await
+            .await;
+        if let Err(error) = &result
+            && is_image_size_error(error)
+            && data.len() > RESIZE_TARGET_BYTES
+            && let Ok((resized, resized_mime, scale)) =
+                image_codec::resize_for_vision(&bytes, &mime, RESIZE_TARGET_BYTES, None)
         {
+            bytes = resized;
+            mime = resized_mime;
+            scale_info = scale;
+            payload.parts = vec![MediaPart {
+                mime: mime.clone(),
+                base64: BASE64.encode(&bytes),
+            }];
+            result = self
+                .call_vision(
+                    &provider,
+                    &base_url,
+                    api_key.as_deref(),
+                    &model,
+                    &payload,
+                    config.vision.timeout_secs,
+                    false,
+                )
+                .await;
+        }
+        let result = match result {
             Ok(text) => text,
             Err(error) => {
                 return error_envelope(
@@ -174,12 +318,21 @@ impl VisionAnalyze {
                 );
             }
         };
+        let scale_note = image_codec::build_scale_note(scale_info.as_ref(), crop_offset.as_ref());
         let analysis = if result.trim().is_empty() {
             "There was a problem with the request and the image could not be analyzed.".to_owned()
         } else {
             crate::redact::redact_sensitive_text(&result, false)
         };
-        pretty(&json!({"success": true, "analysis": analysis}))
+        let analysis = match &scale_note {
+            Some(note) => format!("[{note}] {analysis}"),
+            None => analysis,
+        };
+        let mut envelope = json!({"success": true, "analysis": analysis});
+        if let Some(note) = scale_note {
+            envelope["scale_note"] = json!(note);
+        }
+        pretty(&envelope)
     }
 
     pub async fn invoke_video(&self, arguments: &Value) -> String {
@@ -206,20 +359,138 @@ impl VisionAnalyze {
                     );
                 }
             };
-        let data = media::data_url(&resolved.bytes, &resolved.mime);
-        if data.len() > MAX_VIDEO_BASE64_BYTES {
-            let error = format!(
-                "Error analyzing video: Video too large for API: base64 payload is {:.1} MB (limit 50 MB). Compress or trim the video and retry.",
-                data.len() as f64 / (1024.0 * 1024.0)
-            );
-            return error_envelope("video", &error, None);
-        }
+        let metadata = video_probe::parse_video_metadata(&resolved.bytes);
+        let frame_count = match arguments.get("frame_count") {
+            None | Some(Value::Null) => None,
+            Some(value) => match value.as_u64() {
+                Some(count) if (1..=MAX_EXTRACTED_FRAMES as u64).contains(&count) => {
+                    Some(count as usize)
+                }
+                _ => {
+                    return error_envelope(
+                        "video",
+                        &format!(
+                            "Error analyzing video: frame_count must be between 1 and {MAX_EXTRACTED_FRAMES}"
+                        ),
+                        None,
+                    );
+                }
+            },
+        };
         let model = self.resolve_model(true);
+        let provider = self.provider_name();
         let (base_url, api_key) = self.provider_endpoint();
-        let messages = media_messages(&prompt, "video_url", &data);
         let timeout = config.vision.timeout_secs.max(180);
+        let mut frame_count_result = None;
+        let payload = if let Some(count) = frame_count {
+            let cache_dir = self.profile.join("cache/vision");
+            if let Err(error) = std::fs::create_dir_all(&cache_dir) {
+                return error_envelope(
+                    "video",
+                    &format!("Error analyzing video: could not prepare frame cache: {error}"),
+                    None,
+                );
+            }
+            let temp = match tempfile::Builder::new()
+                .prefix("hermes-video-")
+                .tempdir_in(&cache_dir)
+            {
+                Ok(temp) => temp,
+                Err(error) => {
+                    return error_envelope(
+                        "video",
+                        &format!("Error analyzing video: could not create frame tempdir: {error}"),
+                        None,
+                    );
+                }
+            };
+            let extension = if resolved.mime.contains("webm") {
+                "webm"
+            } else {
+                "mp4"
+            };
+            let input_path = temp.path().join(format!("input.{extension}"));
+            if let Err(error) = std::fs::write(&input_path, &resolved.bytes) {
+                return error_envelope(
+                    "video",
+                    &format!("Error analyzing video: could not stage video bytes: {error}"),
+                    None,
+                );
+            }
+            let frame_dir = temp.path().join("frames");
+            let frames = match video_probe::extract_frames_with_runner(
+                self.command_runner.as_ref(),
+                &self.profile,
+                &input_path,
+                metadata.duration_seconds,
+                count,
+                &frame_dir,
+            )
+            .await
+            {
+                Ok(frames) => frames,
+                Err(error) => {
+                    return error_envelope(
+                        "video",
+                        &format!("Error analyzing video: {error}"),
+                        None,
+                    );
+                }
+            };
+            let mut parts = Vec::new();
+            for frame in &frames {
+                let bytes = match std::fs::read(frame) {
+                    Ok(bytes) if !bytes.is_empty() => bytes,
+                    _ => {
+                        return error_envelope(
+                            "video",
+                            "Error analyzing video: extracted frame was empty",
+                            None,
+                        );
+                    }
+                };
+                let mime = media::sniff_image_mime(&bytes)
+                    .unwrap_or("image/png")
+                    .to_owned();
+                parts.push(MediaPart {
+                    mime,
+                    base64: BASE64.encode(bytes),
+                });
+            }
+            frame_count_result = Some(parts.len());
+            VisionPayload {
+                prompt: prompt.clone(),
+                parts,
+                video_url_part: false,
+            }
+        } else {
+            let data = media::data_url(&resolved.bytes, &resolved.mime);
+            if data.len() > MAX_VIDEO_BASE64_BYTES {
+                let error = format!(
+                    "Error analyzing video: Video too large for API: base64 payload is {:.1} MB (limit 50 MB). Compress or trim the video and retry.",
+                    data.len() as f64 / (1024.0 * 1024.0)
+                );
+                return error_envelope("video", &error, None);
+            }
+            VisionPayload {
+                prompt: prompt.clone(),
+                parts: vec![MediaPart {
+                    mime: resolved.mime.clone(),
+                    base64: BASE64.encode(&resolved.bytes),
+                }],
+                video_url_part: true,
+            }
+        };
         let result = match self
-            .call_vision(&base_url, api_key.as_deref(), &model, messages, timeout)
+            .call_vision(
+                &provider,
+                &base_url,
+                api_key.as_deref(),
+                &model,
+                &payload,
+                timeout,
+                frame_count_result.is_none(),
+            )
             .await
         {
             Ok(text) => text,
@@ -236,14 +507,21 @@ impl VisionAnalyze {
         } else {
             crate::redact::redact_sensitive_text(&result, false)
         };
+        let mut media_info = json!({
+            "kind": "video",
+            "mime": resolved.mime,
+            "bytes": resolved.bytes.len()
+        });
+        if metadata != Default::default() {
+            media_info["metadata"] = metadata.to_json();
+        }
+        if let Some(frames) = frame_count_result {
+            media_info["frames"] = json!(frames);
+        }
         pretty(&json!({
             "success": true,
             "analysis": analysis,
-            "media": {
-                "kind": "video",
-                "mime": resolved.mime,
-                "bytes": resolved.bytes.len()
-            }
+            "media": media_info
         }))
     }
 
@@ -272,6 +550,7 @@ impl VisionAnalyze {
                     "gemini-2.0-flash".to_owned()
                 }
             }
+            "anthropic" => "claude-sonnet-4-5".to_owned(),
             _ => "gpt-4o-mini".to_owned(),
         }
     }
@@ -280,7 +559,11 @@ impl VisionAnalyze {
         let config = media::media_config(&self.profile);
         let provider = config.vision.provider.trim().to_ascii_lowercase();
         if !provider.is_empty() && provider != "auto" {
-            return provider;
+            return match provider.as_str() {
+                "google" | "google-gemini" | "google-vertex-gemini" => "gemini".to_owned(),
+                "claude" | "anthropic-direct" | "anthropic-vertex" => "anthropic".to_owned(),
+                other => other.to_owned(),
+            };
         }
         let base_url = self.configured_base_url();
         if base_url.contains("openrouter.ai") {
@@ -288,6 +571,9 @@ impl VisionAnalyze {
         }
         if base_url.contains("generativelanguage.googleapis.com") {
             return "gemini".to_owned();
+        }
+        if base_url.contains("anthropic.com") {
+            return "anthropic".to_owned();
         }
         if base_url.is_empty() {
             if media::profile_env(&self.profile, "OPENROUTER_API_KEY").is_some() {
@@ -297,6 +583,9 @@ impl VisionAnalyze {
                 || media::profile_env(&self.profile, "GOOGLE_API_KEY").is_some()
             {
                 return "gemini".to_owned();
+            }
+            if media::profile_env(&self.profile, "ANTHROPIC_API_KEY").is_some() {
+                return "anthropic".to_owned();
             }
             if media::profile_env(&self.profile, "XAI_API_KEY").is_some() {
                 return "xai".to_owned();
@@ -326,14 +615,24 @@ impl VisionAnalyze {
             "openrouter" => DEFAULT_OPENROUTER_BASE_URL,
             "gemini" | "google" => DEFAULT_GEMINI_BASE_URL,
             "xai" => DEFAULT_XAI_BASE_URL,
+            "anthropic" => DEFAULT_ANTHROPIC_BASE_URL,
             _ => DEFAULT_OPENAI_BASE_URL,
         };
-        let base = media::endpoint_override(
-            &self.profile,
-            &vision.base_url,
-            &["AUXILIARY_VISION_BASE_URL", "OPENAI_BASE_URL"],
-            default_base,
-        );
+        let base_envs: &[&str] = match provider.as_str() {
+            "gemini" | "google" => &[
+                "AUXILIARY_VISION_BASE_URL",
+                "GEMINI_BASE_URL",
+                "OPENAI_BASE_URL",
+            ],
+            "anthropic" => &[
+                "AUXILIARY_VISION_BASE_URL",
+                "ANTHROPIC_BASE_URL",
+                "OPENAI_BASE_URL",
+            ],
+            _ => &["AUXILIARY_VISION_BASE_URL", "OPENAI_BASE_URL"],
+        };
+        let base =
+            media::endpoint_override(&self.profile, &vision.base_url, base_envs, default_base);
         let env_names: &[&str] = match provider.as_str() {
             "openrouter" => &["AUXILIARY_VISION_API_KEY", "OPENROUTER_API_KEY"],
             "gemini" | "google" => &[
@@ -341,6 +640,7 @@ impl VisionAnalyze {
                 "GEMINI_API_KEY",
                 "GOOGLE_API_KEY",
             ],
+            "anthropic" => &["AUXILIARY_VISION_API_KEY", "ANTHROPIC_API_KEY"],
             "xai" => &["AUXILIARY_VISION_API_KEY", "XAI_API_KEY"],
             _ => &["AUXILIARY_VISION_API_KEY", "OPENAI_API_KEY"],
         };
@@ -349,13 +649,16 @@ impl VisionAnalyze {
         (base, key)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn call_vision(
         &self,
+        provider: &str,
         base_url: &str,
         api_key: Option<&str>,
         model: &str,
-        messages: Value,
+        payload: &VisionPayload,
         timeout_secs: u64,
+        video: bool,
     ) -> Result<String, String> {
         let Some(api_key) = api_key else {
             return Err(
@@ -367,22 +670,81 @@ impl VisionAnalyze {
             .timeout(Duration::from_secs(timeout_secs.max(1)))
             .build()
             .map_err(|error| error.to_string())?;
-        let body = json!({"model": model, "messages": messages});
+        let base = base_url.trim_end_matches('/');
+        let url = match provider {
+            "anthropic" => {
+                if base.ends_with("/v1") {
+                    format!("{base}/messages")
+                } else {
+                    format!("{base}/v1/messages")
+                }
+            }
+            "gemini" | "google" => {
+                format!("{}/models/{model}:generateContent", gemini_base_url(base))
+            }
+            _ => format!("{base}/chat/completions"),
+        };
+        let body = match provider {
+            "anthropic" => {
+                let mut content = vec![json!({"type": "text", "text": payload.prompt})];
+                let media_type = if video && payload.video_url_part {
+                    "video"
+                } else {
+                    "image"
+                };
+                for part in &payload.parts {
+                    content.push(json!({
+                        "type": media_type,
+                        "source": {
+                            "type": "base64",
+                            "media_type": part.mime,
+                            "data": part.base64
+                        }
+                    }));
+                }
+                json!({
+                    "model": model,
+                    "max_tokens": 4096,
+                    "messages": [{"role": "user", "content": content}]
+                })
+            }
+            "gemini" | "google" => {
+                let mut parts = vec![json!({"text": payload.prompt})];
+                for part in &payload.parts {
+                    parts.push(json!({
+                        "inlineData": {
+                            "mimeType": part.mime,
+                            "data": part.base64
+                        }
+                    }));
+                }
+                json!({
+                    "contents": [{"role": "user", "parts": parts}],
+                    "generationConfig": {"temperature": 0.1}
+                })
+            }
+            _ => {
+                let content = openai_content(payload);
+                json!({"model": model, "messages": [{"role": "user", "content": content}]})
+            }
+        };
         // One retry on empty content (reasoning-only response), mirroring `_call_vision_llm`.
         for attempt in 0..2 {
-            let response = client
-                .post(format!("{base_url}/chat/completions"))
-                .bearer_auth(api_key)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|error| {
-                    if error.is_timeout() {
-                        "request timed out".to_owned()
-                    } else {
-                        format!("{}", error.without_url())
-                    }
-                })?;
+            let mut request = client.post(&url).json(&body);
+            request = match provider {
+                "anthropic" => request
+                    .header("x-api-key", api_key)
+                    .header("anthropic-version", ANTHROPIC_VERSION),
+                "gemini" | "google" => request.header("x-goog-api-key", api_key),
+                _ => request.bearer_auth(api_key),
+            };
+            let response = request.send().await.map_err(|error| {
+                if error.is_timeout() {
+                    "request timed out".to_owned()
+                } else {
+                    format!("{}", error.without_url())
+                }
+            })?;
             let status = response.status();
             let bytes = media::read_body_bounded(response, media::MAX_RESPONSE_BYTES).await?;
             if !status.is_success() {
@@ -394,7 +756,11 @@ impl VisionAnalyze {
             }
             let parsed: Value = serde_json::from_slice(&bytes)
                 .map_err(|_| "vision response was not valid JSON".to_owned())?;
-            let text = extract_content(&parsed);
+            let text = match provider {
+                "anthropic" => extract_anthropic_content(&parsed),
+                "gemini" | "google" => extract_gemini_content(&parsed),
+                _ => extract_content(&parsed),
+            };
             if !text.trim().is_empty() || attempt == 1 {
                 return Ok(text);
             }
@@ -403,6 +769,54 @@ impl VisionAnalyze {
     }
 }
 
+/// Mirror upstream `normalize_gemini_base_url`: ensure the native base carries a version segment
+/// (`v1beta`, `v1`, ...), appending `/v1beta` to a bare host/root and stripping `/openai`.
+fn gemini_base_url(base: &str) -> String {
+    let trimmed = base.trim().trim_end_matches('/');
+    let trimmed = if trimmed.to_ascii_lowercase().ends_with("/openai") {
+        trimmed[..trimmed.len() - "/openai".len()].trim_end_matches('/')
+    } else {
+        trimmed
+    };
+    if trimmed.is_empty() {
+        return DEFAULT_GEMINI_BASE_URL.to_owned();
+    }
+    let last = trimmed.rsplit('/').next().unwrap_or("");
+    let version_segment = last
+        .strip_prefix('v')
+        .or_else(|| last.strip_prefix('V'))
+        .is_some_and(|rest| {
+            let digits_end = rest
+                .char_indices()
+                .find(|(_, ch)| !ch.is_ascii_digit())
+                .map(|(index, _)| index)
+                .unwrap_or(rest.len());
+            digits_end > 0 && {
+                let suffix = &rest[digits_end..];
+                suffix.is_empty() || suffix.starts_with("alpha") || suffix.starts_with("beta")
+            }
+        });
+    if version_segment {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}/v1beta")
+    }
+}
+
+fn openai_content(payload: &VisionPayload) -> Value {
+    let mut content = vec![json!({"type": "text", "text": payload.prompt})];
+    for part in &payload.parts {
+        let data_url = format!("data:{};base64,{}", part.mime, part.base64);
+        if payload.video_url_part && payload.parts.len() == 1 {
+            content.push(json!({"type": "video_url", "video_url": {"url": data_url}}));
+        } else {
+            content.push(json!({"type": "image_url", "image_url": {"url": data_url}}));
+        }
+    }
+    Value::Array(content)
+}
+
+#[cfg(test)]
 fn media_messages(prompt: &str, part_type: &str, data_url: &str) -> Value {
     json!([{
         "role": "user",
@@ -445,6 +859,54 @@ fn extract_content(response: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned()
+}
+
+fn extract_anthropic_content(response: &Value) -> String {
+    let Some(parts) = response.get("content").and_then(Value::as_array) else {
+        return String::new();
+    };
+    parts
+        .iter()
+        .filter_map(|part| {
+            if part.get("type").and_then(Value::as_str) == Some("text") {
+                part.get("text").and_then(Value::as_str)
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+fn extract_gemini_content(response: &Value) -> String {
+    let Some(parts) = response
+        .pointer("/candidates/0/content/parts")
+        .and_then(Value::as_array)
+    else {
+        return String::new();
+    };
+    parts
+        .iter()
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+fn is_image_size_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    [
+        "too large",
+        "payload",
+        "413",
+        "content_too_large",
+        "request_too_large",
+        "exceeds",
+        "size limit",
+        "image_url",
+        "invalid_request",
+    ]
+    .iter()
+    .any(|hint| lower.contains(hint))
 }
 
 fn error_envelope(kind: &str, error: &str, model: Option<&str>) -> String {
@@ -558,6 +1020,42 @@ mod tests {
         let response =
             json!({"choices": [{"message": {"content": null, "reasoning_content": "thought"}}]});
         assert_eq!(extract_content(&response), "thought");
+        let anthropic = json!({"content": [
+            {"type": "text", "text": "a"},
+            {"type": "text", "text": "b"}
+        ]});
+        assert_eq!(extract_anthropic_content(&anthropic), "ab");
+        let gemini = json!({"candidates": [{"content": {"parts": [
+            {"text": "x"}, {"text": "y"}
+        ]}}]});
+        assert_eq!(extract_gemini_content(&gemini), "xy");
+    }
+
+    #[test]
+    fn payload_shapes_match_openai_anthropic_and_gemini_contracts() {
+        let payload = VisionPayload {
+            prompt: "describe".to_owned(),
+            parts: vec![MediaPart {
+                mime: "image/png".to_owned(),
+                base64: "AAA".to_owned(),
+            }],
+            video_url_part: false,
+        };
+        let openai = openai_content(&payload);
+        assert_eq!(openai[0]["type"], "text");
+        assert_eq!(openai[1]["type"], "image_url");
+        assert_eq!(openai[1]["image_url"]["url"], "data:image/png;base64,AAA");
+        let video = VisionPayload {
+            prompt: "describe".to_owned(),
+            parts: vec![MediaPart {
+                mime: "video/mp4".to_owned(),
+                base64: "BBB".to_owned(),
+            }],
+            video_url_part: true,
+        };
+        let openai = openai_content(&video);
+        assert_eq!(openai[1]["type"], "video_url");
+        assert_eq!(openai[1]["video_url"]["url"], "data:video/mp4;base64,BBB");
     }
 
     #[test]
@@ -582,6 +1080,9 @@ mod tests {
         ))
         .unwrap();
         assert!(value["analysis"].as_str().unwrap().contains("Error"));
+        assert!(is_image_size_error(
+            "Error analyzing image: HTTP 413 payload too large"
+        ));
     }
 
     #[test]
@@ -598,6 +1099,10 @@ mod tests {
         assert_eq!(
             video["parameters"]["required"],
             json!(["video_url", "question"])
+        );
+        assert_eq!(
+            video["parameters"]["properties"]["frame_count"]["maximum"],
+            json!(MAX_EXTRACTED_FRAMES)
         );
     }
 }

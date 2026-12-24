@@ -956,3 +956,48 @@ async fn shared_approval_card_buttons_authorize_and_retire_live_waiters() {
     assert_eq!(edit["reply_markup"], json!({"inline_keyboard": []}));
     assert!(registry.get_pending(&second).is_none());
 }
+
+#[tokio::test]
+async fn markdown_v2_formatting_is_opt_in_by_content_and_can_be_disabled() {
+    let (fake, base) = server().await;
+    let telegram = platform(&base);
+    let sent = telegram.send("1", "**bold** and `code`", None, None).await;
+    assert!(sent.success);
+    let body = fake.calls("sendMessage").pop().unwrap();
+    assert_eq!(body["parse_mode"], json!("MarkdownV2"));
+    assert_eq!(body["text"], json!("*bold* and `code`"));
+
+    // Plain text keeps the legacy body without parse_mode.
+    assert!(telegram.send("1", "plain text", None, None).await.success);
+    let plain = fake.calls("sendMessage").pop().unwrap();
+    assert!(plain.get("parse_mode").is_none());
+    assert_eq!(plain["text"], json!("plain text"));
+
+    let edited = telegram.edit_message("1", "42", "**updated**").await;
+    assert!(edited.success);
+    let edit = fake.calls("editMessageText").pop().unwrap();
+    assert_eq!(edit["parse_mode"], json!("MarkdownV2"));
+    assert_eq!(edit["text"], json!("*updated*"));
+
+    assert!(
+        telegram
+            .send_draft("1", 7, "[docs](https://example.com)", None)
+            .await
+            .success
+    );
+    let draft = fake.calls("sendMessageDraft").pop().unwrap();
+    assert_eq!(draft["parse_mode"], json!("MarkdownV2"));
+    assert_eq!(draft["text"], json!("[docs](https://example.com)"));
+
+    let mut extra = std::collections::BTreeMap::new();
+    extra.insert("format_markdown".to_owned(), json!(false));
+    let disabled = platform(&base).with_config(PlatformConfig {
+        enabled: true,
+        extra,
+        ..PlatformConfig::default()
+    });
+    assert!(disabled.send("1", "**bold**", None, None).await.success);
+    let body = fake.calls("sendMessage").pop().unwrap();
+    assert!(body.get("parse_mode").is_none());
+    assert_eq!(body["text"], json!("**bold**"));
+}

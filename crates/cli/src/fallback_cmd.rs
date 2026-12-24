@@ -217,20 +217,57 @@ fn primary_entry(config: &Value) -> Option<Value> {
     Some(Value::Object(entry))
 }
 
-fn route_identity(provider: &str, model: &str, base_url: Option<&str>) -> (String, String, String) {
-    (
-        fallback::normalize_fallback_provider(provider),
-        model.trim().to_lowercase(),
-        base_url
-            .unwrap_or("")
-            .trim()
-            .trim_end_matches('/')
-            .to_lowercase(),
-    )
+/// Upstream `agent.backend_identity.same_deployment`: provider+model must match; base_url
+/// distinguishes only when both sides carry an explicit URL. Same-URL shim aliases count as one
+/// deployment unless both labels are registered first-class providers.
+fn same_deployment(
+    left_provider: &str,
+    left_model: &str,
+    left_base_url: Option<&str>,
+    right_provider: &str,
+    right_model: &str,
+    right_base_url: Option<&str>,
+) -> bool {
+    let provider = |value: &str| fallback::normalize_fallback_provider(value);
+    let model = |value: &str| value.trim().to_lowercase();
+    let base = |value: Option<&str>| {
+        value
+            .map(|url| hermes_config::providers::normalize_route_base_url(url.trim()))
+            .unwrap_or_default()
+    };
+    let a_provider = provider(left_provider);
+    let b_provider = provider(right_provider);
+    let a_model = model(left_model);
+    let b_model = model(right_model);
+    let a_base = base(left_base_url);
+    let b_base = base(right_base_url);
+    let registry =
+        |name: &str| !name.is_empty() && hermes_providers::registry::is_known_auth_provider(name);
+    if !a_provider.is_empty() && !b_provider.is_empty() && a_provider == b_provider {
+        if !a_model.is_empty() && !b_model.is_empty() && a_model != b_model {
+            return false;
+        }
+        return !(!a_base.is_empty() && !b_base.is_empty() && a_base != b_base);
+    }
+    !a_base.is_empty()
+        && a_base == b_base
+        && !a_model.is_empty()
+        && a_model == b_model
+        && !(registry(&a_provider) && registry(&b_provider))
 }
 
 /// `hermes fallback add`: launch the model picker and append its selection to the chain.
 pub async fn add(root: &Path, refresh: bool) -> Result<()> {
+    let mut console = crate::prompt::Console::stdio();
+    add_with_console(root, refresh, &mut console).await
+}
+
+/// Injectable-stdio variant of [`add`] (scripted stdin tests / future ACP setup adapters).
+pub(crate) async fn add_with_console(
+    root: &Path,
+    refresh: bool,
+    console: &mut crate::prompt::Console<'_>,
+) -> Result<()> {
     let source = read_config(root)?;
     let config = doc::merged_config_for_profile(root, &source).context("parse profile config")?;
     let model_config = ModelConfig::parse_for_profile(root, &source).unwrap_or_default();
@@ -245,6 +282,7 @@ pub async fn add(root: &Path, refresh: bool) -> Result<()> {
                 .and_then(Value::as_str)
         })
         .unwrap_or("")
+        .trim()
         .to_owned();
     let current_provider = doc::get_path(&config, "model.provider")
         .ok()
@@ -252,82 +290,125 @@ pub async fn add(root: &Path, refresh: bool) -> Result<()> {
         .and_then(Value::as_str)
         .filter(|provider| !provider.eq_ignore_ascii_case("auto"))
         .unwrap_or("")
+        .trim()
         .to_owned();
-    println!(
-        "\n  Adding a fallback provider.  The picker below is the same one used by\n  `hermes model` \u{2014} select the provider + model you want as a fallback.\n"
+    console.line(
+        "\n  Adding a fallback provider.  The picker below is the same one used by\n  `hermes model` \u{2014} select the provider + model you want as a fallback.\n",
     );
-    let mut out = std::io::stdout();
+    let settings = crate::model_setup::FlowSettings {
+        refresh,
+        ask_reasoning: false,
+        nous: crate::model_setup::NousLoginOptions::default(),
+    };
     let selection = crate::model_cmd::select_interactive(
         root,
         &source,
+        &config,
         &model_config,
         &current_model,
         &current_provider,
-        refresh,
-        &mut out,
+        &settings,
+        console,
     )
     .await?;
     let Some(selection) = selection else {
-        println!("\n  No fallback added.");
+        console.line("\n  No fallback added.");
         return Ok(());
     };
-    let mut candidate = serde_json::Map::new();
-    candidate.insert("provider".into(), Value::String(selection.provider.clone()));
-    candidate.insert("model".into(), Value::String(selection.model.clone()));
-    if let Some(base_url) = &selection.base_url {
-        candidate.insert("base_url".into(), Value::String(base_url.clone()));
+    if selection.provider.trim().is_empty() || selection.model.trim().is_empty() {
+        console.line("\n  No fallback added.");
+        return Ok(());
     }
-    if let Some(api_mode) = &selection.api_mode {
-        candidate.insert("api_mode".into(), Value::String(api_mode.clone()));
+    let mut candidate = serde_json::Map::new();
+    candidate.insert(
+        "provider".into(),
+        Value::String(selection.provider.trim().to_owned()),
+    );
+    candidate.insert(
+        "model".into(),
+        Value::String(selection.model.trim().to_owned()),
+    );
+    if let Some(base_url) = selection
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|base_url| !base_url.is_empty())
+    {
+        candidate.insert(
+            "base_url".into(),
+            Value::String(base_url.trim_end_matches('/').to_owned()),
+        );
+    }
+    if let Some(api_mode) = selection
+        .api_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|api_mode| !api_mode.is_empty())
+    {
+        candidate.insert("api_mode".into(), Value::String(api_mode.to_owned()));
     }
     let candidate = Value::Object(candidate);
-    let candidate_identity = route_identity(
-        &selection.provider,
-        &selection.model,
-        selection.base_url.as_deref(),
-    );
     if let Some(primary) = primary_entry(&config) {
-        let identity = route_identity(
-            primary
-                .get("provider")
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-            primary.get("model").and_then(Value::as_str).unwrap_or(""),
-            primary.get("base_url").and_then(Value::as_str),
-        );
-        if identity == candidate_identity {
-            println!(
+        let primary_provider = primary
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let primary_model = primary.get("model").and_then(Value::as_str).unwrap_or("");
+        let primary_base_url = primary.get("base_url").and_then(Value::as_str);
+        if same_deployment(
+            primary_provider,
+            primary_model,
+            primary_base_url,
+            &selection.provider,
+            &selection.model,
+            selection.base_url.as_deref(),
+        ) {
+            console.line(format!(
                 "\n  Selected model matches the current primary ({}  (via {})).",
                 selection.model, selection.provider
-            );
-            println!("  A provider cannot be a fallback for itself \u{2014} no change.");
+            ));
+            console.line("  A provider cannot be a fallback for itself \u{2014} no change.");
             return Ok(());
         }
     }
-    let existing = fallback::get_fallback_chain(&config);
+    // Reload after the picker: provider-specific flows may have saved a custom endpoint or
+    // credential, and the chain write must not clobber those writes.
+    let fresh_source = read_config(root)?;
+    let fresh_config =
+        doc::merged_config_for_profile(root, &fresh_source).context("parse profile config")?;
+    let existing = fallback::get_fallback_chain(&fresh_config);
     if existing.iter().any(|entry| {
-        route_identity(&entry.provider, &entry.model, entry.base_url.as_deref())
-            == candidate_identity
+        same_deployment(
+            &entry.provider,
+            &entry.model,
+            entry.base_url.as_deref(),
+            &selection.provider,
+            &selection.model,
+            selection.base_url.as_deref(),
+        )
     }) {
-        println!(
+        console.line(format!(
             "\n  {}  (via {}) is already in the fallback chain \u{2014} skipped.",
             selection.model, selection.provider
-        );
+        ));
         return Ok(());
     }
     let mut remaining: Vec<Value> = existing.into_iter().map(|entry| entry.raw).collect();
     remaining.push(candidate);
-    write_chain(root, &source, &remaining)?;
-    println!(
+    write_chain(root, &fresh_source, &remaining)?;
+    console.line(format!(
         "\n  Added fallback: {}",
         describe(&Entry {
             provider: selection.provider.clone(),
             model: selection.model.clone(),
             base_url: selection.base_url.clone(),
         })
-    );
-    println!("  Chain is now {} long.\n", entries_label(remaining.len()));
-    println!("  Run `hermes fallback list` to view, or `hermes fallback remove` to delete.");
+    ));
+    console.line(format!(
+        "  Chain is now {} long.\n",
+        entries_label(remaining.len())
+    ));
+    console.line("  Run `hermes fallback list` to view, or `hermes fallback remove` to delete.");
     Ok(())
 }
 

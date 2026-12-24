@@ -73,6 +73,30 @@ fn list_shows_the_ported_toolsets_and_default_enablement() {
 }
 
 #[test]
+fn list_shows_configured_media_toolsets_enabled_by_default() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = state.join("profiles").join("coder");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join("config.yaml"),
+        "model:\n  default: some-model\nimage_gen:\n  provider: fal\ntts:\n  provider: openai\nauxiliary:\n  vision:\n    provider: openai\n    model: vision-model\n",
+    )
+    .unwrap();
+    let output = cli(&state, &["tools", "list", "--platform", "cli"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("\u{2713} enabled  vision"), "{text}");
+    assert!(text.contains("\u{2713} enabled  image_gen"), "{text}");
+    assert!(text.contains("\u{2713} enabled  tts"), "{text}");
+    assert!(
+        text.contains("Creative image generation and editing"),
+        "{text}"
+    );
+    assert!(text.contains("Video generation"), "{text}");
+}
+
+#[test]
 fn disable_and_enable_write_the_platform_list_and_keep_comments() {
     let temp = TempDir::new().unwrap();
     let state = temp.path().join("home");

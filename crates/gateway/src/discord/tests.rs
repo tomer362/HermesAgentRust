@@ -34,6 +34,8 @@ struct FakeApi {
     calls: Mutex<Vec<RecordedCall>>,
     failures: Mutex<Vec<(String, u16, Value)>>,
     gateway_url: Mutex<Option<String>>,
+    commands: Mutex<Vec<Value>>,
+    next_command: AtomicUsize,
 }
 
 impl FakeApi {
@@ -127,6 +129,68 @@ async fn api(
     }
     if method_text == "POST" && path.ends_with("/typing") {
         return StatusCode::NO_CONTENT.into_response();
+    }
+    if path.starts_with("applications/1100/commands") {
+        if method_text == "GET" && path == "applications/1100/commands" {
+            let commands = fake.commands.lock().unwrap().clone();
+            return axum::Json(Value::Array(commands)).into_response();
+        }
+        if method_text == "POST" && path == "applications/1100/commands" {
+            let n = fake.next_command.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut stored = parsed.clone();
+            if let Some(object) = stored.as_object_mut() {
+                object.insert("id".to_owned(), json!(format!("cmd{n}")));
+            }
+            fake.commands.lock().unwrap().push(stored.clone());
+            return axum::Json(stored).into_response();
+        }
+        if path.starts_with("applications/1100/commands/") {
+            let id = path.rsplit('/').next().unwrap_or("cmd").to_owned();
+            if method_text == "DELETE" {
+                fake.commands.lock().unwrap().retain(|command| {
+                    command.get("id").and_then(Value::as_str) != Some(id.as_str())
+                });
+                return StatusCode::NO_CONTENT.into_response();
+            }
+            if method_text == "PATCH" {
+                let mut stored = parsed.clone();
+                if let Some(object) = stored.as_object_mut() {
+                    object.insert("id".to_owned(), json!(id));
+                }
+                let mut commands = fake.commands.lock().unwrap();
+                if let Some(slot) = commands
+                    .iter_mut()
+                    .find(|command| command.get("id").and_then(Value::as_str) == Some(id.as_str()))
+                {
+                    *slot = stored.clone();
+                } else {
+                    commands.push(stored.clone());
+                }
+                return axum::Json(stored).into_response();
+            }
+        }
+    }
+    if method_text == "POST" && path.starts_with("channels/") && path.ends_with("/threads") {
+        let channel = path
+            .strip_prefix("channels/")
+            .and_then(|rest| rest.split('/').next())
+            .unwrap_or("0");
+        let message = path.split('/').nth(3).unwrap_or("0");
+        return axum::Json(json!({
+            "id": "thread-900",
+            "parent_id": channel,
+            "name": parsed.get("name").cloned().unwrap_or(json!("thread")),
+            "message_id": message,
+        }))
+        .into_response();
+    }
+    if method_text == "PATCH" && path.starts_with("channels/") && !path.contains("/messages/") {
+        let thread = path.strip_prefix("channels/").unwrap_or("0");
+        return axum::Json(json!({
+            "id": thread,
+            "name": parsed.get("name").cloned().unwrap_or(json!("thread")),
+        }))
+        .into_response();
     }
     if method_text == "GET" && path.starts_with("files/") {
         return (
@@ -1608,5 +1672,147 @@ async fn shared_approval_buttons_authorize_resolve_and_retire_card() {
             .as_str()
             .unwrap()
             .contains(crate::approval::APPROVAL_CANCELLED_NOTICE)
+    );
+}
+
+#[test]
+fn allow_bots_modes_gate_bot_authors_and_register_authz_env() {
+    let names = authz_names();
+    assert_eq!(names.allow_bots_env.as_deref(), Some("DISCORD_ALLOW_BOTS"));
+    let mut extra = std::collections::BTreeMap::new();
+    extra.insert("allow_bots".into(), json!("mentions"));
+    let parsed = DiscordConfig::from_extra(&extra, &|_| None);
+    assert_eq!(parsed.allow_bots, AllowBots::Mentions);
+    let env = |name: &str| (name == "DISCORD_ALLOW_BOTS").then(|| "all".to_owned());
+    assert_eq!(
+        DiscordConfig::from_extra(&std::collections::BTreeMap::new(), &env).allow_bots,
+        AllowBots::All
+    );
+
+    let base = "http://127.0.0.1:1";
+    let bot_message = |content: &str| {
+        json!({
+            "id": "77", "channel_id": "500", "content": content, "type": 0,
+            "author": {"id": "300", "username": "peer", "bot": true},
+            "timestamp": "2024-01-01T00:00:00+00:00",
+        })
+    };
+    let config = |mode: &str| {
+        let mut extra = std::collections::BTreeMap::new();
+        extra.insert("allow_bots".into(), json!(mode));
+        extra.insert("require_mention".into(), json!(false));
+        DiscordConfig::from_extra(&extra, &|_| None)
+    };
+    let default = platform_with_bot(base);
+    assert!(default.event_from_payload(&bot_message("hello")).is_none());
+
+    let mentions = platform_with_bot(base).with_config(config("mentions"));
+    assert!(mentions.event_from_payload(&bot_message("hello")).is_none());
+    let mut payload = bot_message("<@1100> hello");
+    payload["id"] = json!("78");
+    let event = mentions.event_from_payload(&payload).unwrap();
+    assert_eq!(event.text, "hello");
+    assert!(event.source.is_bot);
+
+    let all = platform_with_bot(base).with_config(config("all"));
+    let event = all.event_from_payload(&bot_message("hello")).unwrap();
+    assert_eq!(event.text, "hello");
+    assert!(event.source.is_bot);
+}
+
+#[tokio::test]
+async fn auto_thread_creation_uses_mention_message_and_supports_rename() {
+    let (fake, base) = api_server().await;
+    let mut extra = std::collections::BTreeMap::new();
+    extra.insert("auto_thread".into(), json!(true));
+    extra.insert("require_mention".into(), json!(false));
+    let platform =
+        platform_with_bot(&base).with_config(DiscordConfig::from_extra(&extra, &|_| None));
+    assert_eq!(
+        DiscordPlatform::derive_thread_name("  <@1100> <@&9> help **with**   <#5> thread  "),
+        "help **with** thread"
+    );
+    assert_eq!(DiscordPlatform::derive_thread_name(""), "New thread");
+    assert_eq!(
+        DiscordPlatform::derive_thread_name(&"x".repeat(100))
+            .chars()
+            .count(),
+        80
+    );
+
+    let message = json!({
+        "id": "77", "channel_id": "500", "content": "<@1100> investigate flaky test", "type": 0,
+        "author": {"id": "200", "username": "ann", "bot": false},
+        "guild_id": "1200", "timestamp": "2024-01-01T00:00:00+00:00",
+    });
+    let mut event = platform.event_from_payload(&message).unwrap();
+    assert_eq!(event.source.chat_type, ChatType::Group);
+    platform.maybe_auto_thread(&message, &mut event).await;
+    assert_eq!(event.source.chat_type, ChatType::Thread);
+    assert_eq!(event.source.chat_id, "thread-900");
+    assert_eq!(event.source.thread_id.as_deref(), Some("thread-900"));
+    assert_eq!(event.source.parent_chat_id.as_deref(), Some("500"));
+    let create = fake.calls("POST", "/threads").pop().unwrap();
+    assert_eq!(create.path, "channels/500/messages/77/threads");
+    assert_eq!(create.body["name"], json!("investigate flaky test"));
+    assert_eq!(create.body["auto_archive_duration"], json!(1440));
+
+    let renamed = platform
+        .rename_thread("thread-900", "Launch planning")
+        .await;
+    assert!(renamed.success);
+    let patch = fake.calls("PATCH", "channels/thread-900").pop().unwrap();
+    assert_eq!(patch.body["name"], json!("Launch planning"));
+}
+
+#[tokio::test]
+async fn command_registry_sync_mutates_only_changed_commands() {
+    let (fake, base) = api_server().await;
+    let platform = platform_with_bot(&base);
+    fake.commands.lock().unwrap().extend([
+        json!({"id": "1", "type": 1, "name": "obsolete", "description": "old"}),
+        json!({"id": "2", "type": 1, "name": "same", "description": "unchanged"}),
+        json!({"id": "3", "type": 1, "name": "edit", "description": "old"}),
+    ]);
+    let desired = vec![
+        json!({"type": 1, "name": "same", "description": "unchanged"}),
+        json!({"type": 1, "name": "edit", "description": "new"}),
+        json!({"type": 1, "name": "fresh", "description": "brand new"}),
+    ];
+    let summary = platform.sync_slash_commands(&desired).await.unwrap();
+    assert_eq!(summary.deleted, 1);
+    assert_eq!(summary.unchanged, 1);
+    assert_eq!(summary.updated, 1);
+    assert_eq!(summary.created, 1);
+    assert_eq!(summary.recreated, 0);
+    assert_eq!(summary.total, 3);
+    let recorded = fake.calls.lock().unwrap().clone();
+    let mutation_positions: Vec<(usize, &str, String)> = recorded
+        .iter()
+        .enumerate()
+        .filter(|(_, call)| {
+            call.path.starts_with("applications/1100/commands")
+                && !(call.method == "GET" && call.path == "applications/1100/commands")
+        })
+        .map(|(index, call)| (index, call.method.as_str(), call.path.clone()))
+        .collect();
+    assert_eq!(mutation_positions[0].1, "DELETE", "{mutation_positions:?}");
+    assert_eq!(mutation_positions[0].2, "applications/1100/commands/1");
+    assert!(
+        mutation_positions
+            .iter()
+            .any(|(_, method, path)| *method == "PATCH" && path == "applications/1100/commands/3")
+    );
+    assert!(
+        mutation_positions
+            .iter()
+            .any(|(_, method, path)| *method == "POST" && path == "applications/1100/commands")
+    );
+    let commands = fake.commands.lock().unwrap().clone();
+    assert_eq!(commands.len(), 3);
+    assert!(
+        commands
+            .iter()
+            .all(|command| command["name"] != json!("obsolete"))
     );
 }

@@ -1,24 +1,29 @@
 //! `hermes model` — provider/model picker, live catalog refresh and JSON option rows.
 //!
 //! Ports the bounded `hermes model` surface: the current `model.default`/`model.provider` summary,
-//! the numbered provider -> model picker (`auth_model_picker.py`), live `/v1/models` discovery
-//! with the provider-models disk cache (`live_catalog.rs`), `--refresh` cache busting and a
-//! machine-readable `--json` payload for dashboards/tests.
+//! the numbered provider -> model picker (`auth_model_picker.py`, `model_setup_flows.py`), live
+//! `/v1/models` discovery with the provider-models disk cache (`live_catalog.rs`), `--refresh`
+//! cache busting, the interactive auth/custom-endpoint/reasoning flows (`model_setup.rs`) and a
+//! machine-readable `--json` payload for dashboards/tests. Interactive behavior and gaps are
+//! recorded in `docs/parity/INTERACTIVE_PICKERS_PARITY.md`.
 
-use std::io::{self, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use hermes_config::document as doc;
 use hermes_config::model::ModelConfig;
 use hermes_providers::live_catalog;
-use hermes_providers::picker::{self, PickerChoice, ProviderOptionRow};
+use hermes_providers::picker::{self, ProviderOptionRow};
 use hermes_providers::{catalog_manifest, catalog_metadata, models_dev, usage_windows};
 use hermes_tools::profile_config::read_config;
 use serde_json::Value;
 
+use crate::model_setup::FlowSettings;
+use crate::prompt::Console;
+
+pub use crate::model_setup::Selection;
+
 #[derive(Clone, Debug, Default)]
-#[allow(dead_code)]
 pub struct ModelOptions {
     pub refresh: bool,
     pub json: bool,
@@ -32,13 +37,25 @@ pub struct ModelOptions {
     pub insecure: bool,
 }
 
-/// One picked provider/model route before it is persisted.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Selection {
-    pub provider: String,
-    pub model: String,
-    pub base_url: Option<String>,
-    pub api_mode: Option<String>,
+impl ModelOptions {
+    /// The interactive flow settings derived from the CLI flags. `fallback add` reuses the picker
+    /// with `ask_reasoning = false` so it never mutates the primary model's effort setting.
+    pub fn flow_settings(&self, ask_reasoning: bool) -> FlowSettings {
+        FlowSettings {
+            refresh: self.refresh,
+            ask_reasoning,
+            nous: crate::model_setup::NousLoginOptions {
+                portal_url: self.portal_url.clone(),
+                inference_url: self.inference_url.clone(),
+                client_id: self.client_id.clone(),
+                scope: self.scope.clone(),
+                no_browser: self.no_browser,
+                timeout: self.timeout,
+                ca_bundle: self.ca_bundle.clone(),
+                insecure: self.insecure,
+            },
+        }
+    }
 }
 
 fn provider_state_has_token(root: &Path, provider: &str) -> bool {
@@ -56,7 +73,10 @@ fn provider_state_has_token(root: &Path, provider: &str) -> bool {
         || text(&state, "agent_key")
 }
 
-fn provider_authenticated(root: &Path, slug: &str) -> bool {
+pub(crate) fn provider_authenticated(root: &Path, slug: &str) -> bool {
+    if slug == "moa" || slug == "custom" {
+        return true;
+    }
     let profile = hermes_providers::registry::profile(slug);
     if profile.is_some_and(|profile| !hermes_providers::registry::requires_credential(profile)) {
         return true;
@@ -103,7 +123,7 @@ fn provider_authenticated(root: &Path, slug: &str) -> bool {
             .is_some_and(|credentials| credentials.is_valid())
 }
 
-fn default_base_url(root: &Path, slug: &str, config: &ModelConfig) -> Option<String> {
+pub(crate) fn default_base_url(root: &Path, slug: &str, config: &ModelConfig) -> Option<String> {
     if let Some(entry) = hermes_providers::custom::find(&config.custom_providers, slug) {
         return Some(entry.base_url.trim_end_matches('/').to_owned());
     }
@@ -178,7 +198,7 @@ fn default_base_url(root: &Path, slug: &str, config: &ModelConfig) -> Option<Str
     Some(value.trim_end_matches('/').to_owned())
 }
 
-fn default_api_mode(slug: &str) -> Option<String> {
+pub(crate) fn default_api_mode(slug: &str) -> Option<String> {
     let normalized = hermes_providers::catalog::normalize_provider(slug);
     let mode = match normalized.as_str() {
         "openai-codex" | "xai-oauth" => Some("codex_responses"),
@@ -190,17 +210,25 @@ fn default_api_mode(slug: &str) -> Option<String> {
     mode.map(str::to_owned)
 }
 
-async fn collect_rows(
+pub(crate) async fn collect_rows(
     root: &Path,
     config: &ModelConfig,
+    merged: &Value,
     current_provider: &str,
     current_model: &str,
     refresh: bool,
 ) -> Result<Vec<ProviderOptionRow>> {
+    let excluded = crate::model_setup::excluded_providers(merged);
     let mut rows = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for entry in hermes_providers::catalog::canonical_providers() {
         let slug = entry.slug.to_owned();
+        if crate::model_setup::provider_excluded(&slug, &excluded) {
+            continue;
+        }
+        if hermes_providers::provider_data::provider_data(&slug).is_some_and(|data| data.hidden) {
+            continue;
+        }
         if !seen.insert(slug.clone()) {
             continue;
         }
@@ -414,118 +442,77 @@ fn decorate_options_payload(
     }
 }
 
-fn read_line() -> Option<String> {
-    let mut line = String::new();
-    match io::stdin().read_line(&mut line) {
-        Ok(0) | Err(_) => None,
-        Ok(_) => Some(line.trim().to_owned()),
-    }
-}
-
-/// Prompt for a provider and model, returning the selection without persisting anything.
+/// Prompt for a provider and model without persisting the primary `model:` section. Credentials
+/// and saved custom endpoints are written as part of their provider flows.
+#[allow(clippy::too_many_arguments)]
 pub async fn select_interactive(
     root: &Path,
-    config_text: &str,
+    source: &str,
+    merged: &Value,
     config: &ModelConfig,
     current_model: &str,
     current_provider: &str,
-    refresh: bool,
-    out: &mut dyn Write,
+    settings: &FlowSettings,
+    console: &mut Console<'_>,
 ) -> Result<Option<Selection>> {
-    let rows = collect_rows(root, config, current_provider, current_model, refresh).await?;
-    let rows = picker::finalize_rows(rows);
-    if rows.iter().all(|row| row.models.is_empty()) {
-        return Ok(None);
-    }
-    writeln!(out, "\nSelect a provider:")?;
-    for (index, row) in rows.iter().enumerate() {
-        let current = if row.is_current {
-            "  \u{2190} current"
-        } else {
-            ""
-        };
-        let auth = if row.authenticated {
-            ""
-        } else {
-            "  (not configured)"
-        };
-        writeln!(
-            out,
-            "  {}. {} ({}){auth}{current}",
-            index + 1,
-            row.label,
-            row.slug
-        )?;
-    }
-    write!(out, "Choice [1-{}] (default: skip): ", rows.len())?;
-    out.flush()?;
-    let Some(answer) = read_line() else {
-        return Ok(None);
-    };
-    if answer.is_empty() {
-        return Ok(None);
-    }
-    let Ok(number) = answer.parse::<usize>() else {
-        return Ok(None);
-    };
-    if number == 0 || number > rows.len() {
-        return Ok(None);
-    }
-    let row = &rows[number - 1];
-    let result = live_catalog::provider_model_ids(root, &row.slug, refresh).await;
-    let models = if result.models.is_empty() {
-        row.models.clone()
-    } else {
-        result.models
-    };
-    let ordered = picker::picker_order(&models, current_model);
-    write!(
-        out,
-        "{}",
-        picker::render_numbered_menu(&ordered, current_model, "Select default model:")
-    )?;
-    write!(out, "Choice [1-{}] (default: skip): ", ordered.len() + 2)?;
-    out.flush()?;
-    let Some(answer) = read_line() else {
-        return Ok(None);
-    };
-    let model = match picker::parse_choice(&answer, ordered.len()) {
-        PickerChoice::Model(index) => ordered.get(index).cloned(),
-        PickerChoice::Custom => {
-            write!(out, "Enter model name: ")?;
-            out.flush()?;
-            read_line().filter(|name| !name.is_empty())
-        }
-        PickerChoice::Skip | PickerChoice::Invalid => None,
-    };
-    let Some(model) = model else {
-        return Ok(None);
-    };
-    let _ = config_text;
-    let base_url = default_base_url(root, &row.slug, config);
-    let api_mode = default_api_mode(&row.slug);
-    Ok(Some(Selection {
-        provider: row.slug.clone(),
-        model,
-        base_url,
-        api_mode,
-    }))
+    crate::model_setup::select(
+        root,
+        source,
+        merged,
+        config,
+        current_model,
+        current_provider,
+        settings,
+        console,
+    )
+    .await
 }
 
-fn save_selection(root: &Path, selection: &Selection) -> Result<()> {
+pub(crate) fn save_model_selection(root: &Path, selection: &Selection) -> Result<()> {
     let source = read_config(root)?;
-    let mut updated = doc::set_text(
-        &source,
+    let mut updated = source.clone();
+    if selection.model.is_empty() {
+        if let Some(effort) = &selection.reasoning_effort {
+            updated = doc::set_text(
+                &updated,
+                "agent.reasoning_effort",
+                &Value::String(effort.clone()),
+                false,
+            )
+            .context("write agent.reasoning_effort")?;
+        }
+        crate::config_cmd::write_config(root, &updated).context("write reasoning effort")?;
+        return Ok(());
+    }
+    // A legacy scalar `model: old-model` is promoted to a mapping before adding sub-keys.
+    let parsed = doc::parse_document(&updated).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(model_value) = parsed.get("model")
+        && !model_value.is_object()
+        && !model_value.is_null()
+    {
+        let old = model_value.as_str().map(str::trim).unwrap_or("").to_owned();
+        let replacement = if old.is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::json!({"default": old})
+        };
+        updated = doc::set_text(&updated, "model", &replacement, false)
+            .context("promote model section")?;
+    }
+    updated = doc::set_text(
+        &updated,
         "model.default",
         &Value::String(selection.model.clone()),
         false,
     )?;
-    updated = doc::set_text(
-        &updated,
-        "model.provider",
-        &Value::String(selection.provider.clone()),
-        false,
-    )?;
+    if !selection.provider.trim().is_empty() {
+        updated = doc::set_text(
+            &updated,
+            "model.provider",
+            &Value::String(selection.provider.clone()),
+            false,
+        )?;
+    }
     match &selection.base_url {
         Some(base_url) => {
             updated = doc::set_text(
@@ -556,11 +543,51 @@ fn save_selection(root: &Path, selection: &Selection) -> Result<()> {
             }
         }
     }
+    match &selection.api_key {
+        Some(api_key) => {
+            updated = doc::set_text(
+                &updated,
+                "model.api_key",
+                &Value::String(api_key.clone()),
+                false,
+            )?;
+        }
+        None => {
+            for key in [
+                "model.api_key",
+                "model.api",
+                "model.key_env",
+                "model.api_key_env",
+            ] {
+                if let Some(next) = doc::unset_text(&updated, key)? {
+                    updated = next;
+                }
+            }
+        }
+    }
+    if let Some(effort) = &selection.reasoning_effort {
+        updated = doc::set_text(
+            &updated,
+            "agent.reasoning_effort",
+            &Value::String(effort.clone()),
+            false,
+        )
+        .context("write agent.reasoning_effort")?;
+    }
     crate::config_cmd::write_config(root, &updated).context("write model selection")?;
     Ok(())
 }
 
 pub async fn run(root: &Path, options: ModelOptions) -> Result<()> {
+    let mut console = Console::stdio();
+    run_with_console(root, options, &mut console).await
+}
+
+pub async fn run_with_console(
+    root: &Path,
+    options: ModelOptions,
+    console: &mut Console<'_>,
+) -> Result<()> {
     let source = read_config(root)?;
     let config_value =
         doc::merged_config_for_profile(root, &source).context("parse profile config")?;
@@ -592,8 +619,8 @@ pub async fn run(root: &Path, options: ModelOptions) -> Result<()> {
         let _ = models_dev::load_models_dev_from_config(root, &config_value, now, true);
         let _ = catalog_manifest::load_manifest_from_config(root, &config_value, now, true);
         if !options.json {
-            println!("  Cleared model picker cache.");
-            println!("Live model-catalog refresh: fetching provider catalogs.");
+            console.line("  Cleared model picker cache.");
+            console.line("Live model-catalog refresh: fetching provider catalogs.");
         }
     }
     let registry = models_dev::load_models_dev_from_config(root, &config_value, now, false);
@@ -602,6 +629,7 @@ pub async fn run(root: &Path, options: ModelOptions) -> Result<()> {
         let rows = collect_rows(
             root,
             &parsed,
+            &config_value,
             if provider == "(auto)" { "" } else { &provider },
             if model == "(not set)" { "" } else { &model },
             refresh,
@@ -609,14 +637,11 @@ pub async fn run(root: &Path, options: ModelOptions) -> Result<()> {
         .await?;
         let mut payload = picker::options_payload(rows, &model, &provider);
         decorate_options_payload(root, &mut payload, &registry, &config_value, now);
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&payload).context("serialize model options")?
-        );
+        console.line(serde_json::to_string_pretty(&payload).context("serialize model options")?);
         return Ok(());
     }
-    println!("Current model:    {model}");
-    println!("Current provider: {provider}");
+    console.line(format!("Current model:    {model}"));
+    console.line(format!("Current provider: {provider}"));
     let current_model_name = if model == "(not set)" { "" } else { &model };
     let current_provider_name = if provider == "(auto)" { "" } else { &provider };
     if !current_model_name.is_empty()
@@ -627,10 +652,10 @@ pub async fn run(root: &Path, options: ModelOptions) -> Result<()> {
             Some(&config_value),
         )
     {
-        println!("Context window:   {} tokens", info.context_window);
-        println!("Capabilities:     {}", info.format_capabilities());
+        console.line(format!("Context window:   {} tokens", info.context_window));
+        console.line(format!("Capabilities:     {}", info.format_capabilities()));
         if info.has_cost_data() {
-            println!(
+            console.line(format!(
                 "Pricing:          {} input / {} output per Mtok",
                 hermes_providers::pricing::format_price_per_mtok(
                     &hermes_providers::pricing::per_token(info.cost_input)
@@ -638,41 +663,55 @@ pub async fn run(root: &Path, options: ModelOptions) -> Result<()> {
                 hermes_providers::pricing::format_price_per_mtok(
                     &hermes_providers::pricing::per_token(info.cost_output)
                 ),
-            );
+            ));
         }
     }
-    println!();
-    println!("Registered providers:");
+    console.blank();
+    console.line("Registered providers:");
     for profile in hermes_providers::profiles::ALL {
         let aliases = if profile.aliases.is_empty() {
             String::new()
         } else {
             format!("  aliases: {}", profile.aliases.join(", "))
         };
-        println!("  {}{aliases}  [{}]", profile.name, profile.base_url);
+        console.line(format!(
+            "  {}{aliases}  [{}]",
+            profile.name, profile.base_url
+        ));
     }
-    let mut out = io::stdout();
     let current_model = if model == "(not set)" { "" } else { &model };
     let current_provider = if provider == "(auto)" { "" } else { &provider };
     let selection = select_interactive(
         root,
         &source,
+        &config_value,
         &parsed,
         current_model,
         current_provider,
-        options.refresh,
-        &mut out,
+        &options.flow_settings(true),
+        console,
     )
     .await?;
     match selection {
         Some(selection) => {
-            save_selection(root, &selection)?;
-            println!(
-                "\n  \u{2713} Saved default model: {} ({})",
-                selection.model, selection.provider
-            );
+            save_model_selection(root, &selection)?;
+            if let Some(effort) = &selection.reasoning_effort {
+                if effort == "none" {
+                    console.line("Reasoning disabled for this model.");
+                } else {
+                    console.line(format!("Reasoning effort set to: {effort}"));
+                }
+            }
+            if selection.model.is_empty() {
+                // The reasoning-only action changed no model.
+            } else {
+                console.line(format!(
+                    "\n  \u{2713} Saved default model: {} ({})",
+                    selection.model, selection.provider
+                ));
+            }
         }
-        None => println!("No change."),
+        None => console.line("No change."),
     }
     Ok(())
 }

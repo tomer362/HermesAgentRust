@@ -2,9 +2,12 @@
 //! Loopback tests for the media/speech tools: real request/response parsers against local fake
 //! provider servers, with credentials and endpoints injected through profile config/.env.
 
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use async_trait::async_trait;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
@@ -12,7 +15,14 @@ use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use hermes_contracts::ToolCall;
 use hermes_runtime::{ApprovalDecision, ToolDispatcher, ToolEffect, ToolPreparation};
 use hermes_tools::Tools;
+use hermes_tools::command_runner::{CommandError, CommandOutput, CommandRunner};
+use hermes_tools::image_codec;
 use hermes_tools::image_generate::ImageGenerate;
+use hermes_tools::media_providers::{
+    DiscoveredMediaPlugin, EnvManagedGateway, ImageGenProvider, ImageGenRequest, MediaPluginKind,
+    MediaProviderRegistry, ProviderFailure, SttProvider, SttRequest, TtsProvider, TtsRequest,
+    VideoGenProvider, VideoGenRequest,
+};
 use hermes_tools::registry::{self, Toolset};
 use hermes_tools::speech::{TextToSpeech, TranscribeAudio};
 use hermes_tools::video_generate::VideoGenerate;
@@ -66,6 +76,7 @@ struct Call {
 }
 
 type Calls = Arc<Mutex<Vec<Call>>>;
+type SequencedReply = (u16, String, &'static str);
 
 async fn serve(reply: fn(&Call) -> (u16, String, &'static str)) -> (String, Calls) {
     #[derive(Clone)]
@@ -95,10 +106,62 @@ async fn serve(reply: fn(&Call) -> (u16, String, &'static str)) -> (String, Call
         )
     }
     let calls = Calls::default();
-    let app = Router::new().fallback(handle).with_state(Shared {
-        calls: Arc::clone(&calls),
-        reply,
-    });
+    let app = Router::new()
+        .fallback(handle)
+        .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
+        .with_state(Shared {
+            calls: Arc::clone(&calls),
+            reply,
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{address}"), calls)
+}
+
+async fn serve_sequence(replies: Vec<SequencedReply>) -> (String, Calls) {
+    #[derive(Clone)]
+    struct Shared {
+        calls: Calls,
+        replies: Arc<Mutex<VecDeque<SequencedReply>>>,
+    }
+    async fn handle(
+        State(shared): State<Shared>,
+        method: Method,
+        uri: Uri,
+        headers: HeaderMap,
+        bytes: Bytes,
+    ) -> (StatusCode, [(&'static str, &'static str); 1], String) {
+        let call = Call {
+            method: method.to_string(),
+            path: uri.path().to_owned(),
+            headers,
+            body: bytes.to_vec(),
+        };
+        shared.calls.lock().unwrap().push(call);
+        let mut replies = shared.replies.lock().unwrap();
+        let (status, body, content_type) = if replies.len() > 1 {
+            replies.pop_front().unwrap()
+        } else {
+            replies
+                .front()
+                .cloned()
+                .unwrap_or((500, "no reply".to_owned(), "text/plain"))
+        };
+        (
+            StatusCode::from_u16(status).unwrap(),
+            [("content-type", content_type)],
+            body,
+        )
+    }
+    let calls = Calls::default();
+    let app = Router::new()
+        .fallback(handle)
+        .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
+        .with_state(Shared {
+            calls: Arc::clone(&calls),
+            replies: Arc::new(Mutex::new(replies.into())),
+        });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -811,4 +874,1132 @@ async fn video_generate_fal_and_xai_loopback() {
     );
     assert_eq!(value["success"], false);
     assert!(value["error"].as_str().unwrap().contains("edit/extend"));
+}
+
+type DynamicHandler = Arc<dyn Fn(&Call, &str) -> (u16, String, &'static str) + Send + Sync>;
+
+#[derive(Clone)]
+struct DynamicState {
+    calls: Calls,
+    base: String,
+    handler: DynamicHandler,
+}
+
+async fn dynamic_handle(
+    State(shared): State<DynamicState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> (StatusCode, [(&'static str, &'static str); 1], String) {
+    let call = Call {
+        method: method.to_string(),
+        path: uri.path().to_owned(),
+        headers,
+        body: bytes.to_vec(),
+    };
+    let (status, body, content_type) = (shared.handler)(&call, &shared.base);
+    shared.calls.lock().unwrap().push(call);
+    (
+        StatusCode::from_u16(status).unwrap(),
+        [("content-type", content_type)],
+        body,
+    )
+}
+
+async fn serve_dynamic<F>(handler: F) -> (String, Calls)
+where
+    F: Fn(&Call, &str) -> (u16, String, &'static str) + Send + Sync + 'static,
+{
+    let calls = Calls::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let base = format!("http://{address}");
+    let app = Router::new()
+        .fallback(dynamic_handle)
+        .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
+        .with_state(DynamicState {
+            calls: Arc::clone(&calls),
+            base: base.clone(),
+            handler: Arc::new(handler) as DynamicHandler,
+        });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, calls)
+}
+
+fn test_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+    image_codec::RgbaImage::solid(width, height, rgba)
+        .and_then(|image| image_codec::encode_png(&image))
+        .unwrap()
+}
+
+fn noise_png(width: u32, height: u32) -> Vec<u8> {
+    let mut state = 0x9E37_79B9u32;
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for _ in 0..width * height {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        pixels.extend_from_slice(&[state as u8, (state >> 8) as u8, (state >> 16) as u8, 255]);
+    }
+    let image = image_codec::RgbaImage::new(width, height, pixels).unwrap();
+    image_codec::encode_png(&image).unwrap()
+}
+
+fn mp4_fixture(width: u32, height: u32, duration_seconds: u32) -> Vec<u8> {
+    fn mp4_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(&mp4_box(b"ftyp", b"mp42isom"));
+    let mut mvhd = vec![0u8; 100];
+    mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+    mvhd[16..20].copy_from_slice(&(duration_seconds * 1000).to_be_bytes());
+    let mut tkhd = vec![0u8; 84];
+    tkhd[76..80].copy_from_slice(&(width << 16).to_be_bytes());
+    tkhd[80..84].copy_from_slice(&(height << 16).to_be_bytes());
+    let mut stsd = vec![0u8; 20];
+    stsd[12..16].copy_from_slice(b"avc1");
+    let stbl = mp4_box(b"stbl", &mp4_box(b"stsd", &stsd));
+    let minf = mp4_box(b"minf", &stbl);
+    let mdia = mp4_box(b"mdia", &minf);
+    let trak = mp4_box(b"trak", &[mp4_box(b"tkhd", &tkhd), mdia].concat());
+    let mut moov_payload = mp4_box(b"mvhd", &mvhd);
+    moov_payload.extend_from_slice(&trak);
+    out.extend_from_slice(&mp4_box(b"moov", &moov_payload));
+    out
+}
+
+fn arg_value(command: &str, prefix: &str) -> Option<String> {
+    command
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix(prefix))
+        .map(|value| value.trim_matches('\'').to_owned())
+}
+
+type CommandHandler = Arc<dyn Fn(&str) -> Result<CommandOutput, CommandError> + Send + Sync>;
+
+#[derive(Clone)]
+struct FakeRunner {
+    commands: Arc<Mutex<Vec<String>>>,
+    handler: CommandHandler,
+}
+
+impl FakeRunner {
+    fn new<F>(handler: F) -> Self
+    where
+        F: Fn(&str) -> Result<CommandOutput, CommandError> + Send + Sync + 'static,
+    {
+        Self {
+            commands: Arc::new(Mutex::new(Vec::new())),
+            handler: Arc::new(handler),
+        }
+    }
+
+    fn commands(&self) -> Vec<String> {
+        self.commands.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl CommandRunner for FakeRunner {
+    async fn run(
+        &self,
+        command: &str,
+        _timeout: Duration,
+        _env: &HashMap<String, String>,
+    ) -> Result<CommandOutput, CommandError> {
+        self.commands.lock().unwrap().push(command.to_owned());
+        (self.handler)(command)
+    }
+}
+
+struct FakeImageProvider {
+    seen: Mutex<Vec<ImageGenRequest>>,
+}
+
+#[async_trait]
+impl ImageGenProvider for FakeImageProvider {
+    fn name(&self) -> &str {
+        "fakeimg"
+    }
+
+    fn capabilities(&self) -> Value {
+        json!({
+            "modalities": ["text", "image"],
+            "max_reference_images": 2,
+            "creative_controls": ["intensity"]
+        })
+    }
+
+    async fn generate(&self, request: ImageGenRequest) -> Result<Value, ProviderFailure> {
+        let model = request
+            .model
+            .clone()
+            .unwrap_or_else(|| "fake-model".to_owned());
+        self.seen.lock().unwrap().push(request.clone());
+        Ok(json!({
+            "success": true,
+            "image": format!("fake://{}", request.prompt),
+            "model": model
+        }))
+    }
+}
+
+struct FakeVideoProvider {
+    seen: Mutex<Vec<VideoGenRequest>>,
+}
+
+#[async_trait]
+impl VideoGenProvider for FakeVideoProvider {
+    fn name(&self) -> &str {
+        "fakevid"
+    }
+
+    fn capabilities(&self) -> Value {
+        json!({
+            "modalities": ["text", "image"],
+            "aspect_ratios": ["16:9", "1:1"],
+            "resolutions": ["480p", "720p"],
+            "max_duration": 12,
+            "min_duration": 2,
+            "max_inline_image_chars": 400_000
+        })
+    }
+
+    async fn generate(&self, request: VideoGenRequest) -> Result<Value, ProviderFailure> {
+        let model = request
+            .model
+            .clone()
+            .unwrap_or_else(|| "fake-video-model".to_owned());
+        self.seen.lock().unwrap().push(request.clone());
+        Ok(json!({
+            "success": true,
+            "video": format!("fake://{}", request.prompt),
+            "model": model
+        }))
+    }
+}
+
+struct FakeTtsProvider {
+    seen: Mutex<Vec<TtsRequest>>,
+}
+
+#[async_trait]
+impl TtsProvider for FakeTtsProvider {
+    fn name(&self) -> &str {
+        "faketts"
+    }
+
+    fn voice_compatible(&self) -> bool {
+        true
+    }
+
+    async fn synthesize(&self, request: TtsRequest) -> Result<String, String> {
+        self.seen.lock().unwrap().push(request.clone());
+        std::fs::write(&request.output_path, b"fake-audio").map_err(|error| error.to_string())?;
+        Ok(request.output_path.display().to_string())
+    }
+}
+
+struct FakeSttProvider {
+    seen: Mutex<Vec<SttRequest>>,
+}
+
+#[async_trait]
+impl SttProvider for FakeSttProvider {
+    fn name(&self) -> &str {
+        "fakestt"
+    }
+
+    async fn transcribe(&self, request: SttRequest) -> Result<String, String> {
+        self.seen.lock().unwrap().push(request);
+        Ok("fake transcript".to_owned())
+    }
+}
+
+#[tokio::test]
+async fn vision_anthropic_gemini_shapes_region_crop_and_scale_note() {
+    let (base, calls) = serve(|call| {
+        if call.path == "/v1/messages" {
+            assert_eq!(header(call, "x-api-key"), "anthropic-key");
+            assert_eq!(header(call, "anthropic-version"), "2023-06-01");
+            let body = body_json(call);
+            assert_eq!(body["model"], "claude-test");
+            assert_eq!(body["max_tokens"], 4096);
+            assert_eq!(body["messages"][0]["content"][0]["type"], "text");
+            let image = &body["messages"][0]["content"][1];
+            assert_eq!(image["type"], "image");
+            assert_eq!(image["source"]["type"], "base64");
+            assert_eq!(image["source"]["media_type"], "image/png");
+            let bytes = base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                image["source"]["data"].as_str().unwrap(),
+            )
+            .unwrap();
+            let decoded = image_codec::decode_png(&bytes).unwrap();
+            assert_eq!((decoded.width(), decoded.height()), (50, 30));
+            (
+                200,
+                json!({"content": [{"type": "text", "text": "anthropic answer"}]}).to_string(),
+                "application/json",
+            )
+        } else if call.path == "/v1beta/models/gemini-test:generateContent" {
+            assert_eq!(header(call, "x-goog-api-key"), "gemini-key");
+            let body = body_json(call);
+            let parts = &body["contents"][0]["parts"];
+            assert!(parts[0]["text"].as_str().unwrap().contains("what is this?"));
+            assert_eq!(parts[1]["inlineData"]["mimeType"], "image/png");
+            let bytes = base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                parts[1]["inlineData"]["data"].as_str().unwrap(),
+            )
+            .unwrap();
+            let decoded = image_codec::decode_png(&bytes).unwrap();
+            assert_eq!((decoded.width(), decoded.height()), (100, 50));
+            (
+                200,
+                json!({"candidates": [{"content": {"parts": [{"text": "gemini answer"}]}}]})
+                    .to_string(),
+                "application/json",
+            )
+        } else {
+            (404, "not found".to_owned(), "text/plain")
+        }
+    })
+    .await;
+    let fixture = Fixture::new(&format!(
+        "auxiliary:\n  vision:\n    provider: anthropic\n    model: claude-test\n    base_url: {base}\n    api_key: anthropic-key\n"
+    ));
+    let image = fixture.write_file("photo.png", &test_png(100, 50, [200, 30, 30, 255]));
+    let vision = VisionAnalyze::new(&fixture.profile);
+    let value = parse(
+        &vision
+            .invoke_vision(&json!({
+                "image_url": image.display().to_string(),
+                "question": "what is this?",
+                "region": [10, 10, 60, 40]
+            }))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(
+        value["analysis"],
+        "[Analysis was performed on a cropped region of the original image starting at offset (10, 10); coordinates are relative to that crop origin — add the offset to map back to the full image.] anthropic answer"
+    );
+    assert!(
+        value["scale_note"]
+            .as_str()
+            .unwrap()
+            .contains("offset (10, 10)")
+    );
+
+    // Zero-area region names the real dimensions before any provider call.
+    let before = calls.lock().unwrap().len();
+    let value = parse(
+        &vision
+            .invoke_vision(&json!({
+                "image_url": image.display().to_string(),
+                "question": "zoom",
+                "region": [500, 500, 600, 600]
+            }))
+            .await,
+    );
+    assert_eq!(value["success"], false);
+    let error = value["error"].as_str().unwrap();
+    assert!(error.contains("100x50"), "{error}");
+    assert_eq!(calls.lock().unwrap().len(), before);
+
+    std::fs::write(
+        fixture.profile.join("config.yaml"),
+        format!(
+            "auxiliary:\n  vision:\n    provider: gemini\n    model: gemini-test\n    base_url: {base}\n    api_key: gemini-key\n"
+        ),
+    )
+    .unwrap();
+    let value = parse(
+        &vision
+            .invoke_vision(&json!({
+                "image_url": image.display().to_string(),
+                "question": "what is this?"
+            }))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["analysis"], "gemini answer");
+}
+
+#[tokio::test]
+async fn video_analyze_metadata_and_frame_extraction_fixture() {
+    let (base, calls) = serve(|call| {
+        assert_eq!(call.path, "/chat/completions");
+        let body = body_json(call);
+        let content = body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content.len(), 3, "{body}");
+        for part in &content[1..] {
+            assert_eq!(part["type"], "image_url");
+            let url = part["image_url"]["url"].as_str().unwrap();
+            assert!(url.starts_with("data:image/png;base64,"), "{url}");
+            let bytes = base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                url.split_once(',').unwrap().1,
+            )
+            .unwrap();
+            let decoded = image_codec::decode_png(&bytes).unwrap();
+            assert_eq!((decoded.width(), decoded.height()), (4, 4));
+        }
+        (
+            200,
+            json!({"choices": [{"message": {"content": "frames answer"}}]}).to_string(),
+            "application/json",
+        )
+    })
+    .await;
+    let fixture = Fixture::new(&format!(
+        "auxiliary:\n  vision:\n    provider: openai\n    model: vision-model\n    base_url: {base}\n    api_key: vision-key\n"
+    ));
+    let video = fixture.write_file("clip.mp4", &mp4_fixture(1920, 1080, 5));
+    let png = test_png(4, 4, [10, 20, 30, 255]);
+    let runner = FakeRunner::new(move |command| {
+        let output = command
+            .split_whitespace()
+            .last()
+            .unwrap_or("")
+            .trim_matches('\'');
+        std::fs::write(output, &png).unwrap();
+        Ok(CommandOutput::default())
+    });
+    let vision = VisionAnalyze::new(&fixture.profile).with_command_runner(Arc::new(runner.clone()));
+    let value = parse(
+        &vision
+            .invoke_video(&json!({
+                "video_url": video.display().to_string(),
+                "question": "what happens?",
+                "frame_count": 2
+            }))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["analysis"], "frames answer");
+    assert_eq!(value["media"]["metadata"]["container"], "mp4");
+    assert_eq!(value["media"]["metadata"]["duration_seconds"], 5.0);
+    assert_eq!(value["media"]["metadata"]["width"], 1920);
+    assert_eq!(value["media"]["metadata"]["height"], 1080);
+    assert_eq!(value["media"]["frames"], 2);
+    assert_eq!(runner.commands().len(), 2);
+    assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn media_provider_registry_plugin_discovery_and_fake_dispatch() {
+    let fixture = Fixture::new(
+        "plugins:\n  enabled: [image_gen/fakeimg, video_gen/fakevid, tts/faketts, stt/fakestt]\nimage_gen:\n  provider: fakeimg\nvideo_gen:\n  provider: fakevid\n  model: vid-model\ntts:\n  provider: faketts\nstt:\n  provider: fakestt\n",
+    );
+    for (category, name) in [
+        ("image_gen", "fakeimg"),
+        ("video_gen", "fakevid"),
+        ("tts", "faketts"),
+        ("stt", "fakestt"),
+    ] {
+        let dir = fixture.profile.join("plugins").join(category).join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("plugin.yaml"),
+            format!("name: {name}\nversion: 1.0.0\ndescription: Fake {category} backend\nkind: backend\n"),
+        )
+        .unwrap();
+    }
+    let discovered: Vec<DiscoveredMediaPlugin> =
+        hermes_tools::media_providers::discover_media_plugins(&fixture.profile);
+    assert_eq!(discovered.len(), 4);
+    assert!(discovered.iter().all(|plugin| plugin.enabled));
+    assert!(
+        discovered
+            .iter()
+            .any(|plugin| { plugin.kind == MediaPluginKind::ImageGen && plugin.name == "fakeimg" })
+    );
+    assert!(hermes_tools::media_providers::enabled_media_plugin(
+        &fixture.profile,
+        MediaPluginKind::Tts,
+        "faketts"
+    ));
+
+    let image_provider = Arc::new(FakeImageProvider {
+        seen: Mutex::new(Vec::new()),
+    });
+    let video_provider = Arc::new(FakeVideoProvider {
+        seen: Mutex::new(Vec::new()),
+    });
+    let tts_provider = Arc::new(FakeTtsProvider {
+        seen: Mutex::new(Vec::new()),
+    });
+    let stt_provider = Arc::new(FakeSttProvider {
+        seen: Mutex::new(Vec::new()),
+    });
+    let registry = Arc::new(MediaProviderRegistry::new());
+    registry
+        .register_image_provider(Arc::clone(&image_provider) as Arc<dyn ImageGenProvider>)
+        .unwrap();
+    registry
+        .register_video_provider(Arc::clone(&video_provider) as Arc<dyn VideoGenProvider>)
+        .unwrap();
+    registry
+        .register_tts_provider(Arc::clone(&tts_provider) as Arc<dyn TtsProvider>)
+        .unwrap();
+    registry
+        .register_stt_provider(Arc::clone(&stt_provider) as Arc<dyn SttProvider>)
+        .unwrap();
+
+    let image = ImageGenerate::new(&fixture.profile).with_providers(Arc::clone(&registry));
+    let value = parse(
+        &image
+            .invoke(&json!({
+                "prompt": "draw cat",
+                "aspect_ratio": "square",
+                "intensity": 80,
+                "creativity": "raw"
+            }))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["provider"], "fakeimg");
+    assert_eq!(value["image"], "fake://draw cat");
+    assert_eq!(value["aspect_ratio"], "square");
+    {
+        let seen = image_provider.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            seen[0].controls.as_ref().unwrap().get("intensity"),
+            Some(&json!(80))
+        );
+        assert!(
+            !seen[0]
+                .controls
+                .as_ref()
+                .unwrap()
+                .contains_key("creativity")
+        );
+    }
+
+    let video = VideoGenerate::new(&fixture.profile).with_providers(Arc::clone(&registry));
+    let still = fixture.write_file("still.png", &noise_png(400, 400));
+    let value = parse(
+        &video
+            .invoke(&json!({
+                "prompt": "a dog running",
+                "duration": 5,
+                "image_url": still.display().to_string()
+            }))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["provider"], "fakevid");
+    assert_eq!(value["model"], "vid-model");
+    {
+        let seen = video_provider.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let image_url = seen[0].image_url.as_deref().unwrap();
+        assert!(image_url.starts_with("data:image/png;base64,"));
+        assert!(image_url.len() <= 400_000, "len={}", image_url.len());
+        assert_eq!(seen[0].duration, Some(5));
+    }
+
+    let output = fixture.profile.join("fake-tts.mp3");
+    let tts = TextToSpeech::new(&fixture.profile).with_providers(Arc::clone(&registry));
+    let value = parse(
+        &tts.invoke(&json!({"text": "hello", "output_path": output.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["provider"], "faketts");
+    assert_eq!(value["voice_compatible"], true);
+    assert!(
+        value["media_tag"]
+            .as_str()
+            .unwrap()
+            .starts_with("[[audio_as_voice]]\nMEDIA:")
+    );
+    assert_eq!(std::fs::read(&output).unwrap(), b"fake-audio");
+    assert_eq!(tts_provider.seen.lock().unwrap().len(), 1);
+
+    let audio = fixture.write_file("clip.wav", b"RIFF\x24\x00\x00\x00WAVEfmt ");
+    let stt = TranscribeAudio::new(&fixture.profile).with_providers(Arc::clone(&registry));
+    let value = parse(
+        &stt.invoke(&json!({"file_path": audio.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["transcript"], "fake transcript");
+    assert_eq!(value["provider"], "fakestt");
+    assert_eq!(stt_provider.seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn managed_fal_gateway_routing_retry_errors_and_strict_selection() {
+    let (base, calls) = serve_sequence(vec![
+        (
+            429,
+            r#"{"error":{"code":"RATE_LIMIT_EXCEEDED","retryAfter":0}}"#.to_owned(),
+            "application/json",
+        ),
+        (
+            200,
+            json!({"images": [{"url": "https://cdn.test/out.png", "width": 512, "height": 512}]})
+                .to_string(),
+            "application/json",
+        ),
+        (
+            409,
+            json!({
+                "error": {
+                    "code": "BILLING_ERROR",
+                    "message": "Charge authorization failed",
+                    "details": {
+                        "upstreamPayload": {
+                            "code": "unsupported_pricing_meter",
+                            "error": "Unsupported resolver usage meter"
+                        }
+                    }
+                }
+            })
+            .to_string(),
+            "application/json",
+        ),
+        (403, "{}".to_owned(), "application/json"),
+    ])
+    .await;
+    let fixture = Fixture::new("image_gen:\n  provider: nous\n");
+    fixture.env("TOOL_GATEWAY_USER_TOKEN", "nous-token");
+    fixture.env("FAL_QUEUE_GATEWAY_URL", &base);
+    let tool =
+        ImageGenerate::new(&fixture.profile).with_managed_gateway(Arc::new(EnvManagedGateway));
+    let value = parse(&tool.invoke(&json!({"prompt": "a cat"})).await);
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["image"], "https://cdn.test/out.png");
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].path, "/fal-ai/flux-2/klein/9b");
+        assert_eq!(header(&calls[0], "authorization"), "Key nous-token");
+        let first_key = header(&calls[0], "x-idempotency-key");
+        let second_key = header(&calls[1], "x-idempotency-key");
+        assert!(!first_key.is_empty());
+        assert_ne!(first_key, second_key);
+    }
+
+    let value = parse(&tool.invoke(&json!({"prompt": "billing"})).await);
+    assert_eq!(value["success"], false, "{value}");
+    let error = value["error"].as_str().unwrap();
+    assert!(error.contains("Charge authorization failed"), "{error}");
+    assert!(error.contains("BILLING_ERROR"), "{error}");
+    assert!(error.contains("unsupported_pricing_meter"), "{error}");
+    assert!(!error.contains("may not yet be enabled"), "{error}");
+
+    let value = parse(&tool.invoke(&json!({"prompt": "forbidden"})).await);
+    assert_eq!(value["success"], false, "{value}");
+    let error = value["error"].as_str().unwrap();
+    assert!(error.contains("FAL_KEY"), "{error}");
+    assert!(
+        error.contains("Nous Tool Gateway is unavailable"),
+        "{error}"
+    );
+
+    // Strict direct selection without a key never falls through to the managed gateway.
+    let direct = Fixture::new(
+        "image_gen:\n  provider: fal\n  fal:\n    base_url: https://fal.example.invalid\n",
+    );
+    direct.env("TOOL_GATEWAY_USER_TOKEN", "nous-token");
+    let tool =
+        ImageGenerate::new(&direct.profile).with_managed_gateway(Arc::new(EnvManagedGateway));
+    let value = parse(&tool.invoke(&json!({"prompt": "x"})).await);
+    assert_eq!(value["success"], false);
+    let error = value["error"].as_str().unwrap();
+    assert!(
+        error.contains("image_gen is configured to use fal"),
+        "{error}"
+    );
+    assert!(error.contains("FAL_KEY is not set"), "{error}");
+
+    // Strict managed selection without gateway credentials fails with the selection error.
+    let unavailable = Fixture::new("image_gen:\n  provider: nous\n");
+    let tool = ImageGenerate::new(&unavailable.profile);
+    let value = parse(&tool.invoke(&json!({"prompt": "x"})).await);
+    assert_eq!(value["success"], false);
+    let error = value["error"].as_str().unwrap();
+    assert!(
+        error.contains("image_gen is configured to use nous"),
+        "{error}"
+    );
+    assert!(error.contains("hermes tools"), "{error}");
+
+    // Video managed FAL selection routes through the same queue gateway.
+    let (video_base, video_calls) = serve(|call| {
+        assert_eq!(call.path, "/fal-ai/pixverse/v6/text-to-video");
+        assert_eq!(header(call, "authorization"), "Key nous-token");
+        (
+            200,
+            json!({"video": {"url": "https://cdn.test/video.mp4"}}).to_string(),
+            "application/json",
+        )
+    })
+    .await;
+    let video_fixture = Fixture::new("video_gen:\n  provider: nous\n  model: pixverse-v6\n");
+    video_fixture.env("TOOL_GATEWAY_USER_TOKEN", "nous-token");
+    video_fixture.env("FAL_QUEUE_GATEWAY_URL", &video_base);
+    let video = VideoGenerate::new(&video_fixture.profile)
+        .with_managed_gateway(Arc::new(EnvManagedGateway));
+    let value = parse(&video.invoke(&json!({"prompt": "a dog"})).await);
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["video"], "https://cdn.test/video.mp4");
+    assert_eq!(video_calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn command_edge_and_local_speech_providers_with_fake_runner() {
+    let runner = FakeRunner::new(|command| {
+        if let Some(out_dir) = arg_value(command, "--outdir=") {
+            std::fs::create_dir_all(&out_dir).unwrap();
+            std::fs::write(
+                std::path::Path::new(&out_dir).join("transcript.txt"),
+                "local transcript",
+            )
+            .unwrap();
+            return Ok(CommandOutput::default());
+        }
+        if let Some(output) = arg_value(command, "--out=") {
+            let bytes = if command.starts_with("fake-edge") {
+                b"edge-audio".as_slice()
+            } else if command.starts_with("fake-stt") {
+                b"command transcript".as_slice()
+            } else {
+                b"cmd-audio".as_slice()
+            };
+            std::fs::write(output, bytes).unwrap();
+            return Ok(CommandOutput::default());
+        }
+        Ok(CommandOutput::default())
+    });
+    let fixture = Fixture::new(
+        "tts:\n  provider: py-copy\n  providers:\n    py-copy:\n      type: command\n      command: \"fake-tts --out={output_path} --voice={voice}\"\n      output_format: mp3\n      voice_compatible: true\n      voice: narrator\n",
+    );
+    let output = fixture.profile.join("cmd.mp3");
+    let tts = TextToSpeech::new(&fixture.profile).with_command_runner(Arc::new(runner.clone()));
+    let value = parse(
+        &tts.invoke(&json!({"text": "hello world", "output_path": output.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["provider"], "py-copy");
+    assert_eq!(value["voice_compatible"], true);
+    assert!(
+        value["media_tag"]
+            .as_str()
+            .unwrap()
+            .starts_with("[[audio_as_voice]]\nMEDIA:")
+    );
+    assert_eq!(std::fs::read(&output).unwrap(), b"cmd-audio");
+    let command = runner.commands().last().unwrap().clone();
+    assert!(command.contains("--voice=narrator"), "{command}");
+    assert!(
+        !command.contains(&output.display().to_string()),
+        "model output path must not reach the shell: {command}"
+    );
+
+    // Edge TTS command provider (the port's bounded pure-Rust/command seam for the default engine).
+    let edge_fixture = Fixture::new(
+        "tts:\n  provider: edge\n  edge:\n    command: \"fake-edge --out={output_path} --voice={voice} --speed={speed}\"\n    voice: en-US-JennyNeural\n",
+    );
+    let edge_output = edge_fixture.profile.join("edge.mp3");
+    let edge =
+        TextToSpeech::new(&edge_fixture.profile).with_command_runner(Arc::new(runner.clone()));
+    let value = parse(
+        &edge
+            .invoke(&json!({"text": "hello", "output_path": edge_output.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["provider"], "edge");
+    assert_eq!(std::fs::read(&edge_output).unwrap(), b"edge-audio");
+    let edge_command = runner.commands().last().unwrap().clone();
+    assert!(
+        edge_command.contains("--voice=en-US-JennyNeural"),
+        "{edge_command}"
+    );
+
+    // Command STT provider.
+    let stt_fixture = Fixture::new(
+        "stt:\n  provider: fake-stt\n  providers:\n    fake-stt:\n      type: command\n      command: \"fake-stt --in={input_path} --out={output_path} --lang={language} --model={model}\"\n      language: es\n",
+    );
+    let audio = stt_fixture.write_file("clip.wav", b"RIFF\x24\x00\x00\x00WAVEfmt ");
+    let stt =
+        TranscribeAudio::new(&stt_fixture.profile).with_command_runner(Arc::new(runner.clone()));
+    let value = parse(
+        &stt.invoke(&json!({"file_path": audio.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["provider"], "fake-stt");
+    assert_eq!(value["transcript"], "command transcript");
+    let stt_command = runner.commands().last().unwrap().clone();
+    assert!(stt_command.contains("--lang=es"), "{stt_command}");
+    assert!(stt_command.contains("--in="), "{stt_command}");
+
+    // Local command STT path (HERMES_LOCAL_STT_COMMAND).
+    let local_fixture = Fixture::new("stt:\n  provider: local_command\n");
+    local_fixture.env(
+        "HERMES_LOCAL_STT_COMMAND",
+        "fake-local --in={input_path} --outdir={output_dir} --lang={language} --model={model}",
+    );
+    let audio = local_fixture.write_file("local.wav", b"RIFF\x24\x00\x00\x00WAVEfmt ");
+    let local =
+        TranscribeAudio::new(&local_fixture.profile).with_command_runner(Arc::new(runner.clone()));
+    let value = parse(
+        &local
+            .invoke(&json!({"file_path": audio.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["provider"], "local_command");
+    assert_eq!(value["transcript"], "local transcript");
+    let local_command = runner.commands().last().unwrap().clone();
+    assert!(local_command.contains("--lang=en"), "{local_command}");
+    assert!(local_command.contains("--model=base"), "{local_command}");
+}
+
+#[tokio::test]
+async fn mistral_and_deepinfra_speech_wire_subsets() {
+    let (base, calls) = serve(|call| match call.path.as_str() {
+        "/v1/audio/speech" => {
+            assert_eq!(header(call, "authorization"), "Bearer mistral-key");
+            let body = body_json(call);
+            assert_eq!(body["model"], "voxtral-mini-tts-2603");
+            assert_eq!(body["input"], "hello");
+            assert_eq!(body["voice_id"], "c69964a6-ab8b-4f8a-9465-ec0925096ec8");
+            assert_eq!(body["response_format"], "mp3");
+            (
+                200,
+                json!({"audio_data": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"mistral-audio")})
+                    .to_string(),
+                "application/json",
+            )
+        }
+        "/deepinfra/audio/speech" => {
+            assert_eq!(header(call, "authorization"), "Bearer deepinfra-key");
+            let body = body_json(call);
+            assert_eq!(body["model"], "chatterbox");
+            assert_eq!(body["voice"], "default");
+            assert_eq!(body["input"], "hello");
+            assert_eq!(body["response_format"], "mp3");
+            (200, "deepinfra-audio".to_owned(), "audio/mpeg")
+        }
+        "/deepinfra/audio/transcriptions" => {
+            assert_eq!(header(call, "authorization"), "Bearer deepinfra-key");
+            let body = body_text(call);
+            assert!(body.contains("deepinfra/stt"), "{body}");
+            assert!(body.contains("name=\"file\""), "{body}");
+            (
+                200,
+                json!({"text": "deepinfra transcript"}).to_string(),
+                "application/json",
+            )
+        }
+        other => panic!("unexpected path {other}"),
+    })
+    .await;
+    let fixture = Fixture::new(&format!(
+        "tts:\n  provider: mistral\n  mistral:\n    base_url: {base}\n"
+    ));
+    fixture.env("MISTRAL_API_KEY", "mistral-key");
+    fixture.env("DEEPINFRA_API_KEY", "deepinfra-key");
+    let tool = TextToSpeech::new(&fixture.profile);
+    let output = fixture.profile.join("mistral.mp3");
+    let value = parse(
+        &tool
+            .invoke(&json!({"text": "hello", "output_path": output.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["provider"], "mistral");
+    assert_eq!(std::fs::read(&output).unwrap(), b"mistral-audio");
+
+    std::fs::write(
+        fixture.profile.join("config.yaml"),
+        format!(
+            "tts:\n  provider: deepinfra\n  deepinfra:\n    model: chatterbox\n    base_url: {base}/deepinfra\n"
+        ),
+    )
+    .unwrap();
+    let output = fixture.profile.join("deepinfra.mp3");
+    let value = parse(
+        &tool
+            .invoke(&json!({"text": "hello", "output_path": output.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["provider"], "deepinfra");
+    assert_eq!(std::fs::read(&output).unwrap(), b"deepinfra-audio");
+
+    // Missing model pins the no-hardcoded-fallback error before any network call.
+    std::fs::write(
+        fixture.profile.join("config.yaml"),
+        format!("tts:\n  provider: deepinfra\n  deepinfra:\n    base_url: {base}/deepinfra\n"),
+    )
+    .unwrap();
+    let value = parse(
+        &tool
+            .invoke(&json!({"text": "hello", "output_path": fixture.profile.join("none.mp3").display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], false);
+    assert!(
+        value["error"]
+            .as_str()
+            .unwrap()
+            .contains("No DeepInfra TTS model available")
+    );
+
+    std::fs::write(
+        fixture.profile.join("config.yaml"),
+        format!(
+            "stt:\n  provider: deepinfra\n  deepinfra:\n    model: deepinfra/stt\n    base_url: {base}/deepinfra\n"
+        ),
+    )
+    .unwrap();
+    let audio = fixture.write_file("clip.wav", b"RIFF\x24\x00\x00\x00WAVEfmt ");
+    let stt = TranscribeAudio::new(&fixture.profile);
+    let value = parse(
+        &stt.invoke(&json!({"file_path": audio.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["transcript"], "deepinfra transcript");
+    assert_eq!(value["provider"], "deepinfra");
+    assert_eq!(calls.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn managed_openai_audio_gateway_for_tts_and_stt() {
+    let (base, calls) = serve(|call| match call.path.as_str() {
+        "/v1/audio/speech" => {
+            assert_eq!(header(call, "authorization"), "Bearer nous-token");
+            let body = body_json(call);
+            assert_eq!(body["model"], "gpt-4o-mini-tts");
+            assert_eq!(body["input"], "hello gateway");
+            (200, "gateway-audio".to_owned(), "audio/mpeg")
+        }
+        "/v1/audio/transcriptions" => {
+            assert_eq!(header(call, "authorization"), "Bearer nous-token");
+            assert!(body_text(call).contains("whisper-1"));
+            (200, "gateway transcript".to_owned(), "text/plain")
+        }
+        other => panic!("unexpected path {other}"),
+    })
+    .await;
+    let fixture = Fixture::new("tts:\n  provider: nous\nstt:\n  provider: nous\n");
+    fixture.env("TOOL_GATEWAY_USER_TOKEN", "nous-token");
+    fixture.env("OPENAI_AUDIO_GATEWAY_URL", &base);
+    fixture.env("OPENAI_API_KEY", "direct-key-must-be-ignored");
+    let tts = TextToSpeech::new(&fixture.profile).with_managed_gateway(Arc::new(EnvManagedGateway));
+    let output = fixture.profile.join("gateway.mp3");
+    let value = parse(
+        &tts.invoke(&json!({"text": "hello gateway", "output_path": output.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(std::fs::read(&output).unwrap(), b"gateway-audio");
+    let audio = fixture.write_file("clip.wav", b"RIFF\x24\x00\x00\x00WAVEfmt ");
+    let stt =
+        TranscribeAudio::new(&fixture.profile).with_managed_gateway(Arc::new(EnvManagedGateway));
+    let value = parse(
+        &stt.invoke(&json!({"file_path": audio.display().to_string()}))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["transcript"], "gateway transcript");
+    assert_eq!(calls.lock().unwrap().len(), 2);
+
+    let unavailable = Fixture::new("tts:\n  provider: nous\n");
+    let tts =
+        TextToSpeech::new(&unavailable.profile).with_managed_gateway(Arc::new(EnvManagedGateway));
+    let value = parse(&tts.invoke(&json!({"text": "hello"})).await);
+    assert_eq!(value["success"], false);
+    let error = value["error"].as_str().unwrap();
+    assert!(error.contains("tts is configured to use nous"), "{error}");
+    assert!(error.contains("hermes tools"), "{error}");
+}
+
+#[tokio::test]
+async fn image_generate_fits_fal_inline_budget_by_downscaling_sources() {
+    let (base, calls) = serve(|call| {
+        assert_eq!(call.path, "/fal-ai/gpt-image-1.5/edit");
+        let body = body_json(call);
+        let urls = body["image_urls"].as_array().unwrap();
+        let total: usize = urls.iter().map(|url| url.as_str().unwrap().len()).sum();
+        assert!(total <= 3_500_000, "inline total {total}");
+        for url in urls {
+            let text = url.as_str().unwrap();
+            assert!(text.starts_with("data:image/png;base64,"));
+            let bytes = base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                text.split_once(',').unwrap().1,
+            )
+            .unwrap();
+            let decoded = image_codec::decode_png(&bytes).unwrap();
+            assert!(decoded.width() < 600 && decoded.height() < 600);
+        }
+        (
+            200,
+            json!({"images": [{"url": "https://cdn.test/budget.png"}]}).to_string(),
+            "application/json",
+        )
+    })
+    .await;
+    let fixture = Fixture::new(&format!(
+        "image_gen:\n  provider: fal\n  model: fal-ai/gpt-image-1.5\n  fal:\n    base_url: {base}\n"
+    ));
+    fixture.env("FAL_KEY", "fal-test");
+    let a = fixture.write_file("a.png", &noise_png(600, 600));
+    let b = fixture.write_file("b.png", &noise_png(600, 600));
+    let c = fixture.write_file("c.png", &noise_png(600, 600));
+    let tool = ImageGenerate::new(&fixture.profile);
+    let value = parse(
+        &tool
+            .invoke(&json!({
+                "prompt": "combine these",
+                "image_url": a.display().to_string(),
+                "reference_image_urls": [b.display().to_string(), c.display().to_string()]
+            }))
+            .await,
+    );
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["modality"], "image");
+    assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn tools_toolset_wiring_injects_media_provider_seams() {
+    let fixture = Fixture::new("image_gen:\n  provider: fakeimg\ntts:\n  provider: faketts\n");
+    let registry = Arc::new(MediaProviderRegistry::new());
+    registry
+        .register_image_provider(Arc::new(FakeImageProvider {
+            seen: Mutex::new(Vec::new()),
+        }))
+        .unwrap();
+    registry
+        .register_tts_provider(Arc::new(FakeTtsProvider {
+            seen: Mutex::new(Vec::new()),
+        }))
+        .unwrap();
+    let tools = Tools::new(
+        false,
+        &[Toolset::IMAGE_GEN, Toolset::TTS],
+        None,
+        &fixture.profile,
+    )
+    .with_media_providers(Arc::clone(&registry))
+    .with_media_command_runner(Arc::new(FakeRunner::new(|_| Ok(CommandOutput::default()))));
+    let definitions = tools.definitions().unwrap();
+    let image = definitions
+        .iter()
+        .find(|definition| definition["function"]["name"] == "image_generate")
+        .unwrap();
+    assert!(
+        image["function"]["parameters"]["properties"]
+            .get("image_url")
+            .is_some(),
+        "external provider capabilities should drive dynamic schema"
+    );
+    assert!(
+        definitions
+            .iter()
+            .any(|definition| definition["function"]["name"] == "text_to_speech")
+    );
+    let _ = &fixture;
+}
+
+#[tokio::test]
+async fn fal_and_xai_video_outputs_download_locally_when_enabled() {
+    let (base, calls) =
+        serve_dynamic(
+            |call, base| match (call.method.as_str(), call.path.as_str()) {
+                ("POST", "/fal-ai/pixverse/v6/text-to-video") => (
+                    200,
+                    json!({"video": {"url": format!("{base}/files/fal.mp4")}}).to_string(),
+                    "application/json",
+                ),
+                ("GET", "/files/fal.mp4") => (200, "fal-video-bytes".to_owned(), "video/mp4"),
+                ("POST", "/videos/generations") => (
+                    200,
+                    json!({"request_id": "req-dl"}).to_string(),
+                    "application/json",
+                ),
+                ("GET", "/videos/req-dl") => (
+                    200,
+                    json!({
+                        "status": "done",
+                        "video": {"url": format!("{base}/files/xai.mp4"), "duration": 8},
+                        "model": "grok-imagine-video"
+                    })
+                    .to_string(),
+                    "application/json",
+                ),
+                ("GET", "/files/xai.mp4") => (200, "xai-video-bytes".to_owned(), "video/mp4"),
+                (_, other) => (404, format!("not found: {other}"), "text/plain"),
+            },
+        )
+        .await;
+    let fixture = Fixture::new(&format!(
+        "security:\n  allow_private_urls: true\nvideo_gen:\n  provider: fal\n  model: pixverse-v6\n  fal:\n    base_url: {base}\n"
+    ));
+    fixture.env("FAL_KEY", "fal-video-key");
+    let tool = VideoGenerate::new(&fixture.profile);
+    let value = parse(&tool.invoke(&json!({"prompt": "a dog running"})).await);
+    assert_eq!(value["success"], true, "{value}");
+    let saved = PathBuf::from(value["video"].as_str().unwrap());
+    let cache = std::fs::canonicalize(fixture.profile.join("cache/generated/videos")).unwrap();
+    assert!(
+        saved.starts_with(&cache),
+        "{} not under {}",
+        saved.display(),
+        cache.display()
+    );
+    assert_eq!(std::fs::read(&saved).unwrap(), b"fal-video-bytes");
+
+    std::fs::write(
+        fixture.profile.join("config.yaml"),
+        format!(
+            "security:\n  allow_private_urls: true\nvideo_gen:\n  provider: xai\n  model: grok-imagine-video\n  xai:\n    base_url: {base}\n"
+        ),
+    )
+    .unwrap();
+    fixture.env("XAI_API_KEY", "xai-video-key");
+    let value = parse(&tool.invoke(&json!({"prompt": "a dog running"})).await);
+    assert_eq!(value["success"], true, "{value}");
+    let saved = PathBuf::from(value["video"].as_str().unwrap());
+    assert!(
+        saved.starts_with(&cache),
+        "{} not under {}",
+        saved.display(),
+        cache.display()
+    );
+    assert_eq!(std::fs::read(&saved).unwrap(), b"xai-video-bytes");
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call.path == "/files/fal.mp4")
+    );
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call.path == "/files/xai.mp4")
+    );
 }

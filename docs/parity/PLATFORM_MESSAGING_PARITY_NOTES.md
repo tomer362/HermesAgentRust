@@ -452,3 +452,105 @@ without changing the CLI/TUI/RPC clarify contracts.
 
 Approval authority, shared pending registry, live messaging cards and `/approve`/`/deny` reply
 resolution are documented in `docs/parity/GATEWAY_APPROVAL_PARITY.md`.
+
+---
+
+# Platform adapter depth extension (bounded)
+
+This slice picks concrete remaining gaps across Telegram, Discord, Slack, WhatsApp Cloud, Signal,
+Matrix, Mattermost, Teams, webhook delivery and shared proxy handling while preserving existing
+adapters, fail-closed authorization, approval/clarify gating and tests.
+
+## Implemented
+
+### Shared proxy bootstrap (`crates/gateway/src/proxy.rs`)
+- Per-platform resolution (`DISCORD_PROXY`/`SLACK_PROXY`/`TELEGRAM_PROXY`/`MATRIX_PROXY`/
+  `WHATSAPP_CLOUD_PROXY`/`SIGNAL_PROXY`/`MATTERMOST_PROXY`/`TEAMS_PROXY` > configured `proxy_url` >
+  `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`), scheme validation (http/https/socks5/socks5h),
+  `NO_PROXY` matching (wildcards, leading-dot/domain suffixes, host:port), mandatory loopback
+  bypass, credential redaction in logs/errors, and reqwest `ClientBuilder` wiring for all eight
+  HTTP adapters. Config `proxy_url` rebuilds the client in Telegram, Discord, Slack, Matrix,
+  Signal, Mattermost and Teams.
+
+### Telegram (`crates/gateway/src/telegram/format.rs`)
+- Markdown -> MarkdownV2 conversion for bold/italic/strikethrough/spoiler, inline code, fenced
+  code blocks, links with balanced parentheses and safe URL schemes, plus full MarkdownV2
+  escaping. Applied to `sendMessage`, `editMessageText` and `sendMessageDraft` only when actual
+  markup is present and the converted body fits the UTF-16 message cap; plain bodies stay
+  byte-identical without `parse_mode`. Toggle via `format_markdown` /
+  `TELEGRAM_FORMAT_MARKDOWN`.
+
+### Discord (`crates/gateway/src/discord/commands.rs`)
+- `DISCORD_ALLOW_BOTS` / `allow_bots` modes `none|mentions|all` (declared in `authz_names` as the
+  bot authz env too) with mention gating for peer bot/webhook authors and `is_bot` provenance.
+- Opt-in auto-threading (`auto_thread` / `DISCORD_AUTO_THREAD`): derives a bounded thread name
+  from message content (mention/role/channel tokens stripped), creates a thread anchored on the
+  mention message, rewrites the event source to the thread, records bot thread participation and
+  exposes `rename_thread`.
+- Global slash-command registry sync: semantic canonicalization, diff plan that deletes obsolete
+  commands first, PATCHes only name/description/options changes, upserts creates and
+  permission/context/install changes, skips unchanged commands, and `sync_slash_commands` REST
+  execution with summary counters.
+
+### Slack
+- Assistant lifecycle handling for `assistant_thread_started` and
+  `assistant_thread_context_changed`: caches workspace/thread/user/context metadata, sends
+  configured `suggested_prompts` through `assistant.threads.setSuggestedPrompts`, and sets the
+  assistant thread title once from the first non-command user message through
+  `assistant.threads.setTitle` (whitespace normalization, 80-char cap, per-thread dedupe,
+  `assistant_thread_titles` / `SLACK_ASSISTANT_THREAD_TITLES`).
+
+### Matrix (`crates/gateway/src/matrix/html.rs`)
+- Outbound Markdown -> `org.matrix.custom.html`: safe allowlist HTML sanitizer, escaped text,
+  code fences/inline code, emphasis/strike, safe-scheme links, blockquotes and LaTeX
+  `$...$`/`$$...$$` expansion to `data-mx-maths` (skipped inside code). `m.text` and `m.replace`
+  edits carry `format`/`formatted_body` only when markup changes the rendered HTML, preserving
+  plain-body behavior.
+- Joined-room display-name resolution from `m.room.name`, then `m.room.canonical_alias`, applied
+  to normalized source `chat_name`.
+- Authorized invite auto-join from `rooms.invite`: inviter authorization runs through the shared
+  authz allowlist (fail-closed), threads/messages stay untouched, `is_direct` invites best-effort
+  update `m.direct`, and `auto_join_invites: false` disables the path.
+
+### WhatsApp Cloud
+- Inbound text-readable documents (`.txt`, `.md`, `.csv`, `.json`, `.xml`, `.yaml`, `.yml`,
+  `.log`, `.py`, `.js`, `.ts`, `.html`, `.css`, <=100 KiB) have their content prepended as
+  `[Content of name]: ...` after authorized normalization; slash-command captions skip inlining,
+  and document captions that are commands preserve `MessageType::Command`.
+
+### Signal (`crates/gateway/src/signal/rate_limit.rs`)
+- Deterministic fake-clock attachment token-bucket scheduler (capacity 50, default 1 token / 4 s,
+  max 32 attachments per RPC, estimate/acquire/report/feedback/state) wired into media sends:
+  validated successes deduct tokens, 429 feedback empties/calibrates the bucket, and
+  `send_multiple_images` batches attachments in chunks of 32 with scheduling, invalid-image
+  skipping and one rate-limited retry.
+
+### Mattermost
+- `send_multiple_images` uploads each image once and posts chunks of at most 5 `file_ids` with
+  newline-joined alt captions, falling back to text link replies for refused remote links and to
+  per-image `send_media` when a batch post fails.
+
+### Teams
+- Adaptive Card approval and clarify prompts (`send_approval`, `send_clarify`,
+  `retire_approval_card`) with `Action.Execute` payloads, command preview storage and card
+  tracking. `adaptiveCard/action` invokes are authorized fail-closed by
+  `TEAMS_ALLOWED_USERS` / `TEAMS_ALLOW_ALL_USERS` (default deny), resolve live
+  `ApprovalRegistry` / `ClarifyRegistry` waiters with authority checks, show resolved or expired
+  cards, and support clarify "Other" text capture.
+
+### Webhook
+- Route `skills` injection: the first resolvable profile skill is rendered as the shared loaded
+  skill block (`SkillsTool` sandboxed lookup) with the rendered event prompt as the user
+  instruction; missing skills fall through to the untouched prompt, and `cron_job` routes skip
+  injection.
+- Cross-platform delivery and `deliver_only` fall back to the profile's persisted `home_channel`
+  (chat + optional thread) when `deliver_extra` has no `chat_id`.
+
+## Tests
+- Deterministic unit/loopback/fake-API coverage: proxy precedence/redaction/NO_PROXY; Telegram
+  MarkdownV2 formatting and config toggle; Discord allow-bots gating, auto-thread creation/rename
+  and command sync diff/REST order; Slack assistant lifecycle prompts/title; Matrix HTML/TeX/
+  sanitizer, room names, invite authorization/join/disable; WhatsApp document inlining and command
+  caption; Signal fake-clock scheduler and 32-attachment batches; Mattermost 5-file batches;
+  Teams Adaptive Card approval/clarify invoke authorization/expiry/default deny; webhook skills
+  injection and home-channel fallback.

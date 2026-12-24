@@ -133,6 +133,18 @@ async fn graph(
         }))
         .into_response();
     }
+    if method == Method::GET && path == format!("/{}/media-doc", DEFAULT_API_VERSION) {
+        return axum::Json(json!({
+            "url": format!("http://{host}/download/doc.txt"),
+            "mime_type": "text/plain",
+            "file_size": 10,
+        }))
+        .into_response();
+    }
+    if method == Method::GET && path == "/download/doc.txt" {
+        fake.download_hits.fetch_add(1, Ordering::Relaxed);
+        return ([("content-type", "text/plain")], b"hello doc\n".to_vec()).into_response();
+    }
     if method == Method::GET && path == "/download/media-1" {
         fake.download_hits.fetch_add(1, Ordering::Relaxed);
         return (
@@ -697,4 +709,106 @@ fn registry_entry_and_delivery_target_wire_new_platform() {
         crate::delivery::classify_send_error("graph error 429 (HTTP 429): Too Many Requests"),
         "rate_limited"
     );
+}
+
+#[tokio::test]
+async fn inbound_text_documents_are_inlined_unless_caption_is_a_command() {
+    let (fake, base) = graph_server().await;
+    let profile = tempfile::tempdir().unwrap();
+    let platform = Arc::new(
+        WhatsAppCloudPlatform::new(config(&base))
+            .unwrap()
+            .with_profile(profile.path())
+            .with_allow_private_urls(true),
+    );
+    assert!(platform.connect().await.unwrap());
+    let addr = platform.webhook_addr().unwrap();
+    let (sender, mut receiver) = mpsc::channel(8);
+    let shutdown = CancellationToken::new();
+    let listener = {
+        let platform = platform.clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move { platform.listen(sender, shutdown).await })
+    };
+    let http = reqwest::Client::new();
+    let post = |message: Value| {
+        let http = http.clone();
+        async move {
+            let body = webhook_payload(message);
+            let raw = serde_json::to_vec(&body).unwrap();
+            let sig = format!("sha256={}", signed_hex("appsecret", &raw));
+            http.post(format!("http://{addr}/whatsapp/webhook"))
+                .header("x-hub-signature-256", &sig)
+                .header("content-type", "application/json")
+                .body(raw)
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    assert_eq!(
+        post(json!({
+            "id": "w-doc", "from": "15551234567", "type": "document",
+            "document": {"id": "media-doc", "filename": "notes.txt", "mime_type": "text/plain", "caption": "please review"}
+        }))
+        .await,
+        200
+    );
+    let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        event.text,
+        "[Content of notes.txt]:\nhello doc\n\n\nplease review"
+    );
+    assert_eq!(event.message_type, MessageType::Document);
+    assert!(std::path::Path::new(&event.media[0].location).is_file());
+
+    assert_eq!(
+        post(json!({
+            "id": "w-cmd", "from": "15551234567", "type": "document",
+            "document": {"id": "media-doc", "filename": "notes.txt", "mime_type": "text/plain", "caption": "/summarize"}
+        }))
+        .await,
+        200
+    );
+    let command = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(command.text, "/summarize");
+    assert_eq!(command.message_type, MessageType::Command);
+    assert_eq!(fake.download_hits.load(Ordering::Relaxed), 2);
+
+    // Oversized or non-text documents are not inlined.
+    let dir = tempfile::tempdir().unwrap();
+    let text_path = dir.path().join("a.txt");
+    std::fs::write(&text_path, "body").unwrap();
+    let binary_path = dir.path().join("a.bin");
+    std::fs::write(&binary_path, "body").unwrap();
+    let mut event = MessageEvent::text(
+        SessionSource::new(PlatformId::new("whatsapp_cloud"), "15551234567"),
+        "caption",
+    );
+    event.media = vec![
+        MediaAttachment {
+            kind: MessageType::Document,
+            location: text_path.to_string_lossy().into_owned(),
+            mime_type: Some("text/plain".into()),
+            file_name: Some("a.txt".into()),
+        },
+        MediaAttachment {
+            kind: MessageType::Document,
+            location: binary_path.to_string_lossy().into_owned(),
+            mime_type: None,
+            file_name: Some("a.bin".into()),
+        },
+    ];
+    WhatsAppCloudPlatform::inline_document_text(&mut event);
+    assert_eq!(event.text, "[Content of a.txt]:\nbody\n\ncaption");
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), listener).await;
 }
