@@ -584,7 +584,7 @@ pub fn validate_elicitation_content(
                 .iter()
                 .filter_map(|choice| choice.get("const"))
                 .collect();
-            if !constants.is_empty() && !constants.iter().any(|choice| *choice == value) {
+            if !constants.is_empty() && !constants.contains(&value) {
                 return Err(McpError::Protocol(format!(
                     "elicitation field '{name}' is not one of the allowed values"
                 )));

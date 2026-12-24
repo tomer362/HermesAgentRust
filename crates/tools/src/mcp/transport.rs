@@ -745,8 +745,8 @@ async fn read_streamable_sse_response(
             }
             let line = String::from_utf8_lossy(&line_bytes).into_owned();
             if line.is_empty() {
-                if let Some(data) = process_event(&mut event_type, &mut data_lines, &mut event_id) {
-                    if let Some(value) = handle_streamable_response_event(
+                if let Some(data) = process_event(&mut event_type, &mut data_lines, &mut event_id)
+                    && let Some(value) = handle_streamable_response_event(
                         &data,
                         endpoint,
                         expected_id,
@@ -754,9 +754,8 @@ async fn read_streamable_sse_response(
                         reply_sink,
                     )
                     .await?
-                    {
-                        return Ok(value);
-                    }
+                {
+                    return Ok(value);
                 }
                 continue;
             }
@@ -1013,6 +1012,7 @@ pub struct StreamableHttpTransport {
     background: AsyncMutex<Option<JoinHandle<()>>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn streamable_post_inner(
     endpoint: &RemoteEndpoint,
     session_id: &Arc<AsyncMutex<Option<String>>>,
@@ -1214,15 +1214,15 @@ async fn read_streamable_get_stream(
             ))
         })?;
         let Some(chunk) = chunk else {
-            if let Some(data) = handle_event(&mut event_type, &mut data_lines, &mut event_id) {
-                if let Ok(value) = serde_json::from_str::<Value>(&data) {
-                    for message in find_response_messages(&value) {
-                        if message.get("method").is_some() {
-                            shared
-                                .dispatcher
-                                .dispatch_message(message, Arc::clone(&shared.reply_sink))
-                                .await;
-                        }
+            if let Some(data) = handle_event(&mut event_type, &mut data_lines, &mut event_id)
+                && let Ok(value) = serde_json::from_str::<Value>(&data)
+            {
+                for message in find_response_messages(&value) {
+                    if message.get("method").is_some() {
+                        shared
+                            .dispatcher
+                            .dispatch_message(message, Arc::clone(&shared.reply_sink))
+                            .await;
                     }
                 }
             }
@@ -2094,7 +2094,7 @@ async fn dispatch_sse_event(
 
 pub enum RemoteTransport {
     StreamableHttp(StreamableHttpTransport),
-    Sse(SseTransport),
+    Sse(Box<SseTransport>),
 }
 
 impl RemoteTransport {
@@ -2124,9 +2124,9 @@ impl RemoteTransport {
             .as_deref()
             .ok_or_else(|| config_error(server_name, "missing 'url' for an HTTP/SSE server"))?;
         let endpoint = RemoteEndpoint::new(server_name, config, url)?;
-        Ok(Self::Sse(
+        Ok(Self::Sse(Box::new(
             SseTransport::connect(endpoint, timeout, dispatcher).await?,
-        ))
+        )))
     }
 
     pub fn set_protocol_version(&self, version: &str) {
