@@ -14,6 +14,10 @@ pub struct WebConfig {
     pub backend: String,
     pub search_backend: String,
     pub extract_backend: String,
+    /// `web.extract_char_limit` clamped to `[2000, 500000]` (default 15000).
+    pub extract_char_limit: usize,
+    /// `web.extract_timeout` seconds for one extract dispatch (default 120; <= 0 disables the cap).
+    pub extract_timeout_secs: f64,
     /// `web.cache_enabled` (default on): both the search memo and the extract disk cache.
     pub cache_enabled: bool,
     /// `web.cache_ttl_minutes` in seconds (default 20 minutes, clamped 1 to 1440 minutes).
@@ -41,6 +45,8 @@ impl Default for WebConfig {
             backend: String::new(),
             search_backend: String::new(),
             extract_backend: String::new(),
+            extract_char_limit: 15_000,
+            extract_timeout_secs: 120.0,
             cache_enabled: true,
             cache_ttl_secs: 20 * 60,
             cache_exempt_hosts: Vec::new(),
@@ -151,6 +157,30 @@ impl WebConfig {
                 }
                 _ => (String::new(), Vec::new(), Vec::new(), 90.0),
             };
+        let extract_char_limit = match field(section, "extract_char_limit").and_then(scalar) {
+            Some(Scalar::Integer(number)) => number,
+            Some(Scalar::FloatingPoint(number)) if f64::from(number).is_finite() => {
+                f64::from(number) as i64
+            }
+            Some(Scalar::String(text)) => text.trim().parse::<i64>().unwrap_or(15_000),
+            Some(Scalar::Boolean(flag)) => i64::from(flag),
+            _ => 15_000,
+        }
+        .clamp(2_000, 500_000) as usize;
+        let extract_timeout = match field(section, "extract_timeout").and_then(scalar) {
+            Some(Scalar::Integer(number)) => Some(number as f64),
+            Some(Scalar::FloatingPoint(number)) if f64::from(number).is_finite() => {
+                Some(f64::from(number))
+            }
+            Some(Scalar::String(text)) => text
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite()),
+            Some(Scalar::Boolean(flag)) => Some(f64::from(u8::from(flag))),
+            _ => None,
+        }
+        .unwrap_or(120.0);
         let minutes = match field(section, "cache_ttl_minutes").and_then(scalar) {
             Some(Scalar::Integer(number)) => number as f64,
             Some(Scalar::FloatingPoint(number)) => f64::from(number),
@@ -176,6 +206,8 @@ impl WebConfig {
             backend: read("backend"),
             search_backend: read("search_backend"),
             extract_backend: read("extract_backend"),
+            extract_char_limit,
+            extract_timeout_secs: extract_timeout,
             cache_enabled,
             cache_ttl_secs: (minutes.clamp(1.0, 1440.0) * 60.0) as u64,
             cache_exempt_hosts,
@@ -328,17 +360,48 @@ fn masked(ip: IpAddr, prefix: u8) -> u128 {
     }
 }
 
+fn contiguous_prefix(bits: u128, width: u8) -> Option<u8> {
+    let offset = 128u32 - u32::from(width);
+    let aligned = bits << offset;
+    let ones = aligned.leading_ones() as u8;
+    let expected = if ones == 0 {
+        0
+    } else {
+        (u128::MAX << (128 - u32::from(ones))) >> offset
+    };
+    (bits == expected).then_some(ones)
+}
+
+fn netmask_prefix(ip: IpAddr, text: &str) -> Option<u8> {
+    match ip {
+        IpAddr::V4(_) => {
+            let mask: Ipv4Addr = text.parse().ok()?;
+            contiguous_prefix(u128::from(u32::from(mask)), 32)
+        }
+        IpAddr::V6(_) => {
+            let mask: Ipv6Addr = text.parse().ok()?;
+            contiguous_prefix(u128::from(mask), 128)
+        }
+    }
+}
+
 impl Cidr {
-    /// `a.b.c.d/len`, `x::/len` or a bare address (a single-host block).
+    /// `a.b.c.d/len`, `x::/len`, a netmask (`a.b.c.d/255.255.0.0`) or a bare address.
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim();
-        let (addr, prefix) = match text.split_once('/') {
-            Some((addr, prefix)) => (addr, Some(prefix.parse::<u8>().ok()?)),
+        let (addr, raw_prefix) = match text.split_once('/') {
+            Some((addr, prefix)) => (addr, Some(prefix)),
             None => (text, None),
         };
         let ip: IpAddr = addr.parse().ok()?;
         let width = if ip.is_ipv4() { 32 } else { 128 };
-        let prefix = prefix.unwrap_or(width);
+        let prefix = match raw_prefix {
+            None => width,
+            Some(prefix) => match prefix.trim().parse::<u8>() {
+                Ok(prefix) => prefix,
+                Err(_) => netmask_prefix(ip, prefix.trim())?,
+            },
+        };
         if prefix > width {
             return None;
         }
@@ -481,6 +544,15 @@ mod tests {
         assert_eq!(policy.fake_ip_ranges.len(), 2);
         let single = PrivateUrlPolicy::parse("security:\n  fake_ip_ranges: 198.18.0.0/15\n");
         assert_eq!(single.fake_ip_ranges.len(), 1);
+        let netmask = PrivateUrlPolicy::parse(
+            "security:\n  fake_ip_ranges: [198.18.0.0/255.255.0.0, 198.19.0.0/255.0.255.0]\n",
+        );
+        assert_eq!(netmask.fake_ip_ranges.len(), 1);
+        assert!(netmask.fake_ip_ranges[0].contains("198.18.255.1".parse().unwrap()));
+        assert!(!netmask.fake_ip_ranges[0].contains("198.19.0.1".parse().unwrap()));
+        let v6 = Cidr::parse("ffff::/ffff:ffff::").unwrap();
+        assert!(v6.contains("ffff::1".parse().unwrap()));
+        assert!(!v6.contains("ffff:1::".parse().unwrap()));
     }
 
     #[test]
@@ -577,6 +649,34 @@ mod tests {
         // auto + no key follows keyless_fallback; with a key it prefers the keyed path.
         assert!(defaults.use_keyless("exa", false));
         assert!(!defaults.use_keyless("exa", true));
+    }
+
+    #[test]
+    fn reads_extract_char_limit_and_timeout_with_clamping_and_defaults() {
+        let defaults = WebConfig::parse("web: {}\n").unwrap();
+        assert_eq!(defaults.extract_char_limit, 15_000);
+        assert_eq!(defaults.extract_timeout_secs, 120.0);
+        let configured =
+            WebConfig::parse("web:\n  extract_char_limit: 2500\n  extract_timeout: 12.5\n")
+                .unwrap();
+        assert_eq!(configured.extract_char_limit, 2_500);
+        assert_eq!(configured.extract_timeout_secs, 12.5);
+        let clamped =
+            WebConfig::parse("web:\n  extract_char_limit: 10\n  extract_timeout: '0'\n").unwrap();
+        assert_eq!(clamped.extract_char_limit, 2_000);
+        assert_eq!(clamped.extract_timeout_secs, 0.0);
+        let high = WebConfig::parse("web:\n  extract_char_limit: 9999999\n").unwrap();
+        assert_eq!(high.extract_char_limit, 500_000);
+        let bad = WebConfig::parse("web:\n  extract_char_limit: nope\n  extract_timeout: nope\n")
+            .unwrap();
+        assert_eq!(bad.extract_char_limit, 15_000);
+        assert_eq!(bad.extract_timeout_secs, 120.0);
+        assert_eq!(
+            WebConfig::parse("web:\n  extract_char_limit: 5000.9\n")
+                .unwrap()
+                .extract_char_limit,
+            5_000
+        );
     }
 
     #[test]

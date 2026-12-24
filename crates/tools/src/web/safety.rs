@@ -2,10 +2,13 @@
 //! `utils/url_safety.py` does. Cloud metadata addresses are blocked even when
 //! `HERMES_ALLOW_PRIVATE_URLS` lifts the private-address block.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 
 use hermes_config::web::Cidr;
 use reqwest::Url;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
 const BLOCKED_HOSTNAMES: &[&str] = &["metadata.google.internal", "metadata.goog"];
 const METADATA_V4: &[Ipv4Addr] = &[
@@ -244,6 +247,161 @@ fn declared_fake(ip: IpAddr, ranges: &[Cidr]) -> bool {
     ranges.iter().any(|net| net.contains(ip))
 }
 
+const MAX_SSRF_CONNECT_IPS: usize = 8;
+
+#[derive(Debug)]
+struct PinnedDnsError(String);
+
+impl fmt::Display for PinnedDnsError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PinnedDnsError {}
+
+fn dns_error(message: impl Into<String>) -> Box<dyn std::error::Error + Send + Sync> {
+    Box::new(PinnedDnsError(message.into()))
+}
+
+type Lookup = Arc<dyn Fn(&str) -> Result<Vec<IpAddr>, String> + Send + Sync>;
+
+/// Upstream `_resolved_http_connect_ips`: validate every resolved answer at TCP-connect time and
+/// return the dialable addresses (deduped, capped), rejecting metadata and private/internal
+/// answers unless explicitly allowed or excused by `security.fake_ip_ranges`.
+pub(crate) fn vetted_ips(
+    host: &str,
+    resolved: &[IpAddr],
+    allow_private: bool,
+    fake_ip_ranges: &[Cidr],
+) -> Result<Vec<IpAddr>, String> {
+    let host = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return Err("Blocked request with empty hostname".to_owned());
+    }
+    if BLOCKED_HOSTNAMES.contains(&host.as_str()) {
+        return Err(format!("Blocked request to internal hostname: {host}"));
+    }
+    let allow_private = allow_private || TRUSTED_PRIVATE_HOSTS.contains(&host.as_str());
+    if resolved.is_empty() {
+        return Err(format!(
+            "Blocked request - DNS returned no results for: {host}"
+        ));
+    }
+    let mut safe: Vec<IpAddr> = Vec::new();
+    for ip in resolved {
+        if is_metadata(*ip) {
+            return Err(format!(
+                "Blocked request to cloud metadata address during connect: {host} -> {ip}"
+            ));
+        }
+        if !allow_private && ip_blocked(*ip) && !declared_fake(*ip, fake_ip_ranges) {
+            return Err(format!(
+                "Blocked request to a private/internal address during connect: {host} -> {ip}"
+            ));
+        }
+        if !safe.contains(ip) && safe.len() < MAX_SSRF_CONNECT_IPS {
+            safe.push(*ip);
+        }
+    }
+    if safe.is_empty() {
+        return Err(format!(
+            "Blocked request - DNS returned no usable IPs for: {host}"
+        ));
+    }
+    Ok(safe)
+}
+
+async fn resolve_ips(host: &str) -> Result<Vec<IpAddr>, String> {
+    let candidate = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = candidate.parse::<IpAddr>() {
+        return Ok(vec![ip]);
+    }
+    let found = tokio::net::lookup_host((candidate, 0))
+        .await
+        .map_err(|error| format!("Blocked request - DNS resolution failed for: {host}: {error}"))?;
+    Ok(found.map(|address| address.ip()).collect())
+}
+
+#[derive(Clone)]
+struct PinnedResolver {
+    allow_private: bool,
+    fake_ip_ranges: Vec<Cidr>,
+    lookup: Option<Lookup>,
+}
+
+impl PinnedResolver {
+    fn new(allow_private: bool, fake_ip_ranges: Vec<Cidr>) -> Self {
+        Self {
+            allow_private,
+            fake_ip_ranges,
+            lookup: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_lookup(allow_private: bool, fake_ip_ranges: Vec<Cidr>, lookup: Lookup) -> Self {
+        Self {
+            allow_private,
+            fake_ip_ranges,
+            lookup: Some(lookup),
+        }
+    }
+}
+
+impl Resolve for PinnedResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
+        let resolver = self.clone();
+        Box::pin(async move {
+            let ips = match &resolver.lookup {
+                Some(lookup) => lookup(&host).map_err(dns_error)?,
+                None => resolve_ips(&host).await.map_err(dns_error)?,
+            };
+            let vetted = vetted_ips(
+                &host,
+                &ips,
+                resolver.allow_private,
+                &resolver.fake_ip_ranges,
+            )
+            .map_err(dns_error)?;
+            let addresses: Addrs = Box::new(vetted.into_iter().map(|ip| SocketAddr::new(ip, 0)));
+            Ok(addresses)
+        })
+    }
+}
+
+/// A `reqwest::ClientBuilder` whose DNS answers are validated and pinned at connect time
+/// (DNS-rebinding safe; Host/SNI stay the original hostname). Mirrors upstream
+/// `create_ssrf_safe_[async_]client`.
+pub fn pinned_client_builder(
+    allow_private: bool,
+    fake_ip_ranges: &[Cidr],
+) -> reqwest::ClientBuilder {
+    reqwest::Client::builder().dns_resolver(Arc::new(PinnedResolver::new(
+        allow_private,
+        fake_ip_ranges.to_vec(),
+    )))
+}
+
+#[cfg(test)]
+fn pinned_client_builder_with_lookup(
+    allow_private: bool,
+    fake_ip_ranges: &[Cidr],
+    lookup: Lookup,
+) -> reqwest::ClientBuilder {
+    reqwest::Client::builder().dns_resolver(Arc::new(PinnedResolver::with_lookup(
+        allow_private,
+        fake_ip_ranges.to_vec(),
+        lookup,
+    )))
+}
+
 const TRUSTED_PRIVATE_HOSTS: &[&str] = &["multimedia.nt.qq.com.cn"];
 
 #[cfg(test)]
@@ -328,5 +486,96 @@ mod tests {
             "https://example.com/K%C3%B6ln"
         );
         assert_eq!(percent_decode("a%2Fb%zz"), "a/b%zz");
+    }
+
+    #[tokio::test]
+    async fn pinned_resolver_validates_every_answer_and_honors_fake_ranges() {
+        use std::str::FromStr;
+        let public = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+        assert_eq!(
+            vetted_ips("example.test", &[public], false, &[]).unwrap(),
+            vec![public]
+        );
+        assert_eq!(
+            vetted_ips("example.test", &[public, public], false, &[]).unwrap(),
+            vec![public],
+            "duplicate answers are deduped"
+        );
+        let private = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+        let error = vetted_ips("example.test", &[public, private], false, &[]).unwrap_err();
+        assert!(error.contains("private/internal"), "{error}");
+        assert_eq!(
+            vetted_ips("example.test", &[private], true, &[]).unwrap(),
+            vec![private],
+            "allow_private lifts ordinary private addresses"
+        );
+        let metadata = IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254));
+        let error = vetted_ips("example.test", &[metadata], true, &[]).unwrap_err();
+        assert!(error.contains("metadata"), "{error}");
+        let error = vetted_ips("metadata.google.internal", &[public], true, &[]).unwrap_err();
+        assert!(error.contains("internal hostname"), "{error}");
+        let fake = vec![Cidr::parse("198.18.0.0/15").unwrap()];
+        let sentinel = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 5));
+        assert_eq!(
+            vetted_ips("example.test", &[sentinel], false, &fake).unwrap(),
+            vec![sentinel]
+        );
+        assert!(vetted_ips("example.test", &[sentinel], false, &[]).is_err());
+        // Resolver trait path rejects a fake-DNS answer before any socket is opened.
+        let lookup: Lookup = Arc::new(|_| Ok(vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]));
+        let resolver = PinnedResolver::with_lookup(false, Vec::new(), lookup);
+        let failed = resolver
+            .resolve(Name::from_str("rebind.test").unwrap())
+            .await
+            .err()
+            .expect("private pinned answer must be rejected");
+        assert!(failed.to_string().contains("private/internal"), "{failed}");
+    }
+
+    #[tokio::test]
+    async fn pinned_client_dials_the_vetted_ip_and_keeps_the_host_name() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 2048];
+            let read = stream.read(&mut buffer).await.unwrap_or(0);
+            let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
+            let _ = seen_tx.send(request);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+        });
+        let answer = vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))];
+        let lookup: Lookup = Arc::new(move |_| Ok(answer.clone()));
+        let allowed = pinned_client_builder_with_lookup(true, &[], Arc::clone(&lookup))
+            .build()
+            .unwrap();
+        let response = allowed
+            .get(format!("http://pinned.test:{}/check", address.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let request = seen_rx.await.unwrap();
+        assert!(
+            request.to_ascii_lowercase().contains("host: pinned.test"),
+            "{request}"
+        );
+
+        let blocked = pinned_client_builder_with_lookup(false, &[], lookup)
+            .build()
+            .unwrap();
+        let failed = blocked
+            .get(format!("http://pinned.test:{}/check", address.port()))
+            .send()
+            .await
+            .expect_err("private pinned answer must fail at connect time");
+        assert!(
+            format!("{failed:?}").contains("private/internal"),
+            "{failed:?}"
+        );
     }
 }

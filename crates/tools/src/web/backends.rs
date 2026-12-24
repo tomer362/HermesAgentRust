@@ -229,7 +229,7 @@ fn web_hit(url: String, title: String, description: String, position: usize) -> 
 }
 
 /// Python's `str()` over a JSON value, with an absent field as the default.
-fn pystr(value: Option<&Value>, default: &str) -> String {
+pub(super) fn pystr(value: Option<&Value>, default: &str) -> String {
     match value {
         None => default.to_owned(),
         Some(Value::String(text)) => text.clone(),
@@ -453,10 +453,15 @@ async fn perplexity_post(
     payload: &Value,
 ) -> Result<Result<Value, String>, String> {
     let url = format!("{}/{endpoint}", base_url.trim_end_matches('/'));
-    let mut request = client(Duration::from_secs(60))?.post(url).bearer_auth(key);
+    let mut request = client(Duration::from_secs(60))?
+        .post(url)
+        .bearer_auth(key)
+        .header(
+            "User-Agent",
+            format!("HermesAgent/{}", env!("CARGO_PKG_VERSION")),
+        );
     if managed {
         // Nous-owned key behind the gateway: harness identity only, no per-user integration.
-        request = request.header("User-Agent", "Hermes-Agent");
     } else {
         request = request
             .header("HTTP-Referer", "https://hermes-agent.nousresearch.com")
@@ -856,6 +861,7 @@ pub(super) fn fail_all(urls: &[String], error: &str) -> Vec<Entry> {
 fn document(url: &str, title: &str, content: &str) -> Entry {
     Entry {
         url: url.to_owned(),
+        source_url: Some(url.to_owned()),
         title: title.to_owned(),
         content: content.to_owned(),
         raw: content.to_owned(),
@@ -879,6 +885,7 @@ fn origin_error(status: Option<i64>, reason: Option<&str>) -> Option<String> {
 fn vendor_error(url: &str, status: Option<i64>, reason: Option<&str>, body: Option<&str>) -> Entry {
     if let Some(origin) = origin_error(status, None) {
         let mut entry = Entry::failure(url, origin);
+        entry.source_url = Some(url.to_owned());
         entry.content = body.unwrap_or_default().to_owned();
         return entry;
     }
@@ -886,7 +893,9 @@ fn vendor_error(url: &str, status: Option<i64>, reason: Option<&str>, body: Opti
         .filter(|text| !text.is_empty())
         .or(reason.filter(|text| !text.is_empty()))
         .unwrap_or("extraction failed");
-    Entry::failure(url, text.to_owned())
+    let mut entry = Entry::failure(url, text.to_owned());
+    entry.source_url = Some(url.to_owned());
+    entry
 }
 
 async fn tavily_extract(settings: &Settings, urls: &[String]) -> Vec<Entry> {
@@ -1150,11 +1159,13 @@ async fn keenable_extract(settings: &Settings, urls: &[String]) -> Vec<Entry> {
                         .and_then(Value::as_str)
                         .filter(|text| !text.is_empty())
                 };
-                entries.push(document(
+                let mut entry = document(
                     pick("url").unwrap_or(url),
                     pick("title").unwrap_or_default(),
                     pick("content").unwrap_or_default(),
-                ));
+                );
+                entry.source_url = Some(url.to_owned());
+                entries.push(entry);
             }
             Err(error) => entries.push(failed(error)),
         }
