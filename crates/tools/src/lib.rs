@@ -29,8 +29,11 @@ pub mod lsp;
 pub mod lsp_diagnostics;
 pub mod mcp;
 pub mod media;
+pub mod memory_context;
+pub mod memory_provider;
 pub mod memory_review;
 pub mod memory_tool;
+pub mod memory_turn;
 pub mod messaging;
 pub mod patch;
 pub mod plugins;
@@ -48,6 +51,7 @@ pub mod skill_lock;
 pub mod skill_manage;
 pub mod skill_review;
 pub mod skill_usage;
+pub mod skills_admin;
 pub mod skills_ast_audit;
 pub mod skills_guard;
 pub mod skills_hub;
@@ -70,4 +74,9 @@ pub use dispatcher::{
     ExternalRequest, OPT_IN_TOOLSETS, PromptIdentity, TOOL_PIN_VERSION, ToolPinOutcome, Tools,
     cli_default_toolsets, join_prompt,
 };
+pub use memory_provider::{
+    MemoryManager, MemoryProvider, MemoryProviderInit, MemoryProviderRegistry, ProviderToolContext,
+    RecallStatus,
+};
+pub use memory_turn::{CompositeTurnHooks, MemoryTurnHooks};
 pub use registry::{ApprovalPolicy, EffectClass, ToolMetadata, Toolset};

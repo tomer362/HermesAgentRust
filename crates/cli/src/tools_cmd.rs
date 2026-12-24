@@ -46,6 +46,8 @@ pub enum ToolsAction {
         /// Post-setup hook key (e.g. chromium, cua_driver, kittentts).
         key: String,
     },
+    /// Show the configured terminal backend and its requirement status.
+    Terminal,
 }
 
 pub fn run(root: &Path, action: Option<ToolsAction>, summary: bool) -> Result<()> {
@@ -59,6 +61,10 @@ pub fn run(root: &Path, action: Option<ToolsAction>, summary: bool) -> Result<()
             bail!(
                 "`hermes tools post-setup {key}` is not ported yet: it needs the provider install hooks."
             )
+        }
+        Some(ToolsAction::Terminal) => {
+            println!("{}", terminal_summary(root)?);
+            Ok(())
         }
     }?;
     if summary && had_action {
@@ -282,6 +288,64 @@ fn change(root: &Path, platform: &str, names: &[String], enable: bool) -> Result
     Ok(())
 }
 
+/// `hermes tools terminal`: configured backend, key settings and requirement status.
+fn terminal_summary(root: &Path) -> Result<String> {
+    let source = read_config(root)?;
+    let env = hermes_config::credentials::ProfileEnv::load(root);
+    let config = hermes_config::terminal::TerminalConfig::parse_with_env(&source, |name| {
+        env.resolve(name, |key| std::env::var(key).ok())
+    })
+    .context("read terminal settings")?;
+    let backend = config.backend.trim();
+    let backend = if backend.is_empty() { "local" } else { backend };
+    let mut lines = vec![
+        "◆ Terminal Backend".to_owned(),
+        format!("  Backend: {}", backend),
+        format!("  Timeout: {}s", config.timeout),
+        format!("  Cwd: {}", config.cwd),
+    ];
+    if backend == "ssh" {
+        lines.push(format!(
+            "  SSH host: {}",
+            if config.ssh_host.is_empty() {
+                "(not set)"
+            } else {
+                &config.ssh_host
+            }
+        ));
+        lines.push(format!(
+            "  SSH user: {}",
+            if config.ssh_user.is_empty() {
+                "(not set)"
+            } else {
+                &config.ssh_user
+            }
+        ));
+        lines.push(format!("  SSH port: {}", config.ssh_port));
+    }
+    if backend == "docker" {
+        lines.push(format!("  Image: {}", config.docker_image));
+    }
+    if backend == "modal" {
+        lines.push(format!("  Modal mode: {}", config.modal_mode));
+        lines.push(format!("  Image: {}", config.modal_image));
+    }
+    if backend == "daytona" {
+        lines.push(format!("  Image: {}", config.daytona_image));
+    }
+    if backend == "vercel_sandbox" {
+        lines.push(format!("  Image: {}", config.vercel_image));
+        if !config.vercel_runtime.is_empty() {
+            lines.push(format!("  Runtime: {}", config.vercel_runtime));
+        }
+    }
+    match hermes_exec::check_requirements_configured(backend, &config) {
+        Ok(()) => lines.push("  Requirements: satisfied".to_owned()),
+        Err(error) => lines.push(format!("  Requirements: {error}")),
+    }
+    Ok(lines.join("\n"))
+}
+
 /// The toolsets configured for a platform. An explicit `platform_toolsets.<platform>` list
 /// wins, with composite names (`hermes`, `hermes-cli`, `hermes-<platform>`) expanded to the
 /// platform default; otherwise the platform default applies.
@@ -363,6 +427,32 @@ mod tests {
             enabled_toolsets(raw, "api_server").unwrap(),
             ["todo", "memory", "skills", "web", "cronjob", "delegation"]
         );
+    }
+
+    #[test]
+    fn terminal_summary_reports_backend_and_requirements() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "terminal:\n  backend: ssh\n  timeout: 45\n",
+        )
+        .unwrap();
+        let text = terminal_summary(dir.path()).unwrap();
+        assert!(text.contains("Backend: ssh"), "{text}");
+        assert!(text.contains("Timeout: 45s"), "{text}");
+        assert!(text.contains("SSH host: (not set)"), "{text}");
+        assert!(
+            text.contains("SSH host and user are not configured"),
+            "{text}"
+        );
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "terminal:\n  backend: local\n  local_persistent: false\n",
+        )
+        .unwrap();
+        let text = terminal_summary(dir.path()).unwrap();
+        assert!(text.contains("Backend: local"), "{text}");
+        assert!(text.contains("Requirements: satisfied"), "{text}");
     }
 
     #[test]

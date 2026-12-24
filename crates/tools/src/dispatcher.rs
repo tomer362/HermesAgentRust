@@ -34,6 +34,10 @@ use crate::image_generate::ImageGenerate;
 use crate::kanban::{KanbanContext, KanbanKind, KanbanTool};
 use crate::kanban_goal::GoalJudge;
 use crate::lsp::LspService;
+use crate::memory_provider::{
+    MemoryManager, ProviderToolContext, memory_provider_tools_enabled, normalize_tool_schema,
+    with_manager,
+};
 use crate::memory_tool::{self, MemoryStore, Target};
 use crate::messaging::{MessageAgentTool, MessagingContext, PlatformMessenger, ReactToMessageTool};
 use crate::registry::{self, BuildEnv, Toolset};
@@ -135,6 +139,7 @@ pub enum Tool {
     CronjobManage(Arc<CronjobManage>),
     SessionSearch(Arc<SessionSearch>),
     Memory(Arc<Mutex<MemoryStore>>),
+    MemoryProvider(MemoryProviderTool),
     ReadFile(Arc<Workspace>),
     SearchFiles(Arc<Workspace>),
     LspDiagnostics {
@@ -151,7 +156,7 @@ pub enum Tool {
         profile: PathBuf,
         lsp: Arc<LspService>,
     },
-    Terminal(Terminal),
+    Terminal(Box<Terminal>),
     Process(Arc<Registry>),
     ExecuteCode(ExecuteCode),
     WebSearch(Arc<Web>),
@@ -193,6 +198,7 @@ impl Tool {
             Self::CronjobManage(_) => crate::cronjob_manage::TOOL,
             Self::SessionSearch(_) => crate::session_search::TOOL,
             Self::Memory(_) => "memory",
+            Self::MemoryProvider(tool) => tool.name.as_str(),
             Self::ReadFile(_) => "read_file",
             Self::SearchFiles(_) => "search_files",
             Self::LspDiagnostics { .. } => lsp_diagnostics::TOOL,
@@ -269,6 +275,7 @@ impl Tool {
             Self::CronjobManage(manage) => manage.definition(),
             Self::SessionSearch(_) => crate::session_search::definition(),
             Self::Memory(store) => memory_tool::schema(&lock(store).config()),
+            Self::MemoryProvider(tool) => tool.schema.clone(),
             Self::ReadFile(_) => read_file::definition(),
             Self::SearchFiles(_) => search_files::definition(),
             Self::LspDiagnostics { .. } => lsp_diagnostics::definition(),
@@ -413,6 +420,7 @@ pub struct Tools {
     /// process IDs while keeping the root alive until the REPL exits.
     process_registry_root: Option<Arc<Registry>>,
     memory: Option<Arc<Mutex<MemoryStore>>>,
+    memory_manager: Option<Arc<Mutex<MemoryManager>>>,
     /// The session's pinned memory blocks, overriding the freshly loaded ones.
     frozen_memory: Option<String>,
     context: ApprovalContext,
@@ -446,6 +454,13 @@ pub struct ExternalRequest {
     pub rule: String,
 }
 
+/// One model-facing tool declared by an external memory provider.
+pub struct MemoryProviderTool {
+    pub name: String,
+    pub schema: Value,
+    pub manager: Arc<Mutex<MemoryManager>>,
+}
+
 impl Tools {
     pub fn new(
         fixture_echo: bool,
@@ -477,6 +492,7 @@ impl Tools {
             tools,
             process_registry_root,
             memory,
+            memory_manager: None,
             frozen_memory: None,
             context: ApprovalContext::SingleQuery,
             profile: profile.to_owned(),
@@ -552,6 +568,71 @@ impl Tools {
     /// The toolsets this tool set was assembled from.
     pub fn selected_toolsets(&self) -> Vec<Toolset> {
         self.toolsets.clone()
+    }
+
+    /// Attach an external memory provider manager: inject its normalized tool schemas (gated
+    /// on the `memory` toolset, matching upstream `inject_memory_provider_tools`) and its
+    /// static system-prompt block. Built-in MEMORY.md/USER.md behavior is unchanged.
+    pub fn with_memory_manager(mut self, manager: Arc<Mutex<MemoryManager>>) -> Self {
+        self.memory_manager = Some(Arc::clone(&manager));
+        let exposed = memory_provider_tools_enabled(
+            Some(
+                &self
+                    .toolsets
+                    .iter()
+                    .map(|toolset| toolset.name().to_owned())
+                    .collect::<Vec<_>>(),
+            ),
+            None,
+            self.selected("memory").is_some(),
+        );
+        if !exposed || !self.toolsets.contains(&Toolset::MEMORY) {
+            return self;
+        }
+        let schemas = with_manager(&manager, |manager| manager.get_all_tool_schemas());
+        let mut existing: HashSet<String> = self
+            .tools
+            .iter()
+            .map(|tool| tool.name().to_owned())
+            .collect();
+        for raw in schemas {
+            let Some(schema) = normalize_tool_schema(&raw) else {
+                continue;
+            };
+            let Some(name) = schema
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            if existing.contains(&name) {
+                continue;
+            }
+            existing.insert(name.clone());
+            self.tools.push(Tool::MemoryProvider(MemoryProviderTool {
+                name,
+                schema,
+                manager: Arc::clone(&manager),
+            }));
+        }
+        self
+    }
+
+    /// The attached external memory manager, when a host configured one.
+    pub fn memory_manager(&self) -> Option<Arc<Mutex<MemoryManager>>> {
+        self.memory_manager.clone()
+    }
+
+    /// Static system-prompt block from the attached external provider, gated on the same
+    /// `memory` toolset check that exposes provider tools.
+    pub fn memory_provider_prompt_block(&self) -> Option<String> {
+        if !self.toolsets.contains(&Toolset::MEMORY) {
+            return None;
+        }
+        let manager = self.memory_manager.as_ref()?;
+        let block = with_manager(manager, MemoryManager::build_system_prompt);
+        (!block.trim().is_empty()).then_some(block)
     }
 
     /// Replace the Kanban actor/board/worker scope and rebuild the context-bearing tools.
@@ -1176,6 +1257,7 @@ impl Tools {
         soul: Option<String>,
         memory_blocks: Option<String>,
     ) -> Option<String> {
+        let memory_blocks = join_prompt(memory_blocks, self.memory_provider_prompt_block());
         let base = join_prompt(
             join_prompt(
                 join_prompt(soul, self.memory_guidance()),
@@ -1528,7 +1610,10 @@ impl ToolDispatcher for Tools {
                     },
                 );
             }
-            Tool::Memory(_) | Tool::SkillManage(_) | Tool::CronjobManage(_) => {
+            Tool::Memory(_)
+            | Tool::MemoryProvider(_)
+            | Tool::SkillManage(_)
+            | Tool::CronjobManage(_) => {
                 return Ok(ToolPreparation::Ready(ToolEffect::External));
             }
             Tool::Clarify(_) => {
@@ -1691,6 +1776,7 @@ impl ToolDispatcher for Tools {
             // gate stages the write inside the tool instead of prompting.
             Some(
                 Tool::Memory(_)
+                | Tool::MemoryProvider(_)
                 | Tool::SkillManage(_)
                 | Tool::CronjobManage(_)
                 | Tool::DelegateTask(_)
@@ -1830,7 +1916,32 @@ impl Tools {
             Some(Tool::TodoList) => Ok(todo::invoke(&call.arguments, history)),
             Some(Tool::Clarify(clarify)) => Ok(clarify.invoke(&call.arguments).await),
             Some(Tool::SessionSearch(search)) => Ok(search.invoke(&call.arguments)),
-            Some(Tool::Memory(store)) => Ok(lock(store).call(&call.arguments)),
+            Some(Tool::Memory(store)) => {
+                let reply = lock(store).call(&call.arguments);
+                if let Some(manager) = &self.memory_manager
+                    && let Ok(result) = serde_json::from_str::<Value>(&reply)
+                {
+                    let metadata = json!({
+                        "session_id": self.session_id.clone().unwrap_or_default(),
+                        "tool_name": "memory",
+                    });
+                    with_manager(manager, |manager| {
+                        manager.notify_memory_tool_write(&result, &call.arguments, &metadata);
+                    });
+                }
+                Ok(reply)
+            }
+            Some(Tool::MemoryProvider(tool)) => Ok(with_manager(&tool.manager, |manager| {
+                manager.handle_tool_call(
+                    &call.name,
+                    &call.arguments,
+                    &ProviderToolContext {
+                        session_id: self.session_id.clone(),
+                        hermes_home: Some(self.profile.clone()),
+                        agent_identity: None,
+                    },
+                )
+            })),
             Some(Tool::CronjobManage(manage)) => Ok(manage.invoke(&call.arguments).await),
             Some(Tool::ReadFile(workspace)) => {
                 read_file::invoke(Arc::clone(workspace), &call.arguments).await

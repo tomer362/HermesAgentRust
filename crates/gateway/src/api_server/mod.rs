@@ -46,6 +46,7 @@ use tokio_util::sync::CancellationToken;
 use tower::Layer;
 
 mod approval;
+mod clarify;
 mod cron_api;
 mod dashboard;
 mod idempotency;
@@ -293,6 +294,8 @@ struct GatewayState {
     idempotency_scope: Arc<str>,
     /// Streamed turns that can be answered at `/v1/runs/{id}/approval`.
     approvals: Arc<ApprovalRegistry>,
+    /// Pending clarify requests shared by streaming turns and the clarify answer route.
+    clarify: Arc<crate::clarify::ClarifyRegistry>,
     /// Live `/v1/runs` event streams, plus the SQLite-backed keys and statuses.
     runs: Arc<runs::RunRegistry>,
     /// In-memory `Idempotency-Key` cache for buffered chat completions.
@@ -336,6 +339,9 @@ impl GatewayState {
             .ok()
             .and_then(|source| hermes_config::gateway::max_concurrent_runs(&source).ok())
             .unwrap_or(hermes_config::gateway::DEFAULT_MAX_CONCURRENT_RUNS);
+        let processes = Arc::new(hermes_tools::terminal::background::Registry::for_profile(
+            &profile_root,
+        ));
         Ok(Self {
             api_key: Arc::from(api_key.trim()),
             model_name: Arc::from(model_name),
@@ -343,6 +349,7 @@ impl GatewayState {
             idempotency_scope: Arc::from(idempotency_scope),
             profile_name: served_profile,
             approvals: Arc::new(ApprovalRegistry::default()),
+            clarify: Arc::new(crate::clarify::ClarifyRegistry::new()),
             runs: Arc::new(
                 runs::RunRegistry::durable(max_concurrent_runs, profile_root.clone())
                     .map_err(|error| anyhow::anyhow!("open the run store: {error}"))?,
@@ -354,7 +361,7 @@ impl GatewayState {
                     .map_err(|error| anyhow::anyhow!("open the response store: {error}"))?,
             ),
             response_locks: Arc::default(),
-            processes: Arc::default(),
+            processes,
             reviews: Arc::default(),
             dashboard: Arc::new(
                 dashboard::DashboardState::from_environment()
@@ -566,7 +573,7 @@ fn router(state: GatewayState) -> Router {
         )
         .route(
             "/v1/runs/{run_id}/clarify",
-            post(runs::clarify).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+            post(clarify::answer).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
         )
         .route(
             "/v1/runs/{run_id}/resolve-unknown",
@@ -744,6 +751,7 @@ async fn chat_completions(
         let (events, approval_events) = mpsc::unbounded_channel();
         let stream = StreamSetup {
             registry: Arc::clone(&state.approvals),
+            clarify: Arc::clone(&state.clarify),
             run_id: completion_id.clone(),
             events,
         };
@@ -1152,9 +1160,25 @@ type ResultLog = Arc<Mutex<HashMap<String, String>>>;
 
 const API_SERVER_PLATFORM: &str = "api_server";
 
+/// Prompt/context surfaces prepared by a host that can answer turns beyond plain API text.
+#[derive(Clone, Default)]
+struct TurnSurfaces {
+    clarify: Option<Arc<dyn hermes_tools::clarify::ClarifyPrompt>>,
+    /// Messaging turns expose the clarify tool from the default bundle; API streams require an
+    /// explicit `platform_toolsets` opt-in so their advertised tool list stays unchanged.
+    clarify_default: bool,
+    messenger: Option<Arc<dyn hermes_tools::messaging::PlatformMessenger>>,
+    messaging_context: Option<hermes_tools::messaging::MessagingContext>,
+}
+
 /// The platform toolsets this port implements for `platform`. Upstream resolves
 /// `platform_toolsets.<platform>` and falls back to the platform's `hermes-<platform>` bundle.
-fn gateway_tools(profile_root: &Path, source: &str, platform: &str) -> Result<Tools> {
+fn gateway_tools(
+    profile_root: &Path,
+    source: &str,
+    platform: &str,
+    surfaces: &TurnSurfaces,
+) -> Result<Tools> {
     let selected = platform_toolsets(source, platform).context("read selected profile toolsets")?;
     let bundle = format!("hermes-{}", platform.replace('_', "-"));
     let enabled = |name: &str| {
@@ -1191,8 +1215,23 @@ fn gateway_tools(profile_root: &Path, source: &str, platform: &str) -> Result<To
     if explicitly("kanban") {
         toolsets.push(Toolset::KANBAN);
     }
-    if explicitly("messaging") {
+    // Messaging turns with a live platform bridge offer the messaging tools even without an
+    // explicit platform_toolsets entry; the tools themselves still fail closed without an
+    // allowlist/current message. API-only turns keep the explicit opt-in.
+    if (explicitly("messaging") || (surfaces.messenger.is_some() && enabled("messaging")))
+        && !toolsets.contains(&Toolset::MESSAGING)
+    {
         toolsets.push(Toolset::MESSAGING);
+    }
+    // Clarity is exposed only when the turn has a prompt surface that can answer it (gateway
+    // adapters or the API server's streamed clarify channel); buffered/unattended turns keep
+    // upstream's unavailable-context behavior.
+    if surfaces.clarify.is_some()
+        && (surfaces.clarify_default || explicitly("clarify"))
+        && enabled("clarify")
+        && !toolsets.contains(&Toolset::CLARIFY)
+    {
+        toolsets.push(Toolset::CLARIFY);
     }
     toolsets.extend(
         hermes_tools::OPT_IN_TOOLSETS
@@ -1276,6 +1315,21 @@ fn ignored_toolsets(names: &[String], active: &[Toolset], source: &str) -> Vec<(
 }
 
 /// Tools are rebuilt every turn, so each ignored name is reported once per process.
+fn warn_memory_provider_once(profile: &Path, reason: &str) {
+    use std::collections::HashSet;
+    use std::sync::OnceLock;
+    static WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let warned = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
+    let key = format!("{}:{reason}", profile.display());
+    let fresh = warned
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key);
+    if fresh {
+        eprintln!("warning: {reason}");
+    }
+}
+
 fn warn_ignored_toolsets(platform: &str, ignored: &[(String, String)]) {
     static WARNED: Mutex<std::collections::BTreeSet<(String, String)>> =
         Mutex::new(std::collections::BTreeSet::new());
@@ -1301,6 +1355,7 @@ struct GatewayTools {
 /// What a streamed request hands to its turn so a tool call can prompt its client.
 struct StreamSetup {
     registry: Arc<ApprovalRegistry>,
+    clarify: Arc<crate::clarify::ClarifyRegistry>,
     run_id: String,
     events: mpsc::UnboundedSender<Value>,
 }
@@ -1398,13 +1453,50 @@ async fn prepare_gateway_turn(
     platform: &str,
     turn_route: Option<&TurnRoute>,
 ) -> Result<PreparedGatewayTurn> {
+    prepare_gateway_turn_with_surfaces(
+        profile_root,
+        processes,
+        reviews,
+        requested_session,
+        stream,
+        turn,
+        platform,
+        turn_route,
+        TurnSurfaces::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_gateway_turn_with_surfaces(
+    profile_root: &Path,
+    processes: &hermes_tools::terminal::background::Registry,
+    reviews: &GatewayReviews,
+    requested_session: RequestedSession,
+    stream: Option<StreamSetup>,
+    turn: &ChatTurn,
+    platform: &str,
+    turn_route: Option<&TurnRoute>,
+    surfaces: TurnSurfaces,
+) -> Result<PreparedGatewayTurn> {
+    let mut surfaces = surfaces;
     let streaming = stream.is_some();
+    if let Some(stream) = stream.as_ref()
+        && surfaces.clarify.is_none()
+    {
+        surfaces.clarify = Some(Arc::new(clarify::SseClarifyPrompt::new(
+            Arc::clone(&stream.clarify),
+            stream.run_id.clone(),
+            clarify::timeout_for(profile_root),
+            stream.events.clone(),
+        )));
+    }
     let config_source = profiles::read_config(profile_root)?;
     let config = ModelConfig::parse_for_profile(profile_root, &config_source)
         .context("read selected profile model settings")?;
     let mut compaction = crate::compaction::policy(&config);
     compaction.archive_root = Some(profile_root.to_path_buf());
-    let mut custom = providers::main_route(&config, None, None);
+    let mut custom = providers::main_route_for_profile(Some(profile_root), &config, None, None);
     let mut selected_model = config
         .model
         .clone()
@@ -1537,7 +1629,20 @@ async fn prepare_gateway_turn(
     for problem in &mcp.problems {
         eprintln!("warning: {problem}");
     }
-    let tools = gateway_tools(profile_root, &tools_source, platform)?.with_mcp_tools(mcp.tools);
+    let mut tools =
+        gateway_tools(profile_root, &tools_source, platform, &surfaces)?.with_mcp_tools(mcp.tools);
+    if let Some(prompt) = surfaces.clarify.as_ref() {
+        tools = tools.with_clarify_prompt(Arc::clone(prompt));
+    }
+    if let Some(messenger) = surfaces.messenger.as_ref() {
+        let context = surfaces
+            .messaging_context
+            .clone()
+            .unwrap_or_else(|| hermes_tools::messaging::MessagingContext::from_env(profile_root));
+        tools = tools.with_platform_messaging(Arc::clone(messenger), context);
+    } else if let Some(context) = surfaces.messaging_context.clone() {
+        tools = tools.with_messaging_context(context);
+    }
     let max_model_calls = config.max_turns.unwrap_or(usize::MAX);
     let mode = match &custom {
         Some(route) => route.mode,
@@ -1642,6 +1747,23 @@ async fn prepare_gateway_turn(
     let mut tools = tools
         .with_process_registry(processes.scoped(&session_id))
         .with_delegation_host(gateway_host);
+    let memory_manager = hermes_tools::memory_provider::MemoryProviderRegistry::new()
+        .load_profile_manager(profile_root, &session_id, platform)
+        .unwrap_or_else(|reason| {
+            warn_memory_provider_once(profile_root, &reason);
+            None
+        });
+    if let Some(manager) = &memory_manager {
+        tools = tools
+            .with_memory_manager(Arc::clone(manager))
+            .with_turn_hooks(Arc::new(
+                hermes_tools::memory_turn::MemoryTurnHooks::with_profile(
+                    Arc::clone(manager),
+                    profile_root.to_path_buf(),
+                    "api_server",
+                ),
+            ));
+    }
     let identity =
         hermes_tools::PromptIdentity::new(Some(model_name.clone()), provider_name, platform);
     let soul = profiles::read_soul(profile_root)?;
@@ -1785,6 +1907,7 @@ async fn prepare_gateway_turn(
             memory_available: tools.inner.has_tool("memory"),
             skills_available: tools.inner.has_tool(hermes_tools::skill_manage::TOOL),
             files: tools.inner.read_only_file_tools(),
+            memory_manager: memory_manager.clone(),
         },
         review_main,
     ));
@@ -1880,9 +2003,10 @@ pub struct AgentTurnRunner {
 
 impl AgentTurnRunner {
     pub fn new(profile_root: PathBuf) -> Self {
+        let processes = hermes_tools::terminal::background::Registry::for_profile(&profile_root);
         Self {
             profile_root,
-            processes: Arc::default(),
+            processes: Arc::new(processes),
             reviews: Arc::default(),
             messenger: None,
         }
@@ -1909,7 +2033,23 @@ impl AgentTurnRunner {
             user_message: request.text.clone(),
             first_user: request.text,
         };
-        let mut prepared = prepare_gateway_turn(
+        let profile_env = hermes_config::credentials::ProfileEnv::load(&self.profile_root);
+        let lookup = |name: &str| profile_env.resolve(name, |key| std::env::var(key).ok());
+        let mut messaging =
+            hermes_tools::messaging::MessagingContext::from_lookup(&self.profile_root, &lookup);
+        if let Some(source) = source {
+            messaging.current_platform = Some(source.platform.to_string());
+            messaging.current_chat_id = Some(source.chat_id.clone());
+            messaging.current_thread_id = source.thread_id.clone();
+            messaging.current_message_id = source.message_id.clone();
+        }
+        let surfaces = TurnSurfaces {
+            clarify: request.clarify.clone(),
+            clarify_default: true,
+            messenger: self.messenger.clone(),
+            messaging_context: Some(messaging),
+        };
+        let mut prepared = prepare_gateway_turn_with_surfaces(
             &self.profile_root,
             &self.processes,
             &self.reviews,
@@ -1918,24 +2058,9 @@ impl AgentTurnRunner {
             &turn,
             request.platform.as_str(),
             None,
+            surfaces,
         )
         .await?;
-        let mut messaging = hermes_tools::messaging::MessagingContext::from_env(&self.profile_root);
-        if let Some(source) = source {
-            messaging.current_platform = Some(source.platform.to_string());
-            messaging.current_chat_id = Some(source.chat_id.clone());
-            messaging.current_thread_id = source.thread_id.clone();
-            messaging.current_message_id = source.message_id.clone();
-        }
-        match &self.messenger {
-            Some(messenger) => {
-                prepared
-                    .tools
-                    .inner
-                    .set_platform_messaging(Arc::clone(messenger), messaging);
-            }
-            None => prepared.tools.inner.set_messaging_context(messaging),
-        }
         // A turn this session's previous message started may have been interrupted mid-batch.
         hermes_runtime::settle_interrupted_tools(&mut prepared.session, INTERRUPTED_TOOL_NOTE)
             .await
@@ -2083,9 +2208,13 @@ impl ChatCompletionSse {
             let received = tokio::select! {
                 event = self.receiver.recv() => event,
                 Some(payload) = self.approval_events.recv() => {
+                    let name = payload
+                        .get("event")
+                        .and_then(Value::as_str)
+                        .unwrap_or("approval.request");
                     return Some(
                         Event::default()
-                            .event("approval.request")
+                            .event(name)
                             .data(payload.to_string()),
                     );
                 }
@@ -2698,16 +2827,18 @@ mod surface_tests;
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
+    use async_trait::async_trait;
     use hermes_runtime::{CommittedTurn, TurnError};
     use tokio::sync::{mpsc, oneshot};
     use tokio::task::JoinHandle;
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        CallLog, ChatCompletionSse, GatewayStreamTask, HashSet, TokenUsage, has_usable_api_key,
-        resolve_model_name,
+        CallLog, ChatCompletionSse, GatewayStreamTask, HashSet, TokenUsage, TurnSurfaces,
+        has_usable_api_key, resolve_model_name,
     };
 
     struct DropSignal(Option<oneshot::Sender<()>>);
@@ -2756,10 +2887,99 @@ mod tests {
     }
 
     #[test]
+    fn messaging_turn_surfaces_expose_bridge_and_clarify_tools() {
+        struct FakeClarify;
+        #[async_trait]
+        impl hermes_tools::clarify::ClarifyPrompt for FakeClarify {
+            async fn ask(
+                &self,
+                _questions: &[hermes_tools::clarify::ClarifyQuestion],
+            ) -> hermes_tools::clarify::ClarifyReply {
+                hermes_tools::clarify::ClarifyReply::default()
+            }
+        }
+        struct FakeMessenger;
+        #[async_trait]
+        impl hermes_tools::messaging::PlatformMessenger for FakeMessenger {
+            async fn send_agent_message(
+                &self,
+                _target: &str,
+                _body: &str,
+                _expects_reply: bool,
+            ) -> Result<hermes_tools::messaging::AgentDelivery, String> {
+                Err("unused".to_owned())
+            }
+            async fn react(
+                &self,
+                _platform: &str,
+                _chat_id: &str,
+                _message_id: &str,
+                _emoji: &str,
+            ) -> Result<hermes_tools::messaging::ReactionReceipt, String> {
+                Err("unused".to_owned())
+            }
+        }
+        let temporary = tempfile::tempdir().unwrap();
+        let surfaces = TurnSurfaces {
+            clarify: Some(Arc::new(FakeClarify)),
+            clarify_default: true,
+            messenger: Some(Arc::new(FakeMessenger)),
+            messaging_context: Some(hermes_tools::messaging::MessagingContext {
+                allowed_targets: vec!["telegram:2".to_owned()],
+                current_platform: Some("telegram".to_owned()),
+                current_chat_id: Some("1".to_owned()),
+                current_message_id: Some("m-1".to_owned()),
+                ..Default::default()
+            }),
+        };
+        let tools = super::gateway_tools(temporary.path(), "", "telegram", &surfaces).unwrap();
+        assert!(tools.has_tool("clarify"));
+        assert!(tools.has_tool("message_agent"));
+        assert!(tools.has_tool("react_to_message"));
+
+        // API-only and explicitly restricted turns keep the tools off.
+        let plain =
+            super::gateway_tools(temporary.path(), "", "api_server", &TurnSurfaces::default())
+                .unwrap();
+        assert!(!plain.has_tool("clarify"));
+        assert!(!plain.has_tool("message_agent"));
+        assert!(!plain.has_tool("react_to_message"));
+        let restricted = super::gateway_tools(
+            temporary.path(),
+            "platform_toolsets:\n  telegram: [todo]\n",
+            "telegram",
+            &surfaces,
+        )
+        .unwrap();
+        assert!(!restricted.has_tool("clarify"));
+        assert!(!restricted.has_tool("message_agent"));
+        assert!(!restricted.has_tool("react_to_message"));
+        let opted = TurnSurfaces {
+            clarify: surfaces.clarify.clone(),
+            ..TurnSurfaces::default()
+        };
+        let opted = super::gateway_tools(
+            temporary.path(),
+            "platform_toolsets:\n  api_server: [clarify]\n",
+            "api_server",
+            &opted,
+        )
+        .unwrap();
+        assert!(opted.has_tool("clarify"));
+        assert!(!opted.has_tool("message_agent"));
+    }
+
+    #[test]
     fn explicitly_configured_toolsets_are_offered() {
         let temporary = tempfile::tempdir().unwrap();
         let source = "platform_toolsets:\n  telegram: [session_search, vision, video, image_gen, video_gen, tts, stt, browser, browser-cdp, browser-use, computer_use]\n";
-        let tools = super::gateway_tools(temporary.path(), source, "telegram").unwrap();
+        let tools = super::gateway_tools(
+            temporary.path(),
+            source,
+            "telegram",
+            &TurnSurfaces::default(),
+        )
+        .unwrap();
         assert_eq!(
             tools
                 .selected_toolsets()
@@ -2784,7 +3004,13 @@ mod tests {
 
         // Defaults and bundles do not turn them on.
         for source in ["", "platform_toolsets:\n  telegram: [hermes-telegram]\n"] {
-            let tools = super::gateway_tools(temporary.path(), source, "telegram").unwrap();
+            let tools = super::gateway_tools(
+                temporary.path(),
+                source,
+                "telegram",
+                &TurnSurfaces::default(),
+            )
+            .unwrap();
             assert!(!tools.has_tool("session_search"));
         }
     }
@@ -2816,7 +3042,9 @@ mod tests {
     #[test]
     fn default_gateway_toolset_offers_delegate_task() {
         let temporary = tempfile::tempdir().unwrap();
-        let tools = super::gateway_tools(temporary.path(), "", "api_server").unwrap();
+        let tools =
+            super::gateway_tools(temporary.path(), "", "api_server", &TurnSurfaces::default())
+                .unwrap();
         assert!(tools.has_tool("delegate_task"));
         let definitions = tools.definitions().unwrap();
         assert!(

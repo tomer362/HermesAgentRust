@@ -23,11 +23,13 @@ rusqlite.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 hermes-contracts.workspace = true
 hermes-config.workspace = true
+hermes-exec.workspace = true
 hermes-providers.workspace = true
 hermes-runtime.workspace = true
 hermes-sqlite.workspace = true
 hermes-tools.workspace = true
 hermes-gateway.workspace = true
+hermes-acp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 saphyr = { version = "0.4.1", default-features = false }
@@ -35,7 +37,7 @@ saphyr-parser = "0.4.1"
 sha2.workspace = true
 subtle = "2.6"
 tempfile.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-std"] }
 tokio-util.workspace = true
 uuid.workspace = true
 

@@ -258,20 +258,19 @@ fn connectors_browser_and_acp_fail_with_explicit_parity_errors() {
     let version = cli(&state, "coder", &["acp", "--version"]);
     assert!(version.status.success(), "{}", stderr(&version));
     assert!(stdout(&version).contains(env!("CARGO_PKG_VERSION")));
-    for arguments in [
-        vec!["acp"],
-        vec!["acp", "--check"],
-        vec!["acp", "--setup"],
-        vec!["acp", "--setup-browser"],
-    ] {
-        let output = cli(&state, "coder", &arguments);
-        assert!(!output.status.success(), "{arguments:?}");
-        assert!(
-            stderr(&output).contains("not supported by this port yet"),
-            "{arguments:?}: {}",
-            stderr(&output)
-        );
-    }
+    let check = cli(&state, "coder", &["acp", "--check"]);
+    assert!(check.status.success(), "{}", stderr(&check));
+    assert!(stdout(&check).contains("Hermes ACP check OK"));
+    let setup = cli(&state, "coder", &["acp", "--setup"]);
+    assert!(setup.status.success(), "{}", stderr(&setup));
+    assert!(stdout(&setup).contains("hermes model"));
+    let setup_browser = cli(&state, "coder", &["acp", "--setup-browser"]);
+    assert!(!setup_browser.status.success());
+    assert!(
+        stderr(&setup_browser).contains("not supported by this port yet"),
+        "{}",
+        stderr(&setup_browser)
+    );
 }
 
 #[test]

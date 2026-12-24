@@ -12,8 +12,16 @@ use std::sync::{Arc, OnceLock};
 use async_trait::async_trait;
 use tokio::io::AsyncRead;
 
+use hermes_config::terminal::TerminalConfig;
+
 use crate::docker::{DockerBackend, DockerConfig};
 use crate::local::LocalBackend;
+use crate::remote::daytona::{self, DaytonaConfig};
+use crate::remote::modal::{self, ModalConfig};
+use crate::remote::ssh::{SshBackend, SshConfig, coerce_ssh_remote_cwd};
+use crate::remote::vercel::{self, VercelConfig};
+use crate::remote::{SandboxRunner, SnapshotStyle, UnavailableRunner, snapshots::SnapshotStore};
+use crate::requirements::{self, HostProbe};
 
 /// Backends upstream's `_ENV_BUILDERS` knows, in its order.
 pub const BACKEND_NAMES: [&str; 6] = [
@@ -35,13 +43,22 @@ pub struct CommandSpec {
     pub timeout: u64,
     /// Ask the local backend for a pseudo-terminal (background PTY sessions).
     pub pty: bool,
+    /// Run through a login shell (`bash -l -c`) for snapshot bootstrap commands.
+    pub login: bool,
+    /// Optional path to tee the full raw stream into when foreground capture overflows.
+    pub spill_path: Option<PathBuf>,
 }
 
+#[derive(Debug)]
 pub struct RawOutcome {
     pub output: String,
     pub exit_code: i64,
     /// Characters the bounded capture dropped between head and tail.
     pub dropped_chars: usize,
+    /// Spill file created on overflow (raw; the tool layer redacts and attaches metadata).
+    pub full_output_path: Option<PathBuf>,
+    /// Total characters the stream produced before bounded capture.
+    pub output_total_chars: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,7 +89,7 @@ pub struct Spawned {
     pub exit: Pin<Box<dyn Future<Output = io::Result<i64>> + Send>>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExecError {
     /// A name upstream does not know (`Unknown environment type`).
     Unknown(String),
@@ -161,6 +178,28 @@ impl BackendRegistry {
         };
         registry.register(Arc::new(LocalBackend));
         registry.register(Arc::new(DockerBackend::new(DockerConfig::default())));
+        registry.register(Arc::new(SshBackend::new(SshConfig::default())));
+        registry.register(Arc::new(modal::backend(
+            ModalConfig::default(),
+            Arc::new(UnavailableRunner::new(
+                "modal is required for direct modal terminal backend. Run hermes setup terminal and select Modal.",
+                "",
+            )),
+        )));
+        registry.register(Arc::new(daytona::backend(
+            DaytonaConfig::default(),
+            Arc::new(UnavailableRunner::new(
+                "the 'daytona' backend is missing its API key or SDK",
+                "",
+            )),
+        )));
+        registry.register(Arc::new(vercel::backend(
+            VercelConfig::default(),
+            Arc::new(UnavailableRunner::new(
+                "vercel is required for the Vercel Sandbox terminal backend. Run hermes setup terminal and select Vercel Sandbox.",
+                "",
+            )),
+        )));
         registry
     }
 
@@ -196,16 +235,163 @@ pub fn resolve_docker(config: DockerConfig) -> Result<Arc<dyn ExecBackend>, Exec
     Ok(Arc::new(DockerBackend::new(config)))
 }
 
-/// Check upstream's terminal-backend requirements for `name` (currently the Docker CLI/daemon).
+/// Check upstream's terminal-backend requirements for `name` against the default config and
+/// host environment.
 pub fn check_requirements(name: &str) -> Result<(), ExecError> {
+    check_requirements_configured(name, &TerminalConfig::default())
+}
+
+/// Check requirements for `name` with the profile's terminal config and an injectable probe.
+pub fn check_requirements_with(
+    name: &str,
+    config: &TerminalConfig,
+    probe: &dyn requirements::RequirementProbe,
+) -> Result<(), ExecError> {
+    requirements::check_requirements_with(name, config, probe)
+}
+
+pub fn check_requirements_configured(name: &str, config: &TerminalConfig) -> Result<(), ExecError> {
+    check_requirements_with(name, config, &HostProbe)
+}
+
+/// Build the backend selected by `terminal.backend` from a parsed config. Cloud backends accept an
+/// injected [`SandboxRunner`] (real SDK adapter or test fake); without one their requirement
+/// check fails with an actionable error instead of silently falling back to local.
+pub fn build_configured_backend(
+    name: &str,
+    config: &TerminalConfig,
+    profile: &Path,
+    task_id: &str,
+    runner: Option<Arc<dyn SandboxRunner>>,
+) -> Result<Arc<dyn ExecBackend>, ExecError> {
     let name = name.trim();
     let name = if name.is_empty() { "local" } else { name };
     match name {
-        "local" => Ok(()),
-        "docker" => DockerBackend::new(DockerConfig::default()).check_requirements(),
+        "local" => Ok(Arc::new(LocalBackend)),
+        "docker" => Ok(Arc::new(DockerBackend::new(DockerConfig::default()))),
+        "ssh" => {
+            check_requirements_with(name, config, &HostProbe)?;
+            let subprocess_home = std::env::var_os("HERMES_HOME")
+                .map(PathBuf::from)
+                .map(|home| home.join("home"));
+            let real_home = std::env::var_os("HOME").map(PathBuf::from);
+            let configured_cwd = match config.cwd.trim() {
+                "" | "." | "auto" | "cwd" => "~".to_owned(),
+                text => text.to_owned(),
+            };
+            let cwd = coerce_ssh_remote_cwd(
+                &configured_cwd,
+                "ssh",
+                subprocess_home.as_deref(),
+                real_home.as_deref(),
+            );
+            let ssh = SshConfig {
+                host: config.ssh_host.clone(),
+                user: config.ssh_user.clone(),
+                port: config.ssh_port,
+                key_path: config.ssh_key.clone(),
+                cwd,
+                persistent: config.ssh_persistent,
+                ..SshConfig::default()
+            };
+            Ok(Arc::new(SshBackend::new(ssh)))
+        }
+        "modal" => {
+            let runner = match runner {
+                Some(runner) => runner,
+                None => {
+                    check_requirements_with(name, config, &HostProbe)?;
+                    return Err(ExecError::Unavailable {
+                        reason: "modal is required for direct modal terminal backend. Run hermes setup terminal and select Modal.".into(),
+                        hint: String::new(),
+                    });
+                }
+            };
+            let config = ModalConfig {
+                image: config.modal_image.clone(),
+                modal_mode: config.modal_mode.clone(),
+                cpu: config.container_cpu,
+                memory_mb: config.container_memory,
+                disk_mb: config.container_disk,
+                persistent_filesystem: config.container_persistent,
+                task_id: task_id.to_owned(),
+                snapshot_store: Some(profile.join("modal_snapshots.json")),
+                ..ModalConfig::default()
+            };
+            Ok(Arc::new(modal::backend(config, runner)))
+        }
+        "daytona" => {
+            let runner = match runner {
+                Some(runner) => runner,
+                None => {
+                    check_requirements_with(name, config, &HostProbe)?;
+                    return Err(ExecError::Unavailable {
+                        reason: "the 'daytona' backend is missing its API key or SDK".into(),
+                        hint: String::new(),
+                    });
+                }
+            };
+            let config = DaytonaConfig {
+                image: config.daytona_image.clone(),
+                cpu: config.container_cpu,
+                memory_mb: config.container_memory,
+                disk_mb: config.container_disk,
+                persistent_filesystem: config.container_persistent,
+                task_id: task_id.to_owned(),
+                snapshot_store: Some(profile.join("vercel_sandbox_snapshots.json")),
+                ..DaytonaConfig::default()
+            };
+            Ok(Arc::new(daytona::backend(config, runner)))
+        }
+        "vercel_sandbox" => {
+            let runner = match runner {
+                Some(runner) => runner,
+                None => {
+                    check_requirements_with(name, config, &HostProbe)?;
+                    return Err(ExecError::Unavailable {
+                        reason: "vercel is required for the Vercel Sandbox terminal backend. Run hermes setup terminal and select Vercel Sandbox.".into(),
+                        hint: String::new(),
+                    });
+                }
+            };
+            let config = VercelConfig {
+                runtime: config.vercel_runtime.clone(),
+                image: config.vercel_image.clone(),
+                cpu: config.container_cpu,
+                memory_mb: config.container_memory,
+                disk_mb: config.container_disk,
+                persistent_filesystem: config.container_persistent,
+                task_id: task_id.to_owned(),
+                snapshot_store: Some(profile.join("vercel_sandbox_snapshots.json")),
+                ..VercelConfig::default()
+            };
+            Ok(Arc::new(vercel::backend(config, runner)))
+        }
         other if BACKEND_NAMES.contains(&other) => Err(ExecError::NotPorted(other.to_owned())),
         other => Err(ExecError::Unknown(other.to_owned())),
     }
+}
+
+/// Build a [`SandboxBackend`](crate::remote::SandboxBackend) with an injected runner directly;
+/// exposed for hosts/tests that construct cloud backends without `TerminalConfig`.
+pub fn sandbox_backend(
+    name: &'static str,
+    cwd: &str,
+    task_id: &str,
+    persistent: bool,
+    runner: Arc<dyn SandboxRunner>,
+    snapshot_store: Option<SnapshotStore>,
+    style: SnapshotStyle,
+) -> Arc<dyn ExecBackend> {
+    Arc::new(crate::remote::SandboxBackend::new(
+        name,
+        cwd,
+        task_id,
+        persistent,
+        runner,
+        snapshot_store,
+        style,
+    ))
 }
 
 #[cfg(test)]
@@ -225,11 +411,9 @@ mod tests {
     }
 
     #[test]
-    fn unported_and_unknown_backends_fail_explicitly() {
+    fn remote_backends_resolve_and_unknown_fails_explicitly() {
         for name in ["ssh", "modal", "daytona", "vercel_sandbox"] {
-            let error = resolve(name).err().expect("unported");
-            assert_eq!(error, ExecError::NotPorted(name.into()));
-            assert!(error.to_string().contains("not ported"));
+            assert_eq!(resolve(name).unwrap().name(), name);
         }
         let error = resolve("bogus").err().expect("unknown");
         assert!(
@@ -237,5 +421,22 @@ mod tests {
                 .to_string()
                 .starts_with("Unknown environment type: bogus. Use 'local'")
         );
+    }
+
+    #[test]
+    fn requirement_errors_are_actionable() {
+        let error = check_requirements("ssh").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("SSH host and user are not configured")
+        );
+        let config = TerminalConfig {
+            ssh_host: "box".into(),
+            ssh_user: "dev".into(),
+            ..TerminalConfig::default()
+        };
+        let probe = requirements::HostProbe;
+        assert_eq!(check_requirements_with("ssh", &config, &probe), Ok(()));
     }
 }

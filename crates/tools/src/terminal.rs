@@ -1,26 +1,29 @@
-//! The `terminal` tool for foreground commands on the local backend.
+//! The `terminal` tool (upstream `tools/terminal_tool.py`).
 //!
-//! Ports the schema of upstream `tools/terminal_tool.py`, its foreground argument rules, the
-//! result envelope, head/tail truncation with redaction, and the approval flow of
-//! `approval/gate.py::check_all_command_guards`. Background processes live in `background`
-//! and are managed by the `process` module's `process_manage` tool. Background `pty=true`
-//! allocates a real PTY on the local backend; persistent shell state and non-local backends are
-//! recorded as gaps in the parity ledger.
+//! Ports the schema, foreground argument rules, approval flow of
+//! `approval/gate.py::check_all_command_guards`, the result envelope with head/tail truncation,
+//! spill files, failure hints and cwd echo, persistent local shell snapshots, backend
+//! configuration/scope selection (local, Docker, SSH and injectable cloud sandbox runners), and
+//! background processes managed by the `process` module's `process_manage` tool.
 
 use std::collections::HashMap;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use hermes_config::approval::{ApprovalPolicy, UnattendedMode};
+use hermes_config::terminal::TerminalConfig;
+use hermes_config::terminal_scope::{self, TerminalScope};
+use hermes_exec::{
+    CommandSpec, DockerBackend, DockerConfig, ExecBackend, ExecError, RawOutcome, SandboxRunner,
+    ShellState, SpawnOptions, build_configured_backend, prune_spills, strip_ansi,
+};
 use hermes_runtime::ApprovalDecision;
 use hermes_runtime::approval::{ApprovalPrompt, ApprovalRequest, ApprovalScope, SessionApprovals};
 use serde_json::{Map, Value, json};
-
-use hermes_config::terminal::TerminalConfig;
-use hermes_exec::{
-    CommandSpec, DockerBackend, DockerConfig, ExecBackend, ExecError, RawOutcome, strip_ansi,
-};
 
 use crate::profile_config;
 use crate::write_file::{self, ApprovalContext};
@@ -29,6 +32,7 @@ mod aliases;
 pub mod allowlist;
 pub mod background;
 pub mod guard;
+pub mod hints;
 pub mod process;
 pub mod shell;
 
@@ -112,6 +116,8 @@ pub struct Background {
     /// The call asked for a notification (`notify`, `heartbeat`, or a promoted timeout).
     pub notify: bool,
     pub patterns: bool,
+    /// Watch patterns for `notify: ["pattern", ...]` / `watch_patterns`.
+    pub watch_patterns: Vec<String>,
     pub heartbeat: i64,
     pub pty: bool,
     pub persist: bool,
@@ -290,8 +296,11 @@ fn request_with_timeout(
         None | Some(Value::Null) => None,
         Some(Value::String(raw)) if !raw.is_empty() => {
             let path = Path::new(raw);
+            let workspace = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
             let resolved = path.canonicalize().ok().filter(|resolved| {
-                path.is_absolute() && resolved.starts_with(cwd) && resolved.is_dir()
+                path.is_absolute()
+                    && (resolved.starts_with(&workspace) || resolved.starts_with(cwd))
+                    && resolved.is_dir()
             });
             match resolved {
                 Some(resolved) => Some(resolved),
@@ -317,14 +326,26 @@ fn request_with_timeout(
             .get("notify_on_complete")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let mut patterns = args
+        let mut watch_patterns: Vec<String> = args
             .get("watch_patterns")
             .and_then(Value::as_array)
-            .is_some_and(|list| !list.is_empty());
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|pattern| !pattern.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
         match notify {
             Some(Value::Bool(flag)) => notify_on_complete = *flag,
             Some(Value::Array(list)) => {
-                patterns = !list.is_empty();
+                watch_patterns = list
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|pattern| !pattern.is_empty())
+                    .map(str::to_owned)
+                    .collect();
                 notify_on_complete = false;
             }
             _ => {}
@@ -335,11 +356,13 @@ fn request_with_timeout(
         if promoted_from.is_some() {
             // Promotion implies notify_on_complete and drops any pattern list.
             notify_on_complete = true;
-            patterns = false;
+            watch_patterns.clear();
         }
+        let patterns = !watch_patterns.is_empty();
         Some(Background {
             notify: notify_on_complete,
             patterns,
+            watch_patterns,
             heartbeat,
             pty,
             persist,
@@ -362,6 +385,14 @@ pub enum Verdict {
     Block(String),
 }
 
+struct ResolvedBackend {
+    backend: Arc<dyn ExecBackend>,
+    config: TerminalConfig,
+    key: String,
+}
+
+type BackendCache = Mutex<Option<(String, Arc<dyn ExecBackend>, TerminalConfig)>>;
+
 pub struct Terminal {
     pub cwd: PathBuf,
     pub profile: PathBuf,
@@ -371,8 +402,14 @@ pub struct Terminal {
     default_timeout: u64,
     /// The interactive `/yolo` toggle: approves without asking, below the hardline floor.
     session_yolo: Arc<AtomicBool>,
-    /// The current backend and the config key it was built from (config edits invalidate it).
-    backend: Mutex<Option<(String, Arc<dyn ExecBackend>)>>,
+    /// The current backend, its config and the key it was built from (config edits invalidate it).
+    backend: BackendCache,
+    /// Durable session cwd, updated from the shell wrapper's cwd marker after each command.
+    session_cwd: Mutex<PathBuf>,
+    /// Persistent shell snapshot state, keyed by the backend key.
+    shell: Mutex<Option<(String, Arc<ShellState>)>>,
+    /// Injectable cloud-sandbox runners (SDK adapter or test fake), by backend name.
+    runners: Mutex<HashMap<String, Arc<dyn SandboxRunner>>>,
 }
 
 fn parse_terminal_config(source: &str) -> TerminalConfig {
@@ -430,15 +467,45 @@ impl Terminal {
             .map(|source| parse_terminal_config(&source))
             .unwrap_or_default()
             .timeout;
+        let registry = Arc::new(background::Registry::with_checkpoint(
+            profile.join("processes.json"),
+        ));
         Self {
+            session_cwd: Mutex::new(cwd.clone()),
             cwd,
             profile,
             verdicts: Mutex::default(),
-            registry: Arc::default(),
+            registry,
             default_timeout,
             session_yolo: Arc::default(),
             backend: Mutex::default(),
+            shell: Mutex::default(),
+            runners: Mutex::default(),
         }
+    }
+
+    /// Inject a cloud-sandbox runner for `name` (`modal`, `daytona`, `vercel_sandbox`).
+    pub fn use_backend_runner(&mut self, name: &str, runner: Arc<dyn SandboxRunner>) {
+        if let Ok(mut runners) = self.runners.lock() {
+            runners.insert(name.trim().to_owned(), runner);
+            if let Ok(mut backend) = self.backend.lock() {
+                *backend = None;
+            }
+        }
+    }
+
+    /// Recover running host processes from the profile's `processes.json` using `backend`.
+    pub fn recover_background_processes(&self, backend: &Arc<dyn ExecBackend>) -> usize {
+        self.registry.recover_from_checkpoint(backend)
+    }
+
+    /// The durable session working directory (after `cd` markers).
+    pub fn session_cwd(&self) -> PathBuf {
+        self.session_cwd
+            .lock()
+            .ok()
+            .map(|cwd| cwd.clone())
+            .unwrap_or_else(|| self.cwd.clone())
     }
 
     /// Share the interactive session's `/yolo` flag.
@@ -659,14 +726,30 @@ impl Terminal {
         None
     }
 
-    /// The execution backend `terminal.backend` selects; one this port lacks is an error,
-    /// never a silent fall back to local.
-    async fn backend(&self) -> Result<Arc<dyn ExecBackend>, String> {
+    /// The execution backend `terminal.backend` selects. Refusal scopes fail closed, and a
+    /// backend this port cannot satisfy returns its actionable requirement error.
+    async fn backend(&self) -> Result<ResolvedBackend, ExecError> {
+        let scope = terminal_scope::get_terminal_scope();
+        let policy = match scope {
+            Some(TerminalScope::Refusal(reason)) => {
+                return Err(ExecError::Invalid(format!(
+                    "terminal policy unavailable for this profile: {reason}"
+                )));
+            }
+            Some(TerminalScope::Policy(mapping)) => Some(mapping),
+            None => None,
+        };
         let profile = self.profile.clone();
         let cwd = self.cwd.clone();
         let loaded = tokio::task::spawn_blocking(move || {
             let source = profile_config::read_config(&profile).unwrap_or_default();
-            let config = parse_terminal_config(&source);
+            let config = match policy {
+                Some(mapping) => {
+                    TerminalConfig::parse_with_env(&source, |name| mapping.get(name).cloned())
+                        .unwrap_or_default()
+                }
+                None => parse_terminal_config(&source),
+            };
             (profile, source, config)
         })
         .await
@@ -674,20 +757,38 @@ impl Terminal {
         let (profile, source, config) = loaded;
         let name = config.backend.trim();
         let name = if name.is_empty() { "local" } else { name };
+        let mut runner_names: Vec<String> = self
+            .runners
+            .lock()
+            .map(|runners| runners.keys().cloned().collect())
+            .unwrap_or_default();
+        runner_names.sort();
         let key = format!(
-            "{name}\0{}\0{}\0{}",
+            "{name}\0{}\0{}\0{}\0{}",
             profile.display(),
             cwd.display(),
+            runner_names.join(","),
             source
         );
-        if let Some((cached_key, backend)) = self.backend.lock().ok().and_then(|guard| {
-            guard
-                .as_ref()
-                .map(|(key, backend)| (key.clone(), Arc::clone(backend)))
-        }) && cached_key == key
+        if let Some((cached_key, backend, cached_config)) =
+            self.backend.lock().ok().and_then(|guard| {
+                guard.as_ref().map(|(key, backend, config)| {
+                    (key.clone(), Arc::clone(backend), config.clone())
+                })
+            })
+            && cached_key == key
         {
-            return Ok(backend);
+            return Ok(ResolvedBackend {
+                backend,
+                config: cached_config,
+                key,
+            });
         }
+        let runner = self
+            .runners
+            .lock()
+            .ok()
+            .and_then(|runners| runners.get(name).cloned());
         let backend: Arc<dyn ExecBackend> = if name == "docker" {
             let mut docker = DockerConfig {
                 image: config.docker_image.clone(),
@@ -721,12 +822,16 @@ impl Terminal {
             }
             Arc::new(DockerBackend::new(docker))
         } else {
-            hermes_exec::resolve(name).map_err(|error| error.to_string())?
+            build_configured_backend(name, &config, &profile, "default", runner)?
         };
         if let Ok(mut guard) = self.backend.lock() {
-            *guard = Some((key, Arc::clone(&backend)));
+            *guard = Some((key.clone(), Arc::clone(&backend), config.clone()));
         }
-        Ok(backend)
+        Ok(ResolvedBackend {
+            backend,
+            config,
+            key,
+        })
     }
 
     async fn mode(&self, context: ApprovalContext) -> UnattendedMode {
@@ -835,45 +940,222 @@ impl Terminal {
     }
 
     async fn execute_request(&self, request: Request, note: Option<String>) -> String {
-        let cwd = request.workdir.clone().unwrap_or_else(|| self.cwd.clone());
-        let backend = match self.backend().await {
-            Ok(backend) => backend,
-            Err(message) => return error_json(&message, None),
+        let resolved = match self.backend().await {
+            Ok(resolved) => resolved,
+            Err(error) => return backend_failure(error),
         };
-        let cwd = backend.map_cwd(&cwd);
+        let backend = Arc::clone(&resolved.backend);
+        let config = resolved.config.clone();
+        let explicit_workdir = request.workdir.is_some();
+        let host_cwd = request
+            .workdir
+            .clone()
+            .unwrap_or_else(|| self.session_cwd());
+        let host_cwd = if explicit_workdir {
+            host_cwd
+        } else {
+            usable_cwd(&host_cwd, &self.cwd)
+        };
+        let cwd = backend.map_cwd(&host_cwd);
         if let Some(options) = &request.background {
             return self.spawn_background(&backend, &request.command, &cwd, options, note);
         }
+        let shell = self.shell_state(&resolved.key, backend.name(), &config);
+        let cwd_string = cwd.display().to_string();
+        let mut shell_ready = shell.is_ready();
+        if !shell_ready {
+            let bootstrap = CommandSpec {
+                command: shell.bootstrap_script(&cwd_string),
+                cwd: cwd.clone(),
+                env: Vec::new(),
+                timeout: request.timeout.min(30),
+                pty: false,
+                login: true,
+                spill_path: None,
+            };
+            if let Ok(outcome) = backend.run(&bootstrap).await
+                && outcome.exit_code == 0
+            {
+                shell.mark_ready();
+                shell_ready = true;
+            }
+        }
+        let allow_fallback = !explicit_workdir;
+        let command = if shell_ready {
+            shell.wrap_command(&request.command, &cwd_string, allow_fallback)
+        } else {
+            request.command.clone()
+        };
+        let spill_path = self.new_spill_path();
         let spec = CommandSpec {
-            command: request.command.clone(),
-            cwd,
+            command,
+            cwd: cwd.clone(),
             env: Vec::new(),
             timeout: request.timeout,
             pty: false,
+            login: false,
+            spill_path,
         };
         match backend.run(&spec).await {
-            Ok(outcome) => finalize(&request.command, outcome, note),
-            Err(error) => {
-                if let Some(ExecError::Unavailable { reason, hint }) = error
-                    .get_ref()
-                    .and_then(|inner| inner.downcast_ref::<ExecError>())
-                {
-                    return json!({
-                        "output": "",
-                        "exit_code": -1,
-                        "status": "degraded",
-                        "retry_hint": hint,
-                        "error": crate::redact::file_line(&format!("Terminal backend degraded: {reason}")),
-                    })
-                    .to_string();
+            Ok(mut outcome) => {
+                let mut changed_cwd = None;
+                let mut pipeline_status = None;
+                if shell_ready {
+                    let parsed = shell.parse_output(&outcome.output);
+                    outcome.output = parsed.output;
+                    if let Some((_used, cleaned)) = shell.parse_cwd_fallback(&outcome.output) {
+                        outcome.output = cleaned;
+                    }
+                    if let Some(observed) = parsed.cwd
+                        && !explicit_workdir
+                        && backend.name() == "local"
+                    {
+                        let before =
+                            std::fs::canonicalize(&host_cwd).unwrap_or_else(|_| host_cwd.clone());
+                        let after = std::fs::canonicalize(&observed)
+                            .unwrap_or_else(|_| PathBuf::from(&observed));
+                        if after != before {
+                            changed_cwd = Some(observed.clone());
+                        }
+                        if let Ok(mut session) = self.session_cwd.lock() {
+                            *session = PathBuf::from(observed);
+                        }
+                    }
+                    pipeline_status = parsed.pipeline_status;
                 }
-                error_json(
-                    &crate::redact::file_line(&format!("Command execution failed: {error}")),
-                    None,
+                finalize(
+                    &request.command,
+                    outcome,
+                    note,
+                    changed_cwd,
+                    pipeline_status,
                 )
+            }
+            Err(error) => backend_run_failure(error),
+        }
+    }
+
+    fn shell_state(
+        &self,
+        key: &str,
+        backend_name: &str,
+        config: &TerminalConfig,
+    ) -> Arc<ShellState> {
+        if let Ok(mut guard) = self.shell.lock() {
+            if let Some((cached_key, shell)) = guard.as_ref()
+                && cached_key == key
+            {
+                return Arc::clone(shell);
+            }
+            let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
+            let snapshot_path = if backend_name == "local" {
+                std::env::temp_dir().join(format!("hermes-snap-{id}.sh"))
+            } else {
+                PathBuf::from(format!("/tmp/hermes-snap-{id}.sh"))
+            };
+            let persist_env = if backend_name == "local" {
+                config.local_persistent && config.persistent_shell
+            } else {
+                config.persistent_shell
+            };
+            let shell = Arc::new(ShellState::new(
+                id,
+                snapshot_path.display().to_string(),
+                persist_env,
+            ));
+            *guard = Some((key.to_owned(), Arc::clone(&shell)));
+            return shell;
+        }
+        let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
+        Arc::new(ShellState::new(
+            id.clone(),
+            std::env::temp_dir()
+                .join(format!("hermes-snap-{id}.sh"))
+                .display()
+                .to_string(),
+            false,
+        ))
+    }
+
+    fn new_spill_path(&self) -> Option<PathBuf> {
+        static SPILL_SEQ: AtomicU64 = AtomicU64::new(0);
+        let directory = self.profile.join("cache").join("terminal-output");
+        prune_spills(&directory, SystemTime::now());
+        let stamp = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let seq = SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
+        Some(directory.join(format!("out-{stamp}-{}-{seq:x}.log", std::process::id())))
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        if let Ok(guard) = self.shell.lock()
+            && let Some((_, shell)) = guard.as_ref()
+        {
+            let path = Path::new(shell.snapshot_path());
+            let _ = fs::remove_file(path);
+            if let Some(parent) = path.parent()
+                && let Some(name) = path.file_name().and_then(|name| name.to_str())
+                && let Ok(entries) = fs::read_dir(parent)
+            {
+                for entry in entries.flatten() {
+                    let entry_name = entry.file_name();
+                    let entry_name = entry_name.to_string_lossy();
+                    if entry_name.starts_with(&format!("{name}.tmp.")) {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
             }
         }
     }
+}
+
+fn usable_cwd(cwd: &Path, fallback: &Path) -> PathBuf {
+    if cwd.is_dir() {
+        return cwd.to_path_buf();
+    }
+    let mut current = cwd.parent();
+    while let Some(parent) = current {
+        if parent.is_dir() {
+            return parent.to_path_buf();
+        }
+        current = parent.parent();
+    }
+    fallback.to_path_buf()
+}
+
+fn backend_failure(error: ExecError) -> String {
+    match error {
+        ExecError::Unavailable { reason, hint } => degraded_result(&reason, &hint),
+        other => error_json(&crate::redact::file_line(&other.to_string()), None),
+    }
+}
+
+fn backend_run_failure(error: io::Error) -> String {
+    if let Some(ExecError::Unavailable { reason, hint }) = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<ExecError>())
+    {
+        return degraded_result(reason, hint);
+    }
+    error_json(
+        &crate::redact::file_line(&format!("Command execution failed: {error}")),
+        None,
+    )
+}
+
+fn degraded_result(reason: &str, hint: &str) -> String {
+    json!({
+        "output": "",
+        "exit_code": -1,
+        "status": "degraded",
+        "reason": crate::redact::file_line(reason),
+        "retry_hint": hint,
+        "error": crate::redact::file_line(&format!("Terminal backend degraded: {reason}")),
+    })
+    .to_string()
 }
 
 const SILENT_BACKGROUND_HINT: &str = "background=true without notify_on_complete=true means this process runs SILENTLY — you will not be told when it exits. If this is a bounded task (test suite, build, CI poller, deploy, anything with a defined end), you almost certainly wanted notify_on_complete=true so the system pings you on exit. Re-launch with notify_on_complete=true, or call process_manage(action='poll') / process_manage(action='wait') yourself to learn the outcome. Only ignore this hint for genuine long-lived processes that never exit (servers, watchers, daemons).";
@@ -907,18 +1189,21 @@ impl Terminal {
         options: &Background,
         approval: Option<String>,
     ) -> String {
-        if options.persist {
-            return error_json(
-                "persist_on_release is not supported by this port: background processes end with the session.",
-                Some("error"),
-            );
-        }
         let pty_disabled = options.pty && command_requires_pipe_stdin(command);
         let effective_pty = options.pty && !pty_disabled;
-        let process = match self
-            .registry
-            .spawn_with_pty(backend, command, cwd, effective_pty)
-        {
+        let spawn_options = SpawnOptions {
+            notify_on_complete: options.notify || options.heartbeat > 0,
+            watch_patterns: options.watch_patterns.clone(),
+            heartbeat_seconds: options.heartbeat,
+            persist_on_release: options.persist,
+        };
+        let process = match self.registry.spawn_with_options(
+            backend,
+            command,
+            cwd,
+            effective_pty,
+            spawn_options,
+        ) {
             Ok(process) => process,
             Err(error) => {
                 return json!({
@@ -1097,26 +1382,90 @@ fn exit_meaning(command: &str, code: i64) -> Option<String> {
     Some(note.to_owned())
 }
 
-/// Truncate, strip ANSI, redact, and wrap the outcome as upstream's JSON envelope.
-fn finalize(command: &str, outcome: RawOutcome, approval: Option<String>) -> String {
-    let output = truncate(&outcome.output, 50_000, outcome.dropped_chars);
-    let output = strip_ansi(&output);
-    let output: String = output
-        .split('\n')
+fn redact_lines(text: &str) -> String {
+    text.split('\n')
         .map(|line| crate::redact::file_line(line).into_owned())
         .collect::<Vec<_>>()
-        .join("\n");
+        .join("\n")
+}
+
+fn sanitize_spill(path: &Path) -> Result<(), ()> {
+    let raw = fs::read_to_string(path).map_err(|_| ())?;
+    let sanitized = redact_lines(&strip_ansi(&raw));
+    let parent = path.parent().ok_or(())?;
+    let temporary = tempfile::NamedTempFile::new_in(parent).map_err(|_| ())?;
+    fs::write(temporary.path(), sanitized.as_bytes()).map_err(|_| ())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(temporary.path(), fs::Permissions::from_mode(0o600));
+    }
+    temporary.persist(path).map_err(|_| ())?;
+    Ok(())
+}
+
+/// Truncate, strip ANSI, redact, and wrap the outcome as upstream's JSON envelope.
+fn finalize(
+    command: &str,
+    outcome: RawOutcome,
+    approval: Option<String>,
+    changed_cwd: Option<String>,
+    pipeline_status: Option<Vec<i64>>,
+) -> String {
+    let output = truncate(&outcome.output, 50_000, outcome.dropped_chars);
+    let output = strip_ansi(&output);
+    let output = redact_lines(&output);
     let output = output.trim().to_owned();
+    let exit_note = exit_meaning(command, outcome.exit_code);
+    let failure_hint = if outcome.exit_code == 0 {
+        hints::annotate_masked_success(command, &output)
+    } else if exit_note.is_none() {
+        hints::annotate_failure(command, outcome.exit_code, &output)
+    } else {
+        None
+    };
+    let _ = pipeline_status;
     let mut result = json!({
         "output": output,
         "exit_code": outcome.exit_code,
         "error": null,
     });
+    if let Some(cwd) = changed_cwd {
+        result["cwd"] = json!(cwd);
+    }
+    let mut spill_meta = None;
+    if let Some(path) = outcome.full_output_path.clone() {
+        let total_chars = if outcome.output_total_chars > 0 {
+            outcome.output_total_chars
+        } else {
+            fs::read_to_string(&path)
+                .map(|text| text.chars().count())
+                .unwrap_or(0)
+        };
+        if sanitize_spill(&path).is_ok() {
+            let note = format!(
+                "Output exceeded the capture window (head+tail shown). Full output ({} chars) saved to {} — search it with search_files or page it with read_file instead of re-running the command.",
+                thousands(total_chars),
+                path.display()
+            );
+            spill_meta = Some((total_chars, path, note));
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    if let Some((total, path, note)) = spill_meta {
+        result["output_total_chars"] = json!(total);
+        result["full_output_path"] = json!(path.display().to_string());
+        result["truncation_note"] = json!(note);
+    }
     if let Some(note) = approval {
         result["approval"] = json!(note);
     }
-    if let Some(meaning) = exit_meaning(command, outcome.exit_code) {
+    if let Some(meaning) = exit_note {
         result["exit_code_meaning"] = json!(meaning);
+    }
+    if let Some(hint) = failure_hint {
+        result["hint"] = json!(hint);
     }
     result.to_string()
 }

@@ -331,6 +331,68 @@ pub(crate) fn read_profile_skills(
     Ok(result)
 }
 
+/// Raw SKILL.md content for the dashboard editor (also readable while disabled).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DashboardSkillContent {
+    pub name: String,
+    pub content: String,
+    pub path: String,
+}
+
+/// Read one profile-local skill's SKILL.md by load name, directory name or relative path.
+pub fn dashboard_skill_content(
+    profile_root: &Path,
+    name: &str,
+) -> Result<Option<DashboardSkillContent>> {
+    let skills = read_profile_skills(profile_root, "all", false, &HashSet::new())?;
+    let directory_name = |skill: &SkillMetadata| {
+        skill
+            .path
+            .rsplit('/')
+            .next()
+            .unwrap_or(skill.path.as_str())
+            .to_owned()
+    };
+    let chosen = skills
+        .iter()
+        .find(|skill| skill.path == name || directory_name(skill) == name)
+        .or_else(|| {
+            let mut named = skills.iter().filter(|skill| skill.name == name);
+            let first = named.next()?;
+            named.next().is_none().then_some(first)
+        });
+    let Some(skill) = chosen else {
+        return Ok(None);
+    };
+    let profile = Dir::open_ambient_dir(profile_root, ambient_authority())
+        .context("open selected profile directory")?;
+    let mut directory = profile
+        .open_dir_nofollow(OsStr::new("skills"))
+        .context("open profile skills directory without following links")?;
+    for component in Path::new(&skill.path).components() {
+        let Component::Normal(segment) = component else {
+            anyhow::bail!("invalid profile skill path");
+        };
+        directory = directory
+            .open_dir_nofollow(segment)
+            .context("open profile skill directory without following links")?;
+    }
+    let bytes = read_skill_bytes(&directory)?;
+    let content = String::from_utf8_lossy(&bytes)
+        .trim_start_matches('\u{feff}')
+        .to_owned();
+    Ok(Some(DashboardSkillContent {
+        name: skill.name.clone(),
+        content,
+        path: profile_root
+            .join("skills")
+            .join(&skill.path)
+            .join(SKILL_FILE)
+            .display()
+            .to_string(),
+    }))
+}
+
 /// Dashboard catalog rows for every profile-local skill, including disabled ones.
 /// Mirrors the shape the upstream `GET /api/skills` route emits for locally installed skills.
 pub fn catalog_for_dashboard(profile_root: &Path) -> Result<Vec<serde_json::Value>> {

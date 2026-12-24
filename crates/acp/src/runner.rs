@@ -1,0 +1,103 @@
+//! Injectable native-turn runner seam and the profile-backed production adapter.
+//!
+//! The ACP server never constructs a model or tool set directly: hosts inject an [`AcpRunner`]
+//! (tests use scripted fakes; `hermes acp` wires [`ProfileTurnRunner`] over the existing
+//! `hermes-rpc` `ProfileBackend`, which drives the native `run_turn_steered_with_policy` loop and
+//! the profile's SQLite session store).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use hermes_contracts::{SessionId, TurnEvent};
+use hermes_rpc::backend::{
+    ProfileBackend, PromptClient, RouteInfo, TurnFailure, TurnOutcome, TurnRunRequest, TurnRunner,
+};
+use hermes_runtime::SteerQueue;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+/// One ACP prompt handed to a runner.
+pub struct AcpTurnRequest {
+    pub session_id: SessionId,
+    pub cwd: String,
+    pub text: String,
+    /// Stable submission identity; a retry of an un-acked prompt reuses it.
+    pub input_id: String,
+    pub model: Option<String>,
+    pub provider: Option<String>,
+    pub steer: SteerQueue,
+    /// Host prompt bridge (ACP permissions/clarify) for the native tool loop.
+    pub prompts: Option<Arc<dyn PromptClient>>,
+}
+
+#[async_trait]
+pub trait AcpRunner: Send + Sync {
+    async fn run(
+        &self,
+        request: AcpTurnRequest,
+        events: mpsc::Sender<TurnEvent>,
+        cancel: CancellationToken,
+    ) -> Result<TurnOutcome, TurnFailure>;
+
+    /// Default model/provider shown before a turn runs.
+    fn route_info(&self) -> RouteInfo {
+        RouteInfo::default()
+    }
+}
+
+/// Production adapter over `hermes-rpc`'s profile-backed native turn runner.
+pub struct ProfileTurnRunner {
+    backend: Arc<ProfileBackend>,
+    profile_root: PathBuf,
+}
+
+impl ProfileTurnRunner {
+    pub fn new(profile_root: PathBuf) -> Self {
+        Self {
+            backend: Arc::new(ProfileBackend::new(profile_root.clone()).with_platform("acp")),
+            profile_root,
+        }
+    }
+
+    pub fn with_fixture(mut self, fixture: PathBuf) -> Self {
+        self.backend = Arc::new(
+            ProfileBackend::new(self.profile_root.clone())
+                .with_platform("acp")
+                .with_fixture(fixture),
+        );
+        self
+    }
+
+    pub fn profile_root(&self) -> &std::path::Path {
+        &self.profile_root
+    }
+}
+
+#[async_trait]
+impl AcpRunner for ProfileTurnRunner {
+    fn route_info(&self) -> RouteInfo {
+        self.backend.route_info()
+    }
+
+    async fn run(
+        &self,
+        request: AcpTurnRequest,
+        events: mpsc::Sender<TurnEvent>,
+        cancel: CancellationToken,
+    ) -> Result<TurnOutcome, TurnFailure> {
+        let rpc_request = TurnRunRequest {
+            session_id: request.session_id,
+            cwd: request.cwd,
+            source: "acp".to_owned(),
+            title: None,
+            text: request.text,
+            model: request.model,
+            provider: request.provider,
+            reasoning_effort: None,
+            steer: request.steer,
+            prompts: request.prompts,
+        };
+        self.backend.run(rpc_request, events, cancel).await
+    }
+}

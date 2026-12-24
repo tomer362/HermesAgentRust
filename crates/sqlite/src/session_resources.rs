@@ -708,6 +708,17 @@ pub struct SessionPatch {
     pub read: Option<bool>,
 }
 
+/// Reopen a session row ended by a previous adapter process (ACP `session/load`/`session/resume`):
+/// clears the durable end stamp so ended-session maintenance does not treat it as closed.
+pub fn reopen_session(root: &Path, id: &str) -> Result<()> {
+    let connection = store_connection(root)?;
+    connection.execute(
+        "UPDATE session_metadata SET ended_at = NULL, end_reason = NULL WHERE session_id = ?1",
+        [id],
+    )?;
+    Ok(())
+}
+
 /// `PATCH /api/sessions/{id}`.
 pub fn patch_session_api(root: &Path, id: &str, patch: SessionPatch) -> Result<ApiSession> {
     let connection = store_connection(root)?;

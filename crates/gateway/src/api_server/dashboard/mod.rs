@@ -21,7 +21,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::stream;
 use hermes_config::document;
@@ -35,7 +35,6 @@ use hermes_sqlite::{
     session_export_messages, session_export_metadata, session_messages_api, session_stats,
 };
 use hermes_tools::registry::{self, TOOLSETS};
-use hermes_tools::skills_tool::SkillsTool;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use subtle::ConstantTimeEq;
@@ -51,8 +50,23 @@ use super::{
 };
 
 mod audit;
+mod config_admin;
+mod env;
+mod memory;
 mod oidc;
+mod profiles_admin;
+mod skills_admin;
+mod tools_admin;
 mod ws;
+
+static STATE_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Serialize read-modify-write mutations of profile state in this process.
+pub(super) fn state_write_lock() -> std::sync::MutexGuard<'static, ()> {
+    STATE_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 const VERSION: &str = match option_env!("HERMES_VERSION") {
     Some(version) => version,
@@ -152,6 +166,7 @@ pub(super) struct DashboardState {
     pty_slots: Arc<tokio::sync::Semaphore>,
     console_slots: Arc<tokio::sync::Semaphore>,
     login_attempts: Mutex<HashMap<String, VecDeque<Instant>>>,
+    reveal_attempts: Mutex<VecDeque<Instant>>,
     event_channels: Mutex<HashMap<String, tokio::sync::broadcast::Sender<String>>>,
 }
 
@@ -188,6 +203,7 @@ impl DashboardState {
             pty_slots: Arc::new(tokio::sync::Semaphore::new(MAX_TERMINAL_CONNECTIONS)),
             console_slots: Arc::new(tokio::sync::Semaphore::new(MAX_TERMINAL_CONNECTIONS)),
             login_attempts: Mutex::default(),
+            reveal_attempts: Mutex::default(),
             event_channels: Mutex::default(),
         }
     }
@@ -1427,13 +1443,7 @@ async fn session_status(
 }
 
 fn write_profile_config(root: &std::path::Path, text: &str) -> Result<(), String> {
-    std::fs::create_dir_all(root).map_err(|error| error.to_string())?;
-    let mut staged = tempfile::NamedTempFile::new_in(root).map_err(|error| error.to_string())?;
-    std::io::Write::write_all(&mut staged, text.as_bytes()).map_err(|error| error.to_string())?;
-    staged
-        .persist(root.join("config.yaml"))
-        .map_err(|error| error.error.to_string())?;
-    Ok(())
+    hermes_tools::profile_store::write_config(root, text).map_err(|error| format!("{error:#}"))
 }
 
 async fn model_set(State(state): State<GatewayState>, body: Bytes) -> Response {
@@ -1488,6 +1498,7 @@ async fn model_set(State(state): State<GatewayState>, body: Bytes) -> Response {
     let provider_for_write = provider.clone();
     let base_url_for_write = base_url.clone();
     let result = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let _guard = state_write_lock();
         let raw = read_config(&root).map_err(|error| format!("{error:#}"))?;
         let parsed = document::parse_document(&raw).unwrap_or_else(|_| json!({}));
         let mut updated = if parsed.get("model").is_some_and(Value::is_string) {
@@ -1574,10 +1585,14 @@ pub(super) fn router(state: GatewayState) -> Router {
         .route("/favicon.svg", get(favicon))
         .route("/api/health", get(api_health))
         .route("/api/status", get(api_status))
-        .route("/api/config", get(get_config))
+        .route("/api/config", get(get_config).put(config_admin::put_config))
         .route("/api/config/defaults", get(config_defaults))
         .route("/api/config/schema", get(config_schema))
-        .route("/api/env", get(get_env))
+        .route(
+            "/api/env",
+            get(env::get_env).put(env::put_env).delete(env::delete_env),
+        )
+        .route("/api/env/reveal", post(env::reveal_env))
         .route("/api/model/info", get(model_info))
         .route("/api/model/recommended-default", get(recommended_default))
         .route("/api/providers", get(model_options))
@@ -1585,9 +1600,61 @@ pub(super) fn router(state: GatewayState) -> Router {
         .route("/api/dashboard/themes", get(dashboard_themes))
         .route("/api/dashboard/plugins", get(dashboard_plugins))
         .route("/api/tools/toolsets", get(tools_toolsets))
+        .route(
+            "/api/tools/toolsets/{name}",
+            put(tools_admin::toggle_toolset),
+        )
         .route("/api/tools/terminal/backends", get(terminal_backends))
-        .route("/api/skills", get(skills_index))
-        .route("/api/skills/content", get(skill_content))
+        .route(
+            "/api/tools/terminal/backend",
+            put(tools_admin::select_terminal_backend),
+        )
+        .route(
+            "/api/skills",
+            get(skills_index)
+                .post(skills_admin::create_skill)
+                .delete(skills_admin::delete_skill_query),
+        )
+        .route(
+            "/api/skills/content",
+            get(skills_admin::get_skill_content).put(skills_admin::update_skill_content),
+        )
+        .route("/api/skills/toggle", put(skills_admin::toggle_skill))
+        .route(
+            "/api/skills/trust",
+            get(skills_admin::get_trusted_dirs)
+                .put(skills_admin::put_trust)
+                .delete(skills_admin::delete_trust),
+        )
+        .route(
+            "/api/skills/taps",
+            get(skills_admin::list_taps)
+                .post(skills_admin::add_tap)
+                .delete(skills_admin::remove_tap),
+        )
+        .route(
+            "/api/skills/{name}",
+            axum::routing::delete(skills_admin::delete_skill),
+        )
+        .route(
+            "/api/profiles",
+            get(profiles_admin::list_profiles).post(profiles_admin::create_profile),
+        )
+        .route(
+            "/api/profiles/active",
+            get(profiles_admin::get_active_profile).post(profiles_admin::set_active_profile),
+        )
+        .route(
+            "/api/profiles/{name}",
+            axum::routing::delete(profiles_admin::delete_profile),
+        )
+        .route("/api/memory", get(memory::status))
+        .route("/api/memory/provider", put(memory::select_provider))
+        .route("/api/memory/reset", post(memory::reset_memory))
+        .route(
+            "/api/memory/providers/{name}/config",
+            get(memory::get_provider_config).put(memory::put_provider_config),
+        )
         .route("/api/auth/providers", get(auth_providers))
         .route("/api/auth/me", get(auth_me))
         .route("/api/auth/ws-ticket", post(ws_ticket))
@@ -2131,6 +2198,17 @@ fn is_env_placeholder(value: &Value) -> bool {
     })
 }
 
+/// Display-only credential previews (current sentinel, `***`, or the legacy `xxxx...xxxx`
+/// mask shape) can never be written back as real credentials.
+fn is_redacted_credential_preview(value: &str) -> bool {
+    let text = value.trim();
+    if text == "***" || text.starts_with("«redacted") {
+        return true;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    chars.len() == 11 && chars[4] == '.' && chars[5] == '.' && chars[6] == '.'
+}
+
 fn redact_config_value(value: &mut Value, key: Option<&str>) {
     if let Some(key) = key
         && is_secret_config_key(key)
@@ -2281,67 +2359,6 @@ fn percent_decode(value: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-async fn get_env(State(state): State<GatewayState>) -> Json<Value> {
-    let profile_env = hermes_config::credentials::ProfileEnv::load(&state.profile_root);
-    let catalog = document::optional_env();
-    let mut result = Map::new();
-    if let Some(entries) = catalog.as_object() {
-        for (name, info) in entries {
-            let value = profile_env.resolve(name, |variable| std::env::var(variable).ok());
-            let is_set = value.as_deref().is_some_and(|value| !value.is_empty());
-            result.insert(
-                name.clone(),
-                json!({
-                    "is_set": is_set,
-                    "redacted_value": is_set.then_some("«redacted-secret»"),
-                    "description": info.get("description").and_then(Value::as_str).unwrap_or(""),
-                    "url": info.get("url").cloned().unwrap_or(Value::Null),
-                    "category": info.get("category").and_then(Value::as_str).unwrap_or(""),
-                    "is_password": info.get("password").and_then(Value::as_bool).unwrap_or(false),
-                    "tools": info.get("tools").cloned().unwrap_or_else(|| json!([])),
-                    "advanced": info.get("advanced").and_then(Value::as_bool).unwrap_or(false),
-                    "channel_managed": false,
-                    "provider": "",
-                    "provider_label": "",
-                    "provider_profiles": [],
-                    "provider_primary": false,
-                    "custom": false,
-                }),
-            );
-        }
-    }
-    if let Ok(text) = std::fs::read_to_string(state.profile_root.join(".env"))
-        && text.len() <= 1024 * 1024
-    {
-        for (name, value) in hermes_config::credentials::parse_env_map(&text) {
-            if result.contains_key(&name) {
-                continue;
-            }
-            let is_set = !value.is_empty();
-            result.insert(
-                name,
-                json!({
-                    "is_set": is_set,
-                    "redacted_value": is_set.then_some("«redacted-secret»"),
-                    "description": "",
-                    "url": null,
-                    "category": "custom",
-                    "is_password": true,
-                    "tools": [],
-                    "advanced": false,
-                    "channel_managed": false,
-                    "provider": "",
-                    "provider_label": "",
-                    "provider_profiles": [],
-                    "provider_primary": false,
-                    "custom": true,
-                }),
-            );
-        }
-    }
-    Json(Value::Object(result))
 }
 
 fn model_section_from_config(raw: &str) -> (String, String, String, u64) {
@@ -2789,36 +2806,6 @@ async fn skills_index(State(state): State<GatewayState>) -> Response {
             format!("Failed to list skills: {error:#}"),
         ),
     }
-}
-
-async fn skill_content(State(state): State<GatewayState>, uri: Uri) -> Response {
-    let Some(name) = query_value(uri.query(), "name").filter(|name| !name.trim().is_empty()) else {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "Missing required query parameter 'name'",
-        );
-    };
-    let tool = SkillsTool::new(&state.profile_root);
-    let rendered = tool.view(&json!({"name": name}));
-    let value: Value = serde_json::from_str(&rendered).unwrap_or_else(|_| json!({}));
-    if value.get("success").and_then(Value::as_bool) != Some(true) {
-        let message = value
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("Skill not found");
-        let status = if message.to_ascii_lowercase().contains("not found") {
-            StatusCode::NOT_FOUND
-        } else {
-            StatusCode::BAD_REQUEST
-        };
-        return json_error(status, message);
-    }
-    Json(json!({
-        "name": value.get("name").cloned().unwrap_or_else(|| json!(name)),
-        "content": value.get("content").cloned().unwrap_or_else(|| json!("")),
-        "path": value.get("path").cloned().unwrap_or(Value::Null),
-    }))
-    .into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -3565,10 +3552,22 @@ impl SessionSseState {
             let received = tokio::select! {
                 event = self.receiver.recv() => event,
                 Some(payload) = self.approval_events.recv() => {
+                    let name = payload
+                        .get("event")
+                        .and_then(Value::as_str)
+                        .unwrap_or("approval.request")
+                        .to_owned();
                     let mut fields = Map::new();
                     fields.insert("message_id".to_owned(), json!(self.message_id));
-                    fields.insert("approval".to_owned(), payload);
-                    return Some(self.event("approval.request", fields));
+                    fields.insert(
+                        if name == "clarify.request" {
+                            "clarify".to_owned()
+                        } else {
+                            "approval".to_owned()
+                        },
+                        payload,
+                    );
+                    return Some(self.event(&name, fields));
                 }
             };
             match received {
@@ -3685,6 +3684,7 @@ async fn session_chat_stream(
     let (approval_events, approval_receiver) = mpsc::unbounded_channel();
     let stream_setup = StreamSetup {
         registry: Arc::clone(&state.approvals),
+        clarify: Arc::clone(&state.clarify),
         run_id: completion_id.clone(),
         events: approval_events,
     };
@@ -3780,6 +3780,9 @@ async fn session_chat_stream(
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     response
 }
+
+#[cfg(test)]
+mod admin_tests;
 
 #[cfg(test)]
 mod tests;

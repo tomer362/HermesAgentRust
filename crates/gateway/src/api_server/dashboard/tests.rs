@@ -38,7 +38,7 @@ use super::super::responses::ResponseLocks;
 use super::super::{GatewayState, profile_prefix, router};
 use super::{DashboardState, Principal, oidc};
 
-const TOKEN: &str = "synthetic-dashboard-token-32-chars";
+pub(super) const TOKEN: &str = "synthetic-dashboard-token-32-chars";
 const CLIENT_ID: &str = "test-client";
 
 const TEST_KEY_PKCS8_B64: &str = "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDV+PyJ6x75xxLMi2jPmxeLDLZ2uRbsZuYAob0YFB2oP0nxQ8A+2QBxvoeZUKsNNypmewv/Ru0e1bEbei/FpP8jmGpJr2miwOMyFwsqqrDObfuQxw9fBrROuLrTcDkwYP0ZoqTspfYKafs3a1hqt1s/i7sSVmLpF0STrQkX9+MLpx6YRihU6QEf2QF8PnepaA26vV/8S9cXHzJ7MwiBwmqGpD4IXsmpPT/kiQOAf8H6VZTVhol84dRFMMW2CgKaGHJUVxRoZkL+myvJruZ2xZ3i/GxlcsVFn17iCQGU2XYXkZHpvTmx1JLHM7HoYDfuyfRGqwUx8nMXPZG7GKirp6ZJAgMBAAECggEACj1VVoNMMu9SKLw2KpM1M/gKhlFytaLx+E9FJZEW3z2SHAveOBO55/eSdSWNXf9JFejnCNMb11kqFdLJ1PdBp3IsifStRTbeWIAOTn8nIWXVf1brVySSvd6swCATeIt3qUGli1ag2Nw8A6mtLEQ0h2y4Kdc8+gMdSsTh1cYM1TqWeHOQ1gK3xB8oQdC9edm10GyhPA+L76ZZZhYczG+w0fCCQLHU6ujjYH+1GuDr5PqwdGh+FSDVMGqRqMMiBGIOX/czzUbGPH3vQ6eWEVgSoniTnY8vCmS8/Q/TnyhtmWycF/+X5F7nc+Kxyg10OrZDLL9KB2nylCi5+uwMjA55xQKBgQD1352B8yGR8DZCaF/JXBAAUFUaUI2/Co9xTG8GxNVdyZzVjE9UErak9dbS+qEZNHQEEmR+QALtxDU3NYOH0+yvLfsj2QtizAteodAbAvbSfm7+pPPpvkhqRcKYibnZ2wuw2AmW9wr64fxyRZeAj7RpLCvuYSrGP20Zi4tq4DdxXQKBgQDeyQWZQRqRgKfrTQIk4IqgdESrkMhwuEeX2COUejfHKXFC9fZPLv+3Cpr1W3u0wnyeprDJ0zExyJvid+PREnHROoO16c+ZoWAsCfI0H4morX0TdlrFR3w6O8Rn3HMc/klPpLHza4ZT0OD/DKdZWE9S0k0SEI1lC0unAbIjkExd3QKBgQDERr95BnsNAmJ+Ps4Ac4K+jWJygE23bRm3S1nyYF0n4pNVkg2dwtaU9z+H6tWBxnK68WfRtQ3hetk0en7GhnISIjWyl0hUlSiaYbg8Z/BbdtzqYQnp1aH/XDMNDB0WAZvij4OQRSQ5xP9+xXk9Avr1XnKveFfqLKXOV6xzJAx+bQKBgEkzyDEpIS+6FHLOZOv1E9fRHFc7RYE0K+IK1PYOipFYXqzf4MT37nIYe/4uxyEH3qbKosBOMpXnEsGBH0wtQVS8Y1a8ssgKLG2L/xd9XWAdUUG52+2CpaEEzm5KE1DthO00cnxHUmXr9mIXqE1FJRtTmpta8PrIkV0Yw43H9i/JAoGBAL4toFFTMx0YgMgnvw/uj5Zzh/burbGEzH35QC32OT2g+HDdHw3URnArxAJCpL+G/tLRiAKGO2nRPJBEbz2/O0ODeBw3uxc9ptJNaES5cnSMelQEsmzk4gyUUTydtQJ+fTqrxudmmgzfjQePF1ZSHMq+QaF4xqJbPh+iBJRbCt79";
@@ -52,7 +52,7 @@ fn now_secs() -> i64 {
         .as_secs() as i64
 }
 
-fn test_state(
+pub(super) fn test_state(
     root: &Path,
     dashboard: Arc<DashboardState>,
     runner: Arc<dyn TurnRunner>,
@@ -64,6 +64,7 @@ fn test_state(
         profile_name: Some("tester".to_owned()),
         idempotency_scope: Arc::from(super::super::idempotency::scope(Some("tester"), TOKEN)),
         approvals: Arc::new(ApprovalRegistry::default()),
+        clarify: Arc::new(crate::clarify::ClarifyRegistry::new()),
         runs: Arc::new(super::super::runs::RunRegistry::durable(0, root.to_path_buf()).unwrap()),
         idempotency: Arc::new(IdempotencyCache::new()),
         session_chat_idempotency: Arc::new(IdempotencyCache::new()),
@@ -77,19 +78,19 @@ fn test_state(
     }
 }
 
-fn test_root() -> (TempDir, std::path::PathBuf) {
+pub(super) fn test_root() -> (TempDir, std::path::PathBuf) {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("profiles").join("tester");
     std::fs::create_dir_all(&root).unwrap();
     (directory, root)
 }
 
-fn dashboard(oidc_config: Option<oidc::OidcConfig>) -> Arc<DashboardState> {
+pub(super) fn dashboard(oidc_config: Option<oidc::OidcConfig>) -> Arc<DashboardState> {
     let client = oidc_config.map(|config| Arc::new(oidc::OidcClient::new(config)));
     Arc::new(DashboardState::with_token(TOKEN.to_owned(), false, client))
 }
 
-async fn spawn_gateway(state: GatewayState) -> (String, tokio::task::JoinHandle<()>) {
+pub(super) async fn spawn_gateway(state: GatewayState) -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let app =
@@ -108,7 +109,7 @@ fn ws_url(http_url: &str, path_and_query: &str) -> String {
     )
 }
 
-fn no_redirect_client() -> reqwest::Client {
+pub(super) fn no_redirect_client() -> reqwest::Client {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -441,7 +442,7 @@ async fn spawn_idp() -> (String, Arc<FakeIdp>) {
     (issuer, idp)
 }
 
-struct ScriptedRunner;
+pub(super) struct ScriptedRunner;
 
 #[async_trait]
 impl TurnRunner for ScriptedRunner {
