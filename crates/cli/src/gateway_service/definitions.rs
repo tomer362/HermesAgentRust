@@ -291,12 +291,14 @@ mod tests {
 
     #[test]
     fn systemd_unit_carries_paths_env_overlay_and_restart_policy() {
-        let unit = systemd_unit(&ctx(ServiceBackend::Systemd));
+        let system_ctx = ctx(ServiceBackend::Systemd);
+        let profile_home = system_ctx.profile_home();
+        let unit = systemd_unit(&system_ctx);
         assert!(unit.contains(
             "ExecStart=/opt/hermes/bin/hermes --state-dir /srv/hermes --profile ops gateway run"
         ));
-        assert!(unit.contains("WorkingDirectory=/srv/hermes/profiles/ops"));
-        assert!(unit.contains("Environment=\"HERMES_HOME=/srv/hermes/profiles/ops\""));
+        assert!(unit.contains(&format!("WorkingDirectory={profile_home}")));
+        assert!(unit.contains(&format!("Environment=\"HERMES_HOME={profile_home}\"")));
         assert!(unit.contains("Environment=\"HERMES_MANAGED=nixos\""));
         assert!(unit.contains("Environment=\"HERMES_BUNDLED_PLUGINS=/opt/share/hermes/plugins\""));
         assert!(unit.contains("RestartPreventExitStatus=78"));
@@ -314,22 +316,30 @@ mod tests {
 
     #[test]
     fn launchd_plist_and_windows_definitions_escape_and_reference_logs() {
-        let plist = launchd_plist(&ctx(ServiceBackend::Launchd));
+        let launchd_ctx = ctx(ServiceBackend::Launchd);
+        let profile_home = launchd_ctx.profile_home();
+        let log_path = launchd_ctx
+            .profile_root
+            .join("logs")
+            .join("gateway.log")
+            .display()
+            .to_string();
+        let plist = launchd_plist(&launchd_ctx);
         assert!(plist.contains("<string>ai.hermes.gateway-ops</string>"));
         assert!(plist.contains("<key>HERMES_HOME</key>"));
-        assert!(plist.contains("<string>/srv/hermes/profiles/ops</string>"));
+        assert!(plist.contains(&format!("<string>{profile_home}</string>")));
         assert!(plist.contains("<key>KeepAlive</key>"));
         assert!(plist.contains("<key>SuccessfulExit</key>"));
-        assert!(plist.contains("/srv/hermes/profiles/ops/logs/gateway.log"));
+        assert!(plist.contains(&log_path));
         assert!(plist.contains("<key>HERMES_MANAGED</key>"));
 
         let cmd = windows_cmd_script(&ctx(ServiceBackend::Windows));
-        assert!(cmd.contains("set \"HERMES_HOME=/srv/hermes/profiles/ops\""));
+        assert!(cmd.contains(&format!("set \"HERMES_HOME={profile_home}\"")));
         assert!(cmd.contains("--state-dir /srv/hermes --profile ops gateway run"));
         assert!(cmd.contains("\r\n"));
 
         let vbs = windows_vbs_script(&ctx(ServiceBackend::Windows));
-        assert!(vbs.contains("env.Item(\"HERMES_HOME\") = \"/srv/hermes/profiles/ops\""));
+        assert!(vbs.contains(&format!("env.Item(\"HERMES_HOME\") = \"{profile_home}\"")));
         assert!(vbs.contains("If code = 78 Then code = 0"));
 
         let xml = windows_task_xml(&ctx(ServiceBackend::Windows));
