@@ -456,6 +456,7 @@ mod tests {
         assert!(!orchestrator.contains(&Toolset::CLARIFY));
         assert!(!orchestrator.contains(&Toolset::CRONJOB));
     }
+    #[cfg(unix)]
     #[tokio::test]
     async fn child_process_report_covers_orphans_handoffs_and_unread_completions() {
         use crate::terminal::background::Registry as ProcessRegistry;
