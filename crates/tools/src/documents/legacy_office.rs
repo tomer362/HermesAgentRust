@@ -63,8 +63,10 @@ fn cp1252(byte: u8) -> char {
 
 fn utf16le(bytes: &[u8]) -> String {
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
         .collect();
     char::decode_utf16(units)
         .map(|character| character.unwrap_or('\u{fffd}'))
@@ -147,8 +149,8 @@ impl<'a> CompoundFile<'a> {
             let Some(sector) = Self::sector_slice(data, sector_size, sector_id) else {
                 continue;
             };
-            for chunk in sector.chunks_exact(4) {
-                fat.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            for chunk in sector.as_chunks::<4>().0 {
+                fat.push(u32::from_le_bytes(*chunk));
             }
         }
         if fat.is_empty() {
@@ -163,7 +165,7 @@ impl<'a> CompoundFile<'a> {
             let Some(sector) = Self::sector_slice(data, sector_size, sector_id) else {
                 break;
             };
-            for chunk in sector.chunks_exact(128) {
+            for chunk in sector.as_chunks::<128>().0 {
                 let kind = chunk[0x42];
                 if kind == 0 {
                     continue;
@@ -193,8 +195,8 @@ impl<'a> CompoundFile<'a> {
                 let Some(sector) = Self::sector_slice(data, sector_size, sector_id) else {
                     break;
                 };
-                for chunk in sector.chunks_exact(4) {
-                    mini_fat.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                for chunk in sector.as_chunks::<4>().0 {
+                    mini_fat.push(u32::from_le_bytes(*chunk));
                 }
             }
         }
@@ -210,7 +212,7 @@ impl<'a> CompoundFile<'a> {
         })
     }
 
-    fn sector_slice<'b>(data: &'b [u8], sector_size: usize, sector_id: u32) -> Option<&'b [u8]> {
+    fn sector_slice(data: &[u8], sector_size: usize, sector_id: u32) -> Option<&[u8]> {
         let offset = (sector_id as usize)
             .checked_add(1)?
             .checked_mul(sector_size)?;
@@ -549,10 +551,10 @@ fn extract_xls(data: &[u8]) -> Result<String, ExtractionError> {
             if let Some(text) = parse_biff8_label(body) {
                 strings.push(text);
             }
-        } else if *id == 0x0203 {
-            if let Some(value) = u64_at(body, 6).map(f64::from_bits) {
-                strings.push(format_number(value));
-            }
+        } else if *id == 0x0203
+            && let Some(value) = u64_at(body, 6).map(f64::from_bits)
+        {
+            strings.push(format_number(value));
         }
     }
     let mut out = String::new();

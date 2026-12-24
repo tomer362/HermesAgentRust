@@ -161,17 +161,17 @@ pub(super) fn extract(data: &[u8]) -> Result<String, ExtractionError> {
                         if index + 1 < data.len() {
                             let hi = hex_value(data[index]);
                             let lo = hex_value(data[index + 1]);
-                            if let (Some(hi), Some(lo)) = (hi, lo) {
-                                if !state.skip {
-                                    if fallback_skip > 0 {
-                                        fallback_skip -= 1;
-                                    } else {
-                                        push_char(
-                                            &mut out,
-                                            cp1252(hi * 16 + lo),
-                                            &mut output_truncated,
-                                        );
-                                    }
+                            if let (Some(hi), Some(lo)) = (hi, lo)
+                                && !state.skip
+                            {
+                                if fallback_skip > 0 {
+                                    fallback_skip -= 1;
+                                } else {
+                                    push_char(
+                                        &mut out,
+                                        cp1252(hi * 16 + lo),
+                                        &mut output_truncated,
+                                    );
                                 }
                             }
                             index += 2;

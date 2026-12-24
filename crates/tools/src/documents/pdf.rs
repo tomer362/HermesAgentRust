@@ -384,7 +384,7 @@ impl<'a> PdfParser<'a> {
                         .is_none_or(|byte| is_whitespace(*byte) || is_delimiter(*byte))
                 {
                     let _ = token_to_i64(second_token);
-                    if let Some(first_u32) = u32::try_from(first_number).ok() {
+                    if let Ok(first_u32) = u32::try_from(first_number) {
                         self.position += 1;
                         return Some(Value::Ref(first_u32));
                     }
@@ -587,7 +587,7 @@ fn parse_objects(data: &[u8]) -> BTreeMap<u32, PdfObject> {
             .split_whitespace()
             .filter_map(|token| token.parse().ok())
             .collect();
-        for pair in numbers.chunks_exact(2).take(count) {
+        for pair in numbers.as_chunks::<2>().0.iter().take(count) {
             let (obj_number, offset) = (pair[0] as u32, pair[1]);
             if objects.contains_key(&obj_number) {
                 continue;
@@ -758,8 +758,10 @@ fn decode_utf16be(bytes: &[u8]) -> String {
         return String::new();
     }
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_be_bytes(*pair))
         .collect();
     char::decode_utf16(units)
         .map(|character| character.unwrap_or('\u{fffd}'))
@@ -848,10 +850,10 @@ fn parse_cmap(data: &[u8]) -> CMap {
             "begincodespacerange" => {
                 index += 1;
                 while index < tokens.len() && tokens[index] != "endcodespacerange" {
-                    if let Some(start) = parse_hex_token(&tokens[index]) {
-                        if !cmap.lengths.contains(&start.len()) {
-                            cmap.lengths.push(start.len());
-                        }
+                    if let Some(start) = parse_hex_token(&tokens[index])
+                        && !cmap.lengths.contains(&start.len())
+                    {
+                        cmap.lengths.push(start.len());
                     }
                     index += 1;
                 }
@@ -939,7 +941,7 @@ fn u32_to_bytes(value: u32, width: usize) -> Vec<u8> {
     out
 }
 
-fn increment_bytes(bytes: &mut Vec<u8>) {
+fn increment_bytes(bytes: &mut [u8]) {
     for byte in bytes.iter_mut().rev() {
         if *byte == 0xff {
             *byte = 0;
@@ -986,8 +988,8 @@ fn cp1252(byte: u8) -> char {
 fn default_decode(bytes: &[u8], two_byte: bool) -> String {
     let mut out = String::new();
     if two_byte {
-        for pair in bytes.chunks_exact(2) {
-            let value = u16::from_be_bytes([pair[0], pair[1]]);
+        for pair in bytes.as_chunks::<2>().0 {
+            let value = u16::from_be_bytes(*pair);
             if value == 0 {
                 continue;
             }
@@ -1407,9 +1409,9 @@ fn extract_content_text(
                     "T*" => builder.newline(max_remaining),
                     "BI" => {
                         // Skip inline image data through the EI marker.
-                        if let Some(id) = find_token(&parser.data, b"ID", parser.position) {
+                        if let Some(id) = find_token(parser.data, b"ID", parser.position) {
                             let mut cursor = (id + 2).min(parser.data.len());
-                            if let Some(ei) = find_token(&parser.data, b"EI", cursor) {
+                            if let Some(ei) = find_token(parser.data, b"EI", cursor) {
                                 cursor = ei + 2;
                             } else {
                                 cursor = parser.data.len();
@@ -1486,10 +1488,7 @@ fn collect_pages(
     let Some(dict) = resolve_dict(objects, node) else {
         return;
     };
-    let resources = dict
-        .get("Resources")
-        .or_else(|| inherited_resources)
-        .cloned();
+    let resources = dict.get("Resources").or(inherited_resources).cloned();
     let kind = dict
         .get("Type")
         .and_then(|value| resolve(objects, value))
