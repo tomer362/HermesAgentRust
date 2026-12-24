@@ -9,7 +9,7 @@ use hermes_contracts::{TokenUsage, TurnEvent};
 use hermes_rpc::backend::{RouteInfo, TurnFailure, TurnOutcome, TurnRunRequest, TurnRunner};
 use hermes_rpc::transport::serve_websocket;
 use hermes_rpc::{RpcError, RpcServer, serve_stdio};
-use hermes_tui::app::{App, Effect, RequestTag};
+use hermes_tui::app::{App, Effect, LocalAction, RequestTag};
 use hermes_tui::client::ClientIncoming;
 use hermes_tui::protocol::{GatewayEvent, parse_event_params};
 use hermes_tui::transport::{FrameIo, StdioFrameIo, TransportError};
@@ -348,6 +348,7 @@ struct Harness {
     action_tx: UnboundedSender<(RequestTag, Result<Value, RpcError>)>,
     action_rx: UnboundedReceiver<(RequestTag, Result<Value, RpcError>)>,
     reconnects: Vec<u64>,
+    local: Vec<LocalAction>,
     quit: bool,
 }
 
@@ -361,6 +362,7 @@ impl Harness {
             action_tx,
             action_rx,
             reconnects: Vec::new(),
+            local: Vec::new(),
             quit: false,
         }
     }
@@ -387,7 +389,7 @@ impl Harness {
                     self.client.respond_error(id, code, message);
                 }
                 Effect::Reconnect { delay_ms } => self.reconnects.push(delay_ms),
-                Effect::Local { .. } => {}
+                Effect::Local { action } => self.local.push(action),
                 Effect::Quit => self.quit = true,
             }
         }
@@ -1083,6 +1085,222 @@ async fn app_driver_surfaces_slash_exec_outputs_prefill_and_session_info() {
                     .transcript
                     .iter()
                     .any(|entry| entry.text.contains("Undid 1 turn"))
+        })
+        .await;
+    harness.client.close();
+}
+
+#[tokio::test]
+async fn app_driver_picker_search_rename_export_archive_and_delete_against_rpc() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = write_fixture(
+        &dir,
+        r#"[
+            {"reply": {"type": "text", "chunks": ["Hello ", "picker"]}}
+        ]"#,
+    );
+    let server = RpcServer::with_fixture(dir.path().to_path_buf(), fixture);
+    let (client, incoming) = stdio_client(server);
+    let mut harness = Harness::new(client, incoming);
+    harness.start(1_000);
+    harness
+        .pump_until(Duration::from_secs(10), |app| app.session_id.is_some())
+        .await;
+    let first_sid = harness.app.session_id.clone().unwrap();
+    type_text(&mut harness.app, "hello");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            !app.running
+                && app
+                    .transcript
+                    .iter()
+                    .any(|entry| entry.text == "Hello picker")
+        })
+        .await;
+    type_text(&mut harness.app, "/title First Chat");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.session_title() == Some("First Chat")
+        })
+        .await;
+    type_text(&mut harness.app, "/new Second Chat");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.session_id.as_deref() != Some(first_sid.as_str())
+                && app.session_title() == Some("Second Chat")
+        })
+        .await;
+    type_text(&mut harness.app, "again");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            !app.running
+                && app
+                    .transcript
+                    .iter()
+                    .any(|entry| entry.text == "Hello picker")
+        })
+        .await;
+
+    // Open the stored-session picker, search for the first session, rename it.
+    type_text(&mut harness.app, "/resume");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| app.overlay.is_some())
+        .await;
+    assert!(
+        harness
+            .app
+            .overlay
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .any(|row| row.id == first_sid)
+    );
+    harness
+        .app
+        .handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
+    type_text(&mut harness.app, "First");
+    let rendered = render_app_to_string(&harness.app, 96, 26);
+    assert!(rendered.contains("Search: First"), "{rendered}");
+    assert!(rendered.contains("First Chat"), "{rendered}");
+    harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(!harness.app.overlay.as_ref().unwrap().search_mode);
+    harness
+        .app
+        .handle_key(key(KeyCode::Char('r'), KeyModifiers::NONE));
+    type_text(&mut harness.app, " Renamed");
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.overlay.as_ref().is_some_and(|picker| {
+                picker
+                    .rows
+                    .iter()
+                    .any(|row| row.id == first_sid && row.title == "First Chat Renamed")
+            })
+        })
+        .await;
+
+    // Export the selected session transcript through session.history.
+    harness.local.clear();
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Char('e'), KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.transcript
+                .iter()
+                .any(|entry| entry.text.contains("Exported session"))
+        })
+        .await;
+    let export = harness
+        .local
+        .iter()
+        .find_map(|action| match action {
+            LocalAction::WriteFile { path, content } => Some((path.clone(), content.clone())),
+            _ => None,
+        })
+        .expect("export write effect");
+    let short_first = hermes_tui::app::short_id(&first_sid);
+    assert!(export.0.contains(&short_first), "{export:?}");
+    assert!(export.1.contains("# First Chat Renamed"), "{}", export.1);
+    assert!(export.1.contains("hello"), "{}", export.1);
+    assert!(export.1.contains("Hello picker"), "{}", export.1);
+
+    // Archive, then show archived rows, then unarchive.
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.overlay.as_ref().is_some_and(|picker| {
+                picker
+                    .rows
+                    .iter()
+                    .any(|row| row.id == first_sid && row.archived)
+            })
+        })
+        .await;
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Char('o'), KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.overlay
+                .as_ref()
+                .is_some_and(|picker| picker.include_archived)
+        })
+        .await;
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.overlay.as_ref().is_some_and(|picker| {
+                picker
+                    .rows
+                    .iter()
+                    .any(|row| row.id == first_sid && row.archived)
+            })
+        })
+        .await;
+    let rendered = render_app_to_string(&harness.app, 96, 26);
+    assert!(rendered.contains("(archived)"), "{rendered}");
+    // The search filter still selects the first row; unarchive it.
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Char('u'), KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.overlay.as_ref().is_some_and(|picker| {
+                picker
+                    .rows
+                    .iter()
+                    .any(|row| row.id == first_sid && !row.archived)
+            })
+        })
+        .await;
+
+    // Delete requires a second keypress and removes the stored session.
+    harness
+        .app
+        .handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert!(harness.app.overlay.as_ref().unwrap().confirm_delete);
+    let effects = harness
+        .app
+        .handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE));
+    harness.dispatch(effects);
+    harness
+        .pump_until(Duration::from_secs(10), |app| {
+            app.overlay
+                .as_ref()
+                .is_some_and(|picker| picker.rows.iter().all(|row| row.id != first_sid))
         })
         .await;
     harness.client.close();

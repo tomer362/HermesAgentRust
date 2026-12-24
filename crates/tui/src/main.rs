@@ -25,6 +25,7 @@ use crossterm::terminal::{
 use hermes_rpc::{RpcError, RpcServer};
 use hermes_tui::app::{App, AppOptions, Effect, LocalAction, RequestTag};
 use hermes_tui::client::CLIENT_DISCONNECTED;
+use hermes_tui::state::{self, TuiState};
 use hermes_tui::transport::StdioFrameIo;
 use hermes_tui::ui::render_app;
 use hermes_tui::{
@@ -123,6 +124,14 @@ fn dispatch_effects(effects: Vec<Effect>, ctx: &EffectCtx) {
                 }
             }
             Effect::Local { action } => {
+                if let LocalAction::SaveState { dir, state } = action {
+                    if let Err(error) = state.save(&dir) {
+                        let _ = ctx
+                            .tx
+                            .send(LoopMsg::LocalNotice(format!("State save failed: {error}")));
+                    }
+                    continue;
+                }
                 let tx = ctx.tx.clone();
                 tokio::spawn(async move {
                     let message = match action {
@@ -132,27 +141,30 @@ fn dispatch_effects(effects: Vec<Effect>, ctx: &EffectCtx) {
                             })
                             .await
                             {
-                                Ok(Ok(())) => "Copied to clipboard.".to_owned(),
-                                Ok(Err(error)) => {
-                                    format!("Clipboard copy failed: {error} (use /export instead)")
-                                }
-                                Err(error) => format!("Clipboard copy failed: {error}"),
+                                Ok(Ok(())) => Some("Copied to clipboard.".to_owned()),
+                                Ok(Err(error)) => Some(format!(
+                                    "Clipboard copy failed: {error} (use /export instead)"
+                                )),
+                                Err(error) => Some(format!("Clipboard copy failed: {error}")),
                             }
                         }
                         LocalAction::WriteFile { path, content } => {
                             let target = path.clone();
                             match tokio::task::spawn_blocking(move || {
-                                std::fs::write(&path, content)
+                                state::write_text_file(std::path::Path::new(&path), &content)
                             })
                             .await
                             {
-                                Ok(Ok(())) => format!("Exported transcript to {target}."),
-                                Ok(Err(error)) => format!("Export failed: {error}"),
-                                Err(error) => format!("Export failed: {error}"),
+                                Ok(Ok(())) => Some(format!("Exported transcript to {target}.")),
+                                Ok(Err(error)) => Some(format!("Export failed: {error}")),
+                                Err(error) => Some(format!("Export failed: {error}")),
                             }
                         }
+                        LocalAction::SaveState { .. } => None,
                     };
-                    let _ = tx.send(LoopMsg::LocalNotice(message));
+                    if let Some(message) = message {
+                        let _ = tx.send(LoopMsg::LocalNotice(message));
+                    }
                 });
             }
             Effect::Quit => {
@@ -225,6 +237,7 @@ struct Cli {
     url: Option<String>,
     stdio_command: Option<(String, Vec<String>)>,
     profile_root: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
     fixture: Option<PathBuf>,
     session: Option<String>,
     title: Option<String>,
@@ -239,6 +252,7 @@ fn parse_args() -> anyhow::Result<Cli> {
             .filter(|url| !url.is_empty()),
         stdio_command: None,
         profile_root: None,
+        state_dir: None,
         fixture: None,
         session: None,
         title: None,
@@ -282,6 +296,9 @@ fn parse_args() -> anyhow::Result<Cli> {
             "--profile-root" => {
                 cli.profile_root = Some(PathBuf::from(next_value(&arg)?));
             }
+            "--state-dir" => {
+                cli.state_dir = Some(PathBuf::from(next_value(&arg)?));
+            }
             "--fixture" => {
                 cli.fixture = Some(PathBuf::from(next_value(&arg)?));
             }
@@ -308,8 +325,11 @@ fn usage() -> &'static str {
        hermes-tui --stdio <program> [args...]\n  \
        hermes-tui --profile-root <dir> [--fixture model.json] [options]\n\n\
      The HERMES_TUI_GATEWAY_URL environment variable supplies --url when set.\n\
+     Persistent theme/queue state lives under --state-dir, --profile-root,\n\
+     HERMES_HOME or ~/.hermes (tui-state.json).\n\
      Keys: Enter send · Shift+Enter/Alt+Enter/Ctrl+J newline · Tab complete ·\n\
-     /help commands · /resume sessions · Ctrl+C interrupt/clear/exit · Ctrl+D exit\n"
+     Ctrl+F search · Ctrl+O models · Ctrl+X sessions · /help commands ·\n\
+     /resume sessions · Ctrl+C interrupt/clear/exit · Ctrl+D exit\n"
 }
 
 fn build_connector(cli: &Cli) -> anyhow::Result<Connector> {
@@ -423,11 +443,23 @@ async fn main() -> anyhow::Result<()> {
     let marker_path = env_nonempty("HERMES_TUI_ACTIVE_SESSION_FILE").map(PathBuf::from);
     let sidecar = SidecarPublisher::from_env();
     let mut last_marker: Option<String> = None;
+    let state_root = state::resolve_state_dir(
+        cli.state_dir.as_deref().or(cli.profile_root.as_deref()),
+        |key| std::env::var(key).ok(),
+    );
+    let initial_state = state_root
+        .as_deref()
+        .map(TuiState::load)
+        .unwrap_or_default();
+    let initial_theme = hermes_tui::theme::env_theme_override(|key| std::env::var(key).ok());
     let mut app = App::with_options(AppOptions {
         initial_session,
         initial_title: cli.title.clone(),
         initial_cwd,
         auto_create: true,
+        initial_state,
+        initial_theme,
+        state_dir: state_root,
     });
     let next_conn_id = Arc::new(AtomicU64::new(1));
     let mut current_conn = 0u64;

@@ -6,7 +6,8 @@
 //! CI tests can execute them against real loopback RPC servers or scripted
 //! fakes without touching a TTY.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use hermes_rpc::RpcError;
@@ -16,8 +17,9 @@ use crate::protocol::{
     ApprovalPrompt, ClarifyPrompt, ClarifyQuestion, EventsSinceResult, GatewayEvent, SessionInfo,
     SessionRow, ToolStatus, ToolTrace, UsageSummary, ValuePrompt, compact_args, parse_event_params,
     parse_events_since, parse_open_requests, parse_server_request, parse_session_create_result,
-    parse_session_list, parse_session_snapshot, truncate_chars,
+    parse_session_history, parse_session_list, parse_session_snapshot, truncate_chars,
 };
+use crate::state::{self, TuiState, UNBOUND_QUEUE_KEY};
 use crate::theme::{Theme, ThemeName};
 
 pub const RECOVERY_LIMIT: usize = 3;
@@ -37,6 +39,18 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
         aliases: &[],
         args_hint: "",
         description: "list local commands and keys",
+    },
+    SlashCommandDef {
+        name: "keys",
+        aliases: &["hotkeys"],
+        args_hint: "",
+        description: "show keyboard shortcut panel",
+    },
+    SlashCommandDef {
+        name: "search",
+        aliases: &["find"],
+        args_hint: "[query]",
+        description: "search the transcript and jump to matches",
     },
     SlashCommandDef {
         name: "new",
@@ -196,9 +210,9 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
     },
     SlashCommandDef {
         name: "theme",
-        aliases: &[],
+        aliases: &["colors"],
         args_hint: "[dark|light|auto]",
-        description: "switch the client color theme",
+        description: "switch and persist the client color theme",
     },
     SlashCommandDef {
         name: "copy",
@@ -281,10 +295,81 @@ pub enum ConnectionState {
     },
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SessionPickerState {
     pub rows: Vec<SessionRow>,
     pub selected: usize,
+    pub query: String,
+    pub search_mode: bool,
+    pub marked: BTreeSet<String>,
+    pub editor: PickerEditor,
+    pub include_archived: bool,
+    pub confirm_delete: bool,
+    pub status: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PickerEditor {
+    #[default]
+    None,
+    Rename {
+        input: String,
+    },
+}
+
+impl SessionPickerState {
+    pub fn visible_indices(&self) -> Vec<usize> {
+        let needle = self.query.trim().to_ascii_lowercase();
+        self.rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                if !self.include_archived && row.archived {
+                    return None;
+                }
+                if needle.is_empty() {
+                    return Some(index);
+                }
+                let haystack = format!("{} {} {} {}", row.title, row.preview, row.id, row.source)
+                    .to_ascii_lowercase();
+                haystack.contains(&needle).then_some(index)
+            })
+            .collect()
+    }
+
+    pub fn visible_rows(&self) -> Vec<&SessionRow> {
+        self.visible_indices()
+            .into_iter()
+            .filter_map(|index| self.rows.get(index))
+            .collect()
+    }
+
+    pub fn selected_visible_index(&self) -> Option<usize> {
+        let visible = self.visible_indices();
+        if visible.is_empty() {
+            None
+        } else {
+            Some(self.selected.min(visible.len() - 1))
+        }
+    }
+
+    pub fn selected_row(&self) -> Option<&SessionRow> {
+        let visible = self.visible_indices();
+        let slot = self.selected_visible_index()?;
+        visible.get(slot).and_then(|index| self.rows.get(*index))
+    }
+
+    pub fn marked_or_selected_rows(&self) -> Vec<SessionRow> {
+        if !self.marked.is_empty() {
+            self.rows
+                .iter()
+                .filter(|row| self.marked.contains(&row.id))
+                .cloned()
+                .collect()
+        } else {
+            self.selected_row().cloned().into_iter().collect()
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -304,9 +389,18 @@ pub struct ModelPickerState {
     pub current_provider: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct TranscriptSearchState {
+    pub query: String,
+    pub selected: usize,
+    pub matches: Vec<usize>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PanelState {
     ModelPicker(ModelPickerState),
+    TranscriptSearch(TranscriptSearchState),
+    Help,
 }
 
 impl ModelPickerState {
@@ -425,6 +519,7 @@ pub struct PendingPrompt {
 pub enum LocalAction {
     CopyText { text: String },
     WriteFile { path: String, content: String },
+    SaveState { dir: PathBuf, state: TuiState },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -460,6 +555,22 @@ pub enum RequestTag {
         announce: bool,
     },
     ListSessions,
+    ListSessionsIncludeArchived,
+    RenameSession {
+        session_id: String,
+        title: String,
+    },
+    ArchiveSession {
+        session_id: String,
+        archived: bool,
+    },
+    DeleteSession {
+        session_id: String,
+    },
+    ExportSessionHistory {
+        session_id: String,
+        title: String,
+    },
     ResumeSession {
         target: String,
         recover: bool,
@@ -553,6 +664,9 @@ pub struct AppOptions {
     pub initial_title: Option<String>,
     pub initial_cwd: Option<String>,
     pub auto_create: bool,
+    pub initial_state: TuiState,
+    pub initial_theme: Option<ThemeName>,
+    pub state_dir: Option<PathBuf>,
 }
 
 impl AppOptions {
@@ -562,6 +676,9 @@ impl AppOptions {
             initial_title: None,
             initial_cwd: None,
             auto_create: true,
+            initial_state: TuiState::default(),
+            initial_theme: None,
+            state_dir: None,
         }
     }
 }
@@ -581,6 +698,8 @@ pub struct App {
     pub overlay: Option<SessionPickerState>,
     pub panel: Option<PanelState>,
     pub theme: Theme,
+    pub persisted_state: TuiState,
+    pub focused_entry: Option<usize>,
     pub prompts: Vec<PendingPrompt>,
     pub queued: VecDeque<String>,
     pub replay_epoch: Option<String>,
@@ -589,6 +708,7 @@ pub struct App {
     pub palette_selected: usize,
     pub recovery_attempts: Vec<u64>,
     pub recovery_target: Option<String>,
+    state_dir: Option<PathBuf>,
     auto_create: bool,
     initial_title: Option<String>,
     initial_cwd: Option<String>,
@@ -611,6 +731,12 @@ impl App {
     }
 
     pub fn with_options(options: AppOptions) -> Self {
+        let theme_name = options
+            .initial_theme
+            .or_else(|| options.initial_state.theme_name());
+        let theme = theme_name
+            .map(Theme::from_name)
+            .unwrap_or_else(Theme::default);
         Self {
             connection: ConnectionState::Connecting,
             session_id: None,
@@ -625,7 +751,9 @@ impl App {
             notice: None,
             overlay: None,
             panel: None,
-            theme: Theme::default(),
+            theme,
+            persisted_state: options.initial_state,
+            focused_entry: None,
             prompts: Vec::new(),
             queued: VecDeque::new(),
             replay_epoch: None,
@@ -634,6 +762,9 @@ impl App {
             palette_selected: 0,
             recovery_attempts: Vec::new(),
             recovery_target: None,
+            state_dir: options
+                .state_dir
+                .filter(|path| !path.as_os_str().is_empty()),
             auto_create: options.auto_create,
             initial_title: options.initial_title,
             initial_cwd: options
@@ -646,6 +777,91 @@ impl App {
             history_draft: String::new(),
             connected_once: false,
         }
+    }
+
+    fn save_state_effects(&self) -> Vec<Effect> {
+        match &self.state_dir {
+            Some(dir) => vec![Effect::Local {
+                action: LocalAction::SaveState {
+                    dir: dir.clone(),
+                    state: self.persisted_state.clone(),
+                },
+            }],
+            None => Vec::new(),
+        }
+    }
+
+    fn queue_key(&self) -> String {
+        self.session_id
+            .clone()
+            .unwrap_or_else(|| UNBOUND_QUEUE_KEY.to_owned())
+    }
+
+    fn sync_queue_state(&mut self) {
+        let key = self.queue_key();
+        let items: Vec<String> = self.queued.iter().cloned().collect();
+        self.persisted_state.set_queue(&key, &items);
+    }
+
+    fn queue_save_effects(&mut self) -> Vec<Effect> {
+        self.sync_queue_state();
+        self.save_state_effects()
+    }
+
+    fn restore_queue_for(&mut self, session_id: &str) -> usize {
+        let mut restored = self.persisted_state.queue_for(session_id);
+        if restored.is_empty() {
+            let unbound = self.persisted_state.queue_for(UNBOUND_QUEUE_KEY);
+            if !unbound.is_empty() {
+                restored = unbound;
+                self.persisted_state.queues.remove(UNBOUND_QUEUE_KEY);
+                self.persisted_state.set_queue(session_id, &restored);
+            }
+        }
+        let count = restored.len();
+        self.queued = restored.into_iter().collect();
+        if count > 0 {
+            self.append_system(format!(
+                "Restored {count} queued message{} for this session.",
+                if count == 1 { "" } else { "s" }
+            ));
+        }
+        count
+    }
+
+    fn search_panel_effect(&mut self, query: String) -> Vec<Effect> {
+        let query = query.trim().to_owned();
+        let matches = search_transcript_matches(&self.transcript, &query);
+        self.panel = Some(PanelState::TranscriptSearch(TranscriptSearchState {
+            query,
+            selected: 0,
+            matches,
+        }));
+        self.set_notice("Search transcript (↑/↓ match · Enter jump · Esc close)");
+        Vec::new()
+    }
+
+    fn open_help_panel(&mut self) -> Vec<Effect> {
+        self.panel = Some(PanelState::Help);
+        self.set_notice("Keys and local commands (Esc closes)");
+        Vec::new()
+    }
+
+    fn open_session_list(&mut self, include_archived: bool) -> Vec<Effect> {
+        self.set_notice("Loading sessions…");
+        let (tag, params) = if include_archived {
+            (
+                RequestTag::ListSessionsIncludeArchived,
+                json!({ "limit": 200, "include_archived": true }),
+            )
+        } else {
+            (RequestTag::ListSessions, json!({ "limit": 200 }))
+        };
+        vec![Effect::Request {
+            tag,
+            method: "session.list".to_owned(),
+            params,
+        }]
     }
 
     pub fn session_title(&self) -> Option<&str> {
@@ -672,12 +888,14 @@ impl App {
         if !text.trim().is_empty() {
             self.transcript.push(TranscriptEntry::system(text));
             self.scroll_from_bottom = 0;
+            self.focused_entry = None;
         }
     }
 
     pub fn append_error(&mut self, text: impl Into<String>) {
         self.transcript.push(TranscriptEntry::error(text));
         self.scroll_from_bottom = 0;
+        self.focused_entry = None;
     }
 
     pub fn visible_prompt_index(&self) -> Option<usize> {
@@ -708,32 +926,19 @@ impl App {
         if prefix.is_empty() {
             return SLASH_COMMANDS.iter().collect();
         }
-        let mut ranked: Vec<(usize, usize, &'static SlashCommandDef)> = SLASH_COMMANDS
+        let mut ranked: Vec<(u8, usize, usize, &'static SlashCommandDef)> = SLASH_COMMANDS
             .iter()
             .enumerate()
             .filter_map(|(index, command)| {
-                let rank = if command.name.starts_with(&prefix) {
-                    Some(0)
-                } else if command
-                    .aliases
-                    .iter()
-                    .any(|alias| alias.starts_with(&prefix))
-                {
-                    Some(1)
-                } else if prefix.chars().count() >= 2 && command.name.contains(&prefix) {
-                    Some(2)
-                } else if prefix.chars().count() >= 3
-                    && command.description.to_ascii_lowercase().contains(&prefix)
-                {
-                    Some(3)
-                } else {
-                    None
-                };
-                rank.map(|rank| (rank, index, command))
+                let (rank, score) = slash_match_rank(command, &prefix)?;
+                Some((rank, score, index, command))
             })
             .collect();
-        ranked.sort_by_key(|(rank, index, _)| (*rank, *index));
-        ranked.into_iter().map(|(_, _, command)| command).collect()
+        ranked.sort_by_key(|(rank, score, index, _)| (*rank, *score, *index));
+        ranked
+            .into_iter()
+            .map(|(_, _, _, command)| command)
+            .collect()
     }
 
     pub fn palette_selected_command(&self) -> Option<&'static SlashCommandDef> {
@@ -929,6 +1134,7 @@ impl App {
                     self.streaming = Some(StreamingTurn::default());
                 }
                 self.scroll_from_bottom = 0;
+                self.focused_entry = None;
                 Vec::new()
             }
             GatewayEvent::MessageDelta { text, .. } => {
@@ -936,10 +1142,12 @@ impl App {
                 let streaming = self.streaming.get_or_insert_with(StreamingTurn::default);
                 streaming.text.push_str(&text);
                 self.scroll_from_bottom = 0;
+                self.focused_entry = None;
                 Vec::new()
             }
             GatewayEvent::ToolStart { tool_id, name, .. } => {
                 self.running = true;
+                self.focused_entry = None;
                 let streaming = self.streaming.get_or_insert_with(StreamingTurn::default);
                 if let Some(tool) = streaming
                     .tools
@@ -1082,6 +1290,7 @@ impl App {
             }
         }
         self.scroll_from_bottom = 0;
+        self.focused_entry = None;
         self.notice = None;
         let mut effects = Vec::new();
         if let Some(next) = self.queued.pop_front() {
@@ -1089,7 +1298,9 @@ impl App {
                 "Sending queued message ({} left)",
                 self.queued.len()
             ));
+            self.sync_queue_state();
             effects.extend(self.submit_prompt(next));
+            effects.extend(self.save_state_effects());
         }
         effects
     }
@@ -1170,14 +1381,131 @@ impl App {
                 }
             },
             RequestTag::ListSessions => match result {
+                Ok(value) => self.apply_session_list(&value, false, false),
+                Err(error) => {
+                    self.append_error(format!("failed to list sessions: {error}"));
+                    Vec::new()
+                }
+            },
+            RequestTag::ListSessionsIncludeArchived => match result {
+                Ok(value) => self.apply_session_list(&value, true, true),
+                Err(error) => {
+                    self.append_error(format!("failed to list sessions: {error}"));
+                    Vec::new()
+                }
+            },
+            RequestTag::RenameSession { session_id, title } => match result {
                 Ok(value) => {
-                    let rows = parse_session_list(&value);
-                    self.overlay = Some(SessionPickerState { rows, selected: 0 });
-                    self.set_notice("Pick a stored session (Enter resume · n new · Esc cancel)");
+                    let title = value
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .filter(|title| !title.trim().is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or(title);
+                    if let Some(picker) = self.overlay.as_mut() {
+                        if let Some(row) = picker.rows.iter_mut().find(|row| row.id == session_id) {
+                            row.title = title.clone();
+                        }
+                        picker.status = Some(format!("Renamed to {title}"));
+                    }
+                    if self.session_id.as_deref() == Some(session_id.as_str()) {
+                        self.session_info.title = title.clone();
+                    }
+                    self.set_notice(format!("Renamed session {}", short_id(&session_id)));
                     Vec::new()
                 }
                 Err(error) => {
-                    self.append_error(format!("failed to list sessions: {error}"));
+                    if let Some(picker) = self.overlay.as_mut() {
+                        picker.status = Some(format!("Rename failed: {error}"));
+                    }
+                    self.append_error(format!("session.title failed: {error}"));
+                    Vec::new()
+                }
+            },
+            RequestTag::ArchiveSession {
+                session_id,
+                archived,
+            } => match result {
+                Ok(value) => {
+                    let archived = value
+                        .get("archived")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(archived);
+                    if let Some(picker) = self.overlay.as_mut() {
+                        if let Some(row) = picker.rows.iter_mut().find(|row| row.id == session_id) {
+                            row.archived = archived;
+                        }
+                        let visible = picker.visible_indices().len();
+                        picker.selected = picker.selected.min(visible.saturating_sub(1));
+                        picker.status = Some(format!(
+                            "{} {}",
+                            if archived { "Archived" } else { "Unarchived" },
+                            short_id(&session_id)
+                        ));
+                    }
+                    self.set_notice(format!(
+                        "{} session {}",
+                        if archived { "Archived" } else { "Unarchived" },
+                        short_id(&session_id)
+                    ));
+                    Vec::new()
+                }
+                Err(error) => {
+                    if let Some(picker) = self.overlay.as_mut() {
+                        picker.status = Some(format!("Archive failed: {error}"));
+                    }
+                    self.append_error(format!("session.archive failed: {error}"));
+                    Vec::new()
+                }
+            },
+            RequestTag::DeleteSession { session_id } => match result {
+                Ok(_) => {
+                    if let Some(picker) = self.overlay.as_mut() {
+                        picker.rows.retain(|row| row.id != session_id);
+                        picker.marked.remove(&session_id);
+                        let visible = picker.visible_indices().len();
+                        picker.selected = picker.selected.min(visible.saturating_sub(1));
+                        picker.status = Some(format!("Deleted {}", short_id(&session_id)));
+                    }
+                    self.set_notice(format!("Deleted session {}", short_id(&session_id)));
+                    Vec::new()
+                }
+                Err(error) => {
+                    if let Some(picker) = self.overlay.as_mut() {
+                        picker.status = Some(format!("Delete failed: {error}"));
+                    }
+                    self.append_error(format!("session.delete failed: {error}"));
+                    Vec::new()
+                }
+            },
+            RequestTag::ExportSessionHistory { session_id, title } => match result {
+                Ok(value) => {
+                    let history = parse_session_history(&value);
+                    let entries = transcript_from_messages(&history.messages);
+                    let label = if title.trim().is_empty() {
+                        None
+                    } else {
+                        Some(title.as_str())
+                    };
+                    let content =
+                        markdown_transcript(label, Some(&session_id), None, &entries, None);
+                    let path = self.export_path_for(Some(&session_id));
+                    self.set_notice(format!(
+                        "Exported session {} to {path}",
+                        short_id(&session_id)
+                    ));
+                    self.append_system(format!(
+                        "Exported session {} ({} messages) to {path}.",
+                        short_id(&session_id),
+                        history.messages.len()
+                    ));
+                    vec![Effect::Local {
+                        action: LocalAction::WriteFile { path, content },
+                    }]
+                }
+                Err(error) => {
+                    self.append_error(format!("session.history export failed: {error}"));
+                    self.set_notice("Session export failed");
                     Vec::new()
                 }
             },
@@ -1264,6 +1592,7 @@ impl App {
                                 "Session busy; queued message ({} queued)",
                                 self.queued.len()
                             ));
+                            return self.queue_save_effects();
                         } else {
                             if self.input.is_empty() {
                                 self.set_input(text);
@@ -1464,6 +1793,7 @@ impl App {
                                 "Queued message ({} queued)",
                                 self.queued.len()
                             ));
+                            return self.queue_save_effects();
                         } else {
                             self.append_system("Steer rejected (no active turn).");
                             self.set_notice("Steer rejected");
@@ -1477,10 +1807,14 @@ impl App {
                                 "Steer failed; queued message ({} queued)",
                                 self.queued.len()
                             ));
+                            self.sync_queue_state();
                         } else {
                             self.set_notice("Steer failed");
                         }
                         self.append_error(format!("session.steer failed: {error}"));
+                        if requeue_on_reject {
+                            return self.save_state_effects();
+                        }
                         Vec::new()
                     }
                 }
@@ -1530,14 +1864,23 @@ impl App {
         self.last_seq = 0;
         self.usage = None;
         self.queued.clear();
+        self.focused_entry = None;
+        let restored = self.restore_queue_for(&created.session_id);
         self.overlay = None;
         self.panel = None;
         self.recovery_attempts.clear();
         if announce {
             self.append_system(format!("Started session {}", short_id(&created.session_id)));
         }
-        self.set_notice("Session ready");
-        Vec::new()
+        if restored > 0 {
+            self.set_notice(format!(
+                "Session ready · restored {restored} queued message{}",
+                if restored == 1 { "" } else { "s" }
+            ));
+        } else {
+            self.set_notice("Session ready");
+        }
+        self.save_state_effects()
     }
 
     fn apply_resume(&mut self, value: &Value, recover: bool, announce: bool) -> Vec<Effect> {
@@ -1589,6 +1932,8 @@ impl App {
         self.running = was_running;
         self.last_seq = 0;
         self.recovery_attempts.clear();
+        self.focused_entry = None;
+        let restored = self.restore_queue_for(&sid);
         if announce {
             let title = self
                 .session_title()
@@ -1596,7 +1941,14 @@ impl App {
                 .unwrap_or_default();
             self.append_system(format!("Resumed session {}{}", short_id(&sid), title));
         }
-        self.set_notice("Session resumed");
+        if restored > 0 {
+            self.set_notice(format!(
+                "Session resumed · restored {restored} queued message{}",
+                if restored == 1 { "" } else { "s" }
+            ));
+        } else {
+            self.set_notice("Session resumed");
+        }
         let mut effects = Vec::new();
         for request in open_requests {
             effects.extend(self.on_server_request(request.id, &request.method, &request.params));
@@ -1609,6 +1961,7 @@ impl App {
             method: "session.events.since".to_owned(),
             params: json!({ "session_id": sid, "last_seen": 0 }),
         });
+        effects.extend(self.save_state_effects());
         effects
     }
 
@@ -1697,10 +2050,11 @@ impl App {
                 "Session busy; queued message ({} queued)",
                 self.queued.len()
             ));
-            return Vec::new();
+            return self.queue_save_effects();
         }
         self.transcript.push(TranscriptEntry::user(text.clone()));
         self.scroll_from_bottom = 0;
+        self.focused_entry = None;
         self.set_notice("Sending prompt…");
         vec![Effect::Request {
             tag: RequestTag::Submit {
@@ -1774,68 +2128,452 @@ impl App {
         }
     }
 
+    fn apply_session_list(
+        &mut self,
+        value: &Value,
+        include_archived: bool,
+        preserve: bool,
+    ) -> Vec<Effect> {
+        let rows = parse_session_list(value);
+        if preserve {
+            if let Some(picker) = self.overlay.as_mut() {
+                let known: BTreeSet<String> = rows.iter().map(|row| row.id.clone()).collect();
+                picker.marked.retain(|id| known.contains(id));
+                picker.rows = rows;
+                picker.include_archived = include_archived;
+                let visible = picker.visible_indices().len();
+                picker.selected = picker.selected.min(visible.saturating_sub(1));
+                picker.status = None;
+            } else {
+                self.overlay = Some(SessionPickerState {
+                    rows,
+                    include_archived,
+                    ..Default::default()
+                });
+            }
+        } else {
+            self.overlay = Some(SessionPickerState {
+                rows,
+                include_archived,
+                ..Default::default()
+            });
+        }
+        self.set_notice(
+            "Pick a stored session (Enter resume · / search · r rename · a archive · d delete · e export · n new · Esc cancel)",
+        );
+        Vec::new()
+    }
+
     fn handle_picker_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if self.overlay.is_none() {
+            return Vec::new();
+        }
+        if let Some(picker) = self.overlay.as_mut()
+            && let PickerEditor::Rename { input } = &mut picker.editor
+        {
+            match key.code {
+                KeyCode::Esc => {
+                    picker.editor = PickerEditor::None;
+                    picker.status = None;
+                    return Vec::new();
+                }
+                KeyCode::Backspace => {
+                    input.pop();
+                    return Vec::new();
+                }
+                KeyCode::Char(ch) if !ctrl => {
+                    input.push(ch);
+                    return Vec::new();
+                }
+                KeyCode::Enter => {
+                    let title = input.trim().to_owned();
+                    if title.is_empty() {
+                        picker.status = Some("Title cannot be empty".to_owned());
+                        return Vec::new();
+                    }
+                    let target = picker.selected_row().map(|row| row.id.clone());
+                    picker.editor = PickerEditor::None;
+                    if let Some(session_id) = target {
+                        picker.status = Some(format!("Renaming {}…", short_id(&session_id)));
+                        return vec![Effect::Request {
+                            tag: RequestTag::RenameSession {
+                                session_id: session_id.clone(),
+                                title: title.clone(),
+                            },
+                            method: "session.title".to_owned(),
+                            params: json!({ "session_id": session_id, "title": title }),
+                        }];
+                    }
+                    return Vec::new();
+                }
+                _ => return Vec::new(),
+            }
+        }
+        if let Some(picker) = self.overlay.as_mut()
+            && picker.search_mode
+        {
+            match key.code {
+                KeyCode::Esc => {
+                    picker.search_mode = false;
+                    picker.query.clear();
+                    picker.selected = 0;
+                    picker.status = None;
+                    return Vec::new();
+                }
+                KeyCode::Enter => {
+                    picker.search_mode = false;
+                    picker.selected = 0;
+                    return Vec::new();
+                }
+                KeyCode::Up => {
+                    if picker.selected > 0 {
+                        picker.selected -= 1;
+                    }
+                    return Vec::new();
+                }
+                KeyCode::Down => {
+                    let len = picker.visible_indices().len();
+                    if picker.selected + 1 < len {
+                        picker.selected += 1;
+                    }
+                    return Vec::new();
+                }
+                KeyCode::Backspace => {
+                    picker.query.pop();
+                    picker.selected = 0;
+                    return Vec::new();
+                }
+                KeyCode::Char(ch) if !ctrl => {
+                    picker.query.push(ch);
+                    picker.selected = 0;
+                    return Vec::new();
+                }
+                _ => return Vec::new(),
+            }
+        }
+        if let Some(picker) = self.overlay.as_mut()
+            && picker.confirm_delete
+        {
+            picker.confirm_delete = false;
+            if matches!(key.code, KeyCode::Char('d' | 'D')) {
+                let targets = picker.marked_or_selected_rows();
+                if targets.is_empty() {
+                    picker.status = None;
+                    return Vec::new();
+                }
+                let mut effects = Vec::new();
+                for row in &targets {
+                    effects.push(Effect::Request {
+                        tag: RequestTag::DeleteSession {
+                            session_id: row.id.clone(),
+                        },
+                        method: "session.delete".to_owned(),
+                        params: json!({ "session_id": row.id }),
+                    });
+                }
+                picker.marked.clear();
+                picker.status = Some(format!(
+                    "Deleting {} session{}…",
+                    targets.len(),
+                    if targets.len() == 1 { "" } else { "s" }
+                ));
+                return effects;
+            }
+            return Vec::new();
+        }
         if key.code == KeyCode::Esc || (ctrl && matches!(key.code, KeyCode::Char('c' | 'C'))) {
             self.overlay = None;
             self.notice = None;
             return Vec::new();
         }
-        let Some(picker) = self.overlay.as_mut() else {
-            return Vec::new();
-        };
-        match key.code {
-            KeyCode::Up => {
-                if picker.selected > 0 {
-                    picker.selected -= 1;
+        let mut start_new = false;
+        let mut resume_target: Option<String> = None;
+        let mut rename_start = false;
+        let mut toggle_archived = false;
+        let mut effects: Vec<Effect> = Vec::new();
+        {
+            let Some(picker) = self.overlay.as_mut() else {
+                return Vec::new();
+            };
+            match key.code {
+                KeyCode::Up => {
+                    if picker.selected > 0 {
+                        picker.selected -= 1;
+                    }
                 }
-                Vec::new()
-            }
-            KeyCode::Down => {
-                if picker.selected + 1 < picker.rows.len() {
-                    picker.selected += 1;
+                KeyCode::Down => {
+                    let len = picker.visible_indices().len();
+                    if picker.selected + 1 < len {
+                        picker.selected += 1;
+                    }
                 }
-                Vec::new()
-            }
-            KeyCode::Home => {
-                picker.selected = 0;
-                Vec::new()
-            }
-            KeyCode::End => {
-                picker.selected = picker.rows.len().saturating_sub(1);
-                Vec::new()
-            }
-            KeyCode::Char('n' | 'N') => {
-                self.overlay = None;
-                self.notice = None;
-                self.start_new_session(None)
-            }
-            KeyCode::Char(digit @ '1'..='9') => {
-                let index = digit as usize - '1' as usize;
-                if index < picker.rows.len() {
-                    picker.selected = index;
-                    let target = picker.rows[index].id.clone();
-                    self.overlay = None;
-                    self.notice = Some(format!("Resuming {}…", short_id(&target)));
-                    return vec![self.resume_effect(target, false, true)];
+                KeyCode::Home => picker.selected = 0,
+                KeyCode::End => {
+                    let len = picker.visible_indices().len();
+                    picker.selected = len.saturating_sub(1);
                 }
-                Vec::new()
+                KeyCode::Char('n' | 'N') if !ctrl => start_new = true,
+                KeyCode::Char('/') => {
+                    picker.search_mode = true;
+                    picker.status = None;
+                }
+                KeyCode::Char(' ') => {
+                    if let Some(row) = picker.selected_row() {
+                        let id = row.id.clone();
+                        if !picker.marked.remove(&id) {
+                            picker.marked.insert(id);
+                        }
+                    }
+                }
+                KeyCode::Char('a') if ctrl => {
+                    let visible: Vec<String> = picker
+                        .visible_indices()
+                        .into_iter()
+                        .filter_map(|index| picker.rows.get(index))
+                        .map(|row| row.id.clone())
+                        .collect();
+                    let all_marked =
+                        !visible.is_empty() && visible.iter().all(|id| picker.marked.contains(id));
+                    if all_marked {
+                        picker.marked.clear();
+                        picker.status = Some("Cleared marks".to_owned());
+                    } else {
+                        picker.marked.extend(visible);
+                        picker.status = Some(format!("Marked {} session(s)", picker.marked.len()));
+                    }
+                }
+                KeyCode::Char('r' | 'R') if !ctrl => {
+                    rename_start = true;
+                }
+                KeyCode::Char('a' | 'A') if !ctrl => {
+                    let targets: Vec<SessionRow> = picker
+                        .marked_or_selected_rows()
+                        .into_iter()
+                        .filter(|row| !row.archived)
+                        .collect();
+                    if targets.is_empty() {
+                        picker.status = Some("No unarchived session selected".to_owned());
+                    } else {
+                        for row in &targets {
+                            effects.push(Effect::Request {
+                                tag: RequestTag::ArchiveSession {
+                                    session_id: row.id.clone(),
+                                    archived: true,
+                                },
+                                method: "session.archive".to_owned(),
+                                params: json!({ "session_id": row.id, "archived": true }),
+                            });
+                        }
+                        picker.marked.clear();
+                        picker.status = Some(format!(
+                            "Archiving {} session{}…",
+                            targets.len(),
+                            if targets.len() == 1 { "" } else { "s" }
+                        ));
+                    }
+                }
+                KeyCode::Char('u' | 'U') if !ctrl => {
+                    let targets: Vec<SessionRow> = picker
+                        .marked_or_selected_rows()
+                        .into_iter()
+                        .filter(|row| row.archived)
+                        .collect();
+                    if targets.is_empty() {
+                        picker.status = Some("No archived session selected".to_owned());
+                    } else {
+                        for row in &targets {
+                            effects.push(Effect::Request {
+                                tag: RequestTag::ArchiveSession {
+                                    session_id: row.id.clone(),
+                                    archived: false,
+                                },
+                                method: "session.archive".to_owned(),
+                                params: json!({ "session_id": row.id, "archived": false }),
+                            });
+                        }
+                        picker.marked.clear();
+                        picker.status = Some(format!(
+                            "Unarchiving {} session{}…",
+                            targets.len(),
+                            if targets.len() == 1 { "" } else { "s" }
+                        ));
+                    }
+                }
+                KeyCode::Char('o' | 'O') if !ctrl => {
+                    picker.include_archived = !picker.include_archived;
+                    picker.selected = 0;
+                    picker.status = Some(if picker.include_archived {
+                        "Loading archived sessions…".to_owned()
+                    } else {
+                        "Showing active sessions".to_owned()
+                    });
+                    toggle_archived = picker.include_archived;
+                }
+                KeyCode::Char('d' | 'D') if !ctrl => {
+                    let targets = picker.marked_or_selected_rows();
+                    if targets.is_empty() {
+                        picker.status = Some("No session selected".to_owned());
+                    } else {
+                        picker.confirm_delete = true;
+                        picker.status = Some(format!(
+                            "Press d again to delete {} session{}",
+                            targets.len(),
+                            if targets.len() == 1 { "" } else { "s" }
+                        ));
+                    }
+                }
+                KeyCode::Char('e' | 'E') if !ctrl => {
+                    let targets = picker.marked_or_selected_rows();
+                    if targets.is_empty() {
+                        picker.status = Some("No session selected".to_owned());
+                    } else {
+                        for row in &targets {
+                            effects.push(Effect::Request {
+                                tag: RequestTag::ExportSessionHistory {
+                                    session_id: row.id.clone(),
+                                    title: row.title.clone(),
+                                },
+                                method: "session.history".to_owned(),
+                                params: json!({ "session_id": row.id }),
+                            });
+                        }
+                        picker.status = Some(format!(
+                            "Exporting {} session{}…",
+                            targets.len(),
+                            if targets.len() == 1 { "" } else { "s" }
+                        ));
+                    }
+                }
+                KeyCode::Char(digit @ '1'..='9') => {
+                    let index = digit as usize - '1' as usize;
+                    let visible = picker.visible_indices();
+                    if let Some(row_index) = visible.get(index)
+                        && let Some(row) = picker.rows.get(*row_index)
+                    {
+                        picker.selected = index;
+                        resume_target = Some(row.id.clone());
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(row) = picker.selected_row() {
+                        resume_target = Some(row.id.clone());
+                    }
+                }
+                _ => {}
             }
-            KeyCode::Enter => {
-                let Some(row) = picker.rows.get(picker.selected) else {
-                    return Vec::new();
-                };
-                let target = row.id.clone();
-                self.overlay = None;
-                self.notice = Some(format!("Resuming {}…", short_id(&target)));
-                vec![self.resume_effect(target, false, true)]
-            }
-            _ => Vec::new(),
         }
+        if start_new {
+            self.overlay = None;
+            self.notice = None;
+            return self.start_new_session(None);
+        }
+        if rename_start {
+            if let Some(picker) = self.overlay.as_mut() {
+                let title = picker.selected_row().map(|row| row.title.clone());
+                if let Some(title) = title {
+                    picker.editor = PickerEditor::Rename { input: title };
+                    picker.status = Some("Edit title (Enter save · Esc cancel)".to_owned());
+                }
+            }
+            return Vec::new();
+        }
+        if let Some(target) = resume_target {
+            self.overlay = None;
+            self.notice = Some(format!("Resuming {}…", short_id(&target)));
+            return vec![self.resume_effect(target, false, true)];
+        }
+        if toggle_archived {
+            effects.extend(self.open_session_list(true));
+            return effects;
+        }
+        if !effects.is_empty() {
+            return effects;
+        }
+        Vec::new()
     }
 
     fn handle_panel_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if matches!(self.panel, Some(PanelState::Help)) {
+            if key.code == KeyCode::Esc
+                || (ctrl && matches!(key.code, KeyCode::Char('c' | 'C')))
+                || key.code == KeyCode::Enter
+            {
+                self.panel = None;
+                self.notice = None;
+            }
+            return Vec::new();
+        }
+        if matches!(self.panel, Some(PanelState::TranscriptSearch(_))) {
+            if key.code == KeyCode::Esc || (ctrl && matches!(key.code, KeyCode::Char('c' | 'C'))) {
+                self.panel = None;
+                self.notice = None;
+                return Vec::new();
+            }
+            let mut query_changed = false;
+            let mut jump: Option<usize> = None;
+            if let Some(PanelState::TranscriptSearch(search)) = self.panel.as_mut() {
+                match key.code {
+                    KeyCode::Up => {
+                        if search.selected > 0 {
+                            search.selected -= 1;
+                        }
+                    }
+                    KeyCode::Down => {
+                        if search.selected + 1 < search.matches.len() {
+                            search.selected += 1;
+                        }
+                    }
+                    KeyCode::Home => search.selected = 0,
+                    KeyCode::End => {
+                        search.selected = search.matches.len().saturating_sub(1);
+                    }
+                    KeyCode::Backspace => {
+                        search.query.pop();
+                        search.selected = 0;
+                        query_changed = true;
+                    }
+                    KeyCode::Char(ch) if !ctrl => {
+                        search.query.push(ch);
+                        search.selected = 0;
+                        query_changed = true;
+                    }
+                    KeyCode::Enter => {
+                        jump = search
+                            .matches
+                            .get(search.selected.min(search.matches.len().saturating_sub(1)))
+                            .copied();
+                    }
+                    _ => {}
+                }
+            }
+            if query_changed {
+                let query = match self.panel.as_ref() {
+                    Some(PanelState::TranscriptSearch(search)) => search.query.clone(),
+                    _ => String::new(),
+                };
+                let matches = search_transcript_matches(&self.transcript, &query);
+                if let Some(PanelState::TranscriptSearch(search)) = self.panel.as_mut() {
+                    search.matches = matches;
+                }
+            }
+            if let Some(entry_index) = jump {
+                self.panel = None;
+                if entry_index < self.transcript.len() {
+                    self.focused_entry = Some(entry_index);
+                    self.scroll_from_bottom = 0;
+                    self.set_notice(format!(
+                        "Jumped to entry {}/{}",
+                        entry_index + 1,
+                        self.transcript.len()
+                    ));
+                } else {
+                    self.notice = None;
+                }
+            }
+            return Vec::new();
+        }
         if key.code == KeyCode::Esc || (ctrl && matches!(key.code, KeyCode::Char('c' | 'C'))) {
             self.panel = None;
             self.notice = None;
@@ -1936,9 +2674,10 @@ impl App {
             .map(|index| index - 1)
     }
 
-    fn enqueue_local(&mut self, text: String) {
+    fn enqueue_local(&mut self, text: String) -> Vec<Effect> {
         self.queued.push_back(text);
         self.set_notice(format!("Queued message ({} queued)", self.queued.len()));
+        self.queue_save_effects()
     }
 
     fn handle_queue_slash(&mut self, args: &str) -> Vec<Effect> {
@@ -1955,23 +2694,24 @@ impl App {
             "list" | "ls" | "show" | "status" => {
                 if rest.is_empty() {
                     self.print_queue();
+                    Vec::new()
                 } else {
-                    self.enqueue_local(trimmed.to_owned());
+                    self.enqueue_local(trimmed.to_owned())
                 }
-                Vec::new()
             }
             "add" => {
                 if rest.is_empty() {
                     self.append_system("Usage: /queue add <text>");
+                    Vec::new()
                 } else {
-                    self.enqueue_local(rest.to_owned());
+                    let effects = self.enqueue_local(rest.to_owned());
                     self.append_system(format!(
                         "Queued message {}: {}",
                         self.queued.len(),
                         truncate_chars(rest, 80)
                     ));
+                    effects
                 }
-                Vec::new()
             }
             "edit" | "set" => {
                 let (token, text) = match rest.split_once(char::is_whitespace) {
@@ -1998,7 +2738,7 @@ impl App {
                     index + 1,
                     truncate_chars(text, 80)
                 ));
-                Vec::new()
+                self.queue_save_effects()
             }
             "remove" | "rm" | "delete" | "del" | "pop" => {
                 let len = self.queued.len();
@@ -2016,7 +2756,7 @@ impl App {
                         truncate_chars(&removed, 80)
                     ));
                 }
-                Vec::new()
+                self.queue_save_effects()
             }
             "move" => {
                 let mut bits = rest.split_whitespace();
@@ -2036,7 +2776,7 @@ impl App {
                 }
                 self.set_notice(format!("Moved queued message {} → {}", from + 1, to + 1));
                 self.append_system(format!("Moved queued message {} to {}", from + 1, to + 1));
-                Vec::new()
+                self.queue_save_effects()
             }
             "clear" => {
                 let count = self.queued.len();
@@ -2047,7 +2787,7 @@ impl App {
                 } else {
                     format!("Cleared {count} queued messages.")
                 });
-                Vec::new()
+                self.queue_save_effects()
             }
             "steer" => {
                 let len = self.queued.len();
@@ -2067,7 +2807,8 @@ impl App {
                     return Vec::new();
                 };
                 self.set_notice("Sending steer…");
-                vec![Effect::Request {
+                let mut effects = self.queue_save_effects();
+                effects.push(Effect::Request {
                     tag: RequestTag::Steer {
                         session_id: session_id.clone(),
                         text: text.clone(),
@@ -2075,95 +2816,53 @@ impl App {
                     },
                     method: "session.steer".to_owned(),
                     params: json!({ "session_id": session_id, "text": text }),
-                }]
+                });
+                effects
             }
-            _ => {
-                self.enqueue_local(trimmed.to_owned());
-                Vec::new()
-            }
+            _ => self.enqueue_local(trimmed.to_owned()),
+        }
+    }
+
+    fn export_path_for(&self, session_id: Option<&str>) -> String {
+        let filename = match session_id {
+            Some(id) => format!("hermes-session-{}.md", short_id(id)),
+            None => "hermes-transcript.md".to_owned(),
+        };
+        let cwd = if !self.session_info.cwd.trim().is_empty() {
+            self.session_info.cwd.trim()
+        } else {
+            self.initial_cwd.as_deref().unwrap_or("")
+        };
+        if cwd.is_empty() {
+            filename
+        } else {
+            std::path::Path::new(cwd)
+                .join(filename)
+                .to_string_lossy()
+                .into_owned()
         }
     }
 
     pub fn export_markdown(&self) -> String {
-        let mut out = String::new();
-        let title = self
-            .session_title()
-            .unwrap_or("Hermes transcript")
-            .to_owned();
-        out.push_str("# ");
-        out.push_str(&title);
-        out.push_str("\n\n");
-        if let Some(session_id) = self.session_id.as_deref() {
-            out.push_str(&format!("- Session: `{session_id}`\n"));
-        }
-        if !self.session_info.model.is_empty() {
-            let model = if self.session_info.provider.is_empty() {
-                self.session_info.model.clone()
-            } else {
-                format!(
-                    "{} ({})",
-                    self.session_info.model, self.session_info.provider
-                )
-            };
-            out.push_str(&format!("- Model: {model}\n"));
-        }
-        out.push_str("\n---\n\n");
-        for entry in &self.transcript {
-            match entry.role {
-                Role::User => {
-                    out.push_str("## User\n\n");
-                    out.push_str(entry.text.trim_end());
-                    out.push_str("\n\n");
-                }
-                Role::Assistant => {
-                    out.push_str("## Hermes\n\n");
-                    if !entry.tools.is_empty() {
-                        for tool in &entry.tools {
-                            let status = match tool.status {
-                                ToolStatus::Running => "running",
-                                ToolStatus::Complete => "complete",
-                                ToolStatus::Blocked => "blocked",
-                            };
-                            out.push_str(&format!("- `{}` ({status})", tool.name));
-                            if let Some(detail) = tool
-                                .detail
-                                .as_deref()
-                                .filter(|detail| !detail.trim().is_empty())
-                            {
-                                out.push_str(&format!(": {}", truncate_chars(detail.trim(), 120)));
-                            }
-                            out.push('\n');
-                        }
-                        out.push('\n');
-                    }
-                    out.push_str(entry.text.trim_end());
-                    out.push_str("\n\n");
-                }
-                Role::System => {
-                    out.push_str("> ");
-                    out.push_str(&entry.text.replace('\n', "\n> "));
-                    out.push_str("\n\n");
-                }
-                Role::Tool => {
-                    out.push_str("- **Tool:** ");
-                    out.push_str(entry.text.trim());
-                    out.push('\n');
-                }
-                Role::Error => {
-                    out.push_str("**Error:** ");
-                    out.push_str(&entry.text.replace('\n', " "));
-                    out.push_str("\n\n");
-                }
-            }
-        }
-        if let Some(streaming) = &self.streaming
-            && !streaming.text.trim().is_empty()
-        {
-            out.push_str("## Hermes (partial)\n\n");
-            out.push_str(streaming.text.trim_end());
-            out.push_str("\n\n");
-        }
-        out
+        let model = if self.session_info.model.is_empty() {
+            None
+        } else if self.session_info.provider.is_empty() {
+            Some(self.session_info.model.clone())
+        } else {
+            Some(format!(
+                "{} ({})",
+                self.session_info.model, self.session_info.provider
+            ))
+        };
+        markdown_transcript(
+            self.session_title(),
+            self.session_id.as_deref(),
+            model.as_deref(),
+            &self.transcript,
+            self.streaming
+                .as_ref()
+                .map(|streaming| streaming.text.as_str()),
+        )
     }
 
     fn handle_chat_key(&mut self, key: KeyEvent) -> Vec<Effect> {
@@ -2178,6 +2877,29 @@ impl App {
         }
         if ctrl && matches!(key.code, KeyCode::Char('l' | 'L')) {
             return self.start_new_session(None);
+        }
+        if ctrl && matches!(key.code, KeyCode::Char('f' | 'F')) {
+            return self.search_panel_effect(String::new());
+        }
+        if ctrl && matches!(key.code, KeyCode::Char('o' | 'O')) {
+            return self.open_model_picker();
+        }
+        if ctrl && matches!(key.code, KeyCode::Char('x' | 'X')) {
+            return self.open_session_list(false);
+        }
+        if ctrl && matches!(key.code, KeyCode::Char('p' | 'P')) {
+            self.set_input("/");
+            return Vec::new();
+        }
+        if ctrl && key.code == KeyCode::Home {
+            self.focused_entry = None;
+            self.scroll_from_bottom = usize::MAX / 2;
+            return Vec::new();
+        }
+        if ctrl && key.code == KeyCode::End {
+            self.focused_entry = None;
+            self.scroll_from_bottom = 0;
+            return Vec::new();
         }
         if ctrl && matches!(key.code, KeyCode::Char('j' | 'J')) {
             self.insert_newline();
@@ -2270,10 +2992,12 @@ impl App {
                 }
             }
             KeyCode::PageUp => {
+                self.focused_entry = None;
                 self.scroll_from_bottom = self.scroll_from_bottom.saturating_add(10);
                 Vec::new()
             }
             KeyCode::PageDown => {
+                self.focused_entry = None;
                 self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(10);
                 Vec::new()
             }
@@ -2413,15 +3137,13 @@ impl App {
                 self.append_system(help_text());
                 Vec::new()
             }
+            "keys" | "hotkeys" => self.open_help_panel(),
+            "search" | "find" => self.search_panel_effect(args),
             "quit" | "exit" => vec![Effect::Quit],
             "new" | "clear" | "reset" => self.start_new_session((!args.is_empty()).then_some(args)),
             "resume" | "sessions" => {
                 if args.is_empty() {
-                    vec![Effect::Request {
-                        tag: RequestTag::ListSessions,
-                        method: "session.list".to_owned(),
-                        params: json!({}),
-                    }]
+                    self.open_session_list(false)
                 } else {
                     self.notice = Some(format!("Resuming {}…", short_id(&args)));
                     vec![self.resume_effect(args, false, true)]
@@ -2469,9 +3191,9 @@ impl App {
                     return Vec::new();
                 };
                 if !self.running {
-                    self.enqueue_local(payload.to_owned());
+                    let effects = self.enqueue_local(payload.to_owned());
                     self.append_system("No active turn; queued message for the next turn.");
-                    return Vec::new();
+                    return effects;
                 }
                 self.set_notice("Sending steer…");
                 vec![Effect::Request {
@@ -2485,7 +3207,7 @@ impl App {
                 }]
             }
             "models" => self.open_model_picker(),
-            "theme" => {
+            "theme" | "colors" => {
                 let value = args.trim();
                 if value.is_empty() {
                     self.append_system(format!(
@@ -2498,14 +3220,18 @@ impl App {
                 match ThemeName::parse(value) {
                     Some(name) => {
                         self.theme = Theme::from_name(name);
+                        self.persisted_state.set_theme(name);
                         let label = self.theme.name.label();
                         let resolved = self.theme.resolved.label();
                         self.set_notice(format!("Theme: {label}"));
                         self.append_system(format!("Theme set to {label} ({resolved})."));
+                        self.save_state_effects()
                     }
-                    None => self.append_system("Usage: /theme [dark|light|auto]"),
+                    None => {
+                        self.append_system("Usage: /theme [dark|light|auto]");
+                        Vec::new()
+                    }
                 }
-                Vec::new()
             }
             "copy" => {
                 let arg = args.trim();
@@ -2554,20 +3280,10 @@ impl App {
             "export" | "save" => {
                 let content = self.export_markdown();
                 let path = if args.trim().is_empty() {
-                    let filename = match self.session_id.as_deref() {
-                        Some(id) => format!("hermes-session-{}.md", short_id(id)),
-                        None => "hermes-transcript.md".to_owned(),
-                    };
-                    if self.session_info.cwd.trim().is_empty() {
-                        filename
-                    } else {
-                        std::path::Path::new(&self.session_info.cwd)
-                            .join(filename)
-                            .to_string_lossy()
-                            .into_owned()
-                    }
+                    self.export_path_for(self.session_id.as_deref())
                 } else {
-                    args.trim().trim_matches(['"', '\'']).to_owned()
+                    let raw = args.trim().trim_matches(['"', '\'']);
+                    state::expand_path(raw).to_string_lossy().into_owned()
                 };
                 if path.is_empty() {
                     self.append_system("Usage: /export [path]");
@@ -3048,7 +3764,168 @@ fn transcript_from_messages(
     out
 }
 
-fn help_text() -> String {
+fn markdown_transcript(
+    title: Option<&str>,
+    session_id: Option<&str>,
+    model: Option<&str>,
+    transcript: &[TranscriptEntry],
+    streaming: Option<&str>,
+) -> String {
+    let mut out = String::new();
+    let title = title
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or("Hermes transcript");
+    out.push_str("# ");
+    out.push_str(title);
+    out.push_str("\n\n");
+    if let Some(session_id) = session_id {
+        out.push_str(&format!("- Session: `{session_id}`\n"));
+    }
+    if let Some(model) = model.filter(|model| !model.is_empty()) {
+        out.push_str(&format!("- Model: {model}\n"));
+    }
+    out.push_str("\n---\n\n");
+    for entry in transcript {
+        match entry.role {
+            Role::User => {
+                out.push_str("## User\n\n");
+                out.push_str(entry.text.trim_end());
+                out.push_str("\n\n");
+            }
+            Role::Assistant => {
+                out.push_str("## Hermes\n\n");
+                if !entry.tools.is_empty() {
+                    for tool in &entry.tools {
+                        let status = match tool.status {
+                            ToolStatus::Running => "running",
+                            ToolStatus::Complete => "complete",
+                            ToolStatus::Blocked => "blocked",
+                        };
+                        out.push_str(&format!("- `{}` ({status})", tool.name));
+                        if let Some(detail) = tool
+                            .detail
+                            .as_deref()
+                            .filter(|detail| !detail.trim().is_empty())
+                        {
+                            out.push_str(&format!(": {}", truncate_chars(detail.trim(), 120)));
+                        }
+                        out.push('\n');
+                    }
+                    out.push('\n');
+                }
+                out.push_str(entry.text.trim_end());
+                out.push_str("\n\n");
+            }
+            Role::System => {
+                out.push_str("> ");
+                out.push_str(&entry.text.replace('\n', "\n> "));
+                out.push_str("\n\n");
+            }
+            Role::Tool => {
+                out.push_str("- **Tool:** ");
+                out.push_str(entry.text.trim());
+                out.push('\n');
+            }
+            Role::Error => {
+                out.push_str("**Error:** ");
+                out.push_str(&entry.text.replace('\n', " "));
+                out.push_str("\n\n");
+            }
+        }
+    }
+    if let Some(streaming) = streaming
+        && !streaming.trim().is_empty()
+    {
+        out.push_str("## Hermes (partial)\n\n");
+        out.push_str(streaming.trim_end());
+        out.push_str("\n\n");
+    }
+    out
+}
+
+fn slash_match_rank(command: &SlashCommandDef, prefix: &str) -> Option<(u8, usize)> {
+    if command.name == prefix {
+        return Some((0, 0));
+    }
+    if command.aliases.iter().any(|alias| *alias == prefix) {
+        return Some((1, 0));
+    }
+    if command.name.starts_with(prefix) {
+        return Some((2, 0));
+    }
+    if let Some(alias) = command
+        .aliases
+        .iter()
+        .find(|alias| alias.starts_with(prefix))
+    {
+        return Some((3, alias.len().saturating_sub(prefix.len())));
+    }
+    if let Some(position) = command.name.find(prefix) {
+        return Some((4, position));
+    }
+    if let Some((position, _)) = command
+        .aliases
+        .iter()
+        .find_map(|alias| alias.find(prefix).map(|position| (position, *alias)))
+    {
+        return Some((5, position));
+    }
+    let description = command.description.to_ascii_lowercase();
+    if let Some(position) = description.find(prefix) {
+        return Some((6, position));
+    }
+    if let Some(score) = subsequence_score(command.name, prefix) {
+        return Some((7, score));
+    }
+    command
+        .aliases
+        .iter()
+        .find_map(|alias| subsequence_score(alias, prefix).map(|score| (7, score + 100)))
+        .map(|(rank, score)| (rank, score))
+}
+
+fn subsequence_score(haystack: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let mut haystack_chars = haystack.chars().enumerate();
+    let mut score = 0usize;
+    let mut last_index = 0usize;
+    for wanted in needle.chars() {
+        let mut found = None;
+        for (index, ch) in haystack_chars.by_ref() {
+            if ch == wanted {
+                found = Some(index);
+                break;
+            }
+        }
+        let index = found?;
+        if index != last_index {
+            score += index - last_index;
+        }
+        last_index = index + 1;
+    }
+    Some(score)
+}
+
+fn search_transcript_matches(transcript: &[TranscriptEntry], query: &str) -> Vec<usize> {
+    let needle = query.trim().to_ascii_lowercase();
+    let mut matches = Vec::new();
+    for (index, entry) in transcript.iter().enumerate() {
+        if entry.text.trim().is_empty() {
+            continue;
+        }
+        if needle.is_empty() || entry.text.to_ascii_lowercase().contains(&needle) {
+            matches.push(index);
+            if matches.len() >= 200 {
+                break;
+            }
+        }
+    }
+    matches
+}
+
+pub fn help_text() -> String {
     let mut lines = vec!["Local commands:".to_owned()];
     for command in SLASH_COMMANDS {
         let args = if command.args_hint.is_empty() {
@@ -3075,7 +3952,7 @@ fn help_text() -> String {
         ));
     }
     lines.push(
-        "Keys: Enter send · Shift+Enter/Alt+Enter/Ctrl+J newline · \\+Enter continue line · Tab complete · Up/Down palette or history · PgUp/PgDn scroll · Ctrl+C interrupt/clear/exit · Ctrl+D exit · Ctrl+L new session".to_owned(),
+        "Keys: Enter send · Shift+Enter/Alt+Enter/Ctrl+J newline · \\+Enter continue line · Tab complete · Up/Down palette or history · PgUp/PgDn scroll · Ctrl+Home/End top/bottom · Ctrl+F search · Ctrl+O models · Ctrl+X sessions · Ctrl+P palette · /keys panel · Ctrl+C interrupt/clear/exit · Ctrl+D exit · Ctrl+L new session".to_owned(),
     );
     lines.push(
         "Backend slash commands fall through to slash.exec; use /help there for the server catalog. `!cmd` uses shell.exec, which is not ported by hermes-rpc.".to_owned(),
