@@ -297,17 +297,10 @@ fn write_skin(root: &Path, path: &Path, data: &Value) -> Result<()> {
     let mut temporary = tempfile::NamedTempFile::new_in(target_dir)?;
     std::io::Write::write_all(&mut temporary, format!("{text}\n").as_bytes())?;
     temporary.as_file().sync_all().context("sync skin file")?;
+    #[cfg(unix)]
     let existing_mode = fs::metadata(&target_path).ok().map(|metadata| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            metadata.permissions().mode() & 0o777
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = metadata;
-            0
-        }
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o777
     });
     #[cfg(unix)]
     if let Some(mode) = existing_mode {
