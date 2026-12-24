@@ -438,6 +438,22 @@ mod tests {
         );
     }
 
+    struct SshBinariesProbe;
+
+    impl requirements::RequirementProbe for SshBinariesProbe {
+        fn env(&self, _name: &str) -> Option<String> {
+            None
+        }
+
+        fn find_binary(&self, name: &str) -> Option<PathBuf> {
+            matches!(name, "ssh" | "scp").then(|| PathBuf::from(name))
+        }
+
+        fn probe_binary(&self, _binary: &Path, _arg: &str) -> bool {
+            false
+        }
+    }
+
     #[test]
     fn requirement_errors_are_actionable() {
         let error = check_requirements("ssh").unwrap_err();
@@ -451,7 +467,7 @@ mod tests {
             ssh_user: "dev".into(),
             ..TerminalConfig::default()
         };
-        let probe = requirements::HostProbe;
+        let probe = SshBinariesProbe;
         assert_eq!(check_requirements_with("ssh", &config, &probe), Ok(()));
     }
 }
