@@ -29,6 +29,18 @@ pub fn path(arguments: &Value) -> io::Result<PathBuf> {
 }
 
 pub async fn invoke(workspace: Arc<Workspace>, arguments: &Value) -> Result<String, AdapterError> {
+    invoke_with_mode(workspace, arguments, false).await
+}
+
+/// `programmatic` is set for `execute_code` cell tool calls: content
+/// searches always include ready-to-use match dicts (even empty), files
+/// searches always include `files`, and loop guards/completeness notes are
+/// model-facing only.
+pub async fn invoke_with_mode(
+    workspace: Arc<Workspace>,
+    arguments: &Value,
+    programmatic: bool,
+) -> Result<String, AdapterError> {
     let order = arguments
         .get("order")
         .and_then(Value::as_str)
@@ -82,7 +94,11 @@ pub async fn invoke(workspace: Arc<Workspace>, arguments: &Value) -> Result<Stri
         .unwrap_or("");
     let key =
         format!("search|{pattern}|{target_raw}|{raw_path}|{file_glob}|{limit}|{offset}|{order}");
-    let count = workspace.bump_action(&key);
+    let count = if programmatic {
+        1
+    } else {
+        workspace.bump_action(&key)
+    };
     if count >= 4 {
         return Ok(json!({
             "error": format!(
@@ -114,9 +130,17 @@ pub async fn invoke(workspace: Arc<Workspace>, arguments: &Value) -> Result<Stri
                 limit,
                 order == "modified",
                 &cancellation,
+                programmatic,
             ),
             Query::Content(query) => {
-                match query.search(&workspace, &root, offset, limit, &cancellation) {
+                match query.search(
+                    &workspace,
+                    &root,
+                    offset,
+                    limit,
+                    &cancellation,
+                    programmatic,
+                ) {
                     Ok(value) => Ok(value),
                     Err(error) => path_error_or_error(&workspace, &root, &raw_path, error),
                 }
@@ -192,6 +216,7 @@ fn search(
     limit: u64,
     modified: bool,
     cancel: &CancellationToken,
+    programmatic: bool,
 ) -> io::Result<Value> {
     if !modified {
         let last = offset + limit;
@@ -213,7 +238,7 @@ fn search(
             return path_error_or_error(workspace, root, raw_path, error);
         }
         let mut result = result_page(count, count > last, last);
-        if !files.is_empty() {
+        if !files.is_empty() || programmatic {
             result["files"] = json!(files);
         }
         return Ok(result);
@@ -237,7 +262,7 @@ fn search(
         .collect();
     let truncated = total > offset + limit;
     let mut result = result_page(total, truncated, offset + limit);
-    if !files.is_empty() {
+    if !files.is_empty() || programmatic {
         result["files"] = json!(files);
     }
     Ok(result)
@@ -432,6 +457,7 @@ mod tests {
             1,
             false,
             &cancel,
+            false,
         )
         .unwrap();
         let second = search(
@@ -443,6 +469,7 @@ mod tests {
             1,
             false,
             &cancel,
+            false,
         )
         .unwrap();
         assert_eq!(first["truncated"], true);
@@ -469,7 +496,8 @@ mod tests {
                 0,
                 1,
                 false,
-                &cancel
+                &cancel,
+                false
             )
             .unwrap_err()
             .kind(),

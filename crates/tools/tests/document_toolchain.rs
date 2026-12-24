@@ -180,8 +180,10 @@ async fn reads_notebooks_docx_xlsx_and_sqlite_documents() {
 
 #[test]
 fn extract_document_bytes_refuses_unsupported_types_and_bad_sqlite() {
-    let error = extract_document_bytes(b"data", "file.pdf").unwrap_err();
+    let error = extract_document_bytes(b"data", "file.xyz").unwrap_err();
     assert!(error.to_string().contains("Unsupported document type"));
+    let error = extract_document_bytes(b"data", "file.pdf").unwrap_err();
+    assert!(error.to_string().contains("Not a valid PDF"));
     let error = extract_document_bytes(b"not sqlite", "state.db").unwrap_err();
     assert!(error.to_string().contains("magic bytes"));
 }

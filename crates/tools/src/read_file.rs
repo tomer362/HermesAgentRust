@@ -36,6 +36,8 @@ struct Page {
     #[serde(skip)]
     redacted: bool,
     content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
     total_lines: usize,
     file_size: usize,
     truncated: bool,
@@ -110,13 +112,31 @@ fn integer_argument(arguments: &Value, name: &str, default: i64) -> i64 {
 }
 
 pub async fn invoke(workspace: Arc<Workspace>, arguments: &Value) -> Result<String, AdapterError> {
+    invoke_with_mode(workspace, arguments, false).await
+}
+
+/// `programmatic` is set for `execute_code` cell tool calls: results carry the
+/// gutter-free `text` field, skip the model-facing character budget, and do
+/// not consume/trigger model read-dedup state.
+pub async fn invoke_with_mode(
+    workspace: Arc<Workspace>,
+    arguments: &Value,
+    programmatic: bool,
+) -> Result<String, AdapterError> {
     let path = path(arguments)?;
     let raw_path = arguments["path"].as_str().unwrap_or_default().to_owned();
     let raw_offset = integer_argument(arguments, "offset", 1);
     let limit =
         integer_argument(arguments, "limit", MAX_LINES as i64).clamp(1, MAX_LINES as i64) as usize;
     Ok(tokio::task::spawn_blocking(move || {
-        read_sync(&workspace, &path, &raw_path, raw_offset, limit)
+        read_sync(
+            &workspace,
+            &path,
+            &raw_path,
+            raw_offset,
+            limit,
+            programmatic,
+        )
     })
     .await??)
 }
@@ -127,6 +147,7 @@ fn read_sync(
     raw_path: &str,
     raw_offset: i64,
     limit: usize,
+    programmatic: bool,
 ) -> std::io::Result<String> {
     if let Some(cached) = workspace.cached_not_found("read", path) {
         return Ok(cached);
@@ -142,11 +163,11 @@ fn read_sync(
     }
     let secret = is_secret_file_path(raw_path)
         || is_secret_file_path(&workspace.resolved_path(path).to_string_lossy());
-    if documents::is_extractable_document(raw_path) {
+    if documents::is_convertible_document(raw_path) {
         match workspace.read(path, MAX_DOCUMENT_BYTES as u64) {
             Ok(WorkspaceRead::File(snapshot)) => {
                 let display_path = workspace.resolved_path(path).display().to_string();
-                match documents::extract_document_bytes(&snapshot.bytes, &display_path) {
+                match documents::extract_document(&snapshot.bytes, &display_path, None) {
                     Ok(extracted) => {
                         return render_extracted(
                             workspace,
@@ -158,14 +179,24 @@ fn read_sync(
                             raw_offset,
                             limit,
                             secret,
+                            None,
+                            programmatic,
                         );
                     }
-                    Err(error) if documents::is_binary_document_path(raw_path) => {
+                    Err(error)
+                        if documents::is_binary_document_path(raw_path)
+                            || documents::is_converter_only_document(raw_path) =>
+                    {
                         let ext = extension(raw_path);
                         return Ok(json!({
                             "error": format!(
                                 "Cannot read '{raw_path}' ({ext}): document extraction failed — {error}. Use terminal utilities to inspect or convert the file."
-                            )
+                            ),
+                            "conversion": {
+                                "format": ext.trim_start_matches('.'),
+                                "converter": "unavailable",
+                                "offline": true,
+                            }
                         })
                         .to_string());
                     }
@@ -179,7 +210,9 @@ fn read_sync(
                 // Fall through to the shared not-found / suggestion path.
             }
             Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
-                if documents::is_binary_document_path(raw_path) {
+                if documents::is_binary_document_path(raw_path)
+                    || documents::is_converter_only_document(raw_path)
+                {
                     let ext = extension(raw_path);
                     return Ok(json!({
                         "error": format!(
@@ -204,17 +237,46 @@ fn read_sync(
     }
     match workspace.read(path, MAX_FILE_BYTES) {
         Ok(WorkspaceRead::File(snapshot)) => read_file_snapshot(
-            workspace, path, raw_path, snapshot, raw_offset, limit, secret, None,
+            workspace,
+            path,
+            raw_path,
+            snapshot,
+            raw_offset,
+            limit,
+            secret,
+            None,
+            programmatic,
         ),
         Ok(WorkspaceRead::Directory { path: dir, handle }) => {
-            match directory::list(&dir, &handle, MAX_OUTPUT_CHARS) {
+            match directory::list(
+                &dir,
+                &handle,
+                (!programmatic).then_some(MAX_OUTPUT_CHARS),
+                programmatic,
+            ) {
                 Ok(listing) => Ok(serde_json::to_string(&listing)?),
-                Err(error) => {
-                    missing_or_error(workspace, path, raw_path, error, raw_offset, limit, secret)
-                }
+                Err(error) => missing_or_error(
+                    workspace,
+                    path,
+                    raw_path,
+                    error,
+                    raw_offset,
+                    limit,
+                    secret,
+                    programmatic,
+                ),
             }
         }
-        Err(error) => missing_or_error(workspace, path, raw_path, error, raw_offset, limit, secret),
+        Err(error) => missing_or_error(
+            workspace,
+            path,
+            raw_path,
+            error,
+            raw_offset,
+            limit,
+            secret,
+            programmatic,
+        ),
     }
 }
 
@@ -228,16 +290,24 @@ fn read_file_snapshot(
     limit: usize,
     secret: bool,
     note: Option<String>,
+    programmatic: bool,
 ) -> std::io::Result<String> {
     let version = snapshot.version();
-    let mut page = render_with(&snapshot.bytes, raw_offset, limit, secret);
+    let mut page = render_with_budget(
+        &snapshot.bytes,
+        raw_offset,
+        limit,
+        secret,
+        (!programmatic).then_some(MAX_OUTPUT_CHARS),
+    );
     if let Some(note) = note {
         page.hint = Some(match page.hint.take() {
             Some(hint) => format!("{note} {hint}"),
             None => note,
         });
     }
-    if let Some(version) = &version
+    if !programmatic
+        && let Some(version) = &version
         && page.error.is_none()
         && !page.is_binary
         && let Some(hits) =
@@ -267,44 +337,52 @@ fn read_file_snapshot(
         && page.error.is_none()
         && !page.is_binary
     {
-        let key = format!(
-            "read|{}|{}|{}",
-            path.display(),
-            page.effective_offset,
-            page.effective_limit
-        );
-        let count = workspace.bump_action(&key);
-        if count >= 4 {
-            return Ok(json!({
-                "error": format!(
-                    "BLOCKED: You have read this exact file region {count} times in a row. The content has NOT changed. You already have this information. STOP re-reading and proceed with your task."
-                ),
-                "path": raw_path,
-                "already_read": count,
-                "guardrail_refusal": true,
-            })
-            .to_string());
-        }
-        if count >= 3 {
-            page.warning = Some(format!(
-                "You have read this exact file region {count} times consecutively. The content has not changed since your last read. Use the information you already have. If you are stuck in a loop, stop reading and proceed with writing or responding."
-            ));
+        if !programmatic {
+            let key = format!(
+                "read|{}|{}|{}",
+                path.display(),
+                page.effective_offset,
+                page.effective_limit
+            );
+            let count = workspace.bump_action(&key);
+            if count >= 4 {
+                return Ok(json!({
+                    "error": format!(
+                        "BLOCKED: You have read this exact file region {count} times in a row. The content has NOT changed. You already have this information. STOP re-reading and proceed with your task."
+                    ),
+                    "path": raw_path,
+                    "already_read": count,
+                    "guardrail_refusal": true,
+                })
+                .to_string());
+            }
+            if count >= 3 {
+                page.warning = Some(format!(
+                    "You have read this exact file region {count} times consecutively. The content has not changed since your last read. Use the information you already have. If you are stuck in a loop, stop reading and proceed with writing or responding."
+                ));
+            }
         }
         if let Some(coverage) = page.coverage.clone() {
             workspace.record_read(path, version.clone(), coverage, page.total_lines);
         } else {
             workspace.record_partial_read(path, version);
         }
-        workspace.remember_read(
-            path,
-            page.effective_offset,
-            page.effective_limit,
-            version.clone(),
-        );
+        if !programmatic {
+            workspace.remember_read(
+                path,
+                page.effective_offset,
+                page.effective_limit,
+                version.clone(),
+            );
+        }
+    }
+    if programmatic {
+        page.text = Some(strip_read_gutter(&page.content));
     }
     Ok(serde_json::to_string(&page)?)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn missing_or_error(
     workspace: &Workspace,
     path: &std::path::Path,
@@ -313,17 +391,55 @@ fn missing_or_error(
     raw_offset: i64,
     limit: usize,
     secret: bool,
+    programmatic: bool,
 ) -> std::io::Result<String> {
     let not_found = error.kind() == std::io::ErrorKind::NotFound;
     if not_found && let Ok(Some(variant)) = workspace.unicode_variant(path) {
         let variant_raw = variant.to_string_lossy().into_owned();
-        if let Ok(WorkspaceRead::File(snapshot)) = workspace.read(&variant, MAX_FILE_BYTES) {
+        let document = documents::is_convertible_document(&variant_raw);
+        let max_bytes = if document {
+            MAX_DOCUMENT_BYTES as u64
+        } else {
+            MAX_FILE_BYTES
+        };
+        if let Ok(WorkspaceRead::File(snapshot)) = workspace.read(&variant, max_bytes) {
             let secret = secret
                 || is_secret_file_path(raw_path)
                 || is_secret_file_path(&workspace.resolved_path(&variant).to_string_lossy());
             let note = format!(
                 "Note: '{raw_path}' not found byte-for-byte; resolved to the unicode-equivalent file '{variant_raw}' (invisible encoding difference: NFC/NFD or special space/quote characters)."
             );
+            if document {
+                let display_path = workspace.resolved_path(&variant).display().to_string();
+                match documents::extract_document(&snapshot.bytes, &display_path, None) {
+                    Ok(extracted) => {
+                        return render_extracted(
+                            workspace,
+                            &variant,
+                            &variant_raw,
+                            &extracted,
+                            snapshot.bytes.len(),
+                            &snapshot,
+                            raw_offset,
+                            limit,
+                            secret,
+                            Some(note),
+                            programmatic,
+                        );
+                    }
+                    Err(extraction) if documents::is_binary_document_path(&variant_raw) => {
+                        let ext = extension(&variant_raw);
+                        return Ok(json!({
+                            "error": format!(
+                                "Cannot read '{variant_raw}' ({ext}): document extraction failed — {extraction}. Use terminal utilities to inspect or convert the file."
+                            ),
+                            "hint": note,
+                        })
+                        .to_string());
+                    }
+                    Err(_) => {}
+                }
+            }
             return read_file_snapshot(
                 workspace,
                 &variant,
@@ -333,6 +449,7 @@ fn missing_or_error(
                 limit,
                 secret,
                 Some(note),
+                programmatic,
             );
         }
     }
@@ -366,16 +483,30 @@ fn render_extracted(
     workspace: &Workspace,
     path: &std::path::Path,
     _raw_path: &str,
-    extracted: &str,
+    extracted: &documents::ExtractedDocument,
     file_size: usize,
     snapshot: &crate::workspace::FileSnapshot,
     raw_offset: i64,
     limit: usize,
     secret: bool,
+    note: Option<String>,
+    programmatic: bool,
 ) -> std::io::Result<String> {
     let version = snapshot.version();
-    let mut page = render_text(extracted, raw_offset, limit, secret);
+    let mut page = render_text(
+        &extracted.text,
+        raw_offset,
+        limit,
+        secret,
+        (!programmatic).then_some(MAX_OUTPUT_CHARS),
+    );
     page.file_size = file_size;
+    if let Some(note) = note {
+        page.hint = Some(match page.hint.take() {
+            Some(hint) => format!("{note} {hint}"),
+            None => note,
+        });
+    }
     let complete =
         raw_offset == 1 && !page.truncated && !page.redacted && page.truncated_lines != Some(true);
     let mut result = json!({
@@ -384,7 +515,11 @@ fn render_extracted(
         "file_size": file_size,
         "truncated": page.truncated,
         "extracted_document": true,
+        "conversion": extracted.metadata,
     });
+    if programmatic {
+        result["text"] = json!(strip_read_gutter(&page.content));
+    }
     if page.truncated_lines == Some(true) {
         result["truncated_lines"] = json!(true);
     }
@@ -404,12 +539,42 @@ fn render_extracted(
     Ok(result.to_string())
 }
 
+fn strip_read_gutter(content: &str) -> String {
+    content
+        .split('\n')
+        .map(|line| {
+            let bytes = line.as_bytes();
+            let mut index = 0usize;
+            while index < bytes.len() && bytes[index].is_ascii_digit() {
+                index += 1;
+            }
+            if index > 0 && bytes.get(index) == Some(&b'|') {
+                &line[index + 1..]
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 fn render(bytes: &[u8], offset: i64, limit: usize) -> Page {
     render_with(bytes, offset, limit, false)
 }
 
+#[cfg(test)]
 fn render_with(bytes: &[u8], offset: i64, limit: usize, secret_file: bool) -> Page {
+    render_with_budget(bytes, offset, limit, secret_file, Some(MAX_OUTPUT_CHARS))
+}
+
+fn render_with_budget(
+    bytes: &[u8],
+    offset: i64,
+    limit: usize,
+    secret_file: bool,
+    budget: Option<usize>,
+) -> Page {
     if bytes.is_empty() {
         let mut page = Page {
             file_size: 0,
@@ -422,7 +587,7 @@ fn render_with(bytes: &[u8], offset: i64, limit: usize, secret_file: bool) -> Pa
         return page;
     }
     if let Some((text, encoding)) = decode_utf16(bytes) {
-        let mut page = render_text(&text, offset, limit, secret_file);
+        let mut page = render_text(&text, offset, limit, secret_file, budget);
         page.file_size = bytes.len();
         let note = format!(
             "Transcoded from {encoding} to UTF-8 for display. Text edits via patch/write_file would re-encode as UTF-8."
@@ -443,7 +608,7 @@ fn render_with(bytes: &[u8], offset: i64, limit: usize, secret_file: bool) -> Pa
         );
     }
     let text = std::str::from_utf8(bytes).unwrap_or_default();
-    render_text(text, offset, limit, secret_file)
+    render_text(text, offset, limit, secret_file, budget)
 }
 
 fn decode_utf16(bytes: &[u8]) -> Option<(String, &'static str)> {
@@ -492,7 +657,13 @@ fn decode_utf16(bytes: &[u8]) -> Option<(String, &'static str)> {
     Some((text, encoding))
 }
 
-fn render_text(text: &str, offset: i64, limit: usize, secret_file: bool) -> Page {
+fn render_text(
+    text: &str,
+    offset: i64,
+    limit: usize,
+    secret_file: bool,
+    budget: Option<usize>,
+) -> Page {
     let mut page = Page {
         file_size: text.len(),
         ..Page::default()
@@ -557,12 +728,15 @@ fn render_text(text: &str, offset: i64, limit: usize, secret_file: bool) -> Page
         };
         let separator = usize::from(!page.content.is_empty());
         chars += gutter.len() + text.chars().count() + suffix.len() + separator;
-        if chars > MAX_OUTPUT_CHARS {
+        if let Some(max_chars) = budget
+            && chars > max_chars
+        {
             page.truncated = true;
             page.truncated_by = Some("bytes");
             page.next_offset = Some(index + 1);
             page.hint = Some(format!(
-                "Output truncated at the 100,000-char read budget after {} line(s) (showing lines {}-{index} of {}). Use offset={} to continue.",
+                "Output truncated at the {}-char read budget after {} line(s) (showing lines {}-{index} of {}). Use offset={} to continue.",
+                crate::documents::comma_number(max_chars),
                 index - start,
                 start + 1,
                 page.total_lines,
@@ -657,11 +831,11 @@ fn binary(mut page: Page, bytes: &[u8]) -> Page {
 pub fn definition() -> serde_json::Value {
     serde_json::json!({
         "name": "read_file",
-        "description": "Read a UTF-8 text file inside the workspace with line numbers and pagination, or list a directory. File output format: 'LINE_NUM|CONTENT'.",
+        "description": "Read a text file with line numbers and pagination, or list a directory. Use this instead of cat/head/tail/ls in terminal. Output format: 'LINE_NUM|CONTENT'. Reads exceeding ~100K characters are truncated on a line boundary and return a next_offset; continue with offset to read the rest. Documents auto-extract offline to readable text: .ipynb, Office (.docx/.docm/.xlsx/.xlsm/.pptx/.pptm/.ppsx/.ppsm and legacy .doc/.xls/.ppt/.pps/.pot), PDF (text layer), OpenDocument (.odt/.ods/.odp), RTF, EPUB, SQLite (.db/.sqlite/.sqlite3: schema, row counts, first rows). Cannot read images/binary — use vision_analyze for images.",
         "parameters": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "File or directory path relative to the workspace"},
+                "path": {"type": "string", "description": "File to read, or a directory to list with each entry's type and size"},
                 "offset": {"type": "integer", "description": "Line to start at (1-indexed); negative reads from the last N lines", "default": 1},
                 "limit": {"type": "integer", "description": "Maximum number of lines to read", "default": 2000, "maximum": 2000}
             },
