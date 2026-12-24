@@ -996,6 +996,99 @@ impl Repl {
         }
     }
 
+    /// Drain process completion/watch/heartbeat notices for the model's next turn.
+    fn take_process_turn_notice(&self) -> Option<String> {
+        let notices = self.tools.inner.drain_process_notifications(None, true);
+        if notices.is_empty() {
+            None
+        } else {
+            Some(
+                notices
+                    .into_iter()
+                    .map(|(_, text)| text)
+                    .collect::<Vec<_>>()
+                    .join("\n\n"),
+            )
+        }
+    }
+
+    /// Run one model turn for `text` and apply post-turn state (cache clock, review, title).
+    async fn execute_turn(&mut self, text: &str) -> Result<()> {
+        if let Err(error) = self.refresh_prompt_if_requested().await {
+            eprintln!("Error: {error:#}");
+        }
+        self.model.set_api_note(self.pending_note.take());
+        self.agent_started = true;
+        self.upgrade_cache_tier_if_paused();
+        let display = self.reasoning_display_config();
+        let result = {
+            let mut tracked =
+                hermes_providers::prompt_cache_lifecycle::PromptCacheTrackingSession::new(
+                    &mut self.session,
+                    self.prompt_cache.as_ref(),
+                );
+            crate::run_one_turn(
+                &self.root,
+                &mut tracked,
+                &mut self.model,
+                &self.tools,
+                hermes_runtime::TurnInput::New(text.to_owned()),
+                self.max_model_calls,
+                TURN_TIMEOUT,
+                self.compaction.clone(),
+                self.json,
+                display.show_for_platform(Some("cli")),
+            )
+            .await
+        };
+        if let Some(host) = &self.prompt_cache
+            && let Some(event) = host.clock_event()
+        {
+            let raw = hermes_providers::prompt_cache_lifecycle::clock::event_to_json(&event);
+            let _ = self.session.set_prompt_cache_clock(Some(&raw)).await;
+        }
+        if result.is_ok() {
+            self.last_reply_at = Some(std::time::SystemTime::now());
+        }
+        if let Err(error) = result {
+            eprintln!("Error: {error:#}");
+        } else if let Some(reviewer) = self.reviewer.as_mut()
+            && let Ok(messages) = self.session.load().await
+        {
+            reviewer.after_turn(
+                &messages,
+                self.model.system_prompt().map(str::to_owned),
+                self.session.id(),
+            );
+        }
+        self.model.set_api_note(None);
+        self.restore_once();
+        if let Some(title) = self.pending_title.clone()
+            && self
+                .session
+                .has_messages()
+                .await
+                .map_err(anyhow::Error::from_boxed)?
+        {
+            match self.session.set_title(title.clone()).await {
+                Ok(None) => {
+                    self.pending_title = None;
+                    say(self.json, &format!("  Session title applied: {title}"));
+                }
+                Ok(Some(existing_id)) => {
+                    say(
+                        self.json,
+                        &format!("  Title '{title}' is already in use by session {existing_id}"),
+                    );
+                    self.pending_title = None;
+                }
+                Err(error) => eprintln!("Could not apply queued session title: {error}"),
+            }
+        }
+        self.drain_subagent_notices();
+        Ok(())
+    }
+
     /// `/agents [list|tail <id>|steer <id> <text>|stop <id>|continue <id> <text>]`.
     fn agents_command(&self, args: &str) {
         let Some(registry) = &self.subagents else {
@@ -4845,6 +4938,7 @@ pub async fn run(setup: Setup) -> Result<()> {
     let session_yolo = Arc::new(AtomicBool::new(false));
     tools.use_session_yolo(Arc::clone(&session_yolo));
     tools.scope_process_registry(session.id());
+    tools.enable_process_notifications();
     let tools = InteractiveTools {
         inner: tools,
         session_yolo,
@@ -4889,14 +4983,47 @@ pub async fn run(setup: Setup) -> Result<()> {
     };
     let tty = io::stdin().is_terminal();
     let mut delete = false;
+    enum NextInput {
+        Line(String),
+        Notice(String),
+        Eof,
+    }
     loop {
         repl.drain_subagent_notices();
+        repl.tools.inner.tick_process_background();
+        if let Some(notice) = repl.take_process_turn_notice() {
+            if let Err(error) = repl.execute_turn(&notice).await {
+                eprintln!("Error: {error:#}");
+            }
+            continue;
+        }
         if tty {
             eprint!("> ");
             let _ = io::stderr().flush();
         }
-        let Some(line) = lines.lock().await.recv().await else {
-            break;
+        let next = loop {
+            if let Some(notice) = repl.take_process_turn_notice() {
+                break NextInput::Notice(notice);
+            }
+            tokio::select! {
+                line = async { lines.lock().await.recv().await } => match line {
+                    Some(line) => break NextInput::Line(line),
+                    None => break NextInput::Eof,
+                },
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                    repl.tools.inner.tick_process_background();
+                }
+            }
+        };
+        let line = match next {
+            NextInput::Eof => break,
+            NextInput::Notice(notice) => {
+                if let Err(error) = repl.execute_turn(&notice).await {
+                    eprintln!("Error: {error:#}");
+                }
+                continue;
+            }
+            NextInput::Line(line) => line,
         };
         let text = line.trim();
         if text.is_empty() {
@@ -4983,79 +5110,10 @@ pub async fn run(setup: Setup) -> Result<()> {
                 continue;
             }
         }
-        let text = resend.as_deref().unwrap_or(text);
-        if let Err(error) = repl.refresh_prompt_if_requested().await {
+        let text = resend.as_deref().unwrap_or(text).to_owned();
+        if let Err(error) = repl.execute_turn(&text).await {
             eprintln!("Error: {error:#}");
         }
-        repl.model.set_api_note(repl.pending_note.take());
-        repl.agent_started = true;
-        repl.upgrade_cache_tier_if_paused();
-        let display = repl.reasoning_display_config();
-        let result = {
-            let mut tracked =
-                hermes_providers::prompt_cache_lifecycle::PromptCacheTrackingSession::new(
-                    &mut repl.session,
-                    repl.prompt_cache.as_ref(),
-                );
-            crate::run_one_turn(
-                &repl.root,
-                &mut tracked,
-                &mut repl.model,
-                &repl.tools,
-                hermes_runtime::TurnInput::New(text.to_owned()),
-                repl.max_model_calls,
-                TURN_TIMEOUT,
-                repl.compaction.clone(),
-                repl.json,
-                display.show_for_platform(Some("cli")),
-            )
-            .await
-        };
-        if let Some(host) = &repl.prompt_cache
-            && let Some(event) = host.clock_event()
-        {
-            let raw = hermes_providers::prompt_cache_lifecycle::clock::event_to_json(&event);
-            let _ = repl.session.set_prompt_cache_clock(Some(&raw)).await;
-        }
-        if result.is_ok() {
-            repl.last_reply_at = Some(std::time::SystemTime::now());
-        }
-        if let Err(error) = result {
-            eprintln!("Error: {error:#}");
-        } else if let Some(reviewer) = repl.reviewer.as_mut()
-            && let Ok(messages) = repl.session.load().await
-        {
-            reviewer.after_turn(
-                &messages,
-                repl.model.system_prompt().map(str::to_owned),
-                repl.session.id(),
-            );
-        }
-        repl.model.set_api_note(None);
-        repl.restore_once();
-        if let Some(title) = repl.pending_title.clone()
-            && repl
-                .session
-                .has_messages()
-                .await
-                .map_err(anyhow::Error::from_boxed)?
-        {
-            match repl.session.set_title(title.clone()).await {
-                Ok(None) => {
-                    repl.pending_title = None;
-                    say(repl.json, &format!("  Session title applied: {title}"));
-                }
-                Ok(Some(existing_id)) => {
-                    say(
-                        repl.json,
-                        &format!("  Title '{title}' is already in use by session {existing_id}"),
-                    );
-                    repl.pending_title = None;
-                }
-                Err(error) => eprintln!("Could not apply queued session title: {error}"),
-            }
-        }
-        repl.drain_subagent_notices();
     }
     if let Some(reviewer) = repl.reviewer.as_mut() {
         reviewer.finish().await;

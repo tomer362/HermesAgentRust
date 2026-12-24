@@ -910,6 +910,7 @@ async fn run_prepared(
     content: String,
 ) -> (Result<CommittedTurn, TurnError>, TokenUsage, Vec<Message>) {
     let (sender, mut receiver) = mpsc::channel(16);
+    let content = prepared.input_text(&content);
     let turn = run_turn(
         &mut prepared.session,
         &mut prepared.model,
@@ -1426,6 +1427,7 @@ fn stream_responses(
     let content = context.user_message.clone();
     let task = tokio::spawn(async move {
         let _slot = slot;
+        let content = prepared.input_text(&content);
         let committed = run_turn(
             &mut prepared.session,
             &mut prepared.model,

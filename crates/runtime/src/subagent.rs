@@ -151,6 +151,14 @@ pub trait SubagentHost: Send + Sync {
         None
     }
     fn set_parent_session_id(&self, _session_id: &str) {}
+    /// Update the parent owner/session key used for background-process handoff targets.
+    fn set_process_parent(&self, _parent_owner: &str, _parent_session_key: &str) {}
+    /// Background-process accounting attached to a finished child result before teardown.
+    fn child_process_report(&self, _subagent_id: &str) -> Value {
+        Value::Object(Default::default())
+    }
+    /// Kill processes the child still owns after its result was recorded.
+    fn release_child_processes(&self, _subagent_id: &str) {}
     fn spill_summary(&self, _task_index: usize, _summary: &str) -> Option<String> {
         None
     }
@@ -525,7 +533,17 @@ async fn run_one_task(
         host.as_ref(),
         limits.max_summary_chars,
     );
+    // Name handed-off, leftover and unread background processes on the result before teardown:
+    // handed-off processes now belong to the parent; anything else still running is killed.
+    if let Some(report) = host.child_process_report(&subagent_id).as_object()
+        && let Some(map) = entry.as_object_mut()
+    {
+        for (key, value) in report {
+            map.insert(key.clone(), value.clone());
+        }
+    }
     drop(agent);
+    host.release_child_processes(&subagent_id);
     entry
 }
 

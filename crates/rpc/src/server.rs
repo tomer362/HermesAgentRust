@@ -5202,6 +5202,12 @@ impl RpcServer {
             .filter(|text| !text.trim().is_empty())
             .ok_or_else(|| RpcError::new(TEXT_REQUIRED, "text is required"))?;
         let session = self.resolve_live(params)?;
+        let notices = self.drain_turn_notifications(&session.id);
+        let text = if notices.is_empty() {
+            text
+        } else {
+            format!("{}\n\n{text}", notices.join("\n\n"))
+        };
         let busy_mode = self.busy_input_mode().await;
         let cancel = CancellationToken::new();
         let (cwd, source, title, model, provider, reasoning_effort, steer) = {
@@ -5269,6 +5275,26 @@ impl RpcServer {
         Ok((json!({ "status": "streaming" }), Some(action)))
     }
 
+    /// Drain process and background-subagent completion notices routed to `session_id`.
+    fn drain_turn_notifications(&self, session_id: &str) -> Vec<String> {
+        let mut texts: Vec<String> = self
+            .inner
+            .runner
+            .drain_turn_notifications(session_id)
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect();
+        if let Some(registry) = self.subagent_registry() {
+            texts.extend(
+                registry
+                    .drain_session_notices(session_id)
+                    .into_iter()
+                    .map(|(_, text)| text),
+            );
+        }
+        texts
+    }
+
     fn emit(&self, session_id: &str, event: &str, payload: Option<Value>) {
         let mut frame = event_frame(event, Some(session_id), payload);
         self.inner.replay.stamp_event(&mut frame);
@@ -5333,8 +5359,51 @@ impl RpcServer {
             if self.live_session(&session.id).is_none() {
                 break;
             }
-            next = self.next_queued_turn(&session);
+            next = self
+                .next_queued_turn(&session)
+                .or_else(|| self.next_notification_turn(&session));
         }
+    }
+
+    /// After a turn (and any queued prompts), drain pending completion notices into a follow-up
+    /// agent turn when the session is idle (upstream CLI/TUI drain loop).
+    fn next_notification_turn(
+        &self,
+        session: &Arc<LiveSession>,
+    ) -> Option<(TurnRunRequest, CancellationToken)> {
+        let mut state = lock(&session.state);
+        if state.running || state.cancel.is_some() {
+            return None;
+        }
+        let notices = self.drain_turn_notifications(&session.id);
+        if notices.is_empty() {
+            return None;
+        }
+        let cancel = CancellationToken::new();
+        let steer = SteerQueue::default();
+        state.running = true;
+        state.turn_started_at = Some(now_secs());
+        state.last_active = now_secs();
+        state.cancel = Some(cancel.clone());
+        state.steer = Some(steer.clone());
+        let session_id = session.id.parse::<SessionId>().ok()?;
+        let prompts = self.prompt_client_for(&session.id, None);
+        Some((
+            TurnRunRequest {
+                session_id,
+                cwd: state.cwd.clone(),
+                source: state.source.clone(),
+                title: state.title.clone(),
+                text: notices.join("\n\n"),
+                model: state.model.clone(),
+                provider: state.provider.clone(),
+                reasoning_effort: (!state.reasoning_effort.is_empty())
+                    .then_some(state.reasoning_effort.clone()),
+                steer,
+                prompts,
+            },
+            cancel,
+        ))
     }
 
     async fn run_one_streaming_turn(

@@ -1695,6 +1695,7 @@ async fn execute(
     let content = turn.user_message;
     let steer = runs.steer_queue(&run_id).unwrap_or_default();
     let task = tokio::spawn(async move {
+        let content = prepared.input_text(&content);
         let result = run_turn_steered(
             &mut prepared.session,
             &mut prepared.model,

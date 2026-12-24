@@ -80,6 +80,8 @@ pub struct TurnRequest {
     pub clarify: Option<Arc<dyn hermes_tools::clarify::ClarifyPrompt>>,
     /// Messaging approval prompt surface for this turn (cards/buttons or typed `/approve`).
     pub approval: Option<Arc<dyn hermes_runtime::approval::ApprovalPrompt>>,
+    /// Gateway conversation routing key (session-key route) for background process routing.
+    pub session_key: Option<String>,
 }
 
 /// Runs agent turns; the production runner is [`crate::api_server::AgentTurnRunner`].
@@ -97,6 +99,14 @@ pub trait TurnRunner: Send + Sync {
     ) -> Result<String> {
         self.run(request).await
     }
+
+    /// Drain completion notices routed to `session_key` at turn admission/drain boundaries.
+    fn drain_turn_notifications(&self, _session_key: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Advance background process heartbeats/detached liveness for this host.
+    fn tick_background(&self) {}
 }
 
 pub type SharedEnv = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -366,12 +376,18 @@ impl GatewayRouter {
                 }
             })
         };
+        let mut notification_ticker = tokio::time::interval(Duration::from_secs(2));
+        notification_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => break,
                 event = receiver.recv() => match event {
                     Some(event) => self.handle(event).await,
                     None => break,
+                },
+                _ = notification_ticker.tick() => {
+                    self.runner.tick_background();
+                    self.poll_notifications().await;
                 },
             }
         }
@@ -413,6 +429,54 @@ impl GatewayRouter {
         }
         self.lifecycle.mark_stopped();
         Ok(())
+    }
+
+    /// Drain process/subagent completion notices for idle routed sessions and admit each as a
+    /// notification turn (upstream gateway process-watcher / watch-event injection). Busy
+    /// sessions keep their notices queued until the next idle poll or post-turn drain.
+    pub async fn poll_notifications(self: &Arc<Self>) -> usize {
+        if self.shutdown.is_cancelled() || drain_requested(&self.profile_root) {
+            return 0;
+        }
+        let mut delivered = 0;
+        for key in self.routes.keys() {
+            if self.shutdown.is_cancelled() || self.is_busy(&key) {
+                continue;
+            }
+            let Some(entry) = self.routes.entry(&key) else {
+                continue;
+            };
+            let Some(platform_name) = entry.platform.clone() else {
+                continue;
+            };
+            let platform_id = PlatformId::new(&platform_name);
+            if !self.platforms.contains_key(&platform_id) {
+                continue;
+            }
+            let Some(chat_id) = entry.chat_id.clone().filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            let texts = self.runner.drain_turn_notifications(&key);
+            if texts.is_empty() {
+                continue;
+            }
+            let mut source = SessionSource::new(platform_id, chat_id);
+            source.chat_type = match entry.chat_type.as_deref() {
+                Some("group") => ChatType::Group,
+                Some("forum") => ChatType::Forum,
+                Some("channel") => ChatType::Channel,
+                Some("thread") => ChatType::Thread,
+                _ => ChatType::Dm,
+            };
+            source.thread_id = entry.thread_id.clone();
+            source.user_id = entry.user_id.clone();
+            source.profile = self.profile.clone();
+            let mut event = MessageEvent::text(source, texts.join("\n\n"));
+            event.message_type = MessageType::Text;
+            self.handle(event).await;
+            delivered += 1;
+        }
+        delivered
     }
 
     /// Admit one inbound message. Turns run on spawned tasks; this returns once the message
@@ -1023,6 +1087,7 @@ impl GatewayRouter {
             steer,
             clarify,
             approval,
+            session_key: Some(key.to_owned()),
         };
         platform.on_processing_start(event).await;
         let typing_metadata = thread.map(|thread| json!({"thread_id": thread}));

@@ -101,7 +101,8 @@ pub async fn invoke(registry: &Registry, arguments: &Value) -> String {
         if session_id.is_empty() {
             return tool_error("session_id is required for handoff");
         }
-        return json!({"error": "handoff is only available to a running subagent with a live parent; you are not one."}).to_string();
+        let note = args.get("data").map(text).unwrap_or_default();
+        return registry.handoff(&session_id, &note).to_string();
     }
     let known = [
         "poll", "log", "wait", "kill", "write", "submit", "close", "resize",
@@ -152,6 +153,13 @@ pub async fn invoke(registry: &Registry, arguments: &Value) -> String {
             },
             _ => registry.write_stdin(&session_id, ""),
         };
+        if action == "wait" || action == "poll" {
+            let policy = registry.wait_policy();
+            let result = registry
+                .apply_wait_poll_policy(&action, &session_id, result, &policy)
+                .await;
+            return result.to_string();
+        }
         return result.to_string();
     }
     tool_error(&format!(
@@ -163,7 +171,7 @@ pub async fn invoke(registry: &Registry, arguments: &Value) -> String {
 mod tests {
     use std::sync::Arc;
 
-    use hermes_exec::{ExecBackend, LocalBackend};
+    use hermes_exec::{ExecBackend, LocalBackend, SpawnOptions};
     use serde_json::json;
 
     use super::*;
@@ -234,5 +242,135 @@ mod tests {
         }
         assert_eq!(registry.poll(id)["status"], "exited");
         assert_eq!(registry.kill(id).await["status"], "already_exited");
+    }
+    #[tokio::test]
+    async fn wait_poll_promotes_silent_process_and_handoff_moves_child_ownership() {
+        let registry = Registry::default();
+        registry.set_async_notifications(true);
+        let backend: Arc<dyn ExecBackend> = Arc::new(LocalBackend);
+        let process = registry
+            .spawn_with_options(
+                &backend,
+                "sleep 30",
+                &std::env::temp_dir(),
+                false,
+                SpawnOptions::default(),
+            )
+            .unwrap();
+        let id = process.id().to_owned();
+        let first = call(&registry, json!({"action": "poll", "session_id": id})).await;
+        assert_eq!(first["status"], "running", "{first}");
+        assert!(first.get("notify_on_complete").is_none());
+        let second = call(&registry, json!({"action": "poll", "session_id": id})).await;
+        assert_eq!(second["status"], "running", "{second}");
+        assert_eq!(second["notify_on_complete"], true, "{second}");
+        assert!(
+            second["note"]
+                .as_str()
+                .unwrap()
+                .contains("Do NOT call process_manage wait or poll"),
+            "{second}"
+        );
+        let killed = call(&registry, json!({"action": "kill", "session_id": id})).await;
+        assert_eq!(killed["status"], "killed", "{killed}");
+
+        let root = Registry::default();
+        let parent = root.scoped_with_session("parent-1", "chat-1");
+        let child = root.child_view_for("sa-child-1", "parent-1", "chat-1");
+        let child_process = child
+            .spawn_with_options(
+                &backend,
+                "sleep 30",
+                &std::env::temp_dir(),
+                false,
+                SpawnOptions {
+                    notify_on_complete: true,
+                    session_key: "chat-1".to_owned(),
+                    ..SpawnOptions::default()
+                },
+            )
+            .unwrap();
+        let child_id = child_process.id().to_owned();
+        let not_child = call(
+            &parent,
+            json!({"action": "handoff", "session_id": child_id, "data": "why"}),
+        )
+        .await;
+        assert!(
+            not_child["error"]
+                .as_str()
+                .unwrap()
+                .contains("handoff is only available to a running subagent"),
+            "{not_child}"
+        );
+        let missing_note = call(
+            &child,
+            json!({"action": "handoff", "session_id": child_id, "data": "  "}),
+        )
+        .await;
+        assert!(
+            missing_note["error"]
+                .as_str()
+                .unwrap()
+                .contains("handoff requires `data`"),
+            "{missing_note}"
+        );
+        let handed = call(
+            &child,
+            json!({"action": "handoff", "session_id": child_id, "data": "CI watcher for PR 1"}),
+        )
+        .await;
+        assert_eq!(handed["status"], "handed_off", "{handed}");
+        assert_eq!(handed["session_id"], child_id);
+        assert_eq!(handed["command"], "sleep 30");
+        assert!(
+            handed["note"]
+                .as_str()
+                .unwrap()
+                .contains("Your parent now owns this process"),
+            "{handed}"
+        );
+        assert_eq!(child_process.owner_task_id(), "parent-1");
+        assert_eq!(child_process.session_key_value(), "chat-1");
+        let child_view = call(&child, json!({"action": "poll", "session_id": child_id})).await;
+        assert_eq!(child_view["status"], "not_found", "{child_view}");
+        let parent_view = call(&parent, json!({"action": "poll", "session_id": child_id})).await;
+        assert_eq!(parent_view["status"], "running", "{parent_view}");
+        let killed = call(&parent, json!({"action": "kill", "session_id": child_id})).await;
+        assert_eq!(killed["status"], "killed", "{killed}");
+    }
+    #[test]
+    fn drain_for_turn_honors_background_notifications_off_but_keeps_delegation() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "display:\n  background_process_notifications: off\n",
+        )
+        .unwrap();
+        let registry = Registry::with_profile(dir.path());
+        registry.set_async_notifications(true);
+        assert!(!registry.wait_policy().enabled);
+        assert!(!registry.wait_policy().deliverable);
+        registry.notices().enqueue(json!({
+            "type": "completion",
+            "session_id": "proc_off",
+            "session_key": "chat-1",
+            "command": "echo",
+            "exit_code": 0,
+            "output": "hidden"
+        }));
+        registry.notices().enqueue(json!({
+            "type": "async_delegation",
+            "delegation_id": "deleg_1",
+            "session_key": "chat-1",
+            "status": "completed",
+            "summary": "still lands",
+            "api_calls": 1,
+            "duration_seconds": 0.1
+        }));
+        let drained = registry.drain_for_turn("chat-1", false);
+        assert_eq!(drained.len(), 1, "{drained:?}");
+        assert_eq!(drained[0].0["type"], "async_delegation");
+        assert!(registry.notices().is_empty());
     }
 }

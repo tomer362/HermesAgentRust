@@ -219,6 +219,11 @@ impl RouteIndex {
         self.lock().get(key).cloned()
     }
 
+    /// Every routed session key in deterministic order.
+    pub fn keys(&self) -> Vec<String> {
+        self.lock().keys().cloned().collect()
+    }
+
     fn save(&self, entries: &BTreeMap<String, RouteEntry>) -> io::Result<()> {
         let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(dir)?;
