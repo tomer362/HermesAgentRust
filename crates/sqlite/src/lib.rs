@@ -635,7 +635,7 @@ pub fn usage_summary(root: &Path) -> Result<UsageSummary, AdapterError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(empty),
         Err(error) => return Err(error.into()),
     }
-    check_local_file(&db_path)?;
+    check_local_file(&db_path, true)?;
     let connection = Connection::open_with_flags(
         &db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -761,7 +761,7 @@ pub fn session_stats(root: &Path) -> Result<SessionStats, AdapterError> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(SessionStats::empty()),
         Err(error) => return Err(error.into()),
     }
-    check_local_file(&db_path)?;
+    check_local_file(&db_path, true)?;
     for suffix in ["-journal", "-wal", "-shm"] {
         match fs::symlink_metadata(sqlite_sidecar(&db_path, suffix)) {
             Ok(_) => {
@@ -892,7 +892,7 @@ pub fn lookup_session_target(
         }
         Err(error) => return Err(error.into()),
     }
-    check_local_file(&path)?;
+    check_local_file(&path, true)?;
     let connection = connect(&path)?;
     let has_messages: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages')",
@@ -1025,7 +1025,7 @@ pub fn list_sessions(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
     }
-    check_local_file(&db_path)?;
+    check_local_file(&db_path, true)?;
     for suffix in ["-journal", "-wal", "-shm"] {
         match fs::symlink_metadata(sqlite_sidecar(&db_path, suffix)) {
             Ok(_) => return Err(io::Error::other(format!("session database has an active SQLite {suffix} sidecar; listing requires a clean snapshot")).into()),
@@ -1393,7 +1393,7 @@ pub fn message_payloads_from_db(db_path: &Path, days: u32) -> Result<Vec<String>
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
     }
-    check_local_file(db_path)?;
+    check_local_file(db_path, true)?;
     let connection = Connection::open_with_flags(
         resolve_parent(db_path),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -2923,7 +2923,7 @@ fn prepare_profile_layout(root: &Path) -> io::Result<(PathBuf, PathBuf)> {
 }
 
 fn acquire_lock_file(lock_path: &Path) -> io::Result<File> {
-    check_local_file(lock_path)?;
+    check_local_file(lock_path, true)?;
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -3558,9 +3558,9 @@ pub async fn seed_session(
         let calls = tool_call_total(&messages) as u64;
         if !messages.is_empty() {
             let mut insert = transaction
-                .prepare("INSERT INTO messages(session_id, payload) VALUES (?1, ?2)")?;
+                .prepare("INSERT INTO messages(session_id, payload, timestamp) VALUES (?1, ?2, ?3)")?;
             for message in &messages {
-                insert.execute(params![id.as_str(), serde_json::to_string(message)?])?;
+                insert.execute(params![id.as_str(), serde_json::to_string(message)?, now])?;
             }
             bump_session_counters(&transaction, id.as_str(), count(appended), count(calls))?;
         }
@@ -3587,7 +3587,7 @@ pub fn stored_prompts(root: &Path) -> Result<Vec<(String, String)>, AdapterError
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
     }
-    check_local_file(&db_path)?;
+    check_local_file(&db_path, true)?;
     let connection = Connection::open_with_flags(
         &db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -3827,7 +3827,7 @@ fn session_lock_name(spelling: &str) -> String {
     }
 }
 
-fn check_local_file(path: &Path) -> io::Result<()> {
+fn check_local_file(path: &Path, _forbid_hard_links: bool) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
             if !metadata.is_file() {
@@ -3848,7 +3848,7 @@ fn check_local_file(path: &Path) -> io::Result<()> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                if metadata.nlink() != 1 {
+                if _forbid_hard_links && metadata.nlink() != 1 {
                     return Err(io::Error::other(format!(
                         "database and lock files cannot have hard links: {}",
                         path.display()
@@ -3924,9 +3924,9 @@ pub(crate) fn connect_existing(path: &Path) -> Result<Connection, AdapterError> 
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| io::Error::other("database path must name a file"))?;
-    check_local_file(path)?;
+    check_local_file(path, true)?;
     for suffix in ["-journal", "-wal", "-shm"] {
-        check_local_file(&path.with_file_name(format!("{file_name}{suffix}")))?;
+        check_local_file(&path.with_file_name(format!("{file_name}{suffix}")), false)?;
     }
     let connection = Connection::open_with_flags(
         resolve_parent(path),
@@ -3942,9 +3942,9 @@ pub(crate) fn connect(path: &Path) -> Result<Connection, AdapterError> {
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| io::Error::other("database path must name a file"))?;
-    check_local_file(path)?;
+    check_local_file(path, true)?;
     for suffix in ["-journal", "-wal", "-shm"] {
-        check_local_file(&path.with_file_name(format!("{file_name}{suffix}")))?;
+        check_local_file(&path.with_file_name(format!("{file_name}{suffix}")), false)?;
     }
     #[cfg(unix)]
     ensure_private_database(path)?;
@@ -4842,6 +4842,9 @@ impl SqliteSession {
         let appended_calls = count(tool_call_total(messages) as u64);
         let path = self.db_path.clone();
         let id = self.id.to_string();
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |elapsed| elapsed.as_secs_f64());
         let finished_call = finished_call.map(str::to_owned);
         // Keep a reference to the lease until this worker exits, even if its awaiter is dropped.
         let lock = Arc::clone(&self.lock);
@@ -4859,10 +4862,11 @@ impl SqliteSession {
                 }
             }
             {
-                let mut insert = transaction
-                    .prepare("INSERT INTO messages(session_id, payload) VALUES (?1, ?2)")?;
+                let mut insert = transaction.prepare(
+                    "INSERT INTO messages(session_id, payload, timestamp) VALUES (?1, ?2, ?3)",
+                )?;
                 for payload in payloads {
-                    insert.execute(params![id, payload])?;
+                    insert.execute(params![id, payload, timestamp])?;
                 }
             }
             bump_session_counters(&transaction, &id, appended, appended_calls)?;

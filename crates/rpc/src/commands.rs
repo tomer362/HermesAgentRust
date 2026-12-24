@@ -22,6 +22,7 @@ pub const COMMANDS: &[CommandDef] = &[
     CommandDef { name: "resume", description: "Resume an existing session by exact ID", category: "Session", aliases: &["sessions"], args_hint: "<session-id>" },
     CommandDef { name: "history", description: "Show conversation history", category: "Session", aliases: &[], args_hint: "" },
     CommandDef { name: "undo", description: "Back up one user turn for editing", category: "Session", aliases: &[], args_hint: "" },
+    CommandDef { name: "rollback", description: "List or restore filesystem checkpoints (restores keep your hand-edits; --all overrides)", category: "Session", aliases: &[], args_hint: "[number] [--all]" },
     CommandDef { name: "rewind", description: "Rewind to an earlier prompt to edit & resend it, or fork from there", category: "Session", aliases: &[], args_hint: "[N | fork N]" },
     CommandDef { name: "branch", description: "Branch the current session into a new independent copy", category: "Session", aliases: &["fork"], args_hint: "[--here] [name]" },
     CommandDef { name: "compress", description: "Compress conversation context (add 'here [N]' to keep recent N turns; --preview shows what would happen)", category: "Session", aliases: &["compact"], args_hint: "[here [N] | focus topic | --preview|--dry-run]" },
