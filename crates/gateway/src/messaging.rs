@@ -77,6 +77,33 @@ impl GatewayMessenger {
         content: &str,
         media: &[PathBuf],
     ) -> DeliveryResult {
+        self.send_cron_delivery(target, content, media, true).await
+    }
+
+    /// Cron delivery variant carrying `cron.delivery.notify` (default true) so final sends ring
+    /// even on platforms whose default favors silent "important" notifications. The notify bit
+    /// rides every chunk and media upload, with or without a thread metadata block.
+    pub async fn send_cron_delivery(
+        &self,
+        target: &DeliveryTarget,
+        content: &str,
+        media: &[PathBuf],
+        notify: bool,
+    ) -> DeliveryResult {
+        self.send_cron_delivery_for_job(target, content, media, notify, None)
+            .await
+    }
+
+    /// Cron delivery with the job identity attached to the platform metadata block (upstream
+    /// `_live_route_metadata`: `job_id`, `thread_id` when present, and `notify`).
+    pub async fn send_cron_delivery_for_job(
+        &self,
+        target: &DeliveryTarget,
+        content: &str,
+        media: &[PathBuf],
+        notify: bool,
+        job_id: Option<&str>,
+    ) -> DeliveryResult {
         let target_string = target.to_target_string();
         let fail = |error: String| DeliveryResult {
             target: target_string.clone(),
@@ -124,12 +151,21 @@ impl GatewayMessenger {
                 }),
                 None => vec![content.to_owned()],
             };
-            let metadata = target
-                .thread_id
-                .as_ref()
-                .map(|thread| serde_json::json!({"thread_id": thread, "notify": true}));
+            let metadata_value = {
+                let mut metadata = serde_json::Map::new();
+                if let Some(job_id) = job_id.filter(|value| !value.trim().is_empty()) {
+                    metadata.insert("job_id".to_owned(), serde_json::json!(job_id));
+                }
+                if let Some(thread) = &target.thread_id {
+                    metadata.insert("thread_id".to_owned(), serde_json::json!(thread));
+                }
+                metadata.insert("notify".to_owned(), serde_json::json!(notify));
+                serde_json::Value::Object(metadata)
+            };
             for chunk in &chunks {
-                let result = platform.send(chat_id, chunk, None, metadata.as_ref()).await;
+                let result = platform
+                    .send(chat_id, chunk, None, Some(&metadata_value))
+                    .await;
                 if !result.success {
                     errors.push(format!(
                         "{} rejected the message: {}",
@@ -600,6 +636,20 @@ mod tests {
         let failed = messenger.send_delivery(&missing, "x", &[]).await;
         assert!(!failed.success);
         assert!(failed.error.unwrap().contains("not connected"));
+    }
+
+    #[tokio::test]
+    async fn cron_delivery_bridge_carries_notify_without_thread_metadata() {
+        let messenger = GatewayMessenger::new();
+        let fake = Arc::new(FakePlatform::new("telegram", true));
+        messenger.register(fake.clone());
+        let target = DeliveryTarget::parse("telegram:42", None, |name| name == "telegram");
+        let result = messenger
+            .send_cron_delivery(&target, "brief", &[], false)
+            .await;
+        assert!(result.success, "{result:?}");
+        let sent = fake.sent.lock().unwrap();
+        assert_eq!(sent[0].2, Some(serde_json::json!({"notify": false})));
     }
 
     #[tokio::test]

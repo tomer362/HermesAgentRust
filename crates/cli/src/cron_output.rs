@@ -252,10 +252,11 @@ fn prepend_context_block(prompt: &str, heading: &str, intro: &str, body: &str) -
     format!("## {heading}\n{intro}\n\n```\n{body}\n```\n\n{prompt}")
 }
 
-fn latest_usable_archive(root: &Path, source_job_id: &str) -> Option<String> {
-    let dir = output_dir(root, source_job_id)?;
-    let entries = std::fs::read_dir(dir).ok()?;
-    let mut files: Vec<PathBuf> = entries
+fn output_files_newest_first(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(PathBuf, std::time::SystemTime, std::ffi::OsString)> = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| {
@@ -265,9 +266,25 @@ fn latest_usable_archive(root: &Path, source_job_id: &str) -> Option<String> {
                     .and_then(|value| value.to_str())
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
         })
+        .map(|path| {
+            let modified = std::fs::metadata(&path)
+                .and_then(|metadata| metadata.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            let name = path
+                .file_name()
+                .map(|name| name.to_os_string())
+                .unwrap_or_default();
+            (path, modified, name)
+        })
         .collect();
-    files.sort_by(|left, right| right.file_name().cmp(&left.file_name()));
-    for file in files {
+    // Upstream sorts by mtime descending; tie-break by filename so deterministic on coarse clocks.
+    files.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| right.2.cmp(&left.2)));
+    files.into_iter().map(|(path, _, _)| path).collect()
+}
+
+fn latest_usable_archive(root: &Path, source_job_id: &str) -> Option<String> {
+    let dir = output_dir(root, source_job_id)?;
+    for file in output_files_newest_first(&dir) {
         let Ok(document) = std::fs::read_to_string(&file) else {
             continue;
         };
