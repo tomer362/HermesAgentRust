@@ -118,17 +118,10 @@ pub fn write_identity_text(root: &Path, file: &str, content: &str) -> Result<()>
             "profile {file} must be a regular non-link file"
         );
     }
+    #[cfg(unix)]
     let existing_mode = fs::metadata(&path).ok().map(|metadata| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            metadata.permissions().mode() & 0o777
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = metadata;
-            0
-        }
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o777
     });
     let mut staged =
         tempfile::NamedTempFile::new_in(root).context("stage profile identity file")?;
