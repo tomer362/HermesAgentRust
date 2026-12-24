@@ -47,8 +47,9 @@ pub use local::LocalBackend;
 #[cfg(unix)]
 pub use pty::PtyQueryResponder;
 pub use registry::{
-    Clock, MAX_OUTPUT_CHARS, MAX_PROCESSES, Process, ProcessProbe, Redactor, Registry,
-    SpawnOptions, SystemClock,
+    Clock, MAX_HANDOFFS_PER_CHILD, MAX_OUTPUT_CHARS, MAX_PROCESSES, MAX_RETAINED_RESULTS,
+    PROMOTE_AFTER_WAIT_POLL, Process, ProcessProbe, RESULT_RETENTION_SECONDS, Redactor, Registry,
+    SpawnOptions, SystemClock, WaitPolicy, WatcherRoute,
 };
 pub use remote::daytona::{DaytonaConfig, DaytonaConfig as DaytonaBackendConfig};
 pub use remote::modal::ModalConfig;

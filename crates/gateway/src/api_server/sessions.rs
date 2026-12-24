@@ -641,7 +641,7 @@ fn runtime_with_served_model(mut runtime: Value, served_model: &str) -> Value {
         let missing = object
             .get("model")
             .and_then(Value::as_str)
-            .map_or(true, |model| model.trim().is_empty());
+            .is_none_or(|model| model.trim().is_empty());
         if missing && !served_model.trim().is_empty() {
             object.insert("model".to_owned(), json!(served_model.trim()));
         }
@@ -1858,7 +1858,7 @@ async fn chat_stream_inner(
             let results = Arc::clone(&prepared.tools.results);
             let (sender, mut receiver) = mpsc::channel(16);
             let task_cancel_inner = task_cancel.clone();
-            let content = user_message.clone();
+            let content = prepared.input_text(&user_message);
             let run = run_turn(
                 &mut prepared.session,
                 &mut prepared.model,

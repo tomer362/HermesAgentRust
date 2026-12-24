@@ -326,3 +326,169 @@ async fn unconfigured_ssh_backend_returns_degraded_requirement_error() {
         "{result}"
     );
 }
+
+#[tokio::test]
+async fn async_enabled_background_reports_notify_heartbeat_and_watch_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("work");
+    let profile = dir.path().join("profile");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&profile).unwrap();
+    let terminal = terminal(&workspace, &profile);
+    terminal.registry().set_async_notifications(true);
+    let session = SessionId::try_from("sess-notify".to_owned()).unwrap();
+    let result = run(
+        &terminal,
+        &session,
+        "b1",
+        json!({"command": "sleep 30", "background": true, "notify": true, "heartbeat": 5}),
+    )
+    .await;
+    assert_eq!(result["notify_on_complete"], true, "{result}");
+    assert_eq!(result["heartbeat_seconds"], 60, "{result}");
+    assert!(result.get("notify_unsupported").is_none(), "{result}");
+    let id = result["session_id"].as_str().unwrap().to_owned();
+    let killed = terminal.registry().kill(&id).await;
+    assert_eq!(killed["status"], "killed", "{killed}");
+
+    let watched = run(
+        &terminal,
+        &session,
+        "b2",
+        json!({"command": "sleep 30", "background": true, "notify": ["READY"]}),
+    )
+    .await;
+    assert_eq!(watched["watch_patterns"], json!(["READY"]), "{watched}");
+    assert!(watched.get("notify_unsupported").is_none(), "{watched}");
+    let id = watched["session_id"].as_str().unwrap().to_owned();
+    let killed = terminal.registry().kill(&id).await;
+    assert_eq!(killed["status"], "killed", "{killed}");
+}
+
+struct CwdMarkerRunner {
+    requests: std::sync::Mutex<Vec<hermes_exec::RemoteRequest>>,
+}
+
+fn cwd_marker(command: &str) -> Option<String> {
+    const PREFIX: &str = "__HERMES_CWD_";
+    let start = command.find(PREFIX)?;
+    let tail = &command[start..];
+    let closing = tail[PREFIX.len()..].find("__")?;
+    Some(tail[..PREFIX.len() + closing + 2].to_owned())
+}
+
+#[async_trait::async_trait]
+impl hermes_exec::SandboxRunner for CwdMarkerRunner {
+    async fn execute(
+        &self,
+        request: &hermes_exec::RemoteRequest,
+    ) -> std::io::Result<hermes_exec::RemoteOutput> {
+        self.requests.lock().unwrap().push(request.clone());
+        let cwd = if request.command.contains("echo one") || request.command.contains("echo two") {
+            "/root/sub"
+        } else {
+            "/root"
+        };
+        let output = match cwd_marker(&request.command) {
+            Some(marker) => format!("remote-out\n\n{marker}{cwd}{marker}\n"),
+            None => "remote-out".to_owned(),
+        };
+        Ok(hermes_exec::RemoteOutput {
+            output,
+            exit_code: 0,
+        })
+    }
+}
+
+#[tokio::test]
+async fn remote_observed_cwd_writeback_feeds_the_next_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("work");
+    let profile = dir.path().join("profile");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join("config.yaml"),
+        "terminal:\n  backend: modal\n  modal_mode: direct\n  modal_image: modal/test:1\n",
+    )
+    .unwrap();
+    let runner = Arc::new(CwdMarkerRunner {
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut first_terminal = terminal(&workspace, &profile);
+    first_terminal.use_backend_runner("modal", runner.clone());
+    first_terminal.use_session_scope("sess-remote");
+    let session = SessionId::try_from("sess-remote".to_owned()).unwrap();
+    let first = run(
+        &first_terminal,
+        &session,
+        "r1",
+        json!({"command": "echo one"}),
+    )
+    .await;
+    assert_eq!(first["exit_code"], 0, "{first}");
+    assert_eq!(first["cwd"], "/root/sub", "{first}");
+    assert_eq!(first["output"], "remote-out", "{first}");
+
+    // A fresh tool set for the same session resumes from the recorded remote cwd.
+    let mut rebuilt = terminal(&workspace, &profile);
+    rebuilt.use_backend_runner("modal", runner.clone());
+    rebuilt.use_session_scope("sess-remote");
+    let before = runner.requests.lock().unwrap().len();
+    let second = run(&rebuilt, &session, "r2", json!({"command": "echo two"})).await;
+    assert_eq!(second["exit_code"], 0, "{second}");
+    assert!(second.get("cwd").is_none(), "{second}");
+    let requests = runner.requests.lock().unwrap();
+    let command_request = requests[before..]
+        .iter()
+        .find(|request| request.command.contains("echo two"))
+        .expect("second command request");
+    assert_eq!(command_request.cwd, "/root/sub");
+}
+
+#[tokio::test]
+async fn background_completion_writes_a_receipt_retrievable_by_a_fresh_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("work");
+    let profile = dir.path().join("profile");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&profile).unwrap();
+    let first = terminal(&workspace, &profile);
+    let session = SessionId::try_from("sess-receipt".to_owned()).unwrap();
+    first.use_session_scope("sess-receipt");
+    let started = run(
+        &first,
+        &session,
+        "receipt-start",
+        json!({"command": "echo RECEIPT_OK", "background": true}),
+    )
+    .await;
+    assert_eq!(started["exit_code"], 0, "{started}");
+    let id = started["session_id"].as_str().unwrap().to_owned();
+    let waited = first.registry().wait(&id, Some(5)).await;
+    assert_eq!(waited["status"], "exited", "{waited}");
+    let receipt = profile
+        .join("logs")
+        .join("process-results")
+        .join(format!("{id}.json"));
+    assert!(receipt.exists(), "{}", receipt.display());
+    drop(first);
+
+    let rebuilt = terminal(&workspace, &profile);
+    rebuilt.use_session_scope("sess-receipt");
+    let polled = rebuilt.registry().poll(&id);
+    assert_eq!(polled["status"], "exited", "{polled}");
+    assert_eq!(polled["exit_code"], 0, "{polled}");
+    let log = rebuilt.registry().read_log(&id, None, 50);
+    assert!(
+        log["output"].as_str().unwrap().contains("RECEIPT_OK"),
+        "{log}"
+    );
+    // Receipts are read-only snapshots: no completion notice replays on restore.
+    assert!(
+        rebuilt
+            .registry()
+            .drain_notifications("sess-receipt", false)
+            .is_empty()
+    );
+}

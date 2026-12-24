@@ -107,9 +107,57 @@ vendor SDK is bundled, no `unsafe` is used, and no `PORT_SPEC` was edited.
   adopted sessions, and kills verified detached PIDs through the injected backend. Gateway
   `GatewayState` and `AgentTurnRunner` bind the profile checkpoint and recover on start.
 - **Process manage**: `poll(acknowledge=true)` consumes completion notices while plain `poll`
-  stays read-only; `list` exposes `watch_patterns`/`watch_hit`, `notify_on_complete`,
-  `persist_on_release`, `detached`, exit metadata; all existing actions (`list/poll/log/wait/
-  kill/write/submit/close/resize/handoff`) and PTY/stdin semantics are preserved.
+  stays read-only and records CLI-inline `poll_observed` dedup (gateway drains pass
+  `skip_poll_observed=false` so a status check never suppresses a wake); `list` exposes
+  `watch_patterns`/`watch_hit`, `notify_on_complete`, `persist_on_release`, `detached`, exit
+  metadata; all existing actions (`list/poll/log/wait/kill/write/submit/close/resize/handoff`)
+  and PTY/stdin semantics are preserved.
+- **Wait/poll auto-promotion** (`crates/exec/src/registry.rs`): repeated `wait`/`poll` on a
+  silent running process (`PROMOTE_AFTER_WAIT_POLL = 2`, bounded 512-entry observation table)
+  flips `notify_on_complete` under the process state lock, appends the stop-polling note to
+  `timeout_note`/`note`, and returns `notify_on_complete: true`. Honors
+  `terminal.process_wait_auto_notify`, `display.background_process_notifications: off`, finite
+  session delivery support, and caller ownership; an exit racing promotion returns the exit
+  result instead of promising a notice nobody queued; changed output resets the streak.
+- **Watcher routing, handoff and subagent process accounting**: `WatcherRoute` fields ride every
+  watch/heartbeat/completion event and the checkpoint; process owner/session-key/handoff-note
+  are mutable under `transfer_ownership`; `process_manage(action="handoff")` transfers a
+  running child-owned process to the parent's owner/session key with a per-child cap (3),
+  refusing exited, foreign or non-subagent callers. Delegated children spawn through a child
+  registry view over the parent root (`child_view_for`), report `handed_off_processes`,
+  `orphaned_processes` and `unread_completions` on their result before teardown, and their
+  leftover processes are killed with lifecycle source `agent_close` (skipping
+  `persist_on_release`).
+- **CLI/RPC/gateway notification loops**:
+  - Interactive CLI enables async process notifications, drains on each turn boundary and on a
+    bounded idle tick while also advancing detached liveness/heartbeats, and runs a follow-up
+    model turn for the notice text. One-shot finite sessions keep the upstream
+    "async unsupported" envelope (completed work remains retrievable via receipts).
+  - RPC (`ProfileBackend` + `RpcServer`) shares one process registry across turns, drains
+    process and background-subagent notices into user-turn admission, and starts a post-turn
+    notification turn when idle and no queued prompt remains.
+  - Messaging gateway (`GatewayRouter`) polls idle routed sessions on a ticker, leaves busy
+    sessions' notices queued, and admits drained notices as synthetic notification turns through
+    the normal authorization/persistence path. API-server turns share a profile registry,
+    enable async notifications, and prepend notices drained at turn admission to the model
+    input; `PreparedGatewayTurn::input_text` threads that through buffered, streaming, runs,
+    responses and session-chat routes. `display.background_process_notifications: off` drains
+    without starting process wakes (subagent results still land).
+- **Completed-result receipts and recovery edges**: processes finishing (exit or killed) write a
+  bounded, credential-redacted `logs/process-results/proc_*.json` receipt atomically with mode
+  0600; receipts prune by completion time after 7 days and to the newest 64. `Terminal` and
+  `Registry::for_profile` restore receipts into read-only exited snapshots scoped to their
+  owner/parent/session key (never replaying notices or adopting PIDs), so `process_manage`
+  `poll`/`log`/`wait` can retrieve completed work when the owning conversation resumes.
+  Checkpoints include session-key/parent/route/handoff metadata, recover them onto detached
+  processes, and preserve live foreign-host checkpoint entries on read-merge-write while
+  dropping dead/reused/sandbox entries.
+- **Terminal session cwd/remote writeback basics** (`crates/tools/src/terminal.rs`): durable
+  session cwd is shared keyed by profile+session across tool-set rebuilds and `/resume`
+  (`use_session_scope`); observed cwds from container/SSH/sandbox shells are recorded and echoed
+  when changed, fed into the next command's workdir, and preserved by `SandboxBackend::map_cwd`
+  when already inside the sandbox root. Explicit transient `workdir` still neither moves nor
+  echoes the session cwd; local tests and Docker/SSH/PTY semantics are unchanged.
 
 ## Deterministic tests
 
@@ -124,20 +172,32 @@ scripted POSIX CLIs gate platform-specific scripts under Unix.
   runtime/disk/SDK/auth (OIDC + token tuple), SSH host/user, Daytona key/runner, unknown.
 - `crates/exec/src/remote/{mod,modal,daytona,vercel,snapshots,ssh}.rs`: sandbox runner routing
   + snapshot store + unavailable runner, snapshot/name/delete rules, config defaults/rules,
-  SSH argument shaping/cwd coercion/fake-CLI execution/missing binary.
+  SSH argument shaping/cwd coercion/fake-CLI execution/missing binary; observed remote cwd under
+  the sandbox root preserved by `map_cwd`.
 - `crates/exec/src/capture.rs`: lazy spill/backfill/cap/prune.
 - `crates/exec/src/shell_state.rs`: quoting, marker parsing, bootstrap/wrapper/cwd/exports,
   `persist_env=false`, per-session variable exclusion.
 - `crates/exec/src/registry.rs` (`depth_tests`): fake backend + manual clock + fake probe for
   watch redaction/rate limiting/lifetime, global breaker trip/release, heartbeat deltas/quiet
   ticks/exit, persist-on-release lifecycle vs explicit kill, checkpoint redaction/recovery/
-  dead+reused+sandbox skip/gone pruning, detached kill, acknowledged poll.
+  dead+reused+sandbox skip/gone pruning, detached kill, acknowledged poll, wait/poll
+  auto-promotion + opt-out/deliverability/ownership + output-reset + exit-race, handoff routing
+  and handoff-note rendering, redacted/scoped/restored/pruned receipts, foreign live checkpoint
+  merge and routing/handoff checkpoint recovery.
 - `crates/tools/src/terminal/hints.rs`: hint precedence/patterns/scan window/wrapper cd/masked
   success shapes.
 - `crates/tools/tests/terminal.rs`: persistent shell cwd/exports/cwd echo/workdir isolation,
   `local_persistent=false`, foreground spill metadata/redaction/small-output omission, refusal
-  scope, injected cloud runner + request routing, unconfigured SSH degraded requirement result.
-- `crates/tools/src/terminal/process.rs`, `crates/cli/tests/{terminal,doctor_cli}.rs`,
+  scope, injected cloud runner + request routing, unconfigured SSH degraded requirement result,
+  async-enabled background notify/heartbeat/watch envelope, remote observed cwd writeback across
+  rebuilt tool sets, and receipt retrieval by a fresh Terminal.
+- `crates/tools/src/terminal/process.rs`: `process_manage` poll auto-promotion/handoff CLI/TUI
+  seam plus existing stdin/PTY/resize behavior. `crates/tools/src/delegation.rs` tests child
+  process accounting (`handed_off`/`orphaned`/`unread`) and teardown.
+- `crates/rpc/tests/subagents.rs`, `crates/gateway/src/router/tests.rs`: deterministic fake
+  runners proving RPC admission/post-turn notice drains and gateway idle/busy notification
+  admission. `crates/cli/tests/terminal.rs`: interactive CLI completion-notice follow-up turn
+  plus the preserved one-shot/PTY/background tests. `crates/cli/tests/{terminal,doctor_cli}.rs`,
   `crates/cli/src/tools_cmd.rs`: existing terminal/process behavior preserved; doctor diagnostic
   and `tools terminal` summary covered.
 
@@ -161,23 +221,31 @@ scripted POSIX CLIs gate platform-specific scripts under Unix.
   consumed by the bootstrap script yet.
 - **Shell state**: bash-specific snapshot wrapper; secret exports are protected by file mode
   0600 but upstream's in-memory secret fd handoff (keep credentials out of the snapshot file
-  entirely) and per-task delegation shell-state chains are not ported. Only the local backend
-  updates the durable session cwd; remote/container cwd observation is reported but not fed back
-  into host path mapping. Pipeline status is parsed but not surfaced in the result/verification
-  evidence. Local backend remains Unix-only.
+  entirely) and per-task delegation shell-state chains are not ported. Session cwd writeback is
+  process-local (shared across tool rebuilds/resumes inside one host, not persisted to disk) and
+  remote observation is stored in backend coordinates rather than mapped back onto host paths.
+  Pipeline status is parsed but not surfaced in the result/verification evidence. Local backend
+  remains Unix-only.
 - **Spill**: foreground spill is wired through local/Docker/SSH/sandbox `run`; background process
-  output logs/worker log handoff and retained completed result receipts
-  (`logs/process-results`, 7-day/64-cap) are not ported. Spill redaction runs at finalize (raw
-  spill exists briefly with 0600 permissions), matching upstream's post-write redaction pass.
-- **Process registry/notifications**: completion/watch/heartbeat notices are queued in the shared
-  `NoticeLifecycle` and rendered/redacted, but the CLI/gateway turn-admission and drain loop is
-  still not wired, so the terminal tool keeps its existing "async unsupported" envelope for
-  `notify`/`heartbeat` while still spawning with the requested registry options; explicit
-  consumers can drain notifications. `persist_on_release` is accepted by terminal background
-  spawns. Wait/poll auto-promotion (`terminal.process_wait_auto_notify`), subagent handoff,
-  watcher routing fields, systemd scopes/owner-death supervision, worker output-log adoption,
-  foreign checkpoint handoffs across profiles and the background heartbeat thread/timer are not
-  ported (tests/hosts drive `tick`/`heartbeat_tick` deterministically).
+  output logs/worker output-log handoff (`output_log` adoption) are not ported. Completed-result
+  receipts (`logs/process-results`, 7-day/64-cap) and checkpoint recovery edges are ported, with
+  receipt ownership limited to exact owner/parent/session-key matches (no SQLite compression
+  lineage resolution) and receipt redaction using the registry's redactor. Spill redaction runs
+  at finalize (raw spill exists briefly with 0600 permissions), matching upstream's post-write
+  redaction pass.
+- **Process registry/notifications**: completion/watch/heartbeat notices are wired into
+  interactive CLI, RPC, messaging-router and API-server turn admission/drain paths and rendered/
+  redacted through the shared lifecycle; wait/poll auto-promotion, acknowledge/poll-observed
+  semantics, watcher routing fields, subagent handoff/accounting and persisted completed-result
+  receipts are ported. Still not ported: a background heartbeat/watcher thread (hosts drive
+  `tick`/`heartbeat_tick`/`poll_notifications` deterministically; gateway/router loops tick on
+  their own intervals), persistent watcher descriptors/`pending_watchers` for platform pushes,
+  systemd scopes/owner-death supervision, foreign checkpoint worker output-log adoption across
+  profiles, hosted-scope visibility filters, and compression-lineage ownership checks. One-shot
+  finite CLI sessions deliberately keep the async-unsupported envelope and do not linger/wake on
+  background completions (upstream's one-shot linger is not ported), although their completed
+  receipts remain retrievable. Gateway API-server turns drain notices at admission/post-turn via
+  the shared runner rather than self-posting an idle HTTP wake.
 - **Cross-platform**: POSIX shell/SSH/fake-CLI tests are gated `cfg(unix)`; local PTY/shell
   execution remains Unix-only as before. Registry fakes, requirement probes, config scope,
   snapshots and hint logic are platform-neutral.
@@ -195,11 +263,17 @@ Added:
 - `docs/parity/TERMINAL_PROCESS_BACKENDS_PARITY.md`
 
 Modified (central edits kept narrow): `crates/config/src/{lib,terminal}.rs`,
-`crates/exec/src/{lib,backend,capture,docker,local,registry}.rs`,
+`crates/exec/src/{lib,backend,capture,docker,local,registry,remote/mod}.rs`,
+`crates/runtime/src/subagent.rs`,
 `crates/tools/src/terminal.rs`, `crates/tools/src/terminal/{background,process}.rs`,
-`crates/tools/src/{dispatcher,registry}.rs` (boxed `Tool::Terminal` variant),
-`crates/cli/src/{doctor_cmd,tools_cmd}.rs`, `crates/cli/Cargo.toml`, `Cargo.lock`,
-`crates/cli/tests/doctor_cli.rs`, `crates/gateway/src/api_server/mod.rs`,
-`docs/parity/AGENT_OBSERVABILITY_PARITY.md`.
+`crates/tools/src/{delegation,dispatcher,registry}.rs` (boxed `Tool::Terminal` variant),
+`crates/cli/src/{doctor_cmd,interactive,main,tools_cmd}.rs`, `crates/cli/Cargo.toml`,
+`Cargo.lock`, `crates/cli/tests/{doctor_cli,terminal}.rs`,
+`crates/rpc/src/{backend,server}.rs`, `crates/rpc/tests/subagents.rs`,
+`crates/gateway/src/{router,routes}.rs`, `crates/gateway/src/router/tests.rs`,
+`crates/gateway/src/api_server/{mod,runs,sessions,responses}.rs`,
+`crates/gateway/src/api_server/dashboard/mod.rs`,
+`crates/tools/tests/terminal.rs`, `docs/parity/AGENT_OBSERVABILITY_PARITY.md`,
+`docs/parity/TERMINAL_PROCESS_BACKENDS_PARITY.md`.
 
 Moved/deleted: none.

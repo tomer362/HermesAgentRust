@@ -1366,11 +1366,7 @@ pub(super) fn authorize_run_request(
             if !super::dashboard::is_dashboard_authenticated(state, headers) {
                 return Err(api_error);
             }
-            if let Err(response) =
-                super::dashboard::gate_check(state, method, uri.path(), uri.query(), headers)
-            {
-                return Err(response);
-            }
+            super::dashboard::gate_check(state, method, uri.path(), uri.query(), headers)?;
             Ok(state.idempotency_scope.to_string())
         }
     }

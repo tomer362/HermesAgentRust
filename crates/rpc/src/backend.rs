@@ -30,6 +30,7 @@ use hermes_runtime::{
 use hermes_sqlite::{SessionNotFound, SqliteApprovalGrants, SqliteSession, SqliteSubagentJournal};
 use hermes_tools::clarify::{ClarifyPrompt, ClarifyQuestion, ClarifyReply};
 use hermes_tools::dispatcher::platform_default_toolsets;
+use hermes_tools::terminal::background::Registry as ProcessRegistry;
 use hermes_tools::workspace::Workspace;
 use hermes_tools::{PromptIdentity, Tools, Toolset};
 use serde_json::Value;
@@ -129,6 +130,11 @@ pub trait TurnRunner: Send + Sync {
     fn route_info(&self) -> RouteInfo {
         RouteInfo::default()
     }
+
+    /// Drain process completion notices owned by `session_id` at a turn boundary.
+    fn drain_turn_notifications(&self, _session_id: &str) -> Vec<(Value, String)> {
+        Vec::new()
+    }
 }
 
 /// Default runner for one profile's `sessions.sqlite3` and config.
@@ -137,6 +143,8 @@ pub struct ProfileBackend {
     fixture: Option<PathBuf>,
     platform: String,
     timeout: Duration,
+    /// Shared across RPC turns for this profile so background processes outlive one turn.
+    processes: Arc<ProcessRegistry>,
     /// Shared with [`crate::RpcServer`] so `subagent.*` methods see the registry the turn's
     /// `delegate_task` tool dispatches into.
     subagent_registry_slot: Option<Arc<std::sync::Mutex<Option<Arc<BackgroundSubagentRegistry>>>>>,
@@ -145,11 +153,14 @@ pub struct ProfileBackend {
 
 impl ProfileBackend {
     pub fn new(profile_root: PathBuf) -> Self {
+        let processes = Arc::new(ProcessRegistry::for_profile(&profile_root));
+        processes.set_async_notifications(true);
         Self {
             profile_root,
             fixture: None,
             platform: DEFAULT_PLATFORM.to_owned(),
             timeout: DEFAULT_TURN_TIMEOUT,
+            processes,
             subagent_registry_slot: None,
             subagent_runner: std::sync::Mutex::new(None),
         }
@@ -261,6 +272,10 @@ impl TurnRunner for ProfileBackend {
         self.parse_config()
             .map(|config| self.route_info_for_config(&config))
             .unwrap_or_default()
+    }
+
+    fn drain_turn_notifications(&self, session_id: &str) -> Vec<(Value, String)> {
+        self.processes.drain_for_turn(session_id, false)
     }
 
     async fn run(
@@ -591,6 +606,9 @@ impl ProfileBackend {
             // stdout carries protocol frames on the stdio transport.
             eprintln!("warning: {problem}");
         }
+        let process_view = self
+            .processes
+            .scoped_with_session(request.session_id.as_str(), request.session_id.as_str());
         let mut tools = Tools::new(self.fixture.is_some(), &toolsets, workspace, &root)
             .with_mcp_tools(mcp.tools);
         if let Some(search_config) = hermes_tools::deferral::config_from_yaml(&raw_config) {
@@ -656,10 +674,12 @@ impl ProfileBackend {
                 fixture: fixture_schedule,
                 compaction: None,
                 approval_context: host_approval_context,
+                process_registry: Some(process_view.clone()),
             },
         ));
         let registry = self.subagent_registry(Arc::clone(&host), &root);
         tools = tools
+            .with_process_registry(process_view)
             .with_delegation_host(host)
             .with_subagent_registry(registry);
 

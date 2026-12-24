@@ -346,6 +346,7 @@ impl GatewayState {
         let processes = Arc::new(hermes_tools::terminal::background::Registry::for_profile(
             &profile_root,
         ));
+        processes.set_async_notifications(true);
         Ok(Self {
             api_key: Arc::from(api_key.trim()),
             model_name: Arc::from(model_name),
@@ -1179,9 +1180,20 @@ struct PreparedGatewayTurn {
     compaction: hermes_runtime::compaction::CompactionPolicy,
     /// The session's background reviewer, run after a committed turn.
     review: Option<Arc<Mutex<crate::background_review::Reviewer>>>,
+    /// Completion notices drained at turn admission (prepended to the model input).
+    pending_notices: Vec<String>,
 }
 
 impl PreparedGatewayTurn {
+    /// Model input for this turn with any admitted completion notices prepended.
+    fn input_text(&self, content: &str) -> String {
+        if self.pending_notices.is_empty() {
+            content.to_owned()
+        } else {
+            format!("{}\n\n{content}", self.pending_notices.join("\n\n"))
+        }
+    }
+
     /// Count the committed turn for the background review and start one when it is due.
     async fn review_after_turn(&self) {
         let Some(review) = &self.review else {
@@ -1224,6 +1236,8 @@ struct TurnSurfaces {
     messenger: Option<Arc<dyn hermes_tools::messaging::PlatformMessenger>>,
     messaging_context: Option<hermes_tools::messaging::MessagingContext>,
     bot_mode: Option<Arc<hermes_tools::messaging::BotModeRuntime>>,
+    /// Gateway conversation routing key for spawned background processes.
+    process_session_key: Option<String>,
 }
 
 /// The platform toolsets this port implements for `platform`. Upstream resolves
@@ -1797,6 +1811,33 @@ async fn prepare_gateway_turn_with_surfaces(
         }
     };
     let session_id = session.id().to_string();
+    let process_session_key = surfaces
+        .process_session_key
+        .clone()
+        .filter(|key| !key.is_empty())
+        .unwrap_or_else(|| session_id.clone());
+    let process_route = {
+        let context = surfaces.messaging_context.as_ref();
+        hermes_exec::WatcherRoute {
+            platform: context
+                .and_then(|context| context.current_platform.clone())
+                .unwrap_or_default(),
+            chat_id: context
+                .and_then(|context| context.current_chat_id.clone())
+                .unwrap_or_default(),
+            thread_id: context
+                .and_then(|context| context.current_thread_id.clone())
+                .unwrap_or_default(),
+            message_id: context
+                .and_then(|context| context.current_message_id.clone())
+                .unwrap_or_default(),
+            ..hermes_exec::WatcherRoute::default()
+        }
+    };
+    processes.set_async_notifications(true);
+    let process_view = processes
+        .scoped_with_session(&session_id, &process_session_key)
+        .with_route(process_route);
     let custom = custom.map(|route| route.with_session_id(Some(&session_id)));
     // The session keeps the prompt it started with; request system text is added per turn,
     // after the stored prompt, as upstream's ephemeral prompt is.
@@ -1830,10 +1871,11 @@ async fn prepare_gateway_turn_with_surfaces(
             fixture: None,
             compaction: Some(compaction.clone()),
             approval_context: hermes_tools::write_file::ApprovalContext::UnattendedPlatform,
+            process_registry: Some(process_view.clone()),
         },
     ));
     let mut tools = tools
-        .with_process_registry(processes.scoped(&session_id))
+        .with_process_registry(process_view)
         .with_delegation_host(gateway_host);
     let memory_manager = hermes_tools::memory_provider::MemoryProviderRegistry::new()
         .load_profile_manager(profile_root, &session_id, platform)
@@ -2013,6 +2055,11 @@ async fn prepare_gateway_turn_with_surfaces(
         },
         review_main,
     ));
+    let pending_notices = processes
+        .drain_for_turn(&process_session_key, false)
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect();
     Ok(PreparedGatewayTurn {
         session_id: session.id().to_string(),
         session: ClientHistory {
@@ -2027,6 +2074,7 @@ async fn prepare_gateway_turn_with_surfaces(
         max_model_calls,
         compaction,
         review,
+        pending_notices,
     })
 }
 
@@ -2086,11 +2134,12 @@ async fn run_gateway_turn_with_route_surfaces(
     )
     .await?;
     let (sender, mut receiver) = mpsc::channel(16);
+    let input = prepared.input_text(&turn.user_message);
     let turn = run_turn(
         &mut prepared.session,
         &mut prepared.model,
         &prepared.tools,
-        TurnInput::New(turn.user_message.clone()),
+        TurnInput::New(input),
         sender,
         CancellationToken::new(),
         TurnLimits {
@@ -2136,6 +2185,7 @@ pub struct AgentTurnRunner {
 impl AgentTurnRunner {
     pub fn new(profile_root: PathBuf) -> Self {
         let processes = hermes_tools::terminal::background::Registry::for_profile(&profile_root);
+        processes.set_async_notifications(true);
         Self {
             profile_root,
             processes: Arc::new(processes),
@@ -2212,6 +2262,10 @@ impl AgentTurnRunner {
                 });
             }
         }
+        let process_session_key = request
+            .session_key
+            .clone()
+            .unwrap_or_else(|| request.session_id.to_string());
         let surfaces = TurnSurfaces {
             clarify: request.clarify.clone(),
             clarify_default: true,
@@ -2219,6 +2273,7 @@ impl AgentTurnRunner {
             messenger: self.messenger.clone(),
             messaging_context: Some(messaging),
             bot_mode: Some(Arc::clone(&self.bot_mode)),
+            process_session_key: Some(process_session_key),
         };
         let mut prepared = prepare_gateway_turn_with_surfaces(
             &self.profile_root,
@@ -2237,11 +2292,12 @@ impl AgentTurnRunner {
             .await
             .context("close interrupted tool calls")?;
         let (sender, mut receiver) = mpsc::channel(16);
+        let input = prepared.input_text(&turn.user_message);
         let outcome = run_turn_steered(
             &mut prepared.session,
             &mut prepared.model,
             &prepared.tools,
-            TurnInput::New(turn.user_message.clone()),
+            TurnInput::New(input),
             sender,
             request.cancel,
             TurnLimits {
@@ -2271,6 +2327,19 @@ impl crate::router::TurnRunner for AgentTurnRunner {
         source: Option<crate::platform::SessionSource>,
     ) -> Result<String> {
         self.run_inner(request, source).await
+    }
+
+    fn drain_turn_notifications(&self, session_key: &str) -> Vec<String> {
+        self.processes
+            .drain_for_turn(session_key, false)
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect()
+    }
+
+    fn tick_background(&self) {
+        self.processes.refresh_detached();
+        self.processes.heartbeat_tick();
     }
 }
 
@@ -2482,11 +2551,12 @@ fn stream_gateway_turn(
     let (sender, receiver) = mpsc::channel(16);
     let task = tokio::spawn(async move {
         let _slot = slot;
+        let input = prepared.input_text(&content);
         let result = run_turn(
             &mut prepared.session,
             &mut prepared.model,
             &prepared.tools,
-            TurnInput::New(content),
+            TurnInput::New(input),
             sender,
             task_cancel,
             TurnLimits {
@@ -3105,6 +3175,7 @@ mod tests {
                 ..Default::default()
             }),
             bot_mode: None,
+            process_session_key: None,
         };
         let tools = super::gateway_tools(temporary.path(), "", "telegram", &surfaces).unwrap();
         assert!(tools.has_tool("clarify"));

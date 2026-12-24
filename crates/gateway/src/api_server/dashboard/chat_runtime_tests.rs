@@ -768,13 +768,15 @@ async fn dashboard_stream_clarify_card_answer_and_asset_controls() {
                 .as_array()
                 .is_some_and(|rows| !rows.is_empty())
     }));
-    let recorded = requests.lock().unwrap();
-    assert_eq!(recorded.len(), 2);
-    assert!(
-        recorded[1].to_string().contains("beta"),
-        "clarify answer must reach the tool result: {}",
-        recorded[1]
-    );
+    {
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(
+            recorded[1].to_string().contains("beta"),
+            "clarify answer must reach the tool result: {}",
+            recorded[1]
+        );
+    }
 
     let mut events_response = client
         .get(format!("{base}/v1/runs/{run_id}/events"))

@@ -1144,6 +1144,9 @@ impl Tools {
                 task.set_host(Arc::clone(&host));
             }
         }
+        if let Some(registry) = self.active_process_registry() {
+            host.set_process_parent(registry.owner_key(), registry.session_key());
+        }
         self.delegation_host = Some(host);
         self
     }
@@ -1173,15 +1176,72 @@ impl Tools {
     /// registries owned by this tool set, so they outlive it.
     pub fn with_process_registry(mut self, registry: Registry) -> Self {
         let registry = Arc::new(registry);
-        self.process_registry_root = None;
+        self.process_registry_root = Some(Arc::clone(&registry));
         for tool in &mut self.tools {
             match tool {
-                Tool::Terminal(terminal) => terminal.use_registry(Arc::clone(&registry)),
+                Tool::Terminal(terminal) => {
+                    if !registry.owner_key().is_empty() {
+                        terminal.use_session_scope(registry.owner_key());
+                    }
+                    terminal.use_registry(Arc::clone(&registry));
+                }
                 Tool::Process(process) => *process = Arc::clone(&registry),
                 _ => {}
             }
         }
+        if let Some(host) = &self.delegation_host {
+            host.set_process_parent(registry.owner_key(), registry.session_key());
+        }
         self
+    }
+
+    /// The active process registry view (scoped to the current session when scoped).
+    pub fn active_process_registry(&self) -> Option<Arc<Registry>> {
+        self.tools.iter().find_map(|tool| match tool {
+            Tool::Process(registry) => Some(Arc::clone(registry)),
+            _ => None,
+        })
+    }
+
+    /// The process registry installed for this tool set (root or injected view).
+    pub fn process_registry_root(&self) -> Option<Arc<Registry>> {
+        self.process_registry_root
+            .clone()
+            .or_else(|| self.active_process_registry())
+    }
+
+    /// Enable async background-process notifications for loop hosts that can receive them
+    /// (interactive CLI, RPC, gateway). One-shot finite sessions leave this off.
+    pub fn enable_process_notifications(&mut self) {
+        if let Some(registry) = self.process_registry_root() {
+            registry.set_async_notifications(true);
+        } else if let Some(registry) = self.active_process_registry() {
+            registry.set_async_notifications(true);
+        }
+    }
+
+    /// Drain process completion notices for the current session turn admission/drain loop.
+    pub fn drain_process_notifications(
+        &self,
+        session_key: Option<&str>,
+        skip_poll_observed: bool,
+    ) -> Vec<(Value, String)> {
+        let Some(registry) = self.active_process_registry() else {
+            return Vec::new();
+        };
+        let key = session_key
+            .filter(|key| !key.is_empty())
+            .unwrap_or_else(|| registry.session_key());
+        registry.drain_for_turn(key, skip_poll_observed)
+    }
+
+    /// Refresh detached processes and emit due watch/heartbeat/recovery ticks.
+    pub fn tick_process_background(&self) -> usize {
+        let Some(registry) = self.active_process_registry() else {
+            return 0;
+        };
+        registry.refresh_detached();
+        registry.heartbeat_tick()
     }
 
     /// Give `clarify` the interactive surface's prompt. Without one it reports the
@@ -1504,22 +1564,30 @@ impl Tools {
 
     /// Scope the terminal and process tools to the selected chat session.
     pub fn scope_process_registry(&mut self, session: &SessionId) {
-        if let Some(host) = &self.delegation_host {
-            host.set_parent_session_id(session.as_str());
-        }
         self.session_id = Some(session.as_str().to_owned());
         let Some(root) = &self.process_registry_root else {
+            if let Some(host) = &self.delegation_host {
+                host.set_parent_session_id(session.as_str());
+                host.set_process_parent(session.as_str(), session.as_str());
+            }
             self.refresh_context_tools();
             return;
         };
         let registry = Arc::new(root.scoped(session.as_str()));
         for tool in &mut self.tools {
             match tool {
-                Tool::Terminal(terminal) => terminal.use_registry(Arc::clone(&registry)),
+                Tool::Terminal(terminal) => {
+                    terminal.use_session_scope(session.as_str());
+                    terminal.use_registry(Arc::clone(&registry));
+                }
                 Tool::Process(current) => *current = Arc::clone(&registry),
                 Tool::ExecuteCode(execute) => execute.scope_owner(session.as_str()),
                 _ => {}
             }
+        }
+        if let Some(host) = &self.delegation_host {
+            host.set_parent_session_id(session.as_str());
+            host.set_process_parent(registry.owner_key(), registry.session_key());
         }
         self.refresh_context_tools();
     }

@@ -76,6 +76,7 @@ fn host(root: &std::path::Path, workspace: &std::path::Path, auto_approve: bool)
         fixture: fixture.delegation_schedule(),
         compaction: None,
         approval_context: ApprovalContext::SingleQuery,
+        process_registry: None,
     };
     DelegationHost::new(options)
 }
