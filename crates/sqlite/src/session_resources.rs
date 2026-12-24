@@ -78,7 +78,7 @@ fn now() -> f64 {
         .as_secs_f64()
 }
 
-fn store_connection(root: &Path) -> Result<Connection> {
+pub(crate) fn store_connection(root: &Path) -> Result<Connection> {
     fs::create_dir_all(root)?;
     let root = root.canonicalize()?;
     let db_path = root.join("sessions.sqlite3");
@@ -353,7 +353,7 @@ fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApiSession> {
     })
 }
 
-fn load_session(connection: &Connection, id: &str) -> Result<Option<ApiSession>> {
+pub(crate) fn load_session(connection: &Connection, id: &str) -> Result<Option<ApiSession>> {
     let mut session = connection
         .query_row(
             &format!("SELECT {SESSION_COLUMNS} FROM session_metadata WHERE session_id = ?1"),
@@ -514,7 +514,7 @@ pub fn sanitize_title(title: &str) -> Result<Option<String>> {
     Ok(Some(collapsed))
 }
 
-fn resolve_title_conflict(connection: &Connection, session_id: &str, title: &str) -> Result<()> {
+pub(crate) fn resolve_title_conflict(connection: &Connection, session_id: &str, title: &str) -> Result<()> {
     let conflict: Option<(String, Option<String>, i64, i64, i64, i64)> = connection
         .query_row(
             "SELECT session_id, end_reason, COALESCE(message_count, 0), COALESCE(archived, 0), \

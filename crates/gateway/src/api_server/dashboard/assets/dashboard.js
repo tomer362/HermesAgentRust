@@ -9,6 +9,7 @@
     currentChatSession: null,
     chatStreaming: false,
     wsSocket: null,
+    selected: new Set(),
   };
 
   async function api(path, options) {
@@ -132,6 +133,14 @@
     for (const session of rows) {
       const id = session.id || session.session_id;
       const li = document.createElement("li");
+      li.className = "session-item";
+      const check = document.createElement("input");
+      check.type = "checkbox";
+      check.checked = state.selected.has(id);
+      check.setAttribute("aria-label", "Select session " + id);
+      check.addEventListener("change", () => {
+        if (check.checked) state.selected.add(id); else state.selected.delete(id);
+      });
       const button = document.createElement("button");
       button.type = "button";
       button.className = "session-row" + (id === state.selectedSession ? " active" : "");
@@ -146,8 +155,23 @@
       idEl.textContent = id;
       button.append(title, meta, idEl);
       button.addEventListener("click", () => openSession(id));
-      li.append(button);
+      li.append(check, button);
       list.append(li);
+    }
+  }
+
+  async function searchSessions() {
+    const needle = ($("sessions-filter").value || "").trim();
+    if (!needle) {
+      await loadSessions();
+      return;
+    }
+    try {
+      const body = await api("/api/sessions/search?q=" + encodeURIComponent(needle));
+      state.sessions = Array.isArray(body.results) ? body.results : [];
+      renderSessions();
+    } catch (err) {
+      setText($("sessions-status"), "Search failed: " + err.message);
     }
   }
 
@@ -183,12 +207,18 @@
   function renderTranscript(container, messages) {
     container.replaceChildren();
     for (const message of messages || []) {
+      if (message.display_kind === "hidden") continue;
       const role = message.role === "assistant_tool_calls" ? "assistant" : (message.role || "assistant");
-      let content = message.content;
+      let content = message.display_content !== undefined ? message.display_content : message.content;
       if (Array.isArray(content)) content = JSON.stringify(content);
       if (content == null && Array.isArray(message.tool_calls)) content = "";
       if (message.tool_calls && message.tool_calls.length) {
-        const names = message.tool_calls.map((call) => (call.function && call.function.name) || call.name || "tool");
+        const labels = message.tool_call_labels || {};
+        const names = message.tool_calls.map((call) => {
+          const id = call.id || "";
+          if (labels[id] && labels[id].length) return labels[id].map((label) => label.text).join(", ");
+          return (call.function && call.function.name) || call.name || "tool";
+        });
         content = (content || "") + "\n[tool calls: " + names.join(", ") + "]";
       }
       addMessage(container, role, content || "");
@@ -203,9 +233,10 @@
     const detail = $("session-detail");
     detail.textContent = "Loading…";
     try {
-      const [session, messages] = await Promise.all([
+      const [session, messages, timeline] = await Promise.all([
         api("/api/sessions/" + encodeURIComponent(id)),
         api("/api/sessions/" + encodeURIComponent(id) + "/messages?limit=500&order=latest"),
+        api("/api/sessions/" + encodeURIComponent(id) + "/timeline?limit=200").catch(() => ({ entries: [] })),
       ]);
       const record = session.session || session;
       detail.replaceChildren();
@@ -298,9 +329,34 @@
       api("/api/sessions/" + encodeURIComponent(id) + "/status")
         .then((status) => { statusLine.textContent = "Status: " + (status.status || "unknown"); })
         .catch(() => {});
+      const timelineList = document.createElement("ul");
+      timelineList.className = "timeline-list";
       const transcript = document.createElement("div");
-      renderTranscript(transcript, messages.messages || messages.data || []);
-      detail.append(heading, meta, actions, statusLine, transcript);
+      const renderDefaultTranscript = () => renderTranscript(transcript, messages.messages || messages.data || []);
+      for (const entry of (timeline.entries || [])) {
+        const li = document.createElement("li");
+        const jump = document.createElement("button");
+        jump.type = "button";
+        jump.textContent = entry.preview || "(prompt)";
+        jump.title = "Jump to prompt row " + entry.row_id;
+        jump.addEventListener("click", async () => {
+          try {
+            const page = await api("/api/sessions/" + encodeURIComponent(id) + "/messages/around?row_id=" + encodeURIComponent(entry.row_id) + "&limit=120");
+            renderTranscript(transcript, page.messages || []);
+          } catch (err) { detail.textContent = "Jump failed: " + err.message; }
+        });
+        li.append(jump);
+        timelineList.append(li);
+      }
+      if (timelineList.childElementCount) {
+        const timelineHead = document.createElement("p");
+        timelineHead.className = "muted small";
+        timelineHead.textContent = "Timeline prompts (click to jump)";
+        detail.append(heading, meta, actions, statusLine, timelineHead, timelineList, transcript);
+      } else {
+        detail.append(heading, meta, actions, statusLine, transcript);
+      }
+      renderDefaultTranscript();
     } catch (err) {
       detail.textContent = "Failed to load session: " + err.message;
     }
@@ -568,6 +624,94 @@
       });
     }
     $("sessions-filter").addEventListener("input", renderSessions);
+    $("sessions-filter").addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        searchSessions();
+      }
+    });
+    const sessionsStatus = $("sessions-status");
+    const pruneButton = $("sessions-prune");
+    if (pruneButton) {
+      pruneButton.addEventListener("click", async () => {
+        const raw = window.prompt("Delete ended sessions older than how many days?", "90");
+        if (raw === null) return;
+        const days = Number(raw);
+        if (!Number.isFinite(days) || days < 1) { setText(sessionsStatus, "Days must be at least 1."); return; }
+        try {
+          const preview = await api("/api/sessions/prune", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ older_than_days: days, dry_run: true }),
+          });
+          if (!window.confirm("Prune " + (preview.matched || 0) + " session(s)? " + (preview.skipped_open || 0) + " open session(s) will be kept.")) return;
+          const result = await api("/api/sessions/prune", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ older_than_days: days, dry_run: false }),
+          });
+          setText(sessionsStatus, "Pruned " + (result.removed || 0) + " session(s).");
+          await loadSessions();
+        } catch (err) { setText(sessionsStatus, "Prune failed: " + err.message); }
+      });
+    }
+    const deleteEmptyButton = $("sessions-delete-empty");
+    if (deleteEmptyButton) {
+      deleteEmptyButton.addEventListener("click", async () => {
+        try {
+          const count = await api("/api/sessions/empty/count");
+          if (!count.count) { setText(sessionsStatus, "No empty sessions to delete."); return; }
+          if (!window.confirm("Delete " + count.count + " empty session(s)?")) return;
+          const result = await api("/api/sessions/empty", { method: "DELETE" });
+          setText(sessionsStatus, "Deleted " + (result.deleted || 0) + " empty session(s).");
+          await loadSessions();
+        } catch (err) { setText(sessionsStatus, "Delete empty failed: " + err.message); }
+      });
+    }
+    const deleteSelectedButton = $("sessions-delete-selected");
+    if (deleteSelectedButton) {
+      deleteSelectedButton.addEventListener("click", async () => {
+        const ids = Array.from(state.selected);
+        if (!ids.length) { setText(sessionsStatus, "Select sessions first."); return; }
+        if (!window.confirm("Delete " + ids.length + " selected session(s)?")) return;
+        try {
+          const result = await api("/api/sessions/bulk-delete", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ ids }),
+          });
+          state.selected.clear();
+          setText(sessionsStatus, "Deleted " + (result.deleted || 0) + " session(s)" + ((result.skipped_active || []).length ? "; active: " + result.skipped_active.join(", ") : "."));
+          await loadSessions();
+        } catch (err) { setText(sessionsStatus, "Bulk delete failed: " + err.message); }
+      });
+    }
+    const importInput = $("sessions-import-file");
+    if (importInput) {
+      importInput.addEventListener("change", async () => {
+        const file = importInput.files && importInput.files[0];
+        if (!file) return;
+        try {
+          const parsed = JSON.parse(await file.text());
+          const sessions = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.sessions) ? parsed.sessions : [parsed]);
+          if (!sessions.length) throw new Error("No sessions in file");
+          const anchor = sessions[0] && sessions[0].id;
+          if (!anchor) throw new Error("First session is missing an id");
+          const snapshot = await api("/api/sessions/" + encodeURIComponent(anchor) + "/mutation-snapshot");
+          const requestId = (window.crypto && window.crypto.randomUUID)
+            ? window.crypto.randomUUID()
+            : String(Date.now()) + "-" + Math.random().toString(16).slice(2);
+          const result = await api("/api/sessions/import", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ request_id: requestId, expected_revision: snapshot.runtime_revision || 0, sessions }),
+          });
+          setText(sessionsStatus, "Imported " + (result.imported || 0) + ", skipped " + (result.skipped || 0) + ".");
+          await loadSessions();
+        } catch (err) { setText(sessionsStatus, "Import failed: " + err.message); }
+        importInput.value = "";
+      });
+    }
     const oidcLink = $("login-oidc");
     if (oidcLink) {
       fetch("/api/auth/providers", { credentials: "same-origin" })
@@ -607,12 +751,28 @@
         label.textContent = "WS unavailable";
       }
     });
-    $("chat-new").addEventListener("click", () => {
+    async function ensureSessionExists(id) {
+      try {
+        await api("/api/sessions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id, source: "dashboard" }),
+        });
+      } catch (err) {
+        if (!/already exists/i.test(String(err.message))) throw err;
+      }
+    }
+    $("chat-new").addEventListener("click", async () => {
       const id = newSessionId();
       $("chat-session").value = id;
       state.currentChatSession = id;
       $("chat-transcript").replaceChildren();
-      $("chat-status").textContent = "New session — send a message to start it.";
+      try {
+        await ensureSessionExists(id);
+        $("chat-status").textContent = "New session created.";
+      } catch (err) {
+        $("chat-status").textContent = "Create failed: " + err.message;
+      }
     });
     $("chat-form").addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -628,6 +788,7 @@
       $("chat-input").value = "";
       state.chatStreaming = true;
       try {
+        await ensureSessionExists(id);
         await streamChat(id, text);
       } catch (err) {
         $("chat-status").textContent = "Error: " + err.message;
