@@ -8,12 +8,14 @@
 //! `Message::reasoning` holding the `reasoning`, `reasoning_content` and `reasoning_details`
 //! columns. Responses replay reads only items with `encrypted_content` and ignores it.
 
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::sync::LazyLock;
 
 use regex::Regex;
 use reqwest::Url;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 pub(super) use hermes_sqlite::IMPORTED_REASONING_TYPE;
 
@@ -542,6 +544,107 @@ fn truthy(value: &Value) -> bool {
         Value::Object(map) => !map.is_empty(),
         Value::Bool(true) => true,
     }
+}
+
+/// Stable fingerprint of one signed thinking block (`type`, `signature`/`data`),
+/// mirroring upstream `anthropic_thinking_replay._fingerprint`.
+pub(super) fn thinking_fingerprint(block: &Value) -> Option<String> {
+    if !is_thinking(block) {
+        return None;
+    }
+    let kind = block.get("type").and_then(Value::as_str)?;
+    let value = if kind.eq_ignore_ascii_case("redacted_thinking") {
+        block.get("data")
+    } else {
+        block.get("signature")
+    };
+    let payload = match value? {
+        Value::Null => return None,
+        Value::String(text) if text.is_empty() => return None,
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(kind.as_bytes());
+    hasher.update([0]);
+    hasher.update(payload.as_bytes());
+    Some(
+        hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
+}
+
+/// Signed thinking/redacted fingerprints present in request `messages`.
+pub(super) fn collect_thinking_fingerprints(messages: &[Value]) -> HashSet<String> {
+    let mut found = HashSet::new();
+    for message in messages {
+        let Some(blocks) = message.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        for block in blocks {
+            if let Some(fingerprint) = thinking_fingerprint(block) {
+                found.insert(fingerprint);
+            }
+        }
+    }
+    found
+}
+
+/// `strip_rejected_thinking`: drop rejected thinking blocks from one request
+/// copy (`rejected == None` drops every thinking block). Returns per message a
+/// map from old block index to the surviving index (or `None` when removed).
+pub(super) fn strip_rejected_thinking(
+    messages: &mut [Value],
+    rejected: Option<&HashSet<String>>,
+) -> Vec<Vec<Option<usize>>> {
+    let mut remapped = Vec::with_capacity(messages.len());
+    for message in messages {
+        let Some(blocks) = message.get("content").and_then(Value::as_array).cloned() else {
+            remapped.push(Vec::new());
+            continue;
+        };
+        let role = message.get("role").and_then(Value::as_str).unwrap_or("");
+        let mut kept = Vec::with_capacity(blocks.len());
+        let mut map = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            let remove = if is_thinking(&block) {
+                match rejected {
+                    None => true,
+                    Some(rejected) => thinking_fingerprint(&block)
+                        .is_some_and(|fingerprint| rejected.contains(&fingerprint)),
+                }
+            } else {
+                false
+            };
+            if remove {
+                map.push(None);
+            } else {
+                map.push(Some(kept.len()));
+                kept.push(block);
+            }
+        }
+        if kept.is_empty() && role == "assistant" {
+            kept.push(json!({"type": "text", "text": "(thinking elided)"}));
+        }
+        message["content"] = Value::Array(kept);
+        remapped.push(map);
+    }
+    remapped
+}
+
+/// The classifier's signature/redacted-thinking rejection wording.
+pub(super) fn is_thinking_signature_rejection(body: &str) -> bool {
+    let text = body.to_ascii_lowercase();
+    if text.contains("thinking_signature_invalid")
+        || (text.contains("invalid") && text.contains("signature") && text.contains("thinking"))
+    {
+        return true;
+    }
+    text.contains("redacted_thinking")
+        && (text.contains("invalid") || text.contains("validationexception"))
 }
 
 /// `_current_tool_loop_start`.
