@@ -497,7 +497,7 @@ fn validate_file_path(file_path: &str, working_dir: &Path) -> Result<(), String>
     let abs_workdir = normalize_path(working_dir);
     let candidate = abs_workdir.join(&relative);
     if let Ok(canonical) = fs::canonicalize(&candidate)
-        && !canonical.starts_with(&abs_workdir)
+        && !strip_verbatim(canonical).starts_with(&abs_workdir)
     {
         return Err(format!(
             "File path escapes the working directory via traversal: {file_path:?}"
