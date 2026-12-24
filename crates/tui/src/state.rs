@@ -221,7 +221,7 @@ mod tests {
         assert_eq!(loaded.theme_name(), Some(ThemeName::Light));
         assert_eq!(loaded.queue_for("sess-a"), vec!["one", "two"]);
         assert!(loaded.queue_for("sess-b").is_empty());
-        assert!(loaded.queues.get("sess-b").is_none());
+        assert!(!loaded.queues.contains_key("sess-b"));
 
         std::fs::write(dir.path().join(STATE_FILE), "{not json").unwrap();
         let fallback = TuiState::load(dir.path());

@@ -734,9 +734,7 @@ impl App {
         let theme_name = options
             .initial_theme
             .or_else(|| options.initial_state.theme_name());
-        let theme = theme_name
-            .map(Theme::from_name)
-            .unwrap_or_else(Theme::default);
+        let theme = theme_name.map(Theme::from_name).unwrap_or_default();
         Self {
             connection: ConnectionState::Connecting,
             session_id: None,
@@ -3847,7 +3845,7 @@ fn slash_match_rank(command: &SlashCommandDef, prefix: &str) -> Option<(u8, usiz
     if command.name == prefix {
         return Some((0, 0));
     }
-    if command.aliases.iter().any(|alias| *alias == prefix) {
+    if command.aliases.contains(&prefix) {
         return Some((1, 0));
     }
     if command.name.starts_with(prefix) {
@@ -3881,7 +3879,6 @@ fn slash_match_rank(command: &SlashCommandDef, prefix: &str) -> Option<(u8, usiz
         .aliases
         .iter()
         .find_map(|alias| subsequence_score(alias, prefix).map(|score| (7, score + 100)))
-        .map(|(rank, score)| (rank, score))
 }
 
 fn subsequence_score(haystack: &str, needle: &str) -> Option<usize> {

@@ -1138,11 +1138,8 @@ impl RpcServer {
             }));
         }
         let title = if let Some(session) = live {
-            let title = {
-                let state = lock(&session.state);
-                state.title.clone().unwrap_or_default()
-            };
-            title
+            let state = lock(&session.state);
+            state.title.clone().unwrap_or_default()
         } else {
             let id: SessionId = session_key
                 .parse()

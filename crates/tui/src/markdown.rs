@@ -164,15 +164,16 @@ fn parse_inline_chars(chars: &[char], palette: &Palette, base: Style) -> Vec<Spa
     };
     while index < chars.len() {
         let ch = chars[index];
-        if ch == '\\' && chars.get(index + 1) == Some(&'(') {
-            if let Some(end) = find_unescaped(chars, index + 2, "\\)") {
-                flush(&mut plain, &mut spans);
-                let raw: String = chars[index + 2..end].iter().collect();
-                let converted = tex_to_unicode(&raw);
-                push_math_spans(&mut spans, &converted, palette, base, true);
-                index = end + 2;
-                continue;
-            }
+        if ch == '\\'
+            && chars.get(index + 1) == Some(&'(')
+            && let Some(end) = find_unescaped(chars, index + 2, "\\)")
+        {
+            flush(&mut plain, &mut spans);
+            let raw: String = chars[index + 2..end].iter().collect();
+            let converted = tex_to_unicode(&raw);
+            push_math_spans(&mut spans, &converted, palette, base, true);
+            index = end + 2;
+            continue;
         }
         if ch == '\\' && index + 1 < chars.len() {
             plain.push(chars[index + 1]);
@@ -180,7 +181,7 @@ fn parse_inline_chars(chars: &[char], palette: &Palette, base: Style) -> Vec<Spa
             continue;
         }
         if ch == '`'
-            && let Some(end) = find_unescaped(&chars, index + 1, "`")
+            && let Some(end) = find_unescaped(chars, index + 1, "`")
         {
             flush(&mut plain, &mut spans);
             let code: String = chars[index + 1..end].iter().collect();
@@ -190,8 +191,8 @@ fn parse_inline_chars(chars: &[char], palette: &Palette, base: Style) -> Vec<Spa
         }
         if ch == '!'
             && chars.get(index + 1) == Some(&'[')
-            && let Some(label_end) = find_unescaped(&chars, index + 2, "](")
-            && let Some(url_end) = find_unescaped(&chars, label_end + 2, ")")
+            && let Some(label_end) = find_unescaped(chars, index + 2, "](")
+            && let Some(url_end) = find_unescaped(chars, label_end + 2, ")")
         {
             flush(&mut plain, &mut spans);
             let label: String = chars[index + 2..label_end].iter().collect();
@@ -208,8 +209,8 @@ fn parse_inline_chars(chars: &[char], palette: &Palette, base: Style) -> Vec<Spa
             continue;
         }
         if ch == '['
-            && let Some(label_end) = find_unescaped(&chars, index + 1, "](")
-            && let Some(url_end) = find_unescaped(&chars, label_end + 2, ")")
+            && let Some(label_end) = find_unescaped(chars, index + 1, "](")
+            && let Some(url_end) = find_unescaped(chars, label_end + 2, ")")
         {
             flush(&mut plain, &mut spans);
             let label: String = chars[index + 1..label_end].iter().collect();
@@ -245,7 +246,7 @@ fn parse_inline_chars(chars: &[char], palette: &Palette, base: Style) -> Vec<Spa
             }
         }
         if chars[index..].starts_with(&['~', '~'])
-            && let Some(end) = find_unescaped(&chars, index + 2, "~~")
+            && let Some(end) = find_unescaped(chars, index + 2, "~~")
             && end > index + 2
         {
             flush(&mut plain, &mut spans);
@@ -260,7 +261,7 @@ fn parse_inline_chars(chars: &[char], palette: &Palette, base: Style) -> Vec<Spa
             continue;
         }
         if ch == '~'
-            && let Some(end) = find_unescaped(&chars, index + 1, "~")
+            && let Some(end) = find_unescaped(chars, index + 1, "~")
             && end > index + 1
             && end - index - 1 <= 8
             && chars[index + 1..end]
@@ -291,7 +292,7 @@ fn parse_inline_chars(chars: &[char], palette: &Palette, base: Style) -> Vec<Spa
             None
         };
         if let Some(marker) = bold
-            && let Some(end) = find_unescaped(&chars, index + 2, marker)
+            && let Some(end) = find_unescaped(chars, index + 2, marker)
             && end > index + 2
         {
             let inner_chars = &chars[index + 2..end];
@@ -307,7 +308,7 @@ fn parse_inline_chars(chars: &[char], palette: &Palette, base: Style) -> Vec<Spa
             }
         }
         if chars[index..].starts_with(&['=', '='])
-            && let Some(end) = find_unescaped(&chars, index + 2, "==")
+            && let Some(end) = find_unescaped(chars, index + 2, "==")
             && end > index + 2
         {
             flush(&mut plain, &mut spans);
@@ -333,7 +334,7 @@ fn parse_inline_chars(chars: &[char], palette: &Palette, base: Style) -> Vec<Spa
             None
         };
         if let Some(marker) = italic_marker
-            && let Some(end) = find_unescaped(&chars, index + 1, &marker.to_string())
+            && let Some(end) = find_unescaped(chars, index + 1, &marker.to_string())
             && end > index + 1
             && (marker == '*'
                 || chars
@@ -1167,12 +1168,12 @@ fn table_lines(
 
     let separator_spans = || -> Vec<Span<'static>> {
         let mut spans = vec![Span::styled(" ".repeat(TABLE_PADDING_LEFT), base)];
-        for col in 0..cols {
+        for (col, width) in column_widths.iter().take(cols).enumerate() {
             if col > 0 {
                 spans.push(Span::styled(" ".repeat(COL_GAP), base));
             }
             spans.push(Span::styled(
-                "─".repeat(column_widths[col].max(1)),
+                "─".repeat((*width).max(1)),
                 base.fg(palette.muted),
             ));
         }
@@ -1321,7 +1322,7 @@ fn is_rule(trimmed: &str) -> bool {
 
 fn setext_marker(trimmed: &str) -> bool {
     let compact: String = trimmed.chars().filter(|ch| !ch.is_whitespace()).collect();
-    compact.len() >= 1
+    !compact.is_empty()
         && (compact.chars().all(|ch| ch == '=') || compact.chars().all(|ch| ch == '-'))
         && (compact.starts_with('=') || compact.len() >= 3)
 }
@@ -1365,7 +1366,7 @@ fn trim_starting_math(trimmed: &str) -> Option<(bool, &str)> {
     }
 }
 
-fn math_close_tail<'a>(line: &'a str, dollar: bool) -> Option<&'a str> {
+fn math_close_tail(line: &str, dollar: bool) -> Option<&str> {
     let trimmed_end = line.trim_end();
     let closer = if dollar { "$$" } else { "\\]" };
     let tail = trimmed_end.strip_suffix(closer)?;

@@ -633,6 +633,7 @@ fn replace_scripts(input: &str) -> String {
 }
 
 /// Convert a bounded LaTeX math expression into readable Unicode.
+#[allow(clippy::single_element_loop)]
 pub fn tex_to_unicode(input: &str) -> String {
     let mut value = input.to_owned();
 
