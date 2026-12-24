@@ -49,6 +49,7 @@ use super::{
 
 mod acp;
 mod audit;
+mod browser_admin;
 mod config_admin;
 mod console;
 mod env;
@@ -1625,6 +1626,22 @@ pub(super) fn router(state: GatewayState) -> Router {
         .route(
             "/api/tools/toolsets/{name}",
             put(tools_admin::toggle_toolset),
+        )
+        .route(
+            "/api/tools/browser/status",
+            get(browser_admin::browser_status_route),
+        )
+        .route(
+            "/api/tools/browser/connect",
+            post(browser_admin::browser_connect),
+        )
+        .route(
+            "/api/tools/browser/disconnect",
+            post(browser_admin::browser_disconnect),
+        )
+        .route(
+            "/api/tools/computer-use/status",
+            get(browser_admin::computer_use_status_route),
         )
         .route("/api/tools/terminal/backends", get(terminal_backends))
         .route(

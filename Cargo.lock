@@ -1204,6 +1204,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rusqlite",
+ "rustls",
  "saphyr",
  "saphyr-parser",
  "serde",
@@ -1213,10 +1214,12 @@ dependencies = [
  "subtle",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "toml",
  "unicode-normalization",
  "uuid",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

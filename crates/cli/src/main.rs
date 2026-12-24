@@ -12,6 +12,7 @@ mod checkpoints_cmd;
 mod clipboard_cmd;
 mod compaction;
 mod completion;
+mod computer_use_cmd;
 mod config_cmd;
 mod config_interactive;
 mod connectors_cmd;
@@ -612,10 +613,15 @@ enum Action {
         #[command(subcommand)]
         action: Option<connectors_cmd::ConnectorsAction>,
     },
-    /// Real-profile browsing helpers.
+    /// Browser automation helpers: connect/status CDP or manage real-profile browsing.
     Browser {
         #[command(subcommand)]
         action: Option<browser_cmd::BrowserAction>,
+    },
+    /// Manage the Computer Use (cua-driver) backend status and permissions.
+    ComputerUse {
+        #[command(subcommand)]
+        action: Option<computer_use_cmd::ComputerUseAction>,
     },
     /// Interactively browse stored sessions and pick one to resume.
     Browse {
@@ -4155,7 +4161,12 @@ async fn run() -> Result<()> {
             connectors_cmd::run(&root, action)?;
         }
         Action::Browser { action } => {
-            browser_cmd::run(action)?;
+            let root = profiles.select(cli.profile.as_deref())?;
+            browser_cmd::run(&root, action).await?;
+        }
+        Action::ComputerUse { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            computer_use_cmd::run(&root, action)?;
         }
         Action::Browse { source, limit, all } => {
             sessions_cmd::browse(&profiles, cli.profile.as_deref(), source, limit, all).await?;
