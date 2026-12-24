@@ -11,8 +11,13 @@
 //! control envelopes (verification / terminated / gap) are handled without an agent run.
 
 pub mod coalesce;
+pub mod cron;
+pub mod delivery;
 pub mod filters;
+pub mod mirror;
 pub mod outbound;
+pub mod scripts;
+pub mod subscriptions;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -41,10 +46,13 @@ use crate::registry::{PlatformEntry, PlatformSource};
 use hermes_tools::messaging::PlatformMessenger;
 
 use coalesce::{Coalescer, SettledEvent};
+use cron::{CronTriggerFn, CronTriggerOutcome, CronTriggerRequest};
+use delivery::{DeliveryDestination, GhCommentRequest, GhRunner};
 use filters::{
     apply_route_skills, render_delivery_extra, render_prompt, route_filters_match,
     validate_coalesce_config,
 };
+use scripts::ScriptOutcome;
 
 pub use outbound::{
     DeliveryOutcome, OutboundDelivery, OutboundWebhookDispatcher, OutboundWebhookTarget,
@@ -57,6 +65,7 @@ pub const DEFAULT_PORT: u16 = 8644;
 pub const INSECURE_NO_AUTH: &str = "INSECURE_NO_AUTH";
 pub const DEFAULT_MAX_BODY_BYTES: usize = 1_048_576;
 pub const DEFAULT_RATE_LIMIT: usize = 30;
+pub const DEFAULT_SCRIPT_TIMEOUT_SECONDS: u64 = scripts::DEFAULT_SCRIPT_TIMEOUT_SECONDS;
 pub const RATE_WINDOW_SECONDS: u64 = 60;
 pub const IDEMPOTENCY_TTL_SECONDS: f64 = 3600.0;
 pub const WEBHOOK_REPLAY_WINDOW_SECONDS: f64 = 300.0;
@@ -85,8 +94,23 @@ const BUILTIN_DELIVER_PLATFORMS: &[&str] = &[
     "ntfy",
 ];
 
-fn is_known_delivery_target(target: &str) -> bool {
-    matches!(target, "log" | "github_comment") || BUILTIN_DELIVER_PLATFORMS.contains(&target)
+/// Platforms that left core for a catalog plugin (upstream `LEFT_CORE`): a saved route keeps
+/// loading so a secondary profile's plugin can serve it once installed.
+const LEFT_CORE_DELIVER_PLATFORMS: &[&str] = &[
+    "dingtalk",
+    "feishu",
+    "homeassistant",
+    "qqbot",
+    "wecom",
+    "wecom_callback",
+    "weixin",
+    "yuanbao",
+];
+
+pub fn is_known_delivery_target(target: &str) -> bool {
+    matches!(target, "log" | "github_comment")
+        || BUILTIN_DELIVER_PLATFORMS.contains(&target)
+        || LEFT_CORE_DELIVER_PLATFORMS.contains(&target)
 }
 
 fn usable_secret(secret: Option<&Value>) -> bool {
@@ -165,10 +189,12 @@ fn validate_route(
                 "[webhook] Route '{name}' has deliver_only=true but deliver is '{deliver}'. Direct delivery requires a real target."
             ));
         }
-        if route
-            .get("cron_job")
-            .is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
-        {
+        if route.get("cron_job").is_some_and(|value| match value {
+            Value::String(text) => !text.trim().is_empty(),
+            Value::Number(number) => number.as_f64().is_some_and(|value| value != 0.0),
+            Value::Bool(flag) => *flag,
+            _ => false,
+        }) {
             return Err(format!(
                 "[webhook] Route '{name}' sets both deliver_only and cron_job. They are mutually exclusive."
             ));
@@ -193,6 +219,7 @@ pub struct WebhookConfig {
     pub routes: BTreeMap<String, Value>,
     pub rate_limit: usize,
     pub max_body_bytes: usize,
+    pub script_timeout_seconds: u64,
     pub profile_root: Option<PathBuf>,
 }
 
@@ -205,6 +232,7 @@ impl Default for WebhookConfig {
             routes: BTreeMap::new(),
             rate_limit: DEFAULT_RATE_LIMIT,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            script_timeout_seconds: DEFAULT_SCRIPT_TIMEOUT_SECONDS,
             profile_root: None,
         }
     }
@@ -248,6 +276,15 @@ impl WebhookConfig {
             .and_then(|raw| raw.parse::<usize>().ok())
             .unwrap_or(defaults.max_body_bytes)
             .max(1);
+        let script_timeout_seconds = extra_string(
+            extra,
+            "script_timeout_seconds",
+            "WEBHOOK_SCRIPT_TIMEOUT_SECONDS",
+            env,
+        )
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .unwrap_or(defaults.script_timeout_seconds)
+        .max(1);
         let routes = extra
             .get("routes")
             .and_then(Value::as_object)
@@ -269,6 +306,7 @@ impl WebhookConfig {
             routes,
             rate_limit,
             max_body_bytes,
+            script_timeout_seconds,
             profile_root,
         }
     }
@@ -276,11 +314,7 @@ impl WebhookConfig {
 
 #[derive(Debug, Clone)]
 struct DeliveryInfo {
-    deliver: String,
-    deliver_extra: BTreeMap<String, String>,
-    profile: Option<String>,
-    route: String,
-    mirror: bool,
+    destination: DeliveryDestination,
     created_at: Instant,
 }
 
@@ -291,6 +325,8 @@ struct Inner {
     rate: Mutex<HashMap<String, VecDeque<Instant>>>,
     delivery_info: Mutex<HashMap<String, DeliveryInfo>>,
     messenger: Mutex<Option<Arc<GatewayMessenger>>>,
+    gh_runner: Mutex<Option<GhRunner>>,
+    cron_trigger: Mutex<Option<CronTriggerFn>>,
     inbound: Mutex<Option<InboundSender>>,
     coalescer: OnceLock<Coalescer>,
     connected: Mutex<bool>,
@@ -357,7 +393,19 @@ fn parse_body(raw: &[u8]) -> Option<Value> {
 }
 
 fn dispatchable_target(route: &Value) -> bool {
-    is_known_delivery_target(route_string(route, "deliver").unwrap_or("log"))
+    match route.get("deliver") {
+        None => is_known_delivery_target("log"),
+        Some(Value::String(target)) => is_known_delivery_target(target),
+        Some(_) => false,
+    }
+}
+
+fn route_cron_job(route: &Value) -> Option<String> {
+    match route.get("cron_job")? {
+        Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_owned()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
 }
 
 fn mcp_event_block(route: &Value) -> Option<&Value> {
@@ -422,12 +470,16 @@ pub fn validate_signature(
         ];
         if direct.iter().any(|value| !value.is_empty()) {
             direct
-        } else {
+        } else if !header_str(headers, "webhook-signature").is_empty() {
+            // GitLab sends webhook-id/webhook-timestamp on every delivery; only the signature
+            // header commits a request to Standard Webhooks.
             [
                 header_str(headers, "webhook-id"),
                 header_str(headers, "webhook-timestamp"),
                 header_str(headers, "webhook-signature"),
             ]
+        } else {
+            ["", "", ""]
         }
     };
     let v2 = header_str(headers, "X-Webhook-Signature-V2");
@@ -540,6 +592,37 @@ impl Inner {
         self.config.profile_root.as_deref()
     }
 
+    /// Resolve the profile home a delivery/script/tool executes in. Bare/default routes use the
+    /// launch profile home; `/p/<profile>/` routes resolve to that named profile's directory
+    /// under the state root (matching `hermes_cli.profiles.get_profile_dir`).
+    fn profile_root_for(&self, profile: Option<&str>) -> Option<PathBuf> {
+        let base = self.profile_root()?;
+        let Some(name) = profile
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && *name != "default")
+        else {
+            return Some(base.to_path_buf());
+        };
+        if base.file_name().and_then(|value| value.to_str()) == Some(name)
+            && base
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|value| value.to_str())
+                == Some("profiles")
+        {
+            return Some(base.to_path_buf());
+        }
+        let state_root = base
+            .parent()
+            .filter(|parent| {
+                parent.file_name().and_then(|value| value.to_str()) == Some("profiles")
+            })
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| base.to_path_buf());
+        Some(state_root.join("profiles").join(name))
+    }
+
     fn reload_dynamic_routes(&self) {
         let Some(root) = self.profile_root() else {
             return;
@@ -633,7 +716,17 @@ impl Inner {
         true
     }
 
-    fn record_delivery_id(&self, identity: &str, now: Instant) -> bool {
+    fn record_delivery_id(&self, identity: &str, profile: Option<&str>, now: Instant) -> bool {
+        if let Some(root) = self.profile_root_for(profile) {
+            let ledger = hermes_sqlite::SqliteWebhookLedger::open(root);
+            match ledger.record_delivery(identity, now_epoch(), IDEMPOTENCY_TTL_SECONDS) {
+                Ok(true) => {}
+                Ok(false) => return false,
+                Err(error) => {
+                    eprintln!("[webhook] durable delivery ledger unavailable: {error}");
+                }
+            }
+        }
         let mut seen = self
             .seen
             .lock()
@@ -652,11 +745,26 @@ impl Inner {
         true
     }
 
-    fn release_delivery_id(&self, identity: &str) {
+    fn release_delivery_id_for(&self, identity: &str, profile: Option<&str>) {
         self.seen
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(identity);
+        if let Some(root) = self.profile_root_for(profile) {
+            let ledger = hermes_sqlite::SqliteWebhookLedger::open(root);
+            if let Err(error) = ledger.release_delivery(identity) {
+                eprintln!("[webhook] durable delivery ledger release failed: {error}");
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    fn release_delivery_id(&self, identity: &str) {
+        let profile = identity
+            .split('|')
+            .next()
+            .filter(|profile| !profile.is_empty() && *profile != "default");
+        self.release_delivery_id_for(identity, profile);
     }
 
     fn prune_delivery_info(&self, now: Instant) {
@@ -671,76 +779,207 @@ impl Inner {
         info.retain(|_, entry| now.duration_since(entry.created_at) < ttl);
     }
 
-    fn home_channel(&self, platform: &str) -> Option<crate::settings::HomeChannel> {
-        let root = self.profile_root()?;
+    fn home_channel(
+        &self,
+        root: Option<&Path>,
+        platform: &str,
+    ) -> Option<crate::settings::HomeChannel> {
+        let root = root.or_else(|| self.profile_root())?;
         let env = |name: &str| hermes_config::credentials::get(name);
         let settings = crate::settings::GatewaySettings::load(root, &env).ok()?;
         settings.home_channel(platform)
     }
 
+    async fn deliver_github_comment(
+        &self,
+        destination: &DeliveryDestination,
+        content: &str,
+    ) -> SendResult {
+        let target = match delivery::validate_github_comment(&destination.deliver_extra) {
+            Ok(target) => target,
+            Err(error) => {
+                eprintln!("[webhook] github_comment delivery rejected: {error}");
+                return SendResult::failed(error, SendErrorKind::BadFormat);
+            }
+        };
+        let profile_root = self.profile_root_for(destination.profile.as_deref());
+        let (strip_inherited_github_tokens, github_env) = delivery::resolve_profile_github_env(
+            profile_root.as_deref(),
+            destination.profile.as_deref(),
+        );
+        let request = GhCommentRequest {
+            repo: target.repo.clone(),
+            pr_number: target.pr_number,
+            body: content.to_owned(),
+            profile: destination.profile.clone(),
+            strip_inherited_github_tokens,
+            github_env,
+        };
+        let runner = self
+            .gh_runner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(delivery::default_gh_runner);
+        let result = runner(request).await;
+        if result.success {
+            eprintln!(
+                "[webhook] Posted comment on {}#{}",
+                target.repo, target.pr_number
+            );
+        } else {
+            eprintln!(
+                "[webhook] github_comment delivery failed: {}",
+                result.error.as_deref().unwrap_or("unknown error")
+            );
+        }
+        result
+    }
+
+    async fn deliver_cross_platform(
+        &self,
+        platform: &str,
+        destination: &DeliveryDestination,
+        content: &str,
+    ) -> SendResult {
+        let profile_root = self.profile_root_for(destination.profile.as_deref());
+        let mut thread = destination.thread_id().map(str::to_owned);
+        let chat_id = match destination.chat_id() {
+            Some(chat_id) => chat_id.to_owned(),
+            None => match self.home_channel(profile_root.as_deref(), platform) {
+                Some(home) => {
+                    if thread.is_none() {
+                        thread = home.thread_id;
+                    }
+                    home.chat_id
+                }
+                None => {
+                    return SendResult::failed(
+                        format!("No chat_id or home channel for {platform}"),
+                        SendErrorKind::NotFound,
+                    );
+                }
+            },
+        };
+        let messenger = self
+            .messenger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(messenger) = messenger else {
+            return SendResult::failed(
+                "No gateway runner for cross-platform delivery",
+                SendErrorKind::NotFound,
+            );
+        };
+        let target = match thread.as_deref() {
+            Some(thread) => format!("{platform}:{chat_id}:{thread}"),
+            None => format!("{platform}:{chat_id}"),
+        };
+        match messenger.send_agent_message(&target, content, false).await {
+            Ok(delivery) => {
+                if destination.mirror {
+                    let mirrored = mirror::mirror_delivery(
+                        profile_root.as_deref(),
+                        platform,
+                        &chat_id,
+                        &destination.route,
+                        content,
+                        thread.as_deref(),
+                    );
+                    if mirrored {
+                        eprintln!(
+                            "[webhook] Route '{}' delivery mirrored into {platform}:{chat_id} session",
+                            destination.route
+                        );
+                    } else {
+                        eprintln!(
+                            "[webhook] Route '{}' delivery not mirrored into {platform}:{chat_id} session",
+                            destination.route
+                        );
+                    }
+                }
+                SendResult::ok(delivery.message_id)
+            }
+            Err(error) => SendResult::failed(error, SendErrorKind::Unknown),
+        }
+    }
+
     async fn deliver_message(
         &self,
-        deliver: &str,
-        extra: &BTreeMap<String, String>,
+        destination: &DeliveryDestination,
         content: &str,
-        _profile: Option<&str>,
     ) -> SendResult {
-        match deliver {
+        match destination.deliver.as_str() {
             "log" => {
                 eprintln!("[webhook] Response ({} chars)", content.len());
                 SendResult::ok(None)
             }
-            "github_comment" => SendResult::failed(
-                "github_comment delivery is not supported in this port",
-                SendErrorKind::Unknown,
-            ),
+            "github_comment" => self.deliver_github_comment(destination, content).await,
             other => {
-                let mut thread = extra
-                    .get("message_thread_id")
-                    .or_else(|| extra.get("thread_id"))
-                    .filter(|value| !value.is_empty())
-                    .cloned();
-                let chat_id = match extra
-                    .get("chat_id")
-                    .filter(|value| !value.trim().is_empty())
-                {
-                    Some(chat_id) => chat_id.clone(),
-                    None => match self.home_channel(other) {
-                        Some(home) => {
-                            if thread.is_none() {
-                                thread = home.thread_id;
-                            }
-                            home.chat_id
-                        }
-                        None => {
-                            return SendResult::failed(
-                                format!("No chat_id or home channel for {other}"),
-                                SendErrorKind::NotFound,
-                            );
-                        }
-                    },
-                };
-                let messenger = self
-                    .messenger
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-                let Some(messenger) = messenger else {
-                    return SendResult::failed(
-                        "No gateway runner for cross-platform delivery",
-                        SendErrorKind::NotFound,
-                    );
-                };
-                let target = match thread.as_deref() {
-                    Some(thread) => format!("{other}:{chat_id}:{thread}"),
-                    None => format!("{other}:{chat_id}"),
-                };
-                match messenger.send_agent_message(&target, content, false).await {
-                    Ok(delivery) => SendResult::ok(delivery.message_id),
-                    Err(error) => SendResult::failed(error, SendErrorKind::Unknown),
-                }
+                self.deliver_cross_platform(other, destination, content)
+                    .await
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fire_cron_trigger(
+        &self,
+        profile: Option<String>,
+        route_name: &str,
+        job_ref: &str,
+        prompt: &str,
+        event_type: &str,
+        delivery_id: &str,
+    ) {
+        let profile_root = self
+            .profile_root_for(profile.as_deref())
+            .or_else(hermes_config::credentials::active_root);
+        let trigger = self
+            .cron_trigger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let profile_root = match (profile_root, trigger.is_some()) {
+            (Some(root), _) => root,
+            (None, false) => {
+                eprintln!(
+                    "[webhook] cron-trigger failed job={job_ref} route={route_name}: no profile root configured"
+                );
+                return;
+            }
+            (None, true) => PathBuf::new(),
+        };
+        let event_context = cron::event_context(event_type, route_name, prompt);
+        eprintln!(
+            "[webhook] cron-trigger event={event_type} route={route_name} job={job_ref} delivery={delivery_id}"
+        );
+        let request = CronTriggerRequest {
+            profile_root,
+            job_ref: job_ref.to_owned(),
+            event_type: event_type.to_owned(),
+            route_name: route_name.to_owned(),
+            prompt: prompt.to_owned(),
+            delivery_id: delivery_id.to_owned(),
+            event_context,
+        };
+        let trigger = trigger.unwrap_or_else(cron::default_cron_trigger);
+        let job = job_ref.to_owned();
+        let route = route_name.to_owned();
+        tokio::spawn(async move {
+            match trigger(request).await {
+                Ok(CronTriggerOutcome::Queued) => {}
+                Ok(CronTriggerOutcome::NotFound) => {
+                    eprintln!(
+                        "[webhook] cron-trigger job={job} route={route} did not complete cleanly: job not found"
+                    );
+                }
+                Err(error) => {
+                    eprintln!("[webhook] cron-trigger failed job={job} route={route}: {error}");
+                }
+            }
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -759,10 +998,9 @@ impl Inner {
             route_name,
             delivery_id,
         );
-        let deliver = route_string(route_config, "deliver")
-            .unwrap_or("log")
-            .to_owned();
         let extra = render_delivery_extra(route_config.get("deliver_extra"), payload);
+        let destination =
+            DeliveryDestination::from_route(route_config, extra, route_name, profile.clone());
         let now = Instant::now();
         {
             let mut info = self
@@ -772,11 +1010,7 @@ impl Inner {
             info.insert(
                 identity.clone(),
                 DeliveryInfo {
-                    deliver,
-                    deliver_extra: extra,
-                    profile: profile.clone(),
-                    route: route_name.to_owned(),
-                    mirror: route_bool(route_config, "mirror_to_session", false),
+                    destination,
                     created_at: now,
                 },
             );
@@ -832,14 +1066,17 @@ impl Inner {
                 "[webhook] Coalesced delivery {delivery_id} on route {} was not admitted",
                 event.route_name
             );
-            self.release_delivery_id(&identity);
+            self.release_delivery_id_for(&identity, event.profile.as_deref());
             for superseded in &event.superseded {
-                self.release_delivery_id(&format!(
-                    "{}|{}|{}",
-                    event.profile.as_deref().unwrap_or("default"),
-                    event.route_name,
-                    superseded
-                ));
+                self.release_delivery_id_for(
+                    &format!(
+                        "{}|{}|{}",
+                        event.profile.as_deref().unwrap_or("default"),
+                        event.route_name,
+                        superseded
+                    ),
+                    event.profile.as_deref(),
+                );
             }
         }
     }
@@ -926,6 +1163,9 @@ async fn handle_webhook(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let request_profile = request_profile
+        .map(|profile| profile.trim().to_owned())
+        .filter(|profile| !profile.is_empty());
     let Some(route_config) = inner.route(&route_name) else {
         return error_response(
             StatusCode::NOT_FOUND,
@@ -985,7 +1225,7 @@ async fn handle_webhook(
     if !inner.record_rate_limit_hit(&route_name, now_instant) {
         return error_response(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
     }
-    let Some(payload) = parse_body(&body) else {
+    let Some(mut payload) = parse_body(&body) else {
         return error_response(StatusCode::BAD_REQUEST, "Cannot parse body");
     };
     let profile = request_profile.clone();
@@ -1083,30 +1323,42 @@ async fn handle_webhook(
             json!({"status": "ignored", "event": event_type}),
         );
     }
+    let route_profile_root = inner.profile_root_for(profile.as_deref());
     if !route_filters_match(
         &route_config,
         &payload,
         &event_type,
         &headers,
-        inner.profile_root(),
+        route_profile_root.as_deref(),
     ) {
         return json_response(
             StatusCode::OK,
             json!({"status": "ignored", "reason": "filter", "route": route_name}),
         );
     }
-    if route_config
+    if let Some(script) = route_config
         .get("script")
         .and_then(Value::as_str)
-        .is_some_and(|script| !script.trim().is_empty())
+        .map(str::trim)
+        .filter(|script| !script.is_empty())
     {
-        eprintln!(
-            "[webhook] Route '{route_name}' configures a script; route script transforms are not supported in this port — ignoring event"
-        );
-        return json_response(
-            StatusCode::OK,
-            json!({"status": "ignored", "reason": "script", "route": route_name}),
-        );
+        match scripts::run_route_script(
+            route_profile_root.as_deref(),
+            script,
+            &payload,
+            inner.config.script_timeout_seconds,
+        )
+        .await
+        {
+            ScriptOutcome::Continue(transformed) => payload = transformed,
+            ScriptOutcome::Ignore { .. } => {
+                eprintln!("[webhook] script ignored event={event_type} route={route_name}");
+                return json_response(
+                    StatusCode::OK,
+                    json!({"status": "ignored", "reason": "script", "route": route_name}),
+                );
+            }
+        }
     }
     let prompt = render_mcp_event_prompt(&route_config, &payload, &event_type, &route_name)
         .unwrap_or_else(|| {
@@ -1117,13 +1369,11 @@ async fn handle_webhook(
                 &route_name,
             )
         });
-    let prompt = if route_config
-        .get("cron_job")
-        .is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
-    {
+    let cron_job = route_cron_job(&route_config);
+    let prompt = if cron_job.is_some() {
         prompt
     } else {
-        apply_route_skills(inner.profile_root(), &prompt, &route_config)
+        apply_route_skills(route_profile_root.as_deref(), &prompt, &route_config)
     };
     let now = now_epoch();
     let identity = format!(
@@ -1132,31 +1382,42 @@ async fn handle_webhook(
         route_name,
         delivery_id
     );
-    if !inner.record_delivery_id(&identity, Instant::now()) {
+    if !inner.record_delivery_id(&identity, profile.as_deref(), Instant::now()) {
         return json_response(
             StatusCode::OK,
             json!({"status": "duplicate", "delivery_id": delivery_id}),
         );
     }
-    if route_config
-        .get("cron_job")
-        .is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
-    {
-        return error_response(
-            StatusCode::NOT_IMPLEMENTED,
-            "cron_job webhook triggers are not supported in this port",
+    if let Some(job_ref) = cron_job.as_deref() {
+        inner.fire_cron_trigger(
+            profile.clone(),
+            &route_name,
+            job_ref,
+            &prompt,
+            &event_type,
+            &delivery_id,
+        );
+        return json_response(
+            StatusCode::ACCEPTED,
+            json!({
+                "status": "accepted",
+                "route": route_name,
+                "cron_job": job_ref,
+                "event": event_type,
+                "delivery_id": delivery_id
+            }),
         );
     }
     let deliver = route_string(&route_config, "deliver").unwrap_or("log");
     if route_bool(&route_config, "deliver_only", false) {
         let extra = render_delivery_extra(route_config.get("deliver_extra"), &payload);
+        let destination =
+            DeliveryDestination::from_route(&route_config, extra, &route_name, profile.clone());
         eprintln!(
             "[webhook] direct-deliver event={event_type} route={route_name} target={deliver} msg_len={} delivery={delivery_id}",
             prompt.len()
         );
-        let result = inner
-            .deliver_message(deliver, &extra, &prompt, profile.as_deref())
-            .await;
+        let result = inner.deliver_message(&destination, &prompt).await;
         if result.success {
             return json_response(
                 StatusCode::OK,
@@ -1209,7 +1470,7 @@ async fn handle_webhook(
             json!({"status": "accepted", "route": route_name, "event": event_type, "delivery_id": delivery_id}),
         ),
         Err(error) => {
-            inner.release_delivery_id(&identity);
+            inner.release_delivery_id_for(&identity, profile.as_deref());
             eprintln!("[webhook] admission failed for {route_name}: {error:#}");
             error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1231,6 +1492,8 @@ impl WebhookPlatform {
             rate: Mutex::default(),
             delivery_info: Mutex::default(),
             messenger: Mutex::default(),
+            gh_runner: Mutex::default(),
+            cron_trigger: Mutex::default(),
             inbound: Mutex::default(),
             coalescer: OnceLock::new(),
             connected: Mutex::new(false),
@@ -1270,6 +1533,24 @@ impl WebhookPlatform {
             .messenger
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(messenger);
+    }
+
+    /// Override the `github_comment` CLI runner (tests and embedders).
+    pub fn set_gh_runner(&self, runner: GhRunner) {
+        *self
+            .inner
+            .gh_runner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(runner);
+    }
+
+    /// Override the `cron_job` route trigger (tests and embedders).
+    pub fn set_cron_trigger(&self, trigger: CronTriggerFn) {
+        *self
+            .inner
+            .cron_trigger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(trigger);
     }
 
     pub fn fatal_error(&self) -> Option<(String, String, bool)> {
@@ -1444,6 +1725,10 @@ impl Platform for WebhookPlatform {
         _reply_to: Option<&str>,
         _metadata: Option<&Value>,
     ) -> SendResult {
+        if delivery::is_autonomous_silence_response(content) {
+            eprintln!("[webhook] Response for {chat_id} is a silence marker — not delivering");
+            return SendResult::ok(None);
+        }
         let info = self
             .inner
             .delivery_info
@@ -1458,15 +1743,7 @@ impl Platform for WebhookPlatform {
                 SendErrorKind::Forbidden,
             );
         };
-        let _ = (&info.profile, &info.route, info.mirror);
-        self.inner
-            .deliver_message(
-                &info.deliver,
-                &info.deliver_extra,
-                content,
-                info.profile.as_deref(),
-            )
-            .await
+        self.inner.deliver_message(&info.destination, content).await
     }
 
     async fn chat_info(&self, chat_id: &str) -> Value {

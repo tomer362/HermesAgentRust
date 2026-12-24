@@ -66,6 +66,7 @@ pub(super) use session_depth::{
 };
 mod skills_admin;
 mod tools_admin;
+mod webhooks;
 mod workspaces;
 mod ws;
 
@@ -1607,6 +1608,19 @@ pub(super) fn router(state: GatewayState) -> Router {
             get(env::get_env).put(env::put_env).delete(env::delete_env),
         )
         .route("/api/env/reveal", post(env::reveal_env))
+        .route(
+            "/api/webhooks",
+            get(webhooks::list_webhooks).post(webhooks::create_webhook),
+        )
+        .route("/api/webhooks/enable", post(webhooks::enable_webhooks))
+        .route(
+            "/api/webhooks/{name}",
+            axum::routing::delete(webhooks::delete_webhook),
+        )
+        .route(
+            "/api/webhooks/{name}/enabled",
+            put(webhooks::set_webhook_enabled),
+        )
         .route("/api/model/info", get(models_admin::model_info))
         .route(
             "/api/model/recommended-default",

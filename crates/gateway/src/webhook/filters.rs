@@ -69,23 +69,115 @@ fn resolve_field(
     Some(current)
 }
 
-fn stringify(value: &Value) -> String {
+fn canonical_json(value: &Value) -> Value {
     match value {
-        Value::String(text) => text.clone(),
-        Value::Null => "null".to_owned(),
-        Value::Bool(true) => "True".to_owned(),
-        Value::Bool(false) => "False".to_owned(),
-        Value::Number(number) => number.to_string(),
-        other => serde_json::to_string(other).unwrap_or_default(),
+        Value::Object(map) => {
+            let mut sorted = Map::new();
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|left, right| left.0.cmp(right.0));
+            for (key, item) in entries {
+                sorted.insert(key.clone(), canonical_json(item));
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical_json).collect()),
+        other => other.clone(),
     }
 }
 
+fn stringify(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Null => "None".to_owned(),
+        Value::Bool(true) => "True".to_owned(),
+        Value::Bool(false) => "False".to_owned(),
+        Value::Number(number) => number.to_string(),
+        other => serde_json::to_string(&canonical_json(other)).unwrap_or_default(),
+    }
+}
+
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => number.as_f64().is_some_and(|value| value != 0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+    }
+}
+
+pub(crate) fn expand_env_vars(raw: &str) -> String {
+    let mut out = String::new();
+    let chars: Vec<char> = raw.chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] != '$' {
+            out.push(chars[index]);
+            index += 1;
+            continue;
+        }
+        if chars.get(index + 1) == Some(&'{') {
+            let mut cursor = index + 2;
+            let mut name = String::new();
+            while cursor < chars.len() && chars[cursor] != '}' {
+                name.push(chars[cursor]);
+                cursor += 1;
+            }
+            if cursor < chars.len()
+                && chars[cursor] == '}'
+                && !name.is_empty()
+                && name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            {
+                match std::env::var(&name) {
+                    Ok(value) => out.push_str(&value),
+                    Err(_) => out.extend(chars[index..=cursor].iter()),
+                }
+                index = cursor + 1;
+                continue;
+            }
+        }
+        if chars
+            .get(index + 1)
+            .is_some_and(|ch| ch.is_ascii_alphabetic() || *ch == '_')
+        {
+            let mut cursor = index + 1;
+            let mut name = String::new();
+            while cursor < chars.len()
+                && (chars[cursor].is_ascii_alphanumeric() || chars[cursor] == '_')
+            {
+                name.push(chars[cursor]);
+                cursor += 1;
+            }
+            match std::env::var(&name) {
+                Ok(value) => out.push_str(&value),
+                Err(_) => out.extend(chars[index..cursor].iter()),
+            }
+            index = cursor;
+            continue;
+        }
+        out.push(chars[index]);
+        index += 1;
+    }
+    out
+}
+
 fn resolve_profile_path(raw: &str, profile: Option<&Path>) -> Option<PathBuf> {
+    let raw = expand_env_vars(raw.trim());
     let raw = raw.trim();
     if raw.is_empty() {
         return None;
     }
-    let profile = profile?;
+    let owned;
+    let profile = match profile {
+        Some(profile) => profile,
+        None => {
+            owned = hermes_config::credentials::active_root()?;
+            &owned
+        }
+    };
     if raw == "~/.hermes" || raw.starts_with("~/.hermes/") {
         return Some(if raw == "~/.hermes" {
             profile.to_path_buf()
@@ -93,11 +185,19 @@ fn resolve_profile_path(raw: &str, profile: Option<&Path>) -> Option<PathBuf> {
             profile.join(&raw["~/.hermes/".len()..])
         });
     }
-    let path = PathBuf::from(raw);
-    if path.is_absolute() {
-        Some(path)
+    let expanded = if raw == "~" {
+        PathBuf::from(std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?)
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(|home| PathBuf::from(home).join(rest))?
     } else {
-        Some(profile.join(path))
+        PathBuf::from(raw)
+    };
+    if expanded.is_absolute() {
+        Some(expanded)
+    } else {
+        Some(profile.join(expanded))
     }
 }
 
@@ -127,10 +227,13 @@ fn op_contains(value: Option<&Value>, needle: &Value) -> bool {
         return false;
     };
     match value {
-        Value::Array(items) => items.contains(needle),
+        Value::Array(items) => items.iter().any(|item| value_equals(item, needle)),
         Value::Object(map) => {
-            let key = stringify(needle);
-            map.contains_key(&key)
+            if let Value::String(key) = needle {
+                map.contains_key(key)
+            } else {
+                map.contains_key(&stringify(needle))
+            }
         }
         other => stringify(other).contains(&stringify(needle)),
     }
@@ -148,6 +251,24 @@ fn op_regex(value: Option<&Value>, pattern: &Value) -> bool {
 }
 
 fn value_equals(left: &Value, right: &Value) -> bool {
+    if left.is_number() && right.is_number() {
+        return left.as_f64() == right.as_f64();
+    }
+    if let (Value::Array(left), Value::Array(right)) = (left, right) {
+        return left.len() == right.len()
+            && left
+                .iter()
+                .zip(right.iter())
+                .all(|(left, right)| value_equals(left, right));
+    }
+    if let (Value::Object(left), Value::Object(right)) = (left, right) {
+        return left.len() == right.len()
+            && left.iter().all(|(key, left_value)| {
+                right
+                    .get(key)
+                    .is_some_and(|right_value| value_equals(left_value, right_value))
+            });
+    }
     left == right
 }
 
@@ -188,7 +309,7 @@ fn filter_matches(
         return value.is_none();
     }
     if let Some(exists) = spec.get("exists") {
-        let expected = exists.as_bool().unwrap_or(false);
+        let expected = truthy(exists);
         return value.is_some() == expected;
     }
     if let Some(equals) = spec.get("equals") {
@@ -201,9 +322,10 @@ fn filter_matches(
         return op_contains(value.as_ref(), contains);
     }
     if let Some(list) = spec.get("in") {
-        return value
-            .as_ref()
-            .is_some_and(|v| list.as_array().is_some_and(|items| items.contains(v)));
+        return value.as_ref().is_some_and(|v| {
+            list.as_array()
+                .is_some_and(|items| items.iter().any(|item| value_equals(item, v)))
+        });
     }
     if let Some(path) = spec.get("in_file") {
         let Some(value) = value else {
@@ -213,7 +335,7 @@ fn filter_matches(
             .as_str()
             .map(|path| in_file_values(path, profile))
             .unwrap_or_default();
-        return values.iter().any(|item| item == &value);
+        return values.iter().any(|item| value_equals(item, &value));
     }
     if let Some(pattern) = spec.get("regex") {
         return op_regex(value.as_ref(), pattern);
@@ -328,6 +450,7 @@ pub fn validate_coalesce_config(route_name: &str, route: &Value) -> Result<(), S
     for exclusive in ["deliver_only", "cron_job"] {
         let set = match route.get(exclusive) {
             Some(Value::Bool(flag)) => *flag,
+            Some(Value::Number(number)) => number.as_f64().is_some_and(|value| value != 0.0),
             Some(Value::String(text)) => !text.is_empty(),
             _ => false,
         };
