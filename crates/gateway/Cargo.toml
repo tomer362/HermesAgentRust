@@ -15,6 +15,7 @@ axum = { version = "0.8", features = ["ws"] }
 chrono.workspace = true
 chrono-tz.workspace = true
 futures-util = "0.3"
+hermes-acp.workspace = true
 hermes-config.workspace = true
 hermes-exec.workspace = true
 hermes-rpc.workspace = true

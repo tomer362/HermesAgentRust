@@ -13,7 +13,10 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-const TRANSIENT_DIRS: &[&str] = &[
+pub mod ops;
+pub mod optional;
+
+pub(crate) const TRANSIENT_DIRS: &[&str] = &[
     ".git",
     ".hub",
     ".archive",
@@ -130,7 +133,7 @@ pub fn dir_hash(directory: &Path) -> String {
     hex(&hasher.finalize())
 }
 
-fn copy_dir(src: &Path, dest: &Path) -> Result<(), String> {
+pub(crate) fn copy_dir(src: &Path, dest: &Path) -> Result<(), String> {
     fs::create_dir_all(dest).map_err(|error| error.to_string())?;
     for entry in fs::read_dir(src)
         .map_err(|error| error.to_string())?
@@ -178,7 +181,7 @@ fn replace_dir(src: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn frontmatter_name(skill_md: &Path) -> Option<String> {
+pub(crate) fn frontmatter_name(skill_md: &Path) -> Option<String> {
     let bytes = fs::read(skill_md).ok()?;
     let text = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
     let mut lines = text.trim_start_matches('\u{feff}').lines();
@@ -200,7 +203,7 @@ fn frontmatter_name(skill_md: &Path) -> Option<String> {
     None
 }
 
-fn discover_bundled(bundled_dir: &Path) -> Vec<(String, PathBuf)> {
+pub(crate) fn discover_bundled(bundled_dir: &Path) -> Vec<(String, PathBuf)> {
     let mut found = Vec::new();
     if !bundled_dir.is_dir() {
         return found;
@@ -243,7 +246,7 @@ fn discover_bundled(bundled_dir: &Path) -> Vec<(String, PathBuf)> {
     found
 }
 
-fn suppressed_names(profile: &Path) -> BTreeSet<String> {
+pub(crate) fn suppressed_names(profile: &Path) -> BTreeSet<String> {
     let path = profile.join("skills").join(".curator_suppressed");
     fs::read_to_string(path)
         .map(|text| {
@@ -278,9 +281,67 @@ pub struct SyncSummary {
     pub user_modified: Vec<String>,
     pub suppressed: Vec<String>,
     pub shadowed_by_external: Vec<String>,
+    pub relocated: Vec<String>,
     pub cleaned: Vec<String>,
     pub total_bundled: usize,
     pub opted_out: bool,
+}
+
+/// Hub lock install paths (POSIX relative under `skills/`): owned by the hub and never relocated
+/// or renamed by bundled sync.
+fn hub_install_paths(profile: &Path) -> BTreeSet<String> {
+    let path = profile.join("skills").join(".hub").join("lock.json");
+    let Ok(text) = fs::read_to_string(path) else {
+        return BTreeSet::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else {
+        return BTreeSet::new();
+    };
+    parsed
+        .get("installed")
+        .and_then(Value::as_object)
+        .map(|installed| {
+            installed
+                .values()
+                .filter_map(|entry| entry.get("install_path").and_then(Value::as_str))
+                .map(|path| path.trim_matches('/').to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A pristine copy of a renamed/recategorized bundled skill still sitting at its old path.
+/// Matches the manifest origin hash, skips hub-owned paths and user-modified copies, and returns
+/// `(old_path, new_dest)` when a unique candidate exists.
+fn find_relocatable_copy(
+    profile: &Path,
+    skills_dir: &Path,
+    name: &str,
+    dest: &Path,
+    origin_hash: &str,
+) -> Option<PathBuf> {
+    let hub_paths = hub_install_paths(profile);
+    let mut candidates = Vec::new();
+    for (found_name, dir) in discover_bundled(skills_dir) {
+        if found_name != name || dir == dest {
+            continue;
+        }
+        let Ok(rel) = dir.strip_prefix(skills_dir) else {
+            continue;
+        };
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        if hub_paths.contains(&rel) {
+            continue;
+        }
+        if dir_hash(&dir) == origin_hash {
+            candidates.push(dir);
+        }
+    }
+    if candidates.len() == 1 {
+        candidates.pop()
+    } else {
+        None
+    }
 }
 
 /// Sync bundled skills into the profile's `skills/` tree using `.bundled_manifest`.
@@ -347,14 +408,39 @@ pub fn sync_skills(profile: &Path, bundled_dir: &Path, quiet: bool) -> Result<Sy
                 }
             }
             Some(origin) => {
-                if !dest.exists() {
-                    summary.skipped += 1;
-                    continue;
-                }
                 if origin.is_empty() {
+                    if !dest.exists() {
+                        summary.skipped += 1;
+                        continue;
+                    }
                     manifest.insert(name.clone(), dir_hash(&dest));
                     summary.skipped += 1;
                     continue;
+                }
+                if !dest.exists() {
+                    let Some(old_copy) =
+                        find_relocatable_copy(profile, &skills_dir, name, &dest, origin)
+                    else {
+                        summary.skipped += 1;
+                        continue;
+                    };
+                    if let Some(parent) = dest.parent()
+                        && let Err(error) = fs::create_dir_all(parent)
+                    {
+                        if !quiet {
+                            println!("  ! Failed to relocate {name}: {error}");
+                        }
+                        summary.skipped += 1;
+                        continue;
+                    }
+                    if let Err(error) = fs::rename(&old_copy, &dest) {
+                        if !quiet {
+                            println!("  ! Failed to relocate {name}: {error}");
+                        }
+                        summary.skipped += 1;
+                        continue;
+                    }
+                    summary.relocated.push(name.clone());
                 }
                 if *origin == source_hash {
                     summary.skipped += 1;
@@ -691,5 +777,116 @@ mod tests {
         assert!(opted.updated.is_empty());
         let kept = fs::read_to_string(profile.path().join("skills/cat/demo/SKILL.md")).unwrap();
         assert!(kept.contains("Body."), "kept={kept:?}");
+    }
+    #[test]
+    fn rename_relocates_unmodified_copy_and_leaves_modified_or_hub_owned_alone() {
+        let bundled = tempfile::tempdir().unwrap();
+        let profile = profile_dir();
+        let skills = profile.path().join("skills");
+        // Old path copy, unmodified.
+        let old_dir = skills.join("oldcat/moved-skill");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::write(
+            old_dir.join("SKILL.md"),
+            "---\nname: moved-skill\ndescription: Demo bundled skill.\n---\nOriginal.\n",
+        )
+        .unwrap();
+        let origin_hash = dir_hash(&old_dir);
+        fs::create_dir_all(&skills).unwrap();
+        write_manifest(
+            profile.path(),
+            &[("moved-skill".to_owned(), origin_hash.clone())]
+                .into_iter()
+                .collect(),
+        )
+        .unwrap();
+        let new_src = source_skill(bundled.path(), "moved-skill", "Updated upstream.");
+        let _ = new_src;
+        // bundled helper creates cat/moved-skill; move to newcat/moved-skill.
+        let cat_src = bundled.path().join("cat/moved-skill");
+        let newcat_src = bundled.path().join("newcat/moved-skill");
+        fs::create_dir_all(newcat_src.parent().unwrap()).unwrap();
+        fs::rename(&cat_src, &newcat_src).unwrap();
+        let summary = sync_skills(profile.path(), bundled.path(), true).unwrap();
+        assert_eq!(summary.relocated, ["moved-skill"]);
+        assert_eq!(summary.updated, ["moved-skill"]);
+        let new_dest = skills.join("newcat/moved-skill");
+        assert!(new_dest.join("SKILL.md").is_file());
+        assert!(!old_dir.exists());
+        assert!(
+            fs::read_to_string(new_dest.join("SKILL.md"))
+                .unwrap()
+                .contains("Updated upstream.")
+        );
+
+        // User-modified copy is not relocated.
+        let profile2 = profile_dir();
+        let skills2 = profile2.path().join("skills");
+        let edited = skills2.join("oldcat/moved-skill");
+        fs::create_dir_all(&edited).unwrap();
+        fs::write(
+            edited.join("SKILL.md"),
+            "---\nname: moved-skill\n---\nUser edits.\n",
+        )
+        .unwrap();
+        let edited_hash = dir_hash(&skills2.join("oldcat/moved-skill"));
+        // Manifest holds the pristine origin hash (different from edited copy).
+        let bundled2 = tempfile::tempdir().unwrap();
+        let src2 = source_skill(bundled2.path(), "moved-skill", "Stock.");
+        let stock_hash = dir_hash(&src2);
+        let _ = src2;
+        write_manifest(
+            profile2.path(),
+            &[("moved-skill".to_owned(), stock_hash)]
+                .into_iter()
+                .collect(),
+        )
+        .unwrap();
+        let new2 = bundled2.path().join("newcat/moved-skill");
+        fs::create_dir_all(new2.parent().unwrap()).unwrap();
+        fs::rename(bundled2.path().join("cat/moved-skill"), &new2).unwrap();
+        let summary2 = sync_skills(profile2.path(), bundled2.path(), true).unwrap();
+        assert!(summary2.relocated.is_empty());
+        assert!(edited.join("SKILL.md").is_file());
+        assert!(
+            fs::read_to_string(edited.join("SKILL.md"))
+                .unwrap()
+                .contains("User edits.")
+        );
+        let _ = edited_hash;
+
+        // Hub-owned path is never relocated even when content matches origin.
+        let profile3 = profile_dir();
+        let skills3 = profile3.path().join("skills");
+        let hub_dir = skills3.join("oldcat/hub-skill");
+        fs::create_dir_all(&hub_dir).unwrap();
+        fs::write(
+            hub_dir.join("SKILL.md"),
+            "---\nname: hub-skill\n---\nHub.\n",
+        )
+        .unwrap();
+        let hub_hash = dir_hash(&hub_dir);
+        update_manifest(profile3.path(), "hub-skill", &hub_hash);
+        fs::create_dir_all(skills3.join(".hub")).unwrap();
+        fs::write(
+            skills3.join(".hub/lock.json"),
+            json!({"version": 1, "installed": {"hub-skill": {"install_path": "oldcat/hub-skill"}}})
+                .to_string(),
+        )
+        .unwrap();
+        let bundled3 = tempfile::tempdir().unwrap();
+        source_skill(bundled3.path(), "hub-skill", "Stock hub.");
+        let hub_new = bundled3.path().join("newcat/hub-skill");
+        fs::create_dir_all(hub_new.parent().unwrap()).unwrap();
+        fs::rename(bundled3.path().join("cat/hub-skill"), &hub_new).unwrap();
+        let summary3 = sync_skills(profile3.path(), bundled3.path(), true).unwrap();
+        assert!(summary3.relocated.is_empty());
+        assert!(hub_dir.exists());
+    }
+
+    fn update_manifest(profile: &Path, name: &str, hash: &str) {
+        let mut manifest = read_manifest(profile);
+        manifest.insert(name.to_owned(), hash.to_owned());
+        write_manifest(profile, &manifest).unwrap();
     }
 }

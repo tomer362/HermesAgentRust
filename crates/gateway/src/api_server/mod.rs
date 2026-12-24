@@ -317,6 +317,8 @@ struct GatewayState {
     metrics: Arc<ApiMetrics>,
     /// JSON-RPC chat server shared by authenticated dashboard `/api/ws` connections.
     ws_chat: Arc<hermes_rpc::RpcServer>,
+    /// Multi-viewer ACP relay shared by authenticated dashboard `/api/acp` connections.
+    acp: Arc<hermes_acp::AcpServer>,
 }
 
 impl GatewayState {
@@ -368,7 +370,10 @@ impl GatewayState {
                     .context("initialize dashboard authentication")?,
             ),
             metrics: Arc::new(ApiMetrics::default()),
-            ws_chat: Arc::new(hermes_rpc::RpcServer::with_profile_backend(profile_root)),
+            ws_chat: Arc::new(hermes_rpc::RpcServer::with_profile_backend(
+                profile_root.clone(),
+            )),
+            acp: Arc::new(hermes_acp::AcpServer::with_profile_backend(profile_root)),
         })
     }
 }
@@ -2848,7 +2853,7 @@ async fn capabilities(State(state): State<GatewayState>, headers: HeaderMap) -> 
         "realtime_voice": false,
         "session_continuity_header": "X-Hermes-Session-Id",
         "session_key_header": "X-Hermes-Session-Key",
-        "run_unknown_resolution": false,
+        "run_unknown_resolution": true,
         "cors": false,
     });
     let endpoints = json!({
@@ -2864,6 +2869,7 @@ async fn capabilities(State(state): State<GatewayState>, headers: HeaderMap) -> 
         "run_approval": {"method": "POST", "path": "/v1/runs/{run_id}/approval"},
         "run_steer": {"method": "POST", "path": "/v1/runs/{run_id}/steer"},
         "run_stop": {"method": "POST", "path": "/v1/runs/{run_id}/stop"},
+        "run_resolve_unknown": {"method": "POST", "path": "/v1/runs/{run_id}/resolve-unknown"},
         "skills": {"method": "GET", "path": "/v1/skills"},
         "toolsets": {"method": "GET", "path": "/v1/toolsets"},
         "sessions": {"method": "GET", "path": "/api/sessions"},

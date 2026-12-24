@@ -54,6 +54,15 @@ mod monitoring_cmd;
 mod pairing_cmd;
 mod peer_cmd;
 mod plugin_catalog;
+mod plugin_doctor;
+mod plugin_download;
+mod plugin_git;
+mod plugin_install;
+mod plugin_packs;
+mod plugin_scan;
+mod plugin_store;
+mod plugin_updates;
+mod plugin_validate;
 mod plugins_cmd;
 mod profile_alias;
 mod profile_cmd;
@@ -1441,9 +1450,17 @@ enum SkillsAction {
     },
     /// Re-enable bundled-skill seeding (undo opt-out).
     OptIn {
-        /// Re-seed bundled skills after removing the marker (not ported).
+        /// Re-seed bundled skills after removing the marker.
         #[arg(long)]
         sync: bool,
+    },
+    /// Backfill or restore official optional skills from repo source.
+    RepairOfficial {
+        name: String,
+        #[arg(long)]
+        restore: bool,
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
     /// Trust a project so its repo-local skills load.
     Trust {
@@ -1462,7 +1479,7 @@ enum SkillsAction {
     },
     /// List installed skills from the selected profile's skills directory.
     List {
-        /// Restrict to installed source types; only profile-local skills are loaded by this port.
+        /// Restrict to installed source types (local/create_dir/external/project roots are loaded).
         #[arg(long, default_value = "all", value_parser = ["all", "hub", "builtin", "local"])]
         source: String,
         /// Hide skills disabled in the selected profile's config.yaml.
@@ -1481,7 +1498,7 @@ enum SkillsAction {
         #[arg(long)]
         json: bool,
     },
-    /// Search installed skills and hub lock entries (remote registries not ported).
+    /// Search local skills plus configured Skills Hub registries.
     Search {
         query: String,
         #[arg(long, default_value = "all")]
@@ -1491,7 +1508,7 @@ enum SkillsAction {
         #[arg(long)]
         json: bool,
     },
-    /// Install a skill from a local directory (quarantine + Skills Guard scan + hub lock).
+    /// Install a skill from a local directory, URL or registry identifier (quarantine + scan).
     Install {
         identifier: String,
         #[arg(long, default_value = "")]
@@ -1509,7 +1526,7 @@ enum SkillsAction {
         #[arg(long, short = 'y')]
         yes: bool,
     },
-    /// Check installed hub skills for updates (remote adapters not ported).
+    /// Check installed hub skills for upstream updates.
     Check { name: Option<String> },
     /// Re-scan installed hub skills; --deep adds the Python AST diagnostic.
     Audit {
@@ -1686,6 +1703,25 @@ enum PluginsAction {
         #[arg(long)]
         json: bool,
     },
+    /// Adopt a self-cloned git plugin directory into tracked provenance.
+    Adopt {
+        /// Installed plugin name or directory name.
+        name: String,
+    },
+    /// Trust a plugin manifest's update_url after review.
+    TrustUpdateUrl {
+        /// Installed plugin name or directory name.
+        name: String,
+    },
+    /// Validate one plugin through static discovery and registration checks.
+    Doctor {
+        /// Plugin directory or installed plugin id (default: current directory).
+        #[arg(default_value = ".")]
+        target: String,
+        /// Exit non-zero when any error finding is reported.
+        #[arg(long)]
+        ci: bool,
+    },
     /// Remove an installed plugin.
     #[command(visible_aliases = ["rm", "uninstall"])]
     Remove {
@@ -1716,15 +1752,14 @@ enum PluginsAction {
         #[arg(long, conflicts_with = "pause")]
         resume: Option<String>,
     },
-    /// Install a plugin from a local directory or file:// URL (remote Git/catalog installs are
-    /// not ported yet and report an explicit parity error).
+    /// Install a plugin from a local directory, ZIP archive, catalog name, or Git URL.
     Install {
-        /// Local plugin directory path / file:// URL, catalog name, or owner/repo.
+        /// Local plugin directory/archive path, catalog name, Git URL, or owner/repo shorthand.
         identifier: String,
         /// Reinstall over an existing plugin (replaces its tree).
         #[arg(long, short = 'f')]
         force: bool,
-        /// Exact commit pin (remote Git installs only; not ported yet).
+        /// Exact 40-character commit pin for Git/catalog installs.
         #[arg(long = "ref", value_name = "COMMIT_SHA")]
         reference: Option<String>,
         /// DANGEROUS: bypass the catalog removed-plugin blocklist check.
@@ -1733,7 +1768,7 @@ enum PluginsAction {
         /// Skip dependency consent (installs disabled).
         #[arg(long, conflicts_with = "yes_deps")]
         no_deps: bool,
-        /// Answer Python dependency consent yourself (remote deps not ported yet).
+        /// Answer Python dependency consent yourself (Python dependency installation is not ported).
         #[arg(long, conflicts_with = "no_deps")]
         yes_deps: bool,
         /// Enable the plugin after install.
@@ -1743,19 +1778,18 @@ enum PluginsAction {
         #[arg(long, conflicts_with = "enable")]
         no_enable: bool,
     },
-    /// Update an installed plugin from its recorded local source (remote updates report an
-    /// explicit parity error).
+    /// Update an installed plugin, or all plugins with updates when no name is given.
     Update {
-        /// Plugin name to update (omit to check all; remote update-all not ported yet).
+        /// Plugin name to update (omit to plan/update every plugin with an update).
         name: Option<String>,
-        /// Update all listed plugins without confirmation (remote flow; not ported yet).
+        /// Update all listed plugins without an interactive confirmation.
         #[arg(long, short = 'y')]
         yes: bool,
-        /// Apply even when a security scan returns a caution verdict.
+        /// Apply even when a security scan returns a caution verdict (one named plugin).
         #[arg(long, short = 'f')]
         force: bool,
     },
-    /// Search the local curated plugin catalog (the live remote catalog is not ported yet).
+    /// Search the curated plugin catalog (local YAML directory or live JSON catalog).
     Search {
         /// Query matched against names, descriptions and declared tools.
         term: Option<String>,
@@ -1763,7 +1797,7 @@ enum PluginsAction {
         #[arg(long)]
         json: bool,
     },
-    /// List every entry in the local curated plugin catalog.
+    /// List every entry in the curated plugin catalog.
     Browse,
 }
 
@@ -1780,8 +1814,19 @@ enum PackAction {
     },
     /// Dry-run: parse and display a pack without installing.
     Show {
-        /// Path to a hermes-pack.yaml file.
+        /// Path to a hermes-pack.yaml file or https:// URL.
         source: String,
+    },
+    /// Install every pinned plugin in a pack (review, confirm, fan out).
+    Install {
+        /// Path to a hermes-pack.yaml file or https:// URL.
+        source: String,
+        /// Reinstall over existing plugins.
+        #[arg(long, short = 'f')]
+        force: bool,
+        /// Confirm the reviewed pack non-interactively.
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
 }
 
@@ -3795,8 +3840,7 @@ async fn run() -> Result<()> {
             }
             SkillsAction::OptOut { remove, yes } => {
                 let root = profiles.select(cli.profile.as_deref())?;
-                let _ = yes;
-                skills_opt::opt_out(&root, remove)?;
+                skills_opt::opt_out(&root, remove, yes)?;
             }
             SkillsAction::OptIn { sync } => {
                 let root = profiles.select(cli.profile.as_deref())?;
@@ -3877,6 +3921,10 @@ async fn run() -> Result<()> {
             SkillsAction::Reset { name, restore, yes } => {
                 let root = profiles.select(cli.profile.as_deref())?;
                 skills_hub_cmd::reset(&root, &name, restore, yes)?;
+            }
+            SkillsAction::RepairOfficial { name, restore, yes } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                skills_hub_cmd::repair_official(&root, &name, restore, yes)?;
             }
         },
         Action::Curator { action } => {
@@ -3960,12 +4008,26 @@ async fn run() -> Result<()> {
                     plugins_cmd::auto_update(&root, state.as_deref())?
                 }
                 PluginsAction::CheckUpdates { json } => plugins_cmd::check_updates(&root, json)?,
+                PluginsAction::Adopt { name } => plugins_cmd::adopt(&root, &name)?,
+                PluginsAction::TrustUpdateUrl { name } => {
+                    plugins_cmd::trust_update_url(&root, &name)?
+                }
+                PluginsAction::Doctor { target, ci } => {
+                    if !plugins_cmd::doctor(&root, &target, ci)? {
+                        std::process::exit(1);
+                    }
+                }
                 PluginsAction::Remove { name } => plugins_cmd::remove(&root, &name)?,
                 PluginsAction::Pack { action } => match action {
                     PackAction::Export { enabled_only, name } => {
                         plugins_cmd::pack_export(&root, enabled_only, &name)?
                     }
-                    PackAction::Show { source } => plugins_cmd::pack_show(&source)?,
+                    PackAction::Show { source } => plugins_cmd::pack_show(&root, &source)?,
+                    PackAction::Install { source, force, yes } => {
+                        if !plugins_cmd::pack_install(&root, &source, force, yes)? {
+                            std::process::exit(1);
+                        }
+                    }
                 },
                 PluginsAction::Validate { path, json } => {
                     if !plugins_cmd::validate(&path, json)? {
@@ -4008,7 +4070,9 @@ async fn run() -> Result<()> {
                     yes_deps,
                 )?,
                 PluginsAction::Update { name, yes, force } => {
-                    plugins_cmd::update(&root, name.as_deref(), yes, force)?
+                    if !plugins_cmd::update(&root, name.as_deref(), yes, force)? {
+                        std::process::exit(1);
+                    }
                 }
                 PluginsAction::Search { term, json } => {
                     plugins_cmd::search(&root, term.as_deref().unwrap_or(""), json)?
