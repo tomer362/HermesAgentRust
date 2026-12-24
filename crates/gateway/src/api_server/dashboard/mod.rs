@@ -2680,6 +2680,11 @@ fn toolset_description(name: &str) -> &'static str {
 }
 
 fn toolset_enabled(raw: &str, name: &str) -> bool {
+    if !hermes_config::toolsets::toolset_allowed_for_platform(name, "api_server")
+        || hermes_tools::toolset_scope::DisabledToolsets::load(raw).is_disabled(name)
+    {
+        return false;
+    }
     let selected = hermes_config::toolsets::platform_toolsets(raw, "api_server")
         .ok()
         .flatten();

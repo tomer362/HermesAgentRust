@@ -93,5 +93,7 @@ fake servers in tests).
 - **Toolsets/defaults and CLI**: media toolsets are registered and selectable/enumerable, but the
   interactive CLI default toolset list was left unchanged to preserve existing tool-snapshot
   behavior; upstream's `hermes-cli` core includes `vision_analyze`, `image_generate` and
-  `text_to_speech` by default when configured. `hermes tools` labels are updated but interactive
-  provider/voice/model pickers remain unported.
+  `text_to_speech` by default when configured. `hermes tools` labels are updated and the
+  numbered interactive picker writes provider selection + env keys for the port-supported
+  media providers, but provider/voice/model pickers and local speech runtime installs remain
+  unported (see `docs/parity/TOOLS_CONFIG_UI_PARITY.md`).
