@@ -34,11 +34,11 @@ use super::{
 pub(super) fn is_ws_path(path: &str) -> bool {
     matches!(
         path,
-        "/api/ws" | "/api/pty" | "/api/console" | "/api/pub" | "/api/events"
+        "/api/ws" | "/api/acp" | "/api/pty" | "/api/console" | "/api/pub" | "/api/events"
     )
 }
 
-const GATEWAY_WS_PROTOCOL: &str = "hermes-gateway";
+pub(super) const GATEWAY_WS_PROTOCOL: &str = "hermes-gateway";
 const GATEWAY_WS_TICKET_PREFIX: &str = "hermes-gateway-ticket.";
 
 const MAX_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -54,9 +54,9 @@ const CONSOLE_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_EVENT_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_EVENT_CHANNEL_CHARS: usize = 128;
 
-struct AuthenticatedWs {
-    principal: Principal,
-    protocol: Option<&'static str>,
+pub(super) struct AuthenticatedWs {
+    pub(super) principal: Principal,
+    pub(super) protocol: Option<&'static str>,
 }
 
 fn unauthorized(reason: &'static str) -> Response {
@@ -98,7 +98,7 @@ fn ticket_from_subprotocol(headers: &HeaderMap) -> Result<Option<String>, &'stat
     Ok(ticket)
 }
 
-fn ws_authenticate(
+pub(super) fn ws_authenticate(
     state: &GatewayState,
     headers: &HeaderMap,
     query: &HashMap<String, String>,
@@ -248,7 +248,7 @@ fn reject_auth(reason: &'static str) -> Response {
     unauthorized(reason)
 }
 
-fn ws_profile_scope(
+pub(super) fn ws_profile_scope(
     state: &GatewayState,
     query: &HashMap<String, String>,
     allow_sibling: bool,
@@ -275,7 +275,10 @@ fn ws_profile_scope(
     }
 }
 
-fn with_selected_protocol(upgrade: WebSocketUpgrade, auth: &AuthenticatedWs) -> WebSocketUpgrade {
+pub(super) fn with_selected_protocol(
+    upgrade: WebSocketUpgrade,
+    auth: &AuthenticatedWs,
+) -> WebSocketUpgrade {
     if auth.protocol.is_some() {
         upgrade.protocols([GATEWAY_WS_PROTOCOL])
     } else {
@@ -283,7 +286,7 @@ fn with_selected_protocol(upgrade: WebSocketUpgrade, auth: &AuthenticatedWs) -> 
     }
 }
 
-struct ConnectionGuard {
+pub(super) struct ConnectionGuard {
     dashboard: Arc<DashboardState>,
     id: u64,
 }
@@ -294,7 +297,7 @@ impl Drop for ConnectionGuard {
     }
 }
 
-fn register_connection(
+pub(super) fn register_connection(
     state: &GatewayState,
     principal: &Principal,
 ) -> (ConnectionGuard, CancellationToken) {
@@ -310,7 +313,7 @@ fn register_connection(
     )
 }
 
-async fn send_close(
+pub(super) async fn send_close(
     sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
     code: u16,
     reason: &str,
