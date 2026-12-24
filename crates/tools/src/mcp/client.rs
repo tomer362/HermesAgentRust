@@ -21,12 +21,20 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot};
 use tokio::task::JoinHandle;
 
 use super::config::{LifecycleConfig, ServerConfig};
-use super::content::{CallToolResult, sanitize_error, tool_error_json, truncate_mcp_text_result};
+use super::content::{
+    CallToolResult, sanitize_error, tool_error_json, truncate_mcp_text_result,
+    validate_resource_blob,
+};
+use super::inbound::{FrameReplySink, InboundDispatcher, ReplySink};
 use super::interactive::{
-    ElicitationHandler, ElicitationRequest, SamplingHandler, SamplingRequest, ServerRequestHandler,
+    ElicitationHandler, ElicitationRequest, ProgressHandler, RootsProvider, SamplingHandler,
+    SamplingRequest, ServerRequestHandler, validate_elicitation_content, validate_root_uri,
     validate_sampling_response,
 };
-use super::protocol::FrameTransport;
+use super::protocol::{
+    FrameTransport, ProtocolMode, STATELESS_PROTOCOL_VERSION, is_acceptable_discover_version,
+    is_modern_handshake_rejection, is_supported_protocol_version, result_protocol_version,
+};
 use super::schema::{strip_unicode_tags, strip_unicode_tags_deep};
 use super::transport::{HttpTransport, RemoteTransport, is_streamable_http_rejection};
 
@@ -49,6 +57,10 @@ pub struct ClientOptions {
     pub events_consent: Option<Arc<dyn super::events::EventsConsentHandler>>,
     /// Optional fallback handler for other server-initiated request methods.
     pub server_requests: Option<Arc<dyn ServerRequestHandler>>,
+    /// Filesystem roots advertised via `roots/list` (capability only advertised when present).
+    pub roots: Option<Arc<dyn RootsProvider>>,
+    /// Optional progress callback receiving parsed `notifications/progress` updates.
+    pub progress: Option<Arc<dyn ProgressHandler>>,
 }
 
 impl std::fmt::Debug for ClientOptions {
@@ -59,6 +71,8 @@ impl std::fmt::Debug for ClientOptions {
             .field("elicitation", &self.elicitation.is_some())
             .field("events_consent", &self.events_consent.is_some())
             .field("server_requests", &self.server_requests.is_some())
+            .field("roots", &self.roots.is_some())
+            .field("progress", &self.progress.is_some())
             .finish()
     }
 }
@@ -101,15 +115,6 @@ impl UtilityKind {
             Self::UnsubscribeEvent => "unsubscribe_event",
         }
     }
-}
-
-fn is_valid_base64(text: &str) -> bool {
-    let trimmed = text.trim();
-    !trimmed.is_empty()
-        && trimmed.len().is_multiple_of(4)
-        && trimmed
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -295,17 +300,25 @@ impl ResourceReadResult {
                     .and_then(Value::as_str)
                     .map(strip_unicode_tags)
                     .unwrap_or_default();
-                if is_valid_base64(blob) {
-                    parts.push(format!(
-                        "[MCP embedded resource received ({} base64 chars, {}, uri={}) but document caching is unavailable in this build]",
-                        blob.len(),
-                        if mime.is_empty() { "unknown type" } else { &mime },
-                        uri
-                    ));
+                let kind = if mime.is_empty() {
+                    "unknown type"
                 } else {
-                    parts.push(format!(
+                    &mime
+                };
+                match validate_resource_blob(blob) {
+                    Ok(raw) => parts.push(format!(
+                        "[MCP embedded resource received ({} bytes, {}, uri={}) but document caching is unavailable in this build]",
+                        raw.len(),
+                        kind,
+                        uri
+                    )),
+                    Err(error) if error.contains("too large") => parts.push(format!(
+                        "[MCP embedded resource rejected: {}]",
+                        sanitize_error(&error)
+                    )),
+                    Err(_) => parts.push(format!(
                         "[MCP resource '{uri}' blob could not be decoded (invalid base64)]"
-                    ));
+                    )),
                 }
                 continue;
             }
@@ -676,7 +689,7 @@ pub fn resolve_command(
     trimmed
 }
 
-async fn dispatch_server_request(
+pub(crate) async fn dispatch_server_request(
     method: &str,
     params: &Value,
     options: &ClientOptions,
@@ -717,6 +730,8 @@ async fn dispatch_server_request(
                 ));
             };
             let request = ElicitationRequest::from_params(params);
+            let url_mode = request.mode == "url";
+            let schema = request.requested_schema.clone();
             let response = tokio::time::timeout(Duration::from_secs(300), handler.elicit(request))
                 .await
                 .map_err(|_| {
@@ -732,7 +747,48 @@ async fn dispatch_server_request(
                         _ => (JSONRPC_INTERNAL_ERROR, message),
                     }
                 })?;
+            if url_mode && response.action == super::interactive::ElicitationAction::Accept {
+                return Err((
+                    JSONRPC_INTERNAL_ERROR,
+                    "URL-mode elicitation cannot be accepted by this client".to_owned(),
+                ));
+            }
+            if response.action == super::interactive::ElicitationAction::Accept {
+                let content = response.content.clone().unwrap_or_default();
+                validate_elicitation_content(&schema, &content).map_err(|error| {
+                    (JSONRPC_INTERNAL_ERROR, sanitize_error(&error.to_string()))
+                })?;
+            }
             Ok(response.to_json())
+        }
+        "roots/list" => {
+            let Some(provider) = options.roots.as_ref() else {
+                return Err((
+                    JSONRPC_METHOD_NOT_FOUND,
+                    format!("Method not found: {method}"),
+                ));
+            };
+            let roots = provider.list_roots().await.map_err(|error| {
+                let message = sanitize_error(&error.to_string());
+                match error {
+                    McpError::Rpc { code, .. } => (code, message),
+                    _ => (JSONRPC_INTERNAL_ERROR, message),
+                }
+            })?;
+            if roots.len() > 32 {
+                return Err((
+                    JSONRPC_INTERNAL_ERROR,
+                    "roots/list returned more than 32 roots".to_owned(),
+                ));
+            }
+            let mut items = Vec::with_capacity(roots.len());
+            for root in roots {
+                validate_root_uri(&root.uri).map_err(|error| {
+                    (JSONRPC_INTERNAL_ERROR, sanitize_error(&error.to_string()))
+                })?;
+                items.push(root.to_json());
+            }
+            Ok(json!({"roots": items}))
         }
         _ => {
             let Some(handler) = options.server_requests.as_ref() else {
@@ -900,14 +956,13 @@ fn fail_pending(pending: &PendingMap, closed: &Mutex<Option<McpError>>, error: M
     }
 }
 
-/// Process one incoming server frame: server-initiated request (sampling/elicitation/custom),
+/// Process one incoming server frame: server-initiated request (sampling/elicitation/roots/custom),
 /// notification broadcast, or response matched to a pending request id.
 async fn handle_incoming_frame(
     frame: Vec<u8>,
     pending: &Arc<PendingMap>,
-    notifications: &broadcast::Sender<McpNotification>,
-    options: &ClientOptions,
-    transport: &Arc<dyn FrameTransport>,
+    dispatcher: &Arc<InboundDispatcher>,
+    reply: &Arc<dyn ReplySink>,
 ) -> Result<(), McpError> {
     if frame.iter().all(u8::is_ascii_whitespace) {
         return Ok(());
@@ -916,47 +971,15 @@ async fn handle_incoming_frame(
     let message: Value = serde_json::from_str(&text).map_err(|error| {
         McpError::Protocol(format!("invalid JSON-RPC frame from MCP server: {error}"))
     })?;
-    let id = message.get("id").cloned();
-    let method = message.get("method").and_then(Value::as_str);
-    if let Some(method) = method {
-        if let Some(id) = id
-            && !id.is_null()
-        {
-            // Server-initiated request (sampling/elicitation/custom). Unsupported
-            // methods answer method-not-found.
-            let method = method.to_owned();
-            let params = message.get("params").cloned().unwrap_or(Value::Null);
-            let options = options.clone();
-            let transport = Arc::clone(transport);
-            tokio::spawn(async move {
-                let outcome = dispatch_server_request(&method, &params, &options).await;
-                let reply = match outcome {
-                    Ok(result) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": result
-                    }),
-                    Err((code, message)) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": {"code": code, "message": message}
-                    }),
-                };
-                if let Ok(mut line) = serde_json::to_vec(&reply) {
-                    line.push(b'\n');
-                    let _ = transport.send_frame(line).await;
-                }
-            });
-        } else {
-            let notification = McpNotification {
-                method: method.to_owned(),
-                params: message.get("params").cloned(),
-            };
-            let _ = notifications.send(notification);
-        }
+    if message.get("method").is_some() {
+        dispatcher
+            .dispatch_message(message, Arc::clone(reply))
+            .await;
         return Ok(());
     }
-    let Some(id) = id else { return Ok(()) };
+    let Some(id) = message.get("id") else {
+        return Ok(());
+    };
     let key = id
         .as_u64()
         .or_else(|| id.as_str().and_then(|text| text.parse().ok()));
@@ -984,13 +1007,14 @@ fn spawn_frame_reader(
     closed: Arc<Mutex<Option<McpError>>>,
     notifications: broadcast::Sender<McpNotification>,
 ) -> JoinHandle<()> {
+    let dispatcher = InboundDispatcher::new(options, notifications);
+    let reply: Arc<dyn ReplySink> = Arc::new(FrameReplySink::new(Arc::clone(&transport)));
     tokio::spawn(async move {
         loop {
             match transport.recv_frame().await {
                 Ok(Some(frame)) => {
                     if let Err(error) =
-                        handle_incoming_frame(frame, &pending, &notifications, &options, &transport)
-                            .await
+                        handle_incoming_frame(frame, &pending, &dispatcher, &reply).await
                     {
                         fail_pending(&pending, &closed, error);
                         break;
@@ -1082,6 +1106,39 @@ impl ReconnectPolicy {
     }
 }
 
+fn parse_handshake_result(
+    result: &Value,
+    fallback_version: &str,
+) -> Result<(String, Option<Value>, Option<Value>), McpError> {
+    let object = result
+        .as_object()
+        .ok_or_else(|| McpError::Protocol("initialize result was not a JSON object".to_owned()))?;
+    let protocol_version =
+        result_protocol_version(result).unwrap_or_else(|| fallback_version.to_owned());
+    let capabilities = object
+        .get("capabilities")
+        .filter(|value| !value.is_null())
+        .cloned();
+    let server_info = object
+        .get("serverInfo")
+        .or_else(|| object.get("server_info"))
+        .cloned();
+    Ok((protocol_version, capabilities, server_info))
+}
+
+fn parse_discover_handshake(
+    result: &Value,
+) -> Result<(String, Option<Value>, Option<Value>), McpError> {
+    let (version, capabilities, server_info) =
+        parse_handshake_result(result, STATELESS_PROTOCOL_VERSION)?;
+    if !is_acceptable_discover_version(&version) {
+        return Err(McpError::Protocol(format!(
+            "Unsupported protocol version from server: {version}"
+        )));
+    }
+    Ok((version, capabilities, server_info))
+}
+
 impl McpClient {
     pub async fn connect(
         server_name: impl Into<String>,
@@ -1106,11 +1163,18 @@ impl McpClient {
             let transport = config.http_transport().map_err(|message| {
                 McpError::Config(format!("MCP server '{server_name}': {message}"))
             })?;
+            let (notifications, _) = broadcast::channel(32);
             if transport == HttpTransport::Sse {
-                let remote =
-                    RemoteTransport::connect_sse(&server_name, config, config.connect_timeout)
-                        .await?;
-                let mut client = Self::from_remote(&server_name, config, remote, options);
+                let dispatcher = InboundDispatcher::new(options.clone(), notifications.clone());
+                let remote = RemoteTransport::connect_sse(
+                    &server_name,
+                    config,
+                    config.connect_timeout,
+                    dispatcher,
+                )
+                .await?;
+                let mut client =
+                    Self::from_remote(&server_name, config, remote, options, notifications);
                 return match client.initialize().await {
                     Ok(_) => Ok(client),
                     Err(error) => {
@@ -1119,11 +1183,19 @@ impl McpClient {
                     }
                 };
             }
+            let dispatcher = InboundDispatcher::new(options.clone(), notifications.clone());
             let primary: Result<McpClient, McpError> =
-                match RemoteTransport::connect_streamable_http(&server_name, config).await {
+                match RemoteTransport::connect_streamable_http(&server_name, config, dispatcher)
+                    .await
+                {
                     Ok(remote) => {
-                        let mut client =
-                            Self::from_remote(&server_name, config, remote, options.clone());
+                        let mut client = Self::from_remote(
+                            &server_name,
+                            config,
+                            remote,
+                            options.clone(),
+                            notifications.clone(),
+                        );
                         match client.initialize().await {
                             Ok(_) => return Ok(client),
                             Err(error) => {
@@ -1143,9 +1215,18 @@ impl McpClient {
             if config.strict_redirect_headers || !is_streamable_http_rejection(&http_error) {
                 return Err(http_error);
             }
-            match RemoteTransport::connect_sse(&server_name, config, config.connect_timeout).await {
+            let dispatcher = InboundDispatcher::new(options.clone(), notifications.clone());
+            match RemoteTransport::connect_sse(
+                &server_name,
+                config,
+                config.connect_timeout,
+                dispatcher,
+            )
+            .await
+            {
                 Ok(remote) => {
-                    let mut client = Self::from_remote(&server_name, config, remote, options);
+                    let mut client =
+                        Self::from_remote(&server_name, config, remote, options, notifications);
                     match client.initialize().await {
                         Ok(_) => Ok(client),
                         Err(sse_error) => {
@@ -1271,8 +1352,8 @@ impl McpClient {
         config: &ServerConfig,
         remote: RemoteTransport,
         options: ClientOptions,
+        notifications: broadcast::Sender<McpNotification>,
     ) -> Self {
-        let (notifications, _) = broadcast::channel(32);
         Self {
             server_name: server_name.to_owned(),
             config: config.clone(),
@@ -1560,43 +1641,159 @@ impl McpClient {
         if let Some(result) = &self.initialize_result {
             return Ok(result.clone());
         }
-        let mut capabilities = Map::new();
+        let mut client_capabilities = Map::new();
         if self.options.sampling.is_some() {
-            capabilities.insert("sampling".to_owned(), json!({}));
+            client_capabilities.insert("sampling".to_owned(), json!({}));
         }
         if self.options.elicitation.is_some() {
-            capabilities.insert("elicitation".to_owned(), json!({}));
+            client_capabilities.insert("elicitation".to_owned(), json!({}));
         }
-        let params = json!({
-            "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": Value::Object(capabilities),
-            "clientInfo": {
-                "name": "hermes-agent",
-                "version": env!("CARGO_PKG_VERSION"),
-            }
+        if self.options.roots.is_some() {
+            client_capabilities.insert("roots".to_owned(), json!({"listChanged": true}));
+        }
+        let client_info = json!({
+            "name": "hermes-agent",
+            "version": env!("CARGO_PKG_VERSION"),
+        });
+        let initialize_params = |offered: &str| {
+            json!({
+                "protocolVersion": offered,
+                "capabilities": Value::Object(client_capabilities.clone()),
+                "clientInfo": client_info.clone(),
+            })
+        };
+        let discover_params = json!({
+            "protocolVersion": STATELESS_PROTOCOL_VERSION,
+            "clientInfo": client_info.clone(),
         });
         let timeout = self.connect_timeout;
-        let result = self.request("initialize", Some(params), timeout).await?;
-        let object = result.as_object().ok_or_else(|| {
-            McpError::Protocol("initialize result was not a JSON object".to_owned())
-        })?;
-        let protocol_version = object
-            .get("protocolVersion")
-            .or_else(|| object.get("protocol_version"))
-            .and_then(Value::as_str)
-            .unwrap_or(PROTOCOL_VERSION)
-            .to_owned();
-        let capabilities = object
-            .get("capabilities")
-            .filter(|value| !value.is_null())
-            .cloned();
-        let server_info = object
-            .get("serverInfo")
-            .or_else(|| object.get("server_info"))
-            .cloned();
-        self.notify("notifications/initialized", None).await?;
+        let mode = ProtocolMode::parse(&self.config.protocol);
+        let outcome: Option<(String, Option<Value>, Option<Value>, bool)>;
+
+        if mode == ProtocolMode::Stateless {
+            match self
+                .request("server/discover", Some(discover_params.clone()), timeout)
+                .await
+            {
+                Ok(result) => {
+                    let (version, capabilities, server_info) = parse_discover_handshake(&result)?;
+                    outcome = Some((version, capabilities, server_info, true));
+                }
+                Err(discover_error)
+                    if !discover_error.is_auth_error() && !discover_error.is_timeout() =>
+                {
+                    match self
+                        .request(
+                            "initialize",
+                            Some(initialize_params(PROTOCOL_VERSION)),
+                            timeout,
+                        )
+                        .await
+                    {
+                        Ok(result) => {
+                            let parsed = parse_handshake_result(&result, PROTOCOL_VERSION)?;
+                            let version = result_protocol_version(&result)
+                                .unwrap_or_else(|| PROTOCOL_VERSION.to_owned());
+                            let selected = if is_supported_protocol_version(&version) {
+                                version
+                            } else {
+                                // Handshake answered on the wire; pin later requests to the
+                                // version we offered (upstream #113359).
+                                PROTOCOL_VERSION.to_owned()
+                            };
+                            outcome = Some((selected, parsed.1, parsed.2, false));
+                        }
+                        Err(initialize_error) => return Err(initialize_error),
+                    }
+                }
+                Err(discover_error) => return Err(discover_error),
+            }
+        } else {
+            match self
+                .request(
+                    "initialize",
+                    Some(initialize_params(PROTOCOL_VERSION)),
+                    timeout,
+                )
+                .await
+            {
+                Ok(result) => {
+                    if !result.is_object() {
+                        return Err(McpError::Protocol(
+                            "initialize result was not a JSON object".to_owned(),
+                        ));
+                    }
+                    let server_version = result_protocol_version(&result);
+                    let supported = server_version
+                        .as_deref()
+                        .is_none_or(is_supported_protocol_version);
+                    if supported {
+                        let (version, capabilities, server_info) =
+                            parse_handshake_result(&result, PROTOCOL_VERSION)?;
+                        outcome = Some((version, capabilities, server_info, false));
+                    } else if mode == ProtocolMode::Legacy {
+                        return Err(McpError::Protocol(format!(
+                            "Unsupported protocol version from server: {}",
+                            server_version.unwrap_or_default()
+                        )));
+                    } else {
+                        // Auto: probe server/discover; when it also fails, the wire handshake
+                        // succeeded, so complete it pinned to the version we offered.
+                        match self
+                            .request("server/discover", Some(discover_params.clone()), timeout)
+                            .await
+                        {
+                            Ok(discover_result) => {
+                                let (version, capabilities, server_info) =
+                                    parse_discover_handshake(&discover_result)?;
+                                outcome = Some((version, capabilities, server_info, true));
+                            }
+                            Err(_) => {
+                                let (_, capabilities, server_info) =
+                                    parse_handshake_result(&result, PROTOCOL_VERSION)?;
+                                outcome = Some((
+                                    PROTOCOL_VERSION.to_owned(),
+                                    capabilities,
+                                    server_info,
+                                    false,
+                                ));
+                            }
+                        }
+                    }
+                }
+                Err(error)
+                    if mode == ProtocolMode::Auto && is_modern_handshake_rejection(&error) =>
+                {
+                    match self
+                        .request("server/discover", Some(discover_params.clone()), timeout)
+                        .await
+                    {
+                        Ok(discover_result) => {
+                            let (version, capabilities, server_info) =
+                                parse_discover_handshake(&discover_result)?;
+                            outcome = Some((version, capabilities, server_info, true));
+                        }
+                        Err(discover_error) => return Err(discover_error),
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let (negotiated_version, capabilities, server_info, used_discover) =
+            outcome.ok_or_else(|| {
+                McpError::Protocol("MCP protocol negotiation produced no result".to_owned())
+            })?;
+        if let Some(remote) = &self.remote {
+            remote.set_protocol_version(&negotiated_version);
+        }
+        if !used_discover {
+            self.notify("notifications/initialized", None).await?;
+        }
+        if let Some(remote) = &self.remote {
+            remote.start_background_streams().await;
+        }
         let initialized = InitializeResult {
-            protocol_version,
+            protocol_version: negotiated_version,
             capabilities,
             server_info,
         };
@@ -1645,7 +1842,11 @@ impl McpClient {
     ) -> Result<Value, McpError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         if let Some(remote) = &self.remote {
-            return remote.request(id, method, params, timeout).await;
+            let outcome = remote.request(id, method, params, timeout).await;
+            if matches!(outcome, Err(McpError::Timeout { .. })) {
+                self.send_cancellation(id, "Request timed out").await;
+            }
+            return outcome;
         }
         if let Some(error) = self
             .closed
@@ -1715,12 +1916,114 @@ impl McpClient {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&id);
+                self.send_cancellation(id, "Request timed out").await;
                 Err(McpError::Timeout {
                     method: method.to_owned(),
                     timeout,
                 })
             }
         }
+    }
+
+    async fn send_cancellation(&self, request_id: u64, reason: &str) {
+        let params = Some(json!({"requestId": request_id, "reason": reason}));
+        let timeout = Duration::from_millis(500).min(self.connect_timeout);
+        if let Some(remote) = &self.remote {
+            let _ = remote
+                .notify("notifications/cancelled", params, timeout)
+                .await;
+            return;
+        }
+        let Some(transport) = self.framed.clone() else {
+            return;
+        };
+        let mut message = Map::new();
+        message.insert("jsonrpc".to_owned(), Value::String("2.0".to_owned()));
+        message.insert(
+            "method".to_owned(),
+            Value::String("notifications/cancelled".to_owned()),
+        );
+        if let Some(params) = params {
+            message.insert("params".to_owned(), params);
+        }
+        if let Ok(mut line) = serde_json::to_vec(&Value::Object(message)) {
+            line.push(b'\n');
+            let _ = tokio::time::timeout(timeout, transport.send_frame(line)).await;
+        }
+    }
+
+    /// Send one request carrying `_meta.progressToken` so the server may emit
+    /// `notifications/progress` updates for it.
+    pub async fn request_with_progress(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+        progress_token: Value,
+    ) -> Result<Value, McpError> {
+        if !progress_token.is_string() && !progress_token.is_number() {
+            return Err(McpError::Config(
+                "progress token must be a string or number".to_owned(),
+            ));
+        }
+        let mut object = match params {
+            None => Map::new(),
+            Some(Value::Object(map)) => map,
+            Some(_) => {
+                return Err(McpError::Config(
+                    "progress request params must be an object".to_owned(),
+                ));
+            }
+        };
+        let mut meta = match object.remove("_meta") {
+            None | Some(Value::Null) => Map::new(),
+            Some(Value::Object(map)) => map,
+            Some(_) => {
+                return Err(McpError::Config("_meta must be an object".to_owned()));
+            }
+        };
+        meta.insert("progressToken".to_owned(), progress_token);
+        object.insert("_meta".to_owned(), Value::Object(meta));
+        self.request(method, Some(Value::Object(object)), timeout)
+            .await
+    }
+
+    /// Invoke a tool while requesting progress notifications under `progress_token`.
+    pub async fn call_tool_with_progress(
+        &self,
+        tool_name: &str,
+        arguments: Value,
+        progress_token: Value,
+    ) -> Result<CallToolResult, McpError> {
+        let arguments = if arguments.is_null() {
+            json!({})
+        } else {
+            arguments
+        };
+        let result = self
+            .request_with_progress(
+                "tools/call",
+                Some(json!({"name": tool_name, "arguments": arguments})),
+                self.tool_timeout,
+                progress_token,
+            )
+            .await?;
+        if !result.is_object() {
+            return Err(McpError::Protocol(
+                "tools/call result was not a JSON object".to_owned(),
+            ));
+        }
+        Ok(CallToolResult::from_json(&result))
+    }
+
+    /// Notify servers that the advertised roots changed (`notifications/roots/list_changed`).
+    pub async fn notify_roots_list_changed(&self) -> Result<(), McpError> {
+        if self.options.roots.is_none() {
+            return Err(McpError::Config(
+                "MCP client has no configured roots to advertise".to_owned(),
+            ));
+        }
+        self.notify("notifications/roots/list_changed", None).await
     }
 
     /// Drain every page of `tools/list` (capped at [`MAX_LIST_PAGES`] pages for a forever-cursor

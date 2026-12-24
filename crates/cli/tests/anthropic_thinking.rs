@@ -172,11 +172,22 @@ fn first_request(config: &str, model: &str) -> (Vec<String>, Value) {
 
 #[test]
 fn request_thinking_fields_follow_profile_effort_and_model() {
-    let beta = |headers: &[String]| {
-        headers.iter().any(|line| {
-            line.eq_ignore_ascii_case("anthropic-beta: interleaved-thinking-2025-05-14")
-        })
+    let betas = |headers: &[String]| -> String {
+        let mut joined = String::new();
+        for line in headers {
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("anthropic-beta")
+            {
+                if !joined.is_empty() {
+                    joined.push(',');
+                }
+                joined.push_str(value.trim());
+            }
+        }
+        joined
     };
+    let beta =
+        |headers: &[String], value: &str| betas(headers).split(',').any(|item| item == value);
     // Adaptive models: effort rides output_config, display is summarized.
     let (headers, body) = first_request("agent:\n  reasoning_effort: high\n", "claude-opus-4-7");
     assert_eq!(
@@ -185,7 +196,8 @@ fn request_thinking_fields_follow_profile_effort_and_model() {
     );
     assert_eq!(body["output_config"], json!({"effort": "high"}));
     assert!(body.get("temperature").is_none());
-    assert!(beta(&headers));
+    assert!(beta(&headers, "interleaved-thinking-2025-05-14"));
+    assert!(beta(&headers, "fine-grained-tool-streaming-2025-05-14"));
     // xhigh downgrades to max on the 4.6 family.
     let (_, body) = first_request("agent:\n  reasoning_effort: xhigh\n", "claude-sonnet-4-6");
     assert_eq!(body["output_config"], json!({"effort": "max"}));
@@ -198,16 +210,16 @@ fn request_thinking_fields_follow_profile_effort_and_model() {
     assert_eq!(body["temperature"], 1);
     assert!(body.get("output_config").is_none());
     assert_eq!(body["max_tokens"], 128_000);
-    // Off: sent where the model accepts it, omitted otherwise (and no beta header).
+    // Off: sent where the model accepts it, omitted otherwise; common betas stay.
     let (headers, body) = first_request("agent:\n  reasoning_effort: none\n", "claude-opus-4-7");
     assert_eq!(body["thinking"], json!({"type": "disabled"}));
-    assert!(!beta(&headers));
+    assert!(beta(&headers, "interleaved-thinking-2025-05-14"));
     let (_, body) = first_request("agent:\n  reasoning_effort: none\n", "claude-fable-5");
     assert!(body.get("thinking").is_none());
-    // No configured effort sends nothing, as upstream.
+    // No configured effort sends no thinking fields, as upstream.
     let (headers, body) = first_request("", "claude-opus-4-7");
     assert!(body.get("thinking").is_none() && body.get("output_config").is_none());
-    assert!(!beta(&headers));
+    assert!(beta(&headers, "fine-grained-tool-streaming-2025-05-14"));
 }
 
 fn thinking_tool_loop(stream: bool) {
@@ -317,6 +329,89 @@ fn thinking_before_text_is_not_visible_output() {
         assert_eq!(reply["response"], "Answer.", "stream={stream}");
         server.join().unwrap();
     }
+}
+
+#[test]
+fn rejected_anthropic_thinking_signature_is_stripped_and_retried() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("config.yaml"),
+        "agent:\n  reasoning_effort: medium\n",
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = native_base(&listener);
+    let server = thread::spawn(move || {
+        let mut seen = Vec::new();
+        for turn in 0..3 {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            seen.push(read_request(&socket));
+            let (status, body) = match turn {
+                0 => (
+                    "200 OK",
+                    json!({
+                        "role": "assistant",
+                        "stop_reason": "tool_use",
+                        "content": [
+                            {"type": "thinking", "thinking": "plan it", "signature": "sig-rejected"},
+                            text("Looking."),
+                            {"type": "tool_use", "id": "toolu_1", "name": "fixture_echo",
+                             "input": {"text": "Echo result"}}
+                        ],
+                        "usage": {"input_tokens": 12, "output_tokens": 40}
+                    }),
+                ),
+                1 => (
+                    "400 Bad Request",
+                    json!({"type": "error", "error": {
+                        "type": "invalid_request_error",
+                        "message": "messages.1.content.0: Invalid `signature` in `thinking` block"
+                    }}),
+                ),
+                _ => (
+                    "200 OK",
+                    json!({
+                        "role": "assistant",
+                        "stop_reason": "end_turn",
+                        "content": [text("Recovered.")],
+                        "usage": {"input_tokens": 12, "output_tokens": 2}
+                    }),
+                ),
+            };
+            let body = body.to_string();
+            write!(
+                socket,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+        seen
+    });
+    let reply = chat(home.path(), &base, "claude-opus-4-7", "Hi", None, false);
+    assert_eq!(reply["response"], "Recovered.");
+    let seen = server.join().unwrap();
+    assert_eq!(seen.len(), 3);
+    let first_assistant = &seen[1].1["messages"][1];
+    assert_eq!(first_assistant["content"][0]["signature"], "sig-rejected");
+    let retry_assistant = &seen[2].1["messages"][1];
+    let blocks = retry_assistant["content"].as_array().unwrap();
+    assert!(
+        blocks
+            .iter()
+            .all(|block| block["type"] != "thinking" && block["type"] != "redacted_thinking"),
+        "{blocks:?}"
+    );
+    assert!(blocks.iter().any(|block| block["type"] == "tool_use"));
+    assert!(
+        blocks
+            .iter()
+            .all(|block| !block.to_string().contains("plan it")),
+        "{blocks:?}"
+    );
 }
 
 #[test]

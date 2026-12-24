@@ -25,6 +25,7 @@ mod azure;
 mod bedrock;
 mod gemini;
 mod reasoning_replay;
+mod reasoning_stream;
 mod repetition;
 mod responses;
 mod truncation;
@@ -946,10 +947,22 @@ impl Completions {
             .next()
             .ok_or_else(|| io::Error::other("model response has no choices"))?;
         let message = choice.message;
-        let calls = message.tool_calls.unwrap_or_default();
         if message.role != "assistant" || message.function_call.is_some() {
             return Err(io::Error::other("invalid assistant message").into());
         }
+        let reasoning_details = message.reasoning_details.clone().unwrap_or_default();
+        let reasoning_plain = message
+            .reasoning_content
+            .as_deref()
+            .or(message.reasoning.as_deref())
+            .map(str::to_owned);
+        let reasoning =
+            reasoning_stream::chat_carrier(reasoning_plain.as_deref(), &reasoning_details);
+        let readable = hermes_contracts::reasoning::reasoning_text(&reasoning);
+        if !readable.is_empty() {
+            output.push_reasoning(readable).await?;
+        }
+        let calls = message.tool_calls.unwrap_or_default();
         let reason = choice.finish_reason.as_deref();
         if reason.is_some_and(is_length) && (calls.is_empty() || tools_enabled) {
             report_normalized_usage(output, usage.as_ref(), UsageMode::Chat).await?;
@@ -972,7 +985,7 @@ impl Completions {
                 .collect::<Result<_, _>>()?;
             report_normalized_usage(output, usage.as_ref(), UsageMode::Chat).await?;
             return Ok(Attempt::Reply(ModelReply::ToolCalls {
-                reasoning: Vec::new(),
+                reasoning,
                 calls,
                 content: message.content,
             }));
@@ -985,16 +998,17 @@ impl Completions {
         let content = message.content.unwrap_or_default();
         report_normalized_usage(output, usage.as_ref(), UsageMode::Chat).await?;
         if truncation::strip_think_blocks(&content).trim().is_empty() {
-            let thinking = [&message.reasoning_content, &message.reasoning]
-                .into_iter()
-                .any(|r| r.as_deref().is_some_and(|r| !r.trim().is_empty()));
+            let thinking = !reasoning.is_empty()
+                || [&message.reasoning_content, &message.reasoning]
+                    .into_iter()
+                    .any(|r| r.as_deref().is_some_and(|r| !r.trim().is_empty()));
             return Ok(Attempt::Blank {
                 thinking,
                 inline: !content.trim().is_empty(),
             });
         }
         Ok(Attempt::Reply(ModelReply::Text {
-            reasoning: Vec::new(),
+            reasoning,
             chunks: vec![content],
         }))
     }
@@ -1409,11 +1423,13 @@ struct Reply {
     tool_calls: Option<Vec<WireCall>>,
     function_call: Option<serde_json::Value>,
     content: Option<String>,
-    /// Reasoning text carriers (`reasoning_content` / `reasoning`), for thinking-only detection.
+    /// Reasoning text carriers (`reasoning_content` / `reasoning`) and structured replay details.
     #[serde(default)]
     reasoning_content: Option<String>,
     #[serde(default)]
     reasoning: Option<String>,
+    #[serde(default)]
+    reasoning_details: Option<Vec<Value>>,
 }
 
 impl ChatModel {
@@ -1593,6 +1609,18 @@ impl ChatModel {
             Self::Responses(model) => Some(&model.model),
             Self::Bedrock(model) => Some(&model.model),
             Self::Gemini(model) => Some(&model.model),
+        }
+    }
+
+    /// The configured provider name, when known.
+    pub fn provider(&self) -> Option<&str> {
+        match self {
+            Self::Fixture(_) => None,
+            Self::Completions(model) => model.provider.as_deref(),
+            Self::Messages(model) => model.provider.as_deref(),
+            Self::Responses(model) => model.provider.as_deref(),
+            Self::Bedrock(model) => model.provider.as_deref(),
+            Self::Gemini(model) => model.provider.as_deref(),
         }
     }
 }
@@ -1827,9 +1855,10 @@ struct Delta {
     content: Option<String>,
     tool_calls: Option<Vec<CallDelta>>,
     function_call: Option<serde_json::Value>,
-    /// Reasoning text carriers; only watched for runaway loops.
+    /// Reasoning text carriers and structured OpenRouter-style replay details.
     reasoning_content: Option<String>,
     reasoning: Option<String>,
+    reasoning_details: Option<Vec<Value>>,
 }
 
 fn response_events(response: reqwest::Response) -> impl Stream<Item = Result<Event, AdapterError>> {
@@ -1867,7 +1896,11 @@ async fn read_stream(
     let mut usage = None;
     let mut watch = repetition::RunawayStreamWatch::new();
     let mut reasoning_watch = repetition::RunawayStreamWatch::new();
+    let mut detail_watch = repetition::RunawayStreamWatch::new();
     let mut saw_reasoning = false;
+    let mut reasoning_chunks: Vec<String> = Vec::new();
+    let mut detail_display_chunks: Vec<String> = Vec::new();
+    let mut reasoning_details: Vec<Value> = Vec::new();
     while let Some(event) = events.next().await {
         let event = event?;
         if event.event == "error" {
@@ -1914,11 +1947,54 @@ async fn read_stream(
                     }
                 }
             }
-            if let Some(reasoning) = delta.reasoning_content.or(delta.reasoning) {
+            let mut detail_text = String::new();
+            if let Some(details) = delta.reasoning_details.as_ref() {
+                for detail in details {
+                    detail_text.push_str(reasoning_stream::streamed_reasoning_detail_text(detail));
+                    reasoning_stream::append_streamed_reasoning_detail(
+                        &mut reasoning_details,
+                        detail,
+                    );
+                }
+            }
+            if !detail_text.is_empty() {
+                let previous = detail_display_chunks
+                    .last()
+                    .map(String::as_str)
+                    .unwrap_or_default();
+                detail_text =
+                    reasoning_stream::separate_glued_reasoning_blocks(previous, &detail_text);
+                detail_display_chunks.push(detail_text.clone());
+            }
+            let plain = delta.reasoning_content.or(delta.reasoning);
+            let mut plain_text = String::new();
+            if let Some(reasoning) = plain {
                 saw_reasoning |= !reasoning.trim().is_empty();
+                let previous = reasoning_chunks
+                    .last()
+                    .map(String::as_str)
+                    .unwrap_or_default();
+                let repaired =
+                    reasoning_stream::separate_glued_reasoning_blocks(previous, &reasoning);
+                reasoning_chunks.push(repaired.clone());
+                plain_text = repaired;
                 if reasoning_watch.feed(&reasoning) {
                     return Ok(Attempt::Runaway);
                 }
+            }
+            if !detail_text.is_empty() {
+                saw_reasoning |= !detail_text.trim().is_empty();
+                if detail_watch.feed(&detail_text) {
+                    return Ok(Attempt::Runaway);
+                }
+            }
+            let display_reasoning = if detail_text.is_empty() {
+                plain_text
+            } else {
+                detail_text
+            };
+            if !display_reasoning.is_empty() {
+                output.push_reasoning(display_reasoning).await?;
             }
             if let Some(content) = delta.content {
                 text.push_str(&content);
@@ -1931,6 +2007,17 @@ async fn read_stream(
             finish = choice.finish_reason;
         }
     }
+    let plain_captured = reasoning_chunks.concat();
+    let detail_captured = detail_display_chunks.concat();
+    let plain_full = if plain_captured.trim().is_empty() {
+        detail_captured
+    } else {
+        plain_captured
+    };
+    let reasoning = reasoning_stream::chat_carrier(
+        (!plain_full.trim().is_empty()).then_some(plain_full.as_str()),
+        &reasoning_details,
+    );
     let reply = match finish.as_deref() {
         Some(reason) if is_length(reason) && (calls.is_empty() || tools_enabled) => {
             report_normalized_usage(output, usage.as_ref(), UsageMode::Chat).await?;
@@ -1947,12 +2034,12 @@ async fn read_stream(
             if truncation::strip_think_blocks(&text).trim().is_empty() {
                 report_normalized_usage(output, usage.as_ref(), UsageMode::Chat).await?;
                 return Ok(Attempt::Blank {
-                    thinking: saw_reasoning,
+                    thinking: saw_reasoning || !reasoning.is_empty(),
                     inline: !text.trim().is_empty(),
                 });
             }
             ModelReply::Text {
-                reasoning: Vec::new(),
+                reasoning,
                 chunks: Vec::new(),
             }
         }
@@ -1962,7 +2049,7 @@ async fn read_stream(
                 .map(|call| parse_call(call.id, call.name, &call.arguments))
                 .collect::<Result<_, _>>()?;
             ModelReply::ToolCalls {
-                reasoning: Vec::new(),
+                reasoning,
                 calls,
                 content: None,
             }

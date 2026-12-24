@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
@@ -21,6 +22,7 @@ use super::client::{McpError, PROTOCOL_VERSION, rpc_error_from};
 use super::config::OAuthConfig;
 use super::config::ServerConfig;
 use super::content::sanitize_error;
+use super::inbound::{InboundDispatcher, ReplySink};
 use super::oauth::{self, TokenStorage};
 
 /// Maximum wire body / SSE event payload accepted from a remote MCP server (10 MiB).
@@ -35,15 +37,18 @@ pub enum HttpTransport {
 }
 
 /// Validated remote connection inputs shared by both transports.
+#[derive(Clone)]
 struct RemoteEndpoint {
     server_name: String,
     url: String,
     headers: HeaderMap,
     oauth: Option<OAuthContext>,
     client: reqwest::Client,
-    protocol_version: String,
+    protocol_version: Arc<Mutex<String>>,
+    explicit_protocol_version: bool,
 }
 
+#[derive(Clone)]
 struct OAuthContext {
     storage: TokenStorage,
     config: OAuthConfig,
@@ -415,12 +420,15 @@ impl RemoteEndpoint {
         }
         let headers = secure_headers(server_name, &config.headers)?;
         let client = build_reqwest_client(server_name, &validated_url, config)?;
-        let protocol_version = config
+        let configured_protocol_version = config
             .headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("mcp-protocol-version"))
-            .map(|(_, value)| value.clone())
-            .unwrap_or_else(|| PROTOCOL_VERSION.to_owned());
+            .map(|(_, value)| value.clone());
+        let explicit_protocol_version = configured_protocol_version.is_some();
+        let protocol_version = Arc::new(Mutex::new(
+            configured_protocol_version.unwrap_or_else(|| PROTOCOL_VERSION.to_owned()),
+        ));
         let oauth = if config.is_oauth() {
             Some(OAuthContext {
                 storage: TokenStorage::new(server_name, config.hermes_home.as_deref()),
@@ -436,7 +444,40 @@ impl RemoteEndpoint {
             oauth,
             client,
             protocol_version,
+            explicit_protocol_version,
         })
+    }
+
+    fn protocol_version(&self) -> String {
+        self.protocol_version
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Update the `MCP-Protocol-Version` header after negotiation; an explicitly configured
+    /// header wins (upstream seeds from the handshake only when not user-overridden).
+    fn set_protocol_version(&self, version: &str) {
+        if !self.explicit_protocol_version && !version.trim().is_empty() {
+            *self
+                .protocol_version
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = version.trim().to_owned();
+        }
+    }
+
+    fn oauth_can_refresh(&self) -> bool {
+        self.oauth.as_ref().is_some_and(|oauth| {
+            oauth
+                .storage
+                .load_tokens()
+                .and_then(|token| token.refresh_token)
+                .is_some_and(|token| !token.is_empty())
+        })
+    }
+
+    fn auth_rejection_refreshable(&self, error: &McpError) -> bool {
+        self.oauth_can_refresh() && error.is_auth_error()
     }
 
     async fn auth_headers_async(
@@ -618,46 +659,67 @@ fn parse_sse_text(text: &str) -> Vec<(String, String)> {
     events
 }
 
+async fn handle_streamable_response_event(
+    data: &str,
+    endpoint: &RemoteEndpoint,
+    expected_id: u64,
+    dispatcher: &Arc<InboundDispatcher>,
+    reply_sink: &Arc<dyn ReplySink>,
+) -> Result<Option<Value>, McpError> {
+    let value: Value = serde_json::from_str(data).map_err(|error| {
+        McpError::Protocol(format!(
+            "invalid JSON-RPC SSE event from MCP server '{}': {error}",
+            endpoint.server_name
+        ))
+    })?;
+    for message in find_response_messages(&value) {
+        if message.get("method").is_some() {
+            dispatcher
+                .dispatch_message(message, Arc::clone(reply_sink))
+                .await;
+            continue;
+        }
+        if let Some(result) = result_for_id(std::slice::from_ref(&message), expected_id) {
+            return match result {
+                Ok(value) => Ok(Some(value)),
+                Err(error) => Err(error),
+            };
+        }
+    }
+    Ok(None)
+}
+
 async fn read_streamable_sse_response(
     mut response: reqwest::Response,
     endpoint: &RemoteEndpoint,
     expected_id: u64,
     limit: usize,
+    dispatcher: &Arc<InboundDispatcher>,
+    reply_sink: &Arc<dyn ReplySink>,
+    last_event_id: &Mutex<Option<String>>,
 ) -> Result<Value, McpError> {
     let mut buffer: Vec<u8> = Vec::new();
     let mut event_type = String::from("message");
     let mut data_lines: Vec<String> = Vec::new();
+    let mut event_id: Option<String> = None;
     let mut total = 0usize;
-    let handle_event = |event_type: &mut String,
-                        data_lines: &mut Vec<String>|
-     -> Result<Option<Value>, McpError> {
+    let process_event = |event_type: &mut String,
+                         data_lines: &mut Vec<String>,
+                         event_id: &mut Option<String>|
+     -> Option<String> {
+        *event_type = "message".to_owned();
         if data_lines.is_empty() {
-            *event_type = "message".to_owned();
-            return Ok(None);
+            event_id.take();
+            return None;
         }
         let data = data_lines.join("\n");
         data_lines.clear();
-        *event_type = "message".to_owned();
-        if data.trim().is_empty() {
-            return Ok(None);
+        if let Some(id) = event_id.take() {
+            *last_event_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(id);
         }
-        let value: Value = serde_json::from_str(&data).map_err(|error| {
-            McpError::Protocol(format!(
-                "invalid JSON-RPC SSE event from MCP server '{}': {error}",
-                endpoint.server_name
-            ))
-        })?;
-        for message in find_response_messages(&value) {
-            if message.get("method").is_none()
-                && let Some(result) = result_for_id(&[message], expected_id)
-            {
-                return match result {
-                    Ok(value) => Ok(Some(value)),
-                    Err(error) => Err(error),
-                };
-            }
-        }
-        Ok(None)
+        (!data.trim().is_empty()).then_some(data)
     };
     loop {
         let chunk = response.chunk().await.map_err(|error| {
@@ -683,7 +745,16 @@ async fn read_streamable_sse_response(
             }
             let line = String::from_utf8_lossy(&line_bytes).into_owned();
             if line.is_empty() {
-                if let Some(value) = handle_event(&mut event_type, &mut data_lines)? {
+                if let Some(data) = process_event(&mut event_type, &mut data_lines, &mut event_id)
+                    && let Some(value) = handle_streamable_response_event(
+                        &data,
+                        endpoint,
+                        expected_id,
+                        dispatcher,
+                        reply_sink,
+                    )
+                    .await?
+                {
                     return Ok(value);
                 }
                 continue;
@@ -698,11 +769,16 @@ async fn read_streamable_sse_response(
             match field {
                 "event" => event_type = value.to_owned(),
                 "data" => data_lines.push(value.to_owned()),
+                "id" => event_id = Some(value.to_owned()),
                 _ => {}
             }
         }
     }
-    if let Some(value) = handle_event(&mut event_type, &mut data_lines)? {
+    if let Some(data) = process_event(&mut event_type, &mut data_lines, &mut event_id)
+        && let Some(value) =
+            handle_streamable_response_event(&data, endpoint, expected_id, dispatcher, reply_sink)
+                .await?
+    {
         return Ok(value);
     }
     Err(McpError::Protocol(format!(
@@ -738,11 +814,13 @@ fn result_for_id(messages: &[Value], expected_id: u64) -> Option<Result<Value, M
     None
 }
 
-fn parse_json_rpc_payload(
+async fn parse_json_rpc_payload(
     endpoint: &RemoteEndpoint,
     bytes: &[u8],
     content_type: &str,
     expected_id: Option<u64>,
+    dispatcher: &Arc<InboundDispatcher>,
+    reply_sink: &Arc<dyn ReplySink>,
 ) -> Result<Option<Value>, McpError> {
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok(None);
@@ -761,7 +839,13 @@ fn parse_json_rpc_payload(
                 ))
             })?;
             for message in find_response_messages(&value) {
-                if message.get("method").is_none() && message.get("id").is_some() {
+                if message.get("method").is_some() {
+                    dispatcher
+                        .dispatch_message(message, Arc::clone(reply_sink))
+                        .await;
+                    continue;
+                }
+                if message.get("id").is_some() {
                     if let Some(expected) = expected_id {
                         if let Some(result) =
                             result_for_id(std::slice::from_ref(&message), expected)
@@ -807,11 +891,18 @@ fn parse_json_rpc_payload(
             endpoint.server_name
         ))
     })?;
+    let messages = find_response_messages(&value);
+    for message in &messages {
+        if message.get("method").is_some() {
+            dispatcher
+                .dispatch_message(message.clone(), Arc::clone(reply_sink))
+                .await;
+        }
+    }
     if let Some(expected) = expected_id {
-        if let Some(result) = result_for_id(&find_response_messages(&value), expected) {
+        if let Some(result) = result_for_id(&messages, expected) {
             return result.map(Some);
         }
-        // Single objects without an id are malformed for a request response.
         return Err(McpError::Protocol(format!(
             "MCP server '{}' response did not match request id {expected}",
             endpoint.server_name
@@ -833,98 +924,452 @@ fn build_rpc_message(id: Option<u64>, method: &str, params: Option<Value>) -> Va
     Value::Object(message)
 }
 
-/// Streamable HTTP transport (one POST per JSON-RPC message, optional `Mcp-Session-Id`).
-pub struct StreamableHttpTransport {
+struct HttpReplySink {
     endpoint: RemoteEndpoint,
-    session_id: AsyncMutex<Option<String>>,
+    session_id: Arc<AsyncMutex<Option<String>>>,
+}
+
+async fn streamable_post_response(
+    endpoint: &RemoteEndpoint,
+    session_id: &Arc<AsyncMutex<Option<String>>>,
+    message: &Value,
+    force_refresh: bool,
+) -> Result<(), McpError> {
+    let timeout = Duration::from_secs(30);
+    let headers = endpoint.auth_headers_async(timeout, force_refresh).await?;
+    let protocol_version = endpoint.protocol_version();
+    let mut request = endpoint
+        .client
+        .post(&endpoint.url)
+        .headers(headers)
+        .header(ACCEPT, "application/json, text/event-stream")
+        .header(CONTENT_TYPE, "application/json")
+        .header("MCP-Protocol-Version", protocol_version)
+        .timeout(timeout)
+        .json(message);
+    if let Some(session) = session_id.lock().await.clone() {
+        request = request.header("Mcp-Session-Id", session);
+    }
+    let response = request.send().await.map_err(|error| {
+        if error.is_timeout() {
+            McpError::Timeout {
+                method: "MCP response POST".to_owned(),
+                timeout,
+            }
+        } else {
+            transport_error(
+                &endpoint.server_name,
+                format!("POST {} failed: {error}", redact_url_text(&endpoint.url)),
+            )
+        }
+    })?;
+    if let Some(session) = response
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+    {
+        *session_id.lock().await = Some(session.to_owned());
+    }
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        let body = read_bounded_body(response, MAX_HTTP_BODY_BYTES, &endpoint.url)
+            .await
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default();
+        return Err(http_rejection(endpoint, "POST", status, &body));
+    }
+    let _ = read_bounded_body(response, MAX_HTTP_BODY_BYTES, &endpoint.url).await;
+    Ok(())
+}
+
+#[async_trait]
+impl ReplySink for HttpReplySink {
+    async fn send_reply(&self, message: Value) -> Result<(), McpError> {
+        match streamable_post_response(&self.endpoint, &self.session_id, &message, false).await {
+            Err(error) if self.endpoint.auth_rejection_refreshable(&error) => {
+                streamable_post_response(&self.endpoint, &self.session_id, &message, true).await
+            }
+            other => other,
+        }
+    }
+}
+
+struct StreamableHttpShared {
+    endpoint: RemoteEndpoint,
+    session_id: Arc<AsyncMutex<Option<String>>>,
+    dispatcher: Arc<InboundDispatcher>,
+    reply_sink: Arc<dyn ReplySink>,
+    last_event_id: Mutex<Option<String>>,
+    get_disabled: AtomicBool,
+    closed: AtomicBool,
+}
+
+/// Streamable HTTP transport (one POST per JSON-RPC message, optional `Mcp-Session-Id`, plus the
+/// optional server→client GET SSE stream with `Last-Event-ID` resume).
+pub struct StreamableHttpTransport {
+    shared: Arc<StreamableHttpShared>,
+    background: AsyncMutex<Option<JoinHandle<()>>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn streamable_post_inner(
+    endpoint: &RemoteEndpoint,
+    session_id: &Arc<AsyncMutex<Option<String>>>,
+    dispatcher: &Arc<InboundDispatcher>,
+    reply_sink: &Arc<dyn ReplySink>,
+    last_event_id: &Mutex<Option<String>>,
+    message: &Value,
+    timeout: Duration,
+    force_refresh: bool,
+) -> Result<Option<Value>, McpError> {
+    let headers = endpoint.auth_headers_async(timeout, force_refresh).await?;
+    let method = message
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let protocol_version = endpoint.protocol_version();
+    let mut request = endpoint
+        .client
+        .post(&endpoint.url)
+        .headers(headers)
+        .header(ACCEPT, "application/json, text/event-stream")
+        .header(CONTENT_TYPE, "application/json")
+        .header("MCP-Protocol-Version", protocol_version)
+        .timeout(timeout)
+        .json(message);
+    if let Some(session) = session_id.lock().await.clone() {
+        request = request.header("Mcp-Session-Id", session);
+    }
+    let response = request.send().await.map_err(|error| {
+        if error.is_timeout() {
+            McpError::Timeout {
+                method: method.clone(),
+                timeout,
+            }
+        } else {
+            transport_error(
+                &endpoint.server_name,
+                format!("POST {} failed: {error}", redact_url_text(&endpoint.url)),
+            )
+        }
+    })?;
+    if let Some(session) = response
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+    {
+        *session_id.lock().await = Some(session.to_owned());
+    }
+    let status = response.status().as_u16();
+    let content_type = content_type_base(response.headers());
+    if !(200..300).contains(&status) {
+        let body = read_bounded_body(response, MAX_HTTP_BODY_BYTES, &endpoint.url)
+            .await
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default();
+        return Err(http_rejection(endpoint, "POST", status, &body));
+    }
+    let expected_id = message.get("id").and_then(Value::as_u64);
+    if expected_id.is_none() && status == 202 {
+        return Ok(None);
+    }
+    if let Some(expected) = expected_id
+        && content_type == "text/event-stream"
+    {
+        return read_streamable_sse_response(
+            response,
+            endpoint,
+            expected,
+            MAX_HTTP_BODY_BYTES,
+            dispatcher,
+            reply_sink,
+            last_event_id,
+        )
+        .await
+        .map(Some);
+    }
+    let bytes = read_bounded_body(response, MAX_HTTP_BODY_BYTES, &endpoint.url).await?;
+    parse_json_rpc_payload(
+        endpoint,
+        &bytes,
+        &content_type,
+        expected_id,
+        dispatcher,
+        reply_sink,
+    )
+    .await
+}
+
+async fn open_streamable_get_once(
+    endpoint: &RemoteEndpoint,
+    session_id: &Arc<AsyncMutex<Option<String>>>,
+    last_event_id: &Mutex<Option<String>>,
+    force_refresh: bool,
+) -> Result<Option<reqwest::Response>, McpError> {
+    let headers = endpoint
+        .auth_headers_async(Duration::from_secs(10), force_refresh)
+        .await?;
+    let protocol_version = endpoint.protocol_version();
+    let mut request = endpoint
+        .client
+        .get(&endpoint.url)
+        .headers(headers)
+        .header(ACCEPT, "text/event-stream")
+        .header("MCP-Protocol-Version", protocol_version);
+    if let Some(session) = session_id.lock().await.clone() {
+        request = request.header("Mcp-Session-Id", session);
+    }
+    if let Some(last) = last_event_id
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+    {
+        request = request.header("Last-Event-ID", last);
+    }
+    let send = request.send();
+    let response = tokio::time::timeout(Duration::from_secs(30), send)
+        .await
+        .map_err(|_| McpError::Timeout {
+            method: "GET SSE stream".to_owned(),
+            timeout: Duration::from_secs(30),
+        })?
+        .map_err(|error| {
+            transport_error(
+                &endpoint.server_name,
+                format!("GET {} failed: {error}", redact_url_text(&endpoint.url)),
+            )
+        })?;
+    let status = response.status().as_u16();
+    if status == 405 {
+        return Ok(None);
+    }
+    if !(200..300).contains(&status) {
+        let body = read_bounded_body(response, MAX_HTTP_BODY_BYTES, &endpoint.url)
+            .await
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default();
+        return Err(http_rejection(endpoint, "GET", status, &body));
+    }
+    let content_type = content_type_base(response.headers());
+    if !content_type.is_empty() && content_type != "text/event-stream" {
+        return Err(config_error(
+            &endpoint.server_name,
+            format!(
+                "at {} returned Content-Type '{content_type}', not an MCP SSE stream (expected text/event-stream)",
+                redact_url_text(&endpoint.url)
+            ),
+        ));
+    }
+    Ok(Some(response))
+}
+
+async fn open_streamable_get(
+    endpoint: &RemoteEndpoint,
+    session_id: &Arc<AsyncMutex<Option<String>>>,
+    last_event_id: &Mutex<Option<String>>,
+) -> Result<Option<reqwest::Response>, McpError> {
+    match open_streamable_get_once(endpoint, session_id, last_event_id, false).await {
+        Err(error) if endpoint.auth_rejection_refreshable(&error) => {
+            open_streamable_get_once(endpoint, session_id, last_event_id, true).await
+        }
+        other => other,
+    }
+}
+
+async fn read_streamable_get_stream(
+    mut response: reqwest::Response,
+    shared: Arc<StreamableHttpShared>,
+) -> Result<(), McpError> {
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut event_type = String::from("message");
+    let mut data_lines: Vec<String> = Vec::new();
+    let mut event_id: Option<String> = None;
+    let handle_event = |event_type: &mut String,
+                        data_lines: &mut Vec<String>,
+                        event_id: &mut Option<String>|
+     -> Option<String> {
+        *event_type = "message".to_owned();
+        if data_lines.is_empty() {
+            event_id.take();
+            return None;
+        }
+        let data = data_lines.join("\n");
+        data_lines.clear();
+        if let Some(id) = event_id.take() {
+            *shared
+                .last_event_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(id);
+        }
+        (!data.trim().is_empty()).then_some(data)
+    };
+    loop {
+        let chunk = response.chunk().await.map_err(|error| {
+            McpError::Transport(format!(
+                "read MCP HTTP GET stream from {} failed: {error}",
+                redact_url_text(&shared.endpoint.url)
+            ))
+        })?;
+        let Some(chunk) = chunk else {
+            if let Some(data) = handle_event(&mut event_type, &mut data_lines, &mut event_id)
+                && let Ok(value) = serde_json::from_str::<Value>(&data)
+            {
+                for message in find_response_messages(&value) {
+                    if message.get("method").is_some() {
+                        shared
+                            .dispatcher
+                            .dispatch_message(message, Arc::clone(&shared.reply_sink))
+                            .await;
+                    }
+                }
+            }
+            return Ok(());
+        };
+        if shared.closed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        buffer.extend_from_slice(&chunk);
+        while let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
+            let mut line_bytes: Vec<u8> = buffer.drain(..=position).collect();
+            line_bytes.pop();
+            if line_bytes.last() == Some(&b'\r') {
+                line_bytes.pop();
+            }
+            if line_bytes.len() > 1024 * 1024 {
+                return Err(McpError::Protocol("MCP SSE line exceeds 1 MiB".to_owned()));
+            }
+            let line = String::from_utf8_lossy(&line_bytes).into_owned();
+            if line.is_empty() {
+                if let Some(data) = handle_event(&mut event_type, &mut data_lines, &mut event_id) {
+                    let value: Value = serde_json::from_str(&data).map_err(|error| {
+                        McpError::Protocol(format!(
+                            "invalid JSON-RPC SSE event from MCP server '{}': {error}",
+                            shared.endpoint.server_name
+                        ))
+                    })?;
+                    for message in find_response_messages(&value) {
+                        if message.get("method").is_some() {
+                            shared
+                                .dispatcher
+                                .dispatch_message(message, Arc::clone(&shared.reply_sink))
+                                .await;
+                        }
+                    }
+                }
+                continue;
+            }
+            if line.starts_with(':') {
+                continue;
+            }
+            let (field, value) = match line.split_once(':') {
+                Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
+                None => (line.as_str(), ""),
+            };
+            match field {
+                "event" => event_type = value.to_owned(),
+                "data" => data_lines.push(value.to_owned()),
+                "id" => event_id = Some(value.to_owned()),
+                _ => {}
+            }
+            if data_lines.iter().map(String::len).sum::<usize>() > MAX_HTTP_BODY_BYTES {
+                return Err(McpError::Protocol(
+                    "MCP SSE event exceeds body cap".to_owned(),
+                ));
+            }
+        }
+        if buffer.len() > MAX_HTTP_BODY_BYTES {
+            return Err(McpError::Protocol(
+                "MCP SSE stream buffer exceeds body cap".to_owned(),
+            ));
+        }
+    }
+}
+
+async fn streamable_get_loop(shared: Arc<StreamableHttpShared>) {
+    let mut attempts = 0u32;
+    loop {
+        if shared.closed.load(Ordering::SeqCst) || shared.get_disabled.load(Ordering::SeqCst) {
+            break;
+        }
+        let opened =
+            open_streamable_get(&shared.endpoint, &shared.session_id, &shared.last_event_id).await;
+        let outcome = match opened {
+            Ok(None) => {
+                shared.get_disabled.store(true, Ordering::SeqCst);
+                break;
+            }
+            Ok(Some(response)) => {
+                attempts = 0;
+                read_streamable_get_stream(response, Arc::clone(&shared)).await
+            }
+            Err(error) => Err(error),
+        };
+        if shared.closed.load(Ordering::SeqCst) {
+            break;
+        }
+        if let Err(error) = outcome
+            && error.is_permanent()
+        {
+            break;
+        }
+        attempts += 1;
+        if attempts > 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50 * u64::from(attempts))).await;
+    }
 }
 
 impl StreamableHttpTransport {
-    fn new(endpoint: RemoteEndpoint) -> Self {
+    fn new(endpoint: RemoteEndpoint, dispatcher: Arc<InboundDispatcher>) -> Self {
+        let session_id = Arc::new(AsyncMutex::new(None));
+        let reply_sink: Arc<dyn ReplySink> = Arc::new(HttpReplySink {
+            endpoint: endpoint.clone(),
+            session_id: Arc::clone(&session_id),
+        });
         Self {
-            endpoint,
-            session_id: AsyncMutex::new(None),
+            shared: Arc::new(StreamableHttpShared {
+                endpoint,
+                session_id,
+                dispatcher,
+                reply_sink,
+                last_event_id: Mutex::new(None),
+                get_disabled: AtomicBool::new(false),
+                closed: AtomicBool::new(false),
+            }),
+            background: AsyncMutex::new(None),
         }
     }
 
-    async fn post(
+    async fn post_once(
         &self,
         message: &Value,
         timeout: Duration,
         force_refresh: bool,
     ) -> Result<Option<Value>, McpError> {
-        let headers = self
-            .endpoint
-            .auth_headers_async(timeout, force_refresh)
-            .await?;
-        let mut request = self
-            .endpoint
-            .client
-            .post(&self.endpoint.url)
-            .headers(headers)
-            .header(ACCEPT, "application/json, text/event-stream")
-            .header(CONTENT_TYPE, "application/json")
-            .header("MCP-Protocol-Version", &self.endpoint.protocol_version)
-            .timeout(timeout)
-            .json(message);
-        if let Some(session) = self.session_id.lock().await.clone() {
-            request = request.header("Mcp-Session-Id", session);
-        }
-        let response = request.send().await.map_err(|error| {
-            if error.is_timeout() {
-                McpError::Timeout {
-                    method: message
-                        .get("method")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    timeout,
-                }
-            } else {
-                transport_error(
-                    &self.endpoint.server_name,
-                    format!(
-                        "POST {} failed: {error}",
-                        redact_url_text(&self.endpoint.url)
-                    ),
-                )
+        streamable_post_inner(
+            &self.shared.endpoint,
+            &self.shared.session_id,
+            &self.shared.dispatcher,
+            &self.shared.reply_sink,
+            &self.shared.last_event_id,
+            message,
+            timeout,
+            force_refresh,
+        )
+        .await
+    }
+
+    async fn post(&self, message: &Value, timeout: Duration) -> Result<Option<Value>, McpError> {
+        match self.post_once(message, timeout, false).await {
+            Err(error) if self.shared.endpoint.auth_rejection_refreshable(&error) => {
+                self.post_once(message, timeout, true).await
             }
-        })?;
-        if let Some(session) = response
-            .headers()
-            .get("mcp-session-id")
-            .and_then(|value| value.to_str().ok())
-            .filter(|value| !value.is_empty())
-        {
-            *self.session_id.lock().await = Some(session.to_owned());
+            other => other,
         }
-        let status = response.status().as_u16();
-        let content_type = content_type_base(response.headers());
-        if !(200..300).contains(&status) {
-            let body = read_bounded_body(response, MAX_HTTP_BODY_BYTES, &self.endpoint.url)
-                .await
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                .unwrap_or_default();
-            return Err(http_rejection(&self.endpoint, "POST", status, &body));
-        }
-        let expected_id = message.get("id").and_then(Value::as_u64);
-        if expected_id.is_none() && status == 202 {
-            return Ok(None);
-        }
-        if let Some(expected) = expected_id
-            && content_type == "text/event-stream"
-        {
-            return read_streamable_sse_response(
-                response,
-                &self.endpoint,
-                expected,
-                MAX_HTTP_BODY_BYTES,
-            )
-            .await
-            .map(Some);
-        }
-        let bytes = read_bounded_body(response, MAX_HTTP_BODY_BYTES, &self.endpoint.url).await?;
-        parse_json_rpc_payload(&self.endpoint, &bytes, &content_type, expected_id)
     }
 
     pub async fn request(
@@ -936,31 +1381,11 @@ impl StreamableHttpTransport {
     ) -> Result<Value, McpError> {
         let message = build_rpc_message(Some(id), method, params);
         let future = async {
-            match self.post(&message, timeout, false).await {
-                Err(McpError::Config(error_message))
-                    if self.endpoint.oauth.is_some()
-                        && error_message.contains("authentication failed")
-                        && self.endpoint.oauth.as_ref().is_some_and(|oauth| {
-                            oauth
-                                .storage
-                                .load_tokens()
-                                .and_then(|token| token.refresh_token)
-                                .is_some_and(|token| !token.is_empty())
-                        }) =>
-                {
-                    match self.post(&message, timeout, true).await? {
-                        Some(value) => Ok(value),
-                        None => Err(McpError::Protocol(format!(
-                            "MCP server '{}' returned an empty response to {method}",
-                            self.endpoint.server_name
-                        ))),
-                    }
-                }
-                Err(error) => Err(error),
-                Ok(Some(value)) => Ok(value),
-                Ok(None) => Err(McpError::Protocol(format!(
+            match self.post(&message, timeout).await? {
+                Some(value) => Ok(value),
+                None => Err(McpError::Protocol(format!(
                     "MCP server '{}' returned an empty response to {method}",
-                    self.endpoint.server_name
+                    self.shared.endpoint.server_name
                 ))),
             }
         };
@@ -980,16 +1405,7 @@ impl StreamableHttpTransport {
     ) -> Result<(), McpError> {
         let message = build_rpc_message(None, method, params);
         tokio::time::timeout(timeout, async {
-            match self.post(&message, timeout, false).await {
-                Err(McpError::Config(error_message))
-                    if self.endpoint.oauth.is_some()
-                        && error_message.contains("authentication failed") =>
-                {
-                    self.post(&message, timeout, true).await.map(|_| ())
-                }
-                Err(error) => Err(error),
-                Ok(_) => Ok(()),
-            }
+            self.post(&message, timeout).await.map(|_| ())
         })
         .await
         .map_err(|_| McpError::Timeout {
@@ -998,22 +1414,42 @@ impl StreamableHttpTransport {
         })?
     }
 
+    pub async fn start_background_stream(&self) {
+        let mut guard = self.background.lock().await;
+        if guard.is_some() {
+            return;
+        }
+        *guard = Some(tokio::spawn(streamable_get_loop(Arc::clone(&self.shared))));
+    }
+
+    pub fn set_protocol_version(&self, version: &str) {
+        self.shared.endpoint.set_protocol_version(version);
+    }
+
     pub async fn shutdown(&self) {
-        let session = self.session_id.lock().await.take();
+        self.shared.closed.store(true, Ordering::SeqCst);
+        if let Some(task) = self.background.lock().await.take() {
+            task.abort();
+        }
+        let session = self.shared.session_id.lock().await.take();
         if let Some(session) = session {
             // Best-effort MCP Streamable HTTP session termination; never fail shutdown.
             let _ = tokio::time::timeout(Duration::from_secs(2), async {
                 let headers = self
+                    .shared
                     .endpoint
                     .auth_headers_async(Duration::from_secs(2), false)
                     .await
-                    .unwrap_or_else(|_| self.endpoint.headers.clone());
+                    .unwrap_or_else(|_| self.shared.endpoint.headers.clone());
+                let protocol_version = self.shared.endpoint.protocol_version();
                 let _ = self
+                    .shared
                     .endpoint
                     .client
-                    .delete(&self.endpoint.url)
+                    .delete(&self.shared.endpoint.url)
                     .headers(headers)
                     .header("Mcp-Session-Id", session)
+                    .header("MCP-Protocol-Version", protocol_version)
                     .timeout(Duration::from_secs(2))
                     .send()
                     .await;
@@ -1021,17 +1457,24 @@ impl StreamableHttpTransport {
             .await;
         }
     }
+
+    pub fn is_closed(&self) -> bool {
+        self.shared.closed.load(Ordering::SeqCst)
+    }
 }
 
 type SsePendingMap = Mutex<HashMap<u64, oneshot::Sender<Result<Value, McpError>>>>;
 
 struct SseShared {
-    endpoint: Mutex<Option<String>>,
+    message_endpoint: Arc<Mutex<Option<String>>>,
     endpoint_error: Mutex<Option<McpError>>,
     pending: SsePendingMap,
     closed: Mutex<Option<McpError>>,
     notify: Notify,
     terminated: AtomicBool,
+    last_event_id: Mutex<Option<String>>,
+    dispatcher: Arc<InboundDispatcher>,
+    reply_sink: Arc<dyn ReplySink>,
 }
 
 impl SseShared {
@@ -1061,7 +1504,149 @@ impl SseShared {
         for (_, sender) in pending.drain() {
             let _ = sender.send(Err(error.clone()));
         }
+        self.notify.notify_one();
         self.notify.notify_waiters();
+    }
+}
+
+struct SseReplySink {
+    endpoint: RemoteEndpoint,
+    message_endpoint: Arc<Mutex<Option<String>>>,
+}
+
+async fn sse_http_send(
+    endpoint: &RemoteEndpoint,
+    url: &str,
+    message: &Value,
+    timeout: Duration,
+    force_refresh: bool,
+) -> Result<reqwest::Response, McpError> {
+    let headers = endpoint.auth_headers_async(timeout, force_refresh).await?;
+    let protocol_version = endpoint.protocol_version();
+    let method_name = message
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let response = endpoint
+        .client
+        .post(url)
+        .headers(headers)
+        .header(ACCEPT, "application/json, text/event-stream")
+        .header(CONTENT_TYPE, "application/json")
+        .header("MCP-Protocol-Version", protocol_version)
+        .timeout(timeout)
+        .json(message)
+        .send()
+        .await
+        .map_err(|error| {
+            if error.is_timeout() {
+                McpError::Timeout {
+                    method: method_name,
+                    timeout,
+                }
+            } else {
+                transport_error(
+                    &endpoint.server_name,
+                    format!("POST {} failed: {error}", redact_url_text(url)),
+                )
+            }
+        })?;
+    Ok(response)
+}
+
+#[async_trait]
+impl ReplySink for SseReplySink {
+    async fn send_reply(&self, message: Value) -> Result<(), McpError> {
+        let url = self
+            .message_endpoint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| {
+                McpError::Closed("MCP SSE message endpoint is not established".to_owned())
+            })?;
+        let timeout = Duration::from_secs(30);
+        let response = match sse_http_send(&self.endpoint, &url, &message, timeout, false).await {
+            Err(error) if self.endpoint.auth_rejection_refreshable(&error) => {
+                sse_http_send(&self.endpoint, &url, &message, timeout, true).await?
+            }
+            other => other?,
+        };
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            let body = read_bounded_body(response, MAX_HTTP_BODY_BYTES, &url)
+                .await
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_default();
+            return Err(http_rejection(&self.endpoint, "POST", status, &body));
+        }
+        let _ = read_bounded_body(response, MAX_HTTP_BODY_BYTES, &url).await;
+        Ok(())
+    }
+}
+
+async fn open_sse_get(
+    endpoint: &RemoteEndpoint,
+    timeout: Duration,
+    last_event_id: Option<&str>,
+    force_refresh: bool,
+) -> Result<reqwest::Response, McpError> {
+    let headers = endpoint.auth_headers_async(timeout, force_refresh).await?;
+    let protocol_version = endpoint.protocol_version();
+    let mut request = endpoint
+        .client
+        .get(&endpoint.url)
+        .headers(headers)
+        .header(ACCEPT, "text/event-stream")
+        .header("MCP-Protocol-Version", protocol_version);
+    if let Some(last) = last_event_id {
+        request = request.header("Last-Event-ID", last);
+    }
+    let send = request.send();
+    let response = tokio::time::timeout(timeout, send)
+        .await
+        .map_err(|_| McpError::Timeout {
+            method: "SSE connect".to_owned(),
+            timeout,
+        })?
+        .map_err(|error| {
+            transport_error(
+                &endpoint.server_name,
+                format!("GET {} failed: {error}", redact_url_text(&endpoint.url)),
+            )
+        })?;
+    let status = response.status().as_u16();
+    let content_type = content_type_base(response.headers());
+    if !(200..300).contains(&status) {
+        let body = read_bounded_body(response, MAX_HTTP_BODY_BYTES, &endpoint.url)
+            .await
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default();
+        return Err(http_rejection(endpoint, "GET", status, &body));
+    }
+    if !content_type.is_empty() && content_type != "text/event-stream" {
+        return Err(config_error(
+            &endpoint.server_name,
+            format!(
+                "at {} returned Content-Type '{content_type}', not an MCP SSE response (expected text/event-stream)",
+                redact_url_text(&endpoint.url)
+            ),
+        ));
+    }
+    Ok(response)
+}
+
+async fn open_sse_get_with_refresh(
+    endpoint: &RemoteEndpoint,
+    timeout: Duration,
+    last_event_id: Option<&str>,
+) -> Result<reqwest::Response, McpError> {
+    match open_sse_get(endpoint, timeout, last_event_id, false).await {
+        Err(error) if endpoint.auth_rejection_refreshable(&error) => {
+            open_sse_get(endpoint, timeout, last_event_id, true).await
+        }
+        other => other,
     }
 }
 
@@ -1069,107 +1654,50 @@ impl SseShared {
 /// arrive as `message` events on that stream.
 pub struct SseTransport {
     endpoint: RemoteEndpoint,
-    message_url: String,
     shared: Arc<SseShared>,
     reader: AsyncMutex<Option<JoinHandle<()>>>,
 }
 
 impl SseTransport {
-    async fn connect(endpoint: RemoteEndpoint, timeout: Duration) -> Result<Self, McpError> {
-        let mut response = {
-            let headers = endpoint.auth_headers_async(timeout, false).await?;
-            endpoint
-                .client
-                .get(&endpoint.url)
-                .headers(headers)
-                .header(ACCEPT, "text/event-stream")
-                .header("MCP-Protocol-Version", &endpoint.protocol_version)
-                .timeout(timeout)
-                .send()
-                .await
-                .map_err(|error| {
-                    if error.is_timeout() {
-                        McpError::Timeout {
-                            method: "SSE connect".to_owned(),
-                            timeout,
-                        }
-                    } else {
-                        transport_error(
-                            &endpoint.server_name,
-                            format!("GET {} failed: {error}", redact_url_text(&endpoint.url)),
-                        )
-                    }
-                })?
-        };
-        if matches!(response.status().as_u16(), 401 | 403)
-            && endpoint.oauth.as_ref().is_some_and(|oauth| {
-                oauth
-                    .storage
-                    .load_tokens()
-                    .and_then(|token| token.refresh_token)
-                    .is_some_and(|token| !token.is_empty())
-            })
-        {
-            let headers = endpoint.auth_headers_async(timeout, true).await?;
-            response = endpoint
-                .client
-                .get(&endpoint.url)
-                .headers(headers)
-                .header(ACCEPT, "text/event-stream")
-                .header("MCP-Protocol-Version", &endpoint.protocol_version)
-                .timeout(timeout)
-                .send()
-                .await
-                .map_err(|error| {
-                    transport_error(
-                        &endpoint.server_name,
-                        format!("GET {} failed: {error}", redact_url_text(&endpoint.url)),
-                    )
-                })?;
-        }
-        let status = response.status().as_u16();
-        let content_type = content_type_base(response.headers());
-        if !(200..300).contains(&status) {
-            let body = read_bounded_body(response, MAX_HTTP_BODY_BYTES, &endpoint.url)
-                .await
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                .unwrap_or_default();
-            return Err(http_rejection(&endpoint, "GET", status, &body));
-        }
-        if !content_type.is_empty() && content_type != "text/event-stream" {
-            return Err(config_error(
-                &endpoint.server_name,
-                format!(
-                    "at {} returned Content-Type '{content_type}', not an MCP SSE response (expected text/event-stream)",
-                    redact_url_text(&endpoint.url)
-                ),
-            ));
-        }
+    async fn connect(
+        endpoint: RemoteEndpoint,
+        timeout: Duration,
+        dispatcher: Arc<InboundDispatcher>,
+    ) -> Result<Self, McpError> {
+        let response = open_sse_get_with_refresh(&endpoint, timeout, None).await?;
+        let message_endpoint = Arc::new(Mutex::new(None));
+        let reply_sink: Arc<dyn ReplySink> = Arc::new(SseReplySink {
+            endpoint: endpoint.clone(),
+            message_endpoint: Arc::clone(&message_endpoint),
+        });
         let shared = Arc::new(SseShared {
-            endpoint: Mutex::new(None),
+            message_endpoint,
             endpoint_error: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
             closed: Mutex::new(None),
             notify: Notify::new(),
             terminated: AtomicBool::new(false),
+            last_event_id: Mutex::new(None),
+            dispatcher,
+            reply_sink,
         });
         let reader_shared = Arc::clone(&shared);
         let base_url = endpoint.url.clone();
+        let reader_endpoint = endpoint.clone();
         let reader = tokio::spawn(async move {
-            read_sse_stream(response, base_url, reader_shared).await;
+            sse_stream_runner(response, reader_endpoint, base_url, reader_shared, timeout).await;
         });
         // Wait for the `endpoint` event within the connect timeout.
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let ready_endpoint = shared
-                .endpoint
+                .message_endpoint
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            if let Some(endpoint_url) = ready_endpoint {
+            if ready_endpoint.is_some() {
                 return Ok(Self {
                     endpoint,
-                    message_url: endpoint_url,
                     shared,
                     reader: AsyncMutex::new(Some(reader)),
                 });
@@ -1195,44 +1723,33 @@ impl SseTransport {
         }
     }
 
-    async fn post(&self, message: &Value, timeout: Duration) -> Result<Option<Value>, McpError> {
-        let headers = self.endpoint.auth_headers_async(timeout, false).await?;
-        let response = self
-            .endpoint
-            .client
-            .post(&self.message_url)
-            .headers(headers)
-            .header(ACCEPT, "application/json, text/event-stream")
-            .header(CONTENT_TYPE, "application/json")
-            .header("MCP-Protocol-Version", &self.endpoint.protocol_version)
-            .timeout(timeout)
-            .json(message)
-            .send()
-            .await
-            .map_err(|error| {
-                if error.is_timeout() {
-                    McpError::Timeout {
-                        method: message
-                            .get("method")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned(),
-                        timeout,
-                    }
-                } else {
-                    transport_error(
-                        &self.endpoint.server_name,
-                        format!(
-                            "POST {} failed: {error}",
-                            redact_url_text(&self.message_url)
-                        ),
-                    )
-                }
+    async fn post_once(
+        &self,
+        message: &Value,
+        timeout: Duration,
+        force_refresh: bool,
+    ) -> Result<Option<Value>, McpError> {
+        let message_url = self
+            .shared
+            .message_endpoint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| {
+                McpError::Closed("MCP SSE message endpoint is not established".to_owned())
             })?;
+        let response = sse_http_send(
+            &self.endpoint,
+            &message_url,
+            message,
+            timeout,
+            force_refresh,
+        )
+        .await?;
         let status = response.status().as_u16();
         let content_type = content_type_base(response.headers());
         if !(200..300).contains(&status) {
-            let body = read_bounded_body(response, MAX_HTTP_BODY_BYTES, &self.message_url)
+            let body = read_bounded_body(response, MAX_HTTP_BODY_BYTES, &message_url)
                 .await
                 .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                 .unwrap_or_default();
@@ -1243,7 +1760,7 @@ impl SseTransport {
         if message.get("id").is_none() || status == 202 {
             return Ok(None);
         }
-        let bytes = read_bounded_body(response, MAX_HTTP_BODY_BYTES, &self.message_url).await?;
+        let bytes = read_bounded_body(response, MAX_HTTP_BODY_BYTES, &message_url).await?;
         if bytes.iter().all(u8::is_ascii_whitespace) {
             return Ok(None);
         }
@@ -1252,7 +1769,19 @@ impl SseTransport {
             &bytes,
             &content_type,
             message.get("id").and_then(Value::as_u64),
+            &self.shared.dispatcher,
+            &self.shared.reply_sink,
         )
+        .await
+    }
+
+    async fn post(&self, message: &Value, timeout: Duration) -> Result<Option<Value>, McpError> {
+        match self.post_once(message, timeout, false).await {
+            Err(error) if self.endpoint.auth_rejection_refreshable(&error) => {
+                self.post_once(message, timeout, true).await
+            }
+            other => other,
+        }
     }
 
     pub async fn request(
@@ -1334,6 +1863,10 @@ impl SseTransport {
             .map(|_| ())
     }
 
+    pub fn set_protocol_version(&self, version: &str) {
+        self.endpoint.set_protocol_version(version);
+    }
+
     pub async fn shutdown(&self) {
         self.shared.terminated.store(true, Ordering::SeqCst);
         if let Some(task) = self.reader.lock().await.take() {
@@ -1342,39 +1875,118 @@ impl SseTransport {
         self.shared
             .fail_all(McpError::Closed("client shut down".to_owned()));
     }
+
+    pub fn is_closed(&self) -> bool {
+        self.shared.terminated.load(Ordering::SeqCst)
+            || self
+                .shared
+                .closed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some()
+    }
+}
+
+async fn sse_stream_runner(
+    mut response: reqwest::Response,
+    endpoint: RemoteEndpoint,
+    base_url: String,
+    shared: Arc<SseShared>,
+    timeout: Duration,
+) {
+    loop {
+        let result = read_sse_stream(response, base_url.clone(), Arc::clone(&shared)).await;
+        if shared.terminated.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut last_error = result.err();
+        let mut attempts = 0u32;
+        let next = loop {
+            if shared.terminated.load(Ordering::SeqCst) {
+                return;
+            }
+            attempts += 1;
+            if attempts > 3 {
+                shared.fail_all(
+                    last_error
+                        .unwrap_or_else(|| McpError::Closed("MCP SSE stream ended".to_owned())),
+                );
+                return;
+            }
+            let last_event_id = shared
+                .last_event_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            match open_sse_get_with_refresh(&endpoint, timeout, last_event_id.as_deref()).await {
+                Ok(response) => break response,
+                Err(error) => {
+                    let fatal = error.is_permanent();
+                    last_error = Some(error);
+                    if fatal {
+                        if let Some(error) = last_error {
+                            shared.fail_all(error);
+                        }
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50 * u64::from(attempts))).await;
+                }
+            }
+        };
+        response = next;
+    }
 }
 
 async fn read_sse_stream(
     mut response: reqwest::Response,
     base_url: String,
     shared: Arc<SseShared>,
-) {
+) -> Result<(), McpError> {
     let base = reqwest::Url::parse(&base_url).ok();
     let mut buffer: Vec<u8> = Vec::new();
     let mut event_type = String::from("message");
     let mut data_lines: Vec<String> = Vec::new();
+    let mut event_id: Option<String> = None;
+    let process_event = |event_type: &mut String,
+                         data_lines: &mut Vec<String>,
+                         event_id: &mut Option<String>|
+     -> Option<(String, String)> {
+        if data_lines.is_empty() {
+            *event_type = "message".to_owned();
+            event_id.take();
+            return None;
+        }
+        let event = std::mem::take(event_type);
+        let data = data_lines.join("\n");
+        data_lines.clear();
+        *event_type = "message".to_owned();
+        if let Some(id) = event_id.take() {
+            *shared
+                .last_event_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(id);
+        }
+        Some((event, data))
+    };
     loop {
         let chunk = match response.chunk().await {
             Ok(Some(chunk)) => chunk,
             Ok(None) => {
-                if !data_lines.is_empty() {
-                    let event = std::mem::take(&mut event_type);
-                    let data = data_lines.join("\n");
-                    data_lines.clear();
-                    dispatch_sse_event(&shared, base.as_ref(), &event, &data);
+                if let Some((event, data)) =
+                    process_event(&mut event_type, &mut data_lines, &mut event_id)
+                {
+                    dispatch_sse_event(&shared, base.as_ref(), &event, &data).await;
                 }
-                shared.fail_all(McpError::Closed("MCP SSE stream ended".to_owned()));
-                break;
+                return Ok(());
             }
             Err(error) => {
-                shared.fail_all(McpError::Transport(format!(
+                return Err(McpError::Transport(format!(
                     "MCP SSE stream read failed: {error}"
                 )));
-                break;
             }
         };
         if shared.terminated.load(Ordering::SeqCst) {
-            break;
+            return Ok(());
         }
         buffer.extend_from_slice(&chunk);
         while let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
@@ -1384,18 +1996,15 @@ async fn read_sse_stream(
                 line_bytes.pop();
             }
             if line_bytes.len() > 1024 * 1024 {
-                shared.fail_all(McpError::Protocol("MCP SSE line exceeds 1 MiB".to_owned()));
-                return;
+                return Err(McpError::Protocol("MCP SSE line exceeds 1 MiB".to_owned()));
             }
             let line = String::from_utf8_lossy(&line_bytes).into_owned();
             if line.is_empty() {
-                if !data_lines.is_empty() {
-                    let event = std::mem::take(&mut event_type);
-                    let data = data_lines.join("\n");
-                    data_lines.clear();
-                    dispatch_sse_event(&shared, base.as_ref(), &event, &data);
+                if let Some((event, data)) =
+                    process_event(&mut event_type, &mut data_lines, &mut event_id)
+                {
+                    dispatch_sse_event(&shared, base.as_ref(), &event, &data).await;
                 }
-                event_type = "message".to_owned();
                 continue;
             }
             if line.starts_with(':') {
@@ -1408,26 +2017,24 @@ async fn read_sse_stream(
             match field {
                 "event" => event_type = value.to_owned(),
                 "data" => data_lines.push(value.to_owned()),
+                "id" => event_id = Some(value.to_owned()),
                 _ => {}
             }
             if data_lines.iter().map(String::len).sum::<usize>() > MAX_HTTP_BODY_BYTES {
-                shared.fail_all(McpError::Protocol(
+                return Err(McpError::Protocol(
                     "MCP SSE event exceeds body cap".to_owned(),
                 ));
-                return;
             }
         }
         if buffer.len() > MAX_HTTP_BODY_BYTES {
-            shared.fail_all(McpError::Protocol(
+            return Err(McpError::Protocol(
                 "MCP SSE stream buffer exceeds body cap".to_owned(),
             ));
-            return;
         }
     }
-    shared.notify.notify_waiters();
 }
 
-fn dispatch_sse_event(
+async fn dispatch_sse_event(
     shared: &Arc<SseShared>,
     base: Option<&reqwest::Url>,
     event: &str,
@@ -1443,10 +2050,10 @@ fn dispatch_sse_event(
             None => raw.to_owned(),
         };
         *shared
-            .endpoint
+            .message_endpoint
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(resolved);
-        shared.notify.notify_waiters();
+        shared.notify.notify_one();
         return;
     }
     if data.trim().is_empty() {
@@ -1457,7 +2064,11 @@ fn dispatch_sse_event(
     };
     for message in find_response_messages(&value) {
         if message.get("method").is_some() {
-            continue; // notifications / server requests are ignored by this bounded client
+            shared
+                .dispatcher
+                .dispatch_message(message, Arc::clone(&shared.reply_sink))
+                .await;
+            continue;
         }
         let Some(id) = message.get("id") else {
             continue;
@@ -1483,33 +2094,52 @@ fn dispatch_sse_event(
 
 pub enum RemoteTransport {
     StreamableHttp(StreamableHttpTransport),
-    Sse(SseTransport),
+    Sse(Box<SseTransport>),
 }
 
 impl RemoteTransport {
     pub async fn connect_streamable_http(
         server_name: &str,
         config: &ServerConfig,
+        dispatcher: Arc<InboundDispatcher>,
     ) -> Result<Self, McpError> {
         let url = config
             .url
             .as_deref()
             .ok_or_else(|| config_error(server_name, "missing 'url' for an HTTP/SSE server"))?;
         let endpoint = RemoteEndpoint::new(server_name, config, url)?;
-        Ok(Self::StreamableHttp(StreamableHttpTransport::new(endpoint)))
+        Ok(Self::StreamableHttp(StreamableHttpTransport::new(
+            endpoint, dispatcher,
+        )))
     }
 
     pub async fn connect_sse(
         server_name: &str,
         config: &ServerConfig,
         timeout: Duration,
+        dispatcher: Arc<InboundDispatcher>,
     ) -> Result<Self, McpError> {
         let url = config
             .url
             .as_deref()
             .ok_or_else(|| config_error(server_name, "missing 'url' for an HTTP/SSE server"))?;
         let endpoint = RemoteEndpoint::new(server_name, config, url)?;
-        Ok(Self::Sse(SseTransport::connect(endpoint, timeout).await?))
+        Ok(Self::Sse(Box::new(
+            SseTransport::connect(endpoint, timeout, dispatcher).await?,
+        )))
+    }
+
+    pub fn set_protocol_version(&self, version: &str) {
+        match self {
+            Self::StreamableHttp(http) => http.set_protocol_version(version),
+            Self::Sse(sse) => sse.set_protocol_version(version),
+        }
+    }
+
+    pub async fn start_background_streams(&self) {
+        if let Self::StreamableHttp(http) = self {
+            http.start_background_stream().await;
+        }
     }
 
     pub async fn request(
@@ -1546,16 +2176,8 @@ impl RemoteTransport {
 
     pub fn is_closed(&self) -> bool {
         match self {
-            Self::StreamableHttp(_) => false,
-            Self::Sse(sse) => {
-                sse.shared.terminated.load(Ordering::SeqCst)
-                    || sse
-                        .shared
-                        .closed
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .is_some()
-            }
+            Self::StreamableHttp(http) => http.is_closed(),
+            Self::Sse(sse) => sse.is_closed(),
         }
     }
 }

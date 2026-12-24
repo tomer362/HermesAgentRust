@@ -715,6 +715,46 @@ pub fn read_attachment(
     })
 }
 
+/// Return a failed pre-event commitment to its bounded `uploading` state.
+pub fn abort_attachment_commit(
+    profile_root: &Path,
+    room_id: &str,
+    event_id: &str,
+    attachment_ids: &[String],
+    now: f64,
+) -> Result<usize, String> {
+    let room_id = validate_identifier(room_id, "room_id")?;
+    let event_id = validate_identifier(event_id, "event_id")?;
+    let ids = attachment_ids
+        .iter()
+        .map(|id| validate_attachment_id(id))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut connection = open_attachment_db(profile_root)?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(store_error)?;
+    let mut transitioned = 0;
+    for attachment_id in ids {
+        transaction
+            .execute(
+                "DELETE FROM hosted_room_attachment_recipients WHERE room_id = ?1 \
+                 AND attachment_id = ?2 AND event_id = ?3",
+                params![room_id, attachment_id, event_id],
+            )
+            .map_err(store_error)?;
+        transitioned += transaction
+            .execute(
+                "UPDATE hosted_room_attachments SET state = 'uploading', event_id = NULL, \
+                 viewer_access = 0, updated_at = ?4 WHERE room_id = ?1 AND attachment_id = ?2 \
+                 AND event_id = ?3 AND state = 'committed'",
+                params![room_id, attachment_id, event_id, now],
+            )
+            .map_err(store_error)?;
+    }
+    transaction.commit().map_err(store_error)?;
+    Ok(transitioned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -953,6 +993,65 @@ mod tests {
             )
             .unwrap_err()
             .contains("SHA-256")
+        );
+    }
+
+    #[test]
+    fn abort_returns_unpublished_commit_to_uploading() {
+        let (_dir, root) = setup();
+        let record = put_attachment(
+            &root,
+            "room",
+            "up-abort",
+            "file",
+            "a.txt",
+            "text/plain",
+            b"hello",
+            110.0,
+        )
+        .unwrap();
+        let manifest = vec![AttachmentManifestEntry {
+            attachment_id: record.attachment_id.clone(),
+            kind: record.kind.clone(),
+            name: record.name.clone(),
+            size: record.size,
+            mime: record.mime.clone(),
+        }];
+        commit_attachment_message(
+            &root,
+            "room",
+            "e-abort",
+            &manifest,
+            &["m1".to_owned()],
+            true,
+            120.0,
+        )
+        .unwrap();
+        assert_eq!(
+            abort_attachment_commit(
+                &root,
+                "room",
+                "e-abort",
+                std::slice::from_ref(&record.attachment_id),
+                121.0
+            )
+            .unwrap(),
+            1
+        );
+        assert!(
+            read_attachment(
+                &root,
+                "room",
+                &record.attachment_id,
+                Some("m1"),
+                Some("e-abort"),
+                false,
+                "gw",
+                1,
+                122.0
+            )
+            .unwrap_err()
+            .contains("not committed")
         );
     }
 }

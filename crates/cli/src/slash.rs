@@ -64,6 +64,7 @@ const PORTED: &[&str] = &[
     "config",
     "tools",
     "toolsets",
+    "browser",
     "goal",
     "loop",
     "heartbeat",

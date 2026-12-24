@@ -744,6 +744,64 @@ fn live_probes_report_each_backend_and_fail_on_bad_credentials() {
 }
 
 #[test]
+fn live_browser_probe_checks_configured_or_overridden_cdp_endpoint() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("home");
+    seed(&state, "model:\n  default: safe-model\n");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                break;
+            };
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                use std::io::Read as _;
+                let Ok(count) = stream.read(&mut chunk) else {
+                    break;
+                };
+                if count == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..count]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let body =
+                format!("{{\"webSocketDebuggerUrl\":\"ws://{address}/devtools/browser/test\"}}");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            use std::io::Write as _;
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--profile")
+        .arg("coder")
+        .arg("doctor")
+        .arg("--live")
+        .env(
+            "HERMES_DOCTOR_LIVE_BROWSER_URL",
+            format!("http://{address}"),
+        )
+        .output()
+        .unwrap();
+    let text = stdout(&output);
+    assert!(
+        text.contains("✓ Browser (CDP discovery HTTP 200)"),
+        "{text}"
+    );
+    assert!(!text.contains("Live probe failed: Browser"), "{text}");
+}
+
+#[test]
 fn doctor_reports_advisories_and_oauth_logins() {
     let temporary = TempDir::new().unwrap();
     let state = temporary.path().join("home");

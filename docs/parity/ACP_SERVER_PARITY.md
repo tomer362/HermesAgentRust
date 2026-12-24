@@ -3,7 +3,7 @@
 Upstream baseline: `403e21026342e4fb5856fee10926213e10b9e678` (read-only checkout at
 `/Users/rachelbernadsky/tmp/hermes-agent-upstream`). Upstream sources inspected:
 `acp_adapter/{server,session,content,permissions,events,tools,auth,entry,modes,gateway_media,
-gateway_server,gateway_reply,gateway_session_meta,provenance,edit_approval}.py`,
+gateway_server,gateway_reply,gateway_session_meta,commands,model_catalog,provenance,edit_approval}.py`,
 `agent/{acp_client,acp_openai_bridge}.py`, `hermes_cli/subcommands/acp.py`,
 `gateway/session_acp_lifecycle.py`, plus `tests/acp_adapter/*`, `tests/agent/test_acp_*` and
 `tests/agent/test_acp_openai_bridge.py`.
@@ -42,7 +42,24 @@ bundled, no `unsafe` is used, and `PORT_SPEC` was not edited.
   `tool_call_update`, Hermes→ACP kinds, open calls closed `failed` on abort), usage aggregation,
   final-text exactly-once/remainder emission, `PromptResponse` `stopReason`
   (`end_turn`/`cancelled`/`refusal`) + `usage` counters. `session/cancel` cancels the active turn
-  token and withdraws pending permission requests.
+  token and withdraws pending permission requests across all viewers.
+- **Slash-command routing** (`crates/acp/src/commands.rs`, `server.rs`): `available_commands_update`
+  is sent after `session/new|load|resume|fork` replies. Registered commands are answered locally
+  and never submitted to the runner: `/help`, `/model [provider:model]`, `/tools`, `/context`,
+  `/reset` (aliases `/new`/`/clear`), `/compress` (explicit bounded refusal), `/steer <text>`
+  (injects into an active turn, otherwise submits), `/queue <prompt>` (queues while running,
+  otherwise submits), `/usage`, `/status`, `/version`, `/title [name]`, `/undo [N]`, `/retry`.
+  Paths (`/etc/hosts is wrong`) and unknown `/words` still flow to the model. Idle-only commands
+  answer with the busy notice while a turn runs; `/title` broadcasts `session_info_update`.
+- **Model inventory, configOptions and service tier** (`crates/acp/src/session_config.rs`,
+  `server.rs`): session replies carry `configOptions` with the edit mode, model picker,
+  reasoning-effort picker and — only when the current route supports fast mode — a five-value
+  service-tier picker (`normal`/`fast`/`auto`/`cold`/`ultrafast`). The model picker always includes
+  the current `provider:model` row and appends the provider's bounded static catalog (cap 200 rows);
+  `session/set_model`, `session/set_config_option` (`model`, `reasoning_effort`, `service_tier`,
+  `edit_approval_policy`), and `session/set_mode` validate/update session state and broadcast
+  `config_option_update`/`current_mode_update`; unsupported routes omit the tier picker and refuse
+  direct picks. Slash `/model` and `/usage` share the same state.
 - **Permissions** (`crates/acp/src/permissions.rs`, `server.rs`): upstream-stable option ids/kinds
   (`allow_once`, `allow_session`, `allow_always`, `deny`, `deny_always`), once-only collapse for
   smart-denied/session-less gates, unique `perm-check-N` pending cards with `sessionUpdate:
@@ -51,6 +68,14 @@ bundled, no `unsafe` is used, and `PORT_SPEC` was not edited.
   and an injectable `ApprovalPrompt` seam (`FnApprovalPrompt`, `CancelApprovalPrompt`,
   `AcpServerConfig::with_approval_prompt`) for hosts/tests. Clarify questions bridge through
   permission choices (bounded, skip/cancel aware).
+- **Permission quorum / multi-viewer routing** (`server.rs`): a pending approval card is offered to
+  every attached viewer connection (prompt connection first, sorted viewer ids), the first valid
+  answer settles the prompt once, and the card-close update broadcasts to all viewers. A viewer
+  disconnect, JSON-RPC failure or withdrawn request does not deny while another viewer remains
+  answerable; late answers after settlement are ignored, all-unavailable fails closed as
+  `Unavailable`, timeout as `TimedOut`, and `session/cancel` withdraws pending requests on every
+  connection. Pending cards are visible as `pending_permissions` rows in `/api/acp/sessions` /
+  `relay_snapshot`.
 - **Native-turn seam** (`crates/acp/src/runner.rs`): `AcpRunner`/`AcpTurnRequest` (including the
   stable `input_id`) with `ProfileTurnRunner` adapting `hermes-rpc`'s `ProfileBackend`
   (`platform="acp"`, optional fixture, existing `run_turn_steered_with_policy` native loop,
@@ -121,6 +146,11 @@ bundled, no `unsafe` is used, and `PORT_SPEC` was not edited.
   `session/set_editor_mcp`, and can be disabled with `with_editor_mcp_allowed(false)`.
 - **Tests**: `crates/acp/tests/relay.rs` (two-viewer broadcast/replay/gap, last-viewer end
   notification, MCP validation/conflict/idle update, cancel across viewers);
+  `crates/acp/tests/permission_quorum.rs` (multi-viewer first-answer settlement, late-answer
+  ignore, disconnect-and-second-viewer answer, cancel withdrawal across viewers);
+  `crates/acp/tests/slash_config.rs` (advertised slash commands, local command replies and
+  routing of paths/unknown commands, model/provider switches, title/undo/retry, model inventory,
+  configOptions, service-tier picker/validation/notifications and unsupported-route refusal);
   `crates/gateway/src/api_server/dashboard/acp.rs` loopback WS/HTTP (ticket scoping both ways,
   handshake, invalid/valid MCP, snapshot, viewer detach, auth gate).
 
@@ -161,12 +191,12 @@ touching crate sources:
 - **Gateway ACP projection gaps**: the `/api/acp` relay now provides WebSocket attach, multi-viewer
   broadcast, bounded replay/replay-gap, session end notifications and editor MCP validation.
   Still absent: upstream `acp_adapter/gateway_server.py`'s full projection over the
-  `tui_gateway` RPC surface (`session.resume` snapshots/admission receipts, `prompt.resolve_unknown`
-  slash routing, model-picker/service-tier inventory, logical-session aliases, logical
-  `session/load` transcript replay policy across restarts and multi-viewer permission quorum
-  settlement — a permission prompt is answered by one active/viewer connection and a disconnect
-  cancels its pending request). ACP stdio runs in-process over the profile's native
-  runner/SQLite store.
+  `tui_gateway` RPC surface (`session.resume` snapshots/admission receipts, owner `slash.exec`/
+  mutation forwarding, live model-catalog/service-tier reads and profile persistence, logical-
+  session aliases, logical `session/load` transcript replay policy across restarts). ACP stdio
+  runs in-process over the profile's native runner/SQLite store; multi-viewer permission quorum
+  settlement is implemented in-process above (`pending_permissions` is exposed in the relay
+  snapshot).
 - **MCP / editor policy**: editor `mcpServers` are validated/fingerprinted and attach conflict
   fenced, but they are not spawned/borrowed into the native turn tool registry yet; editor
   edit-approval mode is stored/displayed but auto-approval policies are not enforced inside
@@ -175,13 +205,18 @@ touching crate sources:
   native turn loop is text-only, so runner prompts receive attachment headers/omission notes rather
   than multimodal model parts; image staging into the profile cache, remote image SSRF-guarded
   fetch and admission limits are not ported. Audio/other block types are rejected as unsupported.
-- **Model picker**: `session/new`/`load` report the current route as a one-model fallback; live
-  provider inventory, named custom catalog rows, gated model filters and provider-validated
-  `session/set_model` switching are not ported. `session/set_model` updates the session's model
-  label passed to the runner.
+- **Model picker**: `session/new`/`load` expose the current route plus the provider's static
+  catalog (capped at 200 rows) with the service-tier picker on fast-capable routes; live provider
+  inventory, named custom-provider catalog rows, gated model filters, Codex account-discovery
+  gating and provider-validated `session/set_model` switching are not ported. Model/reasoning/tier
+  selections are session-scoped and passed as the model/provider label to the runner; the
+  service-tier value is not yet fed into model request parameters or persisted to profile config.
 - **Session provenance/title/compression**: provenance meta is the minimal root shape (no
-  compression-chain walk or head rotation events); session title updates/available-commands/
-  usage_update notifications are not emitted; fork works for live in-memory sessions.
+  compression-chain walk or head rotation events); `available_commands_update`,
+  `session_info_update` (for `/title`) and `config_option_update` are emitted, while
+  `usage_update`/context-window figures and real `/compress` remain unported (`/compress` answers
+  with a bounded refusal; `/tools` lists the compiled registry rather than per-session toolsets;
+  `/title` is in-memory). Fork works for live in-memory sessions.
 - **Lost-turn/unacked persistence**: retained prompt identities and lost-turn markers are
   in-memory (bounded), not persisted to the gateway authority; `session/load` replays SQLite
   history and reopens ended rows, but cross-process unknown-turn receipts are limited to the

@@ -207,7 +207,14 @@ fn acp_stdio_entry_serves_initialize_sessions_and_clean_shutdown() {
     let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
     assert!(!session_id.is_empty());
     assert_eq!(created["result"]["modes"]["currentModeId"], "default");
-    assert!(created["result"].get("configOptions").is_none());
+    let option_ids: Vec<&str> = created["result"]["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|option| option["id"].as_str())
+        .collect();
+    assert!(option_ids.contains(&"edit_approval_policy"));
+    assert!(option_ids.contains(&"reasoning_effort"));
 
     let (unknown_session, _) = child.request(
         3,

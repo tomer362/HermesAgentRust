@@ -1,0 +1,216 @@
+#![forbid(unsafe_code)]
+//! CLI integration tests for `hermes browser connect/status/disconnect` and
+//! `hermes computer-use status/permissions status` (deterministic loopback fake CDP and
+//! fake-executable fixtures; no external network or desktop driver).
+
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::Value;
+use tempfile::TempDir;
+
+fn seed(state: &Path) -> PathBuf {
+    let profile = state.join("profiles").join("coder");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join("config.yaml"),
+        "model:\n  default: safe-model\n",
+    )
+    .unwrap();
+    profile
+}
+
+fn cli(state: &Path, arguments: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(state)
+        .arg("--profile")
+        .arg("coder")
+        .args(arguments)
+        .output()
+        .unwrap()
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn fake_cdp_discovery() -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                break;
+            };
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let Ok(count) = stream.read(&mut chunk) else {
+                    return;
+                };
+                if count == 0 {
+                    return;
+                }
+                request.extend_from_slice(&chunk[..count]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let body = format!(
+                "{{\"webSocketDebuggerUrl\":\"ws://{address}/devtools/browser/cli-test\"}}"
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    (address, handle)
+}
+
+#[test]
+fn browser_connect_status_and_disconnect_roundtrip_config_and_live_override() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    let (address, _server) = fake_cdp_discovery();
+    let url = format!("http://{address}");
+
+    let connected = cli(&state, &["browser", "connect", &url, "--json"]);
+    assert!(
+        connected.status.success(),
+        "{}{}",
+        stdout(&connected),
+        String::from_utf8_lossy(&connected.stderr)
+    );
+    let body: Value = serde_json::from_str(&stdout(&connected)).unwrap();
+    assert_eq!(body["connected"], true);
+    assert_eq!(body["source"], "live_connect");
+    assert_eq!(
+        body["configured_url"],
+        format!("ws://{address}/devtools/browser/cli-test")
+    );
+    let config = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+    assert!(
+        config.contains(&format!(
+            "cdp_url: ws://{address}/devtools/browser/cli-test"
+        )),
+        "{config}"
+    );
+
+    let status = cli(&state, &["browser", "status", "--json"]);
+    assert!(status.status.success());
+    let snapshot: Value = serde_json::from_str(&stdout(&status)).unwrap();
+    assert_eq!(snapshot["source"], "config");
+    assert_eq!(
+        snapshot["configured_url"],
+        format!("ws://{address}/devtools/browser/cli-test")
+    );
+    assert!(snapshot["cloud_providers"].is_array());
+
+    let rejected = cli(&state, &["browser", "connect", "ftp://invalid.example"]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("Unsupported CDP URL scheme"));
+
+    let disconnected = cli(&state, &["browser", "disconnect"]);
+    assert!(
+        disconnected.status.success(),
+        "{}",
+        String::from_utf8_lossy(&disconnected.stderr)
+    );
+    let config = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+    assert!(!config.contains("cdp_url"), "{config}");
+    let snapshot: Value =
+        serde_json::from_str(&stdout(&cli(&state, &["browser", "status", "--json"]))).unwrap();
+    assert_eq!(snapshot["connected"], false);
+    assert_eq!(snapshot["source"], "none");
+}
+
+#[test]
+fn computer_use_status_and_permissions_report_missing_driver() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    seed(&state);
+    let missing = temp.path().join("no-such-cua-driver");
+    let run = |arguments: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_hermes"))
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--profile")
+            .arg("coder")
+            .args(arguments)
+            .env("HERMES_CUA_DRIVER_CMD", &missing)
+            .output()
+            .unwrap()
+    };
+    let status = run(&["computer-use", "status", "--json"]);
+    assert!(!status.status.success());
+    let body: Value = serde_json::from_str(&stdout(&status)).unwrap();
+    assert_eq!(body["installed"], false);
+    assert_eq!(body["ready"], Value::Null);
+    assert!(body["platform_supported"].is_boolean());
+    assert_eq!(
+        body["permission_capabilities"]["permission_mode"],
+        "standard"
+    );
+
+    let permissions = run(&["computer-use", "permissions", "status", "--json"]);
+    assert!(!permissions.status.success());
+    let body: Value = serde_json::from_str(&stdout(&permissions)).unwrap();
+    assert_eq!(body["installed"], false);
+
+    let human = run(&["computer-use", "status"]);
+    assert!(!human.status.success());
+    assert!(stdout(&human).contains("cua-driver: not installed"));
+
+    let install = run(&["computer-use", "install"]);
+    assert!(!install.status.success());
+    assert!(String::from_utf8_lossy(&install.stderr).contains("not supported by this port yet"));
+}
+
+#[cfg(unix)]
+#[test]
+fn computer_use_status_uses_fake_driver_contract_and_permission_probes() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    seed(&state);
+    let script = temp.path().join("fake-cua-driver");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+case "$1" in
+  --version) echo "cua-driver 0.21.0" ;;
+  manifest) printf '%s' '{"binary_version":"0.21.0","mcp_invocation":{"command":"cua-driver","args":["mcp"]},"subcommands":[{"name":"mcp","args":[{"name":"--socket"},{"name":"--grant"}]},{"name":"serve","args":[{"name":"--socket"},{"name":"--permission-mode"},{"name":"--capability-manifest"},{"name":"--approve-capability-manifest"},{"name":"--embedded"}]},{"name":"stop","args":[{"name":"--socket"}]}]}' ;;
+  doctor) printf '%s' '{"ok":true,"probes":[{"label":"display","status":"ok","message":""}]}' ;;
+  permissions) printf '%s' '{"accessibility":true,"screen_recording":true,"screen_recording_capturable":true}' ;;
+  *) exit 2 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_hermes"))
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--profile")
+        .arg("coder")
+        .args(["computer-use", "status", "--json"])
+        .env("HERMES_CUA_DRIVER_CMD", &script)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let body: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(body["installed"], true);
+    assert_eq!(body["version"], "cua-driver 0.21.0");
+    assert_eq!(body["ready"], true);
+    assert_eq!(body["checks"][0]["label"], "display");
+}
