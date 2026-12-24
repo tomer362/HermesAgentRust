@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use hermes_sqlite::{
     FindOrClose, RoomGrantScope, SqliteRunStore, hosted_room_authority_permits,
@@ -1348,6 +1348,28 @@ pub(super) fn authorize_run(
         return Err(grant_error_response(error));
     }
     room_run_scope(&claims).map_err(|error| grant_error_response(GrantError::Invalid(error)))
+}
+
+/// `/v1/runs` control auth with the dashboard surface as an alternate principal. An API-key
+/// or room-grant failure keeps its existing error shape; a valid dashboard token/cookie runs
+/// through the dashboard host/auth/CSRF gate and shares the listener's run scope.
+pub(super) fn authorize_run_request(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    permission: Option<&str>,
+    method: &Method,
+    uri: &Uri,
+) -> Result<String, Response> {
+    match authorize_run(state, headers, permission) {
+        Ok(owner) => Ok(owner),
+        Err(api_error) => {
+            if !super::dashboard::is_dashboard_authenticated(state, headers) {
+                return Err(api_error);
+            }
+            super::dashboard::gate_check(state, method, uri.path(), uri.query(), headers)?;
+            Ok(state.idempotency_scope.to_string())
+        }
+    }
 }
 
 fn dispatch_error(status: StatusCode, code: &str, message: &str) -> Response {

@@ -68,6 +68,7 @@ pub(super) fn test_state(
         runs: Arc::new(super::super::runs::RunRegistry::durable(0, root.to_path_buf()).unwrap()),
         idempotency: Arc::new(IdempotencyCache::new()),
         session_chat_idempotency: Arc::new(IdempotencyCache::new()),
+        session_stream_idempotency: Arc::new(IdempotencyCache::new()),
         responses: Arc::new(SqliteResponseStore::open(root.to_path_buf()).unwrap()),
         response_locks: Arc::new(ResponseLocks::default()),
         processes: Arc::default(),

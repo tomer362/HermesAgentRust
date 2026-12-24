@@ -1276,7 +1276,14 @@ async fn durable_run_events_replay_after_a_restart() {
                 |row| row.get(0),
             )
             .unwrap_or(0);
-        if count >= 3 {
+        let stored: String = connection
+            .query_row(
+                "SELECT status_json FROM run_idempotency WHERE run_id = ?1",
+                [&run_id],
+                |row| row.get(0),
+            )
+            .unwrap_or_default();
+        if count >= 3 && stored.contains("\"completed\"") {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
