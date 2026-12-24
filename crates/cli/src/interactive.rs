@@ -660,6 +660,73 @@ impl Repl {
             .split_once(char::is_whitespace)
             .map_or("", |(_, rest)| rest.trim());
         match def.name {
+            "browser" => {
+                let (word, rest) = args
+                    .split_once(char::is_whitespace)
+                    .map_or((args, ""), |(word, rest)| (word, rest.trim()));
+                match word.to_ascii_lowercase().as_str() {
+                    "" | "status" => {
+                        let snapshot = hermes_tools::browser::status_snapshot(&self.root);
+                        if let Some(endpoint) = snapshot["configured_url"]
+                            .as_str()
+                            .filter(|value| !value.is_empty())
+                        {
+                            say(
+                                self.json,
+                                &format!(
+                                    "  Browser tools connected ({})",
+                                    snapshot["source"].as_str().unwrap_or("unknown")
+                                ),
+                            );
+                            say(self.json, &format!("   endpoint: {endpoint}"));
+                        } else {
+                            say(
+                                self.json,
+                                &format!(
+                                    "  No CDP endpoint configured (engine: {}, cloud_provider: {})",
+                                    snapshot["engine"].as_str().unwrap_or("auto"),
+                                    snapshot["cloud_provider"].as_str().unwrap_or("")
+                                ),
+                            );
+                        }
+                        say(
+                            self.json,
+                            "   Use /browser connect [url] to attach a Chromium-family CDP endpoint, /browser disconnect to clear.",
+                        );
+                    }
+                    "connect" => {
+                        let url = if rest.is_empty() {
+                            hermes_tools::browser::overrides::DEFAULT_BROWSER_CDP_URL
+                        } else {
+                            rest
+                        };
+                        match hermes_tools::browser::connect_live_endpoint(&self.root, url).await {
+                            Ok(endpoint) => {
+                                say(
+                                    self.json,
+                                    &format!("  ✓ Connected browser tools to {endpoint}"),
+                                );
+                                say(self.json, &format!("   endpoint: {endpoint}"));
+                            }
+                            Err(error) => say(self.json, &format!("  ✗ {error}")),
+                        }
+                    }
+                    "disconnect" => {
+                        hermes_tools::browser::disconnect_live_endpoint(&self.root);
+                        say(
+                            self.json,
+                            "  ✓ Disconnected browser tools (reverted to configured/default mode)",
+                        );
+                    }
+                    other => say(
+                        self.json,
+                        &format!(
+                            "  Unknown /browser subcommand: {other}. Use connect, disconnect or status."
+                        ),
+                    ),
+                }
+                Ok(Flow::Continue)
+            }
             "quit" => {
                 let args = args.to_lowercase();
                 match args.as_str() {
