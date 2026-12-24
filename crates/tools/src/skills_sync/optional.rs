@@ -292,7 +292,7 @@ pub fn restore_official_optional_skill(
     let all = name == "all" || name == "*";
     let targets: Vec<(String, String, PathBuf)> = if all {
         let mut unique: BTreeMap<String, (String, String, PathBuf)> = BTreeMap::new();
-        for (_, (folder, install_path, src)) in &index {
+        for (folder, install_path, src) in index.values() {
             unique
                 .entry(install_path.clone())
                 .or_insert_with(|| (folder.clone(), install_path.clone(), src.clone()));
@@ -328,17 +328,18 @@ pub fn restore_official_optional_skill(
                 }
                 let active_name = frontmatter_name(&active_dir.join("SKILL.md"))
                     .unwrap_or_else(|| active_folder.clone());
-                if active_folder == folder || active_name == declared {
-                    if let Some(rel) = move_to_backup(profile, active_dir, &backup_root) {
-                        backed_up.push(rel);
-                    }
+                if (active_folder == folder || active_name == declared)
+                    && let Some(rel) = move_to_backup(profile, active_dir, &backup_root)
+                {
+                    backed_up.push(rel);
                 }
             }
             let canonical_ok = dest.exists() && dir_hash(&dest) == dir_hash(src);
-            if dest.exists() && !canonical_ok {
-                if let Some(rel) = move_to_backup(profile, &dest, &backup_root) {
-                    backed_up.push(rel);
-                }
+            if dest.exists()
+                && !canonical_ok
+                && let Some(rel) = move_to_backup(profile, &dest, &backup_root)
+            {
+                backed_up.push(rel);
             }
             if !dest.exists() {
                 match copy_dir(src, &dest) {

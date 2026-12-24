@@ -15,6 +15,8 @@ use serde_json::{Map, Value, json};
 use super::http::{HubClient, auth_headers, encode_path};
 use super::{read_bundle_dir, validate_bundle_rel_path, validate_skill_name};
 
+type LoadedSkill = (String, String, Map<String, Value>, Option<String>);
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SkillMeta {
     pub name: String,
@@ -1050,7 +1052,7 @@ impl SkillSource for SkillsShSource {
 impl SkillsShSource {
     fn sitemap_catalog(&self, limit: usize) -> Vec<SkillMeta> {
         let headers = BTreeMap::new();
-        let index_url = format!("https://www.skills.sh/sitemap.xml");
+        let index_url = "https://www.skills.sh/sitemap.xml".to_owned();
         let index_url = if self.base_url.starts_with("http://127.0.0.1") {
             format!("{}/sitemap.xml", self.base_url)
         } else {
@@ -1340,10 +1342,10 @@ impl ClawHubSource {
                         .or_else(|| object.get("downloadUrl"))
                         .or_else(|| object.get("url"))
                         .and_then(Value::as_str);
-                    if let Some(url) = raw_url.filter(|url| url.starts_with("http")) {
-                        if let Some(bytes) = self.client.get_bytes(url, &BTreeMap::new()) {
-                            files.insert(name.to_owned(), bytes);
-                        }
+                    if let Some(url) = raw_url.filter(|url| url.starts_with("http"))
+                        && let Some(bytes) = self.client.get_bytes(url, &BTreeMap::new())
+                    {
+                        files.insert(name.to_owned(), bytes);
                     }
                 }
             }
@@ -1623,10 +1625,7 @@ impl UrlSource {
         Self::valid_skill_name(candidate).then(|| candidate.to_owned())
     }
 
-    fn load(
-        &self,
-        identifier: &str,
-    ) -> Option<(String, String, Map<String, Value>, Option<String>)> {
+    fn load(&self, identifier: &str) -> Option<LoadedSkill> {
         if !Self::matches(identifier) {
             return None;
         }

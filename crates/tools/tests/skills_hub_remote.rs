@@ -773,13 +773,15 @@ fn install_bundle_applies_trust_policy_and_update_checks_use_revision_seam() {
 
 // ── Fake-fetch HTTP guard tests ──────────────────────────────────────────────────────────────
 
+type FakeRoute<'a> = (&'a str, u16, Vec<(String, String)>, &'a [u8]);
+
 struct FakeHttp {
     routes: Mutex<HashMap<String, HttpResponse>>,
     requests: Mutex<Vec<HttpRequest>>,
 }
 
 impl FakeHttp {
-    fn new(routes: &[(&str, u16, Vec<(String, String)>, &[u8])]) -> Arc<Self> {
+    fn new(routes: &[FakeRoute<'_>]) -> Arc<Self> {
         let mut map = HashMap::new();
         for (url, status, headers, body) in routes {
             map.insert(

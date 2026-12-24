@@ -63,9 +63,7 @@ pub fn dedup_skill_view_with_call(
     result: &str,
     tool_call_id: Option<&str>,
 ) -> Option<String> {
-    let Some(task_id) = task_id.filter(|task| !task.is_empty()) else {
-        return None;
-    };
+    let task_id = task_id.filter(|task| !task.is_empty())?;
     if payload.get("setup_needed").and_then(Value::as_bool) == Some(true)
         || payload.get("readiness_status").and_then(Value::as_str) == Some("setup_needed")
     {

@@ -196,11 +196,12 @@ impl HubRouter {
         deduped
     }
 
-    fn candidate_sources<'a>(&'a self, source_id: Option<&str>) -> Vec<&'a Box<dyn SkillSource>> {
+    fn candidate_sources<'a>(&'a self, source_id: Option<&str>) -> Vec<&'a dyn SkillSource> {
         match source_id.filter(|value| !value.is_empty()) {
             Some(pin) => self
                 .sources
                 .iter()
+                .map(|source| source.as_ref())
                 .filter(|source| {
                     let id = source.source_id();
                     id == pin
@@ -208,7 +209,7 @@ impl HubRouter {
                         || (pin == "local" && id == "local")
                 })
                 .collect(),
-            None => self.sources.iter().collect(),
+            None => self.sources.iter().map(|source| source.as_ref()).collect(),
         }
     }
 
