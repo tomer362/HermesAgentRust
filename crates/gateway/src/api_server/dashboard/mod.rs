@@ -48,15 +48,22 @@ use super::{
 };
 
 mod acp;
+mod actions;
 mod audit;
 mod config_admin;
 mod console;
 mod env;
+mod git;
+mod insights;
+mod logs;
 mod memory;
 mod models_admin;
 mod oidc;
+mod ops;
+mod plugins_admin;
 mod profiles_admin;
 mod pty;
+mod redact;
 mod scope;
 mod session_depth;
 pub(super) use session_depth::{
@@ -78,7 +85,7 @@ pub(super) fn state_write_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-const VERSION: &str = match option_env!("HERMES_VERSION") {
+pub(super) const VERSION: &str = match option_env!("HERMES_VERSION") {
     Some(version) => version,
     None => "unknown",
 };
@@ -194,6 +201,7 @@ pub(super) struct DashboardState {
     internal_credential: Mutex<Option<String>>,
     ws_connections: Mutex<HashMap<u64, WsConnectionRecord>>,
     next_ws_connection: AtomicU64,
+    actions: actions::ActionStore,
 }
 
 impl DashboardState {
@@ -253,7 +261,12 @@ impl DashboardState {
             internal_credential: Mutex::default(),
             ws_connections: Mutex::default(),
             next_ws_connection: AtomicU64::new(1),
+            actions: actions::ActionStore::default(),
         }
+    }
+
+    pub(in crate::api_server::dashboard) fn actions(&self) -> &actions::ActionStore {
+        &self.actions
     }
 
     pub(in crate::api_server::dashboard) fn pty_registry(&self) -> &pty::PtyRegistry {
@@ -1642,6 +1655,7 @@ pub(super) fn router(state: GatewayState) -> Router {
             get(skills_admin::get_skill_content).put(skills_admin::update_skill_content),
         )
         .route("/api/skills/toggle", put(skills_admin::toggle_skill))
+        .route("/api/skills/lock", put(skills_admin::lock_skill))
         .route(
             "/api/skills/trust",
             get(skills_admin::get_trusted_dirs)
@@ -1674,6 +1688,10 @@ pub(super) fn router(state: GatewayState) -> Router {
         .route("/api/memory/provider", put(memory::select_provider))
         .route("/api/memory/reset", post(memory::reset_memory))
         .route(
+            "/api/memory/providers/{name}/setup",
+            post(memory::setup_provider),
+        )
+        .route(
             "/api/memory/providers/{name}/config",
             get(memory::get_provider_config).put(memory::put_provider_config),
         )
@@ -1696,6 +1714,11 @@ pub(super) fn router(state: GatewayState) -> Router {
         .route("/api/model/set", post(models_admin::model_set))
         .route("/api/pub", get(ws::pub_ws))
         .route("/api/events", get(ws::events_ws))
+        .merge(ops::router())
+        .merge(logs::router())
+        .merge(insights::router())
+        .merge(git::router())
+        .merge(plugins_admin::router())
         .with_state(state)
 }
 
@@ -3267,6 +3290,8 @@ mod admin_tests;
 #[cfg(test)]
 mod models_admin_tests;
 
+#[cfg(test)]
+mod ops_tests;
 #[cfg(test)]
 mod session_tests;
 #[cfg(test)]
