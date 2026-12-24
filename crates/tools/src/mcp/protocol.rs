@@ -15,6 +15,87 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use super::client::McpError;
 
+/// Handshake protocol revisions this client can negotiate through `initialize`.
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
+/// Stateless (SEP-2575) protocol revision probed via `server/discover`.
+pub const STATELESS_PROTOCOL_VERSION: &str = "2026-07-28";
+/// JSON-RPC error code a stateless-only server returns for a legacy `initialize`.
+pub const JSONRPC_UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
+
+/// Per-server `protocol` config mode (upstream `_negotiate_session`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProtocolMode {
+    /// Try `initialize` first, falling back to `server/discover` only on a modern-only signal.
+    Auto,
+    /// `initialize` only (never probe `server/discover`).
+    Legacy,
+    /// Try `server/discover` first, falling back to `initialize` on an ordinary failure.
+    Stateless,
+}
+
+impl ProtocolMode {
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "legacy" | "handshake" => Self::Legacy,
+            "stateless" | "modern" | "2026-07-28" => Self::Stateless,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Legacy => "legacy",
+            Self::Stateless => "stateless",
+        }
+    }
+}
+
+/// Whether a server-selected `initialize` protocol version is one this client speaks.
+pub fn is_supported_protocol_version(version: &str) -> bool {
+    SUPPORTED_PROTOCOL_VERSIONS.contains(&version.trim())
+}
+
+/// Whether a failed `initialize` signals a stateless-only (2026-07-28) server: JSON-RPC
+/// `-32022`, method-not-found, or the usual textual forms.
+pub fn is_modern_handshake_rejection(error: &McpError) -> bool {
+    match error {
+        McpError::Rpc { code, message, .. } => {
+            *code == JSONRPC_UNSUPPORTED_PROTOCOL_VERSION
+                || error.is_method_not_found()
+                || message
+                    .to_ascii_lowercase()
+                    .contains("unsupported protocol version")
+        }
+        _ => {
+            let text = error.to_string().to_ascii_lowercase();
+            text.contains("unsupported protocol version")
+                || text.contains("-32022")
+                || text.contains("method not found")
+                || text.contains("unknown method")
+        }
+    }
+}
+
+/// Extract a protocol version from an `InitializeResult`-shaped object under either wire
+/// spelling. `None` when missing/blank.
+pub fn result_protocol_version(value: &Value) -> Option<String> {
+    value
+        .get("protocolVersion")
+        .or_else(|| value.get("protocol_version"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|version| !version.is_empty())
+        .map(str::to_owned)
+}
+
+/// Whether a server-selected version is acceptable for a stateless `server/discover` result:
+/// either a handshake revision we know or the modern stateless revision.
+pub fn is_acceptable_discover_version(version: &str) -> bool {
+    let version = version.trim();
+    is_supported_protocol_version(version) || version == STATELESS_PROTOCOL_VERSION
+}
+
 /// Byte-oriented MCP JSON-RPC frame transport (`\n`-delimited frames).
 #[async_trait]
 pub trait FrameTransport: Send + Sync {
