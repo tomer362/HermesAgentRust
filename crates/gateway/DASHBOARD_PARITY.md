@@ -360,12 +360,21 @@ with `include_str!`; CI needs no Node toolchain.
   Dashboard SSE chat now requires an existing session and persists its run
   status/events in `sessions.sqlite3`; `GET /v1/runs/{run_id}` still authorizes
   with the API key or room grant rather than the dashboard cookie.
-- **Models**: offline canonical catalog + profile custom providers only; no live
-  provider probes, credential pools/quotas/usage windows, pricing/capability
-  metadata, models.dev merge, auxiliary/MoA slot editing, auxiliary scope on
-  `/api/model/set`, or model assignment side effects on live sessions (the
-  saved default applies to new sessions; per-session locks use
-  `/api/sessions/{id}/model`).
+- **Models**: the canonical catalog + profile custom providers now read an offline
+  models.dev disk cache (fixture/local/HTTP source seam, 4 h TTL/failure backoff, provider
+  `catalog_provider` aliases, `model_overrides`, capability/context/pricing/alias metadata),
+  the curated model-catalog manifest cache (injectable source seam), credential-pool limit
+  states and cached account-usage windows (`cache/account_usage.json`), and injectable live
+  model-listing probes. `/api/model/options` rows carry metadata/pricing/capabilities/pool/
+  usage summaries; `/api/model/info` resolves context/capabilities; `POST /api/model/set`
+  supports auxiliary scope (validation/reset) and expensive/data-policy confirmations;
+  `GET/PUT /api/model/moa` normalize/validate persisted presets; CLI `hermes model` shows
+  cached context/capabilities/pricing. Remaining gaps: no background models.dev/catalog
+  refresh or live pricing/usage fetchers (cache/config/manual refresh only), no dynamic
+  plugin auxiliary tasks, no MoA interactive CLI configure or privacy-filter runtime, no
+  live-session model hot-swap side effects (saved defaults apply to new sessions; per-session
+  locks use `/api/sessions/{id}/model`), and no analytics/custom-provider CRUD routes. See
+  `docs/parity/MODEL_CATALOG_DEPTH_PARITY.md`.
 - **Config / env write limits**: `PUT /api/config` does not support raw YAML
   editing/replacement, credential mirror rotation or secret lifecycle sync with
   `auth.json` credential pools/`config.yaml` mirrors after env set/delete, custom

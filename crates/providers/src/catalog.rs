@@ -104,6 +104,205 @@ pub const MODEL_SEARCH_ALIASES: &[(&str, &[&str])] = &[
     ("x-preview-f-free", &["ox-alpha", "ox"]),
 ];
 
+/// `MODEL_ALIASES`: short model names → (vendor, family prefix) resolved against catalogs.
+pub const MODEL_ALIASES: &[(&str, &str, &str)] = &[
+    ("sonnet", "anthropic", "claude-sonnet"),
+    ("opus", "anthropic", "claude-opus"),
+    ("haiku", "anthropic", "claude-haiku"),
+    ("claude", "anthropic", "claude"),
+    ("gpt5", "openai", "gpt-5"),
+    ("gpt", "openai", "gpt"),
+    ("codex", "openai", "codex"),
+    ("o3", "openai", "o3"),
+    ("o4", "openai", "o4"),
+    ("gemini", "google", "gemini"),
+    ("deepseek", "deepseek", "deepseek-chat"),
+    ("grok", "x-ai", "grok"),
+    ("llama", "meta-llama", "llama"),
+    ("qwen", "qwen", "qwen"),
+    ("minimax", "minimax", "minimax"),
+    ("nemotron", "nvidia", "nemotron"),
+    ("kimi", "moonshotai", "kimi"),
+    ("glm", "z-ai", "glm"),
+    ("step", "stepfun", "step"),
+    ("mimo", "xiaomi", "mimo"),
+    ("trinity", "arcee-ai", "trinity"),
+];
+
+/// Direct model alias (`model_aliases:` / `model.aliases:` in config.yaml).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectModelAlias {
+    pub model: String,
+    pub provider: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub key_env: String,
+}
+
+/// `_resolve_static_model_alias`: resolve short aliases (e.g. sonnet/opus) using static
+/// catalogs only, native vendors before aggregators.
+pub fn resolve_static_model_alias(name: &str, current_provider: &str) -> Option<(String, String)> {
+    let lower = name.trim().to_ascii_lowercase();
+    let (_, vendor, family) = MODEL_ALIASES.iter().find(|(alias, _, _)| *alias == lower)?;
+    let current = normalize_provider(current_provider);
+    let mut candidates: Vec<String> = Vec::new();
+    if !current.is_empty() {
+        candidates.push(current.clone());
+    }
+    let skip = |provider: &str| {
+        provider == current || AGGREGATOR_PROVIDERS.contains(&provider) || provider == "moa"
+    };
+    for provider in static_catalog_providers() {
+        if !skip(provider) {
+            candidates.push(provider.to_owned());
+        }
+    }
+    for provider in AGGREGATOR_PROVIDERS {
+        if *provider == current {
+            candidates.push((*provider).to_owned());
+        }
+    }
+    for provider in candidates {
+        let prefix = if AGGREGATOR_PROVIDERS.contains(&provider.as_str()) {
+            format!("{vendor}/{family}").to_lowercase()
+        } else {
+            (*family).to_lowercase()
+        };
+        if let Some(model) = static_catalog(&provider)
+            .iter()
+            .find(|model| model.to_lowercase().starts_with(&prefix))
+        {
+            return Some((provider, (*model).to_owned()));
+        }
+    }
+    None
+}
+
+/// User-defined direct aliases from `model_aliases:` then `model.aliases:` (never overrides a
+/// `model_aliases` entry). Values are trimmed and non-secret metadata only.
+pub fn direct_model_aliases(
+    config: &serde_json::Value,
+) -> std::collections::BTreeMap<String, DirectModelAlias> {
+    let mut out = std::collections::BTreeMap::new();
+    let current_provider = config
+        .get("model")
+        .and_then(|model| model.get("provider"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let text = |object: &serde_json::Map<String, serde_json::Value>, key: &str| {
+        object
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned()
+    };
+    if let Some(entries) = config
+        .get("model_aliases")
+        .and_then(serde_json::Value::as_object)
+    {
+        for (key, value) in entries {
+            let Some(object) = value.as_object() else {
+                continue;
+            };
+            let name = key.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let provider = text(object, "provider");
+            out.insert(
+                name.to_owned(),
+                DirectModelAlias {
+                    model: text(object, "model"),
+                    provider: if provider.is_empty() {
+                        "custom".to_owned()
+                    } else {
+                        provider
+                    },
+                    base_url: text(object, "base_url"),
+                    api_key: text(object, "api_key"),
+                    key_env: text(object, "key_env"),
+                },
+            );
+        }
+    }
+    if let Some(entries) = config
+        .get("model")
+        .and_then(|model| model.get("aliases"))
+        .and_then(serde_json::Value::as_object)
+    {
+        for (key, value) in entries {
+            let name = key.trim();
+            if name.is_empty() || out.contains_key(name) {
+                continue;
+            }
+            if let Some(object) = value.as_object() {
+                let provider = text(object, "provider");
+                out.insert(
+                    name.to_owned(),
+                    DirectModelAlias {
+                        model: text(object, "model"),
+                        provider: if provider.is_empty() {
+                            if current_provider.is_empty() {
+                                "custom".to_owned()
+                            } else {
+                                current_provider.clone()
+                            }
+                        } else {
+                            provider
+                        },
+                        base_url: text(object, "base_url"),
+                        api_key: text(object, "api_key"),
+                        key_env: text(object, "key_env"),
+                    },
+                );
+            } else if let Some(text_value) = value.as_str() {
+                let raw = text_value.trim();
+                if raw.is_empty() {
+                    continue;
+                }
+                let (provider, model) = match raw.split_once('/') {
+                    Some((provider, model)) => {
+                        (provider.trim().to_owned(), model.trim().to_owned())
+                    }
+                    None => (current_provider.clone(), raw.to_owned()),
+                };
+                out.insert(
+                    name.to_owned(),
+                    DirectModelAlias {
+                        model,
+                        provider: if provider.is_empty() {
+                            "custom".to_owned()
+                        } else {
+                            provider
+                        },
+                        base_url: String::new(),
+                        api_key: String::new(),
+                        key_env: String::new(),
+                    },
+                );
+            }
+        }
+    }
+    out
+}
+
+/// Every alias spelling that normalizes to `slug`.
+pub fn provider_aliases_for(slug: &str) -> Vec<&'static str> {
+    let canonical = normalize_provider(slug);
+    let direct: Vec<&'static str> = PROVIDER_ALIASES
+        .iter()
+        .filter(|(_, target)| *target == canonical)
+        .map(|(alias, _)| *alias)
+        .collect();
+    if direct.is_empty() {
+        return direct;
+    }
+    direct
+}
+
 /// `normalize_provider`: lowercase + alias normalization to the canonical picker id.
 pub fn normalize_provider(name: &str) -> String {
     let key = name.trim().to_ascii_lowercase();

@@ -245,6 +245,60 @@ impl Credential {
     }
 }
 
+/// Longest a usage allowance can run; farther-out model benches are entitlement benches
+/// (`MODEL_USAGE_WINDOW_CAP_SECONDS`).
+pub const MODEL_USAGE_WINDOW_CAP_SECONDS: f64 = 32.0 * 24.0 * 60.0 * 60.0;
+pub const COOLDOWN_KIND_ENTITLEMENT: &str = "entitlement";
+pub const COOLDOWN_KIND_WINDOW: &str = "window";
+
+/// What a picker should say about a pool's rate limits (`CredentialPool.limit_state`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum PoolLimitState {
+    /// Every live entry is benched credential-wide; resets at this epoch second.
+    Account { resets_at: f64 },
+    /// Only these models are blocked on every usable entry; model → reset epoch second.
+    Models {
+        models: std::collections::BTreeMap<String, f64>,
+    },
+}
+
+impl Credential {
+    /// Whether this entry's cooldown for `model` is a plan entitlement (the plan lacks the
+    /// model) rather than a rate window (`is_entitlement_bench`).
+    pub fn is_entitlement_bench(&self, model: &str, until: f64, now: f64) -> bool {
+        let kind = self
+            .extra
+            .get("model_cooldown_kinds")
+            .and_then(|kinds| kinds.get(model))
+            .and_then(Value::as_str);
+        match kind {
+            Some(COOLDOWN_KIND_ENTITLEMENT) => true,
+            Some(COOLDOWN_KIND_WINDOW) => false,
+            _ => until - now > MODEL_USAGE_WINDOW_CAP_SECONDS,
+        }
+    }
+
+    /// Active per-model cooldown for `model` (or any non-entitlement model window when `None`).
+    pub fn model_cooldown_until(&self, model: Option<&str>, now: f64) -> Option<f64> {
+        let cooldowns = self.extra.get("model_cooldowns")?.as_object()?;
+        let active =
+            |name: &str, until: f64| until > now && !self.is_entitlement_bench(name, until, now);
+        if let Some(model) = model {
+            let until = cooldowns.get(model)?.as_f64()?;
+            return active(model, until).then_some(until);
+        }
+        cooldowns
+            .iter()
+            .filter_map(|(name, value)| {
+                let until = value.as_f64()?;
+                active(name, until).then_some(until)
+            })
+            .fold(None, |max: Option<f64>, until| {
+                Some(max.map_or(until, |m| m.max(until)))
+            })
+    }
+}
+
 /// `_exhausted_ttl`.
 fn exhausted_ttl(code: Option<u16>, sole_credential: bool, billing: bool) -> f64 {
     if code == Some(401) {
@@ -642,6 +696,51 @@ impl Pool {
 
     pub fn provider(&self) -> &str {
         &self.provider
+    }
+
+    /// Read-only limit summary for `models` (`CredentialPool.limit_state`). Never clears or
+    /// persists a cooldown.
+    pub fn limit_state(&self, models: &[String], now: f64) -> Option<PoolLimitState> {
+        let live: Vec<&Credential> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.last_status.as_deref() != Some(STATUS_DEAD))
+            .collect();
+        let sole = live.len() <= 1;
+        let benched: std::collections::BTreeMap<&str, f64> = live
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .exhausted_until(sole)
+                    .filter(|until| *until > now)
+                    .map(|until| (entry.id.as_str(), until))
+            })
+            .collect();
+        if !live.is_empty() && benched.len() == live.len() {
+            let resets_at = benched.values().copied().fold(f64::INFINITY, f64::min);
+            return Some(PoolLimitState::Account { resets_at });
+        }
+        let usable: Vec<&Credential> = live
+            .iter()
+            .copied()
+            .filter(|entry| !benched.contains_key(entry.id.as_str()))
+            .collect();
+        let mut cooled = std::collections::BTreeMap::new();
+        for model in models {
+            let waits: Vec<f64> = usable
+                .iter()
+                .filter_map(|entry| entry.model_cooldown_until(Some(model), now))
+                .collect();
+            if !usable.is_empty()
+                && waits.len() == usable.len()
+                && let Some(until) = waits.into_iter().fold(None, |min: Option<f64>, value| {
+                    Some(min.map_or(value, |m| m.min(value)))
+                })
+            {
+                cooled.insert(model.clone(), until);
+            }
+        }
+        (!cooled.is_empty()).then_some(PoolLimitState::Models { models: cooled })
     }
 
     pub fn entries(&self) -> &[Credential] {
