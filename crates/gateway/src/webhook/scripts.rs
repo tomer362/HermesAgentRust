@@ -226,9 +226,10 @@ fn shell_script_arg(path: &Path) -> String {
         let bytes = normalized.as_bytes();
         if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
             let drive = (bytes[0] as char).to_ascii_lowercase();
-            return format!("/{drive}{}", &normalized[2..]);
+            format!("/{drive}{}", &normalized[2..])
+        } else {
+            normalized
         }
-        return normalized;
     }
     #[cfg(not(windows))]
     {
@@ -237,24 +238,29 @@ fn shell_script_arg(path: &Path) -> String {
 }
 
 fn clean_script_path(path: &Path) -> String {
-    let text = path.to_string_lossy();
     #[cfg(windows)]
     {
-        return text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned();
-    }
-    text.into_owned()
-}
-
-fn script_working_dir(path: &Path) -> PathBuf {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    #[cfg(windows)]
-    {
-        let text = parent.to_string_lossy();
-        return PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text));
+        let text = path.to_string_lossy();
+        text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
     }
     #[cfg(not(windows))]
     {
-        parent.to_path_buf()
+        path.to_string_lossy().into_owned()
+    }
+}
+
+fn script_working_dir(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let text = parent.to_string_lossy();
+        PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text))
+    }
+    #[cfg(not(windows))]
+    {
+        path.parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
     }
 }
 
