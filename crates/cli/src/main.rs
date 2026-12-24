@@ -948,6 +948,10 @@ enum CronAction {
         /// Maximum due jobs dispatched in one pass.
         #[arg(long, default_value_t = cron_scheduler::DEFAULT_MAX_JOBS_PER_TICK)]
         max_jobs_per_tick: usize,
+        /// Maximum parallel worker tasks per pass (overrides HERMES_CRON_MAX_PARALLEL and
+        /// cron.max_parallel_jobs; defaults to unbounded, capped by --max-jobs-per-tick).
+        #[arg(long)]
+        max_parallel_jobs: Option<usize>,
     },
     /// Read or write a job's durable key/value notepad.
     Notepad {
@@ -2256,7 +2260,7 @@ async fn run() -> Result<()> {
             let plugin_turn_hooks = plugin_host
                 .clone()
                 .map(|host| host as Arc<dyn hermes_runtime::TurnHooks>);
-            let (tools, memory_manager, _lifecycle_hooks) =
+            let (mut tools, memory_manager, _lifecycle_hooks) =
                 crate::memory_host::attach(&root, id.as_str(), "cli", tools, plugin_turn_hooks);
             let profile_config =
                 ModelConfig::parse_for_profile(&root, &profiles::read_config(&root)?)
@@ -2349,6 +2353,7 @@ async fn run() -> Result<()> {
                 host_base_url.clone(),
                 host_mode,
             );
+            let approval_context = tools.approval_context();
             let host = std::sync::Arc::new(hermes_tools::delegation::DelegationHost::new(
                 hermes_tools::delegation::DelegationHostOptions {
                     profile: root.clone(),
@@ -2367,9 +2372,29 @@ async fn run() -> Result<()> {
                         .as_ref()
                         .and_then(FixtureModel::delegation_schedule),
                     compaction: compaction.clone(),
+                    approval_context,
                 },
             ));
-            let mut tools = tools.with_delegation_host(host);
+            let host_dyn: Arc<dyn hermes_runtime::subagent::SubagentHost> = host.clone();
+            let mut interactive_subagents = None;
+            if interactive_chat {
+                let runner = Arc::new(hermes_runtime::subagent::HostBackgroundRunner::new(
+                    Arc::clone(&host_dyn),
+                ));
+                let registry = Arc::new(
+                    hermes_runtime::subagent::BackgroundSubagentRegistry::new(
+                        runner,
+                        Arc::new(hermes_runtime::clock::SystemClock),
+                        root.clone(),
+                    )
+                    .with_journal(Arc::new(
+                        hermes_sqlite::SqliteSubagentJournal::new(root.clone()),
+                    )),
+                );
+                tools = tools.with_subagent_registry(Arc::clone(&registry));
+                interactive_subagents = Some(registry);
+            }
+            let mut tools = tools.with_delegation_host(host_dyn);
             let prompt_identity = if fixture.is_some() {
                 PromptIdentity::new(None, None, "cli")
             } else {
@@ -2600,6 +2625,7 @@ async fn run() -> Result<()> {
                     plugin_host: plugin_host.clone(),
                     prompt_cache: Some(prompt_cache),
                     memory_manager: memory_manager.clone(),
+                    subagents: interactive_subagents,
                 })
                 .await?;
             } else {
@@ -2923,7 +2949,20 @@ async fn run() -> Result<()> {
                         let _ = gateway_status::stop(&root).await?;
                     }
                     let profile_name = gateway::selected_profile_name(&root);
-                    hermes_gateway::serve::run(profile_name.as_deref(), root).await?;
+                    let config_source = profiles::read_config(&root).unwrap_or_default();
+                    let ticker_shutdown = tokio_util::sync::CancellationToken::new();
+                    let ticker = hermes_gateway::cron_ticker::spawn(
+                        root.clone(),
+                        cron_scheduler::resolve_gateway_ticker_interval(&root, &config_source),
+                        ticker_shutdown.clone(),
+                        std::sync::Arc::new(cron_scheduler::GatewayTicker::for_profile(
+                            root.clone(),
+                        )),
+                    );
+                    let result = hermes_gateway::serve::run(profile_name.as_deref(), root).await;
+                    ticker_shutdown.cancel();
+                    ticker.abort();
+                    result?;
                 }
             }
         }
@@ -3168,6 +3207,7 @@ async fn run() -> Result<()> {
                 claim_ttl_seconds,
                 script_timeout_seconds,
                 max_jobs_per_tick,
+                max_parallel_jobs,
             } => {
                 let root = profiles.select(cli.profile.as_deref())?;
                 let fake_now = match now {
@@ -3182,7 +3222,8 @@ async fn run() -> Result<()> {
                     .with_fixture(fixture)
                     .with_claim_ttl_seconds(claim_ttl_seconds)
                     .with_script_timeout(Duration::from_secs(script_timeout_seconds.max(1)))
-                    .with_max_jobs_per_tick(max_jobs_per_tick);
+                    .with_max_jobs_per_tick(max_jobs_per_tick)
+                    .with_max_parallel(max_parallel_jobs);
                 match hermes_gateway::serve::configured_messenger(&root) {
                     Ok(messenger) if !messenger.platform_ids().is_empty() => {
                         config = config.with_messenger(messenger);
