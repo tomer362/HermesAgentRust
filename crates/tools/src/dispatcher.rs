@@ -1879,6 +1879,15 @@ impl Tools {
         (!token.is_cancelled()).then_some(token)
     }
 
+    /// The live turn token whether or not it has already been cancelled, so tools that report
+    /// an explicit `Interrupted` result can observe a pre-cancelled turn too.
+    fn cancel_signal(&self) -> CancellationToken {
+        self.cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Whether this tool set offers the tool `name`.
     pub fn has_tool(&self, name: &str) -> bool {
         if deferral::is_bridge_tool(name)
@@ -2406,8 +2415,14 @@ impl Tools {
                     .invoke_with_cancel(&call.arguments, Some(&bridge), Some(cancel))
                     .await)
             }
-            Some(Tool::WebSearch(web)) => Ok(web.search(&call.arguments).await),
-            Some(Tool::WebExtract(web)) => Ok(web.extract(&call.arguments).await),
+            Some(Tool::WebSearch(web)) => {
+                let cancel = self.cancel_signal();
+                Ok(web.search_cancelled(&call.arguments, Some(&cancel)).await)
+            }
+            Some(Tool::WebExtract(web)) => {
+                let cancel = self.cancel_signal();
+                Ok(web.extract_cancelled(&call.arguments, Some(&cancel)).await)
+            }
             Some(Tool::VisionAnalyze(vision)) => Ok(vision.invoke_vision(&call.arguments).await),
             Some(Tool::VideoAnalyze(vision)) => Ok(vision.invoke_video(&call.arguments).await),
             Some(Tool::ImageGenerate(image)) => Ok(image.invoke(&call.arguments).await),

@@ -10,7 +10,7 @@ use std::time::Duration;
 use regex::Regex;
 use serde_json::{Value, json};
 
-use super::{Settings, request_error};
+use super::{Settings, backends::pystr, request_error};
 
 pub(super) const DEFAULT_MODEL: &str = "grok-build-0.1";
 const MAX_DOMAIN_FILTERS: usize = 5;
@@ -86,39 +86,12 @@ fn parse_json_results(text: &str, limit: usize) -> Option<Vec<Value>> {
             let Some(object) = item.as_object() else {
                 continue;
             };
-            let url = object
-                .get("url")
-                .map(|value| {
-                    value
-                        .as_str()
-                        .unwrap_or(&value.to_string())
-                        .trim()
-                        .to_owned()
-                })
-                .unwrap_or_default();
+            let url = pystr(object.get("url"), "").trim().to_owned();
             if url.is_empty() {
                 continue;
             }
-            let title = object
-                .get("title")
-                .map(|value| {
-                    value
-                        .as_str()
-                        .unwrap_or(&value.to_string())
-                        .trim()
-                        .to_owned()
-                })
-                .unwrap_or_default();
-            let description = object
-                .get("description")
-                .map(|value| {
-                    value
-                        .as_str()
-                        .unwrap_or(&value.to_string())
-                        .trim()
-                        .to_owned()
-                })
-                .unwrap_or_default();
+            let title = pystr(object.get("title"), "").trim().to_owned();
+            let description = pystr(object.get("description"), "").trim().to_owned();
             normalized.push(row(&title, &url, &description, normalized.len() + 1));
         }
         if !normalized.is_empty() {

@@ -1617,7 +1617,7 @@ impl RpcServer {
                 let name = toolset.name();
                 let names: Vec<&str> = TOOL_ENTRIES
                     .iter()
-                    .filter(|entry| entry.toolset == Some(*toolset))
+                    .filter(|entry| entry.offers(*toolset))
                     .map(|entry| entry.name)
                     .collect();
                 let mut row = Map::new();
@@ -5852,6 +5852,7 @@ fn toolset_label(name: &str) -> &'static str {
         "code_execution" => "Python code execution with tool RPC",
         "memory" => "Persistent memory",
         "web" => "Web search and extraction",
+        "search" => "Web search only (no content extraction/scraping)",
         "vision" => "Image analysis and vision",
         "video" => "Video analysis",
         "image_gen" => "Image generation",

@@ -9,18 +9,35 @@ pub const DEFAULT_CHAR_LIMIT: usize = 15_000;
 const CHAR_LIMIT_FLOOR: usize = 2_000;
 const CHAR_LIMIT_CEILING: usize = 500_000;
 
-/// The caller's per-page budget clamped to `[2k, 500k]`; absent or non-numeric uses the default.
-pub fn char_limit(value: Option<&Value>) -> usize {
+/// Parse a caller/config character budget, clamped to `[2k, 500k]`, or `None` for non-numeric input.
+fn parse_char_limit(value: &Value) -> Option<usize> {
     let parsed = match value {
-        Some(Value::Number(number)) => number
+        Value::Number(number) => number
             .as_i64()
             .or_else(|| number.as_f64().map(|float| float as i64)),
-        Some(Value::String(text)) => text.trim().parse::<i64>().ok(),
+        Value::String(text) => text.trim().parse::<i64>().ok(),
+        Value::Bool(flag) => Some(i64::from(*flag)),
         _ => None,
-    };
-    parsed.map_or(DEFAULT_CHAR_LIMIT, |limit| {
-        limit.clamp(CHAR_LIMIT_FLOOR as i64, CHAR_LIMIT_CEILING as i64) as usize
-    })
+    }?;
+    Some(parsed.clamp(CHAR_LIMIT_FLOOR as i64, CHAR_LIMIT_CEILING as i64) as usize)
+}
+
+/// The caller's per-page budget clamped to `[2k, 500k]`; absent or non-numeric uses the default.
+#[allow(dead_code)]
+pub fn char_limit(value: Option<&Value>) -> usize {
+    match value {
+        None => DEFAULT_CHAR_LIMIT,
+        Some(value) => parse_char_limit(value).unwrap_or(DEFAULT_CHAR_LIMIT),
+    }
+}
+
+/// Upstream `_effective_char_limit`: a supplied budget clamps (or falls back to the 15k default
+/// when non-numeric); an absent/null budget uses the configured `web.extract_char_limit`.
+pub fn effective_char_limit(value: Option<&Value>, configured: usize) -> usize {
+    match value {
+        None | Some(Value::Null) => configured,
+        Some(value) => parse_char_limit(value).unwrap_or(DEFAULT_CHAR_LIMIT),
+    }
 }
 
 static MARKDOWN_IMAGE: LazyLock<Regex> = LazyLock::new(|| {
@@ -62,9 +79,13 @@ fn thousands(value: usize) -> String {
 }
 
 /// Return the model text and whether it was truncated. A page over `limit` characters becomes
-/// a ~75% head and ~25% tail window cut on line boundaries, plus a footer. The full text is
-/// not stored by this port, so the footer uses upstream's "could not be stored" variant.
-pub fn truncate(content: &str, limit: usize) -> (String, bool) {
+/// a ~75% head and ~25% tail window cut on line boundaries, plus a footer that points at the
+/// stored full text when `stored_path` is present.
+pub fn truncate_with_footer(
+    content: &str,
+    limit: usize,
+    stored_path: Option<&str>,
+) -> (String, bool) {
     let chars: Vec<char> = content.chars().collect();
     if chars.len() <= limit {
         return (content.to_owned(), false);
@@ -85,8 +106,9 @@ pub fn truncate(content: &str, limit: usize) -> (String, bool) {
     }
     let head: String = head.into_iter().collect();
     let tail: String = tail.into_iter().collect();
+    let middle_start_line = head.matches('\n').count() + 2;
     let rule = "─".repeat(8);
-    let footer = [
+    let mut footer_lines = vec![
         String::new(),
         format!("{rule} [TRUNCATED] {rule}"),
         format!(
@@ -95,14 +117,30 @@ pub fn truncate(content: &str, limit: usize) -> (String, bool) {
             thousands(tail.chars().count()),
             thousands(chars.len())
         ),
-        "Full text could not be stored; re-run web_extract on a more specific URL or open it in the browser for the complete page.".to_owned(),
-        "─".repeat(29),
-    ]
-    .join("\n");
+    ];
+    if let Some(path) = stored_path {
+        footer_lines.push(format!("Full text saved to: {path}"));
+        footer_lines.push(format!(
+            "To read the omitted middle: read_file path=\"{path}\" offset={middle_start_line} limit=200  (the file is the complete page; raise/lower offset to page through it)."
+        ));
+    } else {
+        footer_lines.push(
+            "Full text could not be stored; re-run web_extract on a more specific URL or open it in the browser for the complete page."
+                .to_owned(),
+        );
+    }
+    footer_lines.push("─".repeat(29));
+    let footer = footer_lines.join("\n");
     (
         format!("{head}\n\n[... middle omitted — see footer ...]\n\n{tail}\n{footer}"),
         true,
     )
+}
+
+/// `truncate_with_footer` without a stored full-text path (pure text helper for tests/helpers).
+#[allow(dead_code)]
+pub fn truncate(content: &str, limit: usize) -> (String, bool) {
+    truncate_with_footer(content, limit, None)
 }
 
 const SIGNATURES: &[(&[u8], &str)] = &[
