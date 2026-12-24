@@ -11,6 +11,7 @@ pub mod clarify;
 pub mod codec;
 pub mod compaction;
 pub mod continuity;
+pub mod cron_ticker;
 pub mod delivery;
 pub mod discord;
 pub mod email;

@@ -941,6 +941,10 @@ enum CronAction {
         /// Maximum due jobs dispatched in one pass.
         #[arg(long, default_value_t = cron_scheduler::DEFAULT_MAX_JOBS_PER_TICK)]
         max_jobs_per_tick: usize,
+        /// Maximum parallel worker tasks per pass (overrides HERMES_CRON_MAX_PARALLEL and
+        /// cron.max_parallel_jobs; defaults to unbounded, capped by --max-jobs-per-tick).
+        #[arg(long)]
+        max_parallel_jobs: Option<usize>,
     },
     /// Read or write a job's durable key/value notepad.
     Notepad {
@@ -2775,7 +2779,20 @@ async fn run() -> Result<()> {
                         let _ = gateway_status::stop(&root).await?;
                     }
                     let profile_name = gateway::selected_profile_name(&root);
-                    hermes_gateway::serve::run(profile_name.as_deref(), root).await?;
+                    let config_source = profiles::read_config(&root).unwrap_or_default();
+                    let ticker_shutdown = tokio_util::sync::CancellationToken::new();
+                    let ticker = hermes_gateway::cron_ticker::spawn(
+                        root.clone(),
+                        cron_scheduler::resolve_gateway_ticker_interval(&root, &config_source),
+                        ticker_shutdown.clone(),
+                        std::sync::Arc::new(cron_scheduler::GatewayTicker::for_profile(
+                            root.clone(),
+                        )),
+                    );
+                    let result = hermes_gateway::serve::run(profile_name.as_deref(), root).await;
+                    ticker_shutdown.cancel();
+                    ticker.abort();
+                    result?;
                 }
             }
         }
@@ -3020,6 +3037,7 @@ async fn run() -> Result<()> {
                 claim_ttl_seconds,
                 script_timeout_seconds,
                 max_jobs_per_tick,
+                max_parallel_jobs,
             } => {
                 let root = profiles.select(cli.profile.as_deref())?;
                 let fake_now = match now {
@@ -3034,7 +3052,8 @@ async fn run() -> Result<()> {
                     .with_fixture(fixture)
                     .with_claim_ttl_seconds(claim_ttl_seconds)
                     .with_script_timeout(Duration::from_secs(script_timeout_seconds.max(1)))
-                    .with_max_jobs_per_tick(max_jobs_per_tick);
+                    .with_max_jobs_per_tick(max_jobs_per_tick)
+                    .with_max_parallel(max_parallel_jobs);
                 match hermes_gateway::serve::configured_messenger(&root) {
                     Ok(messenger) if !messenger.platform_ids().is_empty() => {
                         config = config.with_messenger(messenger);
