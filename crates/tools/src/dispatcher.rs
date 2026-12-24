@@ -1972,7 +1972,14 @@ impl Tools {
                     tools: self,
                     history,
                 };
-                Ok(execute.invoke(&call.arguments, Some(&bridge)).await)
+                let cancel = self
+                    .cancel
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                Ok(execute
+                    .invoke_with_cancel(&call.arguments, Some(&bridge), Some(cancel))
+                    .await)
             }
             Some(Tool::WebSearch(web)) => Ok(web.search(&call.arguments).await),
             Some(Tool::WebExtract(web)) => Ok(web.extract(&call.arguments).await),

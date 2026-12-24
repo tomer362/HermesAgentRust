@@ -1,22 +1,30 @@
 //! The `execute_code` model tool: programmatic Python execution with Hermes tool RPC.
 //!
-//! Mirrors the model-facing and host-side subset of upstream `tools/code_execution_tool.py`
-//! and the local session kernel in `tools/code_kernel.py`:
+//! Mirrors the model-facing and host-side subset of upstream `tools/code_execution_tool.py`,
+//! `tools/code_execution_lifecycle.py` and the session kernels in
+//! `tools/code_kernel.py` / `tools/code_kernel_remote.py`:
 //!
 //! * schema listing only the enabled sandbox tools and the configured cwd sentence;
 //! * Python cells run in a persistent local session kernel via `hermes-exec`'s
 //!   [`hermes_exec::LocalPythonBackend`] (with the [`hermes_exec::CodeExecutionBackend`] seam);
-//! * byte-capped head/tail stdout with upstream truncation metadata and a redacted spill file
-//!   under the profile's `cache/exec`, ANSI stripping and `redact_code_output`;
+//!   an injectable [`hermes_exec::RemoteCodeBackend`] covers remote sandbox/file-RPC execution;
+//! * the gateway-lifecycle AST guard blocks process/lifecycle commands from a supervised
+//!   gateway while allowing inert documentation-only cells;
+//! * byte-capped head/tail stdout with upstream truncation metadata, runner-side >1 MB spill
+//!   republished sanitized, a redacted spill file under the profile's `cache/exec`, ANSI
+//!   stripping, `redact_code_output` and stale-imported-module warnings;
 //! * the tool result envelope (`status`, `output`, `exit_code`, `tool_calls_made`,
-//!   `duration_seconds`, `kernel`, tool errors, timeout/error messages and failure hints);
-//! * the one-shot whole-script approval request metadata used by the dispatcher.
+//!   `duration_seconds`, `kernel`, tool errors, timeout/interrupted/error messages and failure
+//!   hints);
+//! * interrupted-cell cancellation propagates to the kernel, which is killed and reports state
+//!   loss, and the one-shot whole-script approval request metadata is preserved.
 //!
-//! Bounded gaps are recorded in the parity ledger: remote Docker/SSH/Modal/Daytona/Vercel
-//! backends and the file-RPC transport, the gateway-lifecycle AST guard, stale-module warnings,
-//! interrupted-cell signalling and cell-side spill beyond the runner capture cap.
+//! Bounded gaps are recorded in the parity ledger (`docs/parity/EXECUTE_CODE_SANDBOX_DEPTH_PARITY.md`):
+//! no real Docker/SSH/vendor SDK adapter is bundled for the remote backend (inject a
+//! `SandboxRunner`), skill/secret-scope passthrough hydration is not wired, remote per-call
+//! stdout spill is not implemented, and gateway supervision follows the port's pid-file gateway.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -24,13 +32,16 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use hermes_config::code_execution::{CodeExecutionConfig, ExecutionMode};
+use hermes_config::credentials::ProfileEnv;
+use hermes_config::terminal::TerminalConfig;
 use hermes_exec::{
     CellOutcome, CellStatus, CodeExecutionBackend, CodeRequest, LocalPythonBackend,
-    MAX_STDOUT_BYTES, SANDBOX_ALLOWED_TOOLS, ToolBridge,
+    MAX_STDOUT_BYTES, SANDBOX_ALLOWED_TOOLS, ToolBridge, filter_env_passthrough,
 };
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
 
 use crate::profile_config;
 use crate::redact::redact_code_output;
@@ -281,10 +292,28 @@ impl ExecuteCode {
     }
 
     pub async fn invoke(&self, arguments: &Value, bridge: Option<&dyn ToolBridge>) -> String {
+        self.invoke_with_cancel(arguments, bridge, None).await
+    }
+
+    /// Invoke with the turn's live cancellation token (interrupts kill the local/remote kernel).
+    pub async fn invoke_with_cancel(
+        &self,
+        arguments: &Value,
+        bridge: Option<&dyn ToolBridge>,
+        cancel: Option<CancellationToken>,
+    ) -> String {
         let request = match validate(arguments) {
             Ok(request) => request,
             Err(error) => return error,
         };
+        if self.gateway_supervised()
+            && let Some(rejection) = hermes_exec::lifecycle_guard_rejection_for(
+                &request.code,
+                self.current_profile_name().as_deref(),
+            )
+        {
+            return tool_error(&rejection);
+        }
         let config = self.config();
         let owner = self.owner();
         let owner = if owner.is_empty() { "default" } else { &owner };
@@ -301,6 +330,9 @@ impl ExecuteCode {
             kernel_idle_timeout: config.kernel_idle_timeout,
             reset: request.reset,
             bridge,
+            cancel,
+            interrupt_reason: None,
+            env_passthrough: resolve_env_passthrough(&self.profile),
         };
         let started = Instant::now();
         match self.backend.execute(code_request).await {
@@ -317,11 +349,48 @@ impl ExecuteCode {
         }
     }
 
+    fn gateway_supervised(&self) -> bool {
+        hermes_config::gateway_pid::read(&self.profile).is_some_and(|record| {
+            record.pid == std::process::id() && hermes_config::gateway_pid::alive(&record)
+        })
+    }
+
+    fn current_profile_name(&self) -> Option<String> {
+        let parent = self.profile.parent()?;
+        if parent.file_name()?.to_str()? != "profiles" {
+            return None;
+        }
+        self.profile.file_name()?.to_str().map(str::to_owned)
+    }
+
     fn format_outcome(&self, outcome: CellOutcome, timeout: u64, duration: Duration) -> String {
         let clean_stdout = sanitize(&outcome.stdout);
         let clean_stderr = sanitize(&outcome.stderr);
         let clean_trace = sanitize(&outcome.traceback);
-        let capped = cap_stdout(&self.profile, &clean_stdout);
+        let mut capped = cap_stdout(&self.profile, &clean_stdout);
+        if let Some(raw_full) = outcome.stdout_spill_text.as_deref() {
+            let clean_full = sanitize(raw_full);
+            if let Some(path) = spill_full_stdout(&self.profile, &clean_full) {
+                capped
+                    .metadata
+                    .insert("stdout_spill_path".into(), json!(path));
+                capped.warning = Some(format!(
+                    "Cell stdout exceeded the inline cap; head shown. FULL output saved to {path} — page it with read_file(path=\"{path}\", offset=...) instead of re-running. (Kernel state persists: printing a narrower slice next call is often cheaper.)"
+                ));
+            } else if let Some(host_spill) = capped
+                .metadata
+                .get("stdout_spill_path")
+                .and_then(Value::as_str)
+            {
+                capped.warning = Some(format!(
+                    "Cell stdout exceeded the inline cap; head shown. Only the first part of the output was saved to {host_spill}; page it with read_file(path=\"{host_spill}\", offset=...) and re-run with a narrower output slice for the omitted middle."
+                ));
+            } else {
+                capped.warning = Some(
+                    "Cell stdout exceeded the inline cap; head shown. Re-run with a narrower output slice for the omitted middle.".to_owned(),
+                );
+            }
+        }
 
         let (status, output, exit_code, error, hint) = match outcome.status {
             CellStatus::Success => {
@@ -334,7 +403,12 @@ impl ExecuteCode {
             }
             CellStatus::Error => {
                 let error = if clean_trace.is_empty() {
-                    "Cell raised an exception.".to_owned()
+                    outcome
+                        .error
+                        .as_deref()
+                        .map(sanitize)
+                        .filter(|text| !text.is_empty())
+                        .unwrap_or_else(|| "Cell raised an exception.".to_owned())
                 } else {
                     clean_trace.clone()
                 };
@@ -350,9 +424,16 @@ impl ExecuteCode {
                 ("error", output, 1, Some(error), hint)
             }
             CellStatus::Timeout => {
-                let message = format!(
-                    "Cell timed out after {timeout}s; the session kernel was killed and its state was lost. The next execute_code call starts a fresh kernel."
-                );
+                let message = outcome
+                    .error
+                    .as_deref()
+                    .map(sanitize)
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or_else(|| {
+                        format!(
+                            "Cell timed out after {timeout}s; the session kernel was killed and its state was lost. The next execute_code call starts a fresh kernel."
+                        )
+                    });
                 let output = if capped.text.is_empty() {
                     format!("⏰ {message}")
                 } else {
@@ -360,38 +441,90 @@ impl ExecuteCode {
                 };
                 ("timeout", output, -1, Some(message), None)
             }
+            CellStatus::Interrupted => {
+                let reason = outcome
+                    .interrupt_reason
+                    .as_deref()
+                    .map(sanitize)
+                    .filter(|reason| !reason.is_empty());
+                let marker = match reason {
+                    Some(reason) => format!("[execution interrupted — {reason}]"),
+                    None => "[execution interrupted]".to_owned(),
+                };
+                let output = if capped.text.is_empty() {
+                    marker
+                } else {
+                    format!("{}\n{marker}", capped.text)
+                };
+                let error = outcome
+                    .error
+                    .as_deref()
+                    .map(sanitize)
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or_else(|| {
+                        "Interrupted; the session kernel was killed and its state was lost."
+                            .to_owned()
+                    });
+                ("interrupted", output, -1, Some(error), None)
+            }
             CellStatus::KernelDied => {
-                let error = outcome.error.clone().unwrap_or_else(|| {
-                    "The session kernel died while running the cell.".to_owned()
-                });
+                let error = sanitize(
+                    outcome
+                        .error
+                        .as_deref()
+                        .unwrap_or("The session kernel died while running the cell."),
+                );
                 ("error", capped.text.clone(), -1, Some(error), None)
             }
         };
 
-        let mut kernel = json!({
-            "mode": outcome.kernel.mode,
-            "reused": outcome.kernel.reused,
-            "execution_count": outcome.kernel.execution_count,
-            "state_reset": outcome.kernel.state_reset,
+        let kernel_json = outcome.kernel.as_ref().map(|metadata| {
+            let mut kernel = json!({
+                "mode": metadata.mode,
+                "reused": metadata.reused,
+                "execution_count": metadata.execution_count,
+                "state_reset": metadata.state_reset,
+            });
+            if metadata.ended {
+                kernel["ended"] = json!(true);
+            }
+            if metadata.remote {
+                kernel["remote"] = json!(true);
+            }
+            if metadata.state_lost {
+                kernel["state_lost"] = json!(true);
+            }
+            if let Some(note) = &metadata.note {
+                kernel["note"] = json!(sanitize(note));
+            }
+            kernel
         });
-        if outcome.kernel.ended {
-            kernel["ended"] = json!(true);
+        let stale_warning = stale_modules_warning(&outcome.stale_modules);
+        let mut warning = capped.warning.clone();
+        if let Some(stale) = stale_warning {
+            warning = Some(match warning {
+                Some(existing) if !existing.is_empty() => format!("{existing} {stale}"),
+                _ => stale,
+            });
         }
+
         let mut body = json!({
             "status": status,
             "output": output,
             "exit_code": exit_code,
             "tool_calls_made": outcome.tool_calls_made,
             "duration_seconds": round2(duration),
-            "kernel": kernel,
         });
+        if let Some(kernel) = kernel_json {
+            body["kernel"] = kernel;
+        }
         for (key, value) in capped.metadata {
             body[key] = value;
         }
         if let Some(error) = error {
             body["error"] = json!(error);
         }
-        if let Some(warning) = capped.warning {
+        if let Some(warning) = warning {
             body["warning"] = json!(warning);
         }
         if let Some(hint) = hint {
@@ -407,6 +540,60 @@ impl ExecuteCode {
         }
         body.to_string()
     }
+}
+
+fn resolve_env_passthrough(profile: &Path) -> BTreeMap<String, String> {
+    let Ok(source) = profile_config::read_config(profile) else {
+        return BTreeMap::new();
+    };
+    let config = TerminalConfig::parse(&source).unwrap_or_default();
+    let names = filter_env_passthrough(config.env_passthrough);
+    if names.is_empty() {
+        return BTreeMap::new();
+    }
+    let profile_env = ProfileEnv::load(profile);
+    let mut resolved = BTreeMap::new();
+    for name in names {
+        if let Some(value) = profile_env
+            .resolve(&name, |key| std::env::var(key).ok())
+            .or_else(|| std::env::var(&name).ok())
+        {
+            resolved.insert(name, value);
+        }
+    }
+    resolved
+}
+
+fn stale_modules_warning(names: &[String]) -> Option<String> {
+    let valid: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| {
+            !name.is_empty()
+                && name.len() <= 200
+                && name.split('.').all(|part| {
+                    !part.is_empty()
+                        && part
+                            .chars()
+                            .next()
+                            .is_some_and(|ch| ch == '_' || ch.is_alphabetic())
+                        && part.chars().all(|ch| ch == '_' || ch.is_alphanumeric())
+                })
+        })
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    let shown_names: Vec<&str> = valid.iter().take(8).copied().collect();
+    let shown = sanitize(&shown_names.join(", "));
+    let more = if valid.len() > 8 {
+        format!(" and {} more", valid.len() - 8)
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "Edited on disk after this kernel imported it: {shown}{more}. If this cell used it without reloading, it ran the OLD code. Run importlib.reload(<module>) (and re-import any names taken from it), or call again with reset=true to start from fresh imports."
+    ))
 }
 
 fn sanitize(text: &str) -> String {
@@ -492,11 +679,20 @@ fn spill_full_stdout(profile: &Path, stdout_text: &str) -> Option<String> {
         .map(|byte| format!("{byte:02x}"))
         .collect();
     let dir = profile.join("cache").join("exec");
+    let existed = dir.exists();
     std::fs::create_dir_all(&dir).ok()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        if existed {
+            if let Ok(metadata) = std::fs::metadata(&dir) {
+                // Drop world bits only; keep group (and setgid) access of a shared home.
+                let mode = metadata.permissions().mode() & !0o007;
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode));
+            }
+        } else {
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
     }
     let path = dir.join(format!("stdout-{digest}.txt"));
     let mut options = std::fs::OpenOptions::new();
@@ -644,13 +840,19 @@ mod tests {
             exit_code: 0,
             tool_calls_made: 0,
             tool_errors: Vec::new(),
-            kernel: KernelMetadata {
+            kernel: Some(KernelMetadata {
                 mode: "session",
                 reused: false,
                 execution_count: 1,
                 state_reset: false,
                 ended: false,
-            },
+                remote: false,
+                state_lost: false,
+                note: None,
+            }),
+            stale_modules: Vec::new(),
+            stdout_spill_text: None,
+            interrupt_reason: None,
         }
     }
 
@@ -890,5 +1092,264 @@ mod tests {
         let inline = redact_code_output(&format!("FOO=bar MY_SERVICE_TOKEN={opaque}\n"));
         assert!(!inline.contains(opaque), "{inline}");
         assert!(inline.starts_with("FOO=bar MY_SERVICE_TOKEN="), "{inline}");
+    }
+
+    #[tokio::test]
+    async fn runner_spill_text_is_sanitized_private_and_overrides_warning() {
+        let secret = "ghp_0123456789abcdef";
+        let mut full = format!("DB_PASSWORD=supersecretvalue\n\x1b[31m{secret}\x1b[0m\n");
+        full.push_str(&"x".repeat(1_100_000));
+        let mut fake = outcome(CellStatus::Success, &"y".repeat(60_000));
+        fake.stdout_spill_text = Some(full);
+        let (tmp, tool) = fixture_with(std::sync::Arc::new(FakeBackend::returning(fake)));
+        let result: Value =
+            serde_json::from_str(&tool.invoke(&json!({"code": "print('big')"}), None).await)
+                .unwrap();
+        assert_eq!(result["status"], "success");
+        let spill = result["stdout_spill_path"].as_str().unwrap();
+        let body = std::fs::read_to_string(spill).unwrap();
+        assert!(!body.contains(secret), "{spill}");
+        assert!(!body.contains("supersecretvalue"), "{spill}");
+        assert!(!body.contains("\x1b["), "{spill}");
+        assert!(body.contains("DB_PASSWORD="), "{spill}");
+        assert!(body.len() > 1_100_000, "{}", body.len());
+        let warning = result["warning"].as_str().unwrap();
+        assert!(
+            warning.contains("Cell stdout exceeded the inline cap"),
+            "{warning}"
+        );
+        assert!(warning.contains("FULL output saved"), "{warning}");
+        assert!(warning.contains(spill), "{warning}");
+        let expected_dir = std::fs::canonicalize(tmp.path().join("profile/cache/exec")).unwrap();
+        assert!(
+            std::fs::canonicalize(spill)
+                .unwrap()
+                .starts_with(&expected_dir)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(spill).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_module_warnings_merge_with_cap_and_filter_hostile_names() {
+        let mut fake = outcome(CellStatus::Success, &"z".repeat(60_000));
+        fake.stale_modules = vec![
+            "pkg.mod".into(),
+            "other.mod".into(),
+            "../escape".into(),
+            "bad;name".into(),
+            "space name".into(),
+            "9startsdigit".into(),
+        ];
+        let (_tmp, tool) = fixture_with(std::sync::Arc::new(FakeBackend::returning(fake)));
+        let result: Value =
+            serde_json::from_str(&tool.invoke(&json!({"code": "print('x')"}), None).await).unwrap();
+        let warning = result["warning"].as_str().unwrap();
+        assert!(
+            warning.contains("execute_code stdout was truncated"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("Edited on disk after this kernel imported it"),
+            "{warning}"
+        );
+        assert!(warning.contains("pkg.mod, other.mod"), "{warning}");
+        assert!(!warning.contains("../escape"), "{warning}");
+        assert!(!warning.contains("bad;name"), "{warning}");
+        assert!(!warning.contains("space name"), "{warning}");
+
+        let mut fake = outcome(CellStatus::Success, "ok");
+        fake.stale_modules = vec!["only.good".into()];
+        let (_tmp, tool) = fixture_with(std::sync::Arc::new(FakeBackend::returning(fake)));
+        let result: Value =
+            serde_json::from_str(&tool.invoke(&json!({"code": "print('x')"}), None).await).unwrap();
+        let warning = result["warning"].as_str().unwrap();
+        assert!(warning.starts_with("Edited on disk after this kernel imported it: only.good."));
+        assert!(warning.contains("reset=true"), "{warning}");
+    }
+
+    #[tokio::test]
+    async fn interrupted_remote_and_redacted_kernel_died_outcomes() {
+        let mut interrupted = outcome(CellStatus::Interrupted, "partial");
+        interrupted.interrupt_reason = Some("superseded by a new live turn".into());
+        interrupted.error =
+            Some("Interrupted; the session kernel was killed and its state was lost.".into());
+        interrupted.exit_code = -1;
+        let (_tmp, tool) = fixture_with(std::sync::Arc::new(FakeBackend::returning(interrupted)));
+        let result: Value =
+            serde_json::from_str(&tool.invoke(&json!({"code": "print('slow')"}), None).await)
+                .unwrap();
+        assert_eq!(result["status"], "interrupted");
+        assert_eq!(result["exit_code"], -1);
+        assert_eq!(
+            result["output"],
+            "partial\n[execution interrupted — superseded by a new live turn]"
+        );
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap()
+                .contains("Interrupted; the session kernel was killed")
+        );
+
+        // Remote per-call has no kernel object; remote kernel carries remote/state_lost/note.
+        let mut remote_per_call = outcome(CellStatus::Success, "remote\n");
+        remote_per_call.kernel = None;
+        let (_tmp, tool) =
+            fixture_with(std::sync::Arc::new(FakeBackend::returning(remote_per_call)));
+        let result: Value =
+            serde_json::from_str(&tool.invoke(&json!({"code": "print(1)"}), None).await).unwrap();
+        assert!(result.get("kernel").is_none(), "{result}");
+
+        let mut remote_kernel = outcome(CellStatus::Success, "remote kernel\n");
+        remote_kernel.kernel = Some(KernelMetadata {
+            mode: "remote",
+            reused: true,
+            execution_count: 3,
+            state_reset: false,
+            ended: false,
+            remote: true,
+            state_lost: true,
+            note: Some("state from earlier calls was lost".into()),
+        });
+        let (_tmp, tool) = fixture_with(std::sync::Arc::new(FakeBackend::returning(remote_kernel)));
+        let result: Value =
+            serde_json::from_str(&tool.invoke(&json!({"code": "print(1)"}), None).await).unwrap();
+        assert_eq!(result["kernel"]["remote"], true);
+        assert_eq!(result["kernel"]["state_lost"], true);
+        assert!(result["kernel"]["note"].as_str().unwrap().contains("lost"));
+
+        // A remote timeout keeps its backend-specific message.
+        let mut remote_timeout = outcome(CellStatus::Timeout, "");
+        remote_timeout.error = Some("Script timed out after 30s and was killed.".into());
+        let (_tmp, tool) =
+            fixture_with(std::sync::Arc::new(FakeBackend::returning(remote_timeout)));
+        let result: Value =
+            serde_json::from_str(&tool.invoke(&json!({"code": "print(1)"}), None).await).unwrap();
+        assert_eq!(result["status"], "timeout");
+        assert_eq!(
+            result["error"],
+            "Script timed out after 30s and was killed."
+        );
+        assert_eq!(
+            result["output"],
+            "⏰ Script timed out after 30s and was killed."
+        );
+
+        // Kernel-death errors are redacted like every other output channel.
+        let mut died = outcome(CellStatus::KernelDied, "");
+        died.error = Some("DB_PASSWORD=supersecretvalue\nkernel crashed".into());
+        let (_tmp, tool) = fixture_with(std::sync::Arc::new(FakeBackend::returning(died)));
+        let result: Value =
+            serde_json::from_str(&tool.invoke(&json!({"code": "print(1)"}), None).await).unwrap();
+        let error = result["error"].as_str().unwrap();
+        assert!(!error.contains("supersecretvalue"), "{error}");
+        assert!(error.contains("DB_PASSWORD="), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spill_dir_tightening_preserves_group_and_drops_world_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path().join("profile");
+        let dir = profile.join("cache/exec");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let spill = spill_full_stdout(&profile, "group spill\n").unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o770, "{mode:o}");
+        let file_mode = std::fs::metadata(&spill).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "{file_mode:o}");
+    }
+
+    #[test]
+    fn env_passthrough_reads_profile_config_and_refuses_provider_credentials() {
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path().join("profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(
+            profile.join("config.yaml"),
+            "terminal:\n  env_passthrough: [TEST_PASSTHROUGH_VALUE, OPENAI_API_KEY, BUZZ_PRIVATE_KEY, HERMES_PROFILE]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            profile.join(".env"),
+            "TEST_PASSTHROUGH_VALUE=fixture-value\nOPENAI_API_KEY=sk-secret\nBUZZ_PRIVATE_KEY=buzz-secret\n",
+        )
+        .unwrap();
+        let resolved = resolve_env_passthrough(&profile);
+        assert_eq!(
+            resolved.get("TEST_PASSTHROUGH_VALUE").map(String::as_str),
+            Some("fixture-value")
+        );
+        assert!(!resolved.contains_key("OPENAI_API_KEY"));
+        assert!(!resolved.contains_key("BUZZ_PRIVATE_KEY"));
+        assert!(!resolved.contains_key("HERMES_PROFILE"));
+    }
+
+    #[tokio::test]
+    async fn gateway_lifecycle_guard_blocks_supervised_gateway_but_allows_inert_docs() {
+        let backend =
+            std::sync::Arc::new(FakeBackend::returning(outcome(CellStatus::Success, "ran")));
+        let (_tmp, tool) = fixture_with(backend.clone());
+        // Record this process as the profile's live gateway.
+        std::fs::write(
+            tool.profile.join("gateway.pid"),
+            json!({"pid": std::process::id(), "kind": "hermes-gateway"}).to_string(),
+        )
+        .unwrap();
+        let blocked = tool
+            .invoke(
+                &json!({"code": "import os\nos.system('hermes gateway restart')"}),
+                None,
+            )
+            .await;
+        let blocked: Value = serde_json::from_str(&blocked).unwrap();
+        assert!(
+            blocked["error"]
+                .as_str()
+                .unwrap()
+                .contains("cannot restart or stop the gateway"),
+            "{blocked}"
+        );
+        assert!(backend.seen.lock().unwrap().is_empty());
+
+        let interpreter = tool
+            .invoke(
+                &json!({"code": "import subprocess; subprocess.run(['pkill', '-9', 'python3'])"}),
+                None,
+            )
+            .await;
+        let interpreter: Value = serde_json::from_str(&interpreter).unwrap();
+        let error = interpreter["error"].as_str().unwrap();
+        assert!(
+            error.contains("proc_") && error.contains("explicit PID"),
+            "{error}"
+        );
+        assert!(backend.seen.lock().unwrap().is_empty());
+
+        // Inert documentation is allowed through to the backend.
+        let backend2 =
+            std::sync::Arc::new(FakeBackend::returning(outcome(CellStatus::Success, "ran")));
+        let (_tmp2, tool2) = fixture_with(backend2.clone());
+        std::fs::write(
+            tool2.profile.join("gateway.pid"),
+            json!({"pid": std::process::id(), "kind": "hermes-gateway"}).to_string(),
+        )
+        .unwrap();
+        let docs = tool2
+            .invoke(
+                &json!({"code": "print('hermes gateway restart is documented here')"}),
+                None,
+            )
+            .await;
+        let docs: Value = serde_json::from_str(&docs).unwrap();
+        assert_eq!(docs["status"], "success", "{docs}");
+        assert_eq!(backend2.seen.lock().unwrap().len(), 1);
     }
 }
