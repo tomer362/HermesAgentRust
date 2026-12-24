@@ -68,7 +68,6 @@ impl Fixture {
         );
         output
     }
-
 }
 
 #[test]
@@ -82,9 +81,15 @@ fn agents_and_stop_slash_commands_are_wired_in_interactive_chat() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("answer"), "{stdout}");
     assert!(stdout.contains("No live subagents"), "{stdout}");
-    assert!(stdout.contains("No live transcript available for nope"), "{stdout}");
+    assert!(
+        stdout.contains("No live transcript available for nope"),
+        "{stdout}"
+    );
     assert!(stdout.contains("No live subagent 'nope'"), "{stdout}");
-    assert!(stdout.contains("No live background subagents to stop."), "{stdout}");
+    assert!(
+        stdout.contains("No live background subagents to stop."),
+        "{stdout}"
+    );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains("not supported by this port"), "{stderr}");
 }

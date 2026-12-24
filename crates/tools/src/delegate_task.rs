@@ -195,9 +195,9 @@ impl DelegateTask {
                         "delegate_task action '{action}' is not available in this session: background delegation is not enabled (one-shot sessions join children synchronously in the calling tool round)."
                     )
                 })?;
-                let parent = host.parent_session_id().ok_or_else(|| {
-                    "delegate_task requires a parent agent context.".to_owned()
-                })?;
+                let parent = host
+                    .parent_session_id()
+                    .ok_or_else(|| "delegate_task requires a parent agent context.".to_owned())?;
                 return match action.as_str() {
                     "list" => Ok(registry.list(Some(&parent))),
                     "steer" => {

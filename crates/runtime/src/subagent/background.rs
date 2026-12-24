@@ -18,6 +18,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::SteerQueue;
 use crate::clock::{Clock, SystemClock};
 use crate::completion_notices::{
     NoticeLifecycle, drain_notifications as drain_notice_events, format_process_notification,
@@ -27,7 +28,6 @@ use crate::subagent::live_log::{LiveTranscriptWriter, read_tail_path};
 use crate::subagent::{
     DelegationLimits, SubagentHost, SubagentRole, SubagentTask, TaskRunOptions, run_delegation_task,
 };
-use crate::SteerQueue;
 
 const RECENT_SUBAGENTS_CAP: usize = 200;
 const TRANSCRIPT_TAIL_BYTES: usize = 16_384;
@@ -45,7 +45,6 @@ fn round2(seconds: f64) -> f64 {
 fn round1(seconds: f64) -> f64 {
     (seconds * 10.0).round() / 10.0
 }
-
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BackgroundResumeSpec {
@@ -364,12 +363,7 @@ impl UnitState {
             .iter()
             .filter_map(|index| self.results.get(index).cloned())
             .collect();
-        results.sort_by_key(|entry| {
-            entry
-                .get("task_index")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-        });
+        results.sort_by_key(|entry| entry.get("task_index").and_then(Value::as_u64).unwrap_or(0));
         let is_batch = self.goals.len() > 1 || self.group_mode;
         if !is_batch {
             let result = results.first().cloned().unwrap_or_else(|| json!({}));
@@ -389,7 +383,10 @@ impl UnitState {
                 "origin_session_id".to_owned(),
                 json!(self.origin_session_id.clone().unwrap_or_default()),
             );
-            event.insert("parent_session_id".to_owned(), json!(self.parent_session_id));
+            event.insert(
+                "parent_session_id".to_owned(),
+                json!(self.parent_session_id),
+            );
             event.insert(
                 "goal".to_owned(),
                 json!(self.goals.first().cloned().unwrap_or_default()),
@@ -406,7 +403,10 @@ impl UnitState {
                         .as_str()
                         .map(str::to_owned)
                         .or_else(|| self.results.values().find_map(|entry| {
-                            entry.get("model").and_then(Value::as_str).map(str::to_owned)
+                            entry
+                                .get("model")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
                         }))
                 ),
             );
@@ -489,7 +489,10 @@ impl UnitState {
             "origin_session_id".to_owned(),
             json!(self.origin_session_id.clone().unwrap_or_default()),
         );
-        event.insert("parent_session_id".to_owned(), json!(self.parent_session_id));
+        event.insert(
+            "parent_session_id".to_owned(),
+            json!(self.parent_session_id),
+        );
         event.insert("goal".to_owned(), json!(combined_goal));
         event.insert("goals".to_owned(), json!(self.goals));
         event.insert("context".to_owned(), json!(self.context));
@@ -614,14 +617,12 @@ impl BackgroundSubagentRegistry {
     }
 
     fn bump_changed(&self) {
-        self.changed_tx.send_modify(|version| *version = version.wrapping_add(1));
+        self.changed_tx
+            .send_modify(|version| *version = version.wrapping_add(1));
     }
 
     fn new_delegation_id() -> String {
-        format!(
-            "deleg_{}",
-            &Uuid::new_v4().simple().to_string()[..8]
-        )
+        format!("deleg_{}", &Uuid::new_v4().simple().to_string()[..8])
     }
 
     fn new_subagent_id(task_index: usize) -> String {
@@ -638,11 +639,19 @@ impl BackgroundSubagentRegistry {
         }
     }
 
-    fn status_record(active: &ActiveChild, status: &str, now: f64, entry: Option<&Value>, completed: bool) -> SubagentStatusRecord {
-        let child_session_id = active
-            .activity
-            .child_session_id()
-            .or_else(|| active.resume.as_ref().map(|resume| resume.child_session_id.clone()));
+    fn status_record(
+        active: &ActiveChild,
+        status: &str,
+        now: f64,
+        entry: Option<&Value>,
+        completed: bool,
+    ) -> SubagentStatusRecord {
+        let child_session_id = active.activity.child_session_id().or_else(|| {
+            active
+                .resume
+                .as_ref()
+                .map(|resume| resume.child_session_id.clone())
+        });
         let transcript_tail = active
             .live_transcript
             .as_ref()
@@ -693,7 +702,12 @@ impl BackgroundSubagentRegistry {
                 active
                     .activity
                     .child_session_id()
-                    .or_else(|| active.resume.as_ref().map(|resume| resume.child_session_id.clone()))
+                    .or_else(|| {
+                        active
+                            .resume
+                            .as_ref()
+                            .map(|resume| resume.child_session_id.clone())
+                    })
                     .map(|child_session_id| BackgroundResumeSpec {
                         subagent_id: active.subagent_id.clone(),
                         child_session_id,
@@ -762,7 +776,11 @@ impl BackgroundSubagentRegistry {
             let active_for_parent = state
                 .active
                 .values()
-                .filter(|child| parent_session_id.as_deref().is_none_or(|parent| child.parent_session_id.as_deref() == Some(parent)))
+                .filter(|child| {
+                    parent_session_id
+                        .as_deref()
+                        .is_none_or(|parent| child.parent_session_id.as_deref() == Some(parent))
+                })
                 .count();
             if active_for_parent + tasks.len() > limits.max_concurrent_children {
                 return Err(format!(
@@ -784,9 +802,7 @@ impl BackgroundSubagentRegistry {
             .clone()
             .or_else(|| parent_session_id.clone())
             .unwrap_or_default();
-        let context = tasks
-            .iter()
-            .find_map(|task| task.context.clone());
+        let context = tasks.iter().find_map(|task| task.context.clone());
         let independent = limits.independent_completions;
         let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut subagent_ids = Vec::with_capacity(tasks.len());
@@ -857,7 +873,9 @@ impl BackgroundSubagentRegistry {
             let mut state = lock(&self.state);
             state.units.insert(delegation_id.clone(), unit);
             for active in &records {
-                state.active.insert(active.subagent_id.clone(), active.clone());
+                state
+                    .active
+                    .insert(active.subagent_id.clone(), active.clone());
             }
         }
         for active in records {
@@ -922,14 +940,10 @@ impl BackgroundSubagentRegistry {
                     "Subagent '{sid}' is still running: use action='steer' to send it this message."
                 ));
             }
-            let owned = state
-                .recent
-                .get(sid)
-                .is_some_and(|record| {
-                    parent_session_id.is_none_or(|parent| {
-                        record.parent_session_id.as_deref() == Some(parent)
-                    })
-                });
+            let owned = state.recent.get(sid).is_some_and(|record| {
+                parent_session_id
+                    .is_none_or(|parent| record.parent_session_id.as_deref() == Some(parent))
+            });
             if !owned {
                 return Err(format!(
                     "No finished subagent '{sid}' in this conversation's spawn tree can be continued (unknown id, not yours, or no longer retained). Spawn a new task instead."
@@ -1006,9 +1020,7 @@ impl BackgroundSubagentRegistry {
             };
             state.units.insert(delegation_id.clone(), unit);
             state.recent.remove(sid);
-            state
-                .recent_order
-                .retain(|existing| existing != sid);
+            state.recent_order.retain(|existing| existing != sid);
             state.active.insert(sid.to_owned(), active.clone());
             (active, resume)
         };
@@ -1113,20 +1125,19 @@ impl BackgroundSubagentRegistry {
                 .get("status")
                 .and_then(Value::as_str)
                 .unwrap_or("completed");
-            if !matches!(status, "interrupted" | "timeout" | "error" | "failed") {
-                if let Some(object) = entry.as_object_mut() {
-                    object.insert("status".to_owned(), json!("interrupted"));
-                    object.insert("exit_reason".to_owned(), json!("interrupted"));
-                    object.insert("error".to_owned(), json!("Operation interrupted."));
-                }
+            if !matches!(status, "interrupted" | "timeout" | "error" | "failed")
+                && let Some(object) = entry.as_object_mut()
+            {
+                object.insert("status".to_owned(), json!("interrupted"));
+                object.insert("exit_reason".to_owned(), json!("interrupted"));
+                object.insert("error".to_owned(), json!("Operation interrupted."));
             }
         }
         if let Some(missed) = active.steer.drain()
             && !missed.trim().is_empty()
+            && let Some(object) = entry.as_object_mut()
         {
-            if let Some(object) = entry.as_object_mut() {
-                object.insert("missed_steer".to_owned(), json!(missed));
-            }
+            object.insert("missed_steer".to_owned(), json!(missed));
         }
         if let Some(writer) = &active.live_transcript {
             writer.finalize(&entry);
@@ -1141,7 +1152,12 @@ impl BackgroundSubagentRegistry {
         let resume = active
             .activity
             .child_session_id()
-            .or_else(|| active.resume.as_ref().map(|resume| resume.child_session_id.clone()))
+            .or_else(|| {
+                active
+                    .resume
+                    .as_ref()
+                    .map(|resume| resume.child_session_id.clone())
+            })
             .map(|child_session_id| BackgroundResumeSpec {
                 subagent_id: active.subagent_id.clone(),
                 child_session_id,
@@ -1212,9 +1228,7 @@ impl BackgroundSubagentRegistry {
                         .unwrap_or_else(|| format!("__task_{}", active.task_index));
                     let indices = unit.groups.get(&key).cloned().unwrap_or_default();
                     let ready = !indices.is_empty()
-                        && indices
-                            .iter()
-                            .all(|index| unit.results.contains_key(index));
+                        && indices.iter().all(|index| unit.results.contains_key(index));
                     if ready && !unit.emitted_groups.contains(&key) {
                         unit.emitted_groups.insert(key);
                         emit = Some(indices);
@@ -1239,9 +1253,7 @@ impl BackgroundSubagentRegistry {
         }
         {
             let mut state = lock(&self.state);
-            state
-                .recent
-                .insert(active.subagent_id.clone(), recent);
+            state.recent.insert(active.subagent_id.clone(), recent);
             if !state.recent_order.contains(&active.subagent_id) {
                 state.recent_order.push_back(active.subagent_id.clone());
             }
@@ -1256,14 +1268,12 @@ impl BackgroundSubagentRegistry {
 
     fn owns(state: &RegistryState, parent_session_id: Option<&str>, subagent_id: &str) -> bool {
         if let Some(active) = state.active.get(subagent_id) {
-            return parent_session_id.is_none_or(|parent| {
-                active.parent_session_id.as_deref() == Some(parent)
-            });
+            return parent_session_id
+                .is_none_or(|parent| active.parent_session_id.as_deref() == Some(parent));
         }
         state.recent.get(subagent_id).is_some_and(|record| {
-            parent_session_id.is_none_or(|parent| {
-                record.parent_session_id.as_deref() == Some(parent)
-            })
+            parent_session_id
+                .is_none_or(|parent| record.parent_session_id.as_deref() == Some(parent))
         })
     }
 
@@ -1276,9 +1286,8 @@ impl BackgroundSubagentRegistry {
                 .active
                 .values()
                 .filter(|child| {
-                    parent_session_id.is_none_or(|parent| {
-                        child.parent_session_id.as_deref() == Some(parent)
-                    })
+                    parent_session_id
+                        .is_none_or(|parent| child.parent_session_id.as_deref() == Some(parent))
                 })
                 .collect();
             entries.sort_by(|left, right| {
@@ -1389,7 +1398,12 @@ impl BackgroundSubagentRegistry {
         };
         let live_ids: HashSet<String> = entries
             .iter()
-            .filter_map(|entry| entry.get("subagent_id").and_then(Value::as_str).map(str::to_owned))
+            .filter_map(|entry| {
+                entry
+                    .get("subagent_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
             .collect();
         for record in recent {
             if let Some(id) = record.get("subagent_id").and_then(Value::as_str)
@@ -1438,7 +1452,10 @@ impl BackgroundSubagentRegistry {
             return Err("action='steer' requires subagent_id (from the spawn dispatch response or action='list').".to_owned());
         }
         if message.trim().is_empty() {
-            return Err("action='steer' requires a non-empty 'message' describing the course correction.".to_owned());
+            return Err(
+                "action='steer' requires a non-empty 'message' describing the course correction."
+                    .to_owned(),
+            );
         }
         let state = lock(&self.state);
         if let Some(active) = state.active.get(sid) {
@@ -1475,7 +1492,11 @@ impl BackgroundSubagentRegistry {
     }
 
     /// `action='stop'`: request cooperative cancellation of one live owned child.
-    pub fn stop(&self, parent_session_id: Option<&str>, subagent_id: &str) -> Result<Value, String> {
+    pub fn stop(
+        &self,
+        parent_session_id: Option<&str>,
+        subagent_id: &str,
+    ) -> Result<Value, String> {
         let sid = subagent_id.trim();
         if sid.is_empty() {
             return Err("action='stop' requires subagent_id (from the spawn dispatch response or action='list').".to_owned());
@@ -1492,7 +1513,8 @@ impl BackgroundSubagentRegistry {
                 active.accepting_steer = false;
                 active.status = "stopping".to_owned();
                 let snapshot = active.clone();
-                let record = Self::status_record(&snapshot, "stopping", self.clock.now(), None, false);
+                let record =
+                    Self::status_record(&snapshot, "stopping", self.clock.now(), None, false);
                 (snapshot, Some(record))
             } else {
                 return Err(format!(
@@ -1723,13 +1745,14 @@ fn redact_entry(entry: &mut Value) {
             redact_value(value);
         }
     }
-    let changed = original_summary.as_deref()
-        != object.get("summary").and_then(Value::as_str);
+    let changed = original_summary.as_deref() != object.get("summary").and_then(Value::as_str);
     if changed && object.get("schema_valid") == Some(&json!(true)) {
         object.insert("schema_valid".to_owned(), json!(false));
         object.insert(
             "schema_errors".to_owned(),
-            json!(["The redacted summary has not been validated against the original output_schema."]),
+            json!([
+                "The redacted summary has not been validated against the original output_schema."
+            ]),
         );
         object.insert(
             "schema_note".to_owned(),
@@ -1788,7 +1811,10 @@ fn redact_event(event: &mut Value) {
         ) {
             continue;
         }
-        if matches!(key.as_str(), "summary" | "error" | "schema_note" | "missed_steer") {
+        if matches!(
+            key.as_str(),
+            "summary" | "error" | "schema_note" | "missed_steer"
+        ) {
             if let Some(Value::String(text)) = object.get_mut(&key) {
                 let cleaned = redact_string(text);
                 if cleaned != *text {
@@ -1860,17 +1886,36 @@ mod tests {
         let subagent_id = handle["subagent_ids"][0].as_str().unwrap().to_owned();
         let entry = registry.wait_for_terminal(&subagent_id).await;
         assert_eq!(entry["status"], json!("completed"));
-        assert!(!entry["summary"].as_str().unwrap().contains("secretvalue1234567890"));
+        assert!(
+            !entry["summary"]
+                .as_str()
+                .unwrap()
+                .contains("secretvalue1234567890")
+        );
         let event = delivery.last().unwrap();
         assert_eq!(event["type"], json!("async_delegation"));
         assert_eq!(event["subagent_id"], json!(subagent_id));
-        assert!(!event["summary"].as_str().unwrap().contains("secretvalue1234567890"));
+        assert!(
+            !event["summary"]
+                .as_str()
+                .unwrap()
+                .contains("secretvalue1234567890")
+        );
         let events = journal.0.lock().unwrap();
         assert_eq!(events.first().unwrap().status, "running");
         let completed = events.last().unwrap();
         assert_eq!(completed.status, "completed");
-        assert_eq!(completed.child_session_id.as_deref(), Some("child-session-1"));
-        assert!(completed.transcript_tail.as_deref().unwrap_or("").contains("kickoff"));
+        assert_eq!(
+            completed.child_session_id.as_deref(),
+            Some("child-session-1")
+        );
+        assert!(
+            completed
+                .transcript_tail
+                .as_deref()
+                .unwrap_or("")
+                .contains("kickoff")
+        );
         assert!(std::path::Path::new(handle["live_transcripts"][0].as_str().unwrap()).is_file());
     }
 }

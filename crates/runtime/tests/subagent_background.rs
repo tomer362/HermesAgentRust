@@ -119,8 +119,18 @@ async fn default_notice_delivery_redacts_and_renders_async_event() {
     let id = handle["subagent_ids"][0].as_str().unwrap().to_owned();
     let entry = registry.wait_for_terminal(&id).await;
     assert_eq!(entry["status"], json!("completed"));
-    assert!(!entry["summary"].as_str().unwrap().contains("secretvalue1234567890"));
-    assert!(!entry["summary"].as_str().unwrap().contains("abcdefghijklmnop"));
+    assert!(
+        !entry["summary"]
+            .as_str()
+            .unwrap()
+            .contains("secretvalue1234567890")
+    );
+    assert!(
+        !entry["summary"]
+            .as_str()
+            .unwrap()
+            .contains("abcdefghijklmnop")
+    );
 
     let drained = registry.drain_notifications("parent-1", None, false);
     assert_eq!(drained.len(), 1);
@@ -135,9 +145,24 @@ async fn default_notice_delivery_redacts_and_renders_async_event() {
     assert_eq!(records.first().unwrap().status, "running");
     let completed = records.last().unwrap();
     assert_eq!(completed.status, "completed");
-    assert_eq!(completed.child_session_id.as_deref(), Some("child-session-1"));
-    assert!(completed.transcript_tail.as_deref().unwrap_or("").contains("kickoff"));
-    assert!(!completed.summary.as_deref().unwrap_or("").contains("secretvalue1234567890"));
+    assert_eq!(
+        completed.child_session_id.as_deref(),
+        Some("child-session-1")
+    );
+    assert!(
+        completed
+            .transcript_tail
+            .as_deref()
+            .unwrap_or("")
+            .contains("kickoff")
+    );
+    assert!(
+        !completed
+            .summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("secretvalue1234567890")
+    );
     let transcript = handle["live_transcripts"][0].as_str().unwrap();
     assert!(std::path::Path::new(transcript).is_file());
 }
@@ -151,10 +176,9 @@ struct SteerRunner {
 #[async_trait]
 impl BackgroundSubagentRunner for SteerRunner {
     async fn run_child(&self, request: BackgroundRunRequest) -> Result<Value, String> {
-        request.activity.set_child_session_id(&format!(
-            "child-{}",
-            request.subagent_id
-        ));
+        request
+            .activity
+            .set_child_session_id(&format!("child-{}", request.subagent_id));
         self.resumes.lock().unwrap().push(
             request
                 .resume
@@ -228,21 +252,44 @@ async fn list_tail_steer_and_continue_are_owner_scoped_with_fake_clock() {
     let transcript = handle["live_transcripts"][0].as_str().unwrap();
     let tail = registry.tail(Some("parent-1"), &id, 16_384);
     assert_eq!(tail["available"], json!(true));
-    assert!(tail["text"].as_str().unwrap().contains("kickoff: inspect the parser"));
-    assert_eq!(registry.tail(Some("foreign"), &id, 16_384)["available"], json!(false));
-    assert!(tail["text"].as_str().unwrap().contains("inspect the parser"));
+    assert!(
+        tail["text"]
+            .as_str()
+            .unwrap()
+            .contains("kickoff: inspect the parser")
+    );
+    assert_eq!(
+        registry.tail(Some("foreign"), &id, 16_384)["available"],
+        json!(false)
+    );
+    assert!(
+        tail["text"]
+            .as_str()
+            .unwrap()
+            .contains("inspect the parser")
+    );
     assert!(std::path::Path::new(transcript).is_file());
 
     let wrong = registry.steer(Some("foreign"), &id, "hijack").unwrap_err();
     assert!(wrong.contains("No live subagent"), "{wrong}");
-    let queued = registry.steer(Some("parent-1"), &id, "focus on tests").unwrap();
+    let queued = registry
+        .steer(Some("parent-1"), &id, "focus on tests")
+        .unwrap();
     assert_eq!(queued["status"], json!("queued"));
     let entry = registry.wait_for_terminal(&id).await;
     assert_eq!(entry["summary"], json!("steered: focus on tests"));
-    assert_eq!(runner.observed.lock().unwrap().as_slice(), ["focus on tests"]);
+    assert_eq!(
+        runner.observed.lock().unwrap().as_slice(),
+        ["focus on tests"]
+    );
     assert_eq!(registry.list(Some("parent-1"))["count"], json!(0));
 
-    assert!(registry.steer(Some("parent-1"), &id, "late").unwrap_err().contains("no longer accepting"));
+    assert!(
+        registry
+            .steer(Some("parent-1"), &id, "late")
+            .unwrap_err()
+            .contains("no longer accepting")
+    );
 
     assert!(
         registry
@@ -328,7 +375,12 @@ async fn stop_cancels_owned_child_and_records_interrupted_completion() {
         .unwrap();
     let id = handle["subagent_ids"][0].as_str().unwrap().to_owned();
     wait_flag(started).await;
-    assert!(registry.stop(Some("foreign"), &id).unwrap_err().contains("No live subagent"));
+    assert!(
+        registry
+            .stop(Some("foreign"), &id)
+            .unwrap_err()
+            .contains("No live subagent")
+    );
     let stopped = registry.stop(Some("parent-stop"), &id).unwrap();
     assert_eq!(stopped["status"], json!("interrupt_requested"));
     let entry = registry.wait_for_terminal(&id).await;
@@ -426,14 +478,20 @@ async fn continue_claims_finished_child_once_and_refuses_while_running() {
             BackgroundDispatchOptions::default(),
         )
         .unwrap_err();
-    assert!(again.contains("still running") && again.contains("steer"), "{again}");
+    assert!(
+        again.contains("still running") && again.contains("steer"),
+        "{again}"
+    );
     assert_eq!(registry.list(Some("parent"))["count"], json!(1));
     assert_eq!(registry.active_count(), 1);
     release_tx.send_replace(true);
     let resumed = registry.wait_for_terminal(&id).await;
     assert_eq!(resumed["summary"], json!("resumed: add tests"));
     let resume_log = runner.resumes.lock().unwrap().clone();
-    assert_eq!(resume_log, vec![("child-gate".to_owned(), "add tests".to_owned())]);
+    assert_eq!(
+        resume_log,
+        vec![("child-gate".to_owned(), "add tests".to_owned())]
+    );
 }
 
 struct BatchRunner {
@@ -680,8 +738,11 @@ impl SubagentHost for ModelHost {
 
     async fn spawn(&self, request: ChildRequest) -> Result<ChildAgent, AdapterError> {
         self.spawned.lock().unwrap().push(request);
-        let id = SessionId::try_from(format!("child-model-{}", self.spawned.lock().unwrap().len()))
-            .map_err(|error| AdapterError::from(std::io::Error::other(error.to_string())))?;
+        let id = SessionId::try_from(format!(
+            "child-model-{}",
+            self.spawned.lock().unwrap().len()
+        ))
+        .map_err(|error| AdapterError::from(std::io::Error::other(error.to_string())))?;
         Ok(ChildAgent {
             model: Box::new(ScriptModel { calls: 0 }),
             tools: Box::new(BlockingTools {
@@ -725,7 +786,9 @@ async fn host_background_runner_delivers_steer_into_fake_model_tool_loop() {
         .unwrap();
     let id = handle["subagent_ids"][0].as_str().unwrap().to_owned();
     wait_flag(tool_started_rx.clone()).await;
-    let queued = registry.steer(Some("parent-model"), &id, "steer now").unwrap();
+    let queued = registry
+        .steer(Some("parent-model"), &id, "steer now")
+        .unwrap();
     assert_eq!(queued["status"], json!("queued"));
     tool_release_tx.send_replace(true);
     let entry = tokio::time::timeout(Duration::from_secs(5), registry.wait_for_terminal(&id))
@@ -738,7 +801,10 @@ async fn host_background_runner_delivers_steer_into_fake_model_tool_loop() {
     assert_eq!(requests[0].goal, "run blocking tool");
     let transcript = handle["live_transcripts"][0].as_str().unwrap();
     let text = std::fs::read_to_string(transcript).unwrap();
-    assert!(text.contains("block") || text.contains("saw steer"), "{text}");
+    assert!(
+        text.contains("block") || text.contains("saw steer"),
+        "{text}"
+    );
 }
 
 #[tokio::test]

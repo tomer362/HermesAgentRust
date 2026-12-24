@@ -266,7 +266,13 @@ fn redact_child_entry(entry: &mut serde_json::Value) {
     for (key, value) in object.iter_mut() {
         if matches!(
             key.as_str(),
-            "task_index" | "model" | "group" | "_child_role" | "status" | "exit_reason" | "subagent_id"
+            "task_index"
+                | "model"
+                | "group"
+                | "_child_role"
+                | "status"
+                | "exit_reason"
+                | "subagent_id"
         ) {
             continue;
         }
@@ -274,30 +280,21 @@ fn redact_child_entry(entry: &mut serde_json::Value) {
             if let Some(text) = value.as_str() {
                 *value = serde_json::Value::String(redact_sensitive_text(text, false));
             }
-        } else if matches!(key.as_str(), "schema_errors") {
-            redact_child_value(value);
-        } else if matches!(
-            key.as_str(),
-            "tool_trace" | "live_transcript" | "tokens" | "cost_usd" | "cost_status"
-                | "schema_valid" | "schema_retries" | "truncated" | "api_calls"
-                | "duration_seconds"
-        ) {
-            redact_child_value(value);
         } else {
             redact_child_value(value);
         }
     }
-    let changed = original_summary.as_deref()
-        != object
-            .get("summary")
-            .and_then(serde_json::Value::as_str);
+    let changed =
+        original_summary.as_deref() != object.get("summary").and_then(serde_json::Value::as_str);
     if changed && object.get("schema_valid") == Some(&serde_json::Value::Bool(true)) {
         object.insert("schema_valid".to_owned(), serde_json::Value::Bool(false));
         object.remove("schema_errors");
         object.remove("schema_note");
         object.insert(
             "schema_errors".to_owned(),
-            serde_json::json!(["The redacted summary has not been validated against the original output_schema."]),
+            serde_json::json!([
+                "The redacted summary has not been validated against the original output_schema."
+            ]),
         );
         object.insert(
             "schema_note".to_owned(),

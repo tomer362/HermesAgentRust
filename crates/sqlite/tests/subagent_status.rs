@@ -5,7 +5,7 @@ use std::str::FromStr;
 use hermes_contracts::SessionId;
 use hermes_runtime::subagent::{SubagentJournal, SubagentStatusRecord};
 use hermes_sqlite::{
-    SqliteSession, SqliteSubagentJournal, SUBAGENT_LINEAGE_STATUS_KEY, SUBAGENT_STATUS_PREFIX,
+    SUBAGENT_LINEAGE_STATUS_KEY, SUBAGENT_STATUS_PREFIX, SqliteSession, SqliteSubagentJournal,
     list_subagent_statuses, load_subagent_status, save_subagent_status, set_delegation_lineage,
     state_meta_get_sync, state_meta_list_prefix, state_meta_set_sync,
 };
@@ -60,7 +60,10 @@ async fn subagent_status_and_tail_reuse_state_meta_and_lineage_markers() {
     let loaded = load_subagent_status(&root, "sa-0-status").unwrap().unwrap();
     assert_eq!(loaded.status, "running");
     assert_eq!(loaded.goal, "inspect parser");
-    assert_eq!(loaded.transcript_tail.as_deref(), Some("kickoff: inspect parser"));
+    assert_eq!(
+        loaded.transcript_tail.as_deref(),
+        Some("kickoff: inspect parser")
+    );
 
     let prefix_rows = state_meta_list_prefix(&root, SUBAGENT_STATUS_PREFIX).unwrap();
     assert_eq!(prefix_rows.len(), 1);
@@ -89,7 +92,10 @@ async fn subagent_status_and_tail_reuse_state_meta_and_lineage_markers() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].subagent_id, "sa-0-status");
     assert_eq!(rows[0].status, "completed");
-    assert_eq!(rows[0].transcript_tail.as_deref(), Some("end status=completed"));
+    assert_eq!(
+        rows[0].transcript_tail.as_deref(),
+        Some("end status=completed")
+    );
     assert_eq!(rows[0].parent_session_id.as_deref(), Some(parent.as_str()));
 
     // Lineage markers stamped at spawn survive, with `_delegate_status` mirrored.

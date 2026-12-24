@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use hermes_runtime::subagent::{SubagentJournal, SubagentStatusRecord};
 use rusqlite::{TransactionBehavior, params};
 
-use crate::{AdapterError, connect, state_meta_get_sync, state_meta_list_prefix, state_meta_set_sync};
+use crate::{
+    AdapterError, connect, state_meta_get_sync, state_meta_list_prefix, state_meta_set_sync,
+};
 
 pub const SUBAGENT_STATUS_PREFIX: &str = "subagent.status.";
 pub const SUBAGENT_LINEAGE_STATUS_KEY: &str = "_delegate_status";
@@ -79,7 +81,7 @@ pub fn update_subagent_lineage_status(
     let root = root.to_path_buf();
     let child_session_id = child_session_id.to_owned();
     let status = status.to_owned();
-    let result = (|| -> Result<(), AdapterError> {
+    (|| -> Result<(), AdapterError> {
         let (root, _) = crate::prepare_profile_layout(&root)?;
         let mut connection = connect(&root.join("sessions.sqlite3"))?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -110,8 +112,7 @@ pub fn update_subagent_lineage_status(
         )?;
         transaction.commit()?;
         Ok(())
-    })();
-    result
+    })()
 }
 
 /// Journal adapter persisting status/tail records and lineage status for the tools/RPC/CLI hosts.

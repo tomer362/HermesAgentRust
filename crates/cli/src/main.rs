@@ -2235,9 +2235,9 @@ async fn run() -> Result<()> {
                         Arc::new(hermes_runtime::clock::SystemClock),
                         root.clone(),
                     )
-                    .with_journal(Arc::new(hermes_sqlite::SqliteSubagentJournal::new(
-                        root.clone(),
-                    ))),
+                    .with_journal(Arc::new(
+                        hermes_sqlite::SqliteSubagentJournal::new(root.clone()),
+                    )),
                 );
                 tools = tools.with_subagent_registry(Arc::clone(&registry));
                 interactive_subagents = Some(registry);

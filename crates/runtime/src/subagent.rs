@@ -11,10 +11,9 @@ mod background;
 mod live_log;
 
 pub use background::{
-    BackgroundChildActivity, BackgroundDispatchOptions, BackgroundResumeSpec,
-    BackgroundRunRequest, BackgroundSubagentRegistry, BackgroundSubagentRunner,
-    CompletionDelivery, HostBackgroundRunner, NoticeLifecycleDelivery, RecordingDelivery,
-    SubagentJournal, SubagentStatusRecord,
+    BackgroundChildActivity, BackgroundDispatchOptions, BackgroundResumeSpec, BackgroundRunRequest,
+    BackgroundSubagentRegistry, BackgroundSubagentRunner, CompletionDelivery, HostBackgroundRunner,
+    NoticeLifecycleDelivery, RecordingDelivery, SubagentJournal, SubagentStatusRecord,
 };
 pub use live_log::{LiveTranscriptWriter, live_transcript_root, read_tail_path};
 
@@ -1017,11 +1016,7 @@ fn summarize_arguments(arguments: &Value) -> Value {
                     .iter()
                     .take(16)
                     .filter_map(Value::as_str)
-                    .map(|text| {
-                        json!(redact_preview(
-                            &text.chars().take(1024).collect::<String>()
-                        ))
-                    })
+                    .map(|text| json!(redact_preview(&text.chars().take(1024).collect::<String>())))
                     .collect();
                 if !cleaned.is_empty() {
                     targets.insert(key.clone(), Value::Array(cleaned));

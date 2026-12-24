@@ -2,16 +2,12 @@
 
 use hermes_contracts::{SessionId, ToolCall};
 use hermes_providers::{ApiMode, FixtureModel};
-use hermes_runtime::subagent::{
-    ChildRequest, SubagentHost, SubagentRole,
-};
 use hermes_runtime::ApprovalDecision;
-use hermes_tools::delegation::{
-    DelegationHost, DelegationHostOptions, child_toolsets,
-};
-use hermes_tools::write_file::ApprovalContext;
-use hermes_tools::workspace::Workspace;
+use hermes_runtime::subagent::{ChildRequest, SubagentHost, SubagentRole};
 use hermes_tools::Toolset;
+use hermes_tools::delegation::{DelegationHost, DelegationHostOptions, child_toolsets};
+use hermes_tools::workspace::Workspace;
+use hermes_tools::write_file::ApprovalContext;
 use serde_json::{Value, json};
 
 fn request(subagent_id: &str, resume_session_id: Option<String>) -> ChildRequest {
@@ -26,7 +22,8 @@ fn request(subagent_id: &str, resume_session_id: Option<String>) -> ChildRequest
         context: None,
         output_schema: None,
         images: Vec::new(),
-        system_prompt: "You are a focused subagent working on a specific delegated task.".to_owned(),
+        system_prompt: "You are a focused subagent working on a specific delegated task."
+            .to_owned(),
         max_iterations: 4,
         resume_session_id,
     }
@@ -56,7 +53,12 @@ fn host(root: &std::path::Path, workspace: &std::path::Path, auto_approve: bool)
     .unwrap();
     let fixture = FixtureModel::open(&fixture_path).unwrap();
     let _workspace = Workspace::open(workspace, root).unwrap();
-    let toolsets = vec![Toolset::FILE, Toolset::TERMINAL, Toolset::DELEGATION, Toolset::PROJECT];
+    let toolsets = vec![
+        Toolset::FILE,
+        Toolset::TERMINAL,
+        Toolset::DELEGATION,
+        Toolset::PROJECT,
+    ];
     let selected = child_toolsets(&toolsets, SubagentRole::Leaf);
     let options = DelegationHostOptions {
         profile: root.to_path_buf(),
@@ -84,12 +86,20 @@ async fn write_file_decision(child: &hermes_runtime::subagent::ChildAgent) -> Ap
         name: "write_file".to_owned(),
         arguments: json!({"path": "child.txt", "content": "hi"}),
     };
-    child.tools.approve_external(child.session.id(), &call).await
+    child
+        .tools
+        .approve_external(child.session.id(), &call)
+        .await
 }
 
 #[tokio::test]
 async fn child_toolsets_block_project_and_restore_delegation_only_for_orchestrators() {
-    let parent = [Toolset::PROJECT, Toolset::DELEGATION, Toolset::FILE, Toolset::MEMORY];
+    let parent = [
+        Toolset::PROJECT,
+        Toolset::DELEGATION,
+        Toolset::FILE,
+        Toolset::MEMORY,
+    ];
     assert_eq!(
         child_toolsets(&parent, SubagentRole::Leaf),
         vec![Toolset::FILE]
@@ -109,10 +119,7 @@ async fn child_approval_inherits_context_and_honors_subagent_auto_approve() {
         &denied_dir.path().join("workspace"),
         false,
     );
-    let denied = denied_host
-        .spawn(request("sa-0-deny", None))
-        .await
-        .unwrap();
+    let denied = denied_host.spawn(request("sa-0-deny", None)).await.unwrap();
     assert_eq!(
         write_file_decision(&denied).await,
         ApprovalDecision::Unavailable
@@ -139,25 +146,22 @@ async fn spill_files_redact_secrets_and_resume_reopens_the_same_child_session() 
     let dir = tempfile::tempdir().unwrap();
     let profile = dir.path().join("profile");
     let host = host(&profile, &dir.path().join("workspace"), true);
-    let child = host
-        .spawn(request("sa-0-resume", None))
-        .await
-        .unwrap();
+    let child = host.spawn(request("sa-0-resume", None)).await.unwrap();
     let child_session_id: SessionId = child.session.id().clone();
     drop(child);
 
     let spill = host
-        .spill_summary(0, "Bearer abcdefghijklmnop and sk-proj-secretvalue1234567890")
+        .spill_summary(
+            0,
+            "Bearer abcdefghijklmnop and sk-proj-secretvalue1234567890",
+        )
         .expect("spill path");
     let spilled = std::fs::read_to_string(&spill).unwrap();
     assert!(!spilled.contains("abcdefghijklmnop"));
     assert!(!spilled.contains("secretvalue1234567890"));
 
     let resumed = host
-        .spawn(request(
-            "sa-0-resume",
-            Some(child_session_id.to_string()),
-        ))
+        .spawn(request("sa-0-resume", Some(child_session_id.to_string())))
         .await
         .unwrap();
     assert_eq!(resumed.session.id(), &child_session_id);

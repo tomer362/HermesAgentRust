@@ -957,9 +957,7 @@ impl Repl {
                 let stopped = self
                     .subagents
                     .as_ref()
-                    .map(|registry| {
-                        registry.stop_all_for_session(self.session.id().as_str())
-                    })
+                    .map(|registry| registry.stop_all_for_session(self.session.id().as_str()))
                     .unwrap_or(0);
                 if stopped > 0 {
                     say(

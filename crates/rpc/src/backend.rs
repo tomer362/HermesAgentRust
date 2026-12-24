@@ -22,9 +22,7 @@ use hermes_runtime::approval::{ApprovalPrompt, ApprovalRequest, PromptChoice, Se
 use hermes_runtime::clock::SystemClock;
 use hermes_runtime::compaction::CompactionPolicy;
 use hermes_runtime::reliability::ReliabilityPolicy;
-use hermes_runtime::subagent::{
-    BackgroundSubagentRegistry, HostBackgroundRunner, SubagentHost,
-};
+use hermes_runtime::subagent::{BackgroundSubagentRegistry, HostBackgroundRunner, SubagentHost};
 use hermes_runtime::{
     AdapterError, ApprovalDecision, Session, SteerQueue, ToolDispatcher, ToolPreparation,
     TurnError, TurnInput, TurnLimits, run_turn_steered_with_policy,
@@ -141,8 +139,7 @@ pub struct ProfileBackend {
     timeout: Duration,
     /// Shared with [`crate::RpcServer`] so `subagent.*` methods see the registry the turn's
     /// `delegate_task` tool dispatches into.
-    subagent_registry_slot:
-        Option<Arc<std::sync::Mutex<Option<Arc<BackgroundSubagentRegistry>>>>>,
+    subagent_registry_slot: Option<Arc<std::sync::Mutex<Option<Arc<BackgroundSubagentRegistry>>>>>,
     subagent_runner: std::sync::Mutex<Option<Arc<HostBackgroundRunner>>>,
 }
 
@@ -179,12 +176,8 @@ impl ProfileBackend {
         let Some(slot) = &self.subagent_registry_slot else {
             let runner = Arc::new(HostBackgroundRunner::new(host));
             return Arc::new(
-                BackgroundSubagentRegistry::new(
-                    runner,
-                    Arc::new(SystemClock),
-                    root.to_path_buf(),
-                )
-                .with_journal(Arc::new(SqliteSubagentJournal::new(root.to_path_buf()))),
+                BackgroundSubagentRegistry::new(runner, Arc::new(SystemClock), root.to_path_buf())
+                    .with_journal(Arc::new(SqliteSubagentJournal::new(root.to_path_buf()))),
             );
         };
         let mut slot_guard = slot

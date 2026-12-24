@@ -20,8 +20,10 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+type SpawnFn = Arc<dyn Fn(&ChildRequest) -> Result<ChildAgent, AdapterError> + Send + Sync>;
+
 struct StubHost {
-    spawn_fn: Arc<dyn Fn(&ChildRequest) -> Result<ChildAgent, AdapterError> + Send + Sync>,
+    spawn_fn: SpawnFn,
 }
 impl StubHost {
     fn refusing() -> Self {
@@ -116,10 +118,7 @@ async fn delegate_task_background_actions_use_injected_registry_and_keep_sync_de
     let _ = started.wait_for(|value| *value).await;
     let listed: Value = serde_json::from_str(
         &tool
-            .invoke(
-                &json!({"action": "list"}),
-                CancellationToken::new(),
-            )
+            .invoke(&json!({"action": "list"}), CancellationToken::new())
             .await,
     )
     .unwrap();
@@ -157,7 +156,12 @@ async fn delegate_task_background_actions_use_injected_registry_and_keep_sync_de
             .await,
     )
     .unwrap();
-    assert!(unknown["error"].as_str().unwrap().contains("Unknown action"));
+    assert!(
+        unknown["error"]
+            .as_str()
+            .unwrap()
+            .contains("Unknown action")
+    );
 
     // Without a registry, live actions explain the synchronous-only session and `background`
     // falls back to the joined batch path instead of dropping the task.
@@ -171,10 +175,12 @@ async fn delegate_task_background_actions_use_injected_registry_and_keep_sync_de
             .await,
     )
     .unwrap();
-    assert!(unavailable["error"]
-        .as_str()
-        .unwrap()
-        .contains("background delegation is not enabled"));
+    assert!(
+        unavailable["error"]
+            .as_str()
+            .unwrap()
+            .contains("background delegation is not enabled")
+    );
     let joined: Value = serde_json::from_str(
         &sync_tool
             .invoke(

@@ -186,11 +186,7 @@ impl DispatchOutcome {
 
 impl RpcServer {
     pub fn new(profile_root: PathBuf, runner: Arc<dyn TurnRunner>) -> Self {
-        Self::new_with_subagent_slot(
-            profile_root,
-            runner,
-            Arc::new(Mutex::new(None)),
-        )
+        Self::new_with_subagent_slot(profile_root, runner, Arc::new(Mutex::new(None)))
     }
 
     fn new_with_subagent_slot(
@@ -216,7 +212,8 @@ impl RpcServer {
     pub fn with_profile_backend(profile_root: PathBuf) -> Self {
         let slot = Arc::new(Mutex::new(None));
         let runner = Arc::new(
-            ProfileBackend::new(profile_root.clone()).with_subagent_registry_slot(Arc::clone(&slot)),
+            ProfileBackend::new(profile_root.clone())
+                .with_subagent_registry_slot(Arc::clone(&slot)),
         );
         Self::new_with_subagent_slot(profile_root, runner, slot)
     }
@@ -4827,13 +4824,11 @@ impl RpcServer {
             return Err(RpcError::new(TEXT_REQUIRED, "text is required"));
         }
         let session = self.resolve_live(params)?;
-        let queued = self
-            .subagent_registry()
-            .is_some_and(|registry| {
-                registry
-                    .steer(Some(&session.id), &subagent_id, &text)
-                    .is_ok()
-            });
+        let queued = self.subagent_registry().is_some_and(|registry| {
+            registry
+                .steer(Some(&session.id), &subagent_id, &text)
+                .is_ok()
+        });
         Ok(json!({
             "status": if queued { "queued" } else { "rejected" },
             "subagent_id": subagent_id,
@@ -4849,11 +4844,7 @@ impl RpcServer {
         let session = self.resolve_live(params)?;
         let found = self
             .subagent_registry()
-            .is_some_and(|registry| {
-                registry
-                    .stop(Some(&session.id), &subagent_id)
-                    .is_ok()
-            });
+            .is_some_and(|registry| registry.stop(Some(&session.id), &subagent_id).is_ok());
         Ok(json!({
             "found": found,
             "subagent_id": subagent_id,
@@ -4870,9 +4861,9 @@ impl RpcServer {
             return Err(RpcError::new(TEXT_REQUIRED, "message is required"));
         }
         let session = self.resolve_live(params)?;
-        let registry = self
-            .subagent_registry()
-            .ok_or_else(|| RpcError::new(4000, "background subagents are not enabled in this session"))?;
+        let registry = self.subagent_registry().ok_or_else(|| {
+            RpcError::new(4000, "background subagents are not enabled in this session")
+        })?;
         registry
             .continue_subagent(
                 Some(&session.id),

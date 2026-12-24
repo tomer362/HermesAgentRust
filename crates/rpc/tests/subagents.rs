@@ -5,14 +5,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use hermes_contracts::{SessionId, TokenUsage, TurnEvent};
+use hermes_rpc::RpcServer;
+use hermes_rpc::backend::{TurnFailure, TurnOutcome, TurnRunRequest, TurnRunner};
+use hermes_rpc::transport::serve_stdio;
 use hermes_runtime::clock::FakeClock;
 use hermes_runtime::subagent::{
     BackgroundDispatchOptions, BackgroundRunRequest, BackgroundSubagentRegistry,
     BackgroundSubagentRunner, SubagentTask,
 };
-use hermes_rpc::RpcServer;
-use hermes_rpc::backend::{TurnFailure, TurnOutcome, TurnRunRequest, TurnRunner};
-use hermes_rpc::transport::serve_stdio;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch};
@@ -206,9 +206,13 @@ async fn subagent_list_roster_tail_steer_and_continue_over_rpc() {
     let server = RpcServer::new(dir.path().to_path_buf(), Arc::new(NoopRunner))
         .with_subagent_registry(Arc::clone(&registry));
     let mut wire = Wire::connect(server).await;
-    let created = wire.result("session.create", json!({"title": "Parent"})).await;
+    let created = wire
+        .result("session.create", json!({"title": "Parent"}))
+        .await;
     let sid = created["session_id"].as_str().unwrap().to_owned();
-    let other = wire.result("session.create", json!({"title": "Other"})).await;
+    let other = wire
+        .result("session.create", json!({"title": "Other"}))
+        .await;
     let other_id = other["session_id"].as_str().unwrap().to_owned();
     let mut started = runner.started.subscribe();
 
@@ -241,7 +245,12 @@ async fn subagent_list_roster_tail_steer_and_continue_over_rpc() {
         )
         .await;
     assert_eq!(tail["available"], json!(true));
-    assert!(tail["text"].as_str().unwrap().contains("kickoff: inspect rpc child"));
+    assert!(
+        tail["text"]
+            .as_str()
+            .unwrap()
+            .contains("kickoff: inspect rpc child")
+    );
     let foreign_tail = wire
         .result(
             "subagent.tail",
@@ -291,7 +300,12 @@ async fn subagent_list_roster_tail_steer_and_continue_over_rpc() {
         )
         .await;
     assert_eq!(missing_id["code"], json!(4000));
-    assert!(missing_id["message"].as_str().unwrap().contains("subagent_id required"));
+    assert!(
+        missing_id["message"]
+            .as_str()
+            .unwrap()
+            .contains("subagent_id required")
+    );
     let missing_text = wire
         .error(
             "subagent.steer",
@@ -322,7 +336,9 @@ async fn subagent_interrupt_cancels_and_completion_notice_is_deliverable() {
     let server = RpcServer::new(dir.path().to_path_buf(), Arc::new(NoopRunner))
         .with_subagent_registry(Arc::clone(&registry));
     let mut wire = Wire::connect(server).await;
-    let created = wire.result("session.create", json!({"title": "Parent"})).await;
+    let created = wire
+        .result("session.create", json!({"title": "Parent"}))
+        .await;
     let sid = created["session_id"].as_str().unwrap().to_owned();
     let mut started = runner.started.subscribe();
     let handle = registry
@@ -385,10 +401,15 @@ async fn rpc_profile_backend_keeps_joined_delegation_default() {
     .unwrap();
     let server = RpcServer::with_fixture(root.clone(), fixture);
     let mut wire = Wire::connect(server).await;
-    let created = wire.result("session.create", json!({"title": "Joined"})).await;
+    let created = wire
+        .result("session.create", json!({"title": "Joined"}))
+        .await;
     let sid = created["session_id"].as_str().unwrap().to_owned();
     let submitted = wire
-        .result("prompt.submit", json!({"session_id": sid, "text": "delegate"}))
+        .result(
+            "prompt.submit",
+            json!({"session_id": sid, "text": "delegate"}),
+        )
         .await;
     assert_eq!(submitted, json!({"status": "streaming"}));
     let completion = wire.wait_completion().await;

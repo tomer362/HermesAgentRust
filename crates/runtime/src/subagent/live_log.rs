@@ -21,17 +21,15 @@ const STREAM_FLUSH_CHARS: usize = 4000;
 
 /// Root for live transcripts pinned to one profile home (never an ambient home).
 pub fn live_transcript_root(profile_root: &Path) -> PathBuf {
-    profile_root
-        .join("cache")
-        .join("delegation")
-        .join("live")
+    profile_root.join("cache").join("delegation").join("live")
 }
 
 fn redact(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
-    redact_for_export(Some(text)).unwrap_or_else(|| "[line withheld: redaction unavailable]".to_owned())
+    redact_for_export(Some(text))
+        .unwrap_or_else(|| "[line withheld: redaction unavailable]".to_owned())
 }
 
 fn one_line(text: &str, limit: usize) -> String {
@@ -163,11 +161,7 @@ impl LiveTranscriptWriter {
 
     pub fn tool_result(&self, name: &str, result: &str, is_error: bool) {
         let status = if is_error { "ERROR" } else { "ok" };
-        self.line(
-            "result",
-            &format!("{name} {status}: {result}"),
-            RESULT_MAX,
-        );
+        self.line("result", &format!("{name} {status}: {result}"), RESULT_MAX);
     }
 
     pub fn add_stream_delta(&self, delta: &str) {
