@@ -126,6 +126,10 @@ fn invalid_config_and_unported_backend_are_issues() {
             && text.contains("SSH host and user are not configured"),
         "{text}"
     );
+    assert!(
+        text.contains("SSH target: (not configured)"),
+        "doctor surfaces backend selection details: {text}"
+    );
     assert!(text.contains("Found 1 issue(s)"), "{text}");
 }
 
