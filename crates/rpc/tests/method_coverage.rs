@@ -627,13 +627,109 @@ async fn stdio_session_management_tools_commands_and_goal_methods() {
         )
         .await;
     assert_eq!(cleared["control"]["goal"], Value::Null);
-    let unsupported = wire
-        .error(
+    let loop_set = wire
+        .result(
+            "slash.exec",
+            json!({"session_id": sid, "command": "/loop 5m check CI --later"}),
+        )
+        .await;
+    assert!(
+        loop_set["output"].as_str().unwrap().contains("Loop set"),
+        "{loop_set}"
+    );
+    let loop_read = wire
+        .result("session.control.read", json!({"session_id": sid}))
+        .await;
+    assert_eq!(loop_read["control"]["loop"]["status"], "active");
+    assert_eq!(loop_read["control"]["loop"]["prompt"], "check CI");
+    assert_eq!(loop_read["control"]["loop"]["deferred_by_goal"], false);
+    let loop_paused = wire
+        .result(
+            "session.control",
+            json!({"session_id": sid, "action": "loop.pause"}),
+        )
+        .await;
+    assert_eq!(loop_paused["control"]["loop"]["status"], "paused");
+    assert!(
+        loop_paused["dispatch"]["output"]
+            .as_str()
+            .unwrap()
+            .contains("paused")
+    );
+    let loop_resumed = wire
+        .result(
+            "session.control",
+            json!({"session_id": sid, "action": "loop.resume"}),
+        )
+        .await;
+    assert_eq!(loop_resumed["control"]["loop"]["status"], "active");
+    let loop_stopped = wire
+        .result(
+            "session.control",
+            json!({"session_id": sid, "action": "loop.stop"}),
+        )
+        .await;
+    assert_eq!(loop_stopped["control"]["loop"], Value::Null);
+    assert!(
+        loop_stopped["dispatch"]["output"]
+            .as_str()
+            .unwrap()
+            .contains("Loop stopped")
+    );
+    let heartbeat_set = wire
+        .result(
+            "slash.exec",
+            json!({"session_id": sid, "command": "/heartbeat every 10m check CI"}),
+        )
+        .await;
+    assert!(
+        heartbeat_set["output"]
+            .as_str()
+            .unwrap()
+            .contains("Heartbeat set"),
+        "{heartbeat_set}"
+    );
+    let heartbeat_read = wire
+        .result("session.control.read", json!({"session_id": sid}))
+        .await;
+    assert_eq!(heartbeat_read["control"]["heartbeat"]["status"], "active");
+    assert_eq!(heartbeat_read["control"]["heartbeat"]["prompt"], "check CI");
+    let heartbeat_paused = wire
+        .result(
             "session.control",
             json!({"session_id": sid, "action": "heartbeat.pause"}),
         )
         .await;
-    assert_eq!(unsupported["code"], 4004);
+    assert_eq!(heartbeat_paused["control"]["heartbeat"]["status"], "paused");
+    let heartbeat_resumed = wire
+        .result(
+            "session.control",
+            json!({"session_id": sid, "action": "heartbeat.resume"}),
+        )
+        .await;
+    assert_eq!(
+        heartbeat_resumed["control"]["heartbeat"]["status"],
+        "active"
+    );
+    let heartbeat_cleared = wire
+        .result(
+            "session.control",
+            json!({"session_id": sid, "action": "heartbeat.clear"}),
+        )
+        .await;
+    assert_eq!(heartbeat_cleared["control"]["heartbeat"], Value::Null);
+    let heartbeat_stop = wire
+        .result(
+            "slash.exec",
+            json!({"session_id": sid, "command": "/heartbeat stop"}),
+        )
+        .await;
+    assert!(
+        heartbeat_stop["output"]
+            .as_str()
+            .unwrap()
+            .contains("No active heartbeat")
+    );
 
     // activate / cwd / workspace / hidden / archive / most_recent
     let activated = wire

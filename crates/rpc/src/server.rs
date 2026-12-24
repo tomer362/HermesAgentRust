@@ -14,9 +14,20 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
 use hermes_contracts::{Message, SessionId, TokenUsage, TurnEvent};
+use hermes_providers::auxiliary_client::AuxiliaryTaskClient;
 use hermes_runtime::approval::{ApprovalRequest, ApprovalScope, PromptChoice};
+use hermes_runtime::automation::{IdleWakeKind, poll_idle};
+use hermes_runtime::clock::SystemClock;
 use hermes_runtime::compaction::CompactionPolicy;
+use hermes_runtime::goal::{GoalManager, SystemGateRunner, UnavailableGoalJudge};
+use hermes_runtime::heartbeat::{
+    HeartbeatManager, HeartbeatState, dispatch_heartbeat_command, load_heartbeat,
+};
+use hermes_runtime::loops::{
+    LoopConfig, LoopManager, LoopState, dispatch_loop_command, heartbeat_control_output, load_loop,
+};
 use hermes_runtime::reliability::context::{self, ContextInputs, compute_context_breakdown};
+use hermes_runtime::state_meta::StateMetaStore;
 use hermes_runtime::{Session, SteerQueue};
 use hermes_sqlite::{
     SessionFilters, SessionNotFound, SessionTargetLookup, SqliteSession, list_sessions,
@@ -121,6 +132,12 @@ struct QueuedPrompt {
     peer_id: Option<u64>,
 }
 
+enum TurnEnd {
+    Completed(String),
+    Cancelled,
+    Failed,
+}
+
 #[derive(Clone)]
 struct LiveState {
     cwd: String,
@@ -196,21 +213,36 @@ impl RpcServer {
         runner: Arc<dyn TurnRunner>,
         subagents: Arc<Mutex<Option<Arc<hermes_runtime::subagent::BackgroundSubagentRegistry>>>>,
     ) -> Self {
-        Self {
-            inner: Arc::new(Inner {
-                profile_root,
-                runner,
-                replay: ReplayBuffer::default(),
-                sessions: Mutex::new(HashMap::new()),
-                idempotency: Mutex::new(HashMap::new()),
-                peers: Mutex::new(HashMap::new()),
-                next_peer_id: AtomicU64::new(1),
-                requests: ServerRequestRegistry::default(),
-                mcp_flows: hermes_tools::mcp::OAuthFlowRegistry::new(),
-                mcp_host: hermes_tools::mcp::HostInteractiveRegistry::new(),
-                subagents,
-            }),
+        let inner = Arc::new(Inner {
+            profile_root,
+            runner,
+            replay: ReplayBuffer::default(),
+            sessions: Mutex::new(HashMap::new()),
+            idempotency: Mutex::new(HashMap::new()),
+            peers: Mutex::new(HashMap::new()),
+            next_peer_id: AtomicU64::new(1),
+            requests: ServerRequestRegistry::default(),
+            mcp_flows: hermes_tools::mcp::OAuthFlowRegistry::new(),
+            mcp_host: hermes_tools::mcp::HostInteractiveRegistry::new(),
+            subagents,
+        });
+        // One idle poller per server instance; a Weak keeps it from pinning the server after
+        // tests/hosts drop every handle.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let weak = Arc::downgrade(&inner);
+            handle.spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_millis(250));
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    let Some(strong) = weak.upgrade() else {
+                        break;
+                    };
+                    RpcServer { inner: strong }.poll_idle_sessions().await;
+                }
+            });
         }
+        Self { inner }
     }
 
     /// Shared host/UI registry for server-initiated MCP sampling and elicitation requests.
@@ -1857,7 +1889,7 @@ impl RpcServer {
                 let name = toolset.name();
                 let names: Vec<&str> = TOOL_ENTRIES
                     .iter()
-                    .filter(|entry| entry.toolset == Some(*toolset))
+                    .filter(|entry| entry.offers(*toolset))
                     .map(|entry| entry.name)
                     .collect();
                 let mut row = Map::new();
@@ -2757,7 +2789,37 @@ impl RpcServer {
                 let rows = self.profile_skill_rows().await?;
                 exec(format_skills_list_text(&rows))
             }
-            "goal" => self.slash_goal(arg, &live).await,
+            "goal" => {
+                let result = self.slash_goal(arg, &live).await;
+                if let Some(session) = &live {
+                    self.publish_control_update(&session.id).await;
+                }
+                result
+            }
+            "loop" => {
+                let session = require_live()?;
+                let mut manager = self.loop_manager_for(&session.id);
+                let mut heartbeat = self.heartbeat_manager_for(&session.id);
+                let result = dispatch_loop_command(&mut manager, arg, None, Some(&mut heartbeat));
+                let mut output = result.output;
+                if result.created {
+                    let mut goal = self.goal_manager_for(&session.id);
+                    if goal.is_active() && goal.blocks_idle_wakeup() {
+                        output.push_str(
+                            "\nNote: an active /goal is driving this session — loop wakeups defer until the goal finishes, pauses, or parks.",
+                        );
+                    }
+                }
+                self.publish_control_update(&session.id).await;
+                exec(output)
+            }
+            "heartbeat" => {
+                let session = require_live()?;
+                let mut manager = self.heartbeat_manager_for(&session.id);
+                let output = dispatch_heartbeat_command(&mut manager, arg);
+                self.publish_control_update(&session.id).await;
+                exec(output)
+            }
             "branch" => {
                 let session = require_live()?;
                 self.slash_branch(&session.id, arg, peer).await
@@ -2842,7 +2904,102 @@ impl RpcServer {
         .map_err(|error| RpcError::new(SESSION_OPERATION_FAILED, error.to_string()))
     }
 
-    fn goal_control_snapshot(state: Option<&Value>) -> Value {
+    fn state_store(&self) -> Arc<dyn StateMetaStore> {
+        Arc::new(hermes_sqlite::SqliteStateMeta::new(
+            self.inner.profile_root.clone(),
+        ))
+    }
+
+    fn loops_config(&self) -> LoopConfig {
+        let raw = hermes_config::profile_config::read_config(&self.inner.profile_root)
+            .unwrap_or_default();
+        let parsed = hermes_config::automation::parse_loops_config(&raw);
+        LoopConfig {
+            min_interval_seconds: parsed.min_interval_seconds,
+            max_ticks: parsed.max_ticks,
+            self_paced_floor_seconds: parsed.self_paced_floor_seconds,
+            self_paced_ceiling_seconds: parsed.self_paced_ceiling_seconds,
+        }
+    }
+
+    fn goals_max_turns(&self) -> usize {
+        let raw = hermes_config::profile_config::read_config(&self.inner.profile_root)
+            .unwrap_or_default();
+        hermes_config::automation::parse_goals_max_turns(&raw)
+    }
+
+    fn goal_manager_for(&self, session_id: &str) -> GoalManager {
+        GoalManager::new(
+            session_id.to_owned(),
+            self.state_store(),
+            Arc::new(SystemClock),
+            Arc::new(hermes_runtime::goal::SystemProbes),
+        )
+        .with_default_max_turns(self.goals_max_turns())
+    }
+
+    fn loop_manager_for(&self, session_id: &str) -> LoopManager {
+        LoopManager::with_config(
+            session_id.to_owned(),
+            self.state_store(),
+            Arc::new(SystemClock),
+            self.loops_config(),
+        )
+    }
+
+    fn heartbeat_manager_for(&self, session_id: &str) -> HeartbeatManager {
+        HeartbeatManager::new(
+            session_id.to_owned(),
+            self.state_store(),
+            Arc::new(SystemClock),
+        )
+    }
+
+    async fn load_loop_state(&self, session_id: &str) -> Option<LoopState> {
+        let store = self.state_store();
+        let session_id = session_id.to_owned();
+        tokio::task::spawn_blocking(move || load_loop(&*store, &session_id))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn load_heartbeat_state(&self, session_id: &str) -> Option<HeartbeatState> {
+        let store = self.state_store();
+        let session_id = session_id.to_owned();
+        tokio::task::spawn_blocking(move || load_heartbeat(&*store, &session_id))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn control_snapshot_for(&self, session_id: &str) -> Value {
+        let goal = self.load_goal_state(session_id).await;
+        let loops = self.load_loop_state(session_id).await;
+        let heartbeat = self.load_heartbeat_state(session_id).await;
+        Self::goal_control_snapshot(goal.as_ref(), loops.as_ref(), heartbeat.as_ref())
+    }
+
+    async fn publish_control_update(&self, session_id: &str) {
+        let control = self.control_snapshot_for(session_id).await;
+        if control
+            .get("revision")
+            .and_then(Value::as_str)
+            .is_some_and(|revision| !revision.is_empty())
+        {
+            self.emit(
+                session_id,
+                "session.control.update",
+                Some(json!({ "control": control })),
+            );
+        }
+    }
+
+    fn goal_control_snapshot(
+        state: Option<&Value>,
+        loop_state: Option<&LoopState>,
+        heartbeat_state: Option<&HeartbeatState>,
+    ) -> Value {
         let goal = match state {
             Some(value) => {
                 let status = value
@@ -2893,28 +3050,110 @@ impl RpcServer {
                             snapshot.insert(key.to_owned(), field.clone());
                         }
                     }
+                    let reason = value
+                        .get("waiting_reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let until = value
+                        .get("waiting_until")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
+                    let barrier = if until > 0.0 && now_secs() < until {
+                        Some(json!({"type": "until", "until_at": until, "reason": reason}))
+                    } else if let Some(session) = value
+                        .get("waiting_on_session")
+                        .and_then(Value::as_str)
+                        .filter(|session| !session.is_empty())
+                    {
+                        Some(json!({"type": "session", "target": session, "reason": reason}))
+                    } else {
+                        value
+                            .get("waiting_on_pid")
+                            .and_then(Value::as_u64)
+                            .map(|pid| json!({"type": "pid", "target": pid, "reason": reason}))
+                    };
+                    if let Some(barrier) = barrier {
+                        snapshot.insert("wait_barrier".to_owned(), barrier);
+                    }
                     Some(Value::Object(snapshot))
                 }
             }
             None => None,
         };
-        let updated_at = state
-            .map(|value| {
-                let created = value
-                    .get("created_at")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0);
-                let last_turn = value
-                    .get("last_turn_at")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0);
-                created.max(last_turn)
-            })
-            .unwrap_or(0.0);
-        let revision = if goal.is_none() {
+        let goal_unparked = goal.as_ref().is_some_and(|goal| {
+            goal.get("status").and_then(Value::as_str) == Some("active")
+                && goal.get("wait_barrier").is_none()
+        });
+        let loop_value = loop_state
+            .filter(|state| state.status != "cleared")
+            .map(|state| {
+                let deferred = state.status == "active" && goal_unparked;
+                let mut snapshot = Map::new();
+                snapshot.insert("prompt".to_owned(), json!(state.prompt));
+                snapshot.insert("status".to_owned(), json!(state.status));
+                snapshot.insert("mode".to_owned(), json!(state.mode));
+                snapshot.insert("interval_seconds".to_owned(), json!(state.interval_seconds));
+                snapshot.insert("current_delay".to_owned(), json!(state.current_delay));
+                snapshot.insert("times".to_owned(), json!(state.times));
+                snapshot.insert("until".to_owned(), json!(state.until));
+                snapshot.insert("max_ticks".to_owned(), json!(state.max_ticks));
+                snapshot.insert("ticks_fired".to_owned(), json!(state.ticks_fired));
+                snapshot.insert("created_at".to_owned(), json!(state.created_at));
+                snapshot.insert("last_fired_at".to_owned(), json!(state.last_fired_at));
+                snapshot.insert("next_due_at".to_owned(), json!(state.next_due_at));
+                snapshot.insert(
+                    "awaiting_response".to_owned(),
+                    json!(state.awaiting_response),
+                );
+                snapshot.insert("deferred_by_goal".to_owned(), json!(deferred));
+                if let Some(reason) = state
+                    .paused_reason
+                    .as_deref()
+                    .filter(|reason| !reason.is_empty())
+                {
+                    snapshot.insert("paused_reason".to_owned(), json!(reason));
+                }
+                if let Some(reason) = state
+                    .last_stop_reason
+                    .as_deref()
+                    .filter(|reason| !reason.is_empty())
+                {
+                    snapshot.insert("last_stop_reason".to_owned(), json!(reason));
+                }
+                Value::Object(snapshot)
+            });
+        let heartbeat_value = heartbeat_state
+            .filter(|state| state.status != "cleared")
+            .map(|state| {
+                json!({
+                    "prompt": state.prompt,
+                    "status": state.status,
+                    "interval_seconds": state.interval_seconds,
+                    "created_at": state.created_at,
+                    "last_fired_at": state.last_fired_at,
+                    "fire_count": state.fire_count,
+                })
+            });
+        let mut candidates: Vec<f64> = vec![0.0];
+        if let Some(value) = state {
+            if let Some(created) = value.get("created_at").and_then(Value::as_f64) {
+                candidates.push(created);
+            }
+            if let Some(last_turn) = value.get("last_turn_at").and_then(Value::as_f64) {
+                candidates.push(last_turn);
+            }
+        }
+        if let Some(loops) = loop_state {
+            candidates.push(loops.created_at.max(loops.last_fired_at));
+        }
+        if let Some(heartbeat) = heartbeat_state {
+            candidates.push(heartbeat.created_at.max(heartbeat.last_fired_at));
+        }
+        let updated_at = candidates.into_iter().fold(0.0_f64, f64::max);
+        let revision = if goal.is_none() && loop_value.is_none() && heartbeat_value.is_none() {
             String::new()
         } else {
-            let visible = json!({"goal": goal, "loop": null, "heartbeat": null});
+            let visible = json!({"goal": goal, "loop": loop_value, "heartbeat": heartbeat_value});
             let mut hasher = sha2::Sha256::new();
             hasher.update(visible.to_string().as_bytes());
             hasher
@@ -2925,8 +3164,8 @@ impl RpcServer {
         };
         json!({
             "goal": goal,
-            "loop": null,
-            "heartbeat": null,
+            "loop": loop_value,
+            "heartbeat": heartbeat_value,
             "revision": revision,
             "updated_at": updated_at,
         })
@@ -3601,7 +3840,7 @@ impl RpcServer {
                     if text.is_empty() {
                         return Err(RpcError::new(EMPTY_COMMAND, "goal text is empty"));
                     }
-                    return self.set_goal_state(&key, text).await;
+                    return self.set_goal_state(&key, text, false).await;
                 }
                 if other == "draft" {
                     let text = trimmed
@@ -3614,34 +3853,24 @@ impl RpcServer {
                             "Usage: /goal draft <objective in plain language>",
                         ));
                     }
-                    return self.set_goal_state(&key, text).await;
+                    return self.set_goal_state(&key, text, true).await;
                 }
                 let text = trimmed;
                 if text.is_empty() {
                     return Err(RpcError::new(EMPTY_COMMAND, "goal text is empty"));
                 }
-                self.set_goal_state(&key, text).await
+                self.set_goal_state(&key, text, false).await
             }
         }
     }
 
-    async fn set_goal_state(&self, session_key: &str, text: &str) -> Result<Value, RpcError> {
-        let root = self.inner.profile_root.clone();
-        let max_turns = tokio::task::spawn_blocking(move || {
-            hermes_config::profile_config::read_config(&root)
-                .ok()
-                .and_then(|raw| hermes_config::document::merged_config(&raw).ok())
-                .and_then(|config| {
-                    hermes_config::document::get_path(&config, "goals.max_turns")
-                        .ok()
-                        .flatten()
-                        .and_then(Value::as_i64)
-                })
-                .filter(|turns| *turns > 0)
-                .unwrap_or(20)
-        })
-        .await
-        .unwrap_or(20);
+    async fn set_goal_state(
+        &self,
+        session_key: &str,
+        text: &str,
+        drafting: bool,
+    ) -> Result<Value, RpcError> {
+        let max_turns = self.goals_max_turns();
         let previous = self
             .load_goal_state(session_key)
             .await
@@ -3652,7 +3881,26 @@ impl RpcServer {
                 )
             })
             .and_then(|state| state.get("goal").and_then(Value::as_str).map(str::to_owned));
-        let (headline, contract) = hermes_runtime::goal::parse_contract(text);
+        let (headline, contract) = if drafting {
+            let client = AuxiliaryTaskClient::new(
+                self.inner.profile_root.clone(),
+                Some(session_key.to_owned()),
+                "goal_judge",
+            );
+            let contract = match client
+                .complete(
+                    Some(hermes_runtime::goal::DRAFT_CONTRACT_SYSTEM_PROMPT),
+                    &hermes_runtime::goal::draft_contract_prompt(text),
+                )
+                .await
+            {
+                Ok(raw) => hermes_runtime::goal::parse_drafted_contract(&raw).unwrap_or_default(),
+                Err(_) => hermes_runtime::goal::GoalContract::default(),
+            };
+            (text.to_owned(), contract)
+        } else {
+            hermes_runtime::goal::parse_contract(text)
+        };
         let goal_text = if headline.trim().is_empty() {
             text.to_owned()
         } else {
@@ -3679,21 +3927,42 @@ impl RpcServer {
             ));
         }
         if !contract.is_empty() {
-            output.push_str("\nCompletion contract:");
+            let label = if drafting {
+                "Drafted completion contract:"
+            } else {
+                "Completion contract:"
+            };
+            output.push_str(&format!("\n{label}"));
             for line in contract.render_block().lines() {
                 output.push_str(&format!("\n  {line}"));
             }
         }
-        output.push_str(
-            "\n(goal judge/automatic continuation is not available on this backend yet; use /goal status, /goal pause, or /goal clear)",
-        );
+        if drafting {
+            if contract.is_empty() {
+                output.push_str(
+                    "\nCouldn't draft a contract (aux model unavailable) — running as a free-form goal. The per-turn judge still applies.",
+                );
+            } else {
+                output.push_str(
+                    "\nTighten any field by re-setting the goal with inline lines (e.g. verify: <command>), then /goal resume. Use /goal show to review.",
+                );
+            }
+        } else {
+            let against = if contract.is_empty() {
+                ""
+            } else {
+                " against the contract above"
+            };
+            output.push_str(&format!(
+                "\nAfter each turn, a judge model checks if the goal is done{against}. Hermes keeps working until it is, you pause/clear it, or the budget is exhausted. Use /goal status, /goal show, /goal pause, /goal resume, /goal clear."
+            ));
+        }
         Ok(json!({"type": "exec", "output": output}))
     }
 
     async fn session_control_read(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
         let session = self.resolve_live(params)?;
-        let state = self.load_goal_state(&session.id).await;
-        let control = Self::goal_control_snapshot(state.as_ref());
+        let control = self.control_snapshot_for(&session.id).await;
         Ok(json!({"control": control}))
     }
 
@@ -3981,12 +4250,29 @@ impl RpcServer {
                     format!("✓ Cleared {count} subgoals.")
                 };
             }
-            "loop.pause" | "loop.resume" | "loop.stop" | "heartbeat.pause" | "heartbeat.resume"
-            | "heartbeat.clear" => {
-                return Err(RpcError::new(
-                    4004,
-                    format!("session.control action is not available on this backend: {action}"),
-                ));
+            "loop.pause" | "loop.resume" | "loop.stop" => {
+                let verb = match action.as_str() {
+                    "loop.pause" => "pause",
+                    "loop.resume" => "resume",
+                    _ => "stop",
+                };
+                let mut manager = self.loop_manager_for(&key);
+                let mut heartbeat = self.heartbeat_manager_for(&key);
+                output =
+                    dispatch_loop_command(&mut manager, verb, None, Some(&mut heartbeat)).output;
+            }
+            "heartbeat.pause" | "heartbeat.resume" | "heartbeat.clear" => {
+                let word = match action.as_str() {
+                    "heartbeat.pause" => "pause",
+                    "heartbeat.resume" => "resume",
+                    _ => "stop",
+                };
+                let mut manager = self.heartbeat_manager_for(&key);
+                output = if manager.has_heartbeat() {
+                    heartbeat_control_output(&mut manager, word)
+                } else {
+                    "No active loop.".to_owned()
+                };
             }
             other => {
                 return Err(RpcError::new(
@@ -3995,8 +4281,7 @@ impl RpcServer {
                 ));
             }
         }
-        let state = self.load_goal_state(&key).await;
-        let control = Self::goal_control_snapshot(state.as_ref());
+        let control = self.control_snapshot_for(&key).await;
         self.emit(&session.id, "session.control.update", Some(control.clone()));
         Ok(json!({
             "control": control,
@@ -5580,15 +5865,279 @@ impl RpcServer {
     ) {
         let mut next = Some((request, cancel));
         while let Some((request, cancel)) = next.take() {
-            self.clone()
+            let end = self
+                .clone()
                 .run_one_streaming_turn(Arc::clone(&session), request, cancel)
                 .await;
             if self.live_session(&session.id).is_none() {
                 break;
             }
-            next = self
-                .next_queued_turn(&session)
-                .or_else(|| self.next_notification_turn(&session));
+            let mut goal_continuation = None;
+            match &end {
+                TurnEnd::Completed(response) => {
+                    goal_continuation = self.post_turn_automation(&session.id, response).await;
+                }
+                TurnEnd::Cancelled => {
+                    self.pause_automation_on_interrupt(&session.id).await;
+                }
+                TurnEnd::Failed => {}
+            }
+            // A real user message already queued preempts judging follow-ups.
+            if let Some(queued) = self.next_queued_turn(&session) {
+                next = Some(queued);
+                continue;
+            }
+            if let Some(prompt) = goal_continuation {
+                if let Some(turn) = self.claim_automation_turn(&session, prompt) {
+                    next = Some(turn);
+                    continue;
+                }
+                break;
+            }
+            if let Some(notice) = self.next_notification_turn(&session) {
+                next = Some(notice);
+                continue;
+            }
+            if let Some(idle) = self.next_idle_turn(&session).await {
+                next = Some(idle);
+                continue;
+            }
+            break;
+        }
+    }
+
+    /// Post-turn goal judge/gates and `/loop` tick completion for an RPC turn.
+    async fn post_turn_automation(&self, session_id: &str, response: &str) -> Option<String> {
+        let judge = AuxiliaryTaskClient::new(
+            self.inner.profile_root.clone(),
+            Some(session_id.to_owned()),
+            "goal_judge",
+        );
+        let active_delegations = self
+            .subagent_registry()
+            .map(|registry| registry.active_count_for(session_id))
+            .unwrap_or(0);
+        let mut continuation = None;
+        let mut goal = self.goal_manager_for(session_id);
+        if goal.is_active() && !response.trim().is_empty() {
+            let decision = goal
+                .evaluate_after_turn_async(
+                    &judge,
+                    &SystemGateRunner,
+                    response,
+                    &[],
+                    active_delegations,
+                )
+                .await;
+            if !decision.message.is_empty() {
+                self.emit(
+                    session_id,
+                    "status.update",
+                    Some(json!({"kind": "goal", "text": decision.message})),
+                );
+            }
+            if decision.should_continue {
+                continuation = decision.continuation_prompt;
+            }
+        }
+        let mut loops = self.loop_manager_for(session_id);
+        if loops.state().is_some_and(|state| state.awaiting_response) {
+            let decision = loops.complete_tick_async(response, &judge).await;
+            if !decision.message.is_empty() {
+                self.emit(
+                    session_id,
+                    "status.update",
+                    Some(json!({"kind": "loop", "text": decision.message})),
+                );
+            }
+        }
+        self.publish_control_update(session_id).await;
+        continuation
+    }
+
+    async fn pause_automation_on_interrupt(&self, session_id: &str) {
+        let mut goal = self.goal_manager_for(session_id);
+        if goal.is_active() {
+            goal.pause("user-interrupted (Ctrl+C)");
+            self.emit(
+                session_id,
+                "status.update",
+                Some(json!({
+                    "kind": "goal",
+                    "text": "⏸ Goal paused — turn was interrupted. Use /goal resume to continue, or /goal clear to stop.",
+                })),
+            );
+        }
+        let mut loops = self.loop_manager_for(session_id);
+        if loops.state().is_some_and(|state| state.awaiting_response) {
+            loops.pause("user-interrupted (Ctrl+C)");
+            self.emit(
+                session_id,
+                "status.update",
+                Some(json!({
+                    "kind": "loop",
+                    "text": "⏸ Loop paused — wakeup turn was interrupted. Use /loop resume to continue, or /loop stop to end it.",
+                })),
+            );
+        }
+        self.publish_control_update(session_id).await;
+    }
+
+    /// Claim the session for a synthetic automation/continuation turn.
+    fn claim_automation_turn(
+        &self,
+        session: &Arc<LiveSession>,
+        text: String,
+    ) -> Option<(TurnRunRequest, CancellationToken)> {
+        let session_id = session.id.parse::<SessionId>().ok()?;
+        let mut state = lock(&session.state);
+        if state.running || state.cancel.is_some() {
+            return None;
+        }
+        let cancel = CancellationToken::new();
+        let steer = SteerQueue::default();
+        state.running = true;
+        state.turn_started_at = Some(now_secs());
+        state.last_active = now_secs();
+        state.cancel = Some(cancel.clone());
+        state.steer = Some(steer.clone());
+        let prompts = self.prompt_client_for(&session.id, None);
+        Some((
+            TurnRunRequest {
+                session_id,
+                cwd: state.cwd.clone(),
+                source: state.source.clone(),
+                title: state.title.clone(),
+                text,
+                model: state.model.clone(),
+                provider: state.provider.clone(),
+                reasoning_effort: (!state.reasoning_effort.is_empty())
+                    .then_some(state.reasoning_effort.clone()),
+                steer,
+                prompts,
+            },
+            cancel,
+        ))
+    }
+
+    /// Poll idle wakeups (parked goal barrier, due `/loop`, due heartbeat) for one idle session.
+    async fn next_idle_turn(
+        &self,
+        session: &Arc<LiveSession>,
+    ) -> Option<(TurnRunRequest, CancellationToken)> {
+        for _ in 0..4 {
+            let busy = {
+                let state = lock(&session.state);
+                state.running || state.cancel.is_some()
+            };
+            if busy {
+                return None;
+            }
+            let wake = poll_idle(
+                &session.id,
+                self.state_store(),
+                Arc::new(SystemClock),
+                Arc::new(hermes_runtime::goal::SystemProbes),
+                self.loops_config(),
+            )?;
+            match wake.kind {
+                IdleWakeKind::GoalBarrierLifted => {
+                    self.emit(
+                        &session.id,
+                        "status.update",
+                        Some(json!({"kind": "goal", "text": "▶ Goal barrier lifted — resuming."})),
+                    );
+                    return self.claim_automation_turn(session, wake.prompt);
+                }
+                IdleWakeKind::Loop => {
+                    let count = wake.count.unwrap_or(0);
+                    self.emit(
+                        &session.id,
+                        "status.update",
+                        Some(json!({"kind": "loop", "text": format!("↻ /loop wakeup #{count} firing…")})),
+                    );
+                    if wake.prompt.trim_start().starts_with('/') {
+                        let body = wake.prompt.trim().trim_start_matches('/');
+                        let mut parts = body.splitn(2, char::is_whitespace);
+                        let name = parts.next().unwrap_or("").to_ascii_lowercase();
+                        let arg = parts.next().unwrap_or("").trim().to_owned();
+                        let mut params = Map::new();
+                        params.insert("session_id".to_owned(), json!(session.id));
+                        if let Ok(result) = self
+                            .run_slash_command(&name, &arg, &params, None, false)
+                            .await
+                            && let Some(output) = result
+                                .get("output")
+                                .and_then(Value::as_str)
+                                .filter(|output| !output.trim().is_empty())
+                        {
+                            self.emit(
+                                &session.id,
+                                "status.update",
+                                Some(json!({"kind": "loop", "text": output})),
+                            );
+                        }
+                        let mut manager = self.loop_manager_for(&session.id);
+                        if manager.state().is_some_and(|state| state.awaiting_response) {
+                            let decision = manager.complete_tick("", &UnavailableGoalJudge);
+                            if !decision.message.is_empty() {
+                                self.emit(
+                                    &session.id,
+                                    "status.update",
+                                    Some(json!({"kind": "loop", "text": decision.message})),
+                                );
+                            }
+                        }
+                        self.publish_control_update(&session.id).await;
+                        continue;
+                    }
+                    if let Some(turn) = self.claim_automation_turn(session, wake.prompt) {
+                        return Some(turn);
+                    }
+                    let mut manager = self.loop_manager_for(&session.id);
+                    manager.abandon_tick();
+                    return None;
+                }
+                IdleWakeKind::Heartbeat => {
+                    let count = wake.count.unwrap_or(0);
+                    self.emit(
+                        &session.id,
+                        "status.update",
+                        Some(json!({"kind": "heartbeat", "text": format!("♥ heartbeat #{count} firing…")})),
+                    );
+                    if let Some(turn) = self.claim_automation_turn(session, wake.prompt) {
+                        return Some(turn);
+                    }
+                    let mut manager = self.heartbeat_manager_for(&session.id);
+                    manager.abandon_fire();
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
+    /// Background idle poll for live RPC sessions (loop ticks, heartbeats, lifted goal barriers).
+    async fn poll_idle_sessions(self) {
+        let sessions: Vec<Arc<LiveSession>> = {
+            let guard = lock(&self.inner.sessions);
+            guard.values().cloned().collect()
+        };
+        for session in sessions {
+            let busy = {
+                let state = lock(&session.state);
+                state.running || state.cancel.is_some()
+            };
+            if busy {
+                continue;
+            }
+            if let Some((request, cancel)) = self.next_idle_turn(&session).await {
+                let server = self.clone();
+                let session = Arc::clone(&session);
+                tokio::spawn(async move {
+                    server.run_streaming_turn(session, request, cancel).await;
+                });
+            }
         }
     }
 
@@ -5638,7 +6187,7 @@ impl RpcServer {
         session: Arc<LiveSession>,
         request: TurnRunRequest,
         cancel: CancellationToken,
-    ) {
+    ) -> TurnEnd {
         let sid = session.id.clone();
         let prompt_text = request.text.clone();
         let runner = Arc::clone(&self.inner.runner);
@@ -5731,7 +6280,7 @@ impl RpcServer {
                     }
                 }
                 let mut payload = json!({
-                    "text": response,
+                    "text": response.clone(),
                     "usage": usage_json(&model_label, usage, usage_calls.max(1)),
                     "status": "complete",
                 });
@@ -5739,6 +6288,7 @@ impl RpcServer {
                     payload["response_previewed"] = json!(true);
                 }
                 self.emit(&sid, "message.complete", Some(payload));
+                TurnEnd::Completed(response)
             }
             Err(failure) => {
                 let TurnFailure {
@@ -5777,6 +6327,11 @@ impl RpcServer {
                     payload["recoverable"] = json!(true);
                 }
                 self.emit(&sid, "message.complete", Some(payload));
+                if cancelled {
+                    TurnEnd::Cancelled
+                } else {
+                    TurnEnd::Failed
+                }
             }
         }
     }
@@ -6222,6 +6777,7 @@ fn toolset_label(name: &str) -> &'static str {
         "code_execution" => "Python code execution with tool RPC",
         "memory" => "Persistent memory",
         "web" => "Web search and extraction",
+        "search" => "Web search only (no content extraction/scraping)",
         "vision" => "Image analysis and vision",
         "video" => "Video analysis",
         "image_gen" => "Image generation",

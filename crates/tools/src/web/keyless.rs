@@ -23,7 +23,12 @@ const ALL_PAID_MSG: &str = "All keyless web providers are pinned to paid tiers."
 pub(super) const KEYLESS_RING: [&str; 4] = ["exa", "parallel", "firecrawl", "keenable"];
 
 static SESSION_ID: LazyLock<String> = LazyLock::new(|| uuid::Uuid::new_v4().simple().to_string());
-static RING_CURSOR: AtomicUsize = AtomicUsize::new(0);
+static RING_CURSOR: LazyLock<AtomicUsize> = LazyLock::new(|| {
+    // Upstream seeds its round-robin cursor from the random session id so the fleet spreads
+    // across free vendors; the cursor advances once per unpinned keyless request.
+    let seed = u64::from_str_radix(&SESSION_ID[..SESSION_ID.len().min(16)], 16).unwrap_or(0);
+    AtomicUsize::new((seed as usize) % KEYLESS_RING.len())
+});
 
 #[cfg(test)]
 pub(super) fn reset_cursor(cursor: usize) {
@@ -714,6 +719,7 @@ pub(super) async fn search_with_failover(
 
 fn document(url: String, title: String, content: String) -> Entry {
     Entry {
+        source_url: Some(url.clone()),
         url,
         title,
         content: content.clone(),
@@ -871,13 +877,16 @@ async fn parallel_extract(settings: &Settings, urls: &[String]) -> Vec<Entry> {
         let reason = error.get("error_type").and_then(Value::as_str);
         if let Some(origin) = status.and_then(origin_http_error) {
             let mut entry = Entry::failure(&url, origin);
+            entry.source_url = Some(url.clone());
             entry.content = body.unwrap_or_default().to_owned();
             results.push(entry);
         } else {
-            results.push(Entry::failure(
+            let mut entry = Entry::failure(
                 &url,
                 body.or(reason).unwrap_or("extraction failed").to_owned(),
-            ));
+            );
+            entry.source_url = Some(url.clone());
+            results.push(entry);
         }
     }
     let seen: std::collections::HashSet<String> =
@@ -944,8 +953,19 @@ async fn firecrawl_extract(settings: &Settings, urls: &[String]) -> Vec<Entry> {
                 let status_code = metadata
                     .and_then(|meta| meta.get("statusCode").or_else(|| meta.get("status_code")))
                     .and_then(Value::as_i64);
+                let reason = metadata
+                    .and_then(|meta| meta.get("error"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty());
                 let mut entry = document(final_url, title, content);
-                entry.error = status_code.and_then(origin_http_error);
+                entry.source_url = Some(url.clone());
+                entry.error = status_code.and_then(|code| {
+                    (code >= 400).then(|| match reason {
+                        Some(reason) => format!("HTTP {code} from origin: {reason}"),
+                        None => format!("HTTP {code} from origin"),
+                    })
+                });
                 entries.push(entry);
             }
             Err(error) => entries.push(failed(&error)),
@@ -959,7 +979,13 @@ fn keenable_origin_error(status: u16, body: &str) -> Option<String> {
     let message = data.get("message").and_then(Value::as_str)?.trim();
     let lower = message.to_lowercase();
     if lower.starts_with("the target server") || lower.starts_with("the page does not exist") {
-        origin_http_error(i64::from(status))
+        origin_http_error(i64::from(status)).map(|base| {
+            if message.is_empty() {
+                base
+            } else {
+                format!("{base}: {message}")
+            }
+        })
     } else {
         None
     }
@@ -995,11 +1021,13 @@ async fn keenable_extract(settings: &Settings, urls: &[String]) -> Vec<Entry> {
                             .and_then(Value::as_str)
                             .filter(|text| !text.is_empty())
                     };
-                    entries.push(document(
+                    let mut entry = document(
                         pick("url").unwrap_or(url).to_owned(),
                         pick("title").unwrap_or_default().to_owned(),
                         pick("content").unwrap_or_default().to_owned(),
-                    ));
+                    );
+                    entry.source_url = Some(url.clone());
+                    entries.push(entry);
                 }
                 Err(error) => entries.push(failed(&error.to_string())),
             },
@@ -1117,4 +1145,65 @@ pub(super) async fn rescue_search_response(
     limit: usize,
 ) -> Value {
     rescue_search(settings, provider_name, original_error, query, limit).await
+}
+
+fn policy_blocked(entry: &Entry) -> bool {
+    entry.blocked.is_some()
+        || entry
+            .error
+            .as_deref()
+            .is_some_and(|error| error.to_lowercase().contains("blocked by website policy"))
+}
+
+/// Upstream `_rescue_extract`: re-fetch only genuine failures, preserving website-policy
+/// refusals verbatim; a batch whose provider broke URL/result order parity is rescued wholesale.
+/// If the rescue fails everywhere the original errors stand.
+pub(super) async fn rescue_extract_entries(
+    settings: &Settings,
+    provider_name: &str,
+    urls: &[String],
+    results: Vec<Entry>,
+) -> Vec<Entry> {
+    let parity = results.len() == urls.len();
+    let rescue_idx: Vec<usize> = if parity {
+        results
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| (!policy_blocked(entry)).then_some(index))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if parity && rescue_idx.is_empty() {
+        return results;
+    }
+    let rescue_urls: Vec<String> = if parity {
+        rescue_idx
+            .iter()
+            .map(|index| urls[*index].clone())
+            .collect()
+    } else {
+        urls.to_vec()
+    };
+    if rescue_urls.is_empty() {
+        return results;
+    }
+    let rescued = extract_with_failover(settings, provider_name, &rescue_urls).await;
+    if rescued.is_empty() || rescued.iter().all(|entry| entry.error.is_some()) {
+        return results;
+    }
+    if parity && rescued.len() == rescue_idx.len() {
+        let mut replacements: Vec<Option<Entry>> = rescued.into_iter().map(Some).collect();
+        let mut output = Vec::with_capacity(results.len());
+        for (index, entry) in results.into_iter().enumerate() {
+            if let Some(position) = rescue_idx.iter().position(|candidate| *candidate == index) {
+                output.push(replacements[position].take().unwrap_or(entry));
+            } else {
+                output.push(entry);
+            }
+        }
+        output
+    } else {
+        rescued
+    }
 }
