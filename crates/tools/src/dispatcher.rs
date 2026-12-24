@@ -19,6 +19,7 @@ use crate::arg_validation::{check_tool_args, flag_unknown_args, parameters_from_
 use crate::browser::{self, Browser};
 use crate::catalog::CatalogTool;
 use crate::clarify::{Clarify, ClarifyPrompt};
+use crate::command_runner::{CommandRunner, ProcessCommandRunner};
 use crate::computer_use::{self, ComputerUse};
 use crate::connections::{ConnectionsTool, HostedConnectors, NoHostedConnectors};
 use crate::cronjob_manage::CronjobManage;
@@ -34,6 +35,7 @@ use crate::image_generate::ImageGenerate;
 use crate::kanban::{KanbanContext, KanbanKind, KanbanTool};
 use crate::kanban_goal::GoalJudge;
 use crate::lsp::LspService;
+use crate::media_providers::{EnvManagedGateway, ManagedGateway, MediaProviderRegistry};
 use crate::memory_provider::{
     MemoryManager, ProviderToolContext, memory_provider_tools_enabled, normalize_tool_schema,
     with_manager,
@@ -131,14 +133,72 @@ pub fn platform_default_toolsets(source: &str, platform: &str) -> io::Result<Vec
     if explicitly("messaging") && !toolsets.contains(&Toolset::MESSAGING) {
         toolsets.push(Toolset::MESSAGING);
     }
+    let disabled = crate::toolset_scope::DisabledToolsets::load(source);
+    if platform == "cli" {
+        for (name, toolset) in configured_media_defaults(source) {
+            if enabled(name) && !toolsets.contains(&toolset) {
+                toolsets.push(toolset);
+            }
+        }
+    }
     toolsets.extend(
         OPT_IN_TOOLSETS
             .iter()
             .filter(|toolset| explicitly(toolset.name())),
     );
-    let disabled = crate::toolset_scope::DisabledToolsets::load(source);
     toolsets.retain(|toolset| !disabled.is_disabled(toolset.name()));
     Ok(toolsets)
+}
+
+/// Media toolsets upstream's `hermes-cli` core includes by default once configured
+/// (`vision_analyze`, `image_generate`, `text_to_speech`). The port keeps them out of the
+/// built-in default list for an unconfigured profile so existing unconfigured tool snapshots
+/// stay identical.
+fn configured_media_defaults(source: &str) -> Vec<(&'static str, Toolset)> {
+    let Ok(config) = hermes_config::media::MediaConfig::parse(source) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let vision = &config.vision;
+    let vision_configured = vision.provider != "auto"
+        || !vision.model.is_empty()
+        || !vision.base_url.is_empty()
+        || !vision.api_key.is_empty()
+        || !vision.key_env.is_empty();
+    if vision_configured {
+        out.push(("vision", Toolset::VISION));
+    }
+    let image = &config.image_gen;
+    let image_configured = image.use_gateway
+        || !image.provider.is_empty()
+        || !image.model.is_empty()
+        || !image.openai.base_url.is_empty()
+        || !image.openai.api_key.is_empty()
+        || !image.openai.key_env.is_empty()
+        || !image.openai.model.is_empty()
+        || !image.fal.base_url.is_empty()
+        || !image.fal.model.is_empty();
+    if image_configured {
+        out.push(("image_gen", Toolset::IMAGE_GEN));
+    }
+    let tts = &config.tts;
+    let tts_configured = tts.use_gateway
+        || tts.provider != "edge"
+        || !tts.openai.base_url.is_empty()
+        || !tts.openai.api_key.is_empty()
+        || !tts.openai.key_env.is_empty()
+        || !tts.edge.command.is_empty()
+        || !tts.elevenlabs.base_url.is_empty()
+        || !tts.xai.base_url.is_empty()
+        || !tts.gemini.base_url.is_empty()
+        || !tts.minimax.base_url.is_empty()
+        || !tts.mistral.base_url.is_empty()
+        || !tts.deepinfra.base_url.is_empty()
+        || !tts.providers.is_empty();
+    if tts_configured {
+        out.push(("tts", Toolset::TTS));
+    }
+    out
 }
 
 pub enum Tool {
@@ -452,6 +512,9 @@ pub struct Tools {
     platform_messenger: Option<Arc<dyn PlatformMessenger>>,
     desktop_backend: Arc<dyn DesktopBackend>,
     hosted_connectors: Arc<dyn HostedConnectors>,
+    media_providers: Arc<MediaProviderRegistry>,
+    managed_gateway: Arc<dyn ManagedGateway>,
+    media_command_runner: Arc<dyn CommandRunner>,
     session_id: Option<String>,
     /// Opt-in tool-search deferral config. `None` keeps the eager tool list (existing behavior).
     tool_search: Option<ToolSearchConfig>,
@@ -500,7 +563,7 @@ impl Tools {
         let messaging_context = env.messaging.clone();
         let tools = registry::resolve(fixture_echo, &selected_toolsets, &mut env);
         let process_registry_root = env.process_registry.take();
-        Self {
+        let mut tools = Self {
             tools,
             process_registry_root,
             memory,
@@ -521,10 +584,15 @@ impl Tools {
             platform_messenger: None,
             desktop_backend: Arc::new(NoDesktop),
             hosted_connectors: Arc::new(NoHostedConnectors),
+            media_providers: Arc::new(MediaProviderRegistry::new()),
+            managed_gateway: Arc::new(EnvManagedGateway),
+            media_command_runner: Arc::new(ProcessCommandRunner),
             session_id: None,
             tool_search: None,
             turn_hooks: None,
-        }
+        };
+        tools.refresh_media_seams();
+        tools
     }
 
     /// Enable Tool Search deferral (load schemas on demand through the three bridge tools).
@@ -884,6 +952,71 @@ impl Tools {
     /// The workspace root the file/terminal tools are scoped to, when built with one.
     pub fn workspace_root(&self) -> Option<&Path> {
         self.workspace_root.as_deref()
+    }
+
+    /// Inject the media provider registry (plugin/fake image, video, TTS and STT providers)
+    /// into the media tools.
+    pub fn with_media_providers(mut self, providers: Arc<MediaProviderRegistry>) -> Self {
+        self.media_providers = providers;
+        self.refresh_media_seams();
+        self
+    }
+
+    /// Mutating form of [`Self::with_media_providers`].
+    pub fn set_media_providers(&mut self, providers: Arc<MediaProviderRegistry>) {
+        self.media_providers = providers;
+        self.refresh_media_seams();
+    }
+
+    /// Inject the managed Nous Tool Gateway resolver/error translator into the media tools.
+    pub fn with_managed_gateway(mut self, gateway: Arc<dyn ManagedGateway>) -> Self {
+        self.managed_gateway = gateway;
+        self.refresh_media_seams();
+        self
+    }
+
+    /// Inject the command runner used by command TTS/STT providers, Edge command TTS and
+    /// video frame extraction.
+    pub fn with_media_command_runner(mut self, runner: Arc<dyn CommandRunner>) -> Self {
+        self.media_command_runner = runner;
+        self.refresh_media_seams();
+        self
+    }
+
+    fn refresh_media_seams(&mut self) {
+        let providers = Arc::clone(&self.media_providers);
+        let gateway = Arc::clone(&self.managed_gateway);
+        let runner = Arc::clone(&self.media_command_runner);
+        for tool in &mut self.tools {
+            match tool {
+                Tool::ImageGenerate(image) => {
+                    *image =
+                        Arc::new(image.with_seams(Arc::clone(&providers), Arc::clone(&gateway)));
+                }
+                Tool::VideoGenerate(video) => {
+                    *video =
+                        Arc::new(video.with_seams(Arc::clone(&providers), Arc::clone(&gateway)));
+                }
+                Tool::TextToSpeech(tts) => {
+                    *tts = Arc::new(tts.with_seams(
+                        Arc::clone(&providers),
+                        Arc::clone(&gateway),
+                        Arc::clone(&runner),
+                    ));
+                }
+                Tool::TranscribeAudio(stt) => {
+                    *stt = Arc::new(stt.with_seams(
+                        Arc::clone(&providers),
+                        Arc::clone(&gateway),
+                        Arc::clone(&runner),
+                    ));
+                }
+                Tool::VisionAnalyze(vision) | Tool::VideoAnalyze(vision) => {
+                    *vision = Arc::new(vision.with_command_runner(Arc::clone(&runner)));
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Install the shared delegation host into the `delegate_task` tool (and remember it

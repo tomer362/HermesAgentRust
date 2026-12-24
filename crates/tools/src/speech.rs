@@ -9,16 +9,22 @@
 //! traversal and `MEDIA:` directive policy; audio files are written atomically.
 
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use hermes_config::media::{SttConfig, TtsConfig};
+use hermes_config::media::{CommandProviderConfig, SttConfig, TtsConfig};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
+use crate::command_runner::{CommandRunner, ProcessCommandRunner};
 use crate::media::{self, pretty, tool_error};
+use crate::media_providers::{
+    self, EnvManagedGateway, ManagedGateway, MediaProviderRegistry, SttRequest, TtsProvider,
+    TtsRequest,
+};
+use crate::speech_command;
 
 pub const TTS_TOOL: &str = "text_to_speech";
 pub const TRANSCRIBE_TOOL: &str = "transcribe_audio";
@@ -148,19 +154,76 @@ pub fn split_text_for_tts(text: &str, max_chars: usize) -> Vec<String> {
 
 pub struct TextToSpeech {
     profile: PathBuf,
+    providers: Arc<MediaProviderRegistry>,
+    managed_gateway: Arc<dyn ManagedGateway>,
+    command_runner: Arc<dyn CommandRunner>,
 }
 
 impl TextToSpeech {
     pub fn new(profile: &Path) -> Self {
         Self {
             profile: profile.to_owned(),
+            providers: Arc::new(MediaProviderRegistry::new()),
+            managed_gateway: Arc::new(EnvManagedGateway),
+            command_runner: Arc::new(ProcessCommandRunner),
+        }
+    }
+
+    pub fn with_providers(&self, providers: Arc<MediaProviderRegistry>) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            providers,
+            managed_gateway: Arc::clone(&self.managed_gateway),
+            command_runner: Arc::clone(&self.command_runner),
+        }
+    }
+
+    pub fn with_managed_gateway(&self, gateway: Arc<dyn ManagedGateway>) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            providers: Arc::clone(&self.providers),
+            managed_gateway: gateway,
+            command_runner: Arc::clone(&self.command_runner),
+        }
+    }
+
+    pub fn with_command_runner(&self, runner: Arc<dyn CommandRunner>) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            providers: Arc::clone(&self.providers),
+            managed_gateway: Arc::clone(&self.managed_gateway),
+            command_runner: runner,
+        }
+    }
+
+    pub fn with_seams(
+        &self,
+        providers: Arc<MediaProviderRegistry>,
+        gateway: Arc<dyn ManagedGateway>,
+        command_runner: Arc<dyn CommandRunner>,
+    ) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            providers,
+            managed_gateway: gateway,
+            command_runner,
         }
     }
 
     pub fn available(profile: &Path) -> bool {
         let config = media::media_config(profile).tts;
         let provider = tts_provider(&config).to_ascii_lowercase();
+        if !config.edge.command.trim().is_empty() {
+            return true;
+        }
         if provider != "edge" && !provider.is_empty() {
+            return true;
+        }
+        if media_providers::enabled_media_plugin(
+            profile,
+            media_providers::MediaPluginKind::Tts,
+            &provider,
+        ) {
             return true;
         }
         media::profile_env(profile, "OPENAI_API_KEY").is_some()
@@ -168,6 +231,8 @@ impl TextToSpeech {
             || media::profile_env(profile, "XAI_API_KEY").is_some()
             || media::profile_env(profile, "GEMINI_API_KEY").is_some()
             || media::profile_env(profile, "GOOGLE_API_KEY").is_some()
+            || media::profile_env(profile, "MISTRAL_API_KEY").is_some()
+            || media::profile_env(profile, "DEEPINFRA_API_KEY").is_some()
     }
 
     pub fn definition(&self) -> Value {
@@ -304,20 +369,57 @@ impl TextToSpeech {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
-        if provider == "nous" {
+        let selection = media_providers::selection_name(&config.provider, config.use_gateway);
+        let managed_tts = selection.as_deref() == Some(media_providers::NOUS_MANAGED_PROVIDER);
+        if provider == "nous" || managed_tts {
             provider = "openai".to_owned();
         }
-        if provider == "edge" || provider.is_empty() {
-            return error_json(
-                "No TTS provider available. Enable Edge TTS with: pip install edge-tts or run 'hermes setup tts' and choose a local provider; or configure tts.provider: openai/elevenlabs/xai/gemini/minimax.",
-            );
-        }
-        let base_path = match resolve_output_path(&self.profile, output_path.as_deref(), &provider)
-        {
-            Ok(path) => path,
-            Err(error) => return error_json(&error),
+        let is_builtin = media_providers::BUILTIN_TTS_PROVIDERS.contains(&provider.as_str());
+        let command_config: Option<CommandProviderConfig> = if !is_builtin {
+            config
+                .providers
+                .get(&provider)
+                .filter(|entry| entry.is_command())
+                .cloned()
+        } else {
+            None
         };
-        let max_len = config.max_text_length(&provider);
+        let plugin_provider = if !is_builtin && command_config.is_none() {
+            self.providers.tts(&provider)
+        } else {
+            None
+        };
+        let edge_command = if provider == "edge" || provider.is_empty() {
+            if config.edge.command.trim().is_empty() {
+                return error_json(
+                    "No TTS provider available. Enable Edge TTS with: pip install edge-tts or run 'hermes setup tts' and choose a local provider; or configure tts.provider: openai/elevenlabs/xai/gemini/minimax.",
+                );
+            }
+            Some(config.edge.command.clone())
+        } else {
+            None
+        };
+        let voice_compatible = command_config
+            .as_ref()
+            .is_some_and(|entry| entry.voice_compatible)
+            || plugin_provider
+                .as_ref()
+                .is_some_and(|entry| entry.voice_compatible());
+        let default_extension = command_config
+            .as_ref()
+            .map(|entry| speech_command::command_tts_output_format(entry, None))
+            .unwrap_or_else(|| "mp3".to_owned());
+        let base_path =
+            match resolve_output_path(&self.profile, output_path.as_deref(), &default_extension) {
+                Ok(path) => path,
+                Err(error) => return error_json(&error),
+            };
+        let max_len = match &command_config {
+            Some(entry) => entry
+                .max_text_length
+                .unwrap_or(speech_command::DEFAULT_COMMAND_TTS_MAX_TEXT_LENGTH),
+            None => config.max_text_length(&provider),
+        };
         let chunks = split_text_for_tts(&text, max_len);
         if chunks.is_empty() {
             return error_json("Text is required");
@@ -352,6 +454,10 @@ impl TextToSpeech {
                     speed,
                     instructions.as_deref(),
                     &elevenlabs_voice,
+                    managed_tts,
+                    command_config.as_ref(),
+                    plugin_provider.clone(),
+                    edge_command.as_deref(),
                 )
                 .await;
             match result {
@@ -370,18 +476,21 @@ impl TextToSpeech {
                 }
             }
         }
-        let media_tag = paths
+        let mut media_tag = paths
             .iter()
             .map(|path| format!("MEDIA:{path}"))
             .collect::<Vec<_>>()
             .join("\n");
+        if voice_compatible {
+            media_tag = format!("[[audio_as_voice]]\n{media_tag}");
+        }
         let mut payload = json!({
             "success": true,
             "file_path": paths.first().cloned().unwrap_or_default(),
             "file_paths": paths,
             "media_tag": media_tag,
             "provider": provider,
-            "voice_compatible": false,
+            "voice_compatible": voice_compatible,
             "chunk_count": chunks.len(),
             "delivery_file_count": paths.len(),
             "combined_chunks": false,
@@ -405,15 +514,83 @@ impl TextToSpeech {
         speed: f64,
         instructions: Option<&str>,
         elevenlabs_voice: &str,
+        managed: bool,
+        command_config: Option<&CommandProviderConfig>,
+        plugin_provider: Option<Arc<dyn TtsProvider>>,
+        edge_command: Option<&str>,
     ) -> Result<(), String> {
         let extension = target
             .extension()
             .and_then(|ext| ext.to_str())
             .unwrap_or("mp3")
             .to_ascii_lowercase();
+        if let Some(command) = command_config {
+            return speech_command::synthesize_command_tts(
+                self.command_runner.as_ref(),
+                &self.profile,
+                provider,
+                command,
+                speed,
+                text,
+                target,
+            )
+            .await;
+        }
+        if let Some(plugin) = plugin_provider {
+            let request = TtsRequest {
+                text: text.to_owned(),
+                output_path: target.to_path_buf(),
+                voice: None,
+                model: None,
+                speed: Some(speed),
+                format: extension.clone(),
+                instructions: instructions.map(str::to_owned),
+            };
+            let returned = plugin
+                .synthesize(request)
+                .await
+                .map_err(|error| format!("Provider '{}' error: {error}", plugin.name()))?;
+            let returned_path = PathBuf::from(returned.trim());
+            if !returned.trim().is_empty() && returned_path != target {
+                if returned_path.is_file() {
+                    let bytes = std::fs::read(&returned_path)
+                        .map_err(|error| format!("read plugin TTS output: {error}"))?;
+                    write_atomic(target, &bytes)?;
+                }
+            }
+            let size = std::fs::metadata(target)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0);
+            if size == 0 {
+                return Err(format!(
+                    "TTS plugin '{}' produced no output at {}",
+                    plugin.name(),
+                    target.display()
+                ));
+            }
+            return Ok(());
+        }
+        if let Some(template) = edge_command {
+            let command = CommandProviderConfig {
+                command: template.to_owned(),
+                voice: Some(config.edge.voice_id.clone()),
+                speed: config.edge.speed.or(Some(speed)),
+                ..CommandProviderConfig::default()
+            };
+            return speech_command::synthesize_command_tts(
+                self.command_runner.as_ref(),
+                &self.profile,
+                "edge",
+                &command,
+                speed,
+                text,
+                target,
+            )
+            .await;
+        }
         let bytes = match provider {
             "openai" => {
-                self.openai_speech(text, &extension, config, speed, instructions)
+                self.openai_speech(text, &extension, config, speed, instructions, managed)
                     .await?
             }
             "elevenlabs" => {
@@ -423,15 +600,14 @@ impl TextToSpeech {
             "xai" => self.xai_speech(text, &extension, config, speed).await?,
             "gemini" => self.gemini_speech(text, config).await?,
             "minimax" => self.minimax_speech(text, config).await?,
-            "mistral" => {
-                return Err(
-                    "Mistral Voxtral TTS is not ported in this build; configure tts.provider: openai/xai/elevenlabs/gemini/minimax or use the command provider gap note."
-                        .to_owned(),
-                );
+            "mistral" => self.mistral_speech(text, &extension, config).await?,
+            "deepinfra" => {
+                self.deepinfra_speech(text, &extension, config, speed)
+                    .await?
             }
             other => {
                 return Err(format!(
-                    "TTS provider '{other}' is not available in this port. Configure a built-in provider (openai, elevenlabs, xai, gemini, minimax) via `hermes tools` → TTS."
+                    "TTS provider '{other}' is not available in this port. Configure a built-in provider (openai, elevenlabs, xai, gemini, minimax, mistral, deepinfra, edge command) via `hermes tools` → TTS."
                 ));
             }
         };
@@ -450,24 +626,50 @@ impl TextToSpeech {
         config: &TtsConfig,
         speed: f64,
         instructions: Option<&str>,
+        managed: bool,
     ) -> Result<Vec<u8>, String> {
-        let base_url = media::endpoint_override(
-            &self.profile,
-            &config.openai.base_url,
-            &["TTS_OPENAI_BASE_URL", "OPENAI_BASE_URL"],
-            DEFAULT_OPENAI_BASE_URL,
-        );
-        let api_key = media::resolve_secret(
-            &self.profile,
-            &config.openai.api_key,
-            &config.openai.key_env,
-            &["VOICE_TOOLS_OPENAI_KEY", "OPENAI_API_KEY"],
-        )
-        .or_else(|| is_loopback(&base_url).then(|| "not-needed".to_owned()))
-        .ok_or_else(|| {
-            "Neither tts.openai.api_key in config nor VOICE_TOOLS_OPENAI_KEY/OPENAI_API_KEY is set"
-                .to_owned()
-        })?;
+        let (base_url, api_key, managed_gateway) = if managed {
+            let route = media_providers::resolve_openai_audio_gateway(
+                &self.profile,
+                "tts",
+                Some(media_providers::NOUS_MANAGED_PROVIDER),
+                self.managed_gateway.as_ref(),
+            )?
+            .ok_or_else(|| {
+                media_providers::selection_error(
+                    "tts",
+                    media_providers::NOUS_MANAGED_PROVIDER,
+                    "the Nous Tool Gateway is not available (not entitled or unreachable)",
+                )
+            })?;
+            (route.v1_origin(), route.user_token, true)
+        } else {
+            let base_url = media::endpoint_override(
+                &self.profile,
+                &config.openai.base_url,
+                &["TTS_OPENAI_BASE_URL", "OPENAI_BASE_URL"],
+                DEFAULT_OPENAI_BASE_URL,
+            );
+            let api_key = media::resolve_secret(
+                &self.profile,
+                &config.openai.api_key,
+                &config.openai.key_env,
+                &["VOICE_TOOLS_OPENAI_KEY", "OPENAI_API_KEY"],
+            )
+            .or_else(|| is_loopback(&base_url).then(|| "not-needed".to_owned()))
+            .ok_or_else(|| {
+                "Neither tts.openai.api_key in config nor VOICE_TOOLS_OPENAI_KEY/OPENAI_API_KEY is set"
+                    .to_owned()
+            })?;
+            (base_url, api_key, false)
+        };
+        let mut model = config.openai.model.clone();
+        if managed_gateway
+            && config.openai.base_url.trim().is_empty()
+            && !matches!(model.as_str(), "gpt-4o-mini-tts" | "tts-1" | "tts-1-hd")
+        {
+            model = "gpt-4o-mini-tts".to_owned();
+        }
         let response_format = match extension {
             "ogg" => "opus",
             "wav" => "wav",
@@ -476,7 +678,7 @@ impl TextToSpeech {
         };
         let build_body = |format: &str| {
             let mut body = Map::new();
-            body.insert("model".to_owned(), json!(config.openai.model));
+            body.insert("model".to_owned(), json!(model));
             body.insert("voice".to_owned(), json!(config.openai.voice));
             body.insert("input".to_owned(), json!(text));
             body.insert("response_format".to_owned(), json!(format));
@@ -507,7 +709,14 @@ impl TextToSpeech {
             if status.is_success() {
                 return Ok(bytes);
             }
-            let detail = media::error_detail(&bytes);
+            let body_text = String::from_utf8_lossy(&bytes);
+            let detail = if managed_gateway {
+                self.managed_gateway
+                    .translate_error("openai-audio", status.as_u16(), &body_text)
+                    .unwrap_or_else(|| media::error_detail(&bytes))
+            } else {
+                media::error_detail(&bytes)
+            };
             // Several OpenAI-compatible servers reject opus; retry once as mp3.
             if attempt == 0
                 && current_format == "opus"
@@ -780,6 +989,151 @@ impl TextToSpeech {
         hex_decode(hex_audio)
     }
 
+    async fn mistral_speech(
+        &self,
+        text: &str,
+        extension: &str,
+        config: &TtsConfig,
+    ) -> Result<Vec<u8>, String> {
+        let base_url = media::endpoint_override(
+            &self.profile,
+            &config.mistral.base_url,
+            &["MISTRAL_BASE_URL", "MISTRAL_API_BASE_URL"],
+            DEFAULT_MISTRAL_BASE_URL,
+        );
+        let api_key = media::resolve_secret(&self.profile, "", "", &["MISTRAL_API_KEY"])
+            .or_else(|| is_loopback(&base_url).then(|| "not-needed".to_owned()))
+            .ok_or_else(|| {
+                "MISTRAL_API_KEY not set. Get one at https://console.mistral.ai/".to_owned()
+            })?;
+        let model = if config.mistral.model.trim().is_empty() {
+            "voxtral-mini-tts-2603"
+        } else {
+            config.mistral.model.trim()
+        };
+        let voice = if config.mistral.voice_id.trim().is_empty() {
+            "c69964a6-ab8b-4f8a-9465-ec0925096ec8"
+        } else {
+            config.mistral.voice_id.trim()
+        };
+        let response_format = match extension {
+            "ogg" => "opus",
+            "wav" => "wav",
+            "flac" => "flac",
+            _ => "mp3",
+        };
+        let url = if base_url.ends_with("/v1") {
+            format!("{base_url}/audio/speech")
+        } else {
+            format!("{base_url}/v1/audio/speech")
+        };
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .map_err(|error| error.to_string())?;
+        let response = client
+            .post(&url)
+            .bearer_auth(&api_key)
+            .json(&json!({
+                "model": model,
+                "input": text,
+                "voice_id": voice,
+                "response_format": response_format
+            }))
+            .send()
+            .await
+            .map_err(|error| format!("Mistral TTS failed: {}", request_error(error)))?;
+        let status = response.status();
+        let bytes = media::read_body_bounded(response, TTS_BODY_LIMIT).await?;
+        if !status.is_success() {
+            return Err(format!(
+                "Mistral TTS failed (HTTP {}): {}",
+                status.as_u16(),
+                media::error_detail(&bytes)
+            ));
+        }
+        let parsed: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| "Mistral TTS response was not valid JSON".to_owned())?;
+        let Some(audio_b64) = parsed
+            .get("audio_data")
+            .and_then(Value::as_str)
+            .filter(|data| !data.is_empty())
+        else {
+            return Err("Mistral TTS returned empty audio data".to_owned());
+        };
+        BASE64
+            .decode(audio_b64)
+            .map_err(|error| format!("Mistral TTS audio base64 failed: {error}"))
+    }
+
+    async fn deepinfra_speech(
+        &self,
+        text: &str,
+        extension: &str,
+        config: &TtsConfig,
+        speed: f64,
+    ) -> Result<Vec<u8>, String> {
+        let base_url = media::endpoint_override(
+            &self.profile,
+            &config.deepinfra.base_url,
+            &["DEEPINFRA_BASE_URL"],
+            "https://api.deepinfra.com/v1/openai",
+        );
+        let api_key = media::resolve_secret(&self.profile, "", "", &["DEEPINFRA_API_KEY"])
+            .or_else(|| is_loopback(&base_url).then(|| "not-needed".to_owned()))
+            .ok_or_else(|| {
+                "DEEPINFRA_API_KEY not set. Run `hermes tools` → Text-to-Speech → DeepInfra to configure, or set DEEPINFRA_API_KEY.".to_owned()
+            })?;
+        let model = config.deepinfra.model.trim();
+        if model.is_empty() {
+            return Err(
+                "No DeepInfra TTS model available. Pin one in config.yaml under tts.deepinfra.model, or check connectivity to api.deepinfra.com so the live catalog can be fetched.".to_owned(),
+            );
+        }
+        let voice = if config.deepinfra.voice_id.trim().is_empty() {
+            "default"
+        } else {
+            config.deepinfra.voice_id.trim()
+        };
+        let response_format = match extension {
+            "ogg" => "opus",
+            "wav" => "wav",
+            "flac" => "flac",
+            _ => "mp3",
+        };
+        let mut body = Map::new();
+        body.insert("model".to_owned(), json!(model));
+        body.insert("voice".to_owned(), json!(voice));
+        body.insert("input".to_owned(), json!(text));
+        body.insert("response_format".to_owned(), json!(response_format));
+        let speed = config.deepinfra.speed.unwrap_or(speed);
+        if (speed - 1.0).abs() > f64::EPSILON {
+            body.insert("speed".to_owned(), json!(speed.clamp(0.25, 4.0)));
+        }
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .map_err(|error| error.to_string())?;
+        let response = client
+            .post(format!("{base_url}/audio/speech"))
+            .bearer_auth(&api_key)
+            .header("x-idempotency-key", uuid::Uuid::new_v4().to_string())
+            .json(&Value::Object(body))
+            .send()
+            .await
+            .map_err(|error| format!("DeepInfra TTS failed: {}", request_error(error)))?;
+        let status = response.status();
+        let bytes = media::read_body_bounded(response, TTS_BODY_LIMIT).await?;
+        if !status.is_success() {
+            return Err(format!(
+                "DeepInfra TTS failed (HTTP {}): {}",
+                status.as_u16(),
+                media::error_detail(&bytes)
+            ));
+        }
+        Ok(bytes)
+    }
+
     async fn find_voices(&self, find: &Value) -> String {
         let config = media::media_config(&self.profile).tts;
         let provider = tts_provider(&config);
@@ -1030,12 +1384,16 @@ fn tts_provider(config: &TtsConfig) -> String {
 fn resolve_output_path(
     profile: &Path,
     output_path: Option<&str>,
-    _provider: &str,
+    default_extension: &str,
 ) -> Result<PathBuf, String> {
     if let Some(raw) = output_path {
         return media::validate_audio_output_path(profile, raw);
     }
-    let extension = "mp3";
+    let extension = if default_extension.trim().is_empty() {
+        "mp3"
+    } else {
+        default_extension.trim()
+    };
     let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S_%f");
     Ok(media::default_audio_dir(profile).join(format!("tts_{timestamp}.{extension}")))
 }
@@ -1090,12 +1448,59 @@ fn hex_decode(input: &str) -> Result<Vec<u8>, String> {
 
 pub struct TranscribeAudio {
     profile: PathBuf,
+    providers: Arc<MediaProviderRegistry>,
+    managed_gateway: Arc<dyn ManagedGateway>,
+    command_runner: Arc<dyn CommandRunner>,
 }
 
 impl TranscribeAudio {
     pub fn new(profile: &Path) -> Self {
         Self {
             profile: profile.to_owned(),
+            providers: Arc::new(MediaProviderRegistry::new()),
+            managed_gateway: Arc::new(EnvManagedGateway),
+            command_runner: Arc::new(ProcessCommandRunner),
+        }
+    }
+
+    pub fn with_providers(&self, providers: Arc<MediaProviderRegistry>) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            providers,
+            managed_gateway: Arc::clone(&self.managed_gateway),
+            command_runner: Arc::clone(&self.command_runner),
+        }
+    }
+
+    pub fn with_managed_gateway(&self, gateway: Arc<dyn ManagedGateway>) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            providers: Arc::clone(&self.providers),
+            managed_gateway: gateway,
+            command_runner: Arc::clone(&self.command_runner),
+        }
+    }
+
+    pub fn with_command_runner(&self, runner: Arc<dyn CommandRunner>) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            providers: Arc::clone(&self.providers),
+            managed_gateway: Arc::clone(&self.managed_gateway),
+            command_runner: runner,
+        }
+    }
+
+    pub fn with_seams(
+        &self,
+        providers: Arc<MediaProviderRegistry>,
+        gateway: Arc<dyn ManagedGateway>,
+        command_runner: Arc<dyn CommandRunner>,
+    ) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            providers,
+            managed_gateway: gateway,
+            command_runner,
         }
     }
 
@@ -1117,6 +1522,7 @@ impl TranscribeAudio {
                 "GROQ_BASE_URL",
                 "ELEVENLABS_STT_BASE_URL",
                 "XAI_STT_BASE_URL",
+                "HERMES_LOCAL_STT_COMMAND",
             ]
             .iter()
             .any(|name| media::profile_env(profile, name).is_some())
@@ -1260,11 +1666,105 @@ impl TranscribeAudio {
         if provider == "none" {
             return Err("No STT provider available. Install faster-whisper for free local transcription, configure HERMES_LOCAL_STT_COMMAND or install a local whisper CLI, set GROQ_API_KEY for free Groq Whisper, set MISTRAL_API_KEY for Mistral Voxtral Transcribe, configure xAI OAuth or set XAI_API_KEY for xAI Grok STT, set ELEVENLABS_API_KEY for ElevenLabs Scribe, or set VOICE_TOOLS_OPENAI_KEY or OPENAI_API_KEY for the OpenAI Whisper API.".to_owned());
         }
-        if matches!(provider.as_str(), "local" | "local_command") {
+        let local_template = speech_command::local_stt_command_template(&self.profile);
+        if provider == "local_command" || (provider == "local" && local_template.is_some()) {
+            let Some(template) = local_template else {
+                return Err(format!(
+                    "{} not configured and no local whisper binary was found",
+                    speech_command::LOCAL_STT_COMMAND_ENV
+                ));
+            };
+            let temp = tempfile::tempdir()
+                .map_err(|error| format!("local STT tempdir failed: {error}"))?;
+            let language_raw = language_override
+                .as_deref()
+                .or_else(|| {
+                    let local = config.local.language.trim();
+                    (!local.is_empty()).then_some(local)
+                })
+                .or_else(|| {
+                    let global = config.language.trim();
+                    (!global.is_empty()).then_some(global)
+                });
+            let language = speech_command::normalize_local_stt_language(language_raw);
+            let model_raw = model_override.as_deref().or_else(|| {
+                let local = config.local.model.trim();
+                (!local.is_empty()).then_some(local)
+            });
+            let model = speech_command::normalize_local_stt_model(model_raw);
+            let transcript = speech_command::transcribe_local_command(
+                self.command_runner.as_ref(),
+                &self.profile,
+                &template,
+                &expanded,
+                temp.path(),
+                &language,
+                &model,
+                &[],
+            )
+            .await?;
+            return Ok(json!({
+                "success": true,
+                "transcript": transcript,
+                "provider": "local_command"
+            }));
+        }
+        if provider == "local" {
             return Err(format!(
-                "STT provider '{provider}' is not available in this port (local faster-whisper and local command backends are gaps). Configure stt.provider: openai/groq/mistral/xai/elevenlabs/deepinfra."
+                "STT provider '{provider}' is not available in this port (local faster-whisper is a gap; configure HERMES_LOCAL_STT_COMMAND for the local command path). Configure stt.provider: openai/groq/mistral/xai/elevenlabs/deepinfra or a command/plugin provider."
             ));
         }
+        let is_builtin = media_providers::BUILTIN_STT_PROVIDERS.contains(&provider.as_str());
+        if !is_builtin {
+            if let Some(command) = config
+                .providers
+                .get(&provider)
+                .filter(|entry| entry.is_command())
+            {
+                let transcript = speech_command::transcribe_command_stt(
+                    self.command_runner.as_ref(),
+                    &self.profile,
+                    &provider,
+                    command,
+                    &config,
+                    &expanded,
+                    model_override.as_deref(),
+                    language_override.as_deref(),
+                )
+                .await?;
+                return Ok(json!({
+                    "success": true,
+                    "transcript": transcript,
+                    "provider": provider
+                }));
+            }
+            if let Some(plugin) = self.providers.stt(&provider) {
+                if !plugin.is_available() {
+                    return Err(format!(
+                        "STT plugin '{provider}' is not available — check that its required credentials / dependencies are configured."
+                    ));
+                }
+                let transcript = plugin
+                    .transcribe(SttRequest {
+                        file_path: expanded.display().to_string(),
+                        model: model_override.clone(),
+                        language: language_override.clone(),
+                        prompt: prompt_override.clone(),
+                    })
+                    .await
+                    .map_err(|error| format!("STT plugin '{provider}' raised: {error}"))?;
+                return Ok(json!({
+                    "success": true,
+                    "transcript": transcript,
+                    "provider": provider
+                }));
+            }
+            return Err(format!(
+                "STT provider '{provider}' is not registered. Run `hermes tools` → Speech-to-Text to configure one, or install a provider plugin."
+            ));
+        }
+        let selection = media_providers::selection_name(&config.provider, config.use_gateway);
+        let managed_openai = selection.as_deref() == Some(media_providers::NOUS_MANAGED_PROVIDER);
         let bytes = std::fs::read(&expanded).map_err(|error| {
             if error.kind() == std::io::ErrorKind::PermissionDenied {
                 format!("Permission denied: {raw_path}")
@@ -1288,6 +1788,7 @@ impl TranscribeAudio {
                     model_override,
                     language_override,
                     prompt_override,
+                    managed_openai,
                 )
                 .await?
             }
@@ -1301,6 +1802,7 @@ impl TranscribeAudio {
                     model_override,
                     language_override,
                     prompt_override,
+                    false,
                 )
                 .await?
             }
@@ -1314,6 +1816,7 @@ impl TranscribeAudio {
                     model_override,
                     language_override,
                     prompt_override,
+                    false,
                 )
                 .await?
             }
@@ -1362,6 +1865,7 @@ impl TranscribeAudio {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     async fn openai_compatible(
         &self,
         config: &SttConfig,
@@ -1372,6 +1876,7 @@ impl TranscribeAudio {
         model_override: Option<String>,
         language_override: Option<String>,
         prompt_override: Option<String>,
+        managed: bool,
     ) -> Result<String, String> {
         let openai_section = hermes_config::media::SttProviderConfig {
             model: config.openai.model.clone(),
@@ -1402,26 +1907,45 @@ impl TranscribeAudio {
                 vec!["STT_OPENAI_BASE_URL", "OPENAI_BASE_URL"],
             ),
         };
-        let base_url =
-            media::endpoint_override(&self.profile, &section.base_url, &base_envs, default_base);
-        let key = if provider == "openai" {
-            media::resolve_secret(
-                &self.profile,
-                &config.openai.api_key,
-                &config.openai.key_env,
-                &["VOICE_TOOLS_OPENAI_KEY", "OPENAI_API_KEY"],
-            )
+        let (base_url, api_key, managed_gateway) = if managed && provider == "openai" {
+            let gateway_route = self
+                .managed_gateway
+                .resolve("openai-audio", &self.profile)
+                .ok_or_else(|| {
+                    media_providers::selection_error(
+                        "stt",
+                        media_providers::NOUS_MANAGED_PROVIDER,
+                        "the Nous Tool Gateway is not available (not entitled or unreachable)",
+                    )
+                })?;
+            (gateway_route.v1_origin(), gateway_route.user_token, true)
         } else {
-            media::resolve_secret(&self.profile, "", "", &env_key_names)
-        }
-        .or_else(|| is_loopback(&base_url).then(|| "not-needed".to_owned()));
-        let Some(api_key) = key else {
-            return Err(match provider {
-                "openai" => "Neither stt.openai.api_key in config nor VOICE_TOOLS_OPENAI_KEY/OPENAI_API_KEY is set".to_owned(),
-                "groq" => "GROQ_API_KEY not set".to_owned(),
-                "deepinfra" => "DEEPINFRA_API_KEY not set".to_owned(),
-                _ => "STT API key not set".to_owned(),
-            });
+            let base_url = media::endpoint_override(
+                &self.profile,
+                &section.base_url,
+                &base_envs,
+                default_base,
+            );
+            let key = if provider == "openai" {
+                media::resolve_secret(
+                    &self.profile,
+                    &config.openai.api_key,
+                    &config.openai.key_env,
+                    &["VOICE_TOOLS_OPENAI_KEY", "OPENAI_API_KEY"],
+                )
+            } else {
+                media::resolve_secret(&self.profile, "", "", &env_key_names)
+            }
+            .or_else(|| is_loopback(&base_url).then(|| "not-needed".to_owned()));
+            let Some(api_key) = key else {
+                return Err(match provider {
+                    "openai" => "Neither stt.openai.api_key in config nor VOICE_TOOLS_OPENAI_KEY/OPENAI_API_KEY is set".to_owned(),
+                    "groq" => "GROQ_API_KEY not set".to_owned(),
+                    "deepinfra" => "DEEPINFRA_API_KEY not set".to_owned(),
+                    _ => "STT API key not set".to_owned(),
+                });
+            };
+            (base_url, api_key, false)
         };
         let mut model = model_override.unwrap_or_else(|| {
             if section.model.trim().is_empty() {
@@ -1430,6 +1954,11 @@ impl TranscribeAudio {
                 section.model.trim().to_owned()
             }
         });
+        if provider == "deepinfra" && model.trim().is_empty() {
+            return Err(
+                "No DeepInfra STT model available. Pin one in config.yaml under stt.deepinfra.model, or check connectivity to api.deepinfra.com so the live catalog can be fetched.".to_owned(),
+            );
+        }
         if provider == "groq"
             && [
                 "whisper-1",
@@ -1510,10 +2039,20 @@ impl TranscribeAudio {
                     let body =
                         media::read_body_bounded(response, media::MAX_RESPONSE_BYTES).await?;
                     if !status.is_success() {
-                        let detail = media::error_detail(&body);
-                        if matches!(status.as_u16(), 401 | 403) {
-                            return Err(format!("API error: HTTP {}: {detail}", status.as_u16()));
+                        if managed_gateway {
+                            let body_text = String::from_utf8_lossy(&body);
+                            if let Some(translated) = self.managed_gateway.translate_error(
+                                "openai-audio",
+                                status.as_u16(),
+                                &body_text,
+                            ) {
+                                return Err(format!(
+                                    "API error: HTTP {}: {translated}",
+                                    status.as_u16()
+                                ));
+                            }
                         }
+                        let detail = media::error_detail(&body);
                         return Err(format!("API error: HTTP {}: {detail}", status.as_u16()));
                     }
                     return extract_transcript_bytes(&body, response_format);
@@ -1733,13 +2272,18 @@ impl TranscribeAudio {
 
 fn resolve_stt_provider(config: &SttConfig, profile: &Path) -> String {
     let explicit = config.provider_configured;
+    let selection = media_providers::selection_name(&config.provider, config.use_gateway);
+    let managed_selection = selection.as_deref() == Some(media_providers::NOUS_MANAGED_PROVIDER);
     let mut provider = config.provider.trim().to_ascii_lowercase();
-    if provider == "nous" {
+    if provider == "nous" || managed_selection {
         provider = "openai".to_owned();
     }
     if explicit {
         return match provider.as_str() {
             "openai" => {
+                if managed_selection {
+                    return "openai".to_owned();
+                }
                 let config_ok = !config.openai.api_key.is_empty()
                     || !config.openai.key_env.is_empty()
                     || media::profile_env(profile, "VOICE_TOOLS_OPENAI_KEY").is_some()
@@ -1757,14 +2301,28 @@ fn resolve_stt_provider(config: &SttConfig, profile: &Path) -> String {
                 }
             }
             "groq" => {
-                if media::profile_env(profile, "GROQ_API_KEY").is_some() {
+                if media::profile_env(profile, "GROQ_API_KEY").is_some()
+                    || is_loopback(&media::endpoint_override(
+                        profile,
+                        &config.groq.base_url,
+                        &["GROQ_BASE_URL", "STT_GROQ_BASE_URL"],
+                        DEFAULT_GROQ_BASE_URL,
+                    ))
+                {
                     "groq".to_owned()
                 } else {
                     "none".to_owned()
                 }
             }
             "mistral" => {
-                if media::profile_env(profile, "MISTRAL_API_KEY").is_some() {
+                if media::profile_env(profile, "MISTRAL_API_KEY").is_some()
+                    || is_loopback(&media::endpoint_override(
+                        profile,
+                        &config.mistral.base_url,
+                        &["MISTRAL_BASE_URL", "MISTRAL_API_BASE_URL"],
+                        DEFAULT_MISTRAL_BASE_URL,
+                    ))
+                {
                     "mistral".to_owned()
                 } else {
                     "none".to_owned()
@@ -1785,14 +2343,28 @@ fn resolve_stt_provider(config: &SttConfig, profile: &Path) -> String {
                 }
             }
             "elevenlabs" => {
-                if media::profile_env(profile, "ELEVENLABS_API_KEY").is_some() {
+                if media::profile_env(profile, "ELEVENLABS_API_KEY").is_some()
+                    || is_loopback(&media::endpoint_override(
+                        profile,
+                        &config.elevenlabs.base_url,
+                        &["ELEVENLABS_STT_BASE_URL", "ELEVENLABS_BASE_URL"],
+                        DEFAULT_ELEVENLABS_STT_BASE_URL,
+                    ))
+                {
                     "elevenlabs".to_owned()
                 } else {
                     "none".to_owned()
                 }
             }
             "deepinfra" => {
-                if media::profile_env(profile, "DEEPINFRA_API_KEY").is_some() {
+                if media::profile_env(profile, "DEEPINFRA_API_KEY").is_some()
+                    || is_loopback(&media::endpoint_override(
+                        profile,
+                        &config.deepinfra.base_url,
+                        &["DEEPINFRA_BASE_URL", "STT_DEEPINFRA_BASE_URL"],
+                        "https://api.deepinfra.com/v1/openai",
+                    ))
+                {
                     "deepinfra".to_owned()
                 } else {
                     "none".to_owned()
@@ -1801,7 +2373,10 @@ fn resolve_stt_provider(config: &SttConfig, profile: &Path) -> String {
             other => other.to_owned(),
         };
     }
-    // Autodetect cloud providers in upstream priority order (local engines are not ported).
+    // Autodetect local command, then cloud providers in upstream priority order.
+    if speech_command::local_stt_command_template(profile).is_some() {
+        return "local_command".to_owned();
+    }
     for (name, probe) in [
         ("groq", vec!["GROQ_API_KEY"]),
         ("openai", vec!["VOICE_TOOLS_OPENAI_KEY", "OPENAI_API_KEY"]),

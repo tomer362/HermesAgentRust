@@ -7,6 +7,7 @@
 //! (`image_gen.fal.base_url`/`FAL_BASE_URL`, `image_gen.openai.base_url`/`OPENAI_BASE_URL`).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -16,6 +17,10 @@ use serde_json::{Map, Value, json};
 
 use crate::media::{
     self, MAX_INLINE_SOURCE_CHARS, MediaKind, pretty, resolve_media, timeout_secs, tool_error,
+};
+use crate::media_providers::{
+    self, EnvManagedGateway, ImageGenProvider, ImageGenRequest, ManagedGateway,
+    MediaProviderRegistry,
 };
 
 pub const TOOL: &str = "image_generate";
@@ -29,20 +34,55 @@ const UPSCALER_MODEL: &str = "fal-ai/clarity-upscaler";
 
 pub struct ImageGenerate {
     profile: PathBuf,
+    providers: Arc<MediaProviderRegistry>,
+    managed_gateway: Arc<dyn ManagedGateway>,
 }
 
 impl ImageGenerate {
     pub fn new(profile: &Path) -> Self {
         Self {
             profile: profile.to_owned(),
+            providers: Arc::new(MediaProviderRegistry::new()),
+            managed_gateway: Arc::new(EnvManagedGateway),
+        }
+    }
+
+    /// Inject the provider registry (plugin/fake providers) used for non-built-in backends.
+    pub fn with_providers(&self, providers: Arc<MediaProviderRegistry>) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            providers,
+            managed_gateway: Arc::clone(&self.managed_gateway),
+        }
+    }
+
+    /// Inject the managed Nous Tool Gateway seam (env implementation by default in hosts).
+    pub fn with_managed_gateway(&self, gateway: Arc<dyn ManagedGateway>) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            providers: Arc::clone(&self.providers),
+            managed_gateway: gateway,
+        }
+    }
+
+    pub fn with_seams(
+        &self,
+        providers: Arc<MediaProviderRegistry>,
+        gateway: Arc<dyn ManagedGateway>,
+    ) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            providers,
+            managed_gateway: gateway,
         }
     }
 
     /// Whether a configured image backend is present (upstream `check_image_generation_requirements`
-    /// reduced to the built-in FAL/OpenAI paths).
+    /// reduced to the built-in FAL/OpenAI paths plus registered plugin providers).
     pub fn available(profile: &Path) -> bool {
         let config = media::media_config(profile);
-        if !config.image_gen.provider.is_empty()
+        if config.image_gen.use_gateway
+            || !config.image_gen.provider.is_empty()
             || !config.image_gen.model.is_empty()
             || !config.image_gen.openai.base_url.is_empty()
             || !config.image_gen.openai.api_key.is_empty()
@@ -53,11 +93,21 @@ impl ImageGenerate {
         {
             return true;
         }
+        if !media_providers::discover_media_plugins(profile).is_empty()
+            && media_providers::enabled_media_plugin(
+                profile,
+                media_providers::MediaPluginKind::ImageGen,
+                &config.image_gen.provider,
+            )
+        {
+            return true;
+        }
         [
             "FAL_KEY",
             "FAL_BASE_URL",
             "FAL_QUEUE_BASE_URL",
             "FAL_IMAGE_MODEL",
+            "FAL_QUEUE_GATEWAY_URL",
             "OPENAI_API_KEY",
             "OPENAI_BASE_URL",
             "OPENAI_IMAGE_MODEL",
@@ -70,12 +120,25 @@ impl ImageGenerate {
     pub fn definition(&self) -> Value {
         let config = media::media_config(&self.profile);
         let provider = resolve_provider(&config.image_gen, &self.profile);
-        let (can_edit, max_refs, supports_upscale, lead) = match provider.as_str() {
+        let schema_provider = if provider == "nous" {
+            let model = config.image_gen.model.trim();
+            match media_providers::managed_image_backend_for_model(
+                (!model.is_empty()).then_some(model),
+                is_fal_catalog_model,
+            ) {
+                "fal" => "fal".to_owned(),
+                "krea" => "krea".to_owned(),
+                _ => "nous".to_owned(),
+            }
+        } else {
+            provider.clone()
+        };
+        let (can_edit, max_refs, supports_upscale, lead) = match schema_provider.as_str() {
             "openai" => (
                 true,
                 16usize,
                 false,
-                "Generate or edit images using the configured OpenAI image model. Pass image_url to edit / transform an existing image. Use this rather than calling image APIs or scripts directly. Returns the result in the `image` field — a URL or an absolute file path; reference it in your response using the current platform's file-delivery convention.",
+                "Generate or edit images using the configured OpenAI image model. Pass image_url to edit / transform an existing image. Use this rather than calling image APIs or scripts directly. Returns the result in the `image` field — a URL or an absolute file path; reference it in your response using the current platform's file-delivery convention.".to_owned(),
             ),
             "fal" => {
                 let (id, meta) = resolve_fal_model(&self.profile);
@@ -91,14 +154,38 @@ impl ImageGenerate {
                     "Generate images from text with the configured model (it cannot edit images). Use this rather than calling image APIs or scripts directly. Returns the result in the `image` field — a URL or an absolute file path; reference it in your response using the current platform's file-delivery convention."
                 };
                 let _ = id;
-                (can_edit, max_refs, true, lead)
+                (can_edit, max_refs, true, lead.to_owned())
             }
-            _ => (
-                false,
-                0,
-                false,
-                "Generate images from text with the configured model. Use this rather than calling image APIs or scripts directly.",
-            ),
+            other => {
+                if let Some(provider_impl) = self.providers.image(other) {
+                    let capabilities = provider_impl.capabilities();
+                    let can_edit = capabilities
+                        .get("modalities")
+                        .and_then(Value::as_array)
+                        .is_some_and(|items| items.iter().any(|item| item.as_str() == Some("image")));
+                    let max_refs = capabilities
+                        .get("max_reference_images")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize;
+                    let supports_upscale = capabilities
+                        .get("supports_upscale")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let lead = if can_edit {
+                        "Generate or edit images with the configured provider. Pass image_url to edit / transform an existing image. Use this rather than calling image APIs or scripts directly. Returns the result in the `image` field — a URL or an absolute file path; reference it in your response using the current platform's file-delivery convention."
+                    } else {
+                        "Generate images from text with the configured provider. Use this rather than calling image APIs or scripts directly."
+                    };
+                    (can_edit, max_refs, supports_upscale, lead.to_owned())
+                } else {
+                    (
+                        false,
+                        0,
+                        false,
+                        "Generate images from text with the configured model. Use this rather than calling image APIs or scripts directly.".to_owned(),
+                    )
+                }
+            }
         };
         let mut properties = Map::new();
         properties.insert(
@@ -153,7 +240,13 @@ impl ImageGenerate {
 
     pub async fn invoke(&self, arguments: &Value) -> String {
         let config = media::media_config(&self.profile);
-        let provider = resolve_provider(&config.image_gen, &self.profile);
+        let selection = media_providers::selection_name(
+            &config.image_gen.provider,
+            config.image_gen.use_gateway,
+        );
+        let provider = selection
+            .clone()
+            .unwrap_or_else(|| resolve_provider(&config.image_gen, &self.profile));
         let prompt = arguments
             .get("prompt")
             .and_then(Value::as_str)
@@ -178,13 +271,30 @@ impl ImageGenerate {
                 self.generate_openai(arguments, &config.image_gen, &prompt, &aspect_ratio)
                     .await
             }
-            other => Err((
-                format!(
-                    "image_gen.provider='{other}' is set but no registered image backend has that name. Run `hermes plugins list` to see available image gen backends."
-                ),
-                "provider_not_registered",
-                other.to_owned(),
-            )),
+            "nous" => {
+                self.generate_managed_image(arguments, &config.image_gen, &prompt, &aspect_ratio)
+                    .await
+            }
+            other => {
+                if let Some(provider_impl) = self.providers.image(other) {
+                    self.generate_external(
+                        arguments,
+                        &config.image_gen,
+                        provider_impl,
+                        &prompt,
+                        &aspect_ratio,
+                    )
+                    .await
+                } else {
+                    Err((
+                        format!(
+                            "image_gen.provider='{other}' is set but no registered image backend has that name. Run `hermes plugins list` to see available image gen backends."
+                        ),
+                        "provider_not_registered",
+                        other.to_owned(),
+                    ))
+                }
+            }
         };
         match result {
             Ok(mut value) => {
@@ -206,6 +316,194 @@ impl ImageGenerate {
                 pretty(&envelope)
             }
         }
+    }
+
+    /// Managed `image_gen.provider: nous` selection: FAL models route through the managed FAL
+    /// queue gateway; Krea / Portal model ids dispatch to the registered `krea` / `nous` plugin
+    /// provider (mirrors upstream `managed_route`).
+    async fn generate_managed_image(
+        &self,
+        arguments: &Value,
+        config: &ImageGenConfig,
+        prompt: &str,
+        aspect_ratio: &str,
+    ) -> Result<Value, (String, &'static str, String)> {
+        let model_id = config.model.trim().to_owned();
+        let model = model_id.trim();
+        let backend = media_providers::managed_image_backend_for_model(
+            (!model.is_empty()).then_some(model),
+            is_fal_catalog_model,
+        );
+        match backend {
+            "fal" => {
+                self.generate_fal(arguments, config, prompt, aspect_ratio)
+                    .await
+            }
+            "krea" => {
+                let Some(provider_impl) = self.providers.image("krea") else {
+                    return Err((
+                        format!(
+                            "image_gen.model='{model}' is a managed Krea model but the Krea image backend is not available. Pick another model via `hermes tools` → Image Generation."
+                        ),
+                        "provider_not_registered",
+                        model.to_owned(),
+                    ));
+                };
+                self.generate_external_with_model(
+                    arguments,
+                    provider_impl,
+                    prompt,
+                    aspect_ratio,
+                    Some(model.to_owned()),
+                )
+                .await
+            }
+            _ => {
+                let Some(provider_impl) = self.providers.image("nous") else {
+                    return Err((
+                        format!(
+                            "image_gen.model='{model}' is a Nous Portal model but the Portal image backend is not available. Pick another model via `hermes tools` → Image Generation."
+                        ),
+                        "provider_not_registered",
+                        model.to_owned(),
+                    ));
+                };
+                self.generate_external_with_model(
+                    arguments,
+                    provider_impl,
+                    prompt,
+                    aspect_ratio,
+                    Some(model.to_owned()),
+                )
+                .await
+            }
+        }
+    }
+
+    async fn generate_external(
+        &self,
+        arguments: &Value,
+        config: &ImageGenConfig,
+        provider: Arc<dyn ImageGenProvider>,
+        prompt: &str,
+        aspect_ratio: &str,
+    ) -> Result<Value, (String, &'static str, String)> {
+        let configured_model = config.model.trim();
+        self.generate_external_with_model(
+            arguments,
+            provider,
+            prompt,
+            aspect_ratio,
+            (!configured_model.is_empty()).then(|| configured_model.to_owned()),
+        )
+        .await
+    }
+
+    async fn generate_external_with_model(
+        &self,
+        arguments: &Value,
+        provider: Arc<dyn ImageGenProvider>,
+        prompt: &str,
+        aspect_ratio: &str,
+        model: Option<String>,
+    ) -> Result<Value, (String, &'static str, String)> {
+        let name = provider.name().trim().to_owned();
+        let model_for_error = model.clone().unwrap_or_default();
+        let raw_sources = collect_sources(
+            arguments.get("image_url").and_then(Value::as_str),
+            arguments.get("reference_image_urls"),
+        );
+        let mut sources = Vec::with_capacity(raw_sources.len());
+        for source in raw_sources {
+            let trimmed = source.trim();
+            if trimmed.starts_with("http://")
+                || trimmed.starts_with("https://")
+                || trimmed.starts_with("data:")
+            {
+                sources.push(trimmed.to_owned());
+                continue;
+            }
+            let resolved =
+                resolve_media(&self.profile, trimmed, MediaKind::Image, timeout_secs(30))
+                    .await
+                    .map_err(|error| {
+                        (
+                            format!("Could not read source image: {error}"),
+                            "io_error",
+                            model_for_error.clone(),
+                        )
+                    })?;
+            sources.push(media::data_url(&resolved.bytes, &resolved.mime));
+        }
+        let image_url = sources.first().cloned();
+        let reference_image_urls = if sources.len() > 1 {
+            Some(sources[1..].to_vec())
+        } else {
+            None
+        };
+        let control_names = [
+            "creativity",
+            "intensity",
+            "complexity",
+            "movement",
+            "thinking",
+            "resolution",
+        ];
+        let mut controls = Map::new();
+        for name in control_names {
+            if let Some(value) = arguments.get(name) {
+                controls.insert(name.to_owned(), value.clone());
+            }
+        }
+        let controls_value = (!controls.is_empty()).then(|| Value::Object(controls));
+        let declared =
+            media_providers::declared_controls(provider.as_ref(), controls_value.as_ref());
+        let request = ImageGenRequest {
+            prompt: prompt.to_owned(),
+            aspect_ratio: aspect_ratio.to_owned(),
+            model: model.clone(),
+            image_url: image_url.clone(),
+            reference_image_urls: reference_image_urls.clone(),
+            upscale: arguments.get("upscale").and_then(Value::as_bool),
+            controls: declared.and_then(|value| value.as_object().cloned()),
+        };
+        let result = provider.generate(request).await.map_err(|failure| {
+            (
+                format!("Provider '{name}' error: {}", failure.error),
+                static_error_type(&failure.error_type),
+                model_for_error.clone(),
+            )
+        })?;
+        let Some(mut object) = result.as_object().cloned() else {
+            return Err((
+                "Provider returned a non-dict result".to_owned(),
+                "provider_contract",
+                model_for_error,
+            ));
+        };
+        let is_edit = image_url.is_some() || reference_image_urls.is_some();
+        object.entry("success".to_owned()).or_insert(json!(true));
+        object.entry("image".to_owned()).or_insert(Value::Null);
+        object.insert("provider".to_owned(), json!(name));
+        object
+            .entry("model".to_owned())
+            .or_insert(json!(model_for_error));
+        object.entry("prompt".to_owned()).or_insert(json!(prompt));
+        object
+            .entry("aspect_ratio".to_owned())
+            .or_insert(json!(aspect_ratio));
+        object
+            .entry("modality".to_owned())
+            .or_insert(json!(if is_edit { "image" } else { "text" }));
+        if object.get("success") == Some(&json!(false)) {
+            object
+                .entry("error".to_owned())
+                .or_insert(json!("provider error"));
+            object
+                .entry("error_type".to_owned())
+                .or_insert(json!("provider_error"));
+        }
+        Ok(Value::Object(object))
     }
 
     async fn generate_fal(
@@ -237,7 +535,43 @@ impl ImageGenerate {
             &["FAL_BASE_URL", "FAL_QUEUE_BASE_URL"],
             DEFAULT_FAL_BASE_URL,
         );
-        let api_key = media::profile_env(&self.profile, "FAL_KEY");
+        let direct_key = media::profile_env(&self.profile, "FAL_KEY");
+        let selection = media_providers::selection_name(&config.provider, config.use_gateway);
+        if selection.as_deref() == Some("fal")
+            && direct_key.is_none()
+            && !is_loopback_endpoint(&base_url)
+        {
+            return Err((
+                media_providers::selection_error("image_gen", "fal", "FAL_KEY is not set"),
+                "auth_required",
+                model_id,
+            ));
+        }
+        let managed_route = media_providers::resolve_fal_gateway(
+            &self.profile,
+            "image_gen",
+            selection.as_deref(),
+            self.managed_gateway.as_ref(),
+            direct_key.is_some() || is_loopback_endpoint(&base_url),
+        )
+        .map_err(|error| (error, "auth_required", model_id.clone()))?;
+        if let Some(route) = &managed_route
+            && route.gateway_origin.is_empty()
+        {
+            return Err((
+                media_providers::selection_error(
+                    "image_gen",
+                    "nous",
+                    "the Nous Tool Gateway is not available (not entitled or unreachable)",
+                ),
+                "auth_required",
+                model_id,
+            ));
+        }
+        let api_key = match &managed_route {
+            Some(route) => Some(route.user_token.clone()),
+            None => direct_key,
+        };
         if api_key.is_none() && !is_loopback_endpoint(&base_url) {
             return Err((
                 "FAL_KEY is not set. Set FAL_KEY in your environment to use FAL.ai directly, or pick another image backend via `hermes tools` → Image Generation.".to_owned(),
@@ -245,15 +579,29 @@ impl ImageGenerate {
                 model_id,
             ));
         }
+        let (effective_base_url, managed) = match &managed_route {
+            Some(route) => (route.gateway_origin.clone(), true),
+            None => (base_url.clone(), false),
+        };
+        let ManagedFalRequest {
+            base_url: effective_base_url,
+            api_key,
+            managed,
+        } = ManagedFalRequest {
+            base_url: effective_base_url,
+            api_key,
+            managed,
+        };
         let inlined = if use_edit {
             let max_refs = meta.max_reference_images.max(1);
             let clamped: Vec<String> = sources.into_iter().take(max_refs).collect();
-            let inlined = self.inline_sources(&clamped).await?;
+            let mut inlined = self.inline_sources(&clamped).await?;
+            inlined = crate::image_codec::fit_inline_budget(&inlined, MAX_INLINE_SOURCE_CHARS);
             let total: usize = inlined.iter().map(String::len).sum();
             if total > MAX_INLINE_SOURCE_CHARS {
                 return Err((
                     format!(
-                        "Inline source images exceed the FAL request budget ({total} > {MAX_INLINE_SOURCE_CHARS} chars). Use smaller source images."
+                        "Inline source images exceed the FAL request budget ({total} > {MAX_INLINE_SOURCE_CHARS} chars) even after downscaling. Use smaller source images."
                     ),
                     "source_too_large",
                     model_id,
@@ -275,11 +623,13 @@ impl ImageGenerate {
         let timeout = Duration::from_secs(90);
         let result = fal_submit(
             &self.profile,
-            &base_url,
+            &effective_base_url,
             api_key.as_deref(),
             &endpoint,
             &payload,
             timeout,
+            managed,
+            self.managed_gateway.as_ref(),
         )
         .await
         .map_err(|error| (error, "api_error", model_id.clone()))?;
@@ -297,7 +647,13 @@ impl ImageGenerate {
             .unwrap_or(false);
         if upscale
             && let Some(up) = self
-                .fal_upscale(&base_url, api_key.as_deref(), &image.url, prompt)
+                .fal_upscale(
+                    &effective_base_url,
+                    api_key.as_deref(),
+                    &image.url,
+                    prompt,
+                    managed,
+                )
                 .await
         {
             image = up;
@@ -323,6 +679,7 @@ impl ImageGenerate {
         api_key: Option<&str>,
         image_url: &str,
         prompt: &str,
+        managed: bool,
     ) -> Option<FalImage> {
         let payload = json!({
             "image_url": image_url,
@@ -342,6 +699,8 @@ impl ImageGenerate {
             UPSCALER_MODEL,
             &payload,
             Duration::from_secs(90),
+            managed,
+            self.managed_gateway.as_ref(),
         )
         .await
         .ok()?;
@@ -606,6 +965,34 @@ impl ImageGenerate {
     }
 }
 
+fn static_error_type(error_type: &str) -> &'static str {
+    match error_type {
+        "provider_not_registered" => "provider_not_registered",
+        "provider_contract" => "provider_contract",
+        "provider_exception" => "provider_exception",
+        "provider_error" => "provider_error",
+        "auth_required" => "auth_required",
+        "missing_credentials" => "missing_credentials",
+        "invalid_argument" | "invalid_request" => "invalid_request",
+        "api_error" => "api_error",
+        "modality_unsupported" => "modality_unsupported",
+        "empty_response" => "empty_response",
+        "io_error" => "io_error",
+        "no_model" | "no_model_available" => "no_model",
+        "timeout" => "timeout",
+        "connection_error" => "connection_error",
+        "job_failed" => "job_failed",
+        "invalid_response" => "invalid_response",
+        _ => "provider_error",
+    }
+}
+
+struct ManagedFalRequest {
+    base_url: String,
+    api_key: Option<String>,
+    managed: bool,
+}
+
 fn normalize_aspect(value: &str) -> String {
     let normalized = value.trim().to_ascii_lowercase();
     if VALID_ASPECT_RATIOS.contains(&normalized.as_str()) {
@@ -649,8 +1036,16 @@ fn collect_sources(image_url: Option<&str>, references: Option<&Value>) -> Vec<S
 /// Select the image backend: explicit `image_gen.provider` wins; unset autodetects FAL when a
 /// FAL key/endpoint is configured, otherwise OpenAI when an OpenAI key/endpoint is configured,
 /// else the in-tree FAL default (which returns the missing-key setup error at call time).
+/// True when `id` is a known FAL model id in the in-tree catalog.
+pub fn is_fal_catalog_model(id: &str) -> bool {
+    fal_meta(id).is_some()
+}
+
 pub fn resolve_provider(config: &ImageGenConfig, profile: &Path) -> String {
     let explicit = config.provider.trim().to_ascii_lowercase();
+    if config.use_gateway {
+        return "nous".to_owned();
+    }
     if !explicit.is_empty() {
         return explicit;
     }
@@ -1233,6 +1628,7 @@ async fn fal_request_json(
     Ok((status, bytes))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fal_submit(
     profile: &Path,
     base_url: &str,
@@ -1240,6 +1636,8 @@ async fn fal_submit(
     endpoint: &str,
     payload: &Value,
     timeout: Duration,
+    managed: bool,
+    gateway: &dyn ManagedGateway,
 ) -> Result<FalResult, String> {
     let client = reqwest::Client::builder()
         .timeout(timeout)
@@ -1247,16 +1645,54 @@ async fn fal_submit(
         .map_err(|error| error.to_string())?;
     let endpoint = endpoint.trim_start_matches('/');
     let url = format!("{}/{}", base_url.trim_end_matches('/'), endpoint);
-    let (status, bytes) = fal_request_json(
-        profile,
-        &client,
-        reqwest::Method::POST,
-        &url,
-        api_key,
-        Some(payload),
-    )
-    .await?;
+    let mut body = None;
+    for attempt in 0..2 {
+        let (status, bytes) = fal_request_json(
+            profile,
+            &client,
+            reqwest::Method::POST,
+            &url,
+            api_key,
+            Some(payload),
+        )
+        .await?;
+        if status.as_u16() == 429 && attempt == 0 {
+            let body_text = String::from_utf8_lossy(&bytes);
+            if let Some(retry_after) = media_providers::retry_after_seconds(&body_text)
+                && retry_after <= 30.0
+            {
+                if retry_after > 0.0 {
+                    tokio::time::sleep(Duration::from_secs_f64(retry_after)).await;
+                }
+                continue;
+            }
+            if managed {
+                return Err(gateway
+                    .translate_fal_error("model", endpoint, 429, &body_text, false)
+                    .unwrap_or_else(|| {
+                        media_providers::managed_fal_rate_limit_message(
+                            "model",
+                            endpoint,
+                            media_providers::retry_after_seconds(&body_text),
+                        )
+                    }));
+            }
+        }
+        body = Some((status, bytes));
+        break;
+    }
+    let Some((status, bytes)) = body else {
+        return Err("FAL request failed after retry".to_owned());
+    };
     if !status.is_success() {
+        if managed {
+            let body_text = String::from_utf8_lossy(&bytes);
+            if let Some(translated) =
+                gateway.translate_fal_error("model", endpoint, status.as_u16(), &body_text, false)
+            {
+                return Err(translated);
+            }
+        }
         return Err(format!(
             "FAL request failed (HTTP {}): {}",
             status.as_u16(),

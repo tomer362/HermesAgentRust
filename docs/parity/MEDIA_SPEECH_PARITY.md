@@ -5,95 +5,162 @@ Upstream sources at pinned `403e21026342e4fb5856fee10926213e10b9e678`:
 `tools/image_generation_managed.py`, `tools/image_source.py`,
 `tools/vision_tools.py`, `tools/vision_tools_image_prep.py`,
 `tools/vision_tools_history_budget.py`, `tools/video_generation_tool.py`,
-`agent/video_gen_provider.py`, `tools/tts_tool.py`, `tools/tts_elevenlabs_voices.py`,
-`speech/synthesis/*`, `speech/transcription/*`, `tools/toolsets.py`,
-`hermes_cli/config_defaults.py` and the bundled `plugins/image_gen/*` and
-`plugins/video_gen/*` providers.
+`agent/image_gen_provider.py`, `agent/image_gen_registry.py`,
+`agent/video_gen_provider.py`, `agent/video_gen_registry.py`,
+`agent/tts_provider.py`, `agent/tts_registry.py`,
+`agent/transcription_provider.py`, `agent/transcription_registry.py`,
+`speech/command_provider.py`, `speech/synthesis/*`, `speech/transcription/*`,
+`tools/managed_tool_gateway.py`, `tools/tool_backend_helpers.py`,
+`tools/fal_common.py`, `tools/tts_tool.py`, `tools/tts_elevenlabs_voices.py`,
+`tools/toolsets.py`, `hermes_cli/config_defaults.py` and the bundled
+`plugins/image_gen/*`, `plugins/video_gen/*` provider manifests at the pinned commit.
 
-This branch adds a bounded model-facing media/speech slice with real request/response parsers and
-injectable REST endpoints (profile config `*.base_url`, legacy environment overrides and loopback
-fake servers in tests).
+This branch deepens the model-facing media/speech slice with injectable provider/gateway/command
+seams, pure-Rust raster codecs, native Anthropic/Gemini request shapes, video container metadata,
+and additional speech provider wire subsets. Every external call remains confined by the shared
+media policy (`data:`, `http(s):`, `file://`, local path validation, credential-read guard,
+SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
+`security.allow_private_urls`, bounded responses and redaction).
 
 ## Implemented
 
 - **Config parsing** (`crates/config/src/media.rs`): `image_gen`, `video_gen`, `tts`, `stt`,
   `auxiliary.vision`, `vision.embed_target_bytes` and `security.allow_private_urls`, with upstream
-  defaults and permissive fallback for wrong-typed values.
-- **Shared media policy** (`crates/tools/src/media.rs`): `data:`, `http(s):`, `file://` and local
-  path resolution; magic-byte image sniffing and video container sniffing; support-extension
-  validation; 50 MiB ingest / 25 MiB audio upload caps; credential-read guard (including symlink
-  resolution, `.env`, `auth.json`, `.ssh`/`.aws`/`.gnupg`/`.kube`/`.docker`/`.azure`, `mcp-tokens`
-  and Hermes OAuth stores); SSRF private-address blocking with `HERMES_ALLOW_PRIVATE_URLS` /
-  `security.allow_private_urls` override and redirect re-validation; bounded response bodies;
-  redaction of model-facing errors/results; TTS output-path guard rejecting `MEDIA:` directives,
-  control characters, `..` traversal and protected credential/system paths.
-- **Tools and toolsets** (`registry.rs`, `dispatcher.rs`):
-  `vision_analyze` (`vision`, read-only), `video_analyze` (`video`, read-only),
-  `image_generate` (`image_gen`, external checkpoint, own policy), `video_generate`
-  (`video_gen`, external checkpoint, own policy), `text_to_speech` (`tts`, workspace-write
-  effect owned policy) and `transcribe_audio` (`stt`, read-only, aliases `transcription` /
-  `transcribe`). Registry aliases resolve in dispatch; tools are credential/config-gated and
-  existing toolsets/defaults are preserved.
+  defaults and permissive fallback for wrong-typed values. Adds `use_gateway` selections,
+  `video_gen.{fal,xai}.download_output`, `tts.deepinfra`, `tts.providers.<name>` /
+  `stt.providers.<name>` command-provider declarations (type/command/timeout/format/output_format/
+  max_text_length/voice_compatible/env_passthrough/normalize/language/model/voice/speed) and legacy
+  `<section>.<name>` command blocks for non-builtin names. Built-in provider names are never
+  treated as command providers.
+- **Shared media policy** (`crates/tools/src/media.rs`): unchanged credential/SSRF/output-path
+  guards plus a public `download_url` chokepoint used by local video output downloads.
+- **Pure-Rust image codec** (`crates/tools/src/image_codec.rs`): PNG (non-interlaced 8-bit gray/
+  RGB/palette/gray-alpha/RGBA) and uncompressed 24/32-bit BMP decode, PNG encode (opaque images use
+  RGB), bilinear resize/thumbnail, region crop with clamped bounds and zero-area errors naming the
+  real dimensions, vision downscale/byte-cap resizing, coordinate-disclosure scale notes, and
+  `shrink_data_url` / `fit_inline_budget` for FAL's 3.5 MB inline-source budget (used by both
+  `image_generate` edits and `video_generate` FAL/declared-budget providers).
+- **Provider registry and plugin discovery** (`crates/tools/src/media_providers.rs`):
+  `MediaProviderRegistry` with async `ImageGenProvider`, `VideoGenProvider`, `TtsProvider` and
+  `SttProvider` trait seams, name normalization, sorted lookup, re-registration overwrite and
+  built-in collision rejection; `discover_media_plugins` scans
+  `plugins/{image_gen,video_gen,tts,stt}/<name>/plugin.yaml|yml|plugin.json` with
+  `plugins.enabled`/`plugins.disabled` selection. `ImageGenerate`, `VideoGenerate`,
+  `TextToSpeech`, `TranscribeAudio` and `Tools` accept injected registries/gateways/command
+  runners (`with_providers`, `with_managed_gateway`, `with_command_runner`, `with_seams`,
+  `Tools::with_media_providers` / `with_managed_gateway` / `with_media_command_runner`).
+  Image creative controls are filtered to provider-declared `capabilities().creative_controls`;
+  video providers declaring `max_inline_image_chars` get inline budget fitting.
+- **Managed gateway seams** (`media_providers.rs` + image/video/speech dispatch): injectable
+  `ManagedGateway` trait with `EnvManagedGateway` (`TOOL_GATEWAY_USER_TOKEN`,
+  `<VENDOR>_GATEWAY_URL`, `TOOL_GATEWAY_DOMAIN`, `TOOL_GATEWAY_SCHEME`) and
+  `NoManagedGateway`. Strict selection semantics: `provider: nous` routes managed-only (missing
+  route yields the upstream selection error naming the section and `hermes tools`); vendor
+  selections route direct-only; unset selections autodetect direct then managed. Managed FAL
+  queue gateway submits with the Nous token, retries a 429 with `retryAfter <= 30s` once under a
+  fresh idempotency key, preserves `BILLING_ERROR` details, translates 4xx/429/403 to upstream
+  remediation copy (including the Krea/Portal duplicate-model routing helper for managed image
+  models: FAL catalog, Krea ids -> registered `krea` provider, other model ids -> registered `nous`
+  provider). Managed OpenAI audio routes `tts.provider: nous` / `stt.provider: nous` through
+  `{gateway_origin}/v1`, coercing unsupported TTS models to `gpt-4o-mini-tts`, ignoring direct
+  keys under an explicit `nous` selection, and translating managed audio errors.
 - **`image_generate`**: FAL.ai catalog subset (FLUX 2 Klein/Pro, Z-Image Turbo, Nano Banana
   Pro/2, GPT Image 1.5/2/2.5/2.6 tiers) with size-style families, supports/edit whitelists,
-  queue submit + status/response polling, per-call opt-in Clarity upscale, and local/data source
-  inlining with budget check; OpenAI `/images/generations` and multipart `/images/edits` with
-  GPT-Image-2 tier mapping, custom-model passthrough, base64 image caching and URL fallback.
-- **`vision_analyze` / `video_analyze`**: local/URL/data-URL file validation, base64 data-URL
-  media messages (`image_url` / `video_url` content parts), OpenAI-compatible `/chat/completions`
-  requests with auth/model config and one empty-content retry, reasoning/content extraction,
-  upstream error classification hints and size limits (20 MB image / 50 MB video base64).
-- **`text_to_speech`**: deterministic spoken-text cleanup, provider-cap chunk splitting,
-  OpenAI `/audio/speech` (instructions/speed and opus→mp3 format fallback), ElevenLabs audio and
-  paginated `find_voices` (library/account), xAI `/tts`, Gemini `generateContent` PCM→WAV, and
-  MiniMax `t2a_v2` hex audio; atomic output writes so failures preserve existing files.
+  queue submit + status/response polling, per-call opt-in Clarity upscale; local/data sources are
+  guarded and downscaled to fit the 3.5 MB inline budget; OpenAI `/images/generations` and
+  multipart `/images/edits` with GPT-Image-2 tier mapping, custom-model passthrough, base64 image
+  caching and URL fallback; plugin/registered-provider dispatch for non-builtin providers and
+  managed Krea/Portal model routing.
+- **`vision_analyze` / `video_analyze`**: local/URL/data-URL validation, credential-read guard,
+  region `[x1,y1,x2,y2]` crop before downscale (PNG/BMP) with crop-offset scale note, proactive
+  downscale to the 20 MB cap and one retry after a size rejection with the 5 MB target, capability
+  hints; OpenAI-compatible `/chat/completions`, native Anthropic Messages (`/v1/messages` with
+  `x-api-key`, `anthropic-version`, base64 `image`/`video` source blocks) and native Gemini
+  `generateContent` (`/v1beta/models/{model}:generateContent`, `x-goog-api-key`, camelCase
+  `inlineData` parts, version-segment base URL normalization); reasoning/content extraction and
+  upstream error classification. `video_analyze` also parses ISO-BMFF (`ftyp`/`mvhd`/`tkhd`/`stsd`)
+  and WebM/EBML metadata (container, duration, width/height, codec) into `media.metadata`, and an
+  optional `frame_count` extracts up to 8 evenly-spaced PNG frames through the injectable
+  `CommandRunner` (`ffmpeg` by default) and sends them as image parts with `media.frames`.
+- **`text_to_speech`**: deterministic spoken-text cleanup, provider-cap chunk splitting, OpenAI
+  `/audio/speech` (instructions/speed and opus→mp3 format fallback), ElevenLabs audio and
+  paginated `find_voices` (library/account), xAI `/tts`, Gemini `generateContent` PCM→WAV, MiniMax
+  `t2a_v2` hex audio, Mistral Voxtral `/v1/audio/speech` JSON base64 audio, DeepInfra
+  OpenAI-compatible `/audio/speech` raw audio (requires a pinned `tts.deepinfra.model`),
+  Edge TTS through the configurable command seam `tts.edge.command`, user command providers
+  (`tts.providers.<name>` / legacy blocks) with quote-aware shell rendering, staged output moved
+  atomically, voice-compatible `[[audio_as_voice]]` media tag, plugin-registered TTS providers,
+  and managed OpenAI audio routing. Output paths enforce the shared credential/traversal/`MEDIA:`
+  policy; failed synthesis preserves existing files.
 - **`transcribe_audio`**: local audio path validation (credential guard, symlink refusal, supported
   formats, 25 MB cap, empty/oversize errors), OpenAI/Groq/DeepInfra/Mistral multipart
   `/audio/transcriptions`, xAI `/stt` multipart, ElevenLabs `/speech-to-text` multipart,
-  response text/JSON/Voxtral-prefix normalization, bounded retries and connection/timeout/API
-  error envelopes.
+  response text/JSON/Voxtral-prefix normalization, bounded retries and
+  connection/timeout/API error envelopes; user command providers (`stt.providers.<name>`),
+  the `HERMES_LOCAL_STT_COMMAND` / `local_command` path with language/model normalization and
+  `.txt` output discovery, plugin-registered STT providers, and managed OpenAI audio routing.
 - **`video_generate`**: FAL family routing subset (Pixverse v6, LTX 2.3/2.5, Seedance 2.0/Mini,
   Veo 3.1, Wan 3.0, Kling 3.0, MiniMax H3 Max) with duration enum/clamp, resolution/aspect
   filtering, duration string/int styles, image-to-video endpoint routing, queue polling and
   optional SeedVR upscale; xAI `/videos/generations` + `/videos/{id}` polling; OpenRouter
-  `/videos` submit/poll/content download to the profile video cache. Dynamic schema is
-  capability-gated from the configured provider/family.
-- **Tests**: loopback fake-server and unit tests in `crates/tools/tests/media_tools.rs`,
-  `crates/config/src/media.rs`, and module tests for image/video/vision/speech helpers.
+  `/videos` submit/poll/content download to the profile video cache; managed FAL queue gateway
+  routing/error translation/retry; inline source budget downscaling; best-effort local output
+  download for FAL/xAI (`video_gen.{fal,xai}.download_output`, default on; loopback provider
+  endpoints only fetch loopback outputs so local fakes never reach the public network); registered
+  video provider dispatch with capability-driven dynamic schema and `max_inline_image_chars`.
+- **CLI defaults/labels/pickers**: configured profiles default-include `vision`, `image_gen` and
+  `tts` in the CLI toolset resolution (matching upstream `hermes-cli` core) while unconfigured
+  profiles keep the legacy six-toolset snapshot; explicit `platform_toolsets.cli` lists remain
+  allowlists. Media toolset labels were updated and the provider picker gained Mistral Voxtral
+  TTS, DeepInfra TTS and STT Local command rows beside the existing providers.
+- **Tests**: loopback/sequence/fake-provider/fixture tests in
+  `crates/tools/tests/media_tools.rs` (16 tests covering native vision shapes, crop/scale notes,
+  video metadata/frames, registry/plugin discovery/fake dispatch, managed FAL retry/billing/4xx
+  and strict selection, dynamic provider schema/budget, command/Edge/local speech, Mistral and
+  DeepInfra wires, managed OpenAI audio, inline budget downscale, FAL/xAI output download), plus
+  module tests in `image_codec.rs`, `media_providers.rs`, `speech_command.rs`, `video_probe.rs`,
+  `command_runner.rs`, `crates/config/src/media.rs`, `crates/cli/src/tools_cmd.rs` and
+  `post_setup.rs`.
 
 ## Remaining gaps
 
-- **Managed Nous Tool Gateways / plugin registries**: `nous` managed FAL/Krea/Portal routing,
-  Krea-specific controls, OpenAI Codex OAuth image route, plugin discovery for third-party
-  image/video/TTS/STT providers, command-type TTS/STT providers, and managed gateway
-  retry/billing error translation are not ported.
-- **Image generation**: catalog is a curated subset (not every upstream FAL model); inline source
-  downscaling to fit the 3.5 MB gateway budget is not implemented (over-budget sources error);
-  OpenRouter/xAI/DeepInfra/Meta image provider plugins are absent; OpenAI image editing uses
-  repeated multipart `image` parts rather than the SDK's array shape.
-- **Vision/video analysis**: native multimodal tool-result attach fast path, image downscaling /
-  re-encode / region crop, history embed budgets and duplicate-image refusal are not ported;
-  Anthropic/Gemini native request shapes and provider-specific auxiliary routing fall back to
-  OpenAI-compatible chat completions. `region` is validated but not cropped (full image is sent).
-- **Video analysis**: no frame sampling/metadata extraction beyond MIME/size; only the bounded
-  provider data-URL path is implemented. `region` and large-file transcoding are absent.
-- **TTS**: Edge (default), local NeuTTS/KittenTTS/Piper, Mistral Voxtral, DeepInfra, Gemini
-  persona prompt/audio tags, xAI auto speech tags, delivery packing/platform Opus conversion,
-  OGG container repair and command/plugin providers are not ported. Chunked output stays as
-  separate `chunkNNN` files (no combine step).
-- **Transcription**: local faster-whisper / local command engines, `.silk` conversion, ffmpeg
-  silence trimming/transcoding container retry, streaming transcription, gateway voice-note
-  integration and plugin/command providers are not ported. Wire audio files >25 MB are refused
-  instead of chunked. Cloud trimming/format-retry behavior differs from upstream.
-- **Video generation**: FAL families and OpenRouter live catalog/capability clamping are reduced
-  to a curated subset; OpenRouter model catalog endpoint and exact per-model enum clamping are
-  not queried; xAI reference-image model validation and storage-options flows are simplified;
-  `xai_video_edit` / `xai_video_extend` tools, local file output download for FAL/xAI,
-  DeepInfra video provider and `video_gen` provider plugin registry are not ported.
-- **Toolsets/defaults and CLI**: media toolsets are registered and selectable/enumerable, but the
-  interactive CLI default toolset list was left unchanged to preserve existing tool-snapshot
-  behavior; upstream's `hermes-cli` core includes `vision_analyze`, `image_generate` and
-  `text_to_speech` by default when configured. `hermes tools` labels are updated and the
-  numbered interactive picker writes provider selection + env keys for the port-supported
-  media providers, but provider/voice/model pickers and local speech runtime installs remain
-  unported (see `docs/parity/TOOLS_CONFIG_UI_PARITY.md`).
+- **Plugin execution**: plugin manifests are discovered for provider availability/diagnostics, but
+  there is no in-process Python plugin runtime for media providers; real third-party providers
+  must register a Rust trait implementation through `MediaProviderRegistry`. Bundled Python
+  plugins are not executed through the plugin host.
+- **Managed gateway account checks**: `EnvManagedGateway` uses an explicit
+  `TOOL_GATEWAY_USER_TOKEN` and vendor URL environment; Nous Portal OAuth token refresh,
+  account entitlement probes and free-tier guest rules are not ported. Managed Krea/Portal image
+  *gateway wire bodies* are not ported (model routing reaches a registered provider if one is
+  injected); Krea-specific controls/moodboards/LoRAs and the OpenAI Codex OAuth image route are
+  absent; managed audio gateway 429 retry behavior is not added (translated error only).
+- **Image generation**: catalog remains a curated subset rather than every upstream FAL model;
+  OpenRouter/xAI/DeepInfra/Meta image provider plugins have no built-in wire implementations
+  (a host can register them); built-in codec cannot decode/resize JPEG/WebP/HEIC/AVIF/GIF/SVG,
+  so those sources pass through or fail with a convert hint for crop/downscale; PNG-only
+  re-encoding can be larger than JPEG for photos; OpenAI image editing still uses repeated
+  multipart `image` parts rather than the SDK's array shape.
+- **Vision/video analysis**: native multimodal tool-result attach fast path, history embed
+  budgets/repeat-image caps, duplicate-image refusal and computer-use screenshot shrinking are
+  not ported. Region crop/downscale works for PNG/BMP only. Anthropic is sent the Messages wire
+  shape with image/video blocks (the real Anthropic API does not accept video frames; providers
+  supporting Anthropic-compatible video may); Gemini native base normalization is limited to a
+  version-segment check (no Vertex Express `/publishers/google` completion). Video frame
+  extraction requires an `ffmpeg` binary or an injected runner, uses approximate evenly-spaced
+  timestamps from parsed container duration, and is not wired to provider-specific frame modes.
+- **TTS**: Edge uses the command seam (`tts.edge.command` / `edge-tts` CLI) rather than a
+  pure-Rust Edge WebSocket client; local NeuTTS/KittenTTS/Piper runtimes require Python packages
+  and are not ported; Gemini persona prompt/audio-tag rewrites, xAI auto speech tags, delivery
+  packing/platform Opus conversion, OGG container repair and chunk combining remain gaps (chunked
+  output stays as separate `chunkNNN` files).
+- **Transcription**: faster-whisper local engine, `stt.providers.<name>.normalize` ffmpeg
+  transcoding, `.silk` conversion, cloud silence trimming, container-retry transcoding, streaming
+  transcription, gateway voice-note integration and audio >25 MB chunking remain unported;
+  DeepInfra model catalogs are not queried live (model must be pinned or supplied).
+- **Video generation**: FAL families and OpenRouter live catalog/capability clamping remain a
+  curated subset; OpenRouter model catalog endpoint is not queried; xAI reference-image model
+  validation and storage-options flows are simplified; `xai_video_edit`/`xai_video_extend` tools
+  are not ported; DeepInfra video provider is absent; local output download is best-effort and
+  keeps the URL on failure.
+- **CLI configuration UI**: provider/voice/model pickers and local speech runtime installs remain
+  unported; post-setup hooks for local Python speech runtimes stay honest "not available" stubs.
