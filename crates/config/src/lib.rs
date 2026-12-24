@@ -8,6 +8,7 @@ pub mod completion_notices;
 pub mod credentials;
 pub mod delegation;
 pub mod document;
+pub mod env_file;
 pub mod estop;
 pub mod file_lock;
 pub mod gateway;

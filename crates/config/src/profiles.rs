@@ -12,6 +12,10 @@ pub use crate::profile_config::{
 pub(crate) const DEFAULT: &str = "default";
 const ACTIVE_MARKER: &str = "active_profile";
 
+pub fn normalize_name(name: &str) -> Result<String> {
+    normalize(name)
+}
+
 pub struct Profiles {
     pub(crate) root: PathBuf,
     pub(crate) pinned: Option<String>,
@@ -27,6 +31,11 @@ pub struct ProfileShowDetails {
 impl Profiles {
     pub fn state_root(&self) -> &Path {
         &self.root
+    }
+
+    /// The sticky active profile name (`default` when no marker is present).
+    pub fn active_name(&self) -> Result<String> {
+        self.active()
     }
 
     pub fn at(launch: PathBuf) -> Result<Self> {

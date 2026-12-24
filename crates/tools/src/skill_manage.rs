@@ -883,6 +883,15 @@ impl SkillManage {
         manage.invoke(payload, false)
     }
 
+    /// Apply a validated write from an authenticated dashboard user: the write-approval gate is
+    /// bypassed because the dashboard session already represents the user, while every shape,
+    /// frontmatter, size, guard-scan and symlink check still applies.
+    pub fn apply_user(profile: &Path, payload: &Value) -> String {
+        let mut manage = Self::new(profile);
+        manage.bypass = true;
+        manage.invoke(payload, false)
+    }
+
     /// Guards of a background-review write that run before the action's own handler
     /// (`_background_review_delete_guard`, `_background_review_read_before_write_guard`).
     fn background_guard(&self, op: &Op) -> Option<Pairs> {
