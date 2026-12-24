@@ -6,9 +6,6 @@
 //! superseded authority, expiry and wrong target profile, and keeps the signing secret
 //! installation-owned in `.room-link-grant-secret`.
 
-use std::fs;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Json;
@@ -16,37 +13,19 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use hermes_sqlite::{
-    FindOrClose, RoomGrantScope, SqliteRunStore, hosted_room_authority_permits,
-    peer_room_grant_is_current, reserve_peer_room, revoke_room_grant_scope, room_grant_is_revoked,
+use hermes_rpc::roomlink::{
+    EXPOSED_IDENTITY_FIELDS, GRANT_PERMISSIONS, GrantClaims, MAX_DISPATCH_GRANT_TTL,
+    MAX_STATUS_GRANT_TTL, ROOM_IDENTITY_FIELDS, constant_time_eq, decode_room_grant,
+    execution_policy, float_field, grant_secret, identity_from_body, issue_room_grant,
+    local_authority_gateway_id, local_room_catalog, sha256_hex, validate_identifier,
 };
-use ring::rand::{SecureRandom, SystemRandom};
+use hermes_sqlite::{
+    FindOrClose, SqliteRunStore, hosted_room_authority_permits, peer_room_grant_is_current,
+    reserve_peer_room, revoke_room_grant_scope, room_grant_is_revoked,
+};
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 
 use super::{GatewayState, auth_error, authorized};
-use crate::hosted_room::{link_modes_json, validate_room_link_url};
-
-const PROTOCOL_VERSION: i64 = 2;
-const MAX_TOKEN_BYTES: usize = 16 * 1024;
-const MAX_DISPATCH_GRANT_TTL_SECONDS: f64 = 24.0 * 60.0 * 60.0;
-const MAX_STATUS_GRANT_TTL_SECONDS: f64 = 30.0 * 24.0 * 60.0 * 60.0;
-const GRANT_PERMISSIONS: [&str; 4] = ["approve", "dispatch", "status", "stop"];
-const ROOM_IDENTITY_FIELDS: [&str; 5] = [
-    "room_id",
-    "home_install_id",
-    "authority_gateway_id",
-    "authority_epoch",
-    "member_id",
-];
-const EXPOSED_IDENTITY_FIELDS: [&str; 5] = [
-    "room_id",
-    "home_install_id",
-    "authority_gateway_id",
-    "authority_epoch",
-    "member_id",
-];
 
 fn now() -> f64 {
     SystemTime::now()
@@ -95,694 +74,11 @@ fn parse_json_object(body: &Bytes) -> Result<Map<String, Value>, Response> {
     }
 }
 
-fn canonical_json(value: &Value) -> String {
-    match value {
-        Value::Object(map) => {
-            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-            entries.sort_by(|left, right| left.0.cmp(right.0));
-            let fields = entries
-                .into_iter()
-                .map(|(key, value)| {
-                    format!(
-                        "{}:{}",
-                        serde_json::to_string(key).unwrap_or_default(),
-                        canonical_json(value)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            format!("{{{fields}}}")
-        }
-        Value::Array(items) => format!(
-            "[{}]",
-            items
-                .iter()
-                .map(canonical_json)
-                .collect::<Vec<_>>()
-                .join(",")
-        ),
-        other => serde_json::to_string(other).unwrap_or_default(),
-    }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn sha256_hex(data: &[u8]) -> String {
-    hex(&Sha256::digest(data))
-}
-
-fn b64url_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let a = chunk[0] as u32;
-        let b = chunk.get(1).copied().unwrap_or(0) as u32;
-        let c = chunk.get(2).copied().unwrap_or(0) as u32;
-        let triple = (a << 16) | (b << 8) | c;
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3f) as usize] as char);
-        }
-    }
-    out
-}
-
-fn b64url_decode(value: &str) -> Option<Vec<u8>> {
-    fn val(byte: u8) -> Option<u8> {
-        match byte {
-            b'A'..=b'Z' => Some(byte - b'A'),
-            b'a'..=b'z' => Some(byte - b'a' + 26),
-            b'0'..=b'9' => Some(byte - b'0' + 52),
-            b'-' | b'+' => Some(62),
-            b'_' | b'/' => Some(63),
-            _ => None,
-        }
-    }
-    let trimmed = value.trim_end_matches('=');
-    if trimmed.len() % 4 == 1 {
-        return None;
-    }
-    let bytes = trimmed.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
-    let mut i = 0;
-    while i < bytes.len() {
-        let a = val(bytes[i])? as u32;
-        let b = if i + 1 < bytes.len() {
-            val(bytes[i + 1])? as u32
-        } else {
-            0
-        };
-        let c = if i + 2 < bytes.len() {
-            val(bytes[i + 2])? as u32
-        } else {
-            0
-        };
-        let d = if i + 3 < bytes.len() {
-            val(bytes[i + 3])? as u32
-        } else {
-            0
-        };
-        let triple = (a << 18) | (b << 12) | (c << 6) | d;
-        out.push((triple >> 16) as u8);
-        if i + 2 < bytes.len() {
-            out.push((triple >> 8) as u8);
-        }
-        if i + 3 < bytes.len() {
-            out.push(triple as u8);
-        }
-        i += 4;
-    }
-    Some(out)
-}
-
-fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    let mut block = [0u8; 64];
-    if key.len() > 64 {
-        let digest = Sha256::digest(key);
-        block[..32].copy_from_slice(&digest);
-    } else {
-        block[..key.len()].copy_from_slice(key);
-    }
-    let mut inner = Sha256::new();
-    let mut outer = Sha256::new();
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for index in 0..64 {
-        ipad[index] ^= block[index];
-        opad[index] ^= block[index];
-    }
-    inner.update(ipad);
-    inner.update(message);
-    let inner_digest = inner.finalize();
-    outer.update(opad);
-    outer.update(inner_digest);
-    let digest = outer.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    out
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len() && bool::from(left.ct_eq(right))
-}
-
-fn launch_home(profile_root: &Path) -> PathBuf {
-    let root = profile_root
-        .canonicalize()
-        .unwrap_or_else(|_| profile_root.to_path_buf());
-    if root
-        .parent()
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str())
-        == Some("profiles")
-        && let Some(home) = root.parent().and_then(Path::parent)
-    {
-        return home.to_path_buf();
-    }
-    root
-}
-
-fn private_file_options(options: &mut fs::OpenOptions) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    #[cfg(not(unix))]
-    let _ = options;
-}
-
-fn grant_secret(profile_root: &Path) -> Result<Vec<u8>, String> {
-    let home = launch_home(profile_root);
-    fs::create_dir_all(&home).map_err(|error| error.to_string())?;
-    let path = home.join(".room-link-grant-secret");
-    let read = |path: &Path| -> Result<Vec<u8>, String> {
-        let bytes = fs::read(path).map_err(|error| error.to_string())?;
-        if bytes.len() != 32 {
-            return Err("gateway RoomLink secret is invalid".to_owned());
-        }
-        Ok(bytes)
-    };
-    let material = match read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if !path.exists() => {
-            let mut material = vec![0u8; 32];
-            SystemRandom::new()
-                .fill(&mut material)
-                .map_err(|_| "failed to generate room grant secret".to_owned())?;
-            let temporary = home.join(format!(
-                ".room-link-grant-secret.{}.{}",
-                std::process::id(),
-                uuid::Uuid::new_v4().simple()
-            ));
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            private_file_options(&mut options);
-            match options.open(&temporary) {
-                Ok(mut file) => {
-                    let _ = file.write_all(&material);
-                    let _ = file.sync_all();
-                    match fs::hard_link(&temporary, &path) {
-                        Ok(()) => {}
-                        Err(_) if path.exists() => {
-                            material = read(&path)?;
-                        }
-                        Err(_) => {
-                            // Filesystem without hard links: publish with create_new fallback.
-                            let mut fallback = fs::OpenOptions::new();
-                            fallback.write(true).create_new(true);
-                            private_file_options(&mut fallback);
-                            match fallback.open(&path) {
-                                Ok(mut file) => {
-                                    let _ = file.write_all(&material);
-                                    let _ = file.sync_all();
-                                }
-                                Err(_) => material = read(&path)?,
-                            }
-                        }
-                    }
-                    let _ = fs::remove_file(&temporary);
-                    material
-                }
-                Err(_) => {
-                    let _ = error;
-                    read(&path)?
-                }
-            }
-        }
-        Err(error) if error == "gateway RoomLink secret is invalid" => return Err(error),
-        Err(error) => return Err(error),
-    };
-    let derived = hmac_sha256(&material, b"hermes-hosted-room-installation-grant-v1");
-    Ok(derived.to_vec())
-}
-
-fn local_install_id(profile_root: &Path) -> Result<String, String> {
-    let home = launch_home(profile_root);
-    fs::create_dir_all(&home).map_err(|error| error.to_string())?;
-    let path = home.join("install_id");
-    let read = |path: &Path| -> Option<String> {
-        let text = fs::read_to_string(path).ok()?;
-        let value = text.trim().to_ascii_lowercase();
-        (value.len() == 32 && value.chars().all(|ch| ch.is_ascii_hexdigit())).then_some(value)
-    };
-    if let Some(existing) = read(&path) {
-        return Ok(existing);
-    }
-    let value = uuid::Uuid::new_v4().simple().to_string();
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    private_file_options(&mut options);
-    match options.open(&path) {
-        Ok(mut file) => {
-            let _ = file.write_all(format!("{value}\n").as_bytes());
-            let _ = file.sync_all();
-            Ok(value)
-        }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            read(&path).ok_or_else(|| "stable gateway install identity is unavailable".to_owned())
-        }
-        Err(error) => Err(error.to_string()),
-    }
-}
-
-fn local_authority_gateway_id(profile_root: &Path) -> Result<String, String> {
-    Ok(format!("install:{}", local_install_id(profile_root)?))
-}
-
 fn served_profile(state: &GatewayState) -> String {
     state
         .profile_name
         .clone()
         .unwrap_or_else(|| "default".to_owned())
-}
-
-fn validate_identifier(value: &str, label: &str) -> Result<String, String> {
-    let value = value.trim();
-    let mut chars = value.chars();
-    let valid_start = chars.next().is_some_and(|ch| ch.is_ascii_alphanumeric());
-    let valid_rest = chars
-        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | ':' | '@' | '/' | '-'));
-    if !valid_start || !valid_rest || value.len() > 256 {
-        return Err(format!("{label} is invalid"));
-    }
-    Ok(value.to_owned())
-}
-
-fn config_document(profile_root: &Path) -> Value {
-    let Ok(raw) = hermes_tools::profile_config::read_config(profile_root) else {
-        return json!({});
-    };
-    hermes_config::document::merged_config(&raw)
-        .or_else(|_| hermes_config::document::parse_document(&raw))
-        .unwrap_or_else(|_| json!({}))
-}
-
-fn identifier_list(value: &Value) -> Vec<String> {
-    value
-        .get("platform_toolsets")
-        .and_then(|toolsets| toolsets.get("api_server"))
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|item| !item.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_else(|| {
-            vec![
-                "bot_room".to_owned(),
-                "cronjob".to_owned(),
-                "file".to_owned(),
-                "memory".to_owned(),
-                "skills".to_owned(),
-                "terminal".to_owned(),
-                "todo".to_owned(),
-                "web".to_owned(),
-            ]
-        })
-}
-
-fn execution_policy(state: &GatewayState, target_profile: &str) -> Result<Value, String> {
-    let target_profile = validate_identifier(target_profile, "target_profile")?;
-    let document = config_document(&state.profile_root);
-    let mut toolsets: Vec<String> = identifier_list(&document)
-        .into_iter()
-        .filter_map(|name| validate_identifier(&name, "enabled_toolset").ok())
-        .filter(|name| hermes_config::toolsets::toolset_allowed_for_platform(name, "api_server"))
-        .collect();
-    toolsets.push("bot_room".to_owned());
-    toolsets.sort();
-    toolsets.dedup();
-    if toolsets.is_empty() || toolsets.len() > 128 {
-        return Err("enabled_toolsets are invalid".to_owned());
-    }
-    let configured_mode = document
-        .get("approvals")
-        .and_then(|approvals| approvals.get("mode"))
-        .and_then(Value::as_str)
-        .map(|mode| mode.trim().to_ascii_lowercase())
-        .unwrap_or_else(|| "smart".to_owned());
-    let approval_mode = if hermes_tools::write_file::process_yolo() {
-        "off".to_owned()
-    } else if matches!(configured_mode.as_str(), "manual" | "smart" | "off") {
-        configured_mode
-    } else {
-        "manual".to_owned()
-    };
-    let max_iterations = document
-        .get("agent")
-        .and_then(|agent| agent.get("max_turns"))
-        .and_then(Value::as_i64)
-        .filter(|value| *value > 0)
-        .unwrap_or(90);
-    let unsigned = json!({
-        "version": 1,
-        "target_profile": target_profile,
-        "enabled_toolsets": toolsets,
-        "approval_mode": approval_mode,
-        "max_iterations": max_iterations,
-    });
-    let digest = sha256_hex(canonical_json(&unsigned).as_bytes());
-    let mut policy = unsigned.as_object().cloned().unwrap_or_default();
-    policy.insert("policy_digest".to_owned(), json!(digest));
-    Ok(Value::Object(policy))
-}
-
-fn endpoint_mapping(state: &GatewayState, target_profile: &str) -> Value {
-    let env_override = std::env::var("HERMES_ROOM_LINK_URL").ok();
-    let own = config_document(&state.profile_root)
-        .get("gateway")
-        .and_then(|gateway| gateway.get("room_link_url"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-        .map(str::to_owned);
-    let mut configured = if let Some(override_url) = env_override {
-        Some(override_url)
-    } else if let Some(own) = own {
-        Some(own)
-    } else if target_profile != "default" {
-        let root = launch_home(&state.profile_root);
-        let root_doc = config_document(&root);
-        let root_url = root_doc
-            .get("gateway")
-            .and_then(|gateway| gateway.get("room_link_url"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|url| !url.is_empty())
-            .map(str::to_owned);
-        root_url.map(|url| format!("{}/p/{target_profile}", url.trim_end_matches('/')))
-    } else {
-        None
-    };
-    let Some(raw) = configured.take() else {
-        return json!({"available": false, "reason": "not_configured"});
-    };
-    match validate_room_link_url(&raw) {
-        Some((url, transport_security)) => json!({
-            "available": true,
-            "url": url,
-            "transport_security": transport_security,
-        }),
-        None => json!({"available": false, "reason": "invalid_configuration"}),
-    }
-}
-
-fn local_room_catalog(
-    state: &GatewayState,
-    target_profile: &str,
-    installation_id: &str,
-) -> Result<(Value, Value), String> {
-    let policy = execution_policy(state, target_profile)?;
-    if policy.get("approval_mode").and_then(Value::as_str) == Some("off") {
-        return Err("remote room execution requires manual or smart approvals".to_owned());
-    }
-    let installation_id = validate_identifier(installation_id, "installation_id")?;
-    let persistent_process = std::env::var("HERMES_DESKTOP").as_deref() != Ok("1");
-    let mut catalog = Map::new();
-    catalog.insert("installation_id".to_owned(), json!(installation_id));
-    catalog.insert("protocol_versions".to_owned(), json!([PROTOCOL_VERSION]));
-    catalog.insert("link_modes".to_owned(), link_modes_json());
-    catalog.insert("persistent_process".to_owned(), json!(persistent_process));
-    catalog.insert("text".to_owned(), json!(true));
-    catalog.insert("attachments".to_owned(), json!(false));
-    catalog.insert("execution_policy".to_owned(), policy.clone());
-    catalog.insert(
-        "endpoint".to_owned(),
-        endpoint_mapping(state, target_profile),
-    );
-    let mut unsigned = catalog.clone();
-    let digest = sha256_hex(canonical_json(&Value::Object(unsigned.clone())).as_bytes());
-    let _ = &mut unsigned;
-    catalog.insert("catalog_digest".to_owned(), json!(digest));
-    Ok((policy, Value::Object(catalog)))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn issue_room_grant(
-    secret: &[u8],
-    grant_id: &str,
-    identity: &RoomIdentity,
-    target_install_id: &str,
-    target_profile: &str,
-    execution_policy_digest: &str,
-    permissions: &[String],
-    issued_at: f64,
-    ttl_seconds: f64,
-    status_expires_at: Option<f64>,
-) -> Result<(String, Value), String> {
-    if secret.len() < 32 {
-        return Err("room grant secret must be at least 32 bytes".to_owned());
-    }
-    let bounded_status_expiry = status_expires_at.unwrap_or(issued_at + ttl_seconds);
-    if !issued_at.is_finite()
-        || ttl_seconds <= 0.0
-        || ttl_seconds > MAX_DISPATCH_GRANT_TTL_SECONDS
-        || !bounded_status_expiry.is_finite()
-        || bounded_status_expiry < issued_at + ttl_seconds
-        || bounded_status_expiry > issued_at + MAX_STATUS_GRANT_TTL_SECONDS
-    {
-        return Err("room grant lifetime is invalid".to_owned());
-    }
-    let mut allowed: Vec<String> = permissions.to_vec();
-    allowed.sort();
-    allowed.dedup();
-    if allowed.is_empty()
-        || allowed
-            .iter()
-            .any(|permission| !GRANT_PERMISSIONS.contains(&permission.as_str()))
-    {
-        return Err("room grant permissions are invalid".to_owned());
-    }
-    if execution_policy_digest.len() != 64
-        || !execution_policy_digest
-            .chars()
-            .all(|ch| ch.is_ascii_hexdigit())
-    {
-        return Err("execution_policy_digest must be a sha256 digest".to_owned());
-    }
-    let payload = json!({
-        "version": PROTOCOL_VERSION,
-        "grant_id": validate_identifier(grant_id, "grant_id")?,
-        "room_id": identity.room_id,
-        "home_install_id": identity.home_install_id,
-        "authority_gateway_id": identity.authority_gateway_id,
-        "authority_epoch": identity.authority_epoch,
-        "member_id": identity.member_id,
-        "target_install_id": target_install_id,
-        "target_profile": target_profile,
-        "execution_policy_digest": execution_policy_digest,
-        "permissions": allowed,
-        "issued_at": issued_at,
-        "expires_at": issued_at + ttl_seconds,
-        "status_expires_at": bounded_status_expiry,
-    });
-    let encoded_bytes = canonical_json(&payload).into_bytes();
-    let signature = hmac_sha256(secret, &encoded_bytes);
-    let token = format!(
-        "{}.{}",
-        b64url_encode(&encoded_bytes),
-        b64url_encode(&signature)
-    );
-    if token.len() > MAX_TOKEN_BYTES {
-        return Err("room grant is too large".to_owned());
-    }
-    Ok((token, payload))
-}
-
-#[derive(Clone, Debug)]
-struct RoomIdentity {
-    room_id: String,
-    home_install_id: String,
-    authority_gateway_id: String,
-    authority_epoch: i64,
-    member_id: String,
-}
-
-#[derive(Clone, Debug)]
-struct GrantClaims {
-    payload: Map<String, Value>,
-    issued_at: f64,
-    status_expires_at: f64,
-    permissions: Vec<String>,
-}
-
-impl GrantClaims {
-    fn identity(&self) -> Result<RoomIdentity, String> {
-        Ok(RoomIdentity {
-            room_id: self.text("room_id")?,
-            home_install_id: self.text("home_install_id")?,
-            authority_gateway_id: self.text("authority_gateway_id")?,
-            authority_epoch: self
-                .payload
-                .get("authority_epoch")
-                .and_then(Value::as_i64)
-                .ok_or("authority_epoch is invalid")?,
-            member_id: self.text("member_id")?,
-        })
-    }
-
-    fn text(&self, key: &str) -> Result<String, String> {
-        self.payload
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or_else(|| format!("{key} is invalid"))
-    }
-
-    fn scope(&self) -> Result<RoomGrantScope, String> {
-        Ok(RoomGrantScope {
-            room_id: self.text("room_id")?,
-            home_install_id: self.text("home_install_id")?,
-            authority_gateway_id: self.text("authority_gateway_id")?,
-            authority_epoch: self
-                .payload
-                .get("authority_epoch")
-                .and_then(Value::as_i64)
-                .ok_or("authority_epoch is invalid")?,
-            member_id: self.text("member_id")?,
-            target_install_id: self.text("target_install_id")?,
-            target_profile: self.text("target_profile")?,
-            issued_at: self.issued_at,
-        })
-    }
-
-    fn hard_expiry(&self) -> f64 {
-        self.status_expires_at
-    }
-}
-
-fn decode_room_grant(
-    secret: &[u8],
-    token: &str,
-    permission: &str,
-    at: f64,
-) -> Result<GrantClaims, String> {
-    if token.is_empty() || token.len() > MAX_TOKEN_BYTES {
-        return Err("room grant is invalid".to_owned());
-    }
-    let (encoded, supplied_signature) = token
-        .split_once('.')
-        .ok_or_else(|| "room grant is invalid".to_owned())?;
-    let encoded_bytes =
-        b64url_decode(encoded).ok_or_else(|| "room grant encoding is invalid".to_owned())?;
-    let supplied_signature = b64url_decode(supplied_signature)
-        .ok_or_else(|| "room grant encoding is invalid".to_owned())?;
-    let expected_signature = hmac_sha256(secret, &encoded_bytes);
-    if !constant_time_eq(&expected_signature, &supplied_signature) {
-        return Err("room grant signature is invalid".to_owned());
-    }
-    let payload: Value = serde_json::from_slice(&encoded_bytes)
-        .map_err(|_| "room grant payload is invalid".to_owned())?;
-    let Some(object) = payload.as_object().cloned() else {
-        return Err("room grant fields are invalid".to_owned());
-    };
-    let required: std::collections::HashSet<&str> = [
-        "version",
-        "grant_id",
-        "room_id",
-        "home_install_id",
-        "authority_gateway_id",
-        "authority_epoch",
-        "member_id",
-        "target_install_id",
-        "target_profile",
-        "execution_policy_digest",
-        "permissions",
-        "issued_at",
-        "expires_at",
-    ]
-    .into_iter()
-    .collect();
-    let keys: std::collections::HashSet<&str> = object.keys().map(String::as_str).collect();
-    let unknown = keys
-        .iter()
-        .any(|key| !required.contains(*key) && *key != "status_expires_at");
-    if !required.is_subset(&keys) || unknown {
-        return Err("room grant fields are invalid".to_owned());
-    }
-    let issued_at = object
-        .get("issued_at")
-        .and_then(Value::as_f64)
-        .ok_or_else(|| "room grant lifetime is invalid".to_owned())?;
-    let expires_at = object
-        .get("expires_at")
-        .and_then(Value::as_f64)
-        .ok_or_else(|| "room grant lifetime is invalid".to_owned())?;
-    let status_expires_at = object
-        .get("status_expires_at")
-        .and_then(Value::as_f64)
-        .unwrap_or(expires_at);
-    if !(issued_at.is_finite()
-        && expires_at.is_finite()
-        && status_expires_at.is_finite()
-        && issued_at < expires_at
-        && expires_at <= status_expires_at)
-    {
-        return Err("room grant lifetime is invalid".to_owned());
-    }
-    let operation_expiry = if matches!(permission, "approve" | "status" | "stop") {
-        status_expires_at
-    } else {
-        expires_at
-    };
-    if at < issued_at - 30.0 || at >= operation_expiry {
-        return Err("room grant is expired or not active".to_owned());
-    }
-    let permissions: Vec<String> = object
-        .get("permissions")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "room grant does not allow this operation".to_owned())?
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect();
-    if !permissions.iter().any(|item| item == permission) {
-        return Err("room grant does not allow this operation".to_owned());
-    }
-    for key in [
-        "grant_id",
-        "room_id",
-        "home_install_id",
-        "authority_gateway_id",
-        "member_id",
-        "target_install_id",
-        "target_profile",
-    ] {
-        let value = object
-            .get(key)
-            .and_then(Value::as_str)
-            .ok_or_else(|| format!("{key} is invalid"))?;
-        validate_identifier(value, key)?;
-    }
-    let epoch = object
-        .get("authority_epoch")
-        .and_then(Value::as_i64)
-        .filter(|value| *value >= 1)
-        .ok_or_else(|| "authority_epoch must be a positive integer".to_owned())?;
-    let _ = epoch;
-    let digest = object
-        .get("execution_policy_digest")
-        .and_then(Value::as_str)
-        .filter(|digest| digest.len() == 64 && digest.chars().all(|ch| ch.is_ascii_hexdigit()))
-        .ok_or_else(|| "execution_policy_digest must be a sha256 digest".to_owned())?;
-    let _ = digest;
-    Ok(GrantClaims {
-        payload: object,
-        issued_at,
-        status_expires_at,
-        permissions,
-    })
 }
 
 fn room_grant_token(headers: &HeaderMap) -> String {
@@ -894,59 +190,6 @@ fn verify_claims(
     Ok(claims)
 }
 
-fn identity_from_body(body: &Map<String, Value>) -> Result<RoomIdentity, String> {
-    let text = |key: &str| -> Result<String, String> {
-        let value = body.get(key).ok_or_else(|| format!("{key} is missing"))?;
-        let text = match value {
-            Value::String(text) => text.clone(),
-            Value::Number(number) => number.to_string(),
-            Value::Bool(true) => "True".to_owned(),
-            Value::Bool(false) => "False".to_owned(),
-            Value::Null => String::new(),
-            other => other.to_string(),
-        };
-        validate_identifier(&text, key)
-    };
-    let authority_epoch = match body.get("authority_epoch") {
-        Some(Value::Number(number)) => number
-            .as_i64()
-            .filter(|value| *value >= 1)
-            .ok_or_else(|| "authority_epoch must be a positive integer".to_owned())?,
-        Some(Value::String(text)) => text
-            .trim()
-            .parse::<i64>()
-            .ok()
-            .filter(|value| *value >= 1)
-            .ok_or_else(|| "authority_epoch must be a positive integer".to_owned())?,
-        Some(Value::Bool(true)) => 1,
-        Some(Value::Bool(false)) => {
-            return Err("authority_epoch must be a positive integer".to_owned());
-        }
-        _ => return Err("authority_epoch must be a positive integer".to_owned()),
-    };
-    Ok(RoomIdentity {
-        room_id: text("room_id")?,
-        home_install_id: text("home_install_id")?,
-        authority_gateway_id: text("authority_gateway_id")?,
-        authority_epoch,
-        member_id: text("member_id")?,
-    })
-}
-
-fn float_field(value: Option<&Value>) -> Result<Option<f64>, String> {
-    let Some(value) = value.filter(|value| !value.is_null()) else {
-        return Ok(None);
-    };
-    let number = match value {
-        Value::Number(number) => number.as_f64(),
-        Value::String(text) => text.trim().parse::<f64>().ok(),
-        _ => None,
-    }
-    .filter(|number| number.is_finite())
-    .ok_or_else(|| "numeric value is invalid".to_owned())?;
-    Ok(Some(number))
-}
-
 /// `POST /v1/room-members/invitations`.
 pub(super) async fn issue_invitation(
     State(state): State<GatewayState>,
@@ -996,11 +239,11 @@ pub(super) async fn issue_invitation(
             return Err("room authority changed".to_owned());
         }
         let ttl = float_field(map.get("ttl_seconds"))?.unwrap_or(3600.0);
-        if !(60.0..=MAX_DISPATCH_GRANT_TTL_SECONDS).contains(&ttl) {
+        if !(60.0..=MAX_DISPATCH_GRANT_TTL).contains(&ttl) {
             return Err("ttl_seconds must be between 60 and 86400".to_owned());
         }
         let status_ttl = float_field(map.get("status_ttl_seconds"))?.unwrap_or(ttl);
-        if !(ttl..=MAX_STATUS_GRANT_TTL_SECONDS).contains(&status_ttl) {
+        if !(ttl..=MAX_STATUS_GRANT_TTL).contains(&status_ttl) {
             return Err(
                 "status_ttl_seconds must be at least ttl_seconds and no more than 2592000"
                     .to_owned(),
@@ -1015,7 +258,8 @@ pub(super) async fn issue_invitation(
             })
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| format!("grant-{}", uuid::Uuid::new_v4().simple()));
-        let (policy, catalog) = local_room_catalog(&state, &profile, &target_install_id)?;
+        let (policy, catalog) =
+            local_room_catalog(&state.profile_root, &profile, &target_install_id)?;
         let policy_digest = policy
             .get("policy_digest")
             .and_then(Value::as_str)
@@ -1077,8 +321,8 @@ pub(super) async fn capabilities(
     let result = (|| -> Result<Value, GrantError> {
         let claims = verify_claims(&state, &headers, "status")?;
         let (profile, installation_id) = local_target(&state, &claims)?;
-        let (_, catalog) =
-            local_room_catalog(&state, &profile, &installation_id).map_err(GrantError::Invalid)?;
+        let (_, catalog) = local_room_catalog(&state.profile_root, &profile, &installation_id)
+            .map_err(GrantError::Invalid)?;
         let mut response = Map::new();
         response.insert(
             "object".to_owned(),
@@ -1124,14 +368,15 @@ pub(super) async fn refresh(
         let remaining = hard_expiry - at;
         let requested = float_field(map.get("ttl_seconds"))
             .map_err(GrantError::Invalid)?
-            .unwrap_or(MAX_DISPATCH_GRANT_TTL_SECONDS);
+            .unwrap_or(MAX_DISPATCH_GRANT_TTL);
         if remaining <= 0.0 || requested <= 0.0 {
             return Err(GrantError::Invalid(
                 "room grant renewal horizon expired".to_owned(),
             ));
         }
-        let dispatch_ttl = requested.min(MAX_DISPATCH_GRANT_TTL_SECONDS).min(remaining);
-        let policy = execution_policy(&state, &profile).map_err(GrantError::Invalid)?;
+        let dispatch_ttl = requested.min(MAX_DISPATCH_GRANT_TTL).min(remaining);
+        let policy =
+            execution_policy(&state.profile_root, &profile).map_err(GrantError::Invalid)?;
         let policy_digest = policy
             .get("policy_digest")
             .and_then(Value::as_str)
@@ -1536,7 +781,8 @@ pub(super) async fn normalize_run_dispatch(
         if target_profile != profile || target_install_id != installation_id {
             return Err("room dispatch target does not match this profile".to_owned());
         }
-        let (policy, catalog) = local_room_catalog(state, &profile, &installation_id)?;
+        let (policy, catalog) =
+            local_room_catalog(&state.profile_root, &profile, &installation_id)?;
         let policy_digest = policy
             .get("policy_digest")
             .and_then(Value::as_str)

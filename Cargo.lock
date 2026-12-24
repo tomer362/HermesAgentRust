@@ -1120,6 +1120,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "futures-util",
  "hermes-config",
@@ -1128,6 +1129,8 @@ dependencies = [
  "hermes-runtime",
  "hermes-sqlite",
  "hermes-tools",
+ "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
@@ -1204,6 +1207,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rusqlite",
+ "rustls",
  "saphyr",
  "saphyr-parser",
  "serde",
@@ -1213,10 +1217,12 @@ dependencies = [
  "subtle",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "toml",
  "unicode-normalization",
  "uuid",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

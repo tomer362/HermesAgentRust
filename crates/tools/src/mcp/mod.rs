@@ -18,6 +18,8 @@ pub mod client;
 pub mod config;
 pub mod content;
 pub mod events;
+pub mod host;
+pub mod inbound;
 pub mod interactive;
 pub mod oauth;
 pub mod oauth_session;
@@ -54,17 +56,26 @@ pub use config::{
     ServerConfig, ToolFilter, TrustTier, load_servers, parse_servers, parse_servers_with,
     parse_servers_with_profile, render_text, try_load_servers,
 };
-pub use content::{CallToolResult, sanitize_error, tool_error_json};
+pub use content::{
+    CallToolResult, MCP_MEDIA_MAX_B64_CHARS, MCP_MEDIA_MAX_BYTES, ValidatedMedia, base_media_mime,
+    sanitize_error, tool_error_json, validate_media_block, validate_resource_blob,
+};
 pub use events::{
     EventConsentRequest, EventsConsentHandler, FnEventsConsent, callback_base, new_webhook_secret,
     refresh_due_at, refresh_server_subscriptions, refresh_sleep_seconds, route_name,
 };
+pub use host::{
+    HostElicitationHandler, HostInteractiveRegistry, HostSamplingHandler, MAX_PENDING_HOST_REQUESTS,
+};
+pub use inbound::{CancelledNotification, FrameReplySink, InboundDispatcher, ReplySink};
 pub use interactive::{
     AsyncFnSamplingHandler, ElicitationAction, ElicitationHandler, ElicitationRequest,
-    ElicitationResponse, FnElicitationHandler, FnSamplingHandler, FnServerRequestHandler,
-    InteractiveMetrics, SafeElicitationPolicy, SamplingHandler, SamplingRequest, SamplingResponse,
-    ScriptedSamplingHandler, ServerRequestHandler, format_elicitation_summary,
-    safe_consent_content, validate_sampling_response,
+    ElicitationResponse, FnElicitationHandler, FnProgressHandler, FnRootsProvider,
+    FnSamplingHandler, FnServerRequestHandler, InteractiveMetrics, McpRoot, ProgressHandler,
+    ProgressUpdate, RootsProvider, SafeElicitationPolicy, SamplingHandler, SamplingRequest,
+    SamplingResponse, ScriptedSamplingHandler, ServerRequestHandler, format_elicitation_summary,
+    safe_consent_content, validate_elicitation_content, validate_root_uri,
+    validate_sampling_response,
 };
 pub use oauth::{
     AuthorizationPrompt, AuthorizationPromptFn, CIMD_CLIENT_METADATA_URL, CIMD_PORTS,
@@ -78,7 +89,12 @@ pub use oauth_session::{
     FLOW_TTL_SECS, FlowStart, FlowStatus, MAX_PENDING_FLOWS, OAuthFlowRegistry,
     validate_client_redirect_uri,
 };
-pub use protocol::{FrameTransport, InMemoryServer, InMemoryTransport};
+pub use protocol::{
+    FrameTransport, InMemoryServer, InMemoryTransport, JSONRPC_UNSUPPORTED_PROTOCOL_VERSION,
+    ProtocolMode, STATELESS_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS,
+    is_acceptable_discover_version, is_modern_handshake_rejection, is_supported_protocol_version,
+    result_protocol_version,
+};
 pub use registry::{McpServerConnection, McpTool, McpToolSet, builtin_tool_names};
 pub use schema::{
     AdaptedTool, adapt_server_tools, adapt_tool, adapt_utility_tool, normalize_input_schema,

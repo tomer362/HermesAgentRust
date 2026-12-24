@@ -11,6 +11,7 @@
 
 pub mod bridge;
 pub mod client;
+pub mod commands;
 pub mod content;
 pub mod editor_mcp;
 pub mod fs;
@@ -19,6 +20,7 @@ pub mod permissions;
 pub mod protocol;
 pub mod runner;
 pub mod server;
+pub mod session_config;
 pub mod updates;
 
 pub use editor_mcp::{EditorMcpSelection, validate_editor_mcp, validate_editor_mcp_object};

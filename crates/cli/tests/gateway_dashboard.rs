@@ -982,3 +982,136 @@ async fn dashboard_public_bind_reports_auth_required_and_withholds_host_detail()
         .unwrap();
     assert_eq!(response.status(), 200);
 }
+
+#[tokio::test]
+async fn dashboard_browser_connect_route_publishes_and_clears_live_override() {
+    const TOKEN: &str = "dashboard-session-token-32-characters";
+    let state = tempdir().unwrap();
+    seed_profile(state.path(), None);
+    let (_child, base, _stderr) = spawn_gateway(state.path(), "127.0.0.1", TOKEN, &[]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdp_addr = listener.local_addr().unwrap();
+    let cdp_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let Ok(count) = stream.read(&mut chunk).await else {
+                    return;
+                };
+                if count == 0 {
+                    return;
+                }
+                request.extend_from_slice(&chunk[..count]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let body = json!({
+                "webSocketDebuggerUrl": format!("ws://{cdp_addr}/devtools/browser/fake-id")
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let status: Value = client
+        .get(format!("{base}/api/tools/browser/status"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["connected"], false);
+    assert_eq!(status["source"], "none");
+    assert!(status["cloud_providers"].is_array());
+
+    let response = client
+        .post(format!("{base}/api/tools/browser/connect"))
+        .bearer_auth(TOKEN)
+        .json(&json!({"url": format!("http://{cdp_addr}")}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let connected: Value = response.json().await.unwrap();
+    assert_eq!(connected["connected"], true);
+    assert_eq!(
+        connected["url"],
+        format!("ws://{cdp_addr}/devtools/browser/fake-id")
+    );
+    assert_eq!(connected["status"]["source"], "live_connect");
+
+    let connected_status: Value = client
+        .get(format!("{base}/api/tools/browser/status"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(connected_status["connected"], true);
+    assert_eq!(connected_status["live"], connected["url"]);
+
+    let response = client
+        .post(format!("{base}/api/tools/browser/connect"))
+        .bearer_auth(TOKEN)
+        .json(&json!({"url": "ftp://invalid.example"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    let rejected: Value = response.json().await.unwrap();
+    assert_eq!(rejected["connected"], false);
+
+    let disconnected: Value = client
+        .post(format!("{base}/api/tools/browser/disconnect"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(disconnected["connected"], false);
+    assert_eq!(disconnected["status"]["source"], "none");
+
+    let computer_use: Value = client
+        .get(format!("{base}/api/tools/computer-use/status"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(computer_use["status"]["platform_supported"].is_boolean());
+    assert_eq!(
+        computer_use["permission_capabilities"]["permission_mode"],
+        "standard"
+    );
+
+    let unauthenticated = client
+        .get(format!("{base}/api/tools/browser/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthenticated.status(), 401);
+    cdp_task.abort();
+}

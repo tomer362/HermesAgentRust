@@ -6,9 +6,9 @@ Upstream sources at pinned `403e21026342e4fb5856fee10926213e10b9e678`:
 `tools/computer_use/*`, `browser/*`, `agent/vault_store.py`, `utils/url_safety.py` and the
 `browser`, `browser-cdp`, `browser-use`, `computer_use` toolsets.
 
-This branch adds a bounded model-facing browser/desktop slice backed by a real plaintext
-`ws://` CDP WebSocket client and an injectable computer-use backend, with loopback fake-CDP
-tests.
+This branch adds a bounded model-facing browser/desktop slice backed by a real `ws://`/`wss://`
+CDP WebSocket client (with HTTP CONNECT proxy support) and an injectable computer-use backend,
+with deterministic loopback fake-CDP/fake-driver/fake-process tests.
 
 ## Implemented
 
@@ -74,18 +74,60 @@ tests.
   `crates/config/src/browser.rs`, and registry/config/effect/approval/fake-backend tests in
   `crates/tools/tests/browser_computer_use.rs`.
 
+- **Launcher/backend seams** (`crates/tools/src/browser/launch.rs`, `overrides.rs`,
+  `cloud.rs`): pure Chromium argv builder (base flags, packaged-only/macOS flags,
+  `--disable-features=` merging, sandbox-bypass host policy), Chromium/Lightpanda executable
+  discovery, cross-platform process spawner with detached process group/log redirection,
+  `DevToolsActivePort` parsing, bounded readiness wait with cleanup on failure, per-profile
+  launch records and parent-first stop/kill cleanup. Live `/browser connect` override registry is
+  profile-scoped with generation counters and wins over `BROWSER_CDP_URL`/`browser.cdp_url`;
+  `/browser connect|disconnect|status` is wired into interactive CLI, `hermes browser
+  connect|disconnect|status` persists/clears `browser.cdp_url`, and dashboard routes
+  `GET /api/tools/browser/status`, `POST /api/tools/browser/connect|disconnect` and
+  `GET /api/tools/computer-use/status` are authenticated by the existing dashboard gate.
+  Cloud browser seams implement Browserbase (including 402 keepAlive/proxies fallback),
+  Browser Use (`nous` normalization) and Firecrawl request/response shapes plus release calls
+  over an injectable `CloudApi`/`FakeCloudApi`; `browser.cloud_provider` is parsed/schema-listed.
+- **CDP WSS/TLS/proxy** (`browser/cdp.rs`): `wss://` endpoints via rustls + webpki roots (strict
+  certificate verification, no downgrade), HTTP CONNECT proxy for non-loopback targets honoring
+  `HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY` (loopback always bypassed, Basic proxy auth), tested
+  through a loopback CONNECT tunnel fake CDP server.
+- **`browser_exec` harness** (`browser/harness.rs`): workspace `.hermes-session.json` target
+  persistence validated against `Target.getTargets` on a fresh `Browser`, allowlisted
+  `import`/`from ... import` statements (bounded no-op; unknown modules refused), simple
+  variable assignments and `+ - * / %`/`len`/`str`/`int` expressions, and `capture_screenshot`
+  PNG downscaling (`max_dimension`) + optional base64 `data:` attachment via the crate's
+  pure-Rust image codec (undecodable bytes pass through to the path without failing).
+- **`computer_use` cua-driver seams** (`computer_use/{driver,mcp,permissions}.rs`): manifest
+  0.20 runtime-contract check (`binary_version`, `mcp_invocation`, required verb flags) with
+  `HERMES_CUA_DRIVER_CMD`/PATH resolution and secret-stripped child env; JSON-RPC 2.0 MCP stdio
+  transport + injectable `FakeMcpTransport`; `CuaDriverMcpBackend` mapping capture/clicks/drag/
+  scroll/type/key/set_value/focus/list and structured verdicts to `ComputerUseBackend`;
+  macOS TCC + doctor readiness payload, stale-TCC hint, and bounded permission-mode/capability
+  manifest validation; `hermes computer-use status` / `permissions status` (`--json`).
+  The default `ComputerUse::new` still fails closed; hosts/tests inject a backend.
+- **Config/doctor**: `browser.cloud_provider` in parser/schema/defaults; `hermes doctor --live`
+  probes the configured/live CDP endpoint (or `HERMES_DOCTOR_LIVE_BROWSER_URL`) for
+  `/json/version` or a full DevTools socket instead of always skipping.
+
 ## Remaining gaps
 
-- **Browser launcher/backends**: no packaged Chromium launcher, Lightpanda engine, real-profile
-  copy/consent flow, cloud providers (Browserbase/Browser Use/Firecrawl/Nous gateway),
-  local hybrid sidecar routing, `BU_*` environment contract, process-group daemon ownership,
-  `/browser connect` live override registry, or Browser Use Python harness execution. Only an
-  operator-configured CDP endpoint is driven. Discovery is limited to `/json/version` and
-  plaintext `ws://` (no `wss://` TLS or proxy bypass).
-- **`browser_exec`**: upstream's full Python harness and its helper library are not embedded;
-  this port provides a bounded line-oriented helper subset. HTTP-context/session persistence
-  is per-process in-memory (not daemon-backed), there is no native multimodal screenshot
-  attachment/resizing, and arbitrary Python top-level expressions/imports are unsupported.
+- **Browser launcher/backends**: launcher seams exist, but `browser_exec` does not yet
+  auto-launch Chromium/Lightpanda from the session layer, auto-install PM Chromium, harvest
+  `DevToolsActivePort` from a real browser during doctor `--live`, copy/consent the real profile,
+  run cross-process launcher holder leases/reaping, or wire cloud provider sessions into
+  `browser_exec` lifecycle (the cloud seam is API/session create+release only; managed Nous
+  gateway auth/idempotency keys and hybrid local sidecar routing are not ported). `/browser
+  connect` validates/probes an existing endpoint but does not launch a local debug browser when
+  the default port is unreachable. Proxy support is HTTP CONNECT only (no TLS-to-proxy, system
+  proxy discovery or client certs); Lightpanda's `--http-cache-dir` support probe and orphan
+  reaper are not ported. Browser Use Python harness/daemon and `BU_*` env contract are absent.
+- **`browser_exec`**: still a bounded line-oriented subset (no embedded Python/daemon): target
+  persistence is a workspace manifest (targets are shared across processes by session name,
+  which is weaker than daemon-private sessions); imports are allowlisted no-ops and expressions
+  cover only simple literals/variables/basic operators; screenshots use the pure-Rust PNG/BMP
+  codec (other raster formats pass through unresized) and attach as JSON data URLs rather than
+  native multimodal content blocks.
 - **`browser_cdp`**: no OOPIF live supervisor routing for `frame_id` (treated as a target
   attachment), no cloud signed-URL refresh, no CDP event streaming beyond the dialog
   supervisor. Private-page targeting guards for browser-level/worker calls do not yet probe
@@ -100,12 +142,15 @@ tests.
   payment/address field fills, trusted typing/read-back verification, focus-page tab
   selection, preview/plugin page backends, human-lease fencing and saved-login CLI commands
   are not ported.
-- **`computer_use`**: no `cua-driver` MCP binary transport/daemon, macOS TCC permission
-  doctor/grant, AX tree capture/downscaling/image persistence, screenshot dedup across
-  sessions, Bot Desktop lease/autostart integration, plugin backend registry, or platform
-  display checks. The default backend fails closed; tests/hosts inject a backend.
+- **`computer_use`**: cua-driver stdio MCP transport and backend mapping exist, but `install`,
+  `doctor` (health_report MCP matrix), macOS `permissions grant` via LaunchServices, private
+  embedded daemon modes/signing validation, capability element tokens/stale-element handling,
+  AX tree Markdown fallback, screenshot dedup/persistence/downscaling, cursor overlay tuning,
+  Bot Desktop lease/autostart, plugin backend registry and platform display checks remain
+  unported. The default backend still fails closed; hosts/tests inject `CuaDriverMcpBackend` or
+  a fake backend.
 - **Config/CLI surfaces**: `hermes tools` now has a numbered interactive picker for the
-  port-supported providers (see `docs/parity/TOOLS_CONFIG_UI_PARITY.md`); `hermes computer-use`
-  and `hermes browser connect` subcommands, browser package downloads, `browser.*`
-  migration/doctor live probe and config setter validation beyond the existing schema remain
-  upstream-only.
+  port-supported providers (see `docs/parity/TOOLS_CONFIG_UI_PARITY.md`); `browser.connect`
+  CLI/slash/dashboard commands and `computer-use status` exist, while browser package
+  downloads, `computer-use install/doctor/permissions grant`, static browser/computer-use
+  config validation beyond the schema, and saved-login CLI flows remain upstream-only.

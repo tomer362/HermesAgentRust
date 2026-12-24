@@ -12,6 +12,7 @@ mod checkpoints_cmd;
 mod clipboard_cmd;
 mod compaction;
 mod completion;
+mod computer_use_cmd;
 mod config_cmd;
 mod config_interactive;
 mod connectors_cmd;
@@ -613,10 +614,15 @@ enum Action {
         #[command(subcommand)]
         action: Option<connectors_cmd::ConnectorsAction>,
     },
-    /// Real-profile browsing helpers.
+    /// Browser automation helpers: connect/status CDP or manage real-profile browsing.
     Browser {
         #[command(subcommand)]
         action: Option<browser_cmd::BrowserAction>,
+    },
+    /// Manage the Computer Use (cua-driver) backend status and permissions.
+    ComputerUse {
+        #[command(subcommand)]
+        action: Option<computer_use_cmd::ComputerUseAction>,
     },
     /// Interactively browse stored sessions and pick one to resume.
     Browse {
@@ -2780,6 +2786,7 @@ async fn run() -> Result<()> {
                 .await?;
             } else {
                 let input = query.map_or(TurnInput::Retry, TurnInput::New);
+                let show_reasoning = profile_config.display.show_for_platform(Some("cli"));
                 tools.begin_turn();
                 let result = {
                     let mut tracked =
@@ -2797,6 +2804,7 @@ async fn run() -> Result<()> {
                         Duration::from_secs(60),
                         compaction,
                         json,
+                        show_reasoning,
                     )
                     .await
                 };
@@ -4156,7 +4164,12 @@ async fn run() -> Result<()> {
             connectors_cmd::run(&root, action)?;
         }
         Action::Browser { action } => {
-            browser_cmd::run(action)?;
+            let root = profiles.select(cli.profile.as_deref())?;
+            browser_cmd::run(&root, action).await?;
+        }
+        Action::ComputerUse { action } => {
+            let root = profiles.select(cli.profile.as_deref())?;
+            computer_use_cmd::run(&root, action)?;
         }
         Action::Browse { source, limit, all } => {
             sessions_cmd::browse(&profiles, cli.profile.as_deref(), source, limit, all).await?;
@@ -4559,6 +4572,7 @@ async fn run_one_turn(
     timeout: Duration,
     compaction: Option<hermes_runtime::compaction::CompactionPolicy>,
     json: bool,
+    show_reasoning: bool,
 ) -> Result<String> {
     let session_label = session.id().as_str().to_owned();
     let _ = logs_cmd::append(root, "INFO", "agent", &session_label, "turn started");
@@ -4583,7 +4597,7 @@ async fn run_one_turn(
             compaction,
         },
     );
-    let output = tokio::task::spawn_blocking(move || render(receiver, json));
+    let output = tokio::task::spawn_blocking(move || render(receiver, json, show_reasoning));
     let (result, output) = tokio::join!(run, output);
     signal.abort();
     match result {
@@ -4617,25 +4631,64 @@ async fn run_one_turn(
             output??;
             let id = session.id().as_str().escape_debug();
             let _ = logs_cmd::append(root, "ERROR", "agent", session.id().as_str(), "turn failed");
-            Err(anyhow::Error::from(error)).with_context(|| format!("session {id}"))
+            let mut failure = anyhow::Error::from(error);
+            let home = root.display().to_string();
+            let guidance = failure
+                .downcast_ref::<hermes_runtime::TurnError>()
+                .and_then(|turn_error| {
+                    hermes_runtime::reasoning_timeout::thinking_timeout_guidance_for_error(
+                        turn_error,
+                        model.provider().unwrap_or("provider"),
+                        model.name().unwrap_or_default(),
+                        &home,
+                    )
+                });
+            if let Some(guidance) = guidance {
+                failure = failure.context(guidance);
+            }
+            Err(failure.context(format!("session {id}")))
         }
     }
 }
 
-fn render(mut events: mpsc::Receiver<TurnEvent>, json: bool) -> Result<()> {
+fn render(mut events: mpsc::Receiver<TurnEvent>, json: bool, show_reasoning: bool) -> Result<()> {
     let mut open_text_line = false;
+    let mut reasoning_open = false;
     while let Some(event) = events.blocking_recv() {
-        if !json {
-            match &event {
-                TurnEvent::Text { delta } if !delta.is_empty() => {
-                    open_text_line = !delta.ends_with('\n');
+        match &event {
+            TurnEvent::Reasoning { delta } => {
+                if !show_reasoning {
+                    continue;
                 }
-                TurnEvent::ToolStarted { .. } | TurnEvent::ToolBlocked { .. } if open_text_line => {
-                    writeln!(io::stdout().lock())?;
-                    open_text_line = false;
+                if !json && !delta.is_empty() {
+                    let mut stdout = io::stdout().lock();
+                    if !reasoning_open {
+                        write!(stdout, "[thinking] ")?;
+                        reasoning_open = true;
+                    }
+                    write!(stdout, "{delta}")?;
+                    stdout.flush()?;
+                    drop(stdout);
+                    continue;
                 }
-                _ => {}
             }
+            TurnEvent::Text { delta } if !json && !delta.is_empty() => {
+                if reasoning_open {
+                    let mut stdout = io::stdout().lock();
+                    writeln!(stdout)?;
+                    reasoning_open = false;
+                }
+                open_text_line = !delta.ends_with('\n');
+            }
+            TurnEvent::ToolStarted { .. } | TurnEvent::ToolBlocked { .. }
+                if !json && (open_text_line || reasoning_open) =>
+            {
+                let mut stdout = io::stdout().lock();
+                writeln!(stdout)?;
+                open_text_line = false;
+                reasoning_open = false;
+            }
+            _ => {}
         }
         write_event(event, json)?;
     }
@@ -4658,7 +4711,8 @@ fn write_event(event: TurnEvent, json: bool) -> Result<()> {
                     session_id.as_str().escape_debug()
                 )?;
             }
-            TurnEvent::ToolStarted { .. }
+            TurnEvent::Reasoning { .. }
+            | TurnEvent::ToolStarted { .. }
             | TurnEvent::ToolFinished { .. }
             | TurnEvent::ToolBlocked { .. }
             | TurnEvent::Usage { .. } => {}

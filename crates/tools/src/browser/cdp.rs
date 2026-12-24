@@ -1,23 +1,26 @@
 //! Minimal pure-Tokio WebSocket + Chrome DevTools Protocol client.
 //!
-//! Bounded to plaintext `ws://` endpoints (CDP loopback / local test servers). TLS (`wss://`)
-//! and proxy negotiation are intentionally not implemented in this slice; discovery and endpoint
-//! resolution reject them with a clear error instead of silently downgrading.
+//! Supports plaintext `ws://` and TLS `wss://` endpoints (rustls + webpki roots), plus an
+//! HTTP CONNECT proxy for non-loopback targets honoring `HTTP(S)_PROXY`/`ALL_PROXY` and
+//! `NO_PROXY` (loopback always bypasses proxies). Discovery and endpoint resolution reject
+//! unsupported schemes with a clear error instead of silently downgrading.
 
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use regex::Regex;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, WriteHalf};
 use tokio::net::TcpStream;
-use tokio::net::tcp::OwnedWriteHalf;
 use tokio::sync::{Mutex, broadcast, oneshot};
 use tokio::task::JoinHandle;
+use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -79,9 +82,10 @@ pub fn redact_cdp_url(value: &str) -> String {
         .into_owned()
 }
 
-/// True for endpoints this client can dial directly.
+/// True for endpoints this client can dial directly (`ws://` or `wss://`).
 pub fn is_supported_ws_url(url: &str) -> bool {
-    url.trim().to_ascii_lowercase().starts_with("ws://")
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("ws://") || lower.starts_with("wss://")
 }
 
 #[derive(Clone, Debug)]
@@ -89,20 +93,18 @@ struct WsTarget {
     host: String,
     port: u16,
     path: String,
+    secure: bool,
 }
 
 fn parse_ws_url(url: &str) -> Result<WsTarget, String> {
     let trimmed = url.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("wss://") {
-        return Err(
-            "wss:// CDP endpoints are not supported by this bounded client; use a local ws:// endpoint"
-                .to_owned(),
-        );
-    }
-    let Some(rest) = trimmed.strip_prefix("ws://") else {
+    let (rest, secure, default_port) = if let Some(rest) = trimmed.strip_prefix("ws://") {
+        (rest, false, 80u16)
+    } else if let Some(rest) = trimmed.strip_prefix("wss://") {
+        (rest, true, 443u16)
+    } else {
         return Err(format!(
-            "CDP endpoint is not a ws:// URL: {}",
+            "CDP endpoint is not a ws:// or wss:// URL: {}",
             redact_cdp_url(trimmed)
         ));
     };
@@ -121,7 +123,7 @@ fn parse_ws_url(url: &str) -> Result<WsTarget, String> {
             Some(port) => port
                 .parse::<u16>()
                 .map_err(|_| "CDP endpoint has an invalid port".to_owned())?,
-            None if tail.is_empty() => 80,
+            None if tail.is_empty() => default_port,
             None => return Err("CDP endpoint host is invalid".to_owned()),
         };
         (host.to_owned(), port)
@@ -131,7 +133,7 @@ fn parse_ws_url(url: &str) -> Result<WsTarget, String> {
             .map_err(|_| "CDP endpoint has an invalid port".to_owned())?;
         (host.to_owned(), port)
     } else {
-        (authority.to_owned(), 80)
+        (authority.to_owned(), default_port)
     };
     if host.is_empty() {
         return Err("CDP endpoint has no host".to_owned());
@@ -141,7 +143,12 @@ fn parse_ws_url(url: &str) -> Result<WsTarget, String> {
     } else {
         path.to_owned()
     };
-    Ok(WsTarget { host, port, path })
+    Ok(WsTarget {
+        host,
+        port,
+        path,
+        secure,
+    })
 }
 
 // ── SHA-1 (RFC 3174) for the WebSocket accept key ────────────────────────────────────────────
@@ -302,8 +309,281 @@ pub(crate) async fn read_frame<R: AsyncReadExt + Unpin>(
     }))
 }
 
+trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncReadWrite for T {}
+
+struct BoxedIo(Box<dyn AsyncReadWrite>);
+
+impl AsyncRead for BoxedIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for BoxedIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut *self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.0).poll_shutdown(cx)
+    }
+}
+
+type BoxedWriter = WriteHalf<BoxedIo>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProxyConfig {
+    host: String,
+    port: u16,
+    authorization: Option<String>,
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let host = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    matches!(host.as_str(), "localhost" | "::1" | "0:0:0:0:0:0:0:1")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn no_proxy_matches(raw: &str, host: &str, port: u16) -> bool {
+    let host = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    for entry in raw.split(',') {
+        let entry = entry.trim().to_ascii_lowercase();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry == "*" {
+            return true;
+        }
+        let entry = entry.strip_prefix('.').unwrap_or(&entry).to_owned();
+        let (pattern, entry_port) = match entry.rsplit_once(':') {
+            Some((pattern, port_text))
+                if !pattern.contains(':') && port_text.parse::<u16>().is_ok() =>
+            {
+                (pattern.to_owned(), port_text.parse::<u16>().ok())
+            }
+            _ => (entry, None),
+        };
+        if entry_port.is_some_and(|entry_port| entry_port != port) {
+            continue;
+        }
+        if host == pattern || host.ends_with(&format!(".{pattern}")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_proxy_url(raw: &str) -> Result<ProxyConfig, String> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("HTTP://"))
+        .ok_or_else(|| {
+            "CDP proxy must be an http:// proxy URL (TLS to the proxy is not supported)".to_owned()
+        })?;
+    let (authority, _) = rest.split_once('/').unwrap_or((rest, ""));
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((userinfo, hostport)) => (Some(userinfo), hostport),
+        None => (None, authority),
+    };
+    if hostport.is_empty() {
+        return Err("CDP proxy URL has no host".to_owned());
+    }
+    let (host, port) = if let Some(stripped) = hostport.strip_prefix('[') {
+        let (host, tail) = stripped
+            .split_once(']')
+            .ok_or_else(|| "CDP proxy URL has an unterminated IPv6 host".to_owned())?;
+        let port = match tail.strip_prefix(':') {
+            Some(port) => port
+                .parse::<u16>()
+                .map_err(|_| "CDP proxy URL has an invalid port".to_owned())?,
+            None => 8080,
+        };
+        (host.to_owned(), port)
+    } else if let Some((host, port)) = hostport.rsplit_once(':') {
+        let port = port
+            .parse::<u16>()
+            .map_err(|_| "CDP proxy URL has an invalid port".to_owned())?;
+        (host.to_owned(), port)
+    } else {
+        (hostport.to_owned(), 8080)
+    };
+    if host.is_empty() {
+        return Err("CDP proxy URL has no host".to_owned());
+    }
+    let authorization = userinfo.map(|userinfo| {
+        let decoded = userinfo.replace("%3A", ":").replace("%40", "@");
+        format!("Basic {}", BASE64.encode(decoded))
+    });
+    Ok(ProxyConfig {
+        host,
+        port,
+        authorization,
+    })
+}
+
+fn proxy_from_env(
+    host: &str,
+    port: u16,
+    secure: bool,
+    env: &(dyn Fn(&str) -> Option<String> + Sync),
+) -> Result<Option<ProxyConfig>, String> {
+    if is_loopback_host(host) {
+        return Ok(None);
+    }
+    if let Some(no_proxy) = env("NO_PROXY").or_else(|| env("no_proxy"))
+        && no_proxy_matches(&no_proxy, host, port)
+    {
+        return Ok(None);
+    }
+    let candidates: &[&str] = if secure {
+        &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+    } else {
+        &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+    };
+    for name in candidates {
+        if let Some(raw) = env(name).filter(|value| !value.trim().is_empty()) {
+            return parse_proxy_url(&raw).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+fn tls_connector() -> Result<TlsConnector, String> {
+    static INSTALL: OnceLock<()> = OnceLock::new();
+    INSTALL.get_or_init(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+    let provider = rustls::crypto::ring::default_provider();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|error| format!("CDP TLS protocol configuration failed: {error}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(TlsConnector::from(Arc::new(config)))
+}
+
+async fn connect_via_proxy(
+    proxy: &ProxyConfig,
+    target: &WsTarget,
+    timeout: Duration,
+) -> Result<TcpStream, String> {
+    let mut stream = TcpStream::connect((proxy.host.as_str(), proxy.port))
+        .await
+        .map_err(|error| format!("Could not connect to CDP proxy: {error}"))?;
+    let _ = stream.set_nodelay(true);
+    let authority = if target.host.contains(':') {
+        format!("[{}]:{}", target.host, target.port)
+    } else {
+        format!("{}:{}", target.host, target.port)
+    };
+    let mut request = format!(
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: keep-alive\r\n"
+    );
+    if let Some(auth) = &proxy.authorization {
+        request.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+    }
+    request.push_str("\r\n");
+    let exchange = async {
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .map_err(|error| format!("CDP proxy CONNECT write failed: {error}"))?;
+        stream
+            .flush()
+            .await
+            .map_err(|error| format!("CDP proxy CONNECT flush failed: {error}"))?;
+        let mut response = Vec::new();
+        let mut byte = [0u8; 1];
+        while !response.ends_with(b"\r\n\r\n") {
+            if response.len() >= MAX_HANDSHAKE_BYTES {
+                return Err("CDP proxy CONNECT response exceeded its bound".to_owned());
+            }
+            let read = stream
+                .read(&mut byte)
+                .await
+                .map_err(|error| format!("CDP proxy CONNECT read failed: {error}"))?;
+            if read == 0 {
+                return Err("CDP proxy closed during CONNECT".to_owned());
+            }
+            response.push(byte[0]);
+        }
+        let text = String::from_utf8_lossy(&response);
+        let status = text.lines().next().unwrap_or("");
+        let success = status
+            .split_whitespace()
+            .nth(1)
+            .is_some_and(|code| code.starts_with('2'));
+        if !success {
+            return Err(format!("CDP proxy CONNECT refused: {status}"));
+        }
+        Ok(())
+    };
+    match tokio::time::timeout(timeout, exchange).await {
+        Ok(Ok(())) => Ok(stream),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err("CDP proxy CONNECT timed out".to_owned()),
+    }
+}
+
+async fn connect_stream(
+    target: &WsTarget,
+    timeout: Duration,
+    env: &(dyn Fn(&str) -> Option<String> + Sync),
+) -> Result<BoxedIo, String> {
+    let proxy = proxy_from_env(&target.host, target.port, target.secure, env)?;
+    let tcp = match proxy {
+        Some(proxy) => connect_via_proxy(&proxy, target, timeout).await?,
+        None => {
+            let connect = TcpStream::connect((target.host.as_str(), target.port));
+            let stream = tokio::time::timeout(timeout, connect)
+                .await
+                .map_err(|_| "CDP WebSocket connect timed out".to_owned())?
+                .map_err(|error| format!("Could not connect to CDP endpoint: {error}"))?;
+            let _ = stream.set_nodelay(true);
+            stream
+        }
+    };
+    if !target.secure {
+        return Ok(BoxedIo(Box::new(tcp)));
+    }
+    let server_name = rustls::pki_types::ServerName::try_from(target.host.clone())
+        .map_err(|error| format!("CDP TLS server name is invalid: {error}"))?;
+    let connector = tls_connector()?;
+    let tls = tokio::time::timeout(timeout, connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| "CDP TLS handshake timed out".to_owned())?
+        .map_err(|error| format!("CDP TLS handshake failed: {error}"))?;
+    Ok(BoxedIo(Box::new(tls)))
+}
+
 async fn write_all_frame(
-    writer: &Arc<Mutex<OwnedWriteHalf>>,
+    writer: &Arc<Mutex<BoxedWriter>>,
     opcode: u8,
     payload: &[u8],
 ) -> Result<(), String> {
@@ -320,13 +600,20 @@ async fn write_all_frame(
 }
 
 async fn handshake(
-    stream: &mut TcpStream,
+    stream: &mut BoxedIo,
     target: &WsTarget,
     timeout: Duration,
 ) -> Result<(), String> {
     let key = BASE64.encode(uuid::Uuid::new_v4().as_bytes());
-    let host_header = if target.port == 80 {
-        target.host.clone()
+    let default_port = if target.secure { 443 } else { 80 };
+    let host_header = if target.port == default_port {
+        if target.host.contains(':') {
+            format!("[{}]", target.host)
+        } else {
+            target.host.clone()
+        }
+    } else if target.host.contains(':') {
+        format!("[{}]:{}", target.host, target.port)
     } else {
         format!("{}:{}", target.host, target.port)
     };
@@ -384,7 +671,7 @@ async fn handshake(
 /// delivered on an optional broadcast channel.
 pub struct CdpClient {
     endpoint: String,
-    writer: Arc<Mutex<OwnedWriteHalf>>,
+    writer: Arc<Mutex<BoxedWriter>>,
     pending: Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     next_id: AtomicU64,
     events: broadcast::Sender<Value>,
@@ -399,18 +686,18 @@ impl Drop for CdpClient {
 
 impl CdpClient {
     pub async fn connect(endpoint: &str, timeout: Duration) -> Result<Self, String> {
+        Self::connect_with_env(endpoint, timeout, &|name| std::env::var(name).ok()).await
+    }
+
+    async fn connect_with_env(
+        endpoint: &str,
+        timeout: Duration,
+        env: &(dyn Fn(&str) -> Option<String> + Sync),
+    ) -> Result<Self, String> {
         let target = parse_ws_url(endpoint)?;
-        let connect = async {
-            TcpStream::connect((target.host.as_str(), target.port))
-                .await
-                .map_err(|error| format!("Could not connect to CDP endpoint: {error}"))
-        };
-        let mut stream = tokio::time::timeout(timeout, connect)
-            .await
-            .map_err(|_| "CDP WebSocket connect timed out".to_owned())??;
-        let _ = stream.set_nodelay(true);
+        let mut stream = connect_stream(&target, timeout, env).await?;
         handshake(&mut stream, &target, timeout).await?;
-        let (mut read_half, write_half) = stream.into_split();
+        let (mut read_half, write_half) = tokio::io::split(stream);
         let writer = Arc::new(Mutex::new(write_half));
         let pending: Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Value>>>> = Arc::default();
         let (events, _) = broadcast::channel(256);
@@ -758,6 +1045,121 @@ mod tests {
                 .unwrap();
         });
         (format!("ws://{address}/devtools/browser/test"), handle)
+    }
+
+    #[test]
+    fn parses_wss_endpoints_and_proxy_routing() {
+        let target = parse_ws_url("wss://cdp.example:443/devtools/browser/id").unwrap();
+        assert!(target.secure);
+        assert_eq!(target.host, "cdp.example");
+        assert_eq!(target.port, 443);
+        let default_port = parse_ws_url("wss://cdp.example/devtools/browser/id").unwrap();
+        assert_eq!(default_port.port, 443);
+        assert!(is_supported_ws_url("wss://cdp.example/devtools/browser/id"));
+        assert!(is_supported_ws_url(
+            "ws://127.0.0.1:9222/devtools/browser/id"
+        ));
+        assert!(!is_supported_ws_url("http://127.0.0.1:9222"));
+
+        let loopback = proxy_from_env("127.0.0.1", 9222, false, &|name| {
+            (name == "HTTP_PROXY").then(|| "http://proxy.test:8080".to_owned())
+        })
+        .unwrap();
+        assert!(loopback.is_none());
+        let bypassed = proxy_from_env("example.com", 80, false, &|name| match name {
+            "HTTP_PROXY" => Some("http://proxy.test:8080".to_owned()),
+            "NO_PROXY" => Some(".example.com".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(bypassed.is_none());
+        let proxied = proxy_from_env("1.1.1.1", 443, true, &|name| match name {
+            "HTTPS_PROXY" => Some("http://user:pass@proxy.test:3128".to_owned()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(proxied.host, "proxy.test");
+        assert_eq!(proxied.port, 3128);
+        assert_eq!(proxied.authorization.as_deref(), Some("Basic dXNlcjpwYXNz"));
+        assert!(parse_proxy_url("https://proxy.test:3128").is_err());
+        assert!(tls_connector().is_ok());
+    }
+
+    #[tokio::test]
+    async fn proxy_connect_tunnel_reaches_fake_cdp() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut connect_request = Vec::new();
+            let mut byte = [0u8; 1];
+            while !connect_request.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).await.unwrap();
+                connect_request.push(byte[0]);
+            }
+            let text = String::from_utf8_lossy(&connect_request).into_owned();
+            assert!(
+                text.starts_with("CONNECT cdp.invalid:80 HTTP/1.1"),
+                "{text}"
+            );
+            assert!(
+                text.contains("Proxy-Authorization: Basic dXNlcjpwYXNz"),
+                "{text}"
+            );
+            stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).await.unwrap();
+                request.push(byte[0]);
+            }
+            let text = String::from_utf8_lossy(&request);
+            let key = text
+                .lines()
+                .find_map(|line| {
+                    line.split_once(':').and_then(|(name, value)| {
+                        name.eq_ignore_ascii_case("sec-websocket-key")
+                            .then(|| value.trim().to_owned())
+                    })
+                })
+                .unwrap();
+            let response = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                accept_key(&key)
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            let frame = read_frame(&mut stream).await.unwrap().unwrap();
+            let request: Value = serde_json::from_slice(&frame.payload).unwrap();
+            let reply = json!({"id": request["id"], "result": {"targetInfos": []}});
+            stream
+                .write_all(&encode_frame(0x1, reply.to_string().as_bytes(), false))
+                .await
+                .unwrap();
+        });
+        let proxy = format!("http://user:pass@{proxy_address}");
+        let env = move |name: &str| (name == "HTTP_PROXY").then(|| proxy.clone());
+        let client = CdpClient::connect_with_env(
+            "ws://cdp.invalid/devtools/browser/x",
+            Duration::from_secs(5),
+            &env,
+        )
+        .await
+        .unwrap();
+        let result = client
+            .request(
+                "Target.getTargets",
+                json!({}),
+                None,
+                Duration::from_secs(5),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(result["targetInfos"].as_array().unwrap().is_empty());
+        server.await.unwrap();
     }
 
     #[tokio::test]

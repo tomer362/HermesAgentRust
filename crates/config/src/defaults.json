@@ -151,6 +151,7 @@
       "user_data_dir": "",
       "chromium_args": [],
       "auto_local_for_private_urls": true,
+      "cloud_provider": "",
       "cdp_url": "",
       "use_real_profile": false,
       "real_profile_autoclose": false,
