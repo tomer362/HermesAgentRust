@@ -572,8 +572,7 @@ mod tests {
             .get(format!("http://pinned.test:{}/check", address.port()))
             .send()
             .await
-            .err()
-            .expect("private pinned answer must fail at connect time");
+            .expect_err("private pinned answer must fail at connect time");
         assert!(
             format!("{failed:?}").contains("private/internal"),
             "{failed:?}"
