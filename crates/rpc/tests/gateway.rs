@@ -185,7 +185,7 @@ async fn stdio_framing_handshake_ping_notifications_and_errors() {
     assert_eq!(ready["method"], "event");
     assert_eq!(ready["params"]["type"], "gateway.ready");
     assert!(ready["params"]["payload"]["skin"].is_object());
-    assert_eq!(ready["params"]["payload"]["change_events"], false);
+    assert_eq!(ready["params"]["payload"]["change_events"], true);
     assert!(ready["params"]["payload"]["replay_epoch"].is_string());
     assert!(ready["params"]["payload"].get("heartbeat").is_none());
 

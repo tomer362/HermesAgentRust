@@ -45,10 +45,14 @@ primarily `transport.py`, `ws.py`, `rpc_dispatch.py`, `server.py`,
   `toolsets.list`, `skills.manage` (list/inspect), `skills.reload`,
   `commands.catalog`, `command.resolve`, `command.dispatch` (ported subset),
   `complete.slash`, `slash.exec` (ported subset), `prompt.submit`,
-  `approval.pending`, `approval.received`, `approval.respond`, and bounded hosted-room
+  `approval.pending`, `approval.received`, `approval.respond`, and hosted-room
   `groups.capabilities`, `groups.list`, `groups.create`, `groups.state`, `groups.send`,
-  `groups.rename`, `groups.log`, `groups.disband`, `groups.authority.claim` and
-  `groups.driver` (lease/task state machine over SQLite; see `crates/rpc/src/groups.rs`).
+  `groups.rename`, `groups.context`, `groups.log`, `groups.disband`, `groups.stop`,
+  `groups.continue`, `groups.retry`, `groups.approve` (exact-coordinate/fail-closed without a
+  live waiter), `groups.discard`, `groups.peer.invite`, `groups.peer.revoke`,
+  `groups.peer.register`, `groups.attachment.upload`, `groups.attachment.download`,
+  `groups.authority.claim` and `groups.driver` (lease/task state machine over SQLite; see
+  `crates/rpc/src/groups.rs` and `crates/rpc/src/groups_discussion.rs`).
 - Server→client JSON-RPC requests (`server_requests.rs`): `approval`,
   `clarify`, `sudo`, `secret`, `vault.unlock_prompt`, `vault.save_login`,
   `vault.code` share one `srq-<12 hex>` id space, are pinned to the answerable
@@ -200,18 +204,23 @@ primarily `transport.py`, `ws.py`, `rpc_dispatch.py`, `server.py`,
   control actions answer `4004`).
 - System prompt refresh epochs and full prompt identity/rebuild semantics are
   simplified; stored prompts are reused and first-turn prompts pinned.
-- `gateway.ready` advertises an empty skin and `change_events: false`; there is
-  no skin watcher, workspace file watcher, usage ticker, background review,
-  compression or turn auto-continue.
-- `groups.*` is a bounded local-store implementation: no hosted-room service
-  worker/Discussion planner, RoomLink peer routes (`groups.peer.*`, catalog
-  `room_link` reports disabled until configured), replication (`groups.replicate`,
-  `replica_state`, `promote`, `demote`), `groups.context`/`stop`/`continue`/
-  `retry`/`approve`/`discard`, room attachment upload/download RPCs, or
-  `groups.changed` push events; `groups.state` driver status reports task counts
-  with empty pending actions/member activity. Driver leases use the wall clock
-  (no injected clock seam on the RPC route) and the `groups.driver` action
-  surface is an extension beyond upstream's wire methods.
+- `gateway.ready` advertises an empty skin and `change_events: true`; the only
+  change push is the `groups.changed` seam emitted for hosted-room/task mutations
+  (no skin watcher, workspace file watcher, usage ticker, background review,
+  compression or turn auto-continue).
+- `groups.*` is a bounded local-store implementation: `groups.capabilities`
+  advertises the shared RoomLink catalog when the installation secret is
+  available, RPC/HTTP grants share `hermes_rpc::roomlink`, peer routes are
+  probed over loopback/HTTPS and persisted, attachments upload/commit/download,
+  room context, Stop/Continue/Retry/Discard, `groups.changed` push events and a
+  pure Discussion planner module (`groups_discussion`) are present. Still
+  open: the hosted-room service worker/lease keeper and publication plans,
+  live approval-waiter resolution for `groups.approve` (currently fail-closed),
+  peer run HTTP dispatch/stop/approve and network route revocation, target
+  member-id storage in driver tasks (member matching uses target_profile),
+  `groups.send` driver start, replication (`groups.replicate`, `replica_state`,
+  `promote`, `demote`), and driver wall-clock usage without a route clock seam
+  (`groups.driver` remains an extension beyond upstream's wire methods).
 
 ## Unported upstream methods (answer `-32601`)
 
