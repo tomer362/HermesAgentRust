@@ -1054,6 +1054,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "futures-util",
+ "hermes-acp",
  "hermes-config",
  "hermes-contracts",
  "hermes-exec",

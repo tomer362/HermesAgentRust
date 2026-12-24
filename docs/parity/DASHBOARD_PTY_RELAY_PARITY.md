@@ -73,6 +73,12 @@ with the TUI bridge in `crates/tui/src/{marker,sidecar}.rs` and `app.rs`/`main.r
   channel subscription in a `finally` style path; PTY close codes and ring
   replay above cover the bounded chat reattach contract.
 
+- **ACP WebSocket relay (`/api/acp`)**: feature-gated into the same dashboard auth/security
+  path (`is_ws_path`), ticket `socket=acp` scoping, 16-connection cap, served profile only, and
+  a dashboard-gated `GET /api/acp/sessions` relay snapshot. Frames bridge through
+  `hermes-acp`'s stdio server core with multi-viewer broadcast/replay/end semantics; see
+  `docs/parity/ACP_SERVER_PARITY.md`.
+
 ## Tests
 
 - Unit (cross-platform, fake terminal runner): `pty.rs` ring/replay/takeover/
@@ -81,7 +87,8 @@ with the TUI bridge in `crates/tui/src/{marker,sidecar}.rs` and `app.rs`/`main.r
   sessions/logs/output cap/shell fallback/blocked commands, `workspaces.rs`
   cwd validation/project+cached repo payload/missing store, `crates/tui`
   marker and sidecar loopback tests.
-- Loopback WS/HTTP (gateway): workspace picker HTTP + profile scope; PTY
+- Loopback WS/HTTP (gateway): `/api/acp` ticket scoping both ways, handshake, invalid/valid
+  editor MCP, relay snapshot viewers/detach and auth gate; workspace picker HTTP + profile scope; PTY
   keep-alive replay, implicit marker resume, force redraw, resize initial
   dimensions, sidecar emit publication to `/api/events`, takeover close 4409,
   marker cleanup, fresh behavior, sibling profile `HERMES_HOME`, bad
@@ -104,7 +111,8 @@ with the TUI bridge in `crates/tui/src/{marker,sidecar}.rs` and `app.rs`/`main.r
   REPL); unknown non-Hermes lines execute via the local shell fallback.
 - Workspace picker returns cached `discovered_repos` only (no filesystem repo
   scanning or session-derived roots; `scan=1` is accepted but does not scan).
-- WebSocket: no host-terminal/audio socket routes, Webapp browser-credential
+- WebSocket: `/api/acp` is a bounded in-process relay (no upstream `GatewayACPAgent` RPC
+  projection/permission quorum yet); no host-terminal/audio socket routes, Webapp browser-credential
   generation rotation tracking, cross-gateway event relay, or RPC
   `close_on_disconnect` session reaping. Logout revocation covers cookie
   sessions and tickets minted under them, not deployment-token sockets.

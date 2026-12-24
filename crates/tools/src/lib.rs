@@ -56,6 +56,7 @@ pub mod skill_lock;
 pub mod skill_manage;
 pub mod skill_review;
 pub mod skill_usage;
+pub mod skill_view_dedup;
 pub mod skills_admin;
 pub mod skills_ast_audit;
 pub mod skills_guard;

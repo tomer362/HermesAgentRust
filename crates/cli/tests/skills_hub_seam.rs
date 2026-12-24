@@ -181,7 +181,11 @@ fn install_blocks_dangerous_content_and_rejects_missing_or_url_sources() {
         &["skills", "install", "https://example.com/skill", "--yes"],
     );
     assert_eq!(url.status.code(), Some(1));
-    assert!(stdout(&url).contains("URL installs are not ported"));
+    let text = stdout(&url);
+    assert!(
+        text.contains("remote Skills Hub adapters are disabled"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -301,4 +305,104 @@ fn external_roots_are_listed_and_inspected() {
     );
     let value: Value = serde_json::from_slice(&inspected.stdout).unwrap();
     assert_eq!(value["name"], "ext-skill");
+}
+
+#[test]
+fn repair_official_backfills_and_restores_optional_skill() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    let optional = TempDir::new().unwrap();
+    let optional_dir = optional.path().join("optional-skills");
+    let stock = optional_dir.join("finance/model");
+    std::fs::create_dir_all(&stock).unwrap();
+    let skill_md =
+        "---\nname: model\ndescription: Official optional model.\n---\n# Model\nStock body.\n";
+    std::fs::write(stock.join("SKILL.md"), skill_md).unwrap();
+    let installed = profile.join("skills/finance/model");
+    std::fs::create_dir_all(&installed).unwrap();
+    std::fs::write(installed.join("SKILL.md"), skill_md).unwrap();
+    let optional_str = optional_dir.to_str().unwrap();
+
+    let backfill = cli_env(
+        &state,
+        &[("HERMES_SKILLS_HUB_OPTIONAL_SKILLS", optional_str)],
+        &["skills", "repair-official", "model"],
+    );
+    assert!(
+        backfill.status.success(),
+        "{}",
+        String::from_utf8_lossy(&backfill.stderr)
+    );
+    let text = stdout(&backfill);
+    assert!(text.contains("Backfilled provenance: model"), "{text}");
+    let lock: Value = serde_json::from_str(
+        &std::fs::read_to_string(profile.join("skills/.hub/lock.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(lock["installed"]["model"]["source"], "official");
+    assert_eq!(lock["installed"]["model"]["scan_verdict"], "backfilled");
+
+    std::fs::write(
+        installed.join("SKILL.md"),
+        "---\nname: model\n---\nEdited.\n",
+    )
+    .unwrap();
+    let restore = cli_env(
+        &state,
+        &[("HERMES_SKILLS_HUB_OPTIONAL_SKILLS", optional_str)],
+        &["skills", "repair-official", "model", "--restore", "--yes"],
+    );
+    assert!(
+        restore.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restore.stderr)
+    );
+    let text = stdout(&restore);
+    assert!(text.contains("Restored: model"), "{text}");
+    assert!(text.contains("Backed up: finance/model"), "{text}");
+    assert!(
+        std::fs::read_to_string(installed.join("SKILL.md"))
+            .unwrap()
+            .contains("Stock body.")
+    );
+    assert!(profile.join("skills/.restore-backups").is_dir());
+}
+
+#[test]
+fn install_bundled_identifier_restores_builtin_without_network() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("home");
+    let profile = seed(&state);
+    let bundled = TempDir::new().unwrap();
+    let skill = bundled.path().join("cat/demo");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: demo\ndescription: Built-in demo.\n---\n# Demo\nStock.\n",
+    )
+    .unwrap();
+    let bundled_str = bundled.path().to_str().unwrap();
+    let restored = cli_env(
+        &state,
+        &[("HERMES_BUNDLED_SKILLS", bundled_str)],
+        &["skills", "install", "demo", "--yes"],
+    );
+    assert!(
+        restored.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
+    let text = stdout(&restored);
+    assert!(text.contains("Restored built-in skill: demo"), "{text}");
+    assert!(profile.join("skills/cat/demo/SKILL.md").is_file());
+    assert!(!profile.join("skills/.hub/lock.json").exists());
+
+    let again = cli_env(
+        &state,
+        &[("HERMES_BUNDLED_SKILLS", bundled_str)],
+        &["skills", "install", "demo", "--yes"],
+    );
+    assert!(again.status.success());
+    assert!(stdout(&again).contains("already available"));
 }

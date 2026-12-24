@@ -13,7 +13,10 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use async_trait::async_trait;
+
 use crate::catalog;
+use crate::models_dev;
 use crate::provider_data;
 
 /// Default provider-model cache TTL (upstream `_PROVIDER_MODELS_CACHE_TTL`).
@@ -513,6 +516,36 @@ pub async fn fetch_api_models(
     Ok(ids)
 }
 
+/// Injectable live provider model-listing probe seam. Tests inject a deterministic fixture or
+/// loopback probe; production uses [`HttpModelListingProbe`].
+#[async_trait]
+pub trait ModelListingProbe: Send + Sync {
+    async fn fetch(
+        &self,
+        provider: &str,
+        base_url: &str,
+        api_key: &str,
+        timeout_seconds: f64,
+    ) -> Result<Vec<String>, String>;
+}
+
+/// Default HTTP `/models` probe.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HttpModelListingProbe;
+
+#[async_trait]
+impl ModelListingProbe for HttpModelListingProbe {
+    async fn fetch(
+        &self,
+        provider: &str,
+        base_url: &str,
+        api_key: &str,
+        timeout_seconds: f64,
+    ) -> Result<Vec<String>, String> {
+        fetch_api_models(provider, base_url, api_key, timeout_seconds).await
+    }
+}
+
 /// Curated fallback list for a provider (static catalog row, else profile fallback models).
 pub fn static_fallback_models(provider: &str) -> Vec<String> {
     let canonical = catalog::normalize_provider(provider);
@@ -526,11 +559,29 @@ pub fn static_fallback_models(provider: &str) -> Vec<String> {
         .collect()
 }
 
-/// Resolve and cache one provider's model catalog.
+/// Resolve and cache one provider's model catalog using the HTTP probe.
 pub async fn provider_model_ids(
     profile_root: &Path,
     provider: &str,
     force_refresh: bool,
+) -> ProviderCatalogResult {
+    provider_model_ids_with_probe(
+        profile_root,
+        provider,
+        force_refresh,
+        &HttpModelListingProbe,
+    )
+    .await
+}
+
+/// Resolve and cache one provider's model catalog with an injected probe. Static/fallback
+/// results are merged with the profile's cached models.dev registry for preferred providers
+/// (no network I/O; the cache-only load returns `{}` when absent).
+pub async fn provider_model_ids_with_probe(
+    profile_root: &Path,
+    provider: &str,
+    force_refresh: bool,
+    probe: &dyn ModelListingProbe,
 ) -> ProviderCatalogResult {
     let canonical = normalized_cache_slug(provider);
     let fingerprint = credential_fingerprint(profile_root, provider);
@@ -566,7 +617,10 @@ pub async fn provider_model_ids(
     let live = if maybe_skip || key.trim().is_empty() || base_url.trim().is_empty() {
         None
     } else {
-        match fetch_api_models(&canonical, &base_url, &key, DEFAULT_FETCH_TIMEOUT_SECONDS).await {
+        match probe
+            .fetch(&canonical, &base_url, &key, DEFAULT_FETCH_TIMEOUT_SECONDS)
+            .await
+        {
             Ok(models) => Some(models),
             Err(error) => {
                 let curated = static_fallback_models(&canonical);
@@ -582,6 +636,9 @@ pub async fn provider_model_ids(
                         error: Some(error),
                     };
                 }
+                let registry = models_dev::load_models_dev(profile_root, None, now, false);
+                let curated =
+                    models_dev::merge_provider_catalog(&registry, &canonical, &curated, None);
                 if !curated.is_empty() {
                     cache.insert(
                         canonical.clone(),
@@ -609,7 +666,7 @@ pub async fn provider_model_ids(
     let curated_refs: Vec<&str> = curated.iter().map(String::as_str).collect();
     let live_ref = live.as_deref();
     let merged = catalog::merge_profile_catalog(&canonical, &curated_refs, live_ref);
-    let models = merged.unwrap_or_else(|| {
+    let mut models = merged.unwrap_or_else(|| {
         if let Some(entry) = &existing
             && entry.fp == fingerprint
             && now - entry.at <= PROVIDER_MODELS_STALE_MAX_SECONDS
@@ -619,6 +676,10 @@ pub async fn provider_model_ids(
             curated.clone()
         }
     });
+    if live.is_none() {
+        let registry = models_dev::load_models_dev(profile_root, None, now, false);
+        models = models_dev::merge_provider_catalog(&registry, &canonical, &models, None);
+    }
     let source = if live.is_some() {
         CatalogSource::Live
     } else {

@@ -16,6 +16,7 @@ use crate::profile_config;
 /// then `skills.create_dir`, then `skills.external_dirs`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SkillRootKind {
+    Project,
     Local,
     CreateDir,
     External,
@@ -24,6 +25,7 @@ pub enum SkillRootKind {
 impl SkillRootKind {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Project => "project",
             Self::Local => "local",
             Self::CreateDir => "create_dir",
             Self::External => "external",
@@ -210,13 +212,181 @@ pub fn external_dirs(profile: &Path, config: &Value) -> Vec<PathBuf> {
     result
 }
 
-/// Every skill search root in precedence order: local profile `skills/`, `skills.create_dir`
-/// when it exists, then existing `skills.external_dirs`.
+/// `skills.project_discovery` (default true): whether trusted project-local skill roots are
+/// discovered for the current working directory.
+pub fn project_discovery(config: &Value) -> bool {
+    section(config)
+        .and_then(|skills| skills.get("project_discovery"))
+        .map(|value| match value {
+            Value::Bool(flag) => *flag,
+            Value::String(text) => !matches!(
+                text.trim().to_ascii_lowercase().as_str(),
+                "false" | "0" | "no" | "off"
+            ),
+            Value::Number(number) => number.as_f64().is_some_and(|n| n != 0.0),
+            _ => true,
+        })
+        .unwrap_or(true)
+}
+
+/// Resolved `skills.trusted_project_dirs` roots.
+pub fn trusted_project_dirs(profile: &Path, config: &Value) -> Vec<PathBuf> {
+    let Some(skills) = section(config) else {
+        return Vec::new();
+    };
+    let mut seen = BTreeSet::new();
+    let mut result = Vec::new();
+    for entry in config_string_list(skills.get("trusted_project_dirs")) {
+        let resolved = resolve_existing(resolve_against_profile(profile, &entry));
+        if seen.insert(resolved.clone()) {
+            result.push(resolved);
+        }
+    }
+    result
+}
+
+/// Nearest ancestor of `start` containing `.git` (directory or worktree file). The home directory
+/// itself never counts as a project (a dotfiles checkout at home would scope every session).
+pub fn find_project_root_from(start: &Path) -> Option<PathBuf> {
+    let mut current = resolve_existing(absolute(start));
+    let home = home_dir().map(|home| resolve_existing(absolute(&home)));
+    for _ in 0..64 {
+        if current.join(".git").exists() {
+            return (home.as_deref() != Some(current.as_path())).then_some(current);
+        }
+        if !current.pop() {
+            return None;
+        }
+    }
+    None
+}
+
+/// Project root for the surface's effective working directory: `TERMINAL_CWD` when configured
+/// (non-interactive workdir inheritance), else the process cwd.
+pub fn find_project_root() -> Option<PathBuf> {
+    let start = std::env::var_os("TERMINAL_CWD")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())?;
+    find_project_root_from(&start)
+}
+
+pub fn is_project_root_trusted(profile: &Path, config: &Value, root: &Path) -> bool {
+    let root = resolve_existing(root.to_path_buf());
+    trusted_project_dirs(profile, config)
+        .iter()
+        .any(|trusted| resolve_existing(trusted.clone()) == root)
+}
+
+/// Trusted project-local skill directories under the project containing `start`
+/// (`<root>/.hermes/skills` and `<root>/.agents/skills`), excluding the profile's own skills dir.
+pub fn project_skill_dirs_for(
+    profile: &Path,
+    config: &Value,
+    start: Option<&Path>,
+) -> Vec<PathBuf> {
+    if !project_discovery(config) {
+        return Vec::new();
+    }
+    let start = match start {
+        Some(path) => path.to_path_buf(),
+        None => match std::env::var_os("TERMINAL_CWD")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_dir().ok())
+        {
+            Some(path) => path,
+            None => return Vec::new(),
+        },
+    };
+    let Some(root) = find_project_root_from(&start) else {
+        return Vec::new();
+    };
+    if !is_project_root_trusted(profile, config, &root) {
+        return Vec::new();
+    }
+    let local = resolve_existing(absolute(&profile.join("skills")));
+    let mut dirs = Vec::new();
+    for sub in [".hermes/skills", ".agents/skills"] {
+        let candidate = root.join(sub);
+        if candidate.is_dir() {
+            let resolved = resolve_existing(candidate);
+            if resolved != local && !dirs.contains(&resolved) {
+                dirs.push(resolved);
+            }
+        }
+    }
+    dirs
+}
+
+/// Trusted project-local skill directories for the current working directory.
+pub fn project_skill_dirs(profile: &Path, config: &Value) -> Vec<PathBuf> {
+    project_skill_dirs_for(profile, config, None)
+}
+
+fn count_skill_mds(dir: &Path, count: &mut usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
+            count_skill_mds(&path, count);
+        } else if entry.file_name() == "SKILL.md" {
+            *count += 1;
+        }
+    }
+}
+
+/// `(root, skill_count)` when the current project ships repo-local skills but is not trusted.
+pub fn untrusted_project_skills_root(profile: &Path, config: &Value) -> Option<(PathBuf, usize)> {
+    if !project_discovery(config) {
+        return None;
+    }
+    let root = find_project_root()?;
+    if is_project_root_trusted(profile, config, &root) {
+        return None;
+    }
+    let mut count = 0;
+    for sub in [".hermes/skills", ".agents/skills"] {
+        let dir = root.join(sub);
+        if dir.is_dir() {
+            count_skill_mds(&dir, &mut count);
+        }
+    }
+    (count > 0).then_some((root, count))
+}
+
+/// Every skill search root in precedence order: trusted project-local roots, local profile
+/// `skills/`, `skills.create_dir` when it exists, then existing `skills.external_dirs`.
 pub fn skill_roots(profile: &Path, config: &Value) -> Vec<SkillRoot> {
-    let mut roots = vec![SkillRoot {
+    skill_roots_for(profile, config, None)
+}
+
+/// `skill_roots` with an explicit project working directory (deterministic tests / scoped
+/// surfaces).
+pub fn skill_roots_for(
+    profile: &Path,
+    config: &Value,
+    project_cwd: Option<&Path>,
+) -> Vec<SkillRoot> {
+    let mut roots: Vec<SkillRoot> = project_skill_dirs_for(profile, config, project_cwd)
+        .into_iter()
+        .map(|path| SkillRoot {
+            kind: SkillRootKind::Project,
+            path,
+        })
+        .collect();
+    roots.push(SkillRoot {
         kind: SkillRootKind::Local,
         path: absolute(&profile.join("skills")),
-    }];
+    });
     if let Some(create) = create_dir(profile, config)
         && create.is_dir()
     {
@@ -358,5 +528,59 @@ mod tests {
             &json!({"curator": {"prune_builtins": true}})
         ));
         assert!(!prune_builtins(&json!({})));
+    }
+
+    #[test]
+    fn project_root_discovery_trust_gate_and_layout() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        std::fs::create_dir_all(profile.join("skills")).unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let nested = repo.join("a/b");
+        std::fs::create_dir_all(&nested).unwrap();
+        let root = find_project_root_from(&nested).unwrap();
+        assert_eq!(root, resolve_existing(repo.clone()));
+        assert!(find_project_root_from(&temp.path().join("outside")).is_none());
+        for sub in [".hermes/skills/one", ".agents/skills/two"] {
+            let dir = repo.join(sub);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                "---\nname: demo\ndescription: repo\n---\nbody\n",
+            )
+            .unwrap();
+        }
+        let config = json!({"skills": {"trusted_project_dirs": [repo.display().to_string()]}});
+        assert!(is_project_root_trusted(&profile, &config, &repo));
+        let dirs = project_skill_dirs_for(&profile, &config, Some(&nested));
+        assert_eq!(dirs.len(), 2);
+        assert!(dirs[0].ends_with(".hermes/skills"));
+        assert!(dirs[1].ends_with(".agents/skills"));
+        let roots = skill_roots_for(&profile, &config, Some(&nested));
+        let project: Vec<_> = roots
+            .iter()
+            .filter(|root| root.kind == SkillRootKind::Project)
+            .collect();
+        assert_eq!(project.len(), 2);
+        // Untrusted project exposes no dirs and reports the notice count.
+        let untrusted = json!({"skills": {}});
+        assert!(project_skill_dirs_for(&profile, &untrusted, Some(&nested)).is_empty());
+        // Discovery toggle disables both loading and the notice.
+        let disabled = json!({"skills": {
+            "project_discovery": false,
+            "trusted_project_dirs": [repo.display().to_string()],
+        }});
+        assert!(project_skill_dirs_for(&profile, &disabled, Some(&nested)).is_empty());
+        assert!(!project_discovery(&disabled));
+        assert!(project_discovery(&json!({})));
+        // Git worktree marker file counts too.
+        let worktree = temp.path().join("wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(worktree.join(".git"), "gitdir: /elsewhere\n").unwrap();
+        assert_eq!(
+            find_project_root_from(&worktree).unwrap(),
+            resolve_existing(worktree)
+        );
     }
 }

@@ -12,6 +12,7 @@
 pub mod bridge;
 pub mod client;
 pub mod content;
+pub mod editor_mcp;
 pub mod fs;
 pub mod logging;
 pub mod permissions;
@@ -20,5 +21,6 @@ pub mod runner;
 pub mod server;
 pub mod updates;
 
+pub use editor_mcp::{EditorMcpSelection, validate_editor_mcp, validate_editor_mcp_object};
 pub use runner::{AcpRunner, AcpTurnRequest, ProfileTurnRunner};
-pub use server::{AcpServer, AcpServerConfig, serve_stdio};
+pub use server::{AcpServer, AcpServerConfig, RelayReplayLimits, serve_stdio};

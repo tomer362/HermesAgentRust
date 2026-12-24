@@ -1581,6 +1581,7 @@ section! {
         load_timeout_seconds: i64 = 10,
         auto_update_check_hours: i64 = 24,
         auto_apply: bool = false,
+        scan_on_install: bool = true,
         isolation: String = "in_process".to_owned(),
         host: PluginsHostConfig = PluginsHostConfig::default(),
     }
@@ -3219,6 +3220,7 @@ pub const KEYS: &[&str] = &[
     "plugins.host.launcher",
     "plugins.isolation",
     "plugins.load_timeout_seconds",
+    "plugins.scan_on_install",
     "prefill_messages_file",
     "privacy.redact_pii",
     "prompt_caching.cache_ttl",

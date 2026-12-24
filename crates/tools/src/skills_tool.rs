@@ -17,9 +17,10 @@ use saphyr::{Scalar, Yaml, YamlLoader};
 use saphyr_parser::Parser;
 use serde_json::{Map, Value, json};
 
+use crate::skill_view_dedup;
 use crate::skills_list::{
-    MAX_SKILL_BYTES, SkillMetadata, disabled_skill_names, read_profile_skills, read_skill_bytes,
-    selected_platform,
+    MAX_SKILL_BYTES, SkillMetadata, disabled_skill_names, read_profile_skills_with_cwd,
+    read_skill_bytes, selected_platform,
 };
 
 pub const LIST_TOOL: &str = "skills_list";
@@ -176,6 +177,10 @@ impl PluginSkill {
 pub struct SkillsTool {
     profile: PathBuf,
     plugin_skills: Arc<Vec<PluginSkill>>,
+    /// Optional project working directory override (tests / session-scoped surfaces).
+    project_cwd: Option<PathBuf>,
+    /// Per-task dedup registry key. `None` (background review, unscoped tools) never dedups.
+    dedup_task_id: Option<String>,
 }
 
 struct Entry {
@@ -192,7 +197,27 @@ impl SkillsTool {
         Self {
             profile: profile.to_owned(),
             plugin_skills: Arc::new(Vec::new()),
+            project_cwd: None,
+            dedup_task_id: None,
         }
+    }
+
+    /// Override the working directory used for trusted project-local skill discovery.
+    #[must_use]
+    pub fn with_project_cwd(mut self, cwd: Option<PathBuf>) -> Self {
+        self.project_cwd = cwd;
+        self
+    }
+
+    /// Scope `skill_view` repeat-view dedup to a task/session id (upstream `task_id`).
+    #[must_use]
+    pub fn with_task_id(mut self, task_id: Option<String>) -> Self {
+        self.dedup_task_id = task_id;
+        self
+    }
+
+    pub(crate) fn project_cwd(&self) -> Option<&Path> {
+        self.project_cwd.as_deref()
     }
 
     /// Attach read-only skills registered by the plugin host.
@@ -230,8 +255,14 @@ impl SkillsTool {
     /// Every skill under the profile, disabled and incompatible ones included.
     fn catalog(&self) -> Result<Vec<Entry>, String> {
         let disabled = self.disabled();
-        let skills = read_profile_skills(&self.profile, "all", false, &disabled)
-            .map_err(|error| format!("{error:#}"))?;
+        let skills = read_profile_skills_with_cwd(
+            &self.profile,
+            "all",
+            false,
+            &disabled,
+            self.project_cwd.as_deref(),
+        )
+        .map_err(|error| format!("{error:#}"))?;
         let mut entries: Vec<Entry> = skills
             .into_iter()
             .map(|meta| {
@@ -417,8 +448,31 @@ impl SkillsTool {
         ]))
     }
 
-    /// `skill_view(name, file_path=None)`.
+    /// `skill_view(name, file_path=None)`, with per-task repeat-view dedup when scoped to a task.
     pub fn view(&self, arguments: &Value) -> String {
+        let result = self.view_uncached(arguments);
+        let Some(task_id) = self.dedup_task_id.as_deref() else {
+            return result;
+        };
+        let Ok(payload) = serde_json::from_str::<Value>(&result) else {
+            return result;
+        };
+        if payload.get("success").and_then(Value::as_bool) != Some(true) {
+            return result;
+        }
+        let name = arguments
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let file_path = arguments
+            .get("file_path")
+            .and_then(Value::as_str)
+            .filter(|path| !path.is_empty());
+        skill_view_dedup::dedup_skill_view(Some(task_id), name, file_path, &payload, &result)
+            .unwrap_or(result)
+    }
+
+    fn view_uncached(&self, arguments: &Value) -> String {
         let Some(name) = arguments.get("name").and_then(Value::as_str) else {
             return fail("Missing required parameter 'name'.", Vec::new());
         };
@@ -1401,5 +1455,96 @@ mod tests {
             clip_description(&"x".repeat(80), 60),
             format!("{}...", "x".repeat(57))
         );
+    }
+    #[test]
+    fn repeat_views_dedup_per_task_and_handle_linked_files_and_changes() {
+        let root = profile();
+        let tool = SkillsTool::new(root.path()).with_task_id(Some("task-1".to_owned()));
+        let first = parse(&tool.view(&json!({"name": "drafting"})));
+        assert_eq!(first["success"], true);
+        assert!(first["content"].as_str().unwrap().contains("# Drafting"));
+        let repeat = parse(&tool.view(&json!({"name": "drafting"})));
+        assert_eq!(repeat["success"], true);
+        assert_eq!(repeat["status"], "unchanged");
+        assert_eq!(repeat["dedup"], true);
+        assert_eq!(repeat["content_returned"], false);
+        assert_eq!(repeat["file"], "SKILL.md");
+        assert!(repeat.get("content").is_none());
+        // Linked file has its own key.
+        let linked =
+            parse(&tool.view(&json!({"name": "drafting", "file_path": "references/api.md"})));
+        assert_eq!(linked["content"], "API notes\n");
+        let linked_repeat =
+            parse(&tool.view(&json!({"name": "drafting", "file_path": "references/api.md"})));
+        assert_eq!(linked_repeat["dedup"], true);
+        // Another task never shares the cache.
+        let other = SkillsTool::new(root.path()).with_task_id(Some("task-2".to_owned()));
+        let other_view = parse(&other.view(&json!({"name": "drafting"})));
+        assert!(
+            other_view["content"]
+                .as_str()
+                .unwrap()
+                .contains("# Drafting")
+        );
+        // No task id never dedups.
+        let unscoped = SkillsTool::new(root.path());
+        let unscoped_view = parse(&unscoped.view(&json!({"name": "drafting"})));
+        assert!(
+            unscoped_view["content"]
+                .as_str()
+                .unwrap()
+                .contains("# Drafting")
+        );
+        // Content changes serve the full result again.
+        write(
+            root.path(),
+            "skills/writing/drafting/SKILL.md",
+            "---\nname: drafting\ndescription: Writes concise drafts.\n---\n# Drafting\nChanged.\n",
+        );
+        let changed = parse(&tool.view(&json!({"name": "drafting"})));
+        assert!(changed["content"].as_str().unwrap().contains("Changed."));
+        assert!(changed.get("dedup").is_none());
+        // Reset clears the registry.
+        crate::skill_view_dedup::reset_skill_view_dedup(Some("task-1"));
+        let after_reset = parse(&tool.view(&json!({"name": "drafting"})));
+        assert!(
+            after_reset["content"]
+                .as_str()
+                .unwrap()
+                .contains("Changed.")
+        );
+    }
+
+    #[test]
+    fn skills_tool_loads_trusted_project_skills_with_project_cwd() {
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path().join("profile");
+        let repo = temporary.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        write(
+            &profile,
+            "skills/demo/SKILL.md",
+            "---\nname: demo\ndescription: profile\n---\nProfile body.\n",
+        );
+        write(
+            &repo,
+            ".hermes/skills/demo/SKILL.md",
+            "---\nname: demo\ndescription: project\n---\nProject body.\n",
+        );
+        std::fs::write(
+            profile.join("config.yaml"),
+            format!(
+                "skills:\n  trusted_project_dirs:\n    - {}\n",
+                repo.display()
+            ),
+        )
+        .unwrap();
+        let tool = SkillsTool::new(&profile).with_project_cwd(Some(repo.clone()));
+        let view = parse(&tool.view(&json!({"name": "demo"})));
+        assert_eq!(view["success"], true);
+        assert_eq!(view["description"], "project");
+        assert!(view["content"].as_str().unwrap().contains("Project body."));
+        let untrusted = SkillsTool::new(&profile).with_project_cwd(None);
+        let _ = untrusted;
     }
 }

@@ -93,6 +93,37 @@ bundled, no `unsafe` is used, and `PORT_SPEC` was not edited.
   and default stdio server backed by `ProfileTurnRunner` with the selected profile root, stderr
   redacted logger and clean EOF shutdown.
 
+### Gateway ACP WebSocket relay and editor MCP depth
+- **WebSocket relay route** (`crates/gateway/src/api_server/dashboard/acp.rs`,
+  `crates/gateway/src/api_server/dashboard/{mod,ws}.rs`): authenticated `/api/acp` upgrade
+  (single-use dashboard ticket scoped to `socket=acp`, deployment token/cookie/bearer, served
+  profile only, 16-connection cap) bridges each socket through `serve_stdio` to one shared
+  `hermes_acp::AcpServer`. `/api/acp/sessions` exposes the credential-free relay snapshot
+  (`object`, replay epoch, connections, sessions/viewers/replay/editor MCP).
+- **Multi-viewer admission and lifecycle** (`crates/acp/src/server.rs`): multiple connections
+  attach as viewers to sessions via `session/new|load|resume|fork|prompt`; `session/update`
+  frames broadcast to every viewer with monotonic `_meta.hermes.seq` + `replayEpoch`; one
+  viewer leaving keeps a session live while the last viewer leaving cancels idle work, records
+  lost turns, removes replay state, stamps `end_reason=acp_disconnect` and emits
+  `session/ended` to remaining connections. Permission/clarify prompts route to the active
+  prompt connection or an attached viewer and card-close updates broadcast.
+- **Replay and replay-gap** (`crates/acp/src/server.rs`): bounded per-session replay ring
+  (`RelayReplayLimits`, default 512 events / 4 MiB, configurable). `session/load`/`resume`
+  accepts `lastSeenSeq` (or `_meta.hermes.lastSeenSeq`/`lastSeq`): retained updates replay
+  directly; evicted or ahead watermarks emit `session/replay_gap` with requested/oldest/latest
+  seq and fall back to full history replay; response `_meta.hermes.relay` reports
+  `replayEpoch`/`latestSeq`.
+- **Editor MCP validation / ACL seam** (`crates/acp/src/editor_mcp.rs`, `server.rs`):
+  `mcpServers` on new/load/resume/fork validates stdio/http/sse specs (≤16 servers, ≤65 536
+  canonical bytes, unique names, required command/url, http(s) URLs), retains only names +
+  canonical SHA-256 fingerprint (never argv/env/header values), refuses mismatched attach with
+  `acp_mcp_policy_conflict`, treats absent/`[]` on attach as keep-existing, supports idle-only
+  `session/set_editor_mcp`, and can be disabled with `with_editor_mcp_allowed(false)`.
+- **Tests**: `crates/acp/tests/relay.rs` (two-viewer broadcast/replay/gap, last-viewer end
+  notification, MCP validation/conflict/idle update, cancel across viewers);
+  `crates/gateway/src/api_server/dashboard/acp.rs` loopback WS/HTTP (ticket scoping both ways,
+  handshake, invalid/valid MCP, snapshot, viewer detach, auth gate).
+
 ## Deterministic tests
 
 All tests use loopback duplex stdio, scripted runners/fixtures, channels/timeouts (no wall-clock
@@ -127,13 +158,19 @@ touching crate sources:
 
 ## Parity notes and documented gaps
 
-- **Gateway ACP projection not ported**: the WebSocket gateway owner, `GatewayACPAgent` proxy
-  snapshots/reattach, admission receipts/resolution, replay-gap recovery, multi-viewer permissions,
-  gateway slash-command routing, catalog logical-session aliases and service-tier/model-picker
-  inventory are absent. ACP runs in-process over the profile's native runner/SQLite store.
-- **MCP / editor policy**: `mcpServers` arrays are accepted and ignored; editor edit-approval mode
-  is stored/displayed but auto-approval policies are not enforced inside native tools (the mode is
-  a session setting only). `--accept-hooks` is accepted and ignored.
+- **Gateway ACP projection gaps**: the `/api/acp` relay now provides WebSocket attach, multi-viewer
+  broadcast, bounded replay/replay-gap, session end notifications and editor MCP validation.
+  Still absent: upstream `acp_adapter/gateway_server.py`'s full projection over the
+  `tui_gateway` RPC surface (`session.resume` snapshots/admission receipts, `prompt.resolve_unknown`
+  slash routing, model-picker/service-tier inventory, logical-session aliases, logical
+  `session/load` transcript replay policy across restarts and multi-viewer permission quorum
+  settlement — a permission prompt is answered by one active/viewer connection and a disconnect
+  cancels its pending request). ACP stdio runs in-process over the profile's native
+  runner/SQLite store.
+- **MCP / editor policy**: editor `mcpServers` are validated/fingerprinted and attach conflict
+  fenced, but they are not spawned/borrowed into the native turn tool registry yet; editor
+  edit-approval mode is stored/displayed but auto-approval policies are not enforced inside
+  native tools (the mode is a session setting only). `--accept-hooks` is accepted and ignored.
 - **Images/media**: normalization/sniffing/limits and OpenAI-shape parts are implemented, but the
   native turn loop is text-only, so runner prompts receive attachment headers/omission notes rather
   than multimodal model parts; image staging into the profile cache, remote image SSRF-guarded

@@ -433,7 +433,13 @@ fn local_dirs(profile: &Path) -> Vec<PathBuf> {
 
 fn external_dirs(profile: &Path) -> Vec<PathBuf> {
     let config = hermes_config::skills::read_skills_config(profile);
-    hermes_config::skills::external_dirs(profile, &config)
+    let mut dirs = hermes_config::skills::external_dirs(profile, &config);
+    for dir in hermes_config::skills::project_skill_dirs(profile, &config) {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
 }
 
 /// Find a local (profile skills or create_dir) skill directory by frontmatter/display name.
