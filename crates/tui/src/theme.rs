@@ -55,6 +55,8 @@ pub struct Palette {
     pub syntax_string: Color,
     pub syntax_number: Color,
     pub syntax_comment: Color,
+    pub diff_added: Color,
+    pub diff_removed: Color,
 }
 
 pub const DARK_PALETTE: Palette = Palette {
@@ -77,6 +79,8 @@ pub const DARK_PALETTE: Palette = Palette {
     syntax_string: Color::LightGreen,
     syntax_number: Color::LightYellow,
     syntax_comment: Color::DarkGray,
+    diff_added: Color::LightGreen,
+    diff_removed: Color::LightRed,
 };
 
 pub const LIGHT_PALETTE: Palette = Palette {
@@ -99,6 +103,8 @@ pub const LIGHT_PALETTE: Palette = Palette {
     syntax_string: Color::Green,
     syntax_number: Color::DarkGray,
     syntax_comment: Color::Gray,
+    diff_added: Color::Green,
+    diff_removed: Color::Red,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,4 +185,23 @@ pub fn detect_light_mode(env: impl Fn(&str) -> Option<String>) -> bool {
         // Malformed trailing fields fall through instead of reading as black (0).
     }
     env("TERM_PROGRAM").is_some_and(|value| value.trim() == "Apple_Terminal")
+}
+
+/// Explicit user shell/environment theme pin. Persisted state is consulted
+/// only when the environment does not pin a theme.
+pub fn env_theme_override(env: impl Fn(&str) -> Option<String>) -> Option<ThemeName> {
+    if let Some(value) = env("HERMES_TUI_LIGHT") {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "on" | "yes" => return Some(ThemeName::Light),
+            "0" | "false" | "off" | "no" => return Some(ThemeName::Dark),
+            _ => {}
+        }
+    }
+    if let Some(value) = env("HERMES_TUI_THEME") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return ThemeName::parse(trimmed);
+        }
+    }
+    None
 }
