@@ -23,6 +23,7 @@ mod prompt_refresh;
 mod response_store;
 mod run_idempotency;
 mod session_dashboard;
+mod session_mirror;
 mod session_projection;
 mod session_resources;
 mod session_search;
@@ -30,6 +31,7 @@ mod state_meta;
 mod store_health;
 mod subagent_status;
 mod tool_pin;
+mod webhook_ledger;
 
 pub use approval::SqliteApprovalGrants;
 pub use cron_claims::{CronClaim, CronOutcome, SqliteCronClaims};
@@ -124,6 +126,9 @@ pub use session_dashboard::{
     dashboard_session_messages_around, dashboard_session_timeline, delete_empty_sessions,
     validate_dashboard_import,
 };
+pub use session_mirror::{
+    append_mirror_message, find_origin_session, find_session_for_origin, session_mirror_messages,
+};
 pub use session_projection::{
     project_message_for_display, project_messages_for_display, timeline_prompt_preview,
 };
@@ -154,6 +159,7 @@ pub use subagent_status::{
     update_subagent_lineage_status,
 };
 pub use tool_pin::{stored_tool_pin, write_tool_pin};
+pub use webhook_ledger::{MAX_LEDGER_ROWS as MAX_WEBHOOK_LEDGER_ROWS, SqliteWebhookLedger};
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -4229,7 +4235,7 @@ fn tool_call_total(messages: &[Message]) -> usize {
 /// same transaction as the insert. A session without a metadata row gets one stamped
 /// with `started_at`; a row whose counters are NULL (older import) is recounted from
 /// the stored messages instead of being incremented from an unknown base.
-fn bump_session_counters(
+pub(crate) fn bump_session_counters(
     transaction: &rusqlite::Transaction<'_>,
     id: &str,
     appended: i64,

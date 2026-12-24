@@ -386,6 +386,13 @@ with `include_str!`; CI needs no Node toolchain.
   hub search/install/scan/uninstall, skill prompt-cache invalidation and the hub
   `provenance` classification; delete is exposed as `/api/skills/{name}` /
   `?name=` beyond upstream's create/edit/toggle surface.
+- **Webhook subscription admin**: `GET /api/webhooks` (redacted route summaries + base URL),
+  `POST /api/webhooks` (create/replace with generic default signature pin, explicit
+  `generic`/`github`/`gitlab`/`linear` pin validation, stored pin preserved on edit, secret
+  surfaced once), `DELETE /api/webhooks/{name}`, `PUT /api/webhooks/{name}/enabled`, and
+  `POST /api/webhooks/enable` (writes `platforms.webhook.enabled`). Backed by the shared
+  `webhook/subscriptions.rs` ordered atomic 0600 store; `?profile=` selects a sibling profile
+  when it exists. Enabling does not spawn a gateway restart (`needs_restart: true`).
 - **Profile administration limits**: rename, SOUL/description/model editing,
   export/import, setup-command/open-terminal/describe-auto, desktop overlay,
   alias/wrapper creation and live multiplexer hot-serving are not ported.
