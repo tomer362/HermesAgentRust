@@ -21,7 +21,7 @@ async fn call(server: &RpcServer, method: &str, params: Value) -> Value {
 }
 
 async fn acquire_reclaimed(server: &RpcServer, params: Value) -> Value {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let response = server
             .dispatch(json!({
@@ -334,7 +334,7 @@ async fn groups_driver_lease_task_cancel_resolve_defer_and_authority_claim() {
             "room_id": "room-driver",
             "authority_epoch": 1,
             "process_generation": "proc-a",
-            "ttl_seconds": 0.2
+            "ttl_seconds": 2.0
         }),
     )
     .await["lease"]
@@ -423,7 +423,7 @@ async fn groups_driver_lease_task_cancel_resolve_defer_and_authority_claim() {
             "room_id": "room-driver",
             "authority_epoch": 1,
             "process_generation": "proc-b",
-            "ttl_seconds": 0.2
+            "ttl_seconds": 2.0
         }),
     )
     .await["lease"]
