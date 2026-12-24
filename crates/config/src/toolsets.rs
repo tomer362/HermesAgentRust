@@ -108,14 +108,14 @@ pub fn parse_string_list(value: &Value) -> Vec<String> {
             .collect(),
         Value::Str(text) => {
             let trimmed = text.trim();
-            if trimmed.starts_with('[') {
-                if let Some(parsed) = parse_list_literal(trimmed) {
-                    return parsed
-                        .into_iter()
-                        .map(|name| name.trim().to_owned())
-                        .filter(|name| !name.is_empty())
-                        .collect();
-                }
+            if trimmed.starts_with('[')
+                && let Some(parsed) = parse_list_literal(trimmed)
+            {
+                return parsed
+                    .into_iter()
+                    .map(|name| name.trim().to_owned())
+                    .filter(|name| !name.is_empty())
+                    .collect();
             }
             if trimmed.is_empty() {
                 Vec::new()
@@ -178,7 +178,7 @@ pub fn disabled_toolsets(document: &str) -> io::Result<Vec<String>> {
     };
     Ok(match value {
         serde_json::Value::Array(_) | serde_json::Value::String(_) => {
-            let schema_value = Value::from_json(&value);
+            let schema_value = Value::from_json(value);
             parse_string_list(&schema_value)
         }
         _ => Vec::new(),

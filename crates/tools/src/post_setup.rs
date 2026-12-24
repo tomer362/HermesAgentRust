@@ -714,10 +714,7 @@ pub fn cua_driver_command(
 
 /// Whether the cua-driver install side-effect is satisfied (`_cua_driver_install_ready`).
 pub fn cua_driver_installed(profile: &Path, env: &dyn Fn(&str) -> Option<String>) -> bool {
-    match cua_driver_command(profile, env) {
-        Ok(Some(_)) => true,
-        _ => false,
-    }
+    matches!(cua_driver_command(profile, env), Ok(Some(_)))
 }
 
 fn state_has_token(state: &Value) -> bool {
