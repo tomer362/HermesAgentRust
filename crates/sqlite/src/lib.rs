@@ -3827,7 +3827,7 @@ fn session_lock_name(spelling: &str) -> String {
     }
 }
 
-fn check_local_file(path: &Path, forbid_hard_links: bool) -> io::Result<()> {
+fn check_local_file(path: &Path, _forbid_hard_links: bool) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
             if !metadata.is_file() {
@@ -3848,7 +3848,7 @@ fn check_local_file(path: &Path, forbid_hard_links: bool) -> io::Result<()> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                if forbid_hard_links && metadata.nlink() != 1 {
+                if _forbid_hard_links && metadata.nlink() != 1 {
                     return Err(io::Error::other(format!(
                         "database and lock files cannot have hard links: {}",
                         path.display()
