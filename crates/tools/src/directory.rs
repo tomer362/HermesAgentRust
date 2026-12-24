@@ -12,6 +12,17 @@ use crate::workspace::STAGING;
 const MAX_ENTRIES: usize = 500;
 
 #[derive(Serialize)]
+pub struct Entry {
+    name: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    size: u64,
+    mtime: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
+}
+
+#[derive(Serialize)]
 pub struct Listing {
     path: String,
     is_directory: bool,
@@ -21,9 +32,16 @@ pub struct Listing {
     truncated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entries: Option<Vec<Entry>>,
 }
 
-pub fn list(path: &Path, dir: &Dir, max_chars: usize) -> io::Result<Listing> {
+pub fn list(
+    path: &Path,
+    dir: &Dir,
+    max_chars: Option<usize>,
+    structured: bool,
+) -> io::Result<Listing> {
     let mut selected = BTreeMap::<(bool, OsString), Metadata>::new();
     let mut entries = 0;
     let mut directories = 0;
@@ -54,30 +72,53 @@ pub fn list(path: &Path, dir: &Dir, max_chars: usize) -> io::Result<Listing> {
     );
     let mut used = content.chars().count();
     let mut shown = 0;
+    let mut structured_entries = Vec::new();
     for ((other, name), metadata) in selected {
-        let mut display = name.to_string_lossy().into_owned();
+        let raw_name = name.to_string_lossy().into_owned();
+        let mut display = raw_name.clone();
         if !other {
             display.push('/');
         }
+        let mut target = None;
         if metadata.is_symlink() {
-            let target = dir.read_link_contents(&name)?;
+            let resolved = dir.read_link_contents(&name)?;
+            target = Some(resolved.to_string_lossy().into_owned());
             display.push_str(" -> ");
-            display.push_str(&target.to_string_lossy());
+            display.push_str(target.as_deref().unwrap_or_default());
         }
         let stamp: DateTime<Local> = metadata.modified()?.into_std().into();
+        let stamp_text = stamp.format("%Y-%m-%d %H:%M").to_string();
         let row = format!(
             "{:>10}  {}  {}",
             metadata.len(),
-            stamp.format("%Y-%m-%d %H:%M"),
+            stamp_text,
             printable(&display),
         );
         used += 1 + row.chars().count();
-        if used > max_chars {
+        if max_chars.is_some_and(|limit| used > limit) {
             break;
         }
         content.push('\n');
         content.push_str(&row);
         shown += 1;
+        if structured {
+            let kind = if metadata.is_dir() {
+                "dir"
+            } else if metadata.is_symlink() {
+                "link"
+            } else if metadata.is_file() {
+                "file"
+            } else {
+                "other"
+            };
+            structured_entries.push(Entry {
+                name: raw_name,
+                kind,
+                size: metadata.len(),
+                mtime: stamp_text,
+                target,
+            });
+        }
     }
     let truncated = shown < entries;
     Ok(Listing {
@@ -89,6 +130,7 @@ pub fn list(path: &Path, dir: &Dir, max_chars: usize) -> io::Result<Listing> {
         hint: truncated.then(|| format!(
             "Showing {shown} of {entries} entries. Use search_files with target='files' and a glob to narrow it."
         )),
+        entries: structured.then_some(structured_entries),
     })
 }
 

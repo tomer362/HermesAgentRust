@@ -1979,10 +1979,12 @@ impl Tools {
             })),
             Some(Tool::CronjobManage(manage)) => Ok(manage.invoke(&call.arguments).await),
             Some(Tool::ReadFile(workspace)) => {
-                read_file::invoke(Arc::clone(workspace), &call.arguments).await
+                read_file::invoke_with_mode(Arc::clone(workspace), &call.arguments, programmatic)
+                    .await
             }
             Some(Tool::SearchFiles(workspace)) => {
-                search_files::invoke(Arc::clone(workspace), &call.arguments).await
+                search_files::invoke_with_mode(Arc::clone(workspace), &call.arguments, programmatic)
+                    .await
             }
             Some(Tool::LspDiagnostics { workspace, lsp }) => {
                 lsp_diagnostics::invoke(Arc::clone(workspace), Arc::clone(lsp), &call.arguments)
