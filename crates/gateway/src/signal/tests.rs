@@ -637,3 +637,49 @@ async fn registry_entry_and_delivery_target_wire_signal() {
     );
     assert!(PlatformChatType::Group.as_str() == "group");
 }
+
+#[tokio::test]
+async fn multiple_images_batch_chunks_at_signal_limit_and_skips_invalid() {
+    let (fake, base) = signal_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let platform = SignalPlatform::new(config(&base))
+        .unwrap()
+        .with_env(allow_all_env());
+    let mut images = Vec::new();
+    for index in 0..33 {
+        let path = dir.path().join(format!("img{index}.png"));
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\nimg").unwrap();
+        images.push((format!("file://{}", path.display()), format!("alt {index}")));
+    }
+    images.push((
+        format!("file://{}", dir.path().join("missing.png").display()),
+        "missing".to_owned(),
+    ));
+    let result = platform
+        .send_multiple_images("+15551234567", &images, None)
+        .await;
+    assert!(result.success, "{result:?}");
+    let sends = fake.calls_named("send");
+    assert_eq!(sends.len(), 2, "{sends:?}");
+    assert_eq!(sends[0].params["attachments"].as_array().unwrap().len(), 32);
+    assert_eq!(sends[1].params["attachments"].as_array().unwrap().len(), 1);
+    assert_eq!(sends[0].params["recipient"], json!(["uuid-123"]));
+    assert_eq!(sends[0].params["message"], json!(""));
+
+    let empty = platform
+        .send_multiple_images("+15551234567", &[], None)
+        .await;
+    assert!(!empty.success);
+    assert_eq!(empty.error_kind, Some(SendErrorKind::BadFormat));
+    let invalid = platform
+        .send_multiple_images(
+            "+15551234567",
+            &[(
+                format!("file://{}", dir.path().join("nope.png").display()),
+                "x".to_owned(),
+            )],
+            None,
+        )
+        .await;
+    assert!(!invalid.success);
+}

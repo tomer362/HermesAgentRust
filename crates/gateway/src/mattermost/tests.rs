@@ -714,3 +714,46 @@ async fn registry_entry_and_delivery_target_wire_mattermost() {
     assert_eq!(target.thread_id.as_deref(), Some("root9"));
     assert_eq!(target.to_target_string(), "mattermost:chan1:root9");
 }
+
+#[tokio::test]
+async fn multiple_images_batch_posts_five_file_chunks_with_captions() {
+    let (fake, base) = mattermost_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let platform = MattermostPlatform::new(config(&base)).unwrap();
+    let mut images = Vec::new();
+    for index in 0..6 {
+        let path = dir.path().join(format!("pic{index}.png"));
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\nimg").unwrap();
+        images.push((
+            format!("file://{}", path.display()),
+            format!("caption {index}"),
+        ));
+    }
+    let result = platform.send_multiple_images("chan1", &images, None).await;
+    assert!(result.success, "{result:?}");
+    assert_eq!(fake.calls_matching("POST", "/files").len(), 6);
+    let posts = fake.calls_matching("POST", "/posts");
+    assert_eq!(posts.len(), 2, "{posts:?}");
+    assert_eq!(posts[0].body["file_ids"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        posts[0].body["message"],
+        json!("caption 0\ncaption 1\ncaption 2\ncaption 3\ncaption 4")
+    );
+    assert_eq!(posts[1].body["file_ids"].as_array().unwrap().len(), 1);
+    assert_eq!(posts[1].body["message"], json!("caption 5"));
+
+    let empty = platform.send_multiple_images("chan1", &[], None).await;
+    assert!(!empty.success);
+    assert_eq!(empty.error_kind, Some(SendErrorKind::BadFormat));
+    let missing = platform
+        .send_multiple_images(
+            "chan1",
+            &[(
+                format!("file://{}", dir.path().join("missing.png").display()),
+                "gone".to_owned(),
+            )],
+            None,
+        )
+        .await;
+    assert!(!missing.success);
+}

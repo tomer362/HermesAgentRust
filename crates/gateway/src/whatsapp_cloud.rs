@@ -49,6 +49,13 @@ pub const DEFAULT_WEBHOOK_HOST: &str = "0.0.0.0";
 pub const DEFAULT_WEBHOOK_PORT: u16 = 8090;
 pub const DEFAULT_WEBHOOK_PATH: &str = "/whatsapp/webhook";
 pub const WEBHOOK_MAX_BODY_BYTES: usize = 3 * 1024 * 1024;
+/// Text-readable document extensions inlined into the event body (upstream `_TEXT_INJECT_EXTS`).
+pub const TEXT_INJECT_EXTS: &[&str] = &[
+    ".txt", ".md", ".csv", ".json", ".xml", ".yaml", ".yml", ".log", ".py", ".js", ".ts", ".html",
+    ".css",
+];
+/// Cap on inlined document text (upstream `_MAX_TEXT_INJECT_BYTES`).
+pub const MAX_TEXT_INJECT_BYTES: u64 = 100 * 1024;
 const WAMID_DEDUP_CACHE_SIZE: usize = 5000;
 const DEFAULT_MAX_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024;
 
@@ -299,7 +306,7 @@ impl WhatsAppCloudPlatform {
         if config.phone_number_id.is_empty() || config.access_token.is_empty() {
             bail!("WhatsApp Cloud requires a phone number id and access token");
         }
-        let client = reqwest::Client::builder()
+        let client = crate::proxy::client_builder("WHATSAPP_CLOUD_PROXY", None)
             .connect_timeout(Duration::from_secs(10))
             .build()
             .context("build the WhatsApp Cloud HTTP client")?;
@@ -663,6 +670,60 @@ impl WhatsAppCloudPlatform {
                 SendResult::ok(message_id)
             }
             Err(error) => self.failure(error),
+        }
+    }
+
+    /// Prepend cached text-readable document contents (<=100 KiB) to the event body. Slash
+    /// command captions are left untouched so a command cannot be pushed off character zero.
+    pub fn inline_document_text(event: &mut MessageEvent) {
+        if event.text.trim_start().starts_with('/') {
+            return;
+        }
+        for attachment in &event.media {
+            if attachment.kind != MessageType::Document {
+                continue;
+            }
+            let path = Path::new(&attachment.location);
+            if !path.is_file() {
+                continue;
+            }
+            let name = attachment
+                .file_name
+                .clone()
+                .or_else(|| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
+            let extension = Path::new(&name)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| format!(".{}", ext.to_ascii_lowercase()))
+                .unwrap_or_default();
+            if !TEXT_INJECT_EXTS.contains(&extension.as_str()) {
+                continue;
+            }
+            let Ok(metadata) = std::fs::metadata(path) else {
+                continue;
+            };
+            if metadata.len() > MAX_TEXT_INJECT_BYTES {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            let content = String::from_utf8_lossy(&bytes);
+            let content = content.trim_start_matches('\u{feff}');
+            let injection = format!("[Content of {name}]:\n{content}");
+            event.text = if event.text.trim().is_empty() {
+                injection
+            } else {
+                format!("{injection}\n\n{}", event.text)
+            };
         }
     }
 
@@ -1051,7 +1112,9 @@ fn normalize_message(
     source.user_name = name;
     source.message_id.clone_from(&message_id);
     let mut event = MessageEvent::text(source, text);
-    if let Some(first) = media.first() {
+    if event.message_type != MessageType::Command
+        && let Some(first) = media.first()
+    {
         event.message_type = first.kind;
     }
     event.media = media;
@@ -1175,6 +1238,13 @@ async fn webhook_handler(
         };
         if !event.media.is_empty() {
             platform.cache_event_media(&mut event).await;
+            if event
+                .media
+                .iter()
+                .any(|attachment| attachment.kind == MessageType::Document)
+            {
+                WhatsAppCloudPlatform::inline_document_text(&mut event);
+            }
         }
         if state.inbound.send(event).await.is_err() {
             break;

@@ -24,7 +24,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::authz::AuthzNames;
+use crate::authz::{AuthzNames, is_authorized_with_config};
 use crate::chunking::chunk_markdown_message_with;
 use crate::media::{self, FetchPolicy, MediaKind, MediaPolicy};
 use crate::platform::{
@@ -33,11 +33,16 @@ use crate::platform::{
 };
 use crate::registry::{PlatformEntry, PlatformSource};
 
+mod html;
+pub use html::{markdown_to_matrix_html, render_matrix_html, sanitize_matrix_html};
+
 pub const DEFAULT_MAX_MESSAGE_LENGTH: usize = 15_000;
 const MAX_MESSAGE_LENGTH_CEILING: usize = 15_000;
 const DEFAULT_MAX_MEDIA_BYTES: u64 = 100 * 1024 * 1024;
 const DEFAULT_SYNC_TIMEOUT_MS: u64 = 30_000;
 const SEEN_EVENT_LIMIT: usize = 1000;
+
+type AuthzEnv = std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// Authorization env names declared by upstream `matrix/gateway_env.py`.
 pub fn authz_names() -> AuthzNames {
@@ -376,6 +381,7 @@ pub struct MatrixPlatform {
     txn: AtomicU64,
     reaction_events: Mutex<HashMap<(String, String, String), String>>,
     pending_reactions: Mutex<HashMap<(String, String), String>>,
+    authz_env: Option<AuthzEnv>,
     stop: Mutex<Option<CancellationToken>>,
 }
 
@@ -387,7 +393,7 @@ impl MatrixPlatform {
         if !config.authenticated() {
             bail!("Matrix requires an access token or user_id + password");
         }
-        let client = reqwest::Client::builder()
+        let client = crate::proxy::client_builder("MATRIX_PROXY", None)
             .connect_timeout(Duration::from_secs(10))
             .build()
             .context("build the Matrix HTTP client")?;
@@ -409,6 +415,7 @@ impl MatrixPlatform {
             txn: AtomicU64::new(1),
             reaction_events: Mutex::default(),
             pending_reactions: Mutex::default(),
+            authz_env: None,
             stop: Mutex::default(),
         })
     }
@@ -439,8 +446,103 @@ impl MatrixPlatform {
 
     #[must_use]
     pub fn with_extra(mut self, extra: BTreeMap<String, Value>) -> Self {
+        if let Some(configured) = extra.get("proxy_url").and_then(Value::as_str)
+            && !configured.trim().is_empty()
+            && let Ok(client) = crate::proxy::client_builder("MATRIX_PROXY", Some(configured))
+                .connect_timeout(Duration::from_secs(10))
+                .build()
+        {
+            self.client = client;
+        }
         self.extra = extra;
         self
+    }
+
+    #[must_use]
+    pub fn with_env(mut self, env: AuthzEnv) -> Self {
+        self.authz_env = Some(env);
+        self
+    }
+
+    fn env_value(&self, name: &str) -> Option<String> {
+        match &self.authz_env {
+            Some(env) => env(name),
+            None => hermes_config::credentials::get(name),
+        }
+    }
+
+    fn inviter_authorized(&self, inviter: &str, room_id: &str) -> bool {
+        if inviter.trim().is_empty() {
+            return false;
+        }
+        let mut source = SessionSource::new(PlatformId::new("matrix"), room_id);
+        source.chat_type = ChatType::Dm;
+        source.user_id = Some(inviter.to_owned());
+        let env = |name: &str| self.env_value(name);
+        let platform_config = PlatformConfig {
+            enabled: true,
+            enabled_explicit: true,
+            extra: self.extra.clone(),
+        };
+        is_authorized_with_config(&source, &authz_names(), None, &env, Some(&platform_config))
+    }
+
+    async fn join_invite(
+        &self,
+        room_id: &str,
+        inviter: &str,
+        is_direct: bool,
+    ) -> Result<(), MatrixError> {
+        let path = format!("/_matrix/client/v3/join/{}", Self::encode_segment(room_id));
+        self.request(
+            reqwest::Method::POST,
+            &path,
+            Some(&json!({})),
+            Duration::from_secs(30),
+        )
+        .await?;
+        if is_direct && !inviter.trim().is_empty() {
+            self.record_direct_room(room_id, inviter).await;
+        }
+        Ok(())
+    }
+
+    async fn record_direct_room(&self, room_id: &str, inviter: &str) {
+        let Some(user_id) = self.user_id() else {
+            return;
+        };
+        let path = format!(
+            "/_matrix/client/v3/user/{}/account_data/m.direct",
+            Self::encode_segment(&user_id)
+        );
+        let mut direct = match self
+            .request(reqwest::Method::GET, &path, None, Duration::from_secs(15))
+            .await
+        {
+            Ok(value) if value.is_object() => value,
+            Ok(_) => json!({}),
+            Err(error) if error.status == 404 => json!({}),
+            Err(_) => return,
+        };
+        let Some(map) = direct.as_object_mut() else {
+            return;
+        };
+        let entry = map.entry(inviter.to_owned()).or_insert_with(|| json!([]));
+        if let Some(rooms) = entry.as_array_mut()
+            && !rooms.iter().any(|room| room.as_str() == Some(room_id))
+        {
+            rooms.push(json!(room_id));
+        } else if !entry.is_array() {
+            *entry = json!([room_id]);
+        }
+        let _ = self
+            .request(
+                reqwest::Method::PUT,
+                &path,
+                Some(&direct),
+                Duration::from_secs(15),
+            )
+            .await;
     }
 
     pub fn user_id(&self) -> Option<String> {
@@ -583,6 +685,10 @@ impl MatrixPlatform {
 
     fn build_text_content(text: &str) -> Value {
         let mut content = json!({"msgtype": "m.text", "body": text});
+        if let Some(formatted) = render_matrix_html(text) {
+            content["format"] = json!("org.matrix.custom.html");
+            content["formatted_body"] = json!(formatted);
+        }
         let mentions: Vec<String> = {
             static MENTION: LazyLock<Regex> = LazyLock::new(|| {
                 Regex::new(r"(?:^|[^\w/])@([A-Za-z0-9._=\-/+]+:[A-Za-z0-9.:\-]+)").unwrap()
@@ -937,6 +1043,35 @@ impl MatrixPlatform {
             .and_then(Value::as_str)
             .map(str::to_owned);
         let bot_user_id = self.user_id().unwrap_or_default();
+        let auto_join = match self.extra.get("auto_join_invites") {
+            Some(Value::Bool(flag)) => *flag,
+            Some(Value::String(text)) => !matches!(
+                text.trim().to_ascii_lowercase().as_str(),
+                "false" | "0" | "no" | "off"
+            ),
+            _ => true,
+        };
+        if auto_join {
+            for invite in pending_invites(&payload, &bot_user_id) {
+                if !self.inviter_authorized(&invite.inviter, &invite.room_id) {
+                    eprintln!(
+                        "[matrix] rejecting invite to {} from unauthorized inviter {}",
+                        invite.room_id, invite.inviter
+                    );
+                    continue;
+                }
+                if let Err(error) = self
+                    .join_invite(&invite.room_id, &invite.inviter, invite.is_direct)
+                    .await
+                {
+                    eprintln!(
+                        "[matrix] failed to join invite {}: {}",
+                        invite.room_id,
+                        self.redact(&error.to_string())
+                    );
+                }
+            }
+        }
         let events = parse_sync(&payload, &bot_user_id, &self.config, &self.extra);
         for mut event in events {
             let event_id = event.message_id.clone().unwrap_or_default();
@@ -1353,6 +1488,110 @@ fn room_member_count(sync: &Value, room_id: &str) -> Option<usize> {
     (!members.is_empty()).then_some(members.len())
 }
 
+/// Resolve a joined room's human display name from its state (`m.room.name`, then
+/// `m.room.canonical_alias`), falling back to `None` when unnamed.
+pub fn room_display_name(sync: &Value, room_id: &str) -> Option<String> {
+    let room = sync.get("rooms")?.get("join")?.get(room_id)?;
+    let mut name: Option<String> = None;
+    let mut alias: Option<String> = None;
+    for key in ["state", "timeline"] {
+        for event in room
+            .get(key)
+            .and_then(|section| section.get("events"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            match event.get("type").and_then(Value::as_str) {
+                Some("m.room.name") => {
+                    if let Some(found) = event
+                        .pointer("/content/name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                    {
+                        name = Some(found.to_owned());
+                    }
+                }
+                Some("m.room.canonical_alias") => {
+                    if let Some(found) = event
+                        .pointer("/content/alias")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                    {
+                        alias = Some(found.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    name.or(alias)
+}
+
+/// One pending room invite extracted from a `/sync` response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatrixInvite {
+    pub room_id: String,
+    pub inviter: String,
+    pub is_direct: bool,
+}
+
+/// Extract invited rooms from `/sync` `rooms.invite`, including the inviter and `is_direct`
+/// signal so callers can authorize the inviter before joining.
+pub fn pending_invites(sync: &Value, bot_user_id: &str) -> Vec<MatrixInvite> {
+    if bot_user_id.is_empty() {
+        return Vec::new();
+    }
+    let Some(invites) = sync
+        .get("rooms")
+        .and_then(|rooms| rooms.get("invite"))
+        .and_then(Value::as_object)
+    else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    for (room_id, room) in invites {
+        let mut inviter = String::new();
+        let mut is_direct = false;
+        for event in room
+            .pointer("/invite_state/events")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if event.get("type").and_then(Value::as_str) != Some("m.room.member") {
+                continue;
+            }
+            let state_key = event.get("state_key").and_then(Value::as_str).unwrap_or("");
+            let membership = event
+                .pointer("/content/membership")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if state_key == bot_user_id && membership == "invite" {
+                if let Some(sender) = event.get("sender").and_then(Value::as_str) {
+                    inviter = sender.to_owned();
+                }
+                is_direct = match event.pointer("/content/is_direct") {
+                    Some(Value::Bool(flag)) => *flag,
+                    Some(Value::String(text)) => text.eq_ignore_ascii_case("true"),
+                    _ => false,
+                };
+                break;
+            }
+        }
+        if !inviter.is_empty() {
+            result.push(MatrixInvite {
+                room_id: room_id.clone(),
+                inviter,
+                is_direct,
+            });
+        }
+    }
+    result
+}
+
 /// Parse a `/sync` response into normalized gateway events.
 pub fn parse_sync(
     sync: &Value,
@@ -1403,6 +1642,7 @@ pub fn parse_sync(
                 known_bodies.insert(event_id.to_owned(), body.to_owned());
             }
         }
+        let display_name = room_display_name(sync, room_id);
         for event in &timeline {
             let options = MatrixNormalizeOptions {
                 is_dm,
@@ -1420,6 +1660,9 @@ pub fn parse_sync(
                     && let Some(text) = known_bodies.get(reply_id)
                 {
                     normalized.reply_to_text = Some(text.clone());
+                }
+                if let Some(name) = display_name.as_deref() {
+                    normalized.source.chat_name = Some(name.to_owned());
                 }
                 events.push(normalized);
             }
@@ -1649,12 +1892,20 @@ impl Platform for MatrixPlatform {
 
     async fn edit_message(&self, chat_id: &str, message_id: &str, content: &str) -> SendResult {
         let new_content = Self::build_text_content(content);
-        let payload = json!({
+        let formatted = new_content
+            .get("formatted_body")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let mut payload = json!({
             "msgtype": "m.text",
             "body": format!("* {content}"),
             "m.new_content": new_content,
             "m.relates_to": {"rel_type": "m.replace", "event_id": message_id},
         });
+        if let Some(formatted) = formatted {
+            payload["format"] = json!("org.matrix.custom.html");
+            payload["formatted_body"] = json!(format!("* {formatted}"));
+        }
         self.send_result(self.send_event(chat_id, "m.room.message", &payload).await)
     }
 

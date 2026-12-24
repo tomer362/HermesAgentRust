@@ -35,10 +35,12 @@ use crate::platform::{
 };
 use crate::registry::{PlatformEntry, PlatformSource};
 
+mod format;
 mod interactions;
 pub mod interactions_api {
     pub use super::interactions::*;
 }
+use format::markdown_to_markdown_v2;
 use interactions::{
     CallbackAction, CallbackQuery, approval_buttons_for, clarify_buttons, inline_keyboard,
     is_stale_query_error, parse_callback_query, slash_confirm_buttons, truncate_utf16,
@@ -554,7 +556,7 @@ impl TelegramPlatform {
             .map(str::trim)
             .filter(|url| !url.is_empty())
             .unwrap_or(DEFAULT_BASE_URL);
-        let client = reqwest::Client::builder()
+        let client = crate::proxy::client_builder("TELEGRAM_PROXY", None)
             .connect_timeout(Duration::from_secs(10))
             .build()
             .context("build the Telegram HTTP client")?;
@@ -610,6 +612,14 @@ impl TelegramPlatform {
 
     #[must_use]
     pub fn with_config(mut self, config: PlatformConfig) -> Self {
+        if let Some(configured) = config.extra.get("proxy_url").and_then(Value::as_str)
+            && !configured.trim().is_empty()
+            && let Ok(client) = crate::proxy::client_builder("TELEGRAM_PROXY", Some(configured))
+                .connect_timeout(Duration::from_secs(10))
+                .build()
+        {
+            self.client = client;
+        }
         self.config = Some(config);
         self
     }
@@ -724,6 +734,23 @@ impl TelegramPlatform {
 
     fn reactions_enabled(&self) -> bool {
         self.extra_bool("reactions", "TELEGRAM_REACTIONS", true)
+    }
+
+    fn format_markdown_enabled(&self) -> bool {
+        self.extra_bool("format_markdown", "TELEGRAM_FORMAT_MARKDOWN", true)
+    }
+
+    /// Render one outbound body for Telegram. MarkdownV2 is only attached when the formatter
+    /// found actual markup that fits the per-message UTF-16 limit; otherwise the plain body is
+    /// sent without `parse_mode`, preserving plain-text behavior.
+    fn render_outbound_text(&self, content: &str) -> (String, Option<&'static str>) {
+        if self.format_markdown_enabled()
+            && let Some(converted) = markdown_to_markdown_v2(content)
+            && LengthUnit::Utf16.measure(&converted) <= MAX_MESSAGE_LENGTH
+        {
+            return (converted, Some("MarkdownV2"));
+        }
+        (content.to_owned(), None)
     }
 
     fn require_mention(&self) -> bool {
@@ -2000,7 +2027,11 @@ impl Platform for TelegramPlatform {
         reply_to: Option<&str>,
         metadata: Option<&Value>,
     ) -> SendResult {
-        let mut body = json!({"chat_id": chat_id, "text": content});
+        let (text, parse_mode) = self.render_outbound_text(content);
+        let mut body = json!({"chat_id": chat_id, "text": text});
+        if let Some(parse_mode) = parse_mode {
+            body["parse_mode"] = json!(parse_mode);
+        }
         if let Some(reply_to) = reply_to.and_then(|id| id.parse::<i64>().ok()) {
             body["reply_parameters"] =
                 json!({"message_id": reply_to, "allow_sending_without_reply": true});
@@ -2032,14 +2063,18 @@ impl Platform for TelegramPlatform {
         let Some((first, rest)) = chunks.split_first() else {
             return SendResult::ok(None);
         };
-        let body = json!({
+        let (rendered_first, parse_mode) = self.render_outbound_text(first);
+        let mut body = json!({
             "chat_id": chat_id,
             "message_id": message_id.parse::<i64>().ok().map_or_else(
                 || json!(message_id),
                 |id| json!(id),
             ),
-            "text": first,
+            "text": rendered_first,
         });
+        if let Some(parse_mode) = parse_mode {
+            body["parse_mode"] = json!(parse_mode);
+        }
         let mut last_id = message_id.to_owned();
         match self
             .call("editMessageText", &body, Duration::from_secs(30))
@@ -2144,11 +2179,15 @@ impl Platform for TelegramPlatform {
             .next()
             .unwrap_or_default()
         };
+        let (text, parse_mode) = self.render_outbound_text(&text);
         let mut body = json!({
             "chat_id": chat_id,
             "draft_id": draft_id,
             "text": text,
         });
+        if let Some(parse_mode) = parse_mode {
+            body["parse_mode"] = json!(parse_mode);
+        }
         if let Some(thread) = metadata
             .and_then(|metadata| metadata.get("thread_id"))
             .and_then(|thread| id_text(Some(thread)))

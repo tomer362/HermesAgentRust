@@ -706,6 +706,10 @@ struct Inner {
     conv_service_urls: Mutex<HashMap<String, String>>,
     conv_types: Mutex<HashMap<String, String>>,
     token_cache: tokio::sync::Mutex<Option<(String, Instant)>>,
+    approval_registry: Mutex<Option<Arc<crate::approval::ApprovalRegistry>>>,
+    clarify_registry: Mutex<Option<Arc<crate::clarify::ClarifyRegistry>>>,
+    approval_previews: Mutex<HashMap<String, (String, Option<String>)>>,
+    approval_cards: Mutex<HashMap<String, (String, String, Value)>>,
 }
 
 impl Inner {
@@ -1255,7 +1259,7 @@ impl TeamsPlatform {
             .ok_or_else(|| anyhow::anyhow!("Teams token URL is not allowed"))?;
         let jwks_url = validate_jwks_url(&config.jwks_url, config.allow_private_urls)
             .ok_or_else(|| anyhow::anyhow!("Teams JWKS URL is not allowed"))?;
-        let client = reqwest::Client::builder()
+        let client = crate::proxy::client_builder("TEAMS_PROXY", None)
             .connect_timeout(Duration::from_secs(10))
             .build()
             .context("build the Teams HTTP client")?;
@@ -1284,6 +1288,10 @@ impl TeamsPlatform {
                 conv_service_urls: Mutex::default(),
                 conv_types: Mutex::default(),
                 token_cache: tokio::sync::Mutex::new(None),
+                approval_registry: Mutex::default(),
+                clarify_registry: Mutex::default(),
+                approval_previews: Mutex::default(),
+                approval_cards: Mutex::default(),
             }),
             listener: Mutex::default(),
             bound_addr: Mutex::default(),
@@ -1309,6 +1317,14 @@ impl TeamsPlatform {
 
     #[must_use]
     pub fn with_extra(mut self, extra: BTreeMap<String, Value>) -> Self {
+        if let Some(configured) = extra.get("proxy_url").and_then(Value::as_str)
+            && !configured.trim().is_empty()
+            && let Ok(client) = crate::proxy::client_builder("TEAMS_PROXY", Some(configured))
+                .connect_timeout(Duration::from_secs(10))
+                .build()
+        {
+            self.inner_mut().client = client;
+        }
         self.inner_mut().platform_config.extra = extra;
         self
     }
@@ -1345,6 +1361,224 @@ impl TeamsPlatform {
 
     pub async fn normalize_activity(&self, activity: &Value) -> Option<MessageEvent> {
         self.inner.normalize_activity(activity).await
+    }
+
+    /// Send an Adaptive Card approval prompt bound to a live gateway approval request.
+    pub async fn send_approval_card(
+        &self,
+        chat_id: &str,
+        card: &crate::approval::ApprovalCard,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        let prompt_id = uuid::Uuid::new_v4().simple().to_string();
+        let preview_command = truncate_chars(&card.command, 2000);
+        {
+            let mut previews = self
+                .inner
+                .approval_previews
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if previews.len() >= 256 {
+                previews.clear();
+            }
+            previews.insert(
+                prompt_id.clone(),
+                (preview_command.clone(), card.description.clone()),
+            );
+        }
+        let mut actions = Vec::new();
+        let mut push_action = |raw: &str, title: &str, style: Option<&str>| {
+            let data = json!({
+                "hermes_action": raw,
+                "session_key": card.session_key.as_str(),
+                "request_id": card.request_id.as_str(),
+                "prompt_id": prompt_id.as_str(),
+            });
+            let mut action = json!({
+                "type": "Action.Execute",
+                "title": title,
+                "verb": "hermes_card",
+                "data": data,
+            });
+            if let Some(style) = style {
+                action["style"] = json!(style);
+            }
+            actions.push(action);
+        };
+        if card.allow_once {
+            push_action("approve_once", "✅ Approve once", Some("positive"));
+        }
+        if card.allow_session && !card.smart_denied {
+            push_action("approve_session", "✅ Approve session", Some("positive"));
+        }
+        if card.allow_permanent && !card.smart_denied {
+            push_action("approve_always", "✅ Always allow", Some("positive"));
+        }
+        push_action("deny", "❌ Deny", Some("destructive"));
+        let blocks = approval_body_blocks(
+            &preview_command,
+            card.description.as_deref(),
+            true,
+            card.smart_denied,
+            None,
+            Some(card.timeout),
+        );
+        let card_json = adaptive_card(blocks, actions);
+        let _ = metadata;
+        let activity = json!({
+            "type": "message",
+            "attachments": [{
+                "contentType": "application/vnd.microsoft.card.adaptive",
+                "content": card_json,
+            }],
+        });
+        match self
+            .inner
+            .post_activity(chat_id, reqwest::Method::POST, None, &activity, false)
+            .await
+        {
+            Ok(payload) => {
+                let id = payload.get("id").and_then(Value::as_str).map(str::to_owned);
+                if let Some(id) = id.as_deref() {
+                    self.inner.remember_sent(Some(id));
+                    if !card.request_id.is_empty() {
+                        let mut cards = self
+                            .inner
+                            .approval_cards
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if cards.len() >= 256 {
+                            cards.clear();
+                        }
+                        cards.insert(
+                            card.request_id.clone(),
+                            (chat_id.to_owned(), id.to_owned(), card_json),
+                        );
+                    }
+                }
+                SendResult::ok(id)
+            }
+            Err(error) => {
+                let mut failed = SendResult::failed(error.to_string(), error.kind());
+                failed.retry_after_secs = error.retry_after;
+                failed
+            }
+        }
+    }
+
+    /// Send a Teams Adaptive Card clarify prompt with one execute action per choice.
+    pub async fn send_clarify_card(
+        &self,
+        chat_id: &str,
+        question: &str,
+        choices: &[String],
+        clarify_id: &str,
+        session_key: &str,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        if choices.is_empty() {
+            return self
+                .send(chat_id, &format!("❓ {question}"), None, metadata)
+                .await;
+        }
+        let mut actions = Vec::new();
+        for (index, choice) in choices.iter().enumerate() {
+            let label = truncate_chars(&selected_choice_label(choice), 60);
+            actions.push(json!({
+                "type": "Action.Execute",
+                "title": label,
+                "verb": "hermes_card",
+                "data": {
+                    "hermes_action": "clarify_choice",
+                    "clarify_id": clarify_id,
+                    "session_key": session_key,
+                    "choice_index": index,
+                    "choice": choice,
+                },
+            }));
+        }
+        actions.push(json!({
+            "type": "Action.Execute",
+            "title": "✏️ Other",
+            "verb": "hermes_card",
+            "data": {
+                "hermes_action": "clarify_other",
+                "clarify_id": clarify_id,
+                "session_key": session_key,
+            },
+        }));
+        let blocks = vec![json!({
+            "type": "TextBlock",
+            "text": format!("❓ {question}"),
+            "wrap": true,
+            "weight": "Bolder",
+        })];
+        let card_json = adaptive_card(blocks, actions);
+        let activity = json!({
+            "type": "message",
+            "attachments": [{
+                "contentType": "application/vnd.microsoft.card.adaptive",
+                "content": card_json,
+            }],
+        });
+        match self
+            .inner
+            .post_activity(chat_id, reqwest::Method::POST, None, &activity, false)
+            .await
+        {
+            Ok(payload) => {
+                let id = payload.get("id").and_then(Value::as_str).map(str::to_owned);
+                if let Some(id) = id.as_deref() {
+                    self.inner.remember_sent(Some(id));
+                }
+                SendResult::ok(id)
+            }
+            Err(error) => {
+                let mut failed = SendResult::failed(error.to_string(), error.kind());
+                failed.retry_after_secs = error.retry_after;
+                failed
+            }
+        }
+    }
+
+    async fn retire_approval_card_inner(&self, request_id: &str, notice: &str) {
+        let Some((chat_id, message_id, mut card)) = self
+            .inner
+            .approval_cards
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(request_id)
+        else {
+            return;
+        };
+        if let Some(blocks) = card.get_mut("body").and_then(Value::as_array_mut) {
+            blocks.push(json!({
+                "type": "TextBlock",
+                "text": notice,
+                "wrap": true,
+                "weight": "Bolder",
+            }));
+        }
+        if let Some(object) = card.as_object_mut() {
+            object.remove("actions");
+        }
+        let activity = json!({
+            "type": "message",
+            "attachments": [{
+                "contentType": "application/vnd.microsoft.card.adaptive",
+                "content": card,
+            }],
+        });
+        let _ = self
+            .inner
+            .post_activity(
+                &chat_id,
+                reqwest::Method::PUT,
+                Some(&message_id),
+                &activity,
+                false,
+            )
+            .await;
     }
 
     async fn media_with(
@@ -1481,6 +1715,338 @@ impl TeamsPlatform {
     }
 }
 
+const APPROVAL_ACTION_CHOICES: [(&str, &str, &str); 4] = [
+    ("approve_once", "once", "✅ Approved once"),
+    ("approve_session", "session", "✅ Approved for session"),
+    ("approve_always", "always", "✅ Approved permanently"),
+    ("deny", "deny", "❌ Denied"),
+];
+
+fn truncate_chars(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        text.to_owned()
+    } else {
+        let mut out: String = text.chars().take(limit.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn approval_body_blocks(
+    command: &str,
+    description: Option<&str>,
+    always: bool,
+    smart_denied: bool,
+    notice: Option<&str>,
+    timeout: Option<Duration>,
+) -> Vec<Value> {
+    let mut blocks = Vec::new();
+    if !command.trim().is_empty() || always {
+        blocks.push(json!({
+            "type": "TextBlock",
+            "text": "⚠️ Approval required",
+            "wrap": true,
+            "weight": "Bolder",
+        }));
+        blocks.push(json!({
+            "type": "TextBlock",
+            "text": format!("```\n{command}\n```"),
+            "wrap": true,
+        }));
+    }
+    if let Some(description) = description.filter(|value| !value.trim().is_empty()) {
+        blocks.push(json!({
+            "type": "TextBlock",
+            "text": format!("Reason: {description}"),
+            "wrap": true,
+            "isSubtle": true,
+        }));
+    }
+    if smart_denied {
+        blocks.push(json!({
+            "type": "TextBlock",
+            "text": "This approval covers one operation only.",
+            "wrap": true,
+        }));
+    }
+    if let Some(timeout) = timeout {
+        blocks.push(json!({
+            "type": "TextBlock",
+            "text": format!("Expires in {}", crate::approval::format_approval_window(timeout)),
+            "wrap": true,
+            "isSubtle": true,
+        }));
+    }
+    if let Some(notice) = notice.filter(|value| !value.trim().is_empty()) {
+        blocks.push(json!({
+            "type": "TextBlock",
+            "text": notice,
+            "wrap": true,
+            "weight": "Bolder",
+        }));
+    }
+    blocks
+}
+
+fn adaptive_card(blocks: Vec<Value>, actions: Vec<Value>) -> Value {
+    let mut card = json!({
+        "type": "AdaptiveCard",
+        "version": "1.4",
+        "body": blocks,
+    });
+    if !actions.is_empty() {
+        card["actions"] = Value::Array(actions);
+    }
+    card
+}
+
+fn invoke_message_response(text: &str) -> Value {
+    json!({
+        "statusCode": 200,
+        "type": "application/vnd.microsoft.activity.message",
+        "value": text,
+    })
+}
+
+fn invoke_card_response(card: &Value) -> Value {
+    json!({
+        "statusCode": 200,
+        "value": card,
+    })
+}
+
+fn card_action_authorized(inner: &Inner, actor_id: &str) -> Result<(), String> {
+    let allow_all = inner
+        .env_value("TEAMS_ALLOW_ALL_USERS")
+        .or_else(|| {
+            inner
+                .platform_config
+                .extra
+                .get("allow_all_users")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        });
+    if allow_all {
+        return Ok(());
+    }
+    let allowed = inner
+        .env_value("TEAMS_ALLOWED_USERS")
+        .or_else(|| {
+            inner
+                .platform_config
+                .extra
+                .get("allowed_users")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    if allowed.trim().is_empty() {
+        return Err(
+            "Card actions are disabled until TEAMS_ALLOWED_USERS or TEAMS_ALLOW_ALL_USERS is configured."
+                .to_owned(),
+        );
+    }
+    let entries = crate::authz::allow_set(&allowed);
+    if entries
+        .iter()
+        .any(|entry| entry == "*" || entry == actor_id.trim())
+    {
+        Ok(())
+    } else {
+        Err("You are not authorized to answer this prompt.".to_owned())
+    }
+}
+
+async fn handle_card_invoke(inner: &Arc<Inner>, activity: &Value) -> Value {
+    let name = activity.get("name").and_then(Value::as_str).unwrap_or("");
+    if !name.is_empty() && name != "adaptiveCard/action" {
+        return invoke_message_response("This Teams card action is not supported by this gateway.");
+    }
+    let actor_id = activity
+        .pointer("/from/aadObjectId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .or_else(|| activity.pointer("/from/id").and_then(Value::as_str))
+        .unwrap_or("");
+    if let Err(message) = card_action_authorized(inner, actor_id) {
+        return invoke_message_response(&message);
+    }
+    let data = activity
+        .pointer("/value/action/data")
+        .or_else(|| activity.pointer("/value/data"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let action = data
+        .get("hermes_action")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if action.starts_with("approve_") || action == "deny" {
+        let Some((_, choice, label)) = APPROVAL_ACTION_CHOICES
+            .iter()
+            .find(|(raw, _, _)| *raw == action)
+            .copied()
+        else {
+            return invoke_message_response("Unknown approval action.");
+        };
+        let session_key = data
+            .get("session_key")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let request_id = data.get("request_id").and_then(Value::as_str).unwrap_or("");
+        if session_key.is_empty() || request_id.is_empty() {
+            return invoke_message_response("Unknown approval action.");
+        }
+        let Some(prompt_choice) = crate::approval::prompt_choice(choice).map(|(_, c)| c) else {
+            return invoke_message_response("Unknown approval action.");
+        };
+        let registry = inner
+            .approval_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(registry) = registry else {
+            return invoke_message_response("Approval prompt is unavailable.");
+        };
+        let preview = inner
+            .approval_previews
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(data.get("prompt_id").and_then(Value::as_str).unwrap_or(""))
+            .unwrap_or_else(|| {
+                (
+                    data.get("cmd")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    data.get("desc")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned),
+                )
+            });
+        match registry.resolve_request_for_actor(request_id, prompt_choice, actor_id, &[], true) {
+            Err(refusal) => invoke_message_response(&refusal.text()),
+            Ok(None) => {
+                let mut blocks = approval_body_blocks(
+                    &preview.0,
+                    preview.1.as_deref(),
+                    true,
+                    false,
+                    Some("This approval prompt has expired."),
+                    None,
+                );
+                if blocks.is_empty() {
+                    blocks.push(json!({
+                        "type": "TextBlock",
+                        "text": "This approval prompt has expired.",
+                        "wrap": true,
+                    }));
+                }
+                invoke_card_response(&adaptive_card(blocks, Vec::new()))
+            }
+            Ok(Some(_pending)) => {
+                inner
+                    .approval_cards
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(request_id);
+                let blocks = approval_body_blocks(
+                    &preview.0,
+                    preview.1.as_deref(),
+                    true,
+                    false,
+                    Some(label),
+                    None,
+                );
+                invoke_card_response(&adaptive_card(blocks, Vec::new()))
+            }
+        }
+    } else if action == "clarify_choice" || action == "clarify_other" {
+        let clarify_id = data.get("clarify_id").and_then(Value::as_str).unwrap_or("");
+        if clarify_id.is_empty() {
+            return invoke_message_response("This question has expired.");
+        }
+        let registry = inner
+            .clarify_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(registry) = registry else {
+            return invoke_message_response("Clarify prompt is unavailable.");
+        };
+        let Some(pending) = registry.get_pending(clarify_id) else {
+            return invoke_message_response("This question has expired.");
+        };
+        if action == "clarify_other" {
+            match registry.mark_awaiting_text_from_actor(clarify_id, actor_id, &[], true) {
+                Ok(true) => {
+                    return invoke_message_response("Reply with your answer as the next message.");
+                }
+                Ok(false) => return invoke_message_response("This question has expired."),
+                Err(refusal) => return invoke_message_response(&refusal.text()),
+            }
+        }
+        let choices = pending.choices.clone().unwrap_or_default();
+        let selected = if let Some(index) = data
+            .get("choice_index")
+            .and_then(Value::as_u64)
+            .and_then(|index| usize::try_from(index).ok())
+        {
+            let Some(choice) = choices.get(index) else {
+                return invoke_message_response("Invalid selection.");
+            };
+            selected_choice_label(choice)
+        } else {
+            let choice = data
+                .get("choice")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if choices.is_empty()
+                || !choices.iter().any(|candidate| {
+                    candidate == &choice
+                        || selected_choice_label(candidate) == selected_choice_label(&choice)
+                })
+            {
+                return invoke_message_response("Invalid selection.");
+            }
+            selected_choice_label(&choice)
+        };
+        match registry.resolve_from_actor(clarify_id, &selected, actor_id, &[], true) {
+            Err(refusal) => invoke_message_response(&refusal.text()),
+            Ok(false) => invoke_message_response("This question has already been answered."),
+            Ok(true) => {
+                let blocks = vec![
+                    json!({
+                        "type": "TextBlock",
+                        "text": format!("❓ {}", pending.question),
+                        "wrap": true,
+                        "weight": "Bolder",
+                    }),
+                    json!({
+                        "type": "TextBlock",
+                        "text": format!("✅ Answered: {selected}"),
+                        "wrap": true,
+                    }),
+                ];
+                invoke_card_response(&adaptive_card(blocks, Vec::new()))
+            }
+        }
+    } else {
+        invoke_message_response("Unknown card action.")
+    }
+}
+
+fn selected_choice_label(choice: &str) -> String {
+    crate::clarify::strip_recommended(choice).trim().to_owned()
+}
+
 struct WebhookState {
     inner: Arc<Inner>,
     inbound: InboundSender,
@@ -1525,15 +2091,8 @@ async fn messages_handler(
         _ => return (StatusCode::BAD_REQUEST, "invalid JSON").into_response(),
     };
     if activity.get("type").and_then(Value::as_str) == Some("invoke") {
-        return (
-            StatusCode::OK,
-            axum::Json(json!({
-                "statusCode": 200,
-                "type": "application/vnd.microsoft.activity.message",
-                "value": "This Teams card action is not supported by this gateway.",
-            })),
-        )
-            .into_response();
+        let response = handle_card_invoke(&state.inner, &activity).await;
+        return (StatusCode::OK, axum::Json(response)).into_response();
     }
     if let Some(event) = state.inner.normalize_activity(&activity).await
         && state.inbound.send(event).await.is_err()
@@ -1547,6 +2106,64 @@ async fn messages_handler(
 impl Platform for TeamsPlatform {
     fn id(&self) -> PlatformId {
         PlatformId::new("teams")
+    }
+
+    fn attach_approval_registry(&self, registry: Arc<crate::approval::ApprovalRegistry>) {
+        *self
+            .inner
+            .approval_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(registry);
+    }
+
+    fn attach_clarify_registry(&self, registry: Arc<crate::clarify::ClarifyRegistry>) {
+        *self
+            .inner
+            .clarify_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(registry);
+    }
+
+    fn renders_approval_buttons(&self) -> bool {
+        true
+    }
+
+    async fn send_approval(
+        &self,
+        chat_id: &str,
+        card: &crate::approval::ApprovalCard,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        self.send_approval_card(chat_id, card, metadata).await
+    }
+
+    async fn retire_approval_card(&self, request_id: &str, notice: &str) {
+        self.retire_approval_card_inner(request_id, notice).await;
+    }
+
+    fn renders_clarify_buttons(&self) -> bool {
+        true
+    }
+
+    async fn send_clarify(
+        &self,
+        chat_id: &str,
+        question: &str,
+        choices: &[String],
+        _multi_select: bool,
+        clarify_id: &str,
+        session_key: &str,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        self.send_clarify_card(
+            chat_id,
+            question,
+            choices,
+            clarify_id,
+            session_key,
+            metadata,
+        )
+        .await
     }
 
     fn capabilities(&self) -> PlatformCapabilities {

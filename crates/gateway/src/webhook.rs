@@ -42,7 +42,8 @@ use hermes_tools::messaging::PlatformMessenger;
 
 use coalesce::{Coalescer, SettledEvent};
 use filters::{
-    render_delivery_extra, render_prompt, route_filters_match, validate_coalesce_config,
+    apply_route_skills, render_delivery_extra, render_prompt, route_filters_match,
+    validate_coalesce_config,
 };
 
 pub use outbound::{
@@ -670,11 +671,19 @@ impl Inner {
         info.retain(|_, entry| now.duration_since(entry.created_at) < ttl);
     }
 
+    fn home_channel(&self, platform: &str) -> Option<crate::settings::HomeChannel> {
+        let root = self.profile_root()?;
+        let env = |name: &str| hermes_config::credentials::get(name);
+        let settings = crate::settings::GatewaySettings::load(root, &env).ok()?;
+        settings.home_channel(platform)
+    }
+
     async fn deliver_message(
         &self,
         deliver: &str,
         extra: &BTreeMap<String, String>,
         content: &str,
+        _profile: Option<&str>,
     ) -> SendResult {
         match deliver {
             "log" => {
@@ -686,14 +695,30 @@ impl Inner {
                 SendErrorKind::Unknown,
             ),
             other => {
-                let Some(chat_id) = extra
+                let mut thread = extra
+                    .get("message_thread_id")
+                    .or_else(|| extra.get("thread_id"))
+                    .filter(|value| !value.is_empty())
+                    .cloned();
+                let chat_id = match extra
                     .get("chat_id")
                     .filter(|value| !value.trim().is_empty())
-                else {
-                    return SendResult::failed(
-                        format!("No chat_id or home channel for {other}"),
-                        SendErrorKind::NotFound,
-                    );
+                {
+                    Some(chat_id) => chat_id.clone(),
+                    None => match self.home_channel(other) {
+                        Some(home) => {
+                            if thread.is_none() {
+                                thread = home.thread_id;
+                            }
+                            home.chat_id
+                        }
+                        None => {
+                            return SendResult::failed(
+                                format!("No chat_id or home channel for {other}"),
+                                SendErrorKind::NotFound,
+                            );
+                        }
+                    },
                 };
                 let messenger = self
                     .messenger
@@ -706,11 +731,7 @@ impl Inner {
                         SendErrorKind::NotFound,
                     );
                 };
-                let thread = extra
-                    .get("message_thread_id")
-                    .or_else(|| extra.get("thread_id"))
-                    .filter(|value| !value.is_empty());
-                let target = match thread {
+                let target = match thread.as_deref() {
                     Some(thread) => format!("{other}:{chat_id}:{thread}"),
                     None => format!("{other}:{chat_id}"),
                 };
@@ -1096,6 +1117,14 @@ async fn handle_webhook(
                 &route_name,
             )
         });
+    let prompt = if route_config
+        .get("cron_job")
+        .is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
+    {
+        prompt
+    } else {
+        apply_route_skills(inner.profile_root(), &prompt, &route_config)
+    };
     let now = now_epoch();
     let identity = format!(
         "{}|{}|{}",
@@ -1125,7 +1154,9 @@ async fn handle_webhook(
             "[webhook] direct-deliver event={event_type} route={route_name} target={deliver} msg_len={} delivery={delivery_id}",
             prompt.len()
         );
-        let result = inner.deliver_message(deliver, &extra, &prompt).await;
+        let result = inner
+            .deliver_message(deliver, &extra, &prompt, profile.as_deref())
+            .await;
         if result.success {
             return json_response(
                 StatusCode::OK,
@@ -1429,7 +1460,12 @@ impl Platform for WebhookPlatform {
         };
         let _ = (&info.profile, &info.route, info.mirror);
         self.inner
-            .deliver_message(&info.deliver, &info.deliver_extra, content)
+            .deliver_message(
+                &info.deliver,
+                &info.deliver_extra,
+                content,
+                info.profile.as_deref(),
+            )
             .await
     }
 
