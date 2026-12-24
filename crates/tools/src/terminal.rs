@@ -1324,8 +1324,9 @@ impl Terminal {
                 result["notify_unsupported"] = json!(ASYNC_UNSUPPORTED_NOTE);
             }
             if options.heartbeat > 0 {
-                result["heartbeat_ignored"] =
-                    json!("heartbeat needs notify=true delivery, which this session cannot receive");
+                result["heartbeat_ignored"] = json!(
+                    "heartbeat needs notify=true delivery, which this session cannot receive"
+                );
             }
         }
         if let Some(requested) = options.promoted_from {

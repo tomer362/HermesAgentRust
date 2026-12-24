@@ -719,23 +719,25 @@ fn interactive_cli_runs_a_completion_notice_turn_for_a_background_process() {
     }
     drop(stdin);
     let _ = child.wait();
-    assert!(saw_noticed, "interactive CLI never ran the completion-notice turn");
+    assert!(
+        saw_noticed,
+        "interactive CLI never ran the completion-notice turn"
+    );
     let session = session.expect("committed session id");
     let messages = fixture.transcript(&session);
     assert!(
         messages.iter().any(|message| {
             message["role"] == "user"
-                && message["content"]
-                    .as_str()
-                    .is_some_and(|text| text.contains("[IMPORTANT: Background process")
-                        && text.contains("NOTIFY_DONE"))
+                && message["content"].as_str().is_some_and(|text| {
+                    text.contains("[IMPORTANT: Background process") && text.contains("NOTIFY_DONE")
+                })
         }),
         "{messages:?}"
     );
     assert!(
-        messages.iter().any(|message| {
-            message["role"] == "assistant" && message["content"] == "noticed"
-        }),
+        messages
+            .iter()
+            .any(|message| { message["role"] == "assistant" && message["content"] == "noticed" }),
         "{messages:?}"
     );
 }

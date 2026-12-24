@@ -606,10 +606,9 @@ impl ProfileBackend {
             // stdout carries protocol frames on the stdio transport.
             eprintln!("warning: {problem}");
         }
-        let process_view = self.processes.scoped_with_session(
-            request.session_id.as_str(),
-            request.session_id.as_str(),
-        );
+        let process_view = self
+            .processes
+            .scoped_with_session(request.session_id.as_str(), request.session_id.as_str());
         let mut tools = Tools::new(self.fixture.is_some(), &toolsets, workspace, &root)
             .with_mcp_tools(mcp.tools);
         if let Some(search_config) = hermes_tools::deferral::config_from_yaml(&raw_config) {

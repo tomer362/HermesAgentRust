@@ -813,10 +813,7 @@ impl Process {
     fn receipt_record(&self) -> Value {
         let state = lock(&self.state);
         let owner = self.owner();
-        let command = redacted(
-            self.redactor,
-            json!({"command": self.command}),
-        )["command"]
+        let command = redacted(self.redactor, json!({"command": self.command}))["command"]
             .as_str()
             .unwrap_or("")
             .to_owned();
@@ -969,14 +966,14 @@ impl Shared {
                 if scope != "host" || pid == 0 {
                     continue;
                 }
-                let expected_start = obj
-                    .get("host_start_time")
-                    .and_then(Value::as_i64)
-                    .or_else(|| {
-                        obj.get("host_start_time")
-                            .and_then(Value::as_f64)
-                            .map(|value| value as i64)
-                    });
+                let expected_start =
+                    obj.get("host_start_time")
+                        .and_then(Value::as_i64)
+                        .or_else(|| {
+                            obj.get("host_start_time")
+                                .and_then(Value::as_f64)
+                                .map(|value| value as i64)
+                        });
                 if Registry::detached_fate(settings.probe.as_ref(), pid, expected_start)
                     == "running"
                 {
@@ -1074,10 +1071,7 @@ impl Shared {
                 retained.push((completed_at, name, path));
             }
         }
-        retained.sort_by(|a, b| {
-            b.0.total_cmp(&a.0)
-                .then_with(|| b.1.cmp(&a.1))
-        });
+        retained.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
         for (_, _, path) in retained.into_iter().skip(MAX_RETAINED_RESULTS) {
             let _ = fs::remove_file(path);
         }
@@ -1731,21 +1725,21 @@ impl Registry {
             let Ok(text) = fs::read_to_string(&path) else {
                 continue;
             };
-            let Ok(record) =
-                serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
+            let Ok(record) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
             else {
                 continue;
             };
             let Some(id) = record.get("id").and_then(Value::as_str) else {
                 continue;
             };
-            let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("");
+            let stem = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("");
             if id != stem
                 || id.len() <= "proc_".len()
                 || !id.starts_with("proc_")
-                || !id
-                    .chars()
-                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                || !id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
             {
                 continue;
             }
@@ -2171,7 +2165,11 @@ impl Registry {
             .into_iter()
             .filter_map(|(event, _)| {
                 let event = redacted(redactor, event);
-                if event.get("type").and_then(Value::as_str).unwrap_or("completion") == "completion"
+                if event
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("completion")
+                    == "completion"
                     && poll_observed.as_ref().is_some_and(|observed| {
                         event
                             .get("session_id")
@@ -2295,9 +2293,7 @@ impl Registry {
         let processes = lock(&self.shared.inner).processes.clone();
         processes
             .iter()
-            .filter(|process| {
-                lock(&process.handed_off_from).as_deref() == Some(child_owner)
-            })
+            .filter(|process| lock(&process.handed_off_from).as_deref() == Some(child_owner))
             .map(|process| {
                 json!({
                     "session_id": process.id,
@@ -2339,9 +2335,7 @@ impl Registry {
     fn wait_observation_count(&self, process: &Process) -> u32 {
         let total = process.total_chars();
         let mut observations = lock(&self.shared.wait_observations);
-        let position = observations
-            .iter()
-            .position(|(id, _, _)| id == &process.id);
+        let position = observations.iter().position(|(id, _, _)| id == &process.id);
         let (last_total, count) = position
             .map(|index| {
                 let (_, last_total, count) = observations.remove(index).unwrap();
@@ -2357,8 +2351,7 @@ impl Registry {
     }
 
     fn forget_wait_observation(&self, session_id: &str) {
-        lock(&self.shared.wait_observations)
-            .retain(|(id, _, _)| id != session_id);
+        lock(&self.shared.wait_observations).retain(|(id, _, _)| id != session_id);
     }
 
     /// Post-process one `process_manage` wait/poll result (`apply_wait_poll_policy`):
@@ -3847,12 +3840,7 @@ mod depth_tests {
         };
         for _ in 0..3 {
             let result = registry
-                .apply_wait_poll_policy(
-                    "poll",
-                    silent.id(),
-                    registry.poll(silent.id()),
-                    &disabled,
-                )
+                .apply_wait_poll_policy("poll", silent.id(), registry.poll(silent.id()), &disabled)
                 .await;
             assert!(result.get("notify_on_complete").is_none());
         }
@@ -3877,12 +3865,7 @@ mod depth_tests {
         };
         for _ in 0..3 {
             let result = registry
-                .apply_wait_poll_policy(
-                    "poll",
-                    silent.id(),
-                    registry.poll(silent.id()),
-                    &not_mine,
-                )
+                .apply_wait_poll_policy("poll", silent.id(), registry.poll(silent.id()), &not_mine)
                 .await;
             assert!(result.get("notify_on_complete").is_none());
         }
@@ -3891,12 +3874,7 @@ mod depth_tests {
         silent.append_output("progress\n");
         for _ in 0..3 {
             let result = registry
-                .apply_wait_poll_policy(
-                    "poll",
-                    silent.id(),
-                    registry.poll(silent.id()),
-                    &policy,
-                )
+                .apply_wait_poll_policy("poll", silent.id(), registry.poll(silent.id()), &policy)
                 .await;
             let _ = result;
         }

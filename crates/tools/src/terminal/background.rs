@@ -79,6 +79,7 @@ impl Default for Registry {
 }
 
 impl Registry {
+    #[allow(clippy::too_many_arguments)]
     fn from_inner(
         inner: hermes_exec::Registry,
         profile: Option<PathBuf>,
@@ -222,10 +223,7 @@ impl Registry {
             parent_session_key.to_owned()
         };
         let mut view = self.clone();
-        view.inner = Arc::new(
-            self.inner
-                .scoped_with_session(owner, &session_key),
-        );
+        view.inner = Arc::new(self.inner.scoped_with_session(owner, &session_key));
         view.owner = owner.to_owned();
         view.session_key = session_key;
         view.parent_owner = (!parent_owner.is_empty()).then_some(parent_owner);
@@ -243,10 +241,7 @@ impl Registry {
                 self.inner = Arc::new(self.inner.scoped_with_session(session_key, session_key));
                 self.owner = session_key.to_owned();
             } else {
-                self.inner = Arc::new(
-                    self.inner
-                        .scoped_with_session(&self.owner, session_key),
-                );
+                self.inner = Arc::new(self.inner.scoped_with_session(&self.owner, session_key));
             }
         }
         self
@@ -305,8 +300,7 @@ impl Registry {
     }
 
     pub fn surface_child_notifications(&self) -> bool {
-        self.completion_config()
-            .surface_child_process_notifications
+        self.completion_config().surface_child_process_notifications
     }
 
     pub fn wait_policy(&self) -> WaitPolicy {
@@ -352,7 +346,10 @@ impl Registry {
         if note.is_empty() {
             return json!({"error": "handoff requires `data`: one sentence saying what the process is for and what the parent should do with its result."});
         }
-        let Some(parent) = self.parent_owner.as_deref().filter(|owner| !owner.is_empty())
+        let Some(parent) = self
+            .parent_owner
+            .as_deref()
+            .filter(|owner| !owner.is_empty())
         else {
             return json!({"error": "handoff is only available to a running subagent with a live parent; you are not one."});
         };

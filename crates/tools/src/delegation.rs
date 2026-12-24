@@ -27,9 +27,9 @@ use hermes_sqlite::SqliteSession;
 use serde_json::{Value, json};
 
 use crate::dispatcher::Tools;
-use crate::terminal::background::Registry as BackgroundRegistry;
 use crate::profile_config::read_config;
 use crate::registry::Toolset;
+use crate::terminal::background::Registry as BackgroundRegistry;
 use crate::workspace::Workspace;
 use crate::write_file::ApprovalContext;
 
@@ -264,17 +264,21 @@ impl SubagentHost for DelegationHost {
                 (fallback.clone(), fallback)
             } else {
                 (
-                    if stored.0.is_empty() { fallback.clone() } else { stored.0 },
-                    if stored.1.is_empty() { fallback } else { stored.1 },
+                    if stored.0.is_empty() {
+                        fallback.clone()
+                    } else {
+                        stored.0
+                    },
+                    if stored.1.is_empty() {
+                        fallback
+                    } else {
+                        stored.1
+                    },
                 )
             }
         };
         let child_process_view = self.process_registry.as_ref().map(|registry| {
-            registry.child_view_for(
-                &request.subagent_id,
-                &parent_owner,
-                &parent_session_key,
-            )
+            registry.child_view_for(&request.subagent_id, &parent_owner, &parent_session_key)
         });
         if let Some(view) = child_process_view.clone() {
             child_tools = child_tools.with_process_registry(view);
@@ -454,9 +458,9 @@ mod tests {
     }
     #[tokio::test]
     async fn child_process_report_covers_orphans_handoffs_and_unread_completions() {
-        use std::sync::Arc;
-        use hermes_exec::{ExecBackend, LocalBackend, SpawnOptions};
         use crate::terminal::background::Registry as ProcessRegistry;
+        use hermes_exec::{ExecBackend, LocalBackend, SpawnOptions};
+        use std::sync::Arc;
 
         let dir = tempfile::tempdir().unwrap();
         let registry = ProcessRegistry::default();
@@ -498,11 +502,17 @@ mod tests {
             )
             .unwrap();
         let orphaned = host.child_process_report("sa-child-1");
-        assert_eq!(orphaned["orphaned_processes"][0]["session_id"], running.id());
+        assert_eq!(
+            orphaned["orphaned_processes"][0]["session_id"],
+            running.id()
+        );
         let handed = child.handoff(running.id(), "CI watcher for PR 1");
         assert_eq!(handed["status"], "handed_off", "{handed}");
         let report = host.child_process_report("sa-child-1");
-        assert_eq!(report["handed_off_processes"][0]["session_id"], running.id());
+        assert_eq!(
+            report["handed_off_processes"][0]["session_id"],
+            running.id()
+        );
         assert!(report.get("orphaned_processes").is_none(), "{report}");
         let killed = parent.kill(running.id()).await;
         assert_eq!(killed["status"], "killed", "{killed}");
@@ -533,11 +543,17 @@ mod tests {
             if exited {
                 break;
             }
-            assert!(tokio::time::Instant::now() < deadline, "process did not exit");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "process did not exit"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         let unread_report = host.child_process_report("sa-unread");
-        assert_eq!(unread_report["unread_completions"][0]["session_id"], unread.id());
+        assert_eq!(
+            unread_report["unread_completions"][0]["session_id"],
+            unread.id()
+        );
         assert!(
             unread_report["unread_completions"][0]["output_tail"]
                 .as_str()

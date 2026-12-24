@@ -419,7 +419,13 @@ async fn remote_observed_cwd_writeback_feeds_the_next_turn() {
     first_terminal.use_backend_runner("modal", runner.clone());
     first_terminal.use_session_scope("sess-remote");
     let session = SessionId::try_from("sess-remote".to_owned()).unwrap();
-    let first = run(&first_terminal, &session, "r1", json!({"command": "echo one"})).await;
+    let first = run(
+        &first_terminal,
+        &session,
+        "r1",
+        json!({"command": "echo one"}),
+    )
+    .await;
     assert_eq!(first["exit_code"], 0, "{first}");
     assert_eq!(first["cwd"], "/root/sub", "{first}");
     assert_eq!(first["output"], "remote-out", "{first}");
@@ -479,5 +485,10 @@ async fn background_completion_writes_a_receipt_retrievable_by_a_fresh_terminal(
         "{log}"
     );
     // Receipts are read-only snapshots: no completion notice replays on restore.
-    assert!(rebuilt.registry().drain_notifications("sess-receipt", false).is_empty());
+    assert!(
+        rebuilt
+            .registry()
+            .drain_notifications("sess-receipt", false)
+            .is_empty()
+    );
 }

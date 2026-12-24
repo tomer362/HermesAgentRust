@@ -1101,9 +1101,8 @@ async fn completion_notices_drain_on_idle_polls_and_wait_for_busy_sessions() {
     assert_eq!(h.runner.drain_turn_notifications("x").len(), 0);
 
     // Idle drain admits the notice as a synthetic notification turn.
-    h.runner.push_notice(
-        "[IMPORTANT: Background process proc_gw completed normally (exit code 0).]",
-    );
+    h.runner
+        .push_notice("[IMPORTANT: Background process proc_gw completed normally (exit code 0).]");
     assert_eq!(h.router.poll_notifications().await, 1);
     h.router.wait_idle().await;
     let sent = h.platform.texts();
@@ -1121,7 +1120,8 @@ async fn completion_notices_drain_on_idle_polls_and_wait_for_busy_sessions() {
     // A busy session keeps its notice queued until it is idle.
     h.router.handle(dm("1", "slow work")).await;
     h.runner.started.notified().await;
-    h.runner.push_notice("[IMPORTANT: Background process proc_busy completed normally (exit code 0).]");
+    h.runner
+        .push_notice("[IMPORTANT: Background process proc_busy completed normally (exit code 0).]");
     assert_eq!(h.router.poll_notifications().await, 0);
     assert!(
         h.runner
