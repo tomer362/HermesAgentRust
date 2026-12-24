@@ -132,8 +132,14 @@ pub struct MessageEvent {
     pub media: Vec<MediaAttachment>,
     pub reply_to_message_id: Option<String>,
     pub reply_to_text: Option<String>,
+    /// Whether the replied-to message was sent by this bot (upstream `reply_to_is_own_message`).
+    #[serde(default)]
+    pub reply_to_is_own_message: bool,
     /// Seconds since the Unix epoch, when the platform reports one.
     pub timestamp: Option<f64>,
+    /// Durable gateway admission sequence (set by the router; not part of platform payloads).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_seq: Option<i64>,
 }
 
 impl MessageEvent {
@@ -152,7 +158,9 @@ impl MessageEvent {
             media: Vec::new(),
             reply_to_message_id: None,
             reply_to_text: None,
+            reply_to_is_own_message: false,
             timestamp: None,
+            admission_seq: None,
         }
     }
 }

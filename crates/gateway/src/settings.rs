@@ -13,6 +13,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde_json::{Map, Value};
 
+use crate::bot_loop_guard::BotLoopGuardSettings;
 use crate::platform::PlatformConfig;
 
 /// Platforms whose `gateway.<name>` shorthand block is honoured.
@@ -149,6 +150,169 @@ pub struct HomeChannel {
     pub thread_id: Option<String>,
 }
 
+/// When a routed gateway session automatically resets (upstream legacy `SessionResetPolicy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionResetMode {
+    /// Only compression and explicit `/new`/`/reset` manage context (default).
+    #[default]
+    None,
+    /// Reset after `idle_minutes` without user activity.
+    Idle,
+    /// Reset once per day at `at_hour` local time.
+    Daily,
+    /// Reset on either trigger.
+    Both,
+}
+
+impl SessionResetMode {
+    fn parse(value: Option<&Value>) -> Self {
+        match value
+            .and_then(Value::as_str)
+            .map(|text| text.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("idle") => Self::Idle,
+            Some("daily") => Self::Daily,
+            Some("both") => Self::Both,
+            _ => Self::None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Idle => "idle",
+            Self::Daily => "daily",
+            Self::Both => "both",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionResetPolicy {
+    pub mode: SessionResetMode,
+    /// 0-23 local time for daily resets.
+    pub at_hour: u32,
+    pub idle_minutes: u64,
+    pub notify: bool,
+    pub notify_exclude_platforms: Vec<String>,
+}
+
+impl Default for SessionResetPolicy {
+    fn default() -> Self {
+        Self {
+            mode: SessionResetMode::None,
+            at_hour: 4,
+            idle_minutes: 1440,
+            notify: true,
+            notify_exclude_platforms: vec!["api_server".to_owned(), "webhook".to_owned()],
+        }
+    }
+}
+
+impl SessionResetPolicy {
+    pub fn from_config(config: &Value) -> Self {
+        let gateway = config.get("gateway");
+        let block = config
+            .get("session_reset")
+            .or_else(|| gateway.and_then(|section| section.get("session_reset")));
+        let defaults = Self::default();
+        let Some(block) = block.and_then(Value::as_object) else {
+            return defaults;
+        };
+        let at_hour = block
+            .get("at_hour")
+            .and_then(Value::as_i64)
+            .filter(|hour| (0..=23).contains(hour))
+            .map_or(defaults.at_hour, |hour| hour as u32);
+        let idle_minutes = block
+            .get("idle_minutes")
+            .and_then(Value::as_i64)
+            .filter(|minutes| *minutes > 0)
+            .map_or(defaults.idle_minutes, |minutes| minutes as u64);
+        let notify = match block.get("notify") {
+            Some(value) => coerce_bool(Some(value), defaults.notify),
+            None => defaults.notify,
+        };
+        let notify_exclude_platforms = match block.get("notify_exclude_platforms") {
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|item| item.trim().to_ascii_lowercase())
+                .filter(|item| !item.is_empty())
+                .collect(),
+            _ => defaults.notify_exclude_platforms,
+        };
+        Self {
+            mode: SessionResetMode::parse(block.get("mode")),
+            at_hour,
+            idle_minutes,
+            notify,
+            notify_exclude_platforms,
+        }
+    }
+
+    /// Reset reason (`idle`/`daily`) when `updated_at` is overdue at `now`, else `None`.
+    pub fn reason(
+        &self,
+        updated_at: chrono::DateTime<chrono::Local>,
+        now: chrono::DateTime<chrono::Local>,
+    ) -> Option<&'static str> {
+        use chrono::{TimeZone as _, Timelike as _};
+        if self.mode == SessionResetMode::None {
+            return None;
+        }
+        if matches!(self.mode, SessionResetMode::Idle | SessionResetMode::Both)
+            && now.signed_duration_since(updated_at)
+                > chrono::Duration::minutes(self.idle_minutes as i64)
+        {
+            return Some("idle");
+        }
+        if matches!(self.mode, SessionResetMode::Daily | SessionResetMode::Both) {
+            let date = now.date_naive();
+            let today_reset = date.and_hms_opt(self.at_hour, 0, 0)?;
+            let today_reset = if now.hour() < self.at_hour {
+                today_reset - chrono::Duration::days(1)
+            } else {
+                today_reset
+            };
+            let reset_at = chrono::Local
+                .from_local_datetime(&today_reset)
+                .earliest()
+                .or_else(|| chrono::Local.from_local_datetime(&today_reset).latest())?;
+            if updated_at < reset_at {
+                return Some("daily");
+            }
+        }
+        None
+    }
+
+    /// Human-readable cause used in the auto-reset notice.
+    pub fn reason_text(&self, reason: &str) -> String {
+        match reason {
+            "daily" => format!("daily schedule at {}:00", self.at_hour),
+            "suspended" => "previous session was stopped or interrupted".to_owned(),
+            _ => {
+                let hours = self.idle_minutes / 60;
+                let minutes = self.idle_minutes % 60;
+                if minutes == 0 {
+                    format!("inactive for {hours}h")
+                } else if hours == 0 {
+                    format!("inactive for {minutes}m")
+                } else {
+                    format!("inactive for {hours}h {minutes}m")
+                }
+            }
+        }
+    }
+
+    pub fn excludes_notice(&self, platform: &str) -> bool {
+        self.notify_exclude_platforms
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(platform))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GatewaySettings {
     pub unauthorized_dm_behavior: DmBehavior,
@@ -157,6 +321,10 @@ pub struct GatewaySettings {
     pub thread_sessions_per_user: bool,
     pub reset_triggers: Vec<String>,
     pub busy_input_mode: BusyMode,
+    pub bot_loop_guard: BotLoopGuardSettings,
+    pub session_reset: SessionResetPolicy,
+    /// Mirror the routing index to upstream-compatible `sessions/sessions.json` (default true).
+    pub write_sessions_json: bool,
     /// `gateway.unmanaged_idle_exit_seconds`; zero disables the idle-exit hook.
     pub idle_exit_seconds: u64,
     pub platforms: BTreeMap<String, PlatformConfig>,
@@ -172,6 +340,9 @@ impl Default for GatewaySettings {
             thread_sessions_per_user: false,
             reset_triggers: vec!["/new".to_owned(), "/reset".to_owned()],
             busy_input_mode: BusyMode::Interrupt,
+            bot_loop_guard: BotLoopGuardSettings::default(),
+            session_reset: SessionResetPolicy::default(),
+            write_sessions_json: true,
             idle_exit_seconds: 600,
             platforms: BTreeMap::new(),
             kanban: KanbanRuntimeSettings::default(),
@@ -331,6 +502,9 @@ impl GatewaySettings {
             thread_sessions_per_user: coerce_bool(pick("thread_sessions_per_user"), false),
             reset_triggers,
             busy_input_mode: BusyMode::parse(&busy),
+            bot_loop_guard: BotLoopGuardSettings::from_config(config),
+            session_reset: SessionResetPolicy::from_config(config),
+            write_sessions_json: coerce_bool(pick("write_sessions_json"), true),
             idle_exit_seconds,
             platforms: merge_platforms(config, gateway),
             kanban: kanban_runtime_settings(config, env),
@@ -587,6 +761,70 @@ mod tests {
         assert_eq!(discord.chat_id, "D1");
         assert_eq!(discord.thread_id.as_deref(), Some("9"));
         assert!(settings.home_channel("matrix").is_none());
+    }
+
+    #[test]
+    fn bot_loop_guard_and_session_reset_policy_parse() {
+        let config = json!({
+            "gateway": {
+                "bot_loop_guard": {"enabled": true, "max_events": 5, "max_hops": 2,
+                    "window_seconds": 60, "cooldown_seconds": 120,
+                    "bot_replies_expect_reply": true}
+            },
+            "session_reset": {"mode": "both", "idle_minutes": 30, "at_hour": 6,
+                "notify": false, "notify_exclude_platforms": ["api_server"]}
+        });
+        let settings = GatewaySettings::from_config(&config, &no_env);
+        assert_eq!(settings.bot_loop_guard.max_events, 5);
+        assert_eq!(settings.bot_loop_guard.max_hops, 2);
+        assert!(settings.bot_loop_guard.bot_replies_expect_reply);
+        assert_eq!(settings.session_reset.mode, SessionResetMode::Both);
+        assert_eq!(settings.session_reset.idle_minutes, 30);
+        assert_eq!(settings.session_reset.at_hour, 6);
+        assert!(!settings.session_reset.notify);
+        assert!(settings.session_reset.excludes_notice("api_server"));
+        assert!(settings.write_sessions_json);
+
+        let defaults = GatewaySettings::from_config(&json!({}), &no_env);
+        assert_eq!(defaults.session_reset.mode, SessionResetMode::None);
+        assert_eq!(defaults.session_reset.at_hour, 4);
+        assert_eq!(defaults.session_reset.idle_minutes, 1440);
+        assert!(defaults.session_reset.notify);
+        let invalid = GatewaySettings::from_config(
+            &json!({"gateway": {"session_reset": {"mode": "daily", "at_hour": 99, "idle_minutes": 0},
+                "write_sessions_json": false}}),
+            &no_env,
+        );
+        assert_eq!(invalid.session_reset.mode, SessionResetMode::Daily);
+        assert_eq!(invalid.session_reset.at_hour, 4);
+        assert_eq!(invalid.session_reset.idle_minutes, 1440);
+        assert!(!invalid.write_sessions_json);
+    }
+
+    #[test]
+    fn session_reset_reason_honours_idle_and_daily_boundaries() {
+        use chrono::{Local, TimeZone};
+        let policy = SessionResetPolicy {
+            mode: SessionResetMode::Both,
+            at_hour: 4,
+            idle_minutes: 120,
+            notify: true,
+            notify_exclude_platforms: Vec::new(),
+        };
+        let now = Local.with_ymd_and_hms(2026, 12, 25, 5, 0, 0).unwrap();
+        let fresh = Local.with_ymd_and_hms(2026, 12, 25, 4, 30, 0).unwrap();
+        let before_daily = Local.with_ymd_and_hms(2026, 12, 25, 3, 59, 0).unwrap();
+        let stale_idle = Local.with_ymd_and_hms(2026, 12, 24, 20, 0, 0).unwrap();
+        assert_eq!(policy.reason(fresh, now), None);
+        assert_eq!(policy.reason(before_daily, now), Some("daily"));
+        assert_eq!(policy.reason(stale_idle, now), Some("idle"));
+        let idle_only = SessionResetPolicy {
+            mode: SessionResetMode::Idle,
+            ..policy.clone()
+        };
+        assert_eq!(idle_only.reason(before_daily, now), None);
+        let none = SessionResetPolicy::default();
+        assert_eq!(none.reason(stale_idle, now), None);
     }
 
     #[test]

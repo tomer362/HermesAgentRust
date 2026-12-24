@@ -1001,26 +1001,32 @@ pub(super) fn scrub_session_files(profile_root: &Path, session_id: &str) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
-    // Drop any gateway routing entries pointing at the deleted session.
-    let route_file = dir.join("gateway_routes.json");
-    let Ok(bytes) = std::fs::read(&route_file) else {
-        return;
-    };
-    let Ok(Value::Object(mut routes)) = serde_json::from_slice::<Value>(&bytes) else {
-        return;
-    };
-    let before = routes.len();
-    routes.retain(|_, value| {
-        value
-            .get("session_id")
-            .and_then(Value::as_str)
-            .is_none_or(|id| id != session_id)
-    });
-    if routes.len() != before {
-        let _ = std::fs::write(
-            &route_file,
-            serde_json::to_string_pretty(&Value::Object(routes)).unwrap_or_default() + "\n",
-        );
+    // Drop any gateway routing entries pointing at the deleted session (primary index and the
+    // upstream-compatible `sessions.json` mirror).
+    for name in ["gateway_routes.json", "sessions.json"] {
+        let route_file = dir.join(name);
+        let Ok(bytes) = std::fs::read(&route_file) else {
+            continue;
+        };
+        let Ok(Value::Object(mut routes)) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        let before = routes.len();
+        routes.retain(|key, value| {
+            if key.starts_with('_') {
+                return true;
+            }
+            value
+                .get("session_id")
+                .and_then(Value::as_str)
+                .is_none_or(|id| id != session_id)
+        });
+        if routes.len() != before {
+            let _ = std::fs::write(
+                &route_file,
+                serde_json::to_string_pretty(&Value::Object(routes)).unwrap_or_default() + "\n",
+            );
+        }
     }
 }
 
