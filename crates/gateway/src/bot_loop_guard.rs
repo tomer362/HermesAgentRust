@@ -754,6 +754,6 @@ mod tests {
             (true, "human")
         );
         assert_eq!(guard.tracked_conversations(), 0);
-        assert!(guard.tracking_chains() == false);
+        assert!(!guard.tracking_chains());
     }
 }
