@@ -203,7 +203,7 @@ pub fn evaluate_expression(raw: &str, vars: &HashMap<String, Value>) -> Result<V
         return Err("Empty expression".to_owned());
     }
     for precedence in [&["+", "-"][..], &["*", "/", "%"][..]] {
-        if let Some((left, op, right)) = split_lowest_binary(trimmed, &precedence) {
+        if let Some((left, op, right)) = split_lowest_binary(trimmed, precedence) {
             let left = evaluate_expression(left, vars)?;
             let right = evaluate_expression(right, vars)?;
             return apply_binary(&left, op, &right);
@@ -442,7 +442,7 @@ pub fn handle_import(line: &str) -> Result<bool, String> {
     if let Some(rest) = trimmed.strip_prefix("import ") {
         let modules = rest
             .split(',')
-            .filter_map(|part| part.trim().split_whitespace().next())
+            .filter_map(|part| part.split_whitespace().next())
             .filter(|module| !module.is_empty());
         let mut saw_any = false;
         for module in modules {

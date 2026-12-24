@@ -101,10 +101,13 @@ impl SpawnedProcess for SystemProcess {
                 .stderr(Stdio::null())
                 .status()
                 .map_err(|error| format!("could not signal browser pid {}: {error}", self.pid))?;
-            if status.success() {
-                return Ok(());
+            if !status.success() {
+                return Err(format!(
+                    "could not signal browser pid {}: kill exited with {status}",
+                    self.pid
+                ));
             }
-            return Ok(());
+            Ok(())
         }
         #[cfg(not(unix))]
         {
@@ -403,13 +406,15 @@ impl ChromiumLaunchOptions {
     }
 }
 
+pub type ReadyCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 #[derive(Clone)]
 pub struct LightpandaLaunchOptions {
     pub session: String,
     pub binary: Option<PathBuf>,
     pub timeout: Duration,
     pub block_private_networks: bool,
-    pub ready_check: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
+    pub ready_check: Option<ReadyCheck>,
 }
 
 impl LightpandaLaunchOptions {
@@ -890,10 +895,13 @@ pub fn launch_records_json(profile: &Path) -> serde_json::Value {
     serde_json::to_value(list_launch_records(profile)).unwrap_or_else(|_| json!([]))
 }
 
+pub type SpawnFactory =
+    Box<dyn Fn(&SpawnRequest) -> Result<Arc<dyn SpawnedProcess>, String> + Send + Sync>;
+
 /// Test-only deterministic spawner: records requests and runs a caller-supplied factory.
 pub struct FakeSpawner {
     requests: Mutex<Vec<SpawnRequest>>,
-    factory: Box<dyn Fn(&SpawnRequest) -> Result<Arc<dyn SpawnedProcess>, String> + Send + Sync>,
+    factory: SpawnFactory,
 }
 
 impl FakeSpawner {

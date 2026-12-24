@@ -411,7 +411,7 @@ pub fn resolve_mcp_invocation(
     override_cmd: Option<&str>,
 ) -> Result<(String, Vec<String>), String> {
     let resolved =
-        resolve_cua_driver_cmd(profile, override_cmd).ok_or_else(|| cua_driver_install_hint())?;
+        resolve_cua_driver_cmd(profile, override_cmd).ok_or_else(cua_driver_install_hint)?;
     let driver_cmd = resolved.to_string_lossy().into_owned();
     let manifest = driver_json(
         runner.as_ref(),
