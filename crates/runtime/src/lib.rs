@@ -206,6 +206,7 @@ pub async fn complete_text(
         response: String::new(),
         prompt_tokens: None,
         usage: None,
+        reasoning_emitted: false,
     };
     let reply = model.reply(messages, &mut output).await;
     let streamed = output.response;
