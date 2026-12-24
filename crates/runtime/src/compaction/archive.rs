@@ -737,6 +737,21 @@ mod tests {
     }
 
     #[test]
+    fn discard_archives_removes_written_files_and_ignores_missing_paths() {
+        let root = scratch("discard");
+        let first = write_pruned_original(&root, "first body", "s1", "terminal", "c1").unwrap();
+        let second = write_pruned_original(&root, "second body", "s1", "terminal", "c2").unwrap();
+        assert!(first.0.exists() && second.0.exists());
+        let missing = root.join(PRUNED_SUBDIR).join("already-gone.txt");
+        discard_archives(&[first.0.clone(), missing, second.0.clone()]);
+        assert!(!first.0.exists());
+        assert!(!second.0.exists());
+        // Idempotent cleanup: discarding again is a no-op.
+        discard_archives(&[first.0, second.0]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn archive_list_names_only_archives_the_kept_rows_omit() {
         let root = scratch("list");
         let named: BTreeSet<String> = [

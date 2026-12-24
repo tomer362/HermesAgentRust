@@ -484,4 +484,63 @@ mod tests {
         assert_eq!(pruned, 1);
         assert!(tool_content_has_images(content_of(&messages[2])));
     }
+
+    #[test]
+    fn spared_images_still_count_toward_the_keep_newest_window() {
+        let mut messages = vec![Message::User {
+            content: "go".into(),
+        }];
+        for i in 0..4 {
+            messages.extend(image_tool(i));
+        }
+        // Four image-bearing tool rows at indices 2,4,6,8. Spare the newest image: it still
+        // counts toward the keep-newest window of 2, so only rows 6 and 8 survive and the two
+        // older rows retire.
+        let pruned = retire_stale_tool_result_images(&mut messages, 2, Some((8, 9)));
+        assert_eq!(pruned, 2);
+        for (index, expected) in [(2usize, false), (4, false), (6, true), (8, true)] {
+            assert_eq!(
+                tool_content_has_images(content_of(&messages[index])),
+                expected,
+                "row {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn envelope_strip_uses_default_summary_for_blank_or_non_string_values() {
+        for summary in [
+            serde_json::Value::Null,
+            json!(""),
+            json!(false),
+            json!(0),
+            json!([]),
+        ] {
+            let envelope = json!({
+                "_multimodal": true,
+                "content": [
+                    {"type": "text", "text": "shot"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,ZZZ"}}
+                ],
+                "text_summary": summary,
+            })
+            .to_string();
+            assert_eq!(
+                strip_images_from_tool_content(&envelope).as_deref(),
+                Some("[screenshot removed] [screenshot removed to save context]")
+            );
+        }
+        let truthy = json!({
+            "_multimodal": true,
+            "content": [
+                {"type": "input_image", "image_url": "data:image/png;base64,ZZZ"}
+            ],
+            "text_summary": 42,
+        })
+        .to_string();
+        assert_eq!(
+            strip_images_from_tool_content(&truthy).as_deref(),
+            Some("[screenshot removed] 42")
+        );
+    }
 }

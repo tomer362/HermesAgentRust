@@ -266,6 +266,27 @@ impl ChatModel {
         self
     }
 
+    /// Configure OpenAI Responses server-side compaction (`compression.codex_responses_native*`).
+    /// Non-Responses routes ignore it; the local compressor stays armed as fallback.
+    #[must_use]
+    pub fn with_native_compaction(
+        self,
+        enabled: bool,
+        compact_threshold: Option<u64>,
+        local_trigger_tokens: Option<u64>,
+        checkpoint_required: bool,
+    ) -> Self {
+        match self {
+            Self::Responses(inner) => Self::Responses(inner.with_native_compaction(
+                enabled,
+                compact_threshold,
+                local_trigger_tokens,
+                checkpoint_required,
+            )),
+            other => other,
+        }
+    }
+
     /// Inject the LM Studio published-options probe (default is the HTTP `/api/v1/models` probe).
     #[must_use]
     pub fn with_lmstudio_probe(
