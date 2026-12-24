@@ -352,12 +352,14 @@ mod tests {
         assert!(status.installed);
         assert_eq!(status.version.as_deref(), Some("cua-driver 0.21.0"));
         assert_eq!(status.checks.len(), 1);
-        assert_eq!(status.accessibility, Some(true));
-        assert_eq!(status.screen_recording, Some(false));
         if cfg!(target_os = "macos") {
+            assert_eq!(status.accessibility, Some(true));
+            assert_eq!(status.screen_recording, Some(false));
             assert_eq!(status.ready, Some(false));
             assert!(status.can_grant);
         } else {
+            assert_eq!(status.accessibility, None);
+            assert_eq!(status.screen_recording, None);
             assert_eq!(status.ready, Some(true));
         }
         let hint = stale_tcc_grant_hint(&["screen_recording"]);
