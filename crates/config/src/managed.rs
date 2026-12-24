@@ -147,6 +147,38 @@ pub fn apply_managed_overlay(config: &mut Value) {
     *config = user;
 }
 
+/// Upstream `save_config` safety net: drop every leaf pinned by the managed config from a
+/// structured config value, returning the removed dotted paths.
+pub fn strip_managed_leaves(config: &mut Value) -> Vec<String> {
+    let keys = managed_config_keys();
+    let mut stripped = Vec::new();
+    for key in keys {
+        let present = document::get_path(config, &key).ok().flatten().is_some();
+        if present && document::unset_path(config, &key).unwrap_or(false) {
+            stripped.push(key);
+        }
+    }
+    stripped
+}
+
+/// Strip managed-pinned leaves from raw `config.yaml` text while preserving comments and key
+/// order (bulk migration writes use the same safety net as upstream `save_config`).
+pub fn strip_managed_text(text: &str) -> anyhow::Result<(String, Vec<String>)> {
+    let parsed = document::parse_document(text)?;
+    let mut updated = text.to_owned();
+    let mut stripped = Vec::new();
+    for key in managed_config_keys() {
+        if document::get_path(&parsed, &key).ok().flatten().is_none() {
+            continue;
+        }
+        if let Some(next) = document::unset_text(&updated, &key)? {
+            updated = next;
+            stripped.push(key);
+        }
+    }
+    Ok((updated, stripped))
+}
+
 /// Parse managed file helpers exposed for tests.
 pub fn parse_managed_config_at(path: &Path) -> Option<Value> {
     let text = fs::read_to_string(path).ok()?;

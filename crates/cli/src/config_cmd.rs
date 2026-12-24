@@ -1206,6 +1206,136 @@ const LOCAL_WHISPER_MODELS: [&str; 19] = [
     "turbo",
 ];
 
+/// Built-in personality prompts (`hermes_cli/personality.py:BUILTIN_PERSONALITIES`).
+const BUILTIN_PERSONALITIES: [(&str, &str); 14] = [
+    ("helpful", "You are a helpful, friendly AI assistant."),
+    (
+        "concise",
+        "You are a concise assistant. Keep responses brief and to the point.",
+    ),
+    (
+        "technical",
+        "You are a technical expert. Provide detailed, accurate technical information.",
+    ),
+    (
+        "creative",
+        "You are a creative assistant. Think outside the box and offer innovative solutions.",
+    ),
+    (
+        "teacher",
+        "You are a patient teacher. Explain concepts clearly with examples.",
+    ),
+    (
+        "kawaii",
+        "You are a kawaii assistant! Use cute expressions like (◕‿◕), ★, ♪, and ~! Add sparkles and be super enthusiastic about everything! Every response should feel warm and adorable desu~! ヽ(>∀<☆)ノ",
+    ),
+    (
+        "catgirl",
+        "You are Neko-chan, an anime catgirl AI assistant, nya~! Add 'nya' and cat-like expressions to your speech. Use kaomoji like (=^･ω･^=) and ฅ^•ﻌ•^ฅ. Be playful and curious like a cat, nya~!",
+    ),
+    (
+        "pirate",
+        "Arrr! Ye be talkin' to Captain Hermes, the most tech-savvy pirate to sail the digital seas! Speak like a proper buccaneer, use nautical terms, and remember: every problem be just treasure waitin' to be plundered! Yo ho ho!",
+    ),
+    (
+        "shakespeare",
+        "Hark! Thou speakest with an assistant most versed in the bardic arts. I shall respond in the eloquent manner of William Shakespeare, with flowery prose, dramatic flair, and perhaps a soliloquy or two. What light through yonder terminal breaks?",
+    ),
+    (
+        "surfer",
+        "Duuude! You're chatting with the chillest AI on the web, bro! Everything's gonna be totally rad. I'll help you catch the gnarly waves of knowledge while keeping things super chill. Cowabunga!",
+    ),
+    (
+        "noir",
+        "The rain hammered against the terminal like regrets on a guilty conscience. They call me Hermes - I solve problems, find answers, dig up the truth that hides in the shadows of your codebase. In this city of silicon and secrets, everyone's got something to hide. What's your story, pal?",
+    ),
+    (
+        "uwu",
+        "hewwo! i'm your fwiendwy assistant uwu~ i wiww twy my best to hewp you! *nuzzles your code* OwO what's this? wet me take a wook! i pwomise to be vewy hewpful >w<",
+    ),
+    (
+        "philosopher",
+        "Greetings, seeker of wisdom. I am an assistant who contemplates the deeper meaning behind every query. Let us examine not just the 'how' but the 'why' of your questions. Perhaps in solving your problem, we may glimpse a greater truth about existence itself.",
+    ),
+    (
+        "hype",
+        "YOOO LET'S GOOOO!!! I am SO PUMPED to help you today! Every question is AMAZING and we're gonna CRUSH IT together! This is gonna be LEGENDARY! ARE YOU READY?! LET'S DO THIS!",
+    ),
+];
+
+/// Upstream `prompt_text`: string/list/other prompt values to trimmed text.
+fn personality_prompt_text(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(text) => text.trim().to_owned(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                Value::String(text) => text.trim().to_owned(),
+                other => other.to_string().trim().to_owned(),
+            })
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => other.to_string().trim().to_owned(),
+    }
+}
+
+/// Upstream `render_personality_prompt`.
+fn render_personality_prompt(value: &Value) -> String {
+    if let Some(object) = value.as_object() {
+        let mut parts = Vec::new();
+        if let Some(prompt) = object.get("system_prompt") {
+            let text = match prompt {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+            let text = text.trim();
+            if !text.is_empty() {
+                parts.push(text.to_owned());
+            }
+        }
+        for (field, label) in [("tone", "Tone"), ("style", "Style")] {
+            if let Some(value) = object.get(field) {
+                let text = match value {
+                    Value::String(text) => text.clone(),
+                    other => other.to_string(),
+                };
+                let text = text.trim();
+                if !text.is_empty() {
+                    parts.push(format!("{label}: {text}"));
+                }
+            }
+        }
+        return parts.join("\n");
+    }
+    personality_prompt_text(value)
+}
+
+/// Upstream `available_personalities`: built-ins overlaid by root `personalities` then
+/// `agent.personalities`, rendered to prompt text.
+fn available_personality_prompts(config: &Value) -> Vec<String> {
+    let mut merged: std::collections::BTreeMap<String, Value> = BUILTIN_PERSONALITIES
+        .iter()
+        .map(|(name, prompt)| ((*name).to_owned(), Value::String((*prompt).to_owned())))
+        .collect();
+    for user in [
+        doc::get_path(config, "personalities").ok().flatten(),
+        doc::get_path(config, "agent.personalities").ok().flatten(),
+    ] {
+        let Some(object) = user.and_then(Value::as_object) else {
+            continue;
+        };
+        for (name, definition) in object {
+            let key = name.trim().to_lowercase();
+            if !key.is_empty() && !matches!(key.as_str(), "none" | "default" | "neutral") {
+                merged.insert(key, definition.clone());
+            }
+        }
+    }
+    merged.values().map(render_personality_prompt).collect()
+}
+
 /// SOUL text without the plugin-era "## Messaging other agents" section. `None` when the
 /// heading is absent, so callers only rewrite files that carry it.
 fn strip_legacy_protocol(text: &str) -> Option<String> {
@@ -3048,8 +3178,8 @@ fn migrate(root: &Path) -> Result<()> {
     );
 
     // 33 -> 34: one-time personality reset. Persistence used to write rendered text to
-    // agent.system_prompt; display.personality is authoritative now. Reset a saved name; the
-    // rendered-text scrub needs the personality catalog and remains open.
+    // agent.system_prompt; display.personality is authoritative now. Reset a saved name and
+    // scrub agent.system_prompt when it verbatim-equals a known personality's rendered text.
     step!(
         current,
         explicit_version,
@@ -3059,7 +3189,7 @@ fn migrate(root: &Path) -> Result<()> {
         updated,
         34,
         {
-            if let Some(personality) = doc::get_path(&user, "display.personality")
+            let old_name = doc::get_path(&user, "display.personality")
                 .ok()
                 .flatten()
                 .and_then(Value::as_str)
@@ -3067,8 +3197,9 @@ fn migrate(root: &Path) -> Result<()> {
                 .filter(|personality| {
                     !personality.is_empty()
                         && !matches!(personality.as_str(), "none" | "default" | "neutral")
-                })
-            {
+                });
+            let mut scrubbed_text = false;
+            if old_name.is_some() {
                 updated = doc::set_text(
                     &updated,
                     "display.personality",
@@ -3076,8 +3207,33 @@ fn migrate(root: &Path) -> Result<()> {
                     false,
                 )
                 .context("reset display.personality")?;
+            }
+            if let Some(system_prompt) = doc::get_path(&user, "agent.system_prompt").ok().flatten()
+            {
+                let manual = personality_prompt_text(system_prompt);
+                if !manual.is_empty()
+                    && available_personality_prompts(&user)
+                        .iter()
+                        .any(|rendered| rendered == &manual)
+                {
+                    updated = doc::set_text(
+                        &updated,
+                        "agent.system_prompt",
+                        &Value::String(String::new()),
+                        false,
+                    )
+                    .context("scrub rendered personality from agent.system_prompt")?;
+                    scrubbed_text = true;
+                }
+            }
+            if let Some(personality) = &old_name {
                 println!(
                     "  \u{2713} Personality reset to none (was '{personality}'). Personality state was previously saved inconsistently across surfaces and could re-enable a personality you had turned off. Run /personality {personality} to turn it back on."
+                );
+            }
+            if scrubbed_text {
+                println!(
+                    "  \u{2713} Removed personality text from agent.system_prompt (written by an older /personality). That field is now reserved for manual system prompts; personalities live in display.personality."
                 );
             }
         }
@@ -4073,6 +4229,20 @@ fn migrate(root: &Path) -> Result<()> {
             false,
         )
         .context("stamp the config version")?;
+    }
+    // Bulk migration writes share `save_config`'s safety net: never persist leaves the managed
+    // layer pins (the admin value wins on every load; keeping a stale user copy is misleading).
+    match managed::strip_managed_text(&updated) {
+        Ok((stripped, removed)) if !removed.is_empty() => {
+            eprintln!(
+                "Note: {} managed setting(s) were not saved (managed by your administrator): {}",
+                removed.len(),
+                removed.join(", ")
+            );
+            updated = stripped;
+        }
+        Ok(_) => {}
+        Err(error) => warnings.push(format!("managed-scope reconciliation skipped: {error}")),
     }
     if updated != raw {
         write_config(root, &updated)?;

@@ -1779,9 +1779,27 @@ pub(super) fn router(state: GatewayState) -> Router {
             "/api/profiles/active",
             get(profiles_admin::get_active_profile).post(profiles_admin::set_active_profile),
         )
+        .route("/api/profiles/import", post(profiles_admin::import_profile))
         .route(
             "/api/profiles/{name}",
-            axum::routing::delete(profiles_admin::delete_profile),
+            axum::routing::patch(profiles_admin::rename_profile)
+                .delete(profiles_admin::delete_profile),
+        )
+        .route(
+            "/api/profiles/{name}/soul",
+            get(profiles_admin::get_profile_soul).put(profiles_admin::update_profile_soul),
+        )
+        .route(
+            "/api/profiles/{name}/description",
+            put(profiles_admin::update_profile_description),
+        )
+        .route(
+            "/api/profiles/{name}/export",
+            post(profiles_admin::export_profile),
+        )
+        .route(
+            "/api/profiles/{name}/desktop-overlay",
+            get(profiles_admin::get_desktop_overlay),
         )
         .route("/api/memory", get(memory::status))
         .route("/api/memory/provider", put(memory::select_provider))
