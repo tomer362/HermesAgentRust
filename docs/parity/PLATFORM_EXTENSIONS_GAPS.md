@@ -31,11 +31,12 @@ preserving existing text transport behavior.
 - Discord: auto-threading/thread titles, history backfill and missed-message recovery, forum
   posting, voice/Opus, username-to-ID allowlist resolution, `DISCORD_ALLOW_BOTS`/bot-loop guard,
   command-registry sync, proxies, gateway liveness watchdog, Discord recovery SQLite ledger, and
-  full approval requester-binding/retirement lifecycle.
+  and full approval requester-binding/retirement lifecycle beyond the shared gateway approval
+  registry binding (`docs/parity/GATEWAY_APPROVAL_PARITY.md`).
 - Slack: model-picker and vault-code actions, thread history hydration/rehydration and
   thread-root media, assistant lifecycle/title APIs, multiple workspaces per adapter, proxy
   controls, app-token lock, and the stream-finalize word-boundary edge case.
 - Shared media: DNS-pinning against rebinding at connect time, magic-byte validation/transcoding,
   voice clips, Docker path translation, remote sandbox fetches and connector download roots.
-- Interactivity is wired to local decision recording / message finalization; binding those
-  decisions to the live gateway approval/clarify/slash-confirm waiters remains a follow-up.
+- Approval and clarify interactions are bound to live gateway waiters
+  (`docs/parity/GATEWAY_APPROVAL_PARITY.md`); slash-confirm decisions remain local-only.

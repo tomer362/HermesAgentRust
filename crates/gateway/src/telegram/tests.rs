@@ -830,3 +830,129 @@ fn registry_entry_wires_profile_and_callbacks() {
     let adapter = registry.create_adapter("telegram", &config).unwrap();
     assert_eq!(adapter.id(), PlatformId::new("telegram"));
 }
+
+#[tokio::test]
+async fn shared_approval_card_buttons_authorize_and_retire_live_waiters() {
+    let (fake, base) = server().await;
+    let telegram = Arc::new(platform(&base).with_allowed_users(["42".to_owned(), "7".to_owned()]));
+    assert!(telegram.connect().await.unwrap());
+    let registry = Arc::new(crate::approval::ApprovalRegistry::default());
+    telegram.attach_approval_registry(registry.clone());
+    let request_id = registry.register_pending(crate::approval::NewApproval {
+        session_key: "sess-shared",
+        tool_name: "terminal",
+        description: "rm -rf /tmp/x",
+        allow_once: true,
+        allow_session: true,
+        allow_permanent: true,
+        smart_denied: false,
+        authority: crate::approval::ApprovalAuthority {
+            requester_id: "42".to_owned(),
+            requester_name: "Owner".to_owned(),
+            chat_type: "dm".to_owned(),
+            approvers: vec!["42".to_owned()],
+        },
+        source: None,
+    });
+    let card = crate::approval::ApprovalCard {
+        request_id: request_id.clone(),
+        session_key: "sess-shared".to_owned(),
+        command: "rm -rf /tmp/x".to_owned(),
+        description: Some("dangerous".to_owned()),
+        allow_once: true,
+        allow_session: true,
+        allow_permanent: true,
+        smart_denied: false,
+        timeout: Duration::from_secs(90),
+    };
+    let approval = telegram.send_approval_card("42", &card, None).await;
+    assert!(approval.success);
+    let posted = fake.calls("sendMessage").pop().unwrap();
+    let data = posted["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(data.starts_with("ea:once:"));
+    let click = |id: &str, user: &str, data: &str| {
+        json!({
+            "update_id": 1,
+            "callback_query": {
+                "id": id,
+                "from": {"id": user.parse::<i64>().unwrap(), "is_bot": false, "username": format!("user{user}")},
+                "data": data,
+                "message": {
+                    "message_id": 900,
+                    "text": "Approval required",
+                    "chat": {"id": 42, "type": "private"},
+                },
+            }
+        })
+    };
+    // An allowed chat member still fails the approval's requester binding.
+    assert!(
+        telegram
+            .handle_callback_query(&click("q1", "7", &data))
+            .await
+    );
+    let answer = fake.calls("answerCallbackQuery").pop().unwrap();
+    assert_eq!(
+        answer["text"],
+        json!("Only Owner can answer this approval.")
+    );
+    assert_eq!(answer["show_alert"], json!(true));
+    assert!(registry.get_pending(&request_id).is_some());
+    assert!(telegram.interaction_decisions().is_empty());
+
+    // The requester resolves the live waiter and the card drops its keyboard.
+    assert!(
+        telegram
+            .handle_callback_query(&click("q2", "42", &data))
+            .await
+    );
+    let answer = fake.calls("answerCallbackQuery").pop().unwrap();
+    assert!(answer["text"].as_str().unwrap().contains("Approved once"));
+    assert!(registry.get_pending(&request_id).is_none());
+    let edit = fake.calls("editMessageText").pop().unwrap();
+    assert_eq!(edit["reply_markup"], json!({"inline_keyboard": []}));
+    let decisions = telegram.interaction_decisions();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0]["session_key"], json!("sess-shared"));
+
+    // Timeout/cancel retirement edits the stored card to a button-less notice.
+    let second = registry.register_pending(crate::approval::NewApproval {
+        session_key: "sess-shared",
+        tool_name: "terminal",
+        description: "second command",
+        allow_once: true,
+        allow_session: true,
+        allow_permanent: true,
+        smart_denied: false,
+        authority: crate::approval::ApprovalAuthority::default(),
+        source: None,
+    });
+    let card = crate::approval::ApprovalCard {
+        request_id: second.clone(),
+        session_key: "sess-shared".to_owned(),
+        command: "second command".to_owned(),
+        description: None,
+        allow_once: true,
+        allow_session: true,
+        allow_permanent: true,
+        smart_denied: false,
+        timeout: Duration::from_secs(90),
+    };
+    assert!(telegram.send_approval_card("42", &card, None).await.success);
+    registry.settle_timeout(&second);
+    telegram
+        .retire_approval_card(&second, crate::approval::APPROVAL_CANCELLED_NOTICE)
+        .await;
+    let edit = fake.calls("editMessageText").pop().unwrap();
+    assert!(
+        edit["text"]
+            .as_str()
+            .unwrap()
+            .contains(crate::approval::APPROVAL_CANCELLED_NOTICE)
+    );
+    assert_eq!(edit["reply_markup"], json!({"inline_keyboard": []}));
+    assert!(registry.get_pending(&second).is_none());
+}

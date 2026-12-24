@@ -304,7 +304,7 @@ pub fn slash_authorization(
     Ok(())
 }
 
-fn truncate_chars(text: &str, limit: usize) -> String {
+pub(crate) fn truncate_chars(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
         return text.to_owned();
     }

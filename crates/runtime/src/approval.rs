@@ -24,6 +24,7 @@ pub struct ApprovalRequest<'a> {
     pub scope: ApprovalScope<'a>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PromptChoice {
     Once,
     Session,
@@ -34,9 +35,14 @@ pub enum PromptChoice {
 }
 
 #[async_trait]
-pub trait ApprovalPrompt: Sync {
+pub trait ApprovalPrompt: Send + Sync {
     /// Ask through a trusted transport. Dropping this future withdraws the request.
     async fn ask(&self, session: &SessionId, request: &ApprovalRequest<'_>) -> PromptChoice;
+
+    /// Whether the prompt enforces its own timeout (so the service must not wrap `ask`).
+    fn manages_timeout(&self) -> bool {
+        false
+    }
 }
 
 /// Durable grants for exactly one resolved profile.
@@ -141,9 +147,17 @@ impl<'a> SessionApprovals<'a> {
             return ApprovalDecision::Unavailable;
         };
         let question = ApprovalRequest { scope, ..*request };
-        match tokio::time::timeout(self.timeout, prompt.ask(session, &question)).await {
-            Ok(PromptChoice::Once) => ApprovalDecision::Approved,
-            Ok(PromptChoice::Session) => {
+        let choice = if prompt.manages_timeout() {
+            prompt.ask(session, &question).await
+        } else {
+            match tokio::time::timeout(self.timeout, prompt.ask(session, &question)).await {
+                Ok(choice) => choice,
+                Err(_) => PromptChoice::TimedOut,
+            }
+        };
+        match choice {
+            PromptChoice::Once => ApprovalDecision::Approved,
+            PromptChoice::Session => {
                 let Some(rule) = rule else {
                     return ApprovalDecision::Denied;
                 };
@@ -155,7 +169,7 @@ impl<'a> SessionApprovals<'a> {
                     .insert(rule.to_owned());
                 ApprovalDecision::Approved
             }
-            Ok(PromptChoice::Always) => {
+            PromptChoice::Always => {
                 let (ApprovalScope::Permanent(rule), Some(store)) =
                     (scope, self.permanent.as_ref().map(Permanent::store))
                 else {
@@ -166,10 +180,9 @@ impl<'a> SessionApprovals<'a> {
                     Err(_) => ApprovalDecision::StorageUnavailable,
                 }
             }
-            Ok(PromptChoice::Deny) => ApprovalDecision::Denied,
-            Ok(PromptChoice::TimedOut) => ApprovalDecision::TimedOut,
-            Ok(PromptChoice::Unavailable) => ApprovalDecision::Unavailable,
-            Err(_) => ApprovalDecision::TimedOut,
+            PromptChoice::Deny => ApprovalDecision::Denied,
+            PromptChoice::TimedOut => ApprovalDecision::TimedOut,
+            PromptChoice::Unavailable => ApprovalDecision::Unavailable,
         }
     }
 }

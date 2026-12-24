@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use hermes_contracts::{Message, SessionId, ToolCall};
-use hermes_runtime::subagent::SubagentHost;
+use hermes_runtime::subagent::{BackgroundSubagentRegistry, SubagentHost};
 use hermes_runtime::{
     AdapterError, ApprovalDecision, ToolDispatcher, ToolEffect, ToolPreparation, TurnHooks,
 };
@@ -424,6 +424,9 @@ pub struct Tools {
     /// The session's pinned memory blocks, overriding the freshly loaded ones.
     frozen_memory: Option<String>,
     context: ApprovalContext,
+    /// Delegated children run without a human prompt: `delegation.subagent_auto_approve` opts
+    /// into approving external calls; otherwise the inherited [`ApprovalContext`] mode decides.
+    child_auto_approve: bool,
     profile: PathBuf,
     identity: PromptIdentity,
     /// Restored `tools[]` wire array (pinned order and bytes); `None` uses the fresh build.
@@ -495,6 +498,7 @@ impl Tools {
             memory_manager: None,
             frozen_memory: None,
             context: ApprovalContext::SingleQuery,
+            child_auto_approve: false,
             profile: profile.to_owned(),
             identity: PromptIdentity::default(),
             wire_definitions: None,
@@ -885,6 +889,17 @@ impl Tools {
         self
     }
 
+    /// Attach the live background subagent registry to `delegate_task` (control actions and
+    /// opt-in background dispatch). Without one, `delegate_task` keeps the synchronous joined path.
+    pub fn with_subagent_registry(self, registry: Arc<BackgroundSubagentRegistry>) -> Self {
+        for tool in &self.tools {
+            if let Tool::DelegateTask(task) = tool {
+                task.set_registry(registry.clone());
+            }
+        }
+        self
+    }
+
     /// Set the runtime identity lines appended to the persisted system prompt and used by
     /// compaction rebuilds.
     pub fn set_prompt_identity(&mut self, identity: PromptIdentity) {
@@ -1027,6 +1042,23 @@ impl Tools {
                 terminal.use_session_yolo(Arc::clone(&flag));
             }
         }
+    }
+
+    /// The non-interactive approval surface this tool set resolves against.
+    pub fn approval_context(&self) -> ApprovalContext {
+        self.context
+    }
+
+    /// Build a child tool set with the parent's approval context (approval inheritance).
+    pub fn with_approval_context(mut self, context: ApprovalContext) -> Self {
+        self.context = context;
+        self
+    }
+
+    /// Opt into approving child external calls (`delegation.subagent_auto_approve`).
+    pub fn auto_approve_external(mut self) -> Self {
+        self.child_auto_approve = true;
+        self
     }
 
     /// Resolve unanswerable approvals from `approvals.unattended_mode`, as upstream
@@ -1757,6 +1789,9 @@ impl ToolDispatcher for Tools {
     }
 
     async fn approve_external(&self, session: &SessionId, call: &ToolCall) -> ApprovalDecision {
+        if self.child_auto_approve {
+            return ApprovalDecision::Approved;
+        }
         let Ok(call) = self.resolved_for_effect(call) else {
             return ApprovalDecision::Unavailable;
         };

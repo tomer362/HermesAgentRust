@@ -84,10 +84,11 @@ Rust gateway while preserving the existing Discord/Slack/Telegram text behavior 
 
 - Telegram: MarkdownV2/rich-message rendering (replies remain plain text), albums/media groups,
   webhook receive mode, proxies/fallback IPs, polling stall watchdog, DM topic lanes, inbound
-  edit/reaction event triggers, document-text inlining, and full live binding of callback
-  decisions to gateway approval/clarify waiters (clarify taps now resolve the live gateway clarify
-  queue; approval/slash-confirm decisions remain recorded locally like Discord/Slack).
-  Callback authorization does not consult the pairing store (only allowlists/config/env).
+  edit/reaction event triggers, document-text inlining, and full live binding of slash-confirm
+  callback decisions to gateway waiters (approval card taps, approval text replies and clarify
+  taps resolve their live gateway queues; slash-confirm decisions remain recorded locally like
+  Discord/Slack). Callback authorization does not consult the pairing store (only
+  allowlists/config/env).
 - WhatsApp Cloud: group chats (Meta DM-shaped payloads only), templates, document-text inlining,
   voice-note transcoding, full approval/clarify prompt state for interactive button taps (inbound
   taps normalize to their title), retry-after business-use-case header parsing, and shared
@@ -98,9 +99,10 @@ Rust gateway while preserving the existing Discord/Slack/Telegram text behavior 
   DM conflict rules.
 - Shared media: DNS-pinning against rebinding at connect time, magic-byte validation/transcoding,
   Docker path translation, remote sandbox fetches, and connector download roots.
-- Approval and slash-confirm decisions are still recorded/finalized locally; clarify button taps
-  resolve the live gateway clarify queue (see the gateway clarify slice below). Wiring approval and
-  slash-confirm decisions into live gateway waiters remains a follow-up.
+- Slash-confirm decisions are still recorded/finalized locally; clarify button taps resolve the
+  live gateway clarify queue and approval cards/text replies resolve the shared gateway approval
+  registry (see the gateway clarify slice below and `docs/parity/GATEWAY_APPROVAL_PARITY.md`).
+  Wiring slash-confirm decisions into live gateway waiters remains a follow-up.
 
 ---
 
@@ -429,8 +431,9 @@ without changing the CLI/TUI/RPC clarify contracts.
 ## Remaining gaps
 - Pending clarify entries are process-local (no cross-process migration/replay); durable session
   authority generations and ownership epochs are still not ported.
-- Approval and slash-confirm button/reaction callbacks remain local decisions; only clarify taps
-  and clarify text replies are bound to live waiters.
+- Slash-confirm button/reaction callbacks remain local decisions; clarification taps/text replies
+  and approval cards/typed replies are bound to live waiters
+  (`docs/parity/GATEWAY_APPROVAL_PARITY.md`).
 - API streamed clarify requires explicit `platform_toolsets.<platform>: [clarify]` opt-in and has
   no `execution_generation` epoch check; `/v1/runs/{id}/resolve-unknown` remains the authorityless
   `409 not_found` refusal. `/v1/responses` streams events but has no clarify answer route.
@@ -439,3 +442,11 @@ without changing the CLI/TUI/RPC clarify contracts.
 - `message_agent` remains explicit-allowlist only (no Bot Mode roster/peer routing, delivery
   cancellation or background reply wake); `react_to_message` reacts through the platform bridge
   rather than the desktop reaction store.
+
+
+---
+
+# Gateway approval transport and live waiter binding slice
+
+Approval authority, shared pending registry, live messaging cards and `/approve`/`/deny` reply
+resolution are documented in `docs/parity/GATEWAY_APPROVAL_PARITY.md`.

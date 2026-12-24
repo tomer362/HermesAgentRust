@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod api_server;
+pub mod approval;
 pub mod authz;
 pub mod background_review;
 pub mod chunking;
@@ -11,6 +12,7 @@ pub mod clarify;
 pub mod codec;
 pub mod compaction;
 pub mod continuity;
+pub mod cron_ticker;
 pub mod delivery;
 pub mod discord;
 pub mod email;

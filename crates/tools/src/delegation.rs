@@ -29,6 +29,7 @@ use crate::dispatcher::Tools;
 use crate::profile_config::read_config;
 use crate::registry::Toolset;
 use crate::workspace::Workspace;
+use crate::write_file::ApprovalContext;
 
 /// Everything the host needs from the calling surface (CLI, gateway, cron).
 pub struct DelegationHostOptions {
@@ -48,6 +49,9 @@ pub struct DelegationHostOptions {
     /// Present in fixture-scripted sessions: child models draw from this schedule.
     pub fixture: Option<FixtureDelegation>,
     pub compaction: Option<CompactionPolicy>,
+    /// Parent approval context inherited by children (non-interactive: deny unless the
+    /// inherited mode approves or `delegation.subagent_auto_approve` is enabled).
+    pub approval_context: ApprovalContext,
 }
 
 pub struct DelegationHost {
@@ -65,6 +69,7 @@ pub struct DelegationHost {
     parent_api_key: Option<String>,
     fixture: Option<FixtureDelegation>,
     compaction: Option<CompactionPolicy>,
+    approval_context: ApprovalContext,
     setup_lock: tokio::sync::Mutex<()>,
 }
 
@@ -85,6 +90,7 @@ impl DelegationHost {
             parent_api_key: options.parent_api_key,
             fixture: options.fixture,
             compaction: options.compaction,
+            approval_context: options.approval_context,
             setup_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -119,6 +125,7 @@ pub fn child_toolsets(parent: &[Toolset], role: SubagentRole) -> Vec<Toolset> {
         Toolset::CRONJOB,
         Toolset::KANBAN,
         Toolset::MESSAGING,
+        Toolset::PROJECT,
     ];
     let mut selected: Vec<Toolset> = parent
         .iter()
@@ -186,7 +193,9 @@ impl SubagentHost for DelegationHost {
             .create_new(true)
             .open(&path)
             .ok()?;
-        file.write_all(summary.as_bytes()).ok()?;
+        // Spill files leave the process/persist, so apply forced secret redaction.
+        let redacted = crate::redact::redact_sensitive_text(summary, true);
+        file.write_all(redacted.as_bytes()).ok()?;
         Some(path.to_string_lossy().into_owned())
     }
 
@@ -199,9 +208,23 @@ impl SubagentHost for DelegationHost {
             .and_then(|root| Workspace::open(root, &self.workspace_state).ok());
         let child_tools = Tools::new(false, &selected, workspace, &self.profile)
             .with_mcp_tools(self.mcp_tools.iter().cloned())
+            .with_approval_context(self.approval_context)
             .as_delegated_child();
+        let child_tools = if delegation.subagent_auto_approve {
+            child_tools.auto_approve_external()
+        } else {
+            child_tools
+        };
 
-        let child_session_id = SessionId::new_interactive();
+        let resuming = request.resume_session_id.is_some();
+        let child_session_id = match request.resume_session_id.as_deref() {
+            Some(raw) => SessionId::try_from(raw.to_owned()).map_err(|_| {
+                AdapterError::from(std::io::Error::other(format!(
+                    "invalid subagent session id '{raw}'"
+                )))
+            })?,
+            None => SessionId::new_interactive(),
+        };
         let model_config = read_config(&self.profile)
             .ok()
             .and_then(|source| ModelConfig::parse_for_profile(&self.profile, &source).ok())
@@ -264,14 +287,17 @@ impl SubagentHost for DelegationHost {
         // cannot turn a burst of concurrent child spawns into a setup failure.
         let session = {
             let _setup = self.setup_lock.lock().await;
-            hermes_sqlite::pin_system_prompt(
-                self.profile.clone(),
-                child_session_id.clone(),
-                request.system_prompt.clone(),
-            )
-            .await?;
+            if !resuming {
+                hermes_sqlite::pin_system_prompt(
+                    self.profile.clone(),
+                    child_session_id.clone(),
+                    request.system_prompt.clone(),
+                )
+                .await?;
+            }
             let session =
-                SqliteSession::open(self.profile.clone(), child_session_id.clone(), false).await?;
+                SqliteSession::open(self.profile.clone(), child_session_id.clone(), resuming)
+                    .await?;
             hermes_sqlite::set_delegation_lineage(
                 self.profile.clone(),
                 child_session_id.clone(),
@@ -305,6 +331,7 @@ impl SubagentHost for DelegationHost {
             },
             fixture: self.fixture.clone(),
             compaction: self.compaction.clone(),
+            approval_context: self.approval_context,
         }));
         let child_tools = child_tools.with_delegation_host(child_host);
         let mut model = model;

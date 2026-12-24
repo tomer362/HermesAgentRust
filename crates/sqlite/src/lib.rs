@@ -25,12 +25,14 @@ mod session_resources;
 mod session_search;
 mod state_meta;
 mod store_health;
+mod subagent_status;
 mod tool_pin;
 
 pub use approval::SqliteApprovalGrants;
 pub use cron_claims::{CronClaim, CronOutcome, SqliteCronClaims};
 pub use cron_executions::{
-    CronExecution, CronExecutions, MAX_TERMINAL_EXECUTIONS as MAX_TERMINAL_CRON_EXECUTIONS,
+    CronExecution, CronExecutions, HANDOFF_ADOPTION_GRACE_SECONDS,
+    MAX_TERMINAL_EXECUTIONS as MAX_TERMINAL_CRON_EXECUTIONS,
 };
 pub use cron_history::{CronRunRecord, cron_run_history};
 pub use cron_inbox::{INBOX_MARKER as CRON_INBOX_MARKER, file_cron_inbox};
@@ -54,7 +56,7 @@ pub use delivery_ledger::{
 };
 pub use delivery_queue::{
     DeliveryQueue, DeliveryQueueStatus, MAX_TERMINAL_DELIVERIES as MAX_TERMINAL_DELIVERIES_QUEUE,
-    QueuedDelivery,
+    QueuedDelivery, redact_queue_error,
 };
 pub use hosted_room_attachments::{
     AttachmentData, AttachmentManifestEntry, AttachmentRecord,
@@ -106,8 +108,9 @@ pub use session_resources::{
     MAX_TITLE_LENGTH, MessagePage, NewSession, SessionListQuery, SessionPage, SessionPatch,
     SessionResourceError, clear_session_tombstone, create_session_api, delete_session_api,
     fork_session_api, get_session_api, list_sessions_api, patch_session_api,
-    record_gateway_session_identity, sanitize_title, session_by_title, session_history_messages,
-    session_messages_api, session_model_config, session_tombstoned, set_session_lock_api,
+    record_gateway_session_identity, reopen_session, sanitize_title, session_by_title,
+    session_history_messages, session_messages_api, session_model_config, session_tombstoned,
+    set_session_lock_api,
 };
 pub use session_search::{
     AnchoredView, AnchoredWindow, BOUNDARY_END_REASONS, DEMOTED_SOURCES, HIDDEN_SOURCES,
@@ -120,6 +123,11 @@ pub use state_meta::{
 };
 pub use store_health::{
     RecoveryInspection, fts_storage_compact, inspect_session_database, session_store_health,
+};
+pub use subagent_status::{
+    SUBAGENT_LINEAGE_STATUS_KEY, SUBAGENT_STATUS_PREFIX, SqliteSubagentJournal,
+    list_subagent_statuses, load_subagent_status, save_subagent_status, status_key,
+    update_subagent_lineage_status,
 };
 pub use tool_pin::{stored_tool_pin, write_tool_pin};
 

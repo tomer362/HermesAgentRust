@@ -346,6 +346,42 @@ pub trait Platform: Send + Sync {
     /// Attach the gateway clarify registry so button callbacks resolve live waiters.
     fn attach_clarify_registry(&self, _registry: std::sync::Arc<crate::clarify::ClarifyRegistry>) {}
 
+    /// Attach the gateway approval registry so button callbacks resolve live waiters.
+    fn attach_approval_registry(
+        &self,
+        _registry: std::sync::Arc<crate::approval::ApprovalRegistry>,
+    ) {
+    }
+
+    /// Whether [`Self::send_approval`] renders native approval buttons (Telegram, Discord, Slack).
+    /// Adapters that do not override it use the typed `/approve` / `/deny` text fallback.
+    fn renders_approval_buttons(&self) -> bool {
+        false
+    }
+
+    /// Deliver one exec-approval card or typed text prompt bound to `card.request_id`.
+    async fn send_approval(
+        &self,
+        chat_id: &str,
+        card: &crate::approval::ApprovalCard,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        let text = crate::approval::format_approval_prompt(
+            &card.command,
+            card.description.as_deref(),
+            card.allow_once,
+            card.allow_session,
+            card.allow_permanent,
+            card.smart_denied,
+            card.timeout,
+        );
+        self.send(chat_id, &text, None, metadata).await
+    }
+
+    /// Retire a persistent approval card once it can no longer be answered (answer, timeout,
+    /// cancel or interrupt). Adapters without persistent cards ignore this.
+    async fn retire_approval_card(&self, _request_id: &str, _notice: &str) {}
+
     /// Whether [`Self::send_clarify`] renders native choice buttons (Telegram, Discord, Slack).
     /// Adapters that do not override [`Self::send_clarify`] use the numbered text fallback and
     /// let the gateway text intercept capture the reply.
