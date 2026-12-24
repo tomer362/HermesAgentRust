@@ -234,6 +234,70 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   (catalog install env boundary), `oauth_session.rs` (loopback redirect validation), and existing
   MCP capability/client/HTTP/CLI suites remain green.
 
+## Implemented (remote sampling/elicitation transport depth, host seam and protocol negotiation)
+
+- **Remote server-initiated requests and transport lifecycle** (`tools/src/mcp/transport.rs`,
+  `tools/src/mcp/inbound.rs`, `tools/src/mcp/client.rs`):
+  - Shared incoming JSON-RPC dispatcher (`InboundDispatcher`) used by stdio/in-memory frames and
+    both remote transports. Server-initiated sampling/elicitation/roots/custom requests are routed
+    through the injected `ClientOptions` handlers and answered through transport-specific
+    `ReplySink`s; unknown request methods fail closed with `-32601` on every transport.
+  - Streamable HTTP opens the optional server→client GET SSE stream after `initialize`
+    (stops cleanly on `405`), dispatches server requests/notifications from GET streams and from
+    POST JSON/SSE responses, tracks SSE `id` events for `Last-Event-ID` resume with bounded
+    reconnect attempts, updates the `MCP-Protocol-Version` header after negotiation, and keeps
+    one transparent OAuth refresh retry on `401/403`.
+  - Legacy HTTP+SSE reconnects the GET stream with `Last-Event-ID`, updates the POST message
+    endpoint from each replayed `endpoint` event while in-flight requests remain pending, routes
+    server requests/notifications arriving on the stream, and transparently refreshes OAuth and
+    retries the POST (`401/403` once) with bounded failure.
+  - Progress/cancellation handling: `request_with_progress`/`call_tool_with_progress` add
+    `_meta.progressToken`; incoming `notifications/progress` updates reach an injected
+    `ProgressHandler` (redacted/bounded message) and all notifications are broadcast. Timed-out
+    requests send best-effort `notifications/cancelled` (`requestId` + reason); incoming
+    `notifications/cancelled` is parsed/broadcast without failing the reader.
+  - Roots: `McpRoot`/`RootsProvider` advertise `roots: {listChanged: true}` only when configured,
+    answer `roots/list` with validated `file://` roots (32-root cap; malformed schemes/credentials/
+    query/fragment rejected; no provider fails closed `-32601`), and
+    `notify_roots_list_changed` sends `notifications/roots/list_changed`.
+- **Protocol version negotiation** (`tools/src/mcp/protocol.rs`, `client.rs`):
+  - `ProtocolMode` maps `protocol: auto|legacy|stateless` (unknown -> auto).
+  - `auto` runs `initialize` first and retries via `server/discover` only on JSON-RPC `-32022`,
+    method-not-found or textual modern-only rejection; an `initialize` wire result naming an
+    unsupported version probes `server/discover` and, if that fails, completes pinned to the
+    offered `2025-03-26` (upstream #113359). `legacy` never probes discover; `stateless` probes
+    discover first and falls back to `initialize` on non-auth/non-timeout errors. Negotiated
+    versions (`2024-11-05`, `2025-03-26`, `2025-06-18`, or stateless `2026-07-28`) update
+    `InitializeResult` and subsequent remote headers (explicit header override wins).
+- **Content/sampling validation and result shaping** (`tools/src/mcp/content.rs`,
+  `tools/src/mcp/interactive.rs`):
+  - Image/audio blocks validate `image/*`/`audio/*` MIME, base64 decoding and the 50 MiB decoded /
+    pre-decode base64 caps; malformed or oversized blocks render bounded rejection notices and
+    valid media reports MIME/base64/decoded sizes without echoing media bytes. Embedded
+    resource blobs use the same pre-decode/decoded cap and explicit decode-failure notices.
+  - `validate_sampling_response` and `SamplingResponse::from_json` validate role, bounded model/
+    stopReason, text/image/audio/`tool_use` block shapes, media validation and frame bounds;
+    `ElicitationResponse::from_value` rejects accept-without-content and decline/cancel-with-
+    content; elicitation acceptance validates required fields and top-level JSON types/enums
+    against `requestedSchema`; URL-mode acceptance is rejected fail-closed.
+- **Host registry and RPC/UI seam** (`tools/src/mcp/host.rs`, `rpc/src/mcp.rs`,
+  `rpc/src/server.rs`):
+  - `HostInteractiveRegistry` queues up to 32 pending sampling/elicitation requests with
+    `wait_for_pending`, bounded/sanitized snapshots, validated `respond` (bad answers keep the
+    request pending for retry), `cancel` and RAII abandonment on timeout/withdraw. Injectable
+    `HostSamplingHandler`/`HostElicitationHandler` plug into `ClientOptions`.
+  - RPC methods `mcp.interactive.pending` (optional `server` filter), `mcp.interactive.respond`
+    and `mcp.interactive.cancel` expose the shared `RpcServer::mcp_host()` registry; unknown
+    params fail with the standard 4000 validation error and unknown/invalid answers with 4001.
+
+- Tests: `crates/tools/tests/mcp_transport_depth.rs` covers Streamable HTTP GET SSE
+  sampling/elicitation/unknown-method replies and negotiated header propagation, legacy SSE
+  `Last-Event-ID` resume + OAuth refresh + SSE server requests, auto/stateless/legacy protocol
+  negotiation + echoed-version pinning, progress/cancellation/roots over an in-memory transport,
+  host-handler integration, media/sampling validation and a Streamable HTTP mid-session 401
+  refresh/fail-closed test; `crates/rpc/tests/mcp_interactive_rpc.rs`
+  covers the RPC pending/respond/cancel/error seam; unit tests live in `host.rs`.
+
 ## Remaining gaps
 
 - **Session wiring**: a running session does not pick up `tools/list_changed`; interactive chat
@@ -247,11 +311,14 @@ stdio, Streamable HTTP and legacy HTTP+SSE behavior.
   cross-process pinned-port reservation (we bind the first available pinned port directly during
   login), provider-specific token/registration error humanizers beyond Figma, and device flow
   partial DCR state persistence (deliberately atomic).
-- **Interactive capabilities**: remote (HTTP/SSE) server-initiated sampling/elicitation
-  requests are not answered (stdio/in-memory transports are supported); sampling tool-use loops,
-  rate limiting / per-server audit metrics, model hint routing and allowed-model policies are
-  integration responsibilities of the injected handler; form-field-by-field interactive
-  prompting/curses form UI and approval-surface bridge are not ported.
+- **Interactive capabilities**: sampling tool-use loops, rate limiting / per-server audit metrics,
+  model hint routing and allowed-model policies are integration responsibilities of the injected
+  handler; form-field-by-field interactive prompting/curses form UI and approval-surface bridge
+  are not ported. The RPC host registry is injectable via `RpcServer::mcp_host()` but the default
+  CLI/gateway/RPC session tool wiring still connects MCP servers with default fail-closed
+  handlers unless a host supplies them. Streamable HTTP session-expired recovery remains at the
+  supervisor/explicit `reconnect()` layer (SSE stream resume and protocol re-negotiation on
+  reconnect are supported).
 - **Resources/prompts/events (remaining gaps)**: gateway webhook delivery/signing and
   `webhook_subscriptions.json` route execution (the client persists compatible routes/state and
   exposes utilities, but the gateway receiver/delivery modes `poll`/`push` are not ported), a

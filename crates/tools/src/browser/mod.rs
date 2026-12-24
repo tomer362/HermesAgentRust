@@ -1,12 +1,19 @@
 //! Bounded browser tool surface: `browser_cdp`, `browser_exec`, `browser_dialog` and
 //! `browser_vault` over a real loopback CDP WebSocket client (`cdp`).
 //!
-//! Upstream's full browser stack (packaged Chromium launcher, Lightpanda, cloud providers,
-//! Browser Use Python harness, real-profile copies, OAuth/vault keychains) is intentionally not
-//! ported. This slice drives an operator-configured CDP endpoint, with fail-closed URL/SSRF,
-//! origin, credential and dialog policy guards plus timeouts and cancellation.
+//! This slice drives an operator-configured CDP endpoint (ws:// or wss://, with HTTP CONNECT
+//! proxy support), with fail-closed URL/SSRF, origin, credential and dialog policy guards plus
+//! timeouts and cancellation. Bounded seams cover local Chromium/Lightpanda launch + lifecycle
+//! (`launch`), injectable cloud provider APIs (`cloud`), live `/browser connect` overrides
+//! (`overrides`), and the `browser_exec` helper parser/expression/session/screenshot harness
+//! (`harness`). Upstream's packaged browser auto-install, real-profile copy/consent flow,
+//! Browser Use Python daemon and OAuth/keychain vaults remain unported.
 
 pub mod cdp;
+pub mod cloud;
+pub mod harness;
+pub mod launch;
+pub mod overrides;
 pub mod policy;
 pub mod vault;
 
@@ -24,6 +31,9 @@ use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::browser::cdp::{CdpClient, redact_cdp_result, redact_cdp_url};
+use crate::browser::harness::{
+    Arg, number_arg, parse_args_with_vars, parse_call, prepare_screenshot, string_arg,
+};
 use crate::browser::policy::PolicyContext;
 use crate::browser::vault::handle_vault;
 use crate::redact::redact_sensitive_text;
@@ -130,6 +140,9 @@ pub fn vault_definition() -> Value {
 
 /// Whether a configured CDP override exists without doing network I/O.
 pub fn configured_cdp_url(profile: &Path) -> Option<String> {
+    if let Some(value) = overrides::live_cdp_override(profile) {
+        return Some(value);
+    }
     if let Some(value) = crate::media::profile_env(profile, "BROWSER_CDP_URL") {
         return Some(value);
     }
@@ -137,6 +150,59 @@ pub fn configured_cdp_url(profile: &Path) -> Option<String> {
     let settings = BrowserSettings::parse(&source).unwrap_or_default();
     let value = settings.cdp_url.trim().to_owned();
     (!value.is_empty()).then_some(value)
+}
+
+/// Normalize + probe a CDP endpoint and publish it as the profile's live override.
+/// Precedence: a full `/devtools/browser/` endpoint is kept; origins resolve via `/json/version`.
+pub async fn connect_live_endpoint(profile: &Path, raw_url: &str) -> Result<String, String> {
+    let (normalized, _port) = overrides::normalize_cdp_url(raw_url)?;
+    let probe = overrides::connectable_cdp_url(&normalized)?;
+    let resolved = resolve_endpoint(&probe).await?;
+    let effective = if normalized.contains("/devtools/browser/") {
+        normalized
+    } else {
+        resolved
+    };
+    overrides::set_live_cdp_override(profile, Some(&effective));
+    Ok(effective)
+}
+
+/// Clear the profile's live `/browser connect` override.
+pub fn disconnect_live_endpoint(profile: &Path) {
+    let _ = overrides::set_live_cdp_override(profile, None);
+}
+
+/// Status snapshot shared by `hermes browser status`, `/browser status` and the dashboard route.
+pub fn status_snapshot(profile: &Path) -> Value {
+    let source = crate::profile_config::read_config(profile).unwrap_or_default();
+    let settings = BrowserSettings::parse(&source).unwrap_or_default();
+    let live = overrides::live_cdp_override(profile);
+    let env_url = crate::media::profile_env(profile, "BROWSER_CDP_URL");
+    let configured = configured_cdp_url(profile);
+    let source_name = if live.is_some() {
+        "live_connect"
+    } else if env_url.is_some() {
+        "env"
+    } else if !settings.cdp_url.trim().is_empty() {
+        "config"
+    } else {
+        "none"
+    };
+    json!({
+        "connected": live.is_some(),
+        "live": live,
+        "generation": overrides::live_cdp_generation(profile),
+        "configured_url": configured,
+        "source": source_name,
+        "env_url": env_url,
+        "config_url": settings.cdp_url,
+        "engine": settings.engine,
+        "headed": settings.headed,
+        "cloud_provider": cloud::configured_provider(profile),
+        "cloud_providers": cloud::provider_status(profile),
+        "launch_records": launch::list_launch_records(profile),
+        "default_url": overrides::DEFAULT_BROWSER_CDP_URL,
+    })
 }
 
 pub fn cdp_available(profile: &Path) -> bool {
@@ -208,21 +274,28 @@ pub async fn resolve_endpoint(raw: &str) -> Result<String, String> {
     if lower.contains("/devtools/browser/") {
         if !cdp::is_supported_ws_url(raw) {
             return Err(format!(
-                "CDP endpoint is not a supported ws:// URL: {}",
+                "CDP endpoint is not a supported ws:// or wss:// URL: {}",
                 redact_cdp_url(raw)
             ));
         }
         return Ok(raw.to_owned());
     }
-    let (discovery_base, was_ws) = if lower.starts_with("ws://") {
-        let after = &raw["ws://".len()..];
+    let (discovery_base, was_ws) = if lower.starts_with("ws://") || lower.starts_with("wss://") {
+        let secure = lower.starts_with("wss://");
+        let prefix_len = if secure {
+            "wss://".len()
+        } else {
+            "ws://".len()
+        };
+        let after = &raw[prefix_len..];
+        let scheme = if secure { "https" } else { "http" };
         if let Some((authority, path)) = after.split_once('/') {
             if !path.is_empty() && !path.starts_with("/json/version") {
                 return Ok(raw.to_owned());
             }
-            (format!("http://{authority}"), true)
+            (format!("{scheme}://{authority}"), true)
         } else {
-            (format!("http://{after}"), true)
+            (format!("{scheme}://{after}"), true)
         }
     } else if lower.starts_with("http://") || lower.starts_with("https://") {
         (raw.trim_end_matches('/').to_owned(), false)
@@ -507,6 +580,7 @@ impl Browser {
         let mut output = Vec::new();
         let mut last_value = Value::Null;
         let mut target: Option<String> = None;
+        let mut vars: HashMap<String, Value> = HashMap::new();
         for raw_line in code.lines() {
             if cancel.is_some_and(CancellationToken::is_cancelled) {
                 return error_json(
@@ -518,6 +592,42 @@ impl Browser {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
+            if let Err(error) = harness::handle_import(line) {
+                return error_json(&error, json!({"line": line, "output": output.join("\n")}));
+            }
+            if line.starts_with("import ") || line.starts_with("from ") {
+                continue;
+            }
+            if let Some((name, rhs)) = harness::split_assignment(line) {
+                let outcome = if parse_call(rhs).is_some() {
+                    self.exec_statement(
+                        &runtime,
+                        &client,
+                        &session,
+                        &mut target,
+                        rhs,
+                        &vars,
+                        &timeout,
+                        cancel,
+                    )
+                    .await
+                } else {
+                    harness::evaluate_expression(rhs, &vars)
+                };
+                match outcome {
+                    Ok(value) => {
+                        vars.insert(name.to_owned(), value.clone());
+                        last_value = value;
+                    }
+                    Err(error) => {
+                        return error_json(
+                            &error,
+                            json!({"line": line, "output": output.join("\n")}),
+                        );
+                    }
+                }
+                continue;
+            }
             let (print_line, statement) = if let Some(inner) = line
                 .strip_prefix("print(")
                 .and_then(|rest| rest.strip_suffix(')'))
@@ -526,18 +636,35 @@ impl Browser {
             } else {
                 (false, line)
             };
-            match self
-                .exec_statement(
+            let outcome = if print_line && parse_call(statement).is_none() {
+                harness::split_arguments(statement)
+                    .into_iter()
+                    .map(|part| harness::evaluate_expression(&part, &vars))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(|values| {
+                        let rendered: Vec<String> = values
+                            .iter()
+                            .map(|value| match value {
+                                Value::String(text) => text.clone(),
+                                other => other.to_string(),
+                            })
+                            .collect();
+                        Value::String(rendered.join(" "))
+                    })
+            } else {
+                self.exec_statement(
                     &runtime,
                     &client,
                     &session,
                     &mut target,
                     statement,
+                    &vars,
                     &timeout,
                     cancel,
                 )
                 .await
-            {
+            };
+            match outcome {
                 Ok(value) => {
                     last_value = value.clone();
                     if print_line {
@@ -596,6 +723,16 @@ impl Browser {
         Some(path)
     }
 
+    fn remember_target(&self, session: &str, target_id: &str) {
+        self.session_targets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session.to_owned(), target_id.to_owned());
+        if let Some(workspace) = self.workspace_dir(session) {
+            let _ = harness::save_session_target(&workspace, session, target_id);
+        }
+    }
+
     async fn current_target(
         &self,
         client: &CdpClient,
@@ -610,6 +747,27 @@ impl Browser {
             .cloned()
         {
             return Ok(target);
+        }
+        if let Some(workspace) = self.workspace_dir(session)
+            && let Some(target) = harness::load_session_target(&workspace)
+        {
+            // Validate the persisted target still exists before using it.
+            let targets = client
+                .request("Target.getTargets", json!({}), None, *timeout, None)
+                .await?;
+            let still_open = targets
+                .get("targetInfos")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .any(|info| info.get("targetId").and_then(Value::as_str) == Some(target.as_str()));
+            if still_open {
+                self.session_targets
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(session.to_owned(), target.clone());
+                return Ok(target);
+            }
         }
         let targets = client
             .request("Target.getTargets", json!({}), None, *timeout, None)
@@ -668,13 +826,14 @@ impl Browser {
         session: &str,
         target: &mut Option<String>,
         statement: &str,
+        vars: &HashMap<String, Value>,
         timeout: &Duration,
         cancel: Option<&CancellationToken>,
     ) -> Result<Value, String> {
         let (name, raw_args) = parse_call(statement).ok_or_else(|| {
             format!("Unsupported helper statement: {statement}. Use a documented helper call.")
         })?;
-        let args = parse_args(raw_args)?;
+        let args = parse_args_with_vars(raw_args, vars)?;
         match name.as_str() {
             "new_tab" => {
                 let url = string_arg(&args, 0, "new_tab requires a URL string")?;
@@ -693,10 +852,7 @@ impl Browser {
                     .and_then(Value::as_str)
                     .ok_or_else(|| "Target.createTarget did not return a targetId".to_owned())?
                     .to_owned();
-                self.session_targets
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(session.to_owned(), target_id.clone());
+                self.remember_target(session, &target_id);
                 *target = Some(target_id.clone());
                 Ok(json!({"target_id": target_id}))
             }
@@ -813,13 +969,43 @@ impl Browser {
                 let bytes = BASE64
                     .decode(data)
                     .map_err(|_| "Page.captureScreenshot returned invalid base64".to_owned())?;
+                let attach = !matches!(
+                    args.iter().find_map(|arg| match arg {
+                        Arg::Keyword(key, value) if key == "attach" => value.as_bool(),
+                        _ => None,
+                    }),
+                    Some(false)
+                );
+                let max_dimension = args.iter().find_map(|arg| match arg {
+                    Arg::Keyword(key, value) if key == "max_dimension" => {
+                        value.as_u64().map(|value| value as u32)
+                    }
+                    _ => None,
+                });
+                let prepared = prepare_screenshot(&bytes, attach, max_dimension);
                 let workspace = self
                     .workspace_dir(session)
                     .ok_or_else(|| "Could not create browser workspace directory".to_owned())?;
                 let sequence = self.screenshot_sequence.fetch_add(1, Ordering::Relaxed);
                 let path = workspace.join(format!("screenshot-{sequence}.png"));
-                std::fs::write(&path, &bytes).map_err(|error| error.to_string())?;
-                Ok(json!({"screenshot_path": path.display().to_string(), "bytes": bytes.len()}))
+                std::fs::write(&path, &prepared.bytes).map_err(|error| error.to_string())?;
+                let mut payload = json!({
+                    "screenshot_path": path.display().to_string(),
+                    "bytes": prepared.bytes.len(),
+                    "resized": prepared.resized,
+                });
+                if let Some(width) = prepared.width {
+                    payload["width"] = json!(width);
+                }
+                if let Some(height) = prepared.height {
+                    payload["height"] = json!(height);
+                }
+                if let Some(data_url) = prepared.data_url {
+                    payload["attached"] = json!(true);
+                    payload["image_mime_type"] = json!("image/png");
+                    payload["screenshot_data_url"] = json!(data_url);
+                }
+                Ok(payload)
             }
             "cdp" => {
                 let method = string_arg(&args, 0, "cdp requires a CDP method string")?;
@@ -1169,163 +1355,10 @@ fn truncated(text: String) -> String {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-enum Arg {
-    Value(Value),
-    Keyword(String, Value),
-}
-
-fn parse_args(raw: &str) -> Result<Vec<Arg>, String> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut quote: Option<char> = None;
-    let mut escape = false;
-    let mut depth = 0i32;
-    for character in raw.chars() {
-        if escape {
-            current.push(character);
-            escape = false;
-            continue;
-        }
-        if quote.is_some() && character == '\\' {
-            current.push(character);
-            escape = true;
-            continue;
-        }
-        if let Some(active) = quote {
-            current.push(character);
-            if character == active {
-                quote = None;
-            }
-            continue;
-        }
-        match character {
-            '\'' | '"' | '`' => {
-                quote = Some(if character == '`' { '"' } else { character });
-                current.push(character);
-            }
-            '(' | '[' | '{' => {
-                depth += 1;
-                current.push(character);
-            }
-            ')' | ']' | '}' => {
-                depth -= 1;
-                current.push(character);
-            }
-            ',' if depth == 0 => {
-                parts.push(std::mem::take(&mut current));
-            }
-            _ => current.push(character),
-        }
-    }
-    if !current.trim().is_empty() {
-        parts.push(current);
-    }
-    parts
-        .into_iter()
-        .map(|part| {
-            let part = part.trim();
-            if let Some((key, value)) = part.split_once('=')
-                && !key.trim().is_empty()
-                && key
-                    .trim()
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
-            {
-                return Ok(Arg::Keyword(
-                    key.trim().to_owned(),
-                    parse_value(value.trim())?,
-                ));
-            }
-            Ok(Arg::Value(parse_value(part)?))
-        })
-        .collect()
-}
-
-fn parse_value(raw: &str) -> Result<Value, String> {
-    let trimmed = raw.trim();
-    if trimmed.len() >= 2
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
-            || (trimmed.starts_with('`') && trimmed.ends_with('`')))
-    {
-        let quote = trimmed.chars().next().unwrap_or('"');
-        let inner = &trimmed[1..trimmed.len() - 1];
-        if quote == '"' {
-            return serde_json::from_str::<String>(trimmed)
-                .map(Value::String)
-                .map_err(|_| "Invalid double-quoted string argument".to_owned());
-        }
-        let mut out = String::new();
-        let mut chars = inner.chars();
-        while let Some(character) = chars.next() {
-            if character == '\\' {
-                match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('r') => out.push('\r'),
-                    Some(other) => out.push(other),
-                    None => out.push('\\'),
-                }
-            } else {
-                out.push(character);
-            }
-        }
-        return Ok(Value::String(out));
-    }
-    match trimmed {
-        "true" | "True" => return Ok(Value::Bool(true)),
-        "false" | "False" => return Ok(Value::Bool(false)),
-        "None" | "null" | "nil" => return Ok(Value::Null),
-        _ => {}
-    }
-    if let Ok(number) = trimmed.parse::<i64>() {
-        return Ok(json!(number));
-    }
-    if let Ok(number) = trimmed.parse::<f64>() {
-        return Ok(json!(number));
-    }
-    if trimmed.starts_with('[') || trimmed.starts_with('{') {
-        let normalized = trimmed.replace('\'', "\"");
-        if let Ok(value) = serde_json::from_str::<Value>(&normalized) {
-            return Ok(value);
-        }
-    }
-    Err(format!("Unsupported argument literal: {trimmed}"))
-}
-
-fn parse_call(statement: &str) -> Option<(String, &str)> {
-    let open = statement.find('(')?;
-    let name = statement[..open].trim();
-    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return None;
-    }
-    let rest = statement[open + 1..].trim_end();
-    let inner = rest.strip_suffix(')')?;
-    Some((name.to_owned(), inner))
-}
-
-fn string_arg(args: &[Arg], index: usize, error: &str) -> Result<String, String> {
-    match args.get(index) {
-        Some(Arg::Value(Value::String(text))) => Ok(text.clone()),
-        _ => Err(error.to_owned()),
-    }
-}
-
-fn number_arg(args: &[Arg], index: usize, error: &str) -> Result<f64, String> {
-    match args.get(index) {
-        Some(Arg::Value(Value::Number(number))) => number.as_f64().ok_or_else(|| error.to_owned()),
-        _ => Err(error.to_owned()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::browser::harness::parse_args;
 
     #[test]
     fn helper_parser_handles_strings_keywords_and_commas() {
@@ -1357,10 +1390,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resolved, "ws://127.0.0.1:9222/devtools/browser/abc");
-        assert!(
+        assert_eq!(
             resolve_endpoint("wss://example.com/devtools/browser/abc")
                 .await
-                .is_err()
+                .unwrap(),
+            "wss://example.com/devtools/browser/abc"
         );
     }
 
@@ -1552,6 +1586,99 @@ mod tests {
             )
             .unwrap();
             assert_eq!(blocked["success"], false);
+            drop(temp);
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn browser_exec_persists_targets_and_supports_bounded_imports_expressions_screenshots()
+         {
+            let attached = Arc::new(Mutex::new(Vec::new()));
+            let attached_for_server = Arc::clone(&attached);
+            let image = crate::image_codec::RgbaImage::solid(200, 100, [1, 2, 3, 255]).unwrap();
+            let png_b64 = BASE64.encode(crate::image_codec::encode_png(&image).unwrap());
+            let (endpoint, server) = spawn(Arc::new(move |message| {
+                let method = message["method"].as_str().unwrap_or("");
+                if method == "Target.attachToTarget" {
+                    attached_for_server.lock().unwrap().push(message["params"].clone());
+                }
+                let result = match method {
+                    "Target.getTargets" => json!({"targetInfos": [
+                        {"targetId": "t1", "type": "page", "url": "https://example.com/"},
+                        {"targetId": "t2", "type": "page", "url": "https://example.com/page"}
+                    ]}),
+                    "Target.createTarget" => json!({"targetId": "t2"}),
+                    "Target.attachToTarget" => json!({"sessionId": "s1"}),
+                    "Runtime.evaluate" => json!({"result": {"value": "{\"url\":\"https://example.com/page\",\"title\":\"Example\"}"}}),
+                    "Page.captureScreenshot" => json!({"data": png_b64}),
+                    _ => json!({}),
+                };
+                (json!({"result": result}), Vec::new())
+            }))
+            .await;
+            let (temp, profile) = fixture(&format!(
+                "browser:\n  cdp_url: {endpoint}\n  allow_private_urls: true\n"
+            ));
+            let browser = Browser::new(&profile);
+            let result: Value = serde_json::from_str(
+                &browser
+                    .browser_exec(
+                        &json!({
+                            "code": "import json\nbase = \"https://example.com\"\nnew_tab(base + \"/page\")\nprint(base + \"/page\")\nprint(capture_screenshot(attach=true, max_dimension=64))",
+                            "session": "persist"
+                        }),
+                        None,
+                    )
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(result["success"], true, "{result}");
+            let output = result["output"].as_str().unwrap();
+            assert!(output.contains("https://example.com/page"), "{output}");
+            assert!(output.contains("screenshot_path"), "{output}");
+            assert!(output.contains("\"attached\":true"), "{output}");
+            let manifest = profile.join("cache/browser-use/workspace/persist/.hermes-session.json");
+            let stored: Value =
+                serde_json::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
+            assert_eq!(stored["target_id"], "t2");
+            // A fresh Browser instance (new process equivalent) reuses the persisted target.
+            let second = Browser::new(&profile);
+            let info: Value = serde_json::from_str(
+                &second
+                    .browser_exec(
+                        &json!({"code": "print(page_info())", "session": "persist"}),
+                        None,
+                    )
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(info["success"], true, "{info}");
+            let targets: Vec<String> = attached
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|params| {
+                    params
+                        .get("targetId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .collect();
+            assert!(targets.iter().any(|target| target == "t2"), "{targets:?}");
+
+            let rejected: Value = serde_json::from_str(
+                &browser
+                    .browser_exec(&json!({"code": "import socket\nprint(1)"}), None)
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(rejected["success"], false);
+            assert!(
+                rejected["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Unsupported import")
+            );
             drop(temp);
             server.abort();
         }

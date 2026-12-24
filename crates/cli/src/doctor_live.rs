@@ -6,7 +6,8 @@
 //! killing doctor. Probe URLs are overridable with `HERMES_DOCTOR_LIVE_<NAME>_URL` so tests and
 //! staging can target a loopback server.
 //!
-//! The browser probe reports "not configured": the Rust port ships no Chromium launcher.
+//! The browser probe checks the configured/live CDP endpoint (or
+//! `HERMES_DOCTOR_LIVE_BROWSER_URL`) for a reachable `/json/version` or full DevTools socket.
 
 use std::path::Path;
 use std::time::Duration;
@@ -172,6 +173,92 @@ async fn audio(kind: &str, config: &Value, env: &ProfileEnv, timeout: Duration) 
     }
 }
 
+async fn probe_browser(root: &Path, timeout: Duration) -> Probe {
+    let raw = std::env::var("HERMES_DOCTOR_LIVE_BROWSER_URL")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .or_else(|| hermes_tools::browser::configured_cdp_url(root));
+    let Some(raw) = raw else {
+        return probe("Browser", "skip", "(not configured)");
+    };
+    let connectable = match hermes_tools::browser::overrides::connectable_cdp_url(&raw) {
+        Ok(value) => value,
+        Err(error) => return failed("Browser", error),
+    };
+    let lower = connectable.to_ascii_lowercase();
+    if lower.starts_with("ws://") || lower.starts_with("wss://") {
+        let Ok(parsed) = reqwest::Url::parse(&connectable) else {
+            return failed(
+                "Browser",
+                format!(
+                    "invalid CDP URL: {}",
+                    hermes_tools::browser::cdp::redact_cdp_url(&connectable)
+                ),
+            );
+        };
+        let Some(host) = parsed.host_str().map(str::to_owned) else {
+            return failed("Browser", "CDP URL has no host".to_owned());
+        };
+        let port = parsed
+            .port_or_known_default()
+            .unwrap_or(if lower.starts_with("wss://") { 443 } else { 80 });
+        let target = format!("{host}:{port}");
+        match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(&target)).await {
+            Ok(Ok(_)) => probe(
+                "Browser",
+                "pass",
+                format!("(CDP WebSocket {host}:{port} reachable)"),
+            ),
+            Ok(Err(error)) => failed(
+                "Browser",
+                format!(
+                    "CDP WebSocket unreachable: {}",
+                    hermes_tools::browser::cdp::redact_cdp_url(&error.to_string())
+                ),
+            ),
+            Err(_) => failed(
+                "Browser",
+                "timed out connecting to CDP WebSocket".to_owned(),
+            ),
+        }
+    } else {
+        let version_url = format!("{}/json/version", connectable.trim_end_matches('/'));
+        let client = match reqwest::Client::builder().timeout(timeout).build() {
+            Ok(client) => client,
+            Err(error) => return failed("Browser", error.to_string()),
+        };
+        match client.get(&version_url).send().await {
+            Ok(response) if response.status().is_success() => {
+                match response.json::<Value>().await {
+                    Ok(payload)
+                        if payload
+                            .get("webSocketDebuggerUrl")
+                            .and_then(Value::as_str)
+                            .is_some_and(|url| !url.trim().is_empty()) =>
+                    {
+                        probe("Browser", "pass", format!("(CDP discovery HTTP {})", 200))
+                    }
+                    Ok(_) => failed(
+                        "Browser",
+                        "CDP discovery did not return webSocketDebuggerUrl".to_owned(),
+                    ),
+                    Err(error) => failed(
+                        "Browser",
+                        format!("CDP discovery returned invalid JSON: {error}"),
+                    ),
+                }
+            }
+            Ok(response) => failed(
+                "Browser",
+                format!("CDP discovery returned HTTP {}", response.status()),
+            ),
+            Err(error) if error.is_timeout() => failed("Browser", format!("timed out: {error}")),
+            Err(error) => failed("Browser", error.to_string()),
+        }
+    }
+}
+
 /// `initialize` + `tools/list` against one configured MCP server; returns the tool count.
 async fn probe_mcp(entry: &Value, timeout: Duration) -> Result<usize, String> {
     let initialize = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
@@ -327,7 +414,7 @@ pub async fn run(root: &Path, issues: &mut Vec<String>) {
             timeout,
         )
         .await,
-        probe("Browser", "skip", "(not configured)"),
+        probe_browser(root, timeout).await,
     ];
     let servers = doc::get_path(&config, "mcp_servers")
         .ok()

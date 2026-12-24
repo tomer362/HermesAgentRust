@@ -3,13 +3,19 @@
 //!
 //! Upstream drives the external `cua-driver` MCP binary. This slice keeps the model-facing
 //! schema, hard-block rules (destructive key combos / typed shell patterns / foreground-only
-//! `bring_to_front`), approval scope metadata and backend trait. The cua-driver transport and
-//! permission/TCC doctor are not ported; a fake/injected backend is used by tests and hosts.
+//! `bring_to_front`), approval scope metadata and backend trait. The cua-driver stdio MCP
+//! transport lives in [`mcp`], runtime contract/manifest resolution in [`driver`], and
+//! permission/TCC capability checks in [`permissions`]; the default `ComputerUse::new` still
+//! fails closed with an injectable backend (tests/hosts inject `CuaDriverMcpBackend` or a fake).
 
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
+
+pub mod driver;
+pub mod mcp;
+pub mod permissions;
 
 use hermes_config::browser::ComputerUseSettings;
 use regex::Regex;
@@ -664,7 +670,7 @@ impl ComputerUse {
         }
         if !self.backend.is_available() {
             return Err(
-                "computer_use backend unavailable: no desktop driver is ported (configure/inject a backend or use the fake backend in tests)".to_owned(),
+                "computer_use backend unavailable: no desktop driver backend is configured (inject a ComputerUseBackend such as computer_use::mcp::CuaDriverMcpBackend, or a fake backend in tests)".to_owned(),
             );
         }
         self.backend.start()?;

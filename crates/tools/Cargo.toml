@@ -21,6 +21,9 @@ flate2 = "1"
 globset = "0.4"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = "0.26"
+webpki-roots = "1"
 rusqlite.workspace = true
 hermes-contracts.workspace = true
 hermes-config.workspace = true

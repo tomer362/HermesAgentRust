@@ -74,6 +74,7 @@ struct CompletedTurn {
     session_id: String,
     answer: String,
     usage: TokenUsage,
+    reasoning: String,
 }
 
 const MAX_REQUEST_BYTES: usize = 10_000_000;
@@ -852,13 +853,14 @@ async fn chat_completions(
     let owned_turn = turn.clone();
     let compute = async move {
         let _slot = slot;
-        let (session_id, answer, usage) =
+        let (session_id, answer, usage, reasoning) =
             run_gateway_turn_with_route(&root, &processes, &reviews, &owned_turn, session_id, None)
                 .await?;
         Ok(CompletedTurn {
             session_id,
             answer,
             usage,
+            reasoning,
         })
     };
     let outcome = match idempotency_key {
@@ -877,14 +879,19 @@ async fn chat_completions(
             state
                 .metrics
                 .record(completed.usage, started_at.elapsed().as_secs_f64());
+            let mut message = json!({"role": "assistant", "content": completed.answer});
+            if !completed.reasoning.is_empty() {
+                message["reasoning_content"] = json!(completed.reasoning);
+            }
             let mut response = Json(json!({
             "id": format!("chatcmpl-{}", completed.session_id),
             "object": "chat.completion",
             "created": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
             "model": model_label,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": completed.answer}, "finish_reason": "stop"}],
+            "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
             "usage": chat_usage_payload(completed.usage),
-            })).into_response();
+            }))
+            .into_response();
             if let Ok(value) = HeaderValue::from_str(&completed.session_id) {
                 response.headers_mut().insert("X-Hermes-Session-Id", value);
             }
@@ -1180,6 +1187,8 @@ struct PreparedGatewayTurn {
     compaction: hermes_runtime::compaction::CompactionPolicy,
     /// The session's background reviewer, run after a committed turn.
     review: Option<Arc<Mutex<crate::background_review::Reviewer>>>,
+    /// `display.show_reasoning` / per-platform override for reasoning output.
+    show_reasoning: bool,
     /// Completion notices drained at turn admission (prepended to the model input).
     pending_notices: Vec<String>,
 }
@@ -2085,6 +2094,7 @@ async fn prepare_gateway_turn_with_surfaces(
         max_model_calls,
         compaction,
         review,
+        show_reasoning: config.display.show_for_platform(Some(platform)),
         pending_notices,
     })
 }
@@ -2108,18 +2118,19 @@ async fn run_gateway_turn_with_route(
     turn: &ChatTurn,
     requested_session: RequestedSession,
     turn_route: Option<&TurnRoute>,
-) -> Result<(String, String, TokenUsage)> {
-    let (session_id, answer, usage, _served_model) = run_gateway_turn_with_route_surfaces(
-        profile_root,
-        processes,
-        reviews,
-        turn,
-        requested_session,
-        turn_route,
-        TurnSurfaces::default(),
-    )
-    .await?;
-    Ok((session_id, answer, usage))
+) -> Result<(String, String, TokenUsage, String)> {
+    let (session_id, answer, usage, _served_model, reasoning) =
+        run_gateway_turn_with_route_surfaces(
+            profile_root,
+            processes,
+            reviews,
+            turn,
+            requested_session,
+            turn_route,
+            TurnSurfaces::default(),
+        )
+        .await?;
+    Ok((session_id, answer, usage, reasoning))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2131,7 +2142,7 @@ async fn run_gateway_turn_with_route_surfaces(
     requested_session: RequestedSession,
     turn_route: Option<&TurnRoute>,
     surfaces: TurnSurfaces,
-) -> Result<(String, String, TokenUsage, String)> {
+) -> Result<(String, String, TokenUsage, String, String)> {
     let mut prepared = prepare_gateway_turn_with_surfaces(
         profile_root,
         processes,
@@ -2144,6 +2155,13 @@ async fn run_gateway_turn_with_route_surfaces(
         surfaces,
     )
     .await?;
+    let before_len = prepared
+        .session
+        .inner
+        .load()
+        .await
+        .map(|messages| messages.len())
+        .unwrap_or(0);
     let (sender, mut receiver) = mpsc::channel(16);
     let input = prepared.input_text(&turn.user_message);
     let turn = run_turn(
@@ -2171,11 +2189,30 @@ async fn run_gateway_turn_with_route_surfaces(
     let (outcome, usage) = tokio::join!(turn, drain);
     let outcome = outcome.context("run gateway model turn")?;
     prepared.review_after_turn().await;
+    let reasoning = if prepared.show_reasoning {
+        let messages = prepared.session.inner.load().await.unwrap_or_default();
+        let start = before_len.min(messages.len());
+        messages[start..]
+            .iter()
+            .filter_map(|message| match message {
+                Message::Assistant { reasoning, .. }
+                | Message::AssistantToolCalls { reasoning, .. } => {
+                    let text = hermes_contracts::reasoning::reasoning_text(reasoning);
+                    (!text.trim().is_empty()).then_some(text)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    } else {
+        String::new()
+    };
     Ok((
         prepared.session_id,
         outcome.response,
         usage,
         prepared.model_name,
+        reasoning,
     ))
 }
 
@@ -2433,6 +2470,7 @@ struct ChatCompletionSse {
     running: HashSet<String>,
     approval_events: mpsc::UnboundedReceiver<Value>,
     _run: RunGuard,
+    show_reasoning: bool,
 }
 
 impl ChatCompletionSse {
@@ -2481,6 +2519,16 @@ impl ChatCompletionSse {
                     return Some(
                         Event::default()
                             .data(self.chunk(json!({"content":delta}), None).to_string()),
+                    );
+                }
+                Some(TurnEvent::Reasoning { delta })
+                    if !delta.is_empty() && self.show_reasoning =>
+                {
+                    return Some(
+                        Event::default().data(
+                            self.chunk(json!({"reasoning_content":delta}), None)
+                                .to_string(),
+                        ),
                     );
                 }
                 Some(TurnEvent::Usage { counts }) => {
@@ -2559,6 +2607,7 @@ fn stream_gateway_turn(
 ) -> Response {
     let session_id = prepared.session_id.clone();
     let calls = Arc::clone(&prepared.tools.calls);
+    let show_reasoning = prepared.show_reasoning;
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -2606,6 +2655,7 @@ fn stream_gateway_turn(
         running: HashSet::new(),
         approval_events,
         _run: run,
+        show_reasoning,
     };
     let body = stream::unfold(state, |mut state| async move {
         state
@@ -3437,6 +3487,7 @@ mod tests {
                 registry: std::sync::Arc::default(),
                 run_id: "chatcmpl-test".to_owned(),
             },
+            show_reasoning: true,
         };
 
         assert!(stream.next_event().await.is_some());

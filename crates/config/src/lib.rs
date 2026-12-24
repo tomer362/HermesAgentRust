@@ -10,6 +10,7 @@ pub mod completion_notices;
 pub mod config_validation;
 pub mod credentials;
 pub mod delegation;
+pub mod display;
 pub mod document;
 pub mod egress;
 pub mod env_file;

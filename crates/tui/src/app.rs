@@ -278,6 +278,7 @@ impl TranscriptEntry {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StreamingTurn {
+    pub reasoning: String,
     pub text: String,
     pub tools: Vec<ToolTrace>,
 }
@@ -688,6 +689,7 @@ pub struct App {
     pub session_id: Option<String>,
     pub session_info: SessionInfo,
     pub transcript: Vec<TranscriptEntry>,
+    pub(crate) reasoning_by_entry: BTreeMap<usize, String>,
     pub streaming: Option<StreamingTurn>,
     pub running: bool,
     pub usage: Option<UsageSummary>,
@@ -740,6 +742,7 @@ impl App {
             session_id: None,
             session_info: SessionInfo::default(),
             transcript: Vec::new(),
+            reasoning_by_entry: BTreeMap::new(),
             streaming: None,
             running: false,
             usage: None,
@@ -879,6 +882,20 @@ impl App {
         self.cursor = self.input.chars().count();
         self.palette_selected = 0;
         self.history_pos = None;
+    }
+
+    fn push_assistant_entry(&mut self, text: String, tools: Vec<ToolTrace>, reasoning: String) {
+        let index = self.transcript.len();
+        if reasoning.trim().is_empty() {
+            self.reasoning_by_entry.remove(&index);
+        } else {
+            self.reasoning_by_entry.insert(index, reasoning);
+        }
+        self.transcript.push(TranscriptEntry {
+            role: Role::Assistant,
+            text,
+            tools,
+        });
     }
 
     pub fn append_system(&mut self, text: impl Into<String>) {
@@ -1059,13 +1076,11 @@ impl App {
     fn finalize_lost_turn(&mut self, reason: &str) {
         self.running = false;
         if let Some(streaming) = self.streaming.take()
-            && (!streaming.text.is_empty() || !streaming.tools.is_empty())
+            && (!streaming.text.is_empty()
+                || !streaming.tools.is_empty()
+                || !streaming.reasoning.is_empty())
         {
-            self.transcript.push(TranscriptEntry {
-                role: Role::Assistant,
-                text: streaming.text,
-                tools: streaming.tools,
-            });
+            self.push_assistant_entry(streaming.text, streaming.tools, streaming.reasoning);
         }
         self.append_error(format!(
             "Connection lost before the turn completed: {reason}"
@@ -1139,6 +1154,14 @@ impl App {
                 self.running = true;
                 let streaming = self.streaming.get_or_insert_with(StreamingTurn::default);
                 streaming.text.push_str(&text);
+                self.scroll_from_bottom = 0;
+                self.focused_entry = None;
+                Vec::new()
+            }
+            GatewayEvent::ReasoningDelta { text, .. } => {
+                self.running = true;
+                let streaming = self.streaming.get_or_insert_with(StreamingTurn::default);
+                streaming.reasoning.push_str(&text);
                 self.scroll_from_bottom = 0;
                 self.focused_entry = None;
                 Vec::new()
@@ -1251,36 +1274,34 @@ impl App {
             payload_text
         };
         let tools = streaming.tools;
+        let reasoning = streaming.reasoning;
         if let Some(usage) = usage {
             self.usage = Some(usage);
         }
         match status {
             "complete" => {
-                if !final_text.trim().is_empty() || !tools.is_empty() {
-                    self.transcript.push(TranscriptEntry {
-                        role: Role::Assistant,
-                        text: final_text,
-                        tools,
-                    });
+                if !final_text.trim().is_empty()
+                    || !tools.is_empty()
+                    || !reasoning.trim().is_empty()
+                {
+                    self.push_assistant_entry(final_text, tools, reasoning);
                 }
             }
             "interrupted" => {
-                if !final_text.trim().is_empty() || !tools.is_empty() {
-                    self.transcript.push(TranscriptEntry {
-                        role: Role::Assistant,
-                        text: final_text,
-                        tools,
-                    });
+                if !final_text.trim().is_empty()
+                    || !tools.is_empty()
+                    || !reasoning.trim().is_empty()
+                {
+                    self.push_assistant_entry(final_text, tools, reasoning);
                 }
                 self.append_system("Turn interrupted.");
             }
             other => {
-                if !final_text.trim().is_empty() || !tools.is_empty() {
-                    self.transcript.push(TranscriptEntry {
-                        role: Role::Assistant,
-                        text: final_text,
-                        tools,
-                    });
+                if !final_text.trim().is_empty()
+                    || !tools.is_empty()
+                    || !reasoning.trim().is_empty()
+                {
+                    self.push_assistant_entry(final_text, tools, reasoning);
                 }
                 let detail = error.unwrap_or_else(|| format!("turn ended with status {other}"));
                 let suffix = if recoverable { " (recoverable)" } else { "" };
@@ -1857,6 +1878,7 @@ impl App {
             // gateway when it assigns one, otherwise the footer falls back to id.
         }
         self.transcript = transcript_from_messages(&created.messages);
+        self.reasoning_by_entry.clear();
         self.streaming = None;
         self.running = false;
         self.last_seq = 0;
@@ -1926,6 +1948,7 @@ impl App {
         self.recovery_target = Some(sid.clone());
         self.merge_session_info(snapshot.info);
         self.transcript = transcript_from_messages(&snapshot.messages);
+        self.reasoning_by_entry.clear();
         self.streaming = None;
         self.running = was_running;
         self.last_seq = 0;
@@ -1975,6 +1998,7 @@ impl App {
                 self.streaming = None;
                 self.running = false;
                 self.transcript.clear();
+                self.reasoning_by_entry.clear();
                 self.recovery_attempts.clear();
                 self.set_notice("Starting a fresh session");
                 return vec![Effect::Request {

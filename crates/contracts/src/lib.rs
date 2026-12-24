@@ -5,6 +5,8 @@ use std::{fmt, str::FromStr};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod reasoning;
+
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(try_from = "String")]
 pub struct SessionId(String);
@@ -142,6 +144,11 @@ pub enum ModelReply {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TurnEvent {
     Text {
+        delta: String,
+    },
+    /// Display-only reasoning/thinking delta from a provider stream. Never
+    /// added to the committed response or durable transcript.
+    Reasoning {
         delta: String,
     },
     Usage {

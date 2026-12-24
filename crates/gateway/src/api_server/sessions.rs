@@ -1568,13 +1568,13 @@ async fn chat_inner(
             surfaces,
         )
         .await;
-        if let Ok((session_id, _, _, _)) = &result
+        if let Ok((session_id, _, _, _, _)) = &result
             && let Ok(id) = session_id.parse::<hermes_contracts::SessionId>()
         {
             let _ = hermes_sqlite::set_session_identity(root.clone(), id, "api_server", None).await;
         }
         result.map(
-            |(session_id, answer, usage, served_model)| CompletedSessionChat {
+            |(session_id, answer, usage, served_model, _reasoning)| CompletedSessionChat {
                 session_id,
                 answer,
                 usage,
@@ -1891,6 +1891,7 @@ async fn chat_stream_inner(
                                     "delta": delta,
                                 }));
                             }
+                            Some(TurnEvent::Reasoning { .. }) => {}
                             Some(TurnEvent::Usage { counts }) => {
                                 usage = super::merge_usage(usage, counts);
                             }

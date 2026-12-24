@@ -3,33 +3,47 @@
 //!
 //! Mirrors the local-store half of upstream `tui_gateway/methods_groups.py`: capability
 //! advertisement, idempotent room creation/listing, replayable `message.user` sends, log
-//! deltas, atomic renames, disband tombstones and fenced authority state. Driver lease/task
-//! operations are exposed through `groups.driver` so the bounded driver state machine
-//! (two-phase cancellation, indeterminate resolution, requeue/defer and recovery) is reachable
-//! over the same authenticated TUI WebSocket/stdio dispatcher without spawning a background
-//! worker. Peer RoomLink routing/replication/attachments/context remain documented gaps.
+//! deltas, atomic renames, room context/settings, attachments, Stop/Continue/Retry/Discard
+//! controls, disband tombstones, RoomLink peer grants/routes and fenced authority state.
+//! Driver lease/task operations are exposed through `groups.driver` so the bounded driver state
+//! machine (two-phase cancellation, indeterminate resolution, requeue/defer and recovery) is
+//! reachable over the same authenticated TUI WebSocket/stdio dispatcher without spawning a
+//! background worker. Replication, the Discussion service worker/publication planner and a live
+//! room approval waiter remain documented gaps (see `GAPS.md`).
 
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use hermes_sqlite::{
-    DriverLease, DriverTaskAttempt, DriverTaskId, acquire_driver_lease, admit_driver_task,
-    append_hosted_room_event, begin_driver_task_cancel, cancel_driver_task,
-    claim_hosted_room_authority, complete_driver_task_cancel, create_hosted_room,
-    defer_indeterminate_driver_task, disband_hosted_room, get_driver_task,
-    hosted_room_authority_claim, hosted_room_record, list_driver_tasks, list_hosted_rooms,
-    read_hosted_room_events, recover_driver_tasks, release_driver_lease, rename_hosted_room,
-    renew_driver_lease, requeue_indeterminate_driver_task, resolve_indeterminate_driver_task,
-    settle_driver_task, start_driver_task,
+    AttachmentManifestEntry, DriverLease, DriverTaskAttempt, DriverTaskId, HostedRoomPeerRoute,
+    abort_attachment_commit, acquire_driver_lease, admit_driver_task, append_hosted_room_event,
+    begin_driver_task_cancel, cancel_driver_task, claim_hosted_room_authority,
+    commit_attachment_message, complete_driver_task_cancel, create_hosted_room,
+    defer_indeterminate_driver_task, delete_peer_routes, disband_hosted_room,
+    discard_hosted_room_task, existing_peer_route, get_driver_task, hosted_room_authority_claim,
+    hosted_room_authority_permits, hosted_room_record, list_driver_tasks, list_hosted_rooms,
+    list_peer_routes, put_attachment, read_attachment, read_hosted_room_events,
+    recover_driver_tasks, release_driver_lease, rename_hosted_room, renew_driver_lease,
+    requeue_indeterminate_driver_task, resolve_indeterminate_driver_task, retry_hosted_room_task,
+    room_context, save_peer_route, set_hosted_room_context, settle_driver_task, start_driver_task,
+    stop_hosted_room_work,
 };
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use uuid::Uuid;
 
+use crate::groups_discussion::{MAX_DISCUSSION_CONTINUES, paused_discussion, turn_round};
 use crate::protocol::RpcError;
+use crate::roomlink::{
+    GRANT_PERMISSIONS, MAX_DISPATCH_GRANT_TTL, MAX_STATUS_GRANT_TTL, PROTOCOL_VERSION,
+    decode_room_grant, float_field, grant_secret, grant_secret_available, issue_room_grant,
+    local_authority_gateway_id, local_room_catalog, room_grant_matches_scope, validate_identifier,
+    validate_room_catalog, validate_target_url,
+};
 
 fn now_secs() -> f64 {
     SystemTime::now()
@@ -49,8 +63,19 @@ pub const METHODS: &[&str] = &[
     "groups.state",
     "groups.send",
     "groups.rename",
+    "groups.context",
     "groups.log",
     "groups.disband",
+    "groups.stop",
+    "groups.continue",
+    "groups.retry",
+    "groups.approve",
+    "groups.discard",
+    "groups.peer.invite",
+    "groups.peer.revoke",
+    "groups.peer.register",
+    "groups.attachment.upload",
+    "groups.attachment.download",
     "groups.driver",
     "groups.authority.claim",
 ];
@@ -103,6 +128,168 @@ fn local_install_id(profile_root: &Path) -> Result<String, String> {
 
 fn local_gateway_id(profile_root: &Path) -> Result<String, String> {
     Ok(format!("install:{}", local_install_id(profile_root)?))
+}
+
+fn room_error(reason: &str, message: impl Into<String>) -> RpcError {
+    RpcError::new(4000, message.into()).with_data(json!({"reason": reason}))
+}
+
+fn served_profile(profile_root: &Path) -> String {
+    crate::roomlink::profile_name_for_root(profile_root)
+}
+
+fn local_owned_room(
+    profile_root: &Path,
+    room_id: &str,
+) -> Result<hermes_sqlite::HostedRoomRecord, RpcError> {
+    let room = hosted_room_record(profile_root, room_id)
+        .map_err(error)?
+        .ok_or_else(|| error("hosted room not found"))?;
+    if room.disbanded_at.is_some() {
+        return Err(error("hosted room was disbanded"));
+    }
+    let local = local_gateway_id(profile_root).map_err(error)?;
+    if room.authority_gateway_id != local {
+        return Err(room_error(
+            "authority_conflict",
+            "This Group Chat is managed by another gateway.",
+        ));
+    }
+    Ok(room)
+}
+
+fn all_room_events(
+    profile_root: &Path,
+    room_id: &str,
+) -> Result<Vec<hermes_sqlite::HostedRoomEvent>, RpcError> {
+    let mut events = Vec::new();
+    let mut since = 0i64;
+    for _page in 0..100 {
+        let page =
+            read_hosted_room_events(profile_root, room_id, since, MAX_LOG_LIMIT).map_err(error)?;
+        let Some(last) = page.last() else {
+            break;
+        };
+        since = last.seq;
+        let got = page.len() as i64;
+        events.extend(page);
+        if got < MAX_LOG_LIMIT {
+            break;
+        }
+    }
+    Ok(events)
+}
+
+fn room_link_status(profile_root: &Path) -> Value {
+    if !grant_secret_available(profile_root) {
+        return json!({
+            "enabled": false,
+            "reason": "gateway_roomlink_secret_unavailable",
+        });
+    }
+    let profile = served_profile(profile_root);
+    let installation_id = match local_authority_gateway_id(profile_root) {
+        Ok(id) => id,
+        Err(_) => {
+            return json!({
+                "enabled": false,
+                "reason": "gateway_roomlink_secret_unavailable",
+            });
+        }
+    };
+    match local_room_catalog(profile_root, &profile, &installation_id) {
+        Ok((_, catalog)) => json!({
+            "enabled": true,
+            "profile": profile,
+            "catalog": catalog,
+            "endpoint": catalog.get("endpoint").cloned().unwrap_or(Value::Null),
+        }),
+        Err(error) => {
+            let reason = if error.contains("approval")
+                || error.contains("execution")
+                || error.contains("toolsets")
+            {
+                "execution_policy_unsupported"
+            } else {
+                "gateway_roomlink_secret_unavailable"
+            };
+            json!({"enabled": false, "reason": reason})
+        }
+    }
+}
+
+fn manifest_from_value(value: &Value) -> Result<Vec<AttachmentManifestEntry>, RpcError> {
+    let Some(items) = value.as_array() else {
+        return Err(invalid("payload.attachments must be a list"));
+    };
+    let mut entries = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(object) = item.as_object() else {
+            return Err(invalid("each attachment manifest entry must be an object"));
+        };
+        let text = |key: &str| -> Result<String, RpcError> {
+            object
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| invalid(format!("attachment.{key} is required")))
+        };
+        let size = object
+            .get("size")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| invalid("attachment.size must be a non-negative integer"))?
+            as usize;
+        entries.push(AttachmentManifestEntry {
+            attachment_id: text("attachment_id")?,
+            kind: text("kind")?,
+            name: text("name")?,
+            size,
+            mime: text("mime")?,
+        });
+    }
+    hermes_sqlite::validate_manifest(&entries).map_err(invalid)
+}
+
+fn attachment_value(
+    record: &hermes_sqlite::AttachmentRecord,
+    data_base64: Option<String>,
+) -> Value {
+    let mut value = json!({
+        "attachment_id": record.attachment_id,
+        "kind": record.kind,
+        "name": record.name,
+        "mime": record.mime,
+        "size": record.size,
+        "state": record.state,
+        "event_id": record.event_id,
+        "idempotent": record.idempotent,
+    });
+    if let Some(data) = data_base64
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert("data_base64".to_owned(), json!(data));
+    }
+    value
+}
+
+fn task_receipt(task: &Value) -> Value {
+    json!({
+        "room_id": task["room_id"],
+        "task_id": task["task_id"],
+        "thread_id": task["thread_id"],
+        "turn_id": task["turn_id"],
+        "status": task["status"],
+        "execution_generation": task["execution_generation"],
+        "cancel_generation": task["cancel_generation"],
+    })
+}
+
+fn task_member_id(task: &Value) -> String {
+    task.get("target_member_id")
+        .and_then(Value::as_str)
+        .or_else(|| task.get("target_profile").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_owned()
 }
 
 fn invalid(message: impl Into<String>) -> RpcError {
@@ -654,7 +841,7 @@ fn driver_action(profile_root: &Path, params: &Map<String, Value>) -> Result<Val
     }
 }
 
-pub fn handle(
+pub async fn handle(
     profile_root: &Path,
     method: &str,
     params: &Map<String, Value>,
@@ -662,16 +849,22 @@ pub fn handle(
     match method {
         "groups.capabilities" => {
             let gateway_id = local_gateway_id(profile_root).map_err(error)?;
+            let room_link = room_link_status(profile_root);
+            let persistent_process = room_link
+                .pointer("/catalog/persistent_process")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             Ok(json!({
                 "protocol_version": ROOM_PROTOCOL_VERSION,
                 "driver": true,
-                "persistent_process": true,
+                "persistent_process": persistent_process,
                 "authority_gateway_id": gateway_id,
-                "room_link": {"enabled": false, "reason": "not_configured"},
+                "room_link": room_link,
                 "features": [
                     "authority_epoch", "coordinator_fencing", "room_identity", "monotonic_log",
                     "idempotent_send", "replayable_disband", "typed_events", "actor_identity",
-                    "durable_driver_tasks"
+                    "durable_driver_tasks", "room_context", "attachments", "peer_grants",
+                    "discussion_planner", "execution_controls"
                 ],
                 "methods": METHODS,
                 "max_log_limit": MAX_LOG_LIMIT,
@@ -752,28 +945,88 @@ pub fn handle(
                 counts.insert(status, json!(count));
                 counts
             });
+            let mut pending_actions = Vec::new();
+            let mut member_activity = Vec::new();
+            let mut working = false;
+            let mut blocked = false;
+            for task in &tasks {
+                let status = task["status"].as_str().unwrap_or("");
+                let member_id = task_member_id(task);
+                let task_id = task["task_id"].as_str().unwrap_or("");
+                let generation = task["execution_generation"].as_i64().unwrap_or(0);
+                match status {
+                    "indeterminate" => {
+                        blocked = true;
+                        pending_actions.push(json!({
+                            "kind": "discard",
+                            "member_id": member_id,
+                            "task_id": task_id,
+                            "execution_generation": generation,
+                        }));
+                    }
+                    "deferred" => {
+                        blocked = true;
+                        pending_actions.push(json!({
+                            "kind": "retry",
+                            "member_id": member_id,
+                            "task_id": task_id,
+                            "execution_generation": generation,
+                        }));
+                    }
+                    "queued" | "running" | "stopping" => {
+                        working = true;
+                        let mut row = json!({
+                            "member_id": member_id,
+                            "status": status,
+                            "thread_id": task["thread_id"],
+                        });
+                        if let Some(turn_id) = task["turn_id"].as_str()
+                            && let Some(round) = turn_round(turn_id)
+                        {
+                            row["round_index"] = json!(round);
+                        }
+                        if let Some(started_at) = task.get("started_at").filter(|v| !v.is_null()) {
+                            row["started_at"] = started_at.clone();
+                        }
+                        member_activity.push(row);
+                    }
+                    _ => {}
+                }
+            }
+            let peer_routes: Vec<Value> = list_peer_routes(profile_root, &room_id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|route| {
+                    json!({
+                        "room_id": route.room_id,
+                        "member_id": route.member_id,
+                        "status": route.status,
+                    })
+                })
+                .collect();
+            let mut driver_status = json!({
+                "running": false,
+                "working": working,
+                "blocked": blocked,
+                "counts": counts,
+                "pending_actions": pending_actions,
+                "member_activity": member_activity,
+                "last_error": null,
+                "max_rounds": 3,
+                "max_continues": MAX_DISCUSSION_CONTINUES,
+                "routing_modes": ["everyone", "lead", "auto"],
+                "peer_routes": peer_routes,
+            });
+            if room.disbanded_at.is_some() {
+                driver_status["peer_routes"] = json!([]);
+            }
             let mut result = json!({
                 "room": value,
                 "change_events": true,
-                "driver_status": {
-                    "running": false,
-                    "counts": counts,
-                    "pending_actions": [],
-                    "member_activity": [],
-                },
+                "driver_status": driver_status,
             });
             if room.disbanded_at.is_none() {
-                let events = read_hosted_room_events(profile_root, &room_id, 0, MAX_LOG_LIMIT)
-                    .unwrap_or_default();
-                let context = events
-                    .iter()
-                    .rev()
-                    .find(|event| event.kind == "room.context_set")
-                    .and_then(|event| serde_json::from_str::<Value>(&event.payload_json).ok())
-                    .unwrap_or_else(|| {
-                        json!({"purpose": "", "notes": "", "routing": "everyone", "lead_member_id": null})
-                    });
-                result["context"] = context;
+                result["context"] = room_context(profile_root, &room_id, None).map_err(error)?;
             }
             Ok(result)
         }
@@ -786,20 +1039,49 @@ pub fn handle(
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned)
                 .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
-            let payload = validate_user_payload(
+            let mut payload = validate_user_payload(
                 params
                     .get("payload")
                     .ok_or_else(|| invalid("payload is required"))?,
             )?;
-            let room = hosted_room_record(profile_root, &room_id)
-                .map_err(error)?
-                .ok_or_else(|| error("hosted room not found"))?;
-            if room.disbanded_at.is_some() {
-                return Err(error("hosted room was disbanded"));
-            }
+            let room = local_owned_room(profile_root, &room_id)?;
             let event_id = user_event_id(&client_event_id)?;
+            let manifest = match payload.get("attachments") {
+                Some(attachments) => {
+                    let manifest = manifest_from_value(attachments)?;
+                    payload["attachments"] =
+                        serde_json::to_value(&manifest).map_err(|exc| error(exc.to_string()))?;
+                    manifest
+                }
+                None => Vec::new(),
+            };
+            let now = now_secs();
+            if !manifest.is_empty() {
+                let recipients: Vec<String> = serde_json::from_str::<Value>(&room.members_json)
+                    .ok()
+                    .and_then(|value| value.as_array().cloned())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|member| {
+                        member
+                            .get("member_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .collect();
+                commit_attachment_message(
+                    profile_root,
+                    &room_id,
+                    &event_id,
+                    &manifest,
+                    &recipients,
+                    true,
+                    now,
+                )
+                .map_err(error)?;
+            }
             let actor = json!({"kind": "user", "id": "desktop", "display_name": "Desktop"});
-            let event = append_hosted_room_event(
+            let event = match append_hosted_room_event(
                 profile_root,
                 &room_id,
                 &event_id,
@@ -809,9 +1091,21 @@ pub fn handle(
                 &room.authority_gateway_id,
                 room.authority_epoch,
                 None,
-                now_secs(),
-            )
-            .map_err(error)?;
+                now,
+            ) {
+                Ok(event) => event,
+                Err(append_error) => {
+                    if !manifest.is_empty() {
+                        let ids: Vec<String> = manifest
+                            .iter()
+                            .map(|entry| entry.attachment_id.clone())
+                            .collect();
+                        let _ =
+                            abort_attachment_commit(profile_root, &room_id, &event_id, &ids, now);
+                    }
+                    return Err(error(append_error));
+                }
+            };
             Ok(json!({
                 "event": event_value(&event),
                 "client_event_id": client_event_id,
@@ -823,12 +1117,7 @@ pub fn handle(
             let room_id = required_string(params, "room_id")?;
             let event_id = required_string(params, "event_id")?;
             let name = required_string(params, "name")?;
-            let room = hosted_room_record(profile_root, &room_id)
-                .map_err(error)?
-                .ok_or_else(|| error("hosted room not found"))?;
-            if room.disbanded_at.is_some() {
-                return Err(error("hosted room not found"));
-            }
+            let room = local_owned_room(profile_root, &room_id)?;
             let renamed = rename_hosted_room(
                 profile_root,
                 &room_id,
@@ -840,6 +1129,43 @@ pub fn handle(
             )
             .map_err(error)?;
             Ok(json!({"room": room_value(&renamed, false)}))
+        }
+        "groups.context" => {
+            let room_id = required_string(params, "room_id")?;
+            let event_id = required_string(params, "event_id")?;
+            let purpose = params
+                .get("purpose")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid("purpose must be a string"))?;
+            let notes = params
+                .get("notes")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid("notes must be a string"))?;
+            let routing = match params.get("routing") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(value)) => Some(value.as_str()),
+                Some(_) => return Err(invalid("routing must be 'everyone', 'lead' or 'auto'")),
+            };
+            let lead_member_id = match params.get("lead_member_id") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(value)) => Some(value.as_str()),
+                Some(_) => return Err(invalid("lead_member_id must be a string")),
+            };
+            let room = local_owned_room(profile_root, &room_id)?;
+            let (_, event, context) = set_hosted_room_context(
+                profile_root,
+                &room_id,
+                &event_id,
+                purpose,
+                notes,
+                routing,
+                lead_member_id,
+                &room.authority_gateway_id,
+                room.authority_epoch,
+                now_secs(),
+            )
+            .map_err(error)?;
+            Ok(json!({"context": context, "event": event_value(&event)}))
         }
         "groups.log" => {
             let room_id = required_string(params, "room_id")?;
@@ -878,11 +1204,469 @@ pub fn handle(
                 },
             }))
         }
+        "groups.stop" => {
+            let room_id = required_string(params, "room_id")?;
+            let cancel_id = optional_string(params, "cancel_id")
+                .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
+            let room = local_owned_room(profile_root, &room_id)?;
+            let cancelled = stop_hosted_room_work(
+                profile_root,
+                &room_id,
+                &room.authority_gateway_id,
+                room.authority_epoch,
+                &cancel_id,
+                now_secs(),
+            )
+            .map_err(error)?;
+            Ok(json!({"cancelled": cancelled}))
+        }
+        "groups.continue" => {
+            let room_id = required_string(params, "room_id")?;
+            let discussion_event_id = required_string(params, "discussion_event_id")?;
+            let room = local_owned_room(profile_root, &room_id)?;
+            let events = all_room_events(profile_root, &room_id)?;
+            let Some((thread_id, grant)) = paused_discussion(&events, &discussion_event_id) else {
+                return Err(room_error("not_paused", "This discussion is not paused."));
+            };
+            if grant > MAX_DISCUSSION_CONTINUES {
+                return Err(room_error(
+                    "continue_limit",
+                    "This discussion already used every Continue.",
+                ));
+            }
+            let event_id = format!("dcontinue:{discussion_event_id}:{grant}");
+            let actor = json!({"kind": "gateway", "id": room.authority_gateway_id});
+            let payload = json!({
+                "discussion_event_id": discussion_event_id,
+                "thread_id": thread_id,
+                "grant": grant,
+            });
+            let latest_seq = events.last().map_or(0, |event| event.seq);
+            let event = append_hosted_room_event(
+                profile_root,
+                &room_id,
+                &event_id,
+                "room.continued",
+                &actor.to_string(),
+                &payload.to_string(),
+                &room.authority_gateway_id,
+                room.authority_epoch,
+                Some(latest_seq),
+                now_secs(),
+            )
+            .map_err(error)?;
+            Ok(json!({"continued": true, "event": event_value(&event)}))
+        }
+        "groups.retry" => {
+            let room_id = required_string(params, "room_id")?;
+            let task_id = required_string(params, "task_id")?;
+            let member_id = optional_string(params, "member_id");
+            let execution_generation = optional_integer(params, "execution_generation");
+            let room = local_owned_room(profile_root, &room_id)?;
+            let task = retry_hosted_room_task(
+                profile_root,
+                &room_id,
+                &room.authority_gateway_id,
+                room.authority_epoch,
+                &task_id,
+                member_id.as_deref(),
+                execution_generation,
+                now_secs(),
+            )
+            .map_err(|message| match message.as_str() {
+                "stale_generation" => {
+                    room_error("stale_generation", "task attempt changed before retry")
+                }
+                "unknown_execution" => {
+                    room_error("unknown_execution", "cannot retry an unknown task attempt")
+                }
+                _ => error(message),
+            })?;
+            Ok(json!({"retried": true, "task": task_receipt(&task)}))
+        }
+        "groups.approve" => {
+            let room_id = required_string(params, "room_id")?;
+            let member_id = required_string(params, "member_id")?;
+            let task_id = required_string(params, "task_id")?;
+            let execution_generation = integer(params, "execution_generation")?;
+            if execution_generation < 1 {
+                return Err(invalid("execution_generation must be a positive integer"));
+            }
+            let choice = required_string(params, "choice")?;
+            if !matches!(choice.as_str(), "once" | "deny") {
+                return Err(invalid("room approval choice must be once or deny"));
+            }
+            let request_id = required_string(params, "request_id")?;
+            let _ = validate_identifier(&member_id, "member_id").map_err(invalid)?;
+            let _ = validate_identifier(&task_id, "task_id").map_err(invalid)?;
+            let _ = validate_identifier(&request_id, "request_id").map_err(invalid)?;
+            let _room = local_owned_room(profile_root, &room_id)?;
+            // This standalone backend has no live approval waiter bound to a room task; keep the
+            // wire method and exact-coordinate validation, and fail closed like an expired card.
+            Err(room_error(
+                "room_approval_not_pending",
+                "room approval is no longer pending",
+            ))
+        }
+        "groups.discard" => {
+            let room_id = required_string(params, "room_id")?;
+            let member_id = required_string(params, "member_id")?;
+            let task_id = required_string(params, "task_id")?;
+            let execution_generation = integer(params, "execution_generation")?;
+            let room = local_owned_room(profile_root, &room_id)?;
+            let (task, _idempotent) = discard_hosted_room_task(
+                profile_root,
+                &room_id,
+                &room.authority_gateway_id,
+                room.authority_epoch,
+                &task_id,
+                &member_id,
+                execution_generation,
+                now_secs(),
+            )
+            .map_err(|message| match message.as_str() {
+                "stale_generation" => room_error(
+                    "stale_generation",
+                    "task attempt is stale or not discardable",
+                ),
+                _ => error(message),
+            })?;
+            Ok(json!({"discarded": true, "task": task_receipt(&task)}))
+        }
+        "groups.peer.invite" => {
+            let identity = crate::roomlink::identity_from_body(params).map_err(error)?;
+            if !hosted_room_authority_permits(
+                profile_root,
+                &identity.room_id,
+                &identity.authority_gateway_id,
+                identity.authority_epoch,
+            )
+            .map_err(error)?
+            {
+                return Err(error("room authority changed"));
+            }
+            let ttl = float_field(params.get("ttl_seconds"))
+                .map_err(error)?
+                .unwrap_or(3600.0);
+            if !(60.0..=MAX_DISPATCH_GRANT_TTL).contains(&ttl) {
+                return Err(invalid("ttl_seconds must be between 60 and 86400"));
+            }
+            let status_ttl = float_field(params.get("status_ttl_seconds"))
+                .map_err(error)?
+                .unwrap_or(ttl);
+            if !(ttl..=MAX_STATUS_GRANT_TTL).contains(&status_ttl) {
+                return Err(invalid(
+                    "status_ttl_seconds must be at least ttl_seconds and no more than 2592000",
+                ));
+            }
+            if !grant_secret_available(profile_root) {
+                return Err(room_error(
+                    "gateway_roomlink_secret_unavailable",
+                    "gateway RoomLink secret is unavailable",
+                ));
+            }
+            let profile = served_profile(profile_root);
+            let installation_id = local_authority_gateway_id(profile_root).map_err(error)?;
+            let (policy, catalog) =
+                local_room_catalog(profile_root, &profile, &installation_id).map_err(error)?;
+            let policy_digest = policy
+                .get("policy_digest")
+                .and_then(Value::as_str)
+                .ok_or_else(|| error("execution policy digest is missing"))?;
+            let grant_id = optional_string(params, "grant_id")
+                .unwrap_or_else(|| format!("grant-{}", Uuid::new_v4().simple()));
+            let secret = grant_secret(profile_root).map_err(error)?;
+            let permissions: Vec<String> = GRANT_PERMISSIONS
+                .iter()
+                .map(|permission| (*permission).to_owned())
+                .collect();
+            let at = now_secs();
+            let (token, _) = issue_room_grant(
+                &secret,
+                &grant_id,
+                &identity,
+                &installation_id,
+                &profile,
+                policy_digest,
+                &permissions,
+                at,
+                ttl,
+                Some(at + status_ttl),
+            )
+            .map_err(error)?;
+            let claims = decode_room_grant(&secret, &token, "status", at).map_err(error)?;
+            let scope = claims.scope().map_err(error)?;
+            hermes_sqlite::reserve_peer_room(profile_root, &scope, claims.hard_expiry(), at)
+                .map_err(error)?;
+            let endpoint = catalog.get("endpoint").cloned().unwrap_or(Value::Null);
+            Ok(json!({
+                "grant": token,
+                "target_profile": profile,
+                "catalog": catalog,
+                "endpoint": endpoint,
+            }))
+        }
+        "groups.peer.revoke" => {
+            let grant = required_string(params, "grant")?;
+            let profile = served_profile(profile_root);
+            let installation_id = local_authority_gateway_id(profile_root).map_err(error)?;
+            let secret = grant_secret(profile_root).map_err(error)?;
+            let at = now_secs();
+            let claims = decode_room_grant(&secret, &grant, "status", at).map_err(error)?;
+            if claims.text("target_profile").map_err(error)? != profile
+                || claims.text("target_install_id").map_err(error)? != installation_id
+            {
+                return Err(error("room grant target does not match this profile"));
+            }
+            let scope = claims.scope().map_err(error)?;
+            hermes_sqlite::revoke_room_grant_scope(profile_root, &scope, claims.hard_expiry(), at)
+                .map_err(error)?;
+            Ok(json!({"revoked": true}))
+        }
+        "groups.peer.register" => {
+            let room_id = required_string(params, "room_id")?;
+            let member_id = required_string(params, "member_id")?;
+            let target_url_raw = required_string(params, "target_url")?;
+            let target_profile = required_string(params, "target_profile")?;
+            let grant = required_string(params, "grant")?;
+            let catalog_raw = params
+                .get("catalog")
+                .ok_or_else(|| invalid("catalog is required"))?;
+            let (target_url, transport_security) =
+                validate_target_url(&target_url_raw).map_err(error)?;
+            let catalog = validate_room_catalog(catalog_raw).map_err(error)?;
+            let versions = catalog["protocol_versions"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if !versions
+                .iter()
+                .any(|version| version.as_i64() == Some(PROTOCOL_VERSION))
+            {
+                return Err(error(format!(
+                    "target does not support RoomLink protocol v{PROTOCOL_VERSION}"
+                )));
+            }
+            let modes = catalog["link_modes"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if !modes.iter().any(|mode| mode.as_str() == Some("direct")) {
+                return Err(error("target does not support a direct RoomLink"));
+            }
+            let room = local_owned_room(profile_root, &room_id)?;
+            let home_install_id = local_authority_gateway_id(profile_root).map_err(error)?;
+            if !room_grant_matches_scope(
+                &grant,
+                &room_id,
+                &member_id,
+                &home_install_id,
+                &room.authority_gateway_id,
+                room.authority_epoch,
+            ) {
+                return Err(error("group chat grant scope does not match this route"));
+            }
+            let line = format!(
+                "{}/v1/room-members/capabilities",
+                target_url.trim_end_matches('/')
+            );
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(5))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|exc| error(exc.to_string()))?;
+            let response = client
+                .get(&line)
+                .header("authorization", format!("HermesRoom {grant}"))
+                .send()
+                .await
+                .map_err(|_| {
+                    room_error("peer_unreachable", "peer RoomLink endpoint is unreachable")
+                })?;
+            if !response.status().is_success() {
+                return Err(room_error(
+                    "peer_probe_refused",
+                    format!(
+                        "Peer RoomLink request returned HTTP {}",
+                        response.status().as_u16()
+                    ),
+                ));
+            }
+            let response_bytes = response.bytes().await.map_err(|_| {
+                room_error("invalid_peer_response", "peer RoomLink response is invalid")
+            })?;
+            if response_bytes.len() > 1024 * 1024 {
+                return Err(room_error(
+                    "invalid_peer_response",
+                    "peer RoomLink response exceeded the RoomLink size limit",
+                ));
+            }
+            let probe: Value = serde_json::from_slice(&response_bytes).map_err(|_| {
+                room_error("invalid_peer_response", "peer RoomLink response is invalid")
+            })?;
+            let probe_catalog = probe
+                .get("catalog")
+                .ok_or_else(|| {
+                    room_error(
+                        "invalid_peer_response",
+                        "target capability catalog changed during setup",
+                    )
+                })
+                .and_then(|value| validate_room_catalog(value).map_err(error))?;
+            if crate::roomlink::canonical_json(&probe_catalog)
+                != crate::roomlink::canonical_json(&catalog)
+            {
+                return Err(error("target capability catalog changed during setup"));
+            }
+            let expected = json!({
+                "room_id": room_id,
+                "home_install_id": home_install_id,
+                "authority_gateway_id": room.authority_gateway_id,
+                "authority_epoch": room.authority_epoch,
+                "member_id": member_id,
+                "target_profile": target_profile,
+            });
+            for (field, value) in expected.as_object().into_iter().flatten() {
+                if probe.get(field) != Some(value) {
+                    return Err(error("group chat grant scope does not match this route"));
+                }
+            }
+            let existing =
+                existing_peer_route(profile_root, &room_id, &member_id).map_err(error)?;
+            let cancellation_scope_id = match optional_string(params, "cancellation_scope_id") {
+                Some(value) => {
+                    validate_identifier(&value, "cancellation_scope_id").map_err(error)?;
+                    value
+                }
+                None => match existing.as_ref() {
+                    Some(route) => route.cancellation_scope_id.clone(),
+                    None if room_id.len() <= 100 => format!("cancel-{room_id}"),
+                    None => format!(
+                        "cancel-{}",
+                        &crate::roomlink::sha256_hex(room_id.as_bytes())[..32]
+                    ),
+                },
+            };
+            let trace_id = match optional_string(params, "trace_id") {
+                Some(value) => {
+                    validate_identifier(&value, "trace_id").map_err(error)?;
+                    value
+                }
+                None => match existing.as_ref() {
+                    Some(route) => route.trace_id.clone(),
+                    None => format!(
+                        "trace-{}",
+                        &crate::roomlink::sha256_hex(
+                            format!("{home_install_id}\0{room_id}\0{member_id}").as_bytes()
+                        )[..32]
+                    ),
+                },
+            };
+            let now = now_secs();
+            let route = HostedRoomPeerRoute {
+                room_id: room_id.clone(),
+                member_id: member_id.clone(),
+                target_install_id: catalog["installation_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                target_profile: target_profile.clone(),
+                target_url,
+                transport_security: transport_security.clone(),
+                capability_digest: catalog["catalog_digest"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                execution_policy_digest: catalog["execution_policy"]["policy_digest"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                grant,
+                cancellation_scope_id,
+                trace_id,
+                status: "ready".to_owned(),
+                created_at: existing.as_ref().map_or(now, |route| route.created_at),
+                updated_at: now,
+            };
+            save_peer_route(profile_root, &route).map_err(error)?;
+            Ok(json!({
+                "registered": true,
+                "mode": "direct",
+                "transport_security": transport_security,
+                "target_install_id": route.target_install_id,
+                "target_profile": target_profile,
+            }))
+        }
+        "groups.attachment.upload" => {
+            let room_id = required_string(params, "room_id")?;
+            let upload_id = required_string(params, "upload_id")?;
+            let kind = required_string(params, "kind")?;
+            let name = required_string(params, "name")?;
+            let mime = required_string(params, "mime")?;
+            let encoded = params
+                .get("data_base64")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid("data_base64 must be a string"))?;
+            if encoded.len()
+                > hermes_sqlite::MAX_HOSTED_ATTACHMENT_BYTES
+                    .div_ceil(3)
+                    .saturating_mul(4)
+            {
+                return Err(invalid("data_base64 is too large"));
+            }
+            let data = BASE64
+                .decode(encoded)
+                .map_err(|_| invalid("data_base64 is invalid"))?;
+            let _ = local_owned_room(profile_root, &room_id)?;
+            let record = put_attachment(
+                profile_root,
+                &room_id,
+                &upload_id,
+                &kind,
+                &name,
+                &mime,
+                &data,
+                now_secs(),
+            )
+            .map_err(error)?;
+            Ok(attachment_value(&record, None))
+        }
+        "groups.attachment.download" => {
+            let room_id = required_string(params, "room_id")?;
+            let event_id = required_string(params, "event_id")?;
+            let attachment_id = required_string(params, "attachment_id")?;
+            let room = local_owned_room(profile_root, &room_id)?;
+            let saved = read_attachment(
+                profile_root,
+                &room_id,
+                &attachment_id,
+                None,
+                Some(&event_id),
+                true,
+                &room.authority_gateway_id,
+                room.authority_epoch,
+                now_secs(),
+            )
+            .map_err(error)?;
+            Ok(attachment_value(
+                &saved.attachment,
+                Some(BASE64.encode(&saved.data)),
+            ))
+        }
         "groups.disband" => {
             let room_id = required_string(params, "room_id")?;
             let room = hosted_room_record(profile_root, &room_id)
                 .map_err(error)?
                 .ok_or_else(|| error("hosted room not found"))?;
+            if room.disbanded_at.is_none() {
+                let local = local_gateway_id(profile_root).map_err(error)?;
+                if room.authority_gateway_id != local {
+                    return Err(room_error(
+                        "authority_conflict",
+                        "This Group Chat is managed by another gateway.",
+                    ));
+                }
+            }
             let expected_gateway_id = optional_string(params, "expected_gateway_id")
                 .unwrap_or_else(|| room.authority_gateway_id.clone());
             let expected_epoch =
@@ -895,6 +1679,7 @@ pub fn handle(
                 now_secs(),
             )
             .map_err(error)?;
+            let _ = delete_peer_routes(profile_root, &room_id);
             Ok(json!({
                 "tombstone": {
                     "room_id": disbanded.room_id,
@@ -949,6 +1734,15 @@ pub fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
         "groups.state" => Some(&["profile", "room_id", "include_disbanded"]),
         "groups.send" => Some(&["profile", "room_id", "event_id", "payload"]),
         "groups.rename" => Some(&["profile", "room_id", "event_id", "name"]),
+        "groups.context" => Some(&[
+            "profile",
+            "room_id",
+            "event_id",
+            "purpose",
+            "notes",
+            "routing",
+            "lead_member_id",
+        ]),
         "groups.log" => Some(&[
             "profile",
             "room_id",
@@ -961,7 +1755,66 @@ pub fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
             "room_id",
             "expected_gateway_id",
             "expected_epoch",
+            "cancel_id",
         ]),
+        "groups.stop" => Some(&["profile", "room_id", "cancel_id"]),
+        "groups.continue" => Some(&["profile", "room_id", "discussion_event_id"]),
+        "groups.retry" => Some(&[
+            "profile",
+            "room_id",
+            "task_id",
+            "member_id",
+            "execution_generation",
+        ]),
+        "groups.approve" => Some(&[
+            "profile",
+            "room_id",
+            "member_id",
+            "task_id",
+            "execution_generation",
+            "choice",
+            "request_id",
+        ]),
+        "groups.discard" => Some(&[
+            "profile",
+            "room_id",
+            "member_id",
+            "task_id",
+            "execution_generation",
+        ]),
+        "groups.peer.invite" => Some(&[
+            "profile",
+            "room_id",
+            "home_install_id",
+            "authority_gateway_id",
+            "authority_epoch",
+            "member_id",
+            "grant_id",
+            "ttl_seconds",
+            "status_ttl_seconds",
+        ]),
+        "groups.peer.revoke" => Some(&["profile", "grant"]),
+        "groups.peer.register" => Some(&[
+            "profile",
+            "room_id",
+            "member_id",
+            "target_url",
+            "target_profile",
+            "grant",
+            "catalog",
+            "cancellation_scope_id",
+            "trace_id",
+        ]),
+        "groups.attachment.upload" => Some(&[
+            "profile",
+            "room_id",
+            "upload_id",
+            "kind",
+            "name",
+            "mime",
+            "data_base64",
+        ]),
+        "groups.attachment.download" => Some(&["profile", "room_id", "event_id", "attachment_id"]),
         "groups.authority.claim" => Some(&[
             "profile",
             "room_id",

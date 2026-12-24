@@ -178,8 +178,14 @@ pub fn reset_skill_view_dedup(task_id: Option<&str>) {
 mod tests {
     use super::*;
 
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     #[test]
     fn dedup_is_per_task_file_and_content_digest() {
+        let _guard = serial();
         reset_skill_view_dedup(None);
         let payload = json!({"name": "demo", "success": true});
         let full = r#"{"success": true, "name": "demo", "content": "body"}"#;
@@ -229,6 +235,7 @@ mod tests {
 
     #[test]
     fn setup_needed_views_are_never_deduped() {
+        let _guard = serial();
         reset_skill_view_dedup(None);
         let setup = json!({"name": "demo", "setup_needed": true});
         let result = r#"{"success": true, "name": "demo", "setup_needed": true}"#;
@@ -240,6 +247,7 @@ mod tests {
 
     #[test]
     fn cap_fifo_and_release_replaced_view() {
+        let _guard = serial();
         reset_skill_view_dedup(None);
         let payload = json!({"name": "demo"});
         for index in 0..(SKILL_VIEW_DEDUP_CAP + 5) {

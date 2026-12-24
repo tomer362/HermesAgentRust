@@ -107,6 +107,23 @@ pub(crate) fn ensure_grant_schema(connection: &rusqlite::Connection) -> Result<(
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL,
                 PRIMARY KEY (room_id, member_id, target_profile)
+            );
+            CREATE TABLE IF NOT EXISTS hosted_room_peer_routes (
+                room_id TEXT NOT NULL,
+                member_id TEXT NOT NULL,
+                target_install_id TEXT NOT NULL,
+                target_profile TEXT NOT NULL,
+                target_url TEXT NOT NULL,
+                transport_security TEXT NOT NULL,
+                capability_digest TEXT NOT NULL,
+                execution_policy_digest TEXT NOT NULL,
+                grant TEXT NOT NULL,
+                cancellation_scope_id TEXT NOT NULL,
+                trace_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (room_id, member_id)
             );",
         )
         .map_err(store_error)
@@ -307,6 +324,141 @@ pub fn revoke_room_grant_scope(
         )
         .map_err(store_error)?;
     transaction.commit().map_err(store_error)
+}
+
+/// Persisted RoomLink route for one remote member on the room home.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostedRoomPeerRoute {
+    pub room_id: String,
+    pub member_id: String,
+    pub target_install_id: String,
+    pub target_profile: String,
+    pub target_url: String,
+    pub transport_security: String,
+    pub capability_digest: String,
+    pub execution_policy_digest: String,
+    pub grant: String,
+    pub cancellation_scope_id: String,
+    pub trace_id: String,
+    pub status: String,
+    pub created_at: f64,
+    pub updated_at: f64,
+}
+
+fn route_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HostedRoomPeerRoute> {
+    Ok(HostedRoomPeerRoute {
+        room_id: row.get(0)?,
+        member_id: row.get(1)?,
+        target_install_id: row.get(2)?,
+        target_profile: row.get(3)?,
+        target_url: row.get(4)?,
+        transport_security: row.get(5)?,
+        capability_digest: row.get(6)?,
+        execution_policy_digest: row.get(7)?,
+        grant: row.get(8)?,
+        cancellation_scope_id: row.get(9)?,
+        trace_id: row.get(10)?,
+        status: row.get(11)?,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
+    })
+}
+
+const SELECT_PEER_ROUTE: &str = "SELECT room_id, member_id, target_install_id, target_profile, \
+     target_url, transport_security, capability_digest, execution_policy_digest, grant, \
+     cancellation_scope_id, trace_id, status, created_at, updated_at \
+     FROM hosted_room_peer_routes";
+
+pub fn existing_peer_route(
+    profile_root: &Path,
+    room_id: &str,
+    member_id: &str,
+) -> Result<Option<HostedRoomPeerRoute>, String> {
+    let connection = open_store(profile_root)?;
+    connection
+        .query_row(
+            &format!("{SELECT_PEER_ROUTE} WHERE room_id = ?1 AND member_id = ?2"),
+            params![room_id, member_id],
+            route_from_row,
+        )
+        .optional()
+        .map_err(store_error)
+}
+
+pub fn save_peer_route(
+    profile_root: &Path,
+    route: &HostedRoomPeerRoute,
+) -> Result<HostedRoomPeerRoute, String> {
+    let mut connection = open_store(profile_root)?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(store_error)?;
+    transaction
+        .execute(
+            "INSERT INTO hosted_room_peer_routes(room_id, member_id, target_install_id, \
+             target_profile, target_url, transport_security, capability_digest, \
+             execution_policy_digest, grant, cancellation_scope_id, trace_id, status, \
+             created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, \
+             ?12, ?13, ?14) ON CONFLICT(room_id, member_id) DO UPDATE SET \
+             target_install_id = excluded.target_install_id, target_profile = excluded.target_profile, \
+             target_url = excluded.target_url, transport_security = excluded.transport_security, \
+             capability_digest = excluded.capability_digest, \
+             execution_policy_digest = excluded.execution_policy_digest, grant = excluded.grant, \
+             cancellation_scope_id = excluded.cancellation_scope_id, trace_id = excluded.trace_id, \
+             status = excluded.status, updated_at = excluded.updated_at",
+            params![
+                route.room_id,
+                route.member_id,
+                route.target_install_id,
+                route.target_profile,
+                route.target_url,
+                route.transport_security,
+                route.capability_digest,
+                route.execution_policy_digest,
+                route.grant,
+                route.cancellation_scope_id,
+                route.trace_id,
+                route.status,
+                route.created_at,
+                route.updated_at
+            ],
+        )
+        .map_err(store_error)?;
+    let saved = transaction
+        .query_row(
+            &format!("{SELECT_PEER_ROUTE} WHERE room_id = ?1 AND member_id = ?2"),
+            params![route.room_id, route.member_id],
+            route_from_row,
+        )
+        .map_err(store_error)?;
+    transaction.commit().map_err(store_error)?;
+    Ok(saved)
+}
+
+pub fn list_peer_routes(
+    profile_root: &Path,
+    room_id: &str,
+) -> Result<Vec<HostedRoomPeerRoute>, String> {
+    let connection = open_store(profile_root)?;
+    let mut statement = connection
+        .prepare(&format!(
+            "{SELECT_PEER_ROUTE} WHERE room_id = ?1 ORDER BY member_id ASC"
+        ))
+        .map_err(store_error)?;
+    let rows = statement
+        .query_map([room_id], route_from_row)
+        .map_err(store_error)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(store_error)
+}
+
+pub fn delete_peer_routes(profile_root: &Path, room_id: &str) -> Result<usize, String> {
+    let connection = open_store(profile_root)?;
+    connection
+        .execute(
+            "DELETE FROM hosted_room_peer_routes WHERE room_id = ?1",
+            [room_id],
+        )
+        .map_err(store_error)
 }
 
 /// Test/helper: create a profile root's shared-state path check.
