@@ -101,8 +101,7 @@ impl Wire {
     async fn until_request_permission(&mut self) -> Value {
         loop {
             let frame = self.read_frame().await;
-            if frame.get("method").and_then(Value::as_str) == Some("session/request_permission")
-            {
+            if frame.get("method").and_then(Value::as_str) == Some("session/request_permission") {
                 return frame;
             }
         }
@@ -201,10 +200,7 @@ fn server() -> (AcpServer, Arc<Mutex<Option<String>>>) {
     let runner = Arc::new(ApprovalRunner {
         choice: Arc::clone(&choice),
     });
-    (
-        AcpServer::new(runner, AcpServerConfig::default()),
-        choice,
-    )
+    (AcpServer::new(runner, AcpServerConfig::default()), choice)
 }
 
 async fn create_shared_session(
@@ -247,7 +243,11 @@ fn permission_tool_call_id(frame: &Value) -> String {
 fn assert_update_has_text(frames: &[Value], text: &str) {
     let chunks: String = frames
         .iter()
-        .filter_map(|frame| frame.pointer("/params/update/content/text").and_then(Value::as_str))
+        .filter_map(|frame| {
+            frame
+                .pointer("/params/update/content/text")
+                .and_then(Value::as_str)
+        })
         .collect();
     assert!(chunks.contains(text), "missing {text:?} in {frames:?}");
 }
@@ -300,7 +300,10 @@ async fn multi_viewer_permission_first_answer_settles_and_reaches_every_viewer()
     }
     assert_update_has_text(&all, "approved:session");
     assert_eq!(*choice.lock().unwrap(), Some("session".to_owned()));
-    assert_eq!(server.relay_snapshot()["sessions"][0]["pending_permissions"], json!([]));
+    assert_eq!(
+        server.relay_snapshot()["sessions"][0]["pending_permissions"],
+        json!([])
+    );
 
     // A late answer from the first viewer is ignored (its request was withdrawn on settlement).
     first
@@ -362,7 +365,10 @@ async fn disconnecting_viewer_leaves_permission_answerable_by_another_viewer() {
         tokio::task::yield_now().await;
     }
     let _ = prompt_id;
-    assert_eq!(server.relay_snapshot()["sessions"][0]["pending_permissions"], json!([]));
+    assert_eq!(
+        server.relay_snapshot()["sessions"][0]["pending_permissions"],
+        json!([])
+    );
     assert_eq!(server.session_count(), 1);
     drop(second);
 }

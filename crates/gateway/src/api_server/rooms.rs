@@ -258,7 +258,8 @@ pub(super) async fn issue_invitation(
             })
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| format!("grant-{}", uuid::Uuid::new_v4().simple()));
-        let (policy, catalog) = local_room_catalog(&state.profile_root, &profile, &target_install_id)?;
+        let (policy, catalog) =
+            local_room_catalog(&state.profile_root, &profile, &target_install_id)?;
         let policy_digest = policy
             .get("policy_digest")
             .and_then(Value::as_str)
@@ -320,8 +321,8 @@ pub(super) async fn capabilities(
     let result = (|| -> Result<Value, GrantError> {
         let claims = verify_claims(&state, &headers, "status")?;
         let (profile, installation_id) = local_target(&state, &claims)?;
-        let (_, catalog) =
-            local_room_catalog(&state.profile_root, &profile, &installation_id).map_err(GrantError::Invalid)?;
+        let (_, catalog) = local_room_catalog(&state.profile_root, &profile, &installation_id)
+            .map_err(GrantError::Invalid)?;
         let mut response = Map::new();
         response.insert(
             "object".to_owned(),
@@ -374,7 +375,8 @@ pub(super) async fn refresh(
             ));
         }
         let dispatch_ttl = requested.min(MAX_DISPATCH_GRANT_TTL).min(remaining);
-        let policy = execution_policy(&state.profile_root, &profile).map_err(GrantError::Invalid)?;
+        let policy =
+            execution_policy(&state.profile_root, &profile).map_err(GrantError::Invalid)?;
         let policy_digest = policy
             .get("policy_digest")
             .and_then(Value::as_str)
@@ -779,7 +781,8 @@ pub(super) async fn normalize_run_dispatch(
         if target_profile != profile || target_install_id != installation_id {
             return Err("room dispatch target does not match this profile".to_owned());
         }
-        let (policy, catalog) = local_room_catalog(&state.profile_root, &profile, &installation_id)?;
+        let (policy, catalog) =
+            local_room_catalog(&state.profile_root, &profile, &installation_id)?;
         let policy_digest = policy
             .get("policy_digest")
             .and_then(Value::as_str)

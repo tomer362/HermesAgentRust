@@ -23,7 +23,9 @@ pub const SERVICE_TIER_LABELS: &[(&str, &str)] = &[
     ("ultrafast", "Ultrafast"),
 ];
 
-pub const REASONING_LEVELS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+pub const REASONING_LEVELS: &[&str] = &[
+    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
 
 pub fn policy_for_mode(mode: &str) -> &'static str {
     match mode {
@@ -59,7 +61,10 @@ pub fn service_tier_supported(model: &str, provider: &str) -> bool {
                 normalized.as_str(),
                 "openai" | "openai-api" | "openai-codex"
             )
-            || matches!(provider_lower.as_str(), "openai" | "openai-api" | "openai-codex");
+            || matches!(
+                provider_lower.as_str(),
+                "openai" | "openai-api" | "openai-codex"
+            );
     }
     false
 }
@@ -197,7 +202,10 @@ pub fn config_options(
         .filter(|value| REASONING_LEVELS.contains(value));
     let current_effort = effort.unwrap_or("default");
     let effort_choices: Vec<(&str, &str)> = if effort.is_some() {
-        REASONING_LEVELS.iter().map(|level| (*level, *level)).collect()
+        REASONING_LEVELS
+            .iter()
+            .map(|level| (*level, *level))
+            .collect()
     } else {
         std::iter::once(("default", "default"))
             .chain(REASONING_LEVELS.iter().map(|level| (*level, *level)))
@@ -281,8 +289,14 @@ mod tests {
         let mut config = HashMap::new();
         config.insert(SERVICE_TIER_CONFIG_ID.to_owned(), "fast".to_owned());
         let options = config_options(Some(&models), "accept_edits", &config);
-        assert_eq!(option_by_id(&options, EDIT_APPROVAL_POLICY_CONFIG_ID).unwrap()["currentValue"], "workspace_session");
-        assert_eq!(option_by_id(&options, "model").unwrap()["currentValue"], "openai:gpt-6.1-sol");
+        assert_eq!(
+            option_by_id(&options, EDIT_APPROVAL_POLICY_CONFIG_ID).unwrap()["currentValue"],
+            "workspace_session"
+        );
+        assert_eq!(
+            option_by_id(&options, "model").unwrap()["currentValue"],
+            "openai:gpt-6.1-sol"
+        );
         let effort = option_by_id(&options, REASONING_CONFIG_ID).unwrap();
         assert_eq!(effort["currentValue"], "default");
         let tier = option_by_id(&options, SERVICE_TIER_CONFIG_ID).unwrap();

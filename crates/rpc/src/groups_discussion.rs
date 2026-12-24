@@ -181,7 +181,9 @@ pub fn validate_roster(
     let known: HashSet<&str> = local_profiles.iter().map(String::as_str).collect();
     let mut members = Vec::with_capacity(items.len());
     let mut ids = HashSet::new();
-    let mut handles: HashSet<String> = ["all".to_owned(), "everyone".to_owned()].into_iter().collect();
+    let mut handles: HashSet<String> = ["all".to_owned(), "everyone".to_owned()]
+        .into_iter()
+        .collect();
     let mut local_targets = HashSet::new();
     let mut remote_targets = HashSet::new();
     for (index, raw) in items.iter().enumerate() {
@@ -201,7 +203,9 @@ pub fn validate_roster(
             "target_profile",
         ];
         if let Some(object) = raw.as_object()
-            && let Some(field) = remote_fields.iter().find(|field| object.contains_key(**field))
+            && let Some(field) = remote_fields
+                .iter()
+                .find(|field| object.contains_key(**field))
         {
             return Err(format!(
                 "member {index} contains cross-gateway fields: {field}"
@@ -214,7 +218,10 @@ pub fn validate_roster(
             &["display_name", "target"],
         )?;
         let member_id = validate_identifier(
-            object.get("member_id").and_then(Value::as_str).unwrap_or(""),
+            object
+                .get("member_id")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
             "member_id",
         )?;
         let profile = validate_identifier(
@@ -284,7 +291,13 @@ pub fn validate_roster(
                         let target = exact_object(
                             raw_target,
                             &format!("member {index} peer target"),
-                            &["kind", "peer_id", "installation_id", "profile", "capability_digest"],
+                            &[
+                                "kind",
+                                "peer_id",
+                                "installation_id",
+                                "profile",
+                                "capability_digest",
+                            ],
                             &[],
                         )?;
                         let peer_id = validate_identifier(
@@ -292,16 +305,17 @@ pub fn validate_roster(
                             "peer_id",
                         )?;
                         let installation_id = validate_identifier(
-                            target.get("installation_id").and_then(Value::as_str).unwrap_or(""),
+                            target
+                                .get("installation_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or(""),
                             "installation_id",
                         )?;
                         let digest = target
                             .get("capability_digest")
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        if digest.len() != 64
-                            || !digest.chars().all(|ch| ch.is_ascii_hexdigit())
-                        {
+                        if digest.len() != 64 || !digest.chars().all(|ch| ch.is_ascii_hexdigit()) {
                             return Err(format!(
                                 "member {index} capability_digest must be a sha256 digest"
                             ));
@@ -319,9 +333,7 @@ pub fn validate_roster(
                         Some(normalized)
                     }
                     _ => {
-                        return Err(format!(
-                            "member {index} target kind must be local or peer"
-                        ));
+                        return Err(format!("member {index} target kind must be local or peer"));
                     }
                 }
             }
@@ -331,7 +343,9 @@ pub fn validate_roster(
         }
         let handle_key = handle.to_ascii_lowercase();
         if !handles.insert(handle_key) {
-            return Err("member handles must be unique and cannot reserve @all or @everyone".to_owned());
+            return Err(
+                "member handles must be unique and cannot reserve @all or @everyone".to_owned(),
+            );
         }
         members.push(DiscussionMember {
             member_id,
@@ -359,8 +373,8 @@ pub fn validate_room(
     if room.name.trim().is_empty() || room.name.chars().count() > 200 {
         return Err("room name must be a non-empty string".to_owned());
     }
-    let members: Value =
-        serde_json::from_str(&room.members_json).map_err(|_| "members must be valid JSON".to_owned())?;
+    let members: Value = serde_json::from_str(&room.members_json)
+        .map_err(|_| "members must be valid JSON".to_owned())?;
     validate_roster(&members, local_profiles)
 }
 
@@ -394,10 +408,7 @@ pub fn is_pass_text(value: &str) -> bool {
         return true;
     }
     let lower = trimmed.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "(pass)" | "pass" | "(pass)." | "pass."
-    )
+    matches!(lower.as_str(), "(pass)" | "pass" | "(pass)." | "pass.")
 }
 
 fn mention_handles(text: &str) -> Vec<String> {
@@ -492,7 +503,11 @@ fn parse_events(
             .ok_or_else(|| "event payload must be an object".to_owned())?;
         if matches!(
             event.kind.as_str(),
-            "turn.settled" | "turn.failed" | "turn.cancelled" | "turn.deferred" | "message.member"
+            "turn.settled"
+                | "turn.failed"
+                | "turn.cancelled"
+                | "turn.deferred"
+                | "message.member"
                 | ROUTED_EVENT_KIND
                 | CONTINUED_EVENT_KIND
                 | ASSIGNMENT_EVENT_KIND
@@ -575,8 +590,7 @@ pub fn paused_discussion(
         let Ok(payload) = serde_json::from_str::<Value>(&event.payload_json) else {
             continue;
         };
-        if payload.get("discussion_event_id").and_then(Value::as_str) != Some(discussion_event_id)
-        {
+        if payload.get("discussion_event_id").and_then(Value::as_str) != Some(discussion_event_id) {
             continue;
         }
         if event.kind == CONTINUED_EVENT_KIND {
@@ -643,15 +657,16 @@ fn member_digest(member: &DiscussionMember) -> String {
     sha256_hex(seed.as_bytes())[..24].to_owned()
 }
 
-fn rotate<'a>(
-    members: &[&'a DiscussionMember],
-    round_index: usize,
-) -> Vec<&'a DiscussionMember> {
+fn rotate<'a>(members: &[&'a DiscussionMember], round_index: usize) -> Vec<&'a DiscussionMember> {
     if members.is_empty() {
         return Vec::new();
     }
     let shift = round_index % members.len();
-    members[shift..].iter().chain(members[..shift].iter()).copied().collect()
+    members[shift..]
+        .iter()
+        .chain(members[..shift].iter())
+        .copied()
+        .collect()
 }
 
 fn context_lines(context: &Value) -> Vec<String> {
@@ -669,7 +684,8 @@ fn context_lines(context: &Value) -> Vec<String> {
         .filter(|value| !value.is_empty())
     {
         lines.push(
-            "Room notes (shared with every member; the user keeps them in room settings):".to_owned(),
+            "Room notes (shared with every member; the user keeps them in room settings):"
+                .to_owned(),
         );
         for line in notes.lines() {
             lines.push(format!("  {line}"));
@@ -697,9 +713,7 @@ fn format_message(event: &ParsedEvent, members: &[DiscussionMember]) -> String {
             .or_else(|| event.actor.get("id"))
             .and_then(Value::as_str)
             .unwrap_or("job");
-        return format!(
-            "Scheduled job \"{job}\" (automated post, not the user): {text}"
-        );
+        return format!("Scheduled job \"{job}\" (automated post, not the user): {text}");
     }
     let member_id = event
         .payload
@@ -747,7 +761,11 @@ fn build_prompt(
             "[Discussion: \"{}\"] You are @{}, one participant with {} and the user.",
             room.name,
             member.handle,
-            if peers.is_empty() { "no other members" } else { &peers }
+            if peers.is_empty() {
+                "no other members"
+            } else {
+                &peers
+            }
         ),
         String::new(),
     ];
@@ -796,7 +814,11 @@ fn build_prompt(
     lines.extend(selected);
     lines.extend(rules);
     let prompt = lines.join("\n");
-    truncate_utf8(&prompt, MAX_PROMPT_BYTES, "\n[Prompt truncated to fit this turn.]")
+    truncate_utf8(
+        &prompt,
+        MAX_PROMPT_BYTES,
+        "\n[Prompt truncated to fit this turn.]",
+    )
 }
 
 fn derive_watermarks(
@@ -858,9 +880,9 @@ fn derive_watermarks(
                 .and_then(Value::as_str)
                 .unwrap_or("");
             if let Some(message) = messages_by_id.get(message_id) {
-                let matching = ["task_id", "member_id", "thread_id"].iter().all(|field| {
-                    message.payload.get(*field) == event.payload.get(*field)
-                });
+                let matching = ["task_id", "member_id", "thread_id"]
+                    .iter()
+                    .all(|field| message.payload.get(*field) == event.payload.get(*field));
                 if !matching {
                     return Err("turn.settled references no matching member message".to_owned());
                 }
@@ -951,9 +973,10 @@ pub fn plan_next_task(
     }
     let mut candidates: Vec<&ParsedEvent> = latest_by_thread.into_values().collect();
     candidates.sort_by_key(|event| event.seq);
-    let Some(discussion) = candidates.into_iter().find(|event| {
-        event.seq > stopped_through && !completed.contains(&event.event_id)
-    }) else {
+    let Some(discussion) = candidates
+        .into_iter()
+        .find(|event| event.seq > stopped_through && !completed.contains(&event.event_id))
+    else {
         return Ok(DiscussionDecision {
             status: DecisionStatus::Idle,
             reason: "no_pending_user_event".to_owned(),
@@ -987,7 +1010,12 @@ pub fn plan_next_task(
     let committed_member_ids: HashSet<&str> = parsed
         .iter()
         .filter(|event| event.kind == "turn.settled")
-        .filter_map(|event| event.payload.get("message_event_id").and_then(Value::as_str))
+        .filter_map(|event| {
+            event
+                .payload
+                .get("message_event_id")
+                .and_then(Value::as_str)
+        })
         .collect();
     let messages_by_id: HashMap<&str, &ParsedEvent> = parsed
         .iter()
@@ -1013,7 +1041,10 @@ pub fn plan_next_task(
         .copied()
         .filter(|event| {
             event.kind == "message.member"
-                && event.payload.get("discussion_event_id").and_then(Value::as_str)
+                && event
+                    .payload
+                    .get("discussion_event_id")
+                    .and_then(Value::as_str)
                     == Some(discussion.event_id.as_str())
         })
         .collect();
@@ -1035,19 +1066,19 @@ pub fn plan_next_task(
     let existing_thread = parsed.iter().any(|event| {
         event.seq < discussion.seq
             && matches!(event.kind.as_str(), "message.user" | "message.member")
-            && event.payload.get("thread_id").and_then(Value::as_str)
-                == Some(thread_id.as_str())
+            && event.payload.get("thread_id").and_then(Value::as_str) == Some(thread_id.as_str())
     });
     let scheduled = scheduled_post_kind(&discussion.actor);
     let deterministic = has_mention || scheduled.is_some() || existing_thread;
     if routing == "auto" && !deterministic {
-        let routed_event = parsed
-            .iter()
-            .find(|event| {
-                event.kind == ROUTED_EVENT_KIND
-                    && event.payload.get("discussion_event_id").and_then(Value::as_str)
-                        == Some(discussion.event_id.as_str())
-            });
+        let routed_event = parsed.iter().find(|event| {
+            event.kind == ROUTED_EVENT_KIND
+                && event
+                    .payload
+                    .get("discussion_event_id")
+                    .and_then(Value::as_str)
+                    == Some(discussion.event_id.as_str())
+        });
         if routed_event.is_none() {
             return Ok(decide(DecisionStatus::Route, "router_pending", None));
         }
@@ -1057,7 +1088,10 @@ pub fn plan_next_task(
             .iter()
             .find(|event| {
                 event.kind == ROUTED_EVENT_KIND
-                    && event.payload.get("discussion_event_id").and_then(Value::as_str)
+                    && event
+                        .payload
+                        .get("discussion_event_id")
+                        .and_then(Value::as_str)
                         == Some(discussion.event_id.as_str())
             })
             .map(|event| {
@@ -1097,7 +1131,10 @@ pub fn plan_next_task(
             )
         })
         .filter(|event| {
-            event.payload.get("discussion_event_id").and_then(Value::as_str)
+            event
+                .payload
+                .get("discussion_event_id")
+                .and_then(Value::as_str)
                 == Some(discussion.event_id.as_str())
         })
         .filter_map(|event| {
@@ -1116,7 +1153,10 @@ pub fn plan_next_task(
             .iter()
             .filter(|event| {
                 event.kind == CONTINUED_EVENT_KIND
-                    && event.payload.get("discussion_event_id").and_then(Value::as_str)
+                    && event
+                        .payload
+                        .get("discussion_event_id")
+                        .and_then(Value::as_str)
                         == Some(discussion.event_id.as_str())
             })
             .map(|event| event.seq)
@@ -1125,9 +1165,7 @@ pub fn plan_next_task(
             1 + member_messages
                 .iter()
                 .filter(|event| event.seq < latest)
-                .filter_map(|event| {
-                    event.payload.get("round_index").and_then(Value::as_i64)
-                })
+                .filter_map(|event| event.payload.get("round_index").and_then(Value::as_i64))
                 .max()
                 .unwrap_or(-1) as usize
         })
@@ -1178,9 +1216,9 @@ pub fn plan_next_task(
             members
                 .iter()
                 .filter(|member| {
-                    cited_at
-                        .get(&member.member_id)
-                        .is_some_and(|seq| last_post.get(&member.member_id).copied().unwrap_or(0) <= *seq)
+                    cited_at.get(&member.member_id).is_some_and(|seq| {
+                        last_post.get(&member.member_id).copied().unwrap_or(0) <= *seq
+                    })
                 })
                 .collect()
         };
@@ -1234,7 +1272,10 @@ pub fn plan_next_task(
                 "source_event_seq": discussion.seq,
                 "thread_id": thread_id,
             });
-            let task_id = format!("dtask:{}", &sha256_hex(compact_json(&seed).as_bytes())[..48]);
+            let task_id = format!(
+                "dtask:{}",
+                &sha256_hex(compact_json(&seed).as_bytes())[..48]
+            );
             let task = DiscussionTaskPlan {
                 room_id: room.room_id.clone(),
                 task_id,
@@ -1351,9 +1392,14 @@ mod tests {
             json!({"text":"@linus check CI", "thread_id":"t1"}),
             11.0,
         );
-        let decision =
-            plan_next_task(&record, &[user.clone()], &context, &profiles, &DiscussionLimits::default())
-                .unwrap();
+        let decision = plan_next_task(
+            &record,
+            std::slice::from_ref(&user),
+            &context,
+            &profiles,
+            &DiscussionLimits::default(),
+        )
+        .unwrap();
         assert_eq!(decision.status, DecisionStatus::Task);
         let task = decision.task.unwrap();
         assert_eq!(task.target_member_id, "linus");
@@ -1362,17 +1408,27 @@ mod tests {
         assert!(task.turn_id.starts_with("d1.r0.p0.s1.m"));
         assert!(task.task_id.starts_with("dtask:"));
         // Same log produces the identical plan.
-        let replay =
-            plan_next_task(&record, &[user.clone()], &context, &profiles, &DiscussionLimits::default())
-                .unwrap();
+        let replay = plan_next_task(
+            &record,
+            std::slice::from_ref(&user),
+            &context,
+            &profiles,
+            &DiscussionLimits::default(),
+        )
+        .unwrap();
         assert_eq!(replay.task.unwrap().task_id, task.task_id);
 
         // A settled pass does not publish a reply and advances the watermark; no peers cited => settled.
         append_events(&root, &user, &task);
         let events = hermes_sqlite::read_hosted_room_events(&root, "room", 0, 100).unwrap();
-        let settled =
-            plan_next_task(&record, &events, &context, &profiles, &DiscussionLimits::default())
-                .unwrap();
+        let settled = plan_next_task(
+            &record,
+            &events,
+            &context,
+            &profiles,
+            &DiscussionLimits::default(),
+        )
+        .unwrap();
         assert_eq!(settled.status, DecisionStatus::Settled);
         assert_eq!(settled.reason, "silent_round");
 
@@ -1410,9 +1466,14 @@ mod tests {
             70.0,
         );
         let events = hermes_sqlite::read_hosted_room_events(&root, "room", 0, 100).unwrap();
-        let after_stop =
-            plan_next_task(&record, &events, &context, &profiles, &DiscussionLimits::default())
-                .unwrap();
+        let after_stop = plan_next_task(
+            &record,
+            &events,
+            &context,
+            &profiles,
+            &DiscussionLimits::default(),
+        )
+        .unwrap();
         assert_eq!(after_stop.status, DecisionStatus::Idle);
         assert_eq!(turn_round("d1.r2.p1.s4.m0123456789abcdef01234567"), Some(2));
         assert_eq!(turn_round("not-a-turn"), None);

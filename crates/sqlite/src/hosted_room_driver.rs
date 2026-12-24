@@ -1281,12 +1281,7 @@ pub fn stop_hosted_room_work(
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(store_error)?;
-    require_room_authority(
-        &transaction,
-        &room_id,
-        expected_gateway_id,
-        expected_epoch,
-    )?;
+    require_room_authority(&transaction, &room_id, expected_gateway_id, expected_epoch)?;
     let mut statement = transaction
         .prepare(
             "SELECT task_id, thread_id, turn_id, status, cancel_generation, source_event_seq, \
@@ -1295,7 +1290,8 @@ pub fn stop_hosted_room_work(
              ORDER BY admitted_order ASC",
         )
         .map_err(store_error)?;
-    let rows: Vec<(String, String, String, String, i64, i64, Option<String>)> = statement
+    type CancelRow = (String, String, String, String, i64, i64, Option<String>);
+    let rows: Vec<CancelRow> = statement
         .query_map([&room_id], |row| {
             Ok((
                 row.get(0)?,
@@ -1312,8 +1308,15 @@ pub fn stop_hosted_room_work(
         .map_err(store_error)?;
     drop(statement);
     let mut cancelled = 0i64;
-    for (task_id, thread_id, turn_id, status, cancel_generation, source_event_seq, existing_cancel) in
-        rows
+    for (
+        task_id,
+        thread_id,
+        turn_id,
+        status,
+        cancel_generation,
+        source_event_seq,
+        existing_cancel,
+    ) in rows
     {
         if source_event_seq >= event.seq {
             continue;
@@ -1356,6 +1359,7 @@ pub fn stop_hosted_room_work(
 }
 
 /// Retry one `deferred` attempt after explicit user confirmation.
+#[allow(clippy::too_many_arguments)]
 pub fn retry_hosted_room_task(
     profile_root: &Path,
     room_id: &str,
@@ -1380,12 +1384,7 @@ pub fn retry_hosted_room_task(
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(store_error)?;
-    require_room_authority(
-        &transaction,
-        &room_id,
-        expected_gateway_id,
-        expected_epoch,
-    )?;
+    require_room_authority(&transaction, &room_id, expected_gateway_id, expected_epoch)?;
     let row: Option<(String, String, String, String, String, i64, i64)> = transaction
         .query_row(
             "SELECT task_id, thread_id, turn_id, target_profile, status, execution_generation, \
@@ -1444,7 +1443,13 @@ pub fn retry_hosted_room_task(
              run_process_generation = NULL, run_lease_generation = NULL, cancel_id = NULL, \
              result_json = NULL, updated_at = ?5 WHERE room_id = ?1 AND task_id = ?2 \
              AND thread_id = ?3 AND turn_id = ?4 AND status = 'deferred'",
-            params![room_id, identity.task_id, identity.thread_id, identity.turn_id, now],
+            params![
+                room_id,
+                identity.task_id,
+                identity.thread_id,
+                identity.turn_id,
+                now
+            ],
         )
         .map_err(store_error)?;
     let mut view = task_view(&transaction, &identity)?
@@ -1479,13 +1484,9 @@ pub fn discard_hosted_room_task(
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(store_error)?;
-    require_room_authority(
-        &transaction,
-        &room_id,
-        expected_gateway_id,
-        expected_epoch,
-    )?;
-    let row: Option<(String, String, String, String, i64, String, Option<String>)> = transaction
+    require_room_authority(&transaction, &room_id, expected_gateway_id, expected_epoch)?;
+    type DiscardRow = (String, String, String, String, i64, String, Option<String>);
+    let row: Option<DiscardRow> = transaction
         .query_row(
             "SELECT task_id, thread_id, turn_id, target_profile, execution_generation, status, \
              cancel_id FROM hosted_room_driver_tasks WHERE room_id = ?1 AND task_id = ?2 \

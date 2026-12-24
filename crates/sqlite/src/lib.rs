@@ -91,8 +91,8 @@ pub use hosted_room_log::{
 };
 pub use hosted_rooms::{
     HostedRoomPeerRoute, RoomGrantScope, delete_peer_routes, existing_peer_route, list_peer_routes,
-    peer_room_grant_is_current, reserve_peer_room, revoke_room_grant_scope,
-    room_grant_is_revoked, save_peer_route, shared_state_path,
+    peer_room_grant_is_current, reserve_peer_room, revoke_room_grant_scope, room_grant_is_revoked,
+    save_peer_route, shared_state_path,
 };
 pub use insights::{
     InsightsActivity, InsightsModel, InsightsOverview, InsightsPlatform, InsightsReport,

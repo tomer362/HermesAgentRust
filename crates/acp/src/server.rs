@@ -39,17 +39,17 @@ use crate::permissions::{
     build_request_permission_params, close_permission_tool_call, map_outcome_to_choice,
     next_permission_tool_call_id, parse_permission_response,
 };
-use crate::session_config::{
-    EDIT_APPROVAL_POLICY_CONFIG_ID, REASONING_CONFIG_ID, SERVICE_TIER_CONFIG_ID,
-    config_options as build_config_options, mode_for_policy, model_state as build_model_state,
-    reasoning_value, service_tier_supported, service_tier_value,
-};
 use crate::protocol::{
     AUTH_REQUIRED, PROTOCOL_VERSION, RpcError, RpcRequest, acp_error, acp_invalid_params,
     acp_method_not_found, acp_parse_error, acp_success, error_frame, normalize_acp_request,
     optional_string, required_string,
 };
 use crate::runner::{AcpRunner, AcpTurnRequest, ProfileTurnRunner};
+use crate::session_config::{
+    EDIT_APPROVAL_POLICY_CONFIG_ID, REASONING_CONFIG_ID, SERVICE_TIER_CONFIG_ID,
+    config_options as build_config_options, mode_for_policy, model_state as build_model_state,
+    reasoning_value, service_tier_supported, service_tier_value,
+};
 use crate::updates::{
     AssistantMessageIdAllocator, agent_message_update, history_updates, tool_complete_update,
     tool_start_update, user_message_update,
@@ -1718,9 +1718,7 @@ impl AcpServer {
                     let inner = lock(&session.inner);
                     (inner.model.clone(), inner.provider.clone())
                 };
-                if !service_tier_supported(&model, &provider)
-                    || !service_tier_value(level)
-                {
+                if !service_tier_supported(&model, &provider) || !service_tier_value(level) {
                     return Err(acp_invalid_params(format!(
                         "invalid params: service tier {level} is not available on this route"
                     )));
@@ -1804,15 +1802,16 @@ impl AcpServer {
         let mut connections: Vec<Arc<Connection>> =
             lock(&self.inner.connections).values().cloned().collect();
         if let Some(connection) = self.current_connection()
-            && !connections.iter().any(|existing| existing.id == connection.id)
+            && !connections
+                .iter()
+                .any(|existing| existing.id == connection.id)
         {
             connections.push(connection);
         }
         for connection in connections {
             connection.cancel_session(session_id);
         }
-        lock(&self.inner.pending_permissions)
-            .retain(|_, pending| pending.session_id != session_id);
+        lock(&self.inner.pending_permissions).retain(|_, pending| pending.session_id != session_id);
         self.logger()
             .info(&format!("Cancelled session {session_id}"));
     }
@@ -1881,7 +1880,10 @@ impl AcpServer {
             candidates.push(connection);
         }
         for connection in self.viewer_connections(session_id) {
-            if !candidates.iter().any(|existing| existing.id == connection.id) {
+            if !candidates
+                .iter()
+                .any(|existing| existing.id == connection.id)
+            {
                 candidates.push(connection);
             }
         }
@@ -1978,11 +1980,7 @@ impl AcpServer {
                 } else {
                     map_outcome_to_choice(&outcome, &allowed)
                 };
-                self.send_permission_close(
-                    session_id,
-                    &tool_call_id,
-                    outcome.is_allowed(),
-                );
+                self.send_permission_close(session_id, &tool_call_id, outcome.is_allowed());
                 choice
             }
             Ok(QuorumOutcome::Exhausted { rpc_error }) => {
@@ -2003,12 +2001,7 @@ impl AcpServer {
         }
     }
 
-    fn send_permission_close(
-        &self,
-        session_id: &str,
-        tool_call_id: &str,
-        allowed: bool,
-    ) -> bool {
+    fn send_permission_close(&self, session_id: &str, tool_call_id: &str, allowed: bool) -> bool {
         self.broadcast_session_update(
             session_id,
             close_permission_tool_call(tool_call_id, allowed),
@@ -2108,11 +2101,7 @@ impl AcpServer {
                         PermissionOutcome::Cancelled => None,
                     };
                     answers.insert(question.qid.clone(), answer);
-                    self.send_permission_close(
-                        &session_id,
-                        &tool_call_id,
-                        outcome.is_allowed(),
-                    );
+                    self.send_permission_close(&session_id, &tool_call_id, outcome.is_allowed());
                 }
                 Err(_) => {
                     answers.entry(question.qid.clone()).or_insert(None);
@@ -2643,7 +2632,14 @@ impl AcpServer {
                     format!("Session: {}", session.id),
                     format!("Cwd: {}", cwd.display()),
                     format!("Model: {model}"),
-                    format!("Provider: {}", if provider.is_empty() { "auto" } else { &provider }),
+                    format!(
+                        "Provider: {}",
+                        if provider.is_empty() {
+                            "auto"
+                        } else {
+                            &provider
+                        }
+                    ),
                     format!("State: {running_label}"),
                     format!("Messages: {}", history.len()),
                 ];
@@ -2653,9 +2649,7 @@ impl AcpServer {
                 SlashOutcome::Answer(lines.join("\n"))
             }
             "usage" => {
-                let total = usage
-                    .input_tokens
-                    .saturating_add(usage.output_tokens);
+                let total = usage.input_tokens.saturating_add(usage.output_tokens);
                 if total == 0
                     && usage.cache_read_tokens == 0
                     && usage.cache_write_tokens == 0
@@ -2672,10 +2666,7 @@ impl AcpServer {
                     lines.push(format!("Cache read tokens: {}", usage.cache_read_tokens));
                 }
                 if usage.cache_write_tokens > 0 {
-                    lines.push(format!(
-                        "Cache write tokens: {}",
-                        usage.cache_write_tokens
-                    ));
+                    lines.push(format!("Cache write tokens: {}", usage.cache_write_tokens));
                 }
                 if usage.reasoning_tokens > 0 {
                     lines.push(format!("Reasoning tokens: {}", usage.reasoning_tokens));
@@ -2708,26 +2699,30 @@ impl AcpServer {
                     }
                 }
                 let count = history.len();
-                let mut lines = vec![
-                    if count == 0 {
-                        "Conversation is empty (no messages yet).".to_owned()
-                    } else {
-                        format!("Conversation: {count} messages")
-                    },
-                ];
+                let mut lines = vec![if count == 0 {
+                    "Conversation is empty (no messages yet).".to_owned()
+                } else {
+                    format!("Conversation: {count} messages")
+                }];
                 lines.push(format!(
                     "  user: {user}, assistant: {assistant}, tool: {tool}"
                 ));
                 lines.push(format!("Model: {model}"));
                 lines.push(format!(
                     "Provider: {}",
-                    if provider.is_empty() { "auto" } else { &provider }
+                    if provider.is_empty() {
+                        "auto"
+                    } else {
+                        &provider
+                    }
                 ));
                 let approx_tokens = chars.div_ceil(4);
                 if approx_tokens > 0 {
                     lines.push(format!("Context usage: ~{approx_tokens} tokens"));
                 }
-                lines.push("Tip: run /compress to compress manually before the threshold.".to_owned());
+                lines.push(
+                    "Tip: run /compress to compress manually before the threshold.".to_owned(),
+                );
                 SlashOutcome::Answer(lines.join("\n"))
             }
             "model" => {
@@ -2737,7 +2732,11 @@ impl AcpServer {
                 if arg.trim().is_empty() {
                     return SlashOutcome::Answer(format!(
                         "Current model: {model}\nProvider: {}",
-                        if provider.is_empty() { "auto" } else { &provider }
+                        if provider.is_empty() {
+                            "auto"
+                        } else {
+                            &provider
+                        }
                     ));
                 }
                 self.apply_model_choice(session, arg);
@@ -2789,7 +2788,11 @@ impl AcpServer {
                     let pushed = lock(&session.inner).steer.push(guidance);
                     if pushed {
                         let preview: String = guidance.chars().take(80).collect();
-                        let suffix = if guidance.chars().count() > 80 { "..." } else { "" };
+                        let suffix = if guidance.chars().count() > 80 {
+                            "..."
+                        } else {
+                            ""
+                        };
                         return SlashOutcome::Answer(format!(
                             "⏩ Steer queued for the active turn: {preview}{suffix}"
                         ));
@@ -2809,7 +2812,9 @@ impl AcpServer {
                     }
                     inner.queued.push_back(prompt.to_owned());
                     let count = inner.queued.len();
-                    return SlashOutcome::Answer(format!("Queued for the next turn. ({count} queued)"));
+                    return SlashOutcome::Answer(format!(
+                        "Queued for the next turn. ({count} queued)"
+                    ));
                 }
                 SlashOutcome::Submit(prompt.to_owned())
             }
@@ -2858,9 +2863,7 @@ impl AcpServer {
                 let removed = inner.history.len() - start;
                 inner.history.truncate(start);
                 inner.message_ids.close();
-                SlashOutcome::Answer(format!(
-                    "Undid {turns} turn(s) ({removed} message(s))."
-                ))
+                SlashOutcome::Answer(format!("Undid {turns} turn(s) ({removed} message(s))."))
             }
             "retry" => {
                 if running {

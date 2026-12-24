@@ -20,10 +20,10 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use hermes_sqlite::{
     AttachmentManifestEntry, DriverLease, DriverTaskAttempt, DriverTaskId, HostedRoomPeerRoute,
-    abort_attachment_commit, acquire_driver_lease, admit_driver_task,
-    append_hosted_room_event, begin_driver_task_cancel, cancel_driver_task,
-    claim_hosted_room_authority, commit_attachment_message, complete_driver_task_cancel,
-    create_hosted_room, defer_indeterminate_driver_task, delete_peer_routes, disband_hosted_room,
+    abort_attachment_commit, acquire_driver_lease, admit_driver_task, append_hosted_room_event,
+    begin_driver_task_cancel, cancel_driver_task, claim_hosted_room_authority,
+    commit_attachment_message, complete_driver_task_cancel, create_hosted_room,
+    defer_indeterminate_driver_task, delete_peer_routes, disband_hosted_room,
     discard_hosted_room_task, existing_peer_route, get_driver_task, hosted_room_authority_claim,
     hosted_room_authority_permits, hosted_room_record, list_driver_tasks, list_hosted_rooms,
     list_peer_routes, put_attachment, read_attachment, read_hosted_room_events,
@@ -41,8 +41,8 @@ use crate::protocol::RpcError;
 use crate::roomlink::{
     GRANT_PERMISSIONS, MAX_DISPATCH_GRANT_TTL, MAX_STATUS_GRANT_TTL, PROTOCOL_VERSION,
     decode_room_grant, float_field, grant_secret, grant_secret_available, issue_room_grant,
-    local_authority_gateway_id, local_room_catalog, room_grant_matches_scope,
-    validate_identifier, validate_room_catalog, validate_target_url,
+    local_authority_gateway_id, local_room_catalog, room_grant_matches_scope, validate_identifier,
+    validate_room_catalog, validate_target_url,
 };
 
 fn now_secs() -> f64 {
@@ -165,8 +165,8 @@ fn all_room_events(
     let mut events = Vec::new();
     let mut since = 0i64;
     for _page in 0..100 {
-        let page = read_hosted_room_events(profile_root, room_id, since, MAX_LOG_LIMIT)
-            .map_err(error)?;
+        let page =
+            read_hosted_room_events(profile_root, room_id, since, MAX_LOG_LIMIT).map_err(error)?;
         let Some(last) = page.last() else {
             break;
         };
@@ -250,7 +250,10 @@ fn manifest_from_value(value: &Value) -> Result<Vec<AttachmentManifestEntry>, Rp
     hermes_sqlite::validate_manifest(&entries).map_err(invalid)
 }
 
-fn attachment_value(record: &hermes_sqlite::AttachmentRecord, data_base64: Option<String>) -> Value {
+fn attachment_value(
+    record: &hermes_sqlite::AttachmentRecord,
+    data_base64: Option<String>,
+) -> Value {
     let mut value = json!({
         "attachment_id": record.attachment_id,
         "kind": record.kind,
@@ -1046,8 +1049,8 @@ pub async fn handle(
             let manifest = match payload.get("attachments") {
                 Some(attachments) => {
                     let manifest = manifest_from_value(attachments)?;
-                    payload["attachments"] = serde_json::to_value(&manifest)
-                        .map_err(|exc| error(exc.to_string()))?;
+                    payload["attachments"] =
+                        serde_json::to_value(&manifest).map_err(|exc| error(exc.to_string()))?;
                     manifest
                 }
                 None => Vec::new(),
@@ -1097,13 +1100,8 @@ pub async fn handle(
                             .iter()
                             .map(|entry| entry.attachment_id.clone())
                             .collect();
-                        let _ = abort_attachment_commit(
-                            profile_root,
-                            &room_id,
-                            &event_id,
-                            &ids,
-                            now,
-                        );
+                        let _ =
+                            abort_attachment_commit(profile_root, &room_id, &event_id, &ids, now);
                     }
                     return Err(error(append_error));
                 }
@@ -1228,10 +1226,7 @@ pub async fn handle(
             let room = local_owned_room(profile_root, &room_id)?;
             let events = all_room_events(profile_root, &room_id)?;
             let Some((thread_id, grant)) = paused_discussion(&events, &discussion_event_id) else {
-                return Err(room_error(
-                    "not_paused",
-                    "This discussion is not paused.",
-                ));
+                return Err(room_error("not_paused", "This discussion is not paused."));
             };
             if grant > MAX_DISCUSSION_CONTINUES {
                 return Err(room_error(
@@ -1279,8 +1274,12 @@ pub async fn handle(
                 now_secs(),
             )
             .map_err(|message| match message.as_str() {
-                "stale_generation" => room_error("stale_generation", "task attempt changed before retry"),
-                "unknown_execution" => room_error("unknown_execution", "cannot retry an unknown task attempt"),
+                "stale_generation" => {
+                    room_error("stale_generation", "task attempt changed before retry")
+                }
+                "unknown_execution" => {
+                    room_error("unknown_execution", "cannot retry an unknown task attempt")
+                }
                 _ => error(message),
             })?;
             Ok(json!({"retried": true, "task": task_receipt(&task)}))
@@ -1326,7 +1325,10 @@ pub async fn handle(
                 now_secs(),
             )
             .map_err(|message| match message.as_str() {
-                "stale_generation" => room_error("stale_generation", "task attempt is stale or not discardable"),
+                "stale_generation" => room_error(
+                    "stale_generation",
+                    "task attempt is stale or not discardable",
+                ),
                 _ => error(message),
             })?;
             Ok(json!({"discarded": true, "task": task_receipt(&task)}))
@@ -1365,8 +1367,8 @@ pub async fn handle(
             }
             let profile = served_profile(profile_root);
             let installation_id = local_authority_gateway_id(profile_root).map_err(error)?;
-            let (policy, catalog) = local_room_catalog(profile_root, &profile, &installation_id)
-                .map_err(error)?;
+            let (policy, catalog) =
+                local_room_catalog(profile_root, &profile, &installation_id).map_err(error)?;
             let policy_digest = policy
                 .get("policy_digest")
                 .and_then(Value::as_str)
@@ -1449,10 +1451,7 @@ pub async fn handle(
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
-            if !modes
-                .iter()
-                .any(|mode| mode.as_str() == Some("direct"))
-            {
+            if !modes.iter().any(|mode| mode.as_str() == Some("direct")) {
                 return Err(error("target does not support a direct RoomLink"));
             }
             let room = local_owned_room(profile_root, &room_id)?;
@@ -1481,28 +1480,38 @@ pub async fn handle(
                 .header("authorization", format!("HermesRoom {grant}"))
                 .send()
                 .await
-                .map_err(|_| room_error("peer_unreachable", "peer RoomLink endpoint is unreachable"))?;
+                .map_err(|_| {
+                    room_error("peer_unreachable", "peer RoomLink endpoint is unreachable")
+                })?;
             if !response.status().is_success() {
                 return Err(room_error(
                     "peer_probe_refused",
-                    format!("Peer RoomLink request returned HTTP {}", response.status().as_u16()),
+                    format!(
+                        "Peer RoomLink request returned HTTP {}",
+                        response.status().as_u16()
+                    ),
                 ));
             }
-            let response_bytes = response
-                .bytes()
-                .await
-                .map_err(|_| room_error("invalid_peer_response", "peer RoomLink response is invalid"))?;
+            let response_bytes = response.bytes().await.map_err(|_| {
+                room_error("invalid_peer_response", "peer RoomLink response is invalid")
+            })?;
             if response_bytes.len() > 1024 * 1024 {
                 return Err(room_error(
                     "invalid_peer_response",
                     "peer RoomLink response exceeded the RoomLink size limit",
                 ));
             }
-            let probe: Value = serde_json::from_slice(&response_bytes)
-                .map_err(|_| room_error("invalid_peer_response", "peer RoomLink response is invalid"))?;
+            let probe: Value = serde_json::from_slice(&response_bytes).map_err(|_| {
+                room_error("invalid_peer_response", "peer RoomLink response is invalid")
+            })?;
             let probe_catalog = probe
                 .get("catalog")
-                .ok_or_else(|| room_error("invalid_peer_response", "target capability catalog changed during setup"))
+                .ok_or_else(|| {
+                    room_error(
+                        "invalid_peer_response",
+                        "target capability catalog changed during setup",
+                    )
+                })
                 .and_then(|value| validate_room_catalog(value).map_err(error))?;
             if crate::roomlink::canonical_json(&probe_catalog)
                 != crate::roomlink::canonical_json(&catalog)
@@ -1522,7 +1531,8 @@ pub async fn handle(
                     return Err(error("group chat grant scope does not match this route"));
                 }
             }
-            let existing = existing_peer_route(profile_root, &room_id, &member_id).map_err(error)?;
+            let existing =
+                existing_peer_route(profile_root, &room_id, &member_id).map_err(error)?;
             let cancellation_scope_id = match optional_string(params, "cancellation_scope_id") {
                 Some(value) => {
                     validate_identifier(&value, "cancellation_scope_id").map_err(error)?;
@@ -1597,7 +1607,11 @@ pub async fn handle(
                 .get("data_base64")
                 .and_then(Value::as_str)
                 .ok_or_else(|| invalid("data_base64 must be a string"))?;
-            if encoded.len() > ((hermes_sqlite::MAX_HOSTED_ATTACHMENT_BYTES + 2) / 3) * 4 {
+            if encoded.len()
+                > hermes_sqlite::MAX_HOSTED_ATTACHMENT_BYTES
+                    .div_ceil(3)
+                    .saturating_mul(4)
+            {
                 return Err(invalid("data_base64 is too large"));
             }
             let data = BASE64
@@ -1800,12 +1814,7 @@ pub fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
             "mime",
             "data_base64",
         ]),
-        "groups.attachment.download" => Some(&[
-            "profile",
-            "room_id",
-            "event_id",
-            "attachment_id",
-        ]),
+        "groups.attachment.download" => Some(&["profile", "room_id", "event_id", "attachment_id"]),
         "groups.authority.claim" => Some(&[
             "profile",
             "room_id",

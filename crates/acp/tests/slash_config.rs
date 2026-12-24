@@ -20,6 +20,12 @@ struct Wire {
     task: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 
+impl Drop for Wire {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 impl Wire {
     async fn connect(server: AcpServer) -> Self {
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -100,7 +106,9 @@ impl Wire {
     }
 
     async fn initialize(&mut self) {
-        let _ = self.result("initialize", json!({"protocolVersion": 1})).await;
+        let _ = self
+            .result("initialize", json!({"protocolVersion": 1}))
+            .await;
     }
 
     async fn new_session(&mut self, cwd: &std::path::Path) -> (String, Value) {
@@ -135,9 +143,16 @@ impl Wire {
             )
             .await;
         assert!(frame.get("error").is_none(), "/{text} failed: {frame}");
-        assert_eq!(frame["result"]["stopReason"], "end_turn", "/{text}: {frame}");
+        assert_eq!(
+            frame["result"]["stopReason"], "end_turn",
+            "/{text}: {frame}"
+        );
         seen.iter()
-            .filter_map(|frame| frame.pointer("/params/update/content/text").and_then(Value::as_str))
+            .filter_map(|frame| {
+                frame
+                    .pointer("/params/update/content/text")
+                    .and_then(Value::as_str)
+            })
             .collect::<Vec<_>>()
             .join("")
     }
@@ -184,7 +199,10 @@ impl AcpRunner for RecordingRunner {
     }
 }
 
-fn server_with(model: &'static str, provider: &'static str) -> (AcpServer, Arc<Mutex<Vec<String>>>) {
+fn server_with(
+    model: &'static str,
+    provider: &'static str,
+) -> (AcpServer, Arc<Mutex<Vec<String>>>) {
     let texts = Arc::new(Mutex::new(Vec::new()));
     let runner = Arc::new(RecordingRunner {
         texts: Arc::clone(&texts),
@@ -219,12 +237,29 @@ async fn slash_commands_advertise_answer_and_route_only_registered_commands() {
 
     let help = wire.reply_text(&session_id, "/help").await;
     assert!(help.contains("Available commands"), "{help}");
-    assert!(texts.lock().unwrap().is_empty(), "/help must not run a turn");
-    assert!(wire.reply_text(&session_id, "/version").await.contains("Hermes Agent v"));
+    assert!(
+        texts.lock().unwrap().is_empty(),
+        "/help must not run a turn"
+    );
+    assert!(
+        wire.reply_text(&session_id, "/version")
+            .await
+            .contains("Hermes Agent v")
+    );
     for command in ["/status", "/context", "/usage", "/tools"] {
-        assert!(!wire.reply_text(&session_id, command).await.trim().is_empty());
+        assert!(
+            !wire
+                .reply_text(&session_id, command)
+                .await
+                .trim()
+                .is_empty()
+        );
     }
-    assert!(wire.reply_text(&session_id, "/model").await.contains("Current model: fake-model"));
+    assert!(
+        wire.reply_text(&session_id, "/model")
+            .await
+            .contains("Current model: fake-model")
+    );
     let switched = wire.reply_text(&session_id, "/model openai:gpt-5").await;
     assert!(switched.contains("Model switched to: gpt-5"), "{switched}");
     assert!(switched.contains("Provider: openai"), "{switched}");
@@ -260,16 +295,25 @@ async fn slash_commands_advertise_answer_and_route_only_registered_commands() {
         .await;
     assert_eq!(frame["result"]["stopReason"], "end_turn");
     assert!(seen.iter().any(|frame| {
-        frame.pointer("/params/update/sessionUpdate").and_then(Value::as_str)
+        frame
+            .pointer("/params/update/sessionUpdate")
+            .and_then(Value::as_str)
             == Some("session_info_update")
-            && frame.pointer("/params/update/title").and_then(Value::as_str) == Some("My Chat")
+            && frame
+                .pointer("/params/update/title")
+                .and_then(Value::as_str)
+                == Some("My Chat")
     }));
     assert_eq!(wire.reply_text(&session_id, "/title").await, "My Chat");
 
     // /undo removes the last turn; /retry resubmits the last user message.
     let undone = wire.reply_text(&session_id, "/undo 1").await;
     assert!(undone.contains("Undid 1 turn(s)"), "{undone}");
-    assert!(wire.reply_text(&session_id, "/context").await.contains("Conversation is empty"));
+    assert!(
+        wire.reply_text(&session_id, "/context")
+            .await
+            .contains("Conversation is empty")
+    );
     let retried = wire.reply_text(&session_id, "/retry").await;
     assert!(retried.contains("No user message to retry"), "{retried}");
 
@@ -292,12 +336,23 @@ async fn slash_commands_advertise_answer_and_route_only_registered_commands() {
     assert_eq!(unknown, "ok:/unknown words");
 
     // /steer and /queue with an idle session submit their argument as the next prompt.
-    assert_eq!(wire.reply_text(&session_id, "/steer focus").await, "ok:focus");
+    assert_eq!(
+        wire.reply_text(&session_id, "/steer focus").await,
+        "ok:focus"
+    );
     assert_eq!(wire.reply_text(&session_id, "/queue next").await, "ok:next");
 
     // /reset clears the transcript.
-    assert!(wire.reply_text(&session_id, "/reset").await.contains("Conversation history cleared"));
-    assert!(wire.reply_text(&session_id, "/context").await.contains("Conversation is empty"));
+    assert!(
+        wire.reply_text(&session_id, "/reset")
+            .await
+            .contains("Conversation history cleared")
+    );
+    assert!(
+        wire.reply_text(&session_id, "/context")
+            .await
+            .contains("Conversation is empty")
+    );
     drop(wire);
 }
 
@@ -325,7 +380,11 @@ async fn model_inventory_service_tier_and_config_option_notifications() {
         .filter_map(|option| option["value"].as_str())
         .collect();
     assert_eq!(values, vec!["normal", "fast", "auto", "cold", "ultrafast"]);
-    assert!(options.iter().any(|option| option["id"] == "reasoning_effort"));
+    assert!(
+        options
+            .iter()
+            .any(|option| option["id"] == "reasoning_effort")
+    );
 
     let id = wire
         .send_request(
@@ -344,7 +403,9 @@ async fn model_inventory_service_tier_and_config_option_notifications() {
         "fast"
     );
     assert!(seen.iter().any(|frame| {
-        frame.pointer("/params/update/sessionUpdate").and_then(Value::as_str)
+        frame
+            .pointer("/params/update/sessionUpdate")
+            .and_then(Value::as_str)
             == Some("config_option_update")
             && frame
                 .pointer("/params/update/configOptions")
@@ -401,7 +462,10 @@ async fn model_inventory_service_tier_and_config_option_notifications() {
         "default"
     );
     let mode = wire
-        .result("session/set_mode", json!({"sessionId": session_id, "modeId": "accept_edits"}))
+        .result(
+            "session/set_mode",
+            json!({"sessionId": session_id, "modeId": "accept_edits"}),
+        )
         .await;
     assert_eq!(mode, json!({}));
     let policy = wire

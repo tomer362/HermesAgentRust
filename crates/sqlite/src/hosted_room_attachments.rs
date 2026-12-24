@@ -1028,8 +1028,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            abort_attachment_commit(&root, "room", "e-abort", &[record.attachment_id.clone()], 121.0)
-                .unwrap(),
+            abort_attachment_commit(
+                &root,
+                "room",
+                "e-abort",
+                std::slice::from_ref(&record.attachment_id),
+                121.0
+            )
+            .unwrap(),
             1
         );
         assert!(

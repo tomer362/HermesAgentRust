@@ -1143,7 +1143,9 @@ pub fn validate_room_catalog(value: &Value) -> Result<Value, String> {
             .ok_or_else(|| "endpoint capability is invalid".to_owned())?;
         if available {
             let expected: std::collections::HashSet<&str> =
-                ["available", "url", "transport_security"].into_iter().collect();
+                ["available", "url", "transport_security"]
+                    .into_iter()
+                    .collect();
             let keys: std::collections::HashSet<&str> =
                 endpoint.keys().map(String::as_str).collect();
             if keys != expected {
@@ -1157,9 +1159,7 @@ pub fn validate_room_catalog(value: &Value) -> Result<Value, String> {
                 .ok_or_else(|| "endpoint capability is invalid".to_owned())?;
             if endpoint.get("transport_security").and_then(Value::as_str) != Some(security.as_str())
             {
-                return Err(
-                    "endpoint transport_security does not match its URL".to_owned(),
-                );
+                return Err("endpoint transport_security does not match its URL".to_owned());
             }
         } else {
             let expected: std::collections::HashSet<&str> =
@@ -1176,8 +1176,7 @@ pub fn validate_room_catalog(value: &Value) -> Result<Value, String> {
                 .transpose()?;
         }
     }
-    let supplied =
-        validate_digest(object.get("catalog_digest"), "catalog_digest")?;
+    let supplied = validate_digest(object.get("catalog_digest"), "catalog_digest")?;
     let mut unsigned = object.clone();
     unsigned.remove("catalog_digest");
     if sha256_hex(canonical_json(&Value::Object(unsigned)).as_bytes()) != supplied {
@@ -1245,7 +1244,10 @@ mod tests {
             authority_epoch: 1,
             member_id: "m1".into(),
         };
-        let permissions = GRANT_PERMISSIONS.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+        let permissions = GRANT_PERMISSIONS
+            .iter()
+            .map(|p| (*p).to_owned())
+            .collect::<Vec<_>>();
         let digest = policy["policy_digest"].as_str().unwrap();
         let (token, _) = issue_room_grant(
             &secret,

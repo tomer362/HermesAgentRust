@@ -120,8 +120,12 @@ fn groups_changed_rooms(
         "groups.send" | "groups.context" | "groups.continue" => {
             Some(from_pointer("/event/room_id").or_else(from_params))
         }
-        "groups.stop" | "groups.disband" | "groups.retry" | "groups.discard"
-        | "groups.approve" | "groups.peer.register" => Some(from_params()),
+        "groups.stop"
+        | "groups.disband"
+        | "groups.retry"
+        | "groups.discard"
+        | "groups.approve"
+        | "groups.peer.register" => Some(from_params()),
         "groups.driver" => {
             let action = param_string(params, "action");
             if !matches!(
@@ -551,7 +555,8 @@ impl RpcServer {
             "bot_relay.deliver" => self.bot_relay_deliver(params)?,
             "bot_delivery.list" => self.bot_delivery_list(params)?,
             method if method.starts_with("groups.") => {
-                let result = crate::groups::handle(&self.inner.profile_root, method, params).await?;
+                let result =
+                    crate::groups::handle(&self.inner.profile_root, method, params).await?;
                 if let Some(room_ids) = groups_changed_rooms(method, params, &result) {
                     let _ = self.broadcast_groups_changed(room_ids);
                 }

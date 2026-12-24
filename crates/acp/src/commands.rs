@@ -182,8 +182,8 @@ mod tests {
         assert_eq!(parse_command("plain text"), None);
         let names: Vec<&str> = COMMANDS.iter().map(|command| command.name).collect();
         for expected in [
-            "help", "model", "tools", "context", "reset", "compress", "steer", "queue",
-            "version", "status", "usage", "title", "undo", "retry",
+            "help", "model", "tools", "context", "reset", "compress", "steer", "queue", "version",
+            "status", "usage", "title", "undo", "retry",
         ] {
             assert!(names.contains(&expected), "missing {expected}");
         }

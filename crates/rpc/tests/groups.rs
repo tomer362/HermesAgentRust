@@ -539,7 +539,6 @@ async fn groups_driver_lease_task_cancel_resolve_defer_and_authority_claim() {
     assert_eq!(stale_release["code"], 5000);
 }
 
-
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -639,11 +638,17 @@ async fn groups_context_attachments_continue_stop_and_execution_controls() {
         "groups.attachment.upload",
         "groups.attachment.download",
     ] {
-        assert!(methods.iter().any(|value| value == method), "missing {method}");
+        assert!(
+            methods.iter().any(|value| value == method),
+            "missing {method}"
+        );
     }
     assert_eq!(capabilities["room_link"]["enabled"], true);
     assert_eq!(capabilities["room_link"]["profile"], "tester");
-    let gateway_id = capabilities["authority_gateway_id"].as_str().unwrap().to_owned();
+    let gateway_id = capabilities["authority_gateway_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     call(
         &server,
@@ -680,7 +685,10 @@ async fn groups_context_attachments_continue_stop_and_execution_controls() {
     assert_eq!(state["context"]["lead_member_id"], "linus");
     assert_eq!(state["driver_status"]["max_rounds"], 3);
     assert_eq!(state["driver_status"]["max_continues"], 5);
-    assert_eq!(state["driver_status"]["routing_modes"], json!(["everyone", "lead", "auto"]));
+    assert_eq!(
+        state["driver_status"]["routing_modes"],
+        json!(["everyone", "lead", "auto"])
+    );
     let bad_context = call_error(
         &server,
         "groups.context",
@@ -742,7 +750,9 @@ async fn groups_context_attachments_continue_stop_and_execution_controls() {
     )
     .await;
     assert_eq!(
-        BASE64.decode(downloaded["data_base64"].as_str().unwrap()).unwrap(),
+        BASE64
+            .decode(downloaded["data_base64"].as_str().unwrap())
+            .unwrap(),
         bytes
     );
     let wrong = call_error(
@@ -768,15 +778,16 @@ async fn groups_context_attachments_continue_stop_and_execution_controls() {
         }),
     )
     .await;
-    let discussion_id = call(&server, "groups.log", json!({"room_id": "room-actions"})).await["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|event| event["payload"]["thread_id"] == "thread-2")
-        .unwrap()["event_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let discussion_id =
+        call(&server, "groups.log", json!({"room_id": "room-actions"})).await["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["payload"]["thread_id"] == "thread-2")
+            .unwrap()["event_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
     hermes_sqlite::append_hosted_room_event(
         &root,
         "room-actions",
@@ -814,9 +825,10 @@ async fn groups_context_attachments_continue_stop_and_execution_controls() {
     assert_eq!(not_paused["code"], 4000);
 
     // Stop cancels queued work fenced by the stop event; replay with the same cancel_id cancels nothing.
-    let event_seq = call(&server, "groups.log", json!({"room_id": "room-actions"})).await["latest_seq"]
-        .as_i64()
-        .unwrap();
+    let event_seq =
+        call(&server, "groups.log", json!({"room_id": "room-actions"})).await["latest_seq"]
+            .as_i64()
+            .unwrap();
     call(
         &server,
         "groups.driver",
@@ -862,7 +874,13 @@ async fn groups_context_attachments_continue_stop_and_execution_controls() {
 
     // Build deterministic indeterminate/deferred attempts with fixed-time driver calls.
     let lease = hermes_sqlite::acquire_driver_lease(
-        &root, "room-actions", &gateway_id, 1, "proc-a", 5.0, 100.0,
+        &root,
+        "room-actions",
+        &gateway_id,
+        1,
+        "proc-a",
+        5.0,
+        100.0,
     )
     .unwrap();
     hermes_sqlite::admit_driver_task(
@@ -878,11 +896,24 @@ async fn groups_context_attachments_continue_stop_and_execution_controls() {
     )
     .unwrap();
     hermes_sqlite::start_driver_task(
-        &root, &lease, "room-actions", "task-discard", "thread-d", "turn-d", 0, 102.0,
+        &root,
+        &lease,
+        "room-actions",
+        "task-discard",
+        "thread-d",
+        "turn-d",
+        0,
+        102.0,
     )
     .unwrap();
     let successor = hermes_sqlite::acquire_driver_lease(
-        &root, "room-actions", &gateway_id, 1, "proc-b", 60.0, 200.0,
+        &root,
+        "room-actions",
+        &gateway_id,
+        1,
+        "proc-b",
+        60.0,
+        200.0,
     )
     .unwrap();
     hermes_sqlite::recover_driver_tasks(&root, &successor, 201.0).unwrap();
@@ -924,7 +955,13 @@ async fn groups_context_attachments_continue_stop_and_execution_controls() {
     assert_eq!(stale_discard["code"], 4000);
 
     let lease = hermes_sqlite::acquire_driver_lease(
-        &root, "room-actions", &gateway_id, 1, "proc-c", 5.0, 300.0,
+        &root,
+        "room-actions",
+        &gateway_id,
+        1,
+        "proc-c",
+        5.0,
+        300.0,
     )
     .unwrap();
     hermes_sqlite::admit_driver_task(
@@ -940,11 +977,24 @@ async fn groups_context_attachments_continue_stop_and_execution_controls() {
     )
     .unwrap();
     hermes_sqlite::start_driver_task(
-        &root, &lease, "room-actions", "task-retry", "thread-r", "turn-r", 0, 302.0,
+        &root,
+        &lease,
+        "room-actions",
+        "task-retry",
+        "thread-r",
+        "turn-r",
+        0,
+        302.0,
     )
     .unwrap();
     let successor = hermes_sqlite::acquire_driver_lease(
-        &root, "room-actions", &gateway_id, 1, "proc-d", 60.0, 400.0,
+        &root,
+        "room-actions",
+        &gateway_id,
+        1,
+        "proc-d",
+        60.0,
+        400.0,
     )
     .unwrap();
     hermes_sqlite::recover_driver_tasks(&root, &successor, 401.0).unwrap();
@@ -1023,7 +1073,10 @@ async fn groups_peer_invite_revoke_and_register_fake_peer_loopback() {
     let server = RpcServer::with_profile_backend(root.clone());
     let capabilities = call(&server, "groups.capabilities", json!({})).await;
     assert_eq!(capabilities["room_link"]["enabled"], true);
-    let home_gateway = capabilities["authority_gateway_id"].as_str().unwrap().to_owned();
+    let home_gateway = capabilities["authority_gateway_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let catalog = capabilities["room_link"]["catalog"].clone();
     let policy_digest = catalog["execution_policy"]["policy_digest"]
         .as_str()
@@ -1060,21 +1113,17 @@ async fn groups_peer_invite_revoke_and_register_fake_peer_loopback() {
     )
     .unwrap();
     let scope = decoded.scope().unwrap();
-    assert!(hermes_sqlite::peer_room_grant_is_current(
-        &root,
-        &scope,
-        hermes_rpc::roomlink::now_secs()
-    )
-    .unwrap());
+    assert!(
+        hermes_sqlite::peer_room_grant_is_current(&root, &scope, hermes_rpc::roomlink::now_secs())
+            .unwrap()
+    );
 
     let revoked = call(&server, "groups.peer.revoke", json!({"grant": grant})).await;
     assert_eq!(revoked["revoked"], true);
-    assert!(!hermes_sqlite::peer_room_grant_is_current(
-        &root,
-        &scope,
-        hermes_rpc::roomlink::now_secs()
-    )
-    .unwrap());
+    assert!(
+        !hermes_sqlite::peer_room_grant_is_current(&root, &scope, hermes_rpc::roomlink::now_secs())
+            .unwrap()
+    );
     let bad_revoke = call_error(
         &server,
         "groups.peer.revoke",
@@ -1140,9 +1189,9 @@ async fn groups_peer_invite_revoke_and_register_fake_peer_loopback() {
             "{request}"
         );
         assert!(
-            request
-                .to_ascii_lowercase()
-                .contains(&format!("authorization: hermesroom {}", expected_grant).to_ascii_lowercase()),
+            request.to_ascii_lowercase().contains(
+                &format!("authorization: hermesroom {}", expected_grant).to_ascii_lowercase()
+            ),
             "{request}"
         );
         let response = format!(
@@ -1339,9 +1388,14 @@ async fn groups_changed_push_seam_and_direct_state_snapshot() {
     }
     let changed = frames
         .iter()
-        .find(|frame| frame.pointer("/params/type").and_then(Value::as_str) == Some("groups.changed"))
+        .find(|frame| {
+            frame.pointer("/params/type").and_then(Value::as_str) == Some("groups.changed")
+        })
         .expect("groups.changed push after create");
-    assert_eq!(changed["params"]["payload"]["room_ids"], json!(["push-room"]));
+    assert_eq!(
+        changed["params"]["payload"]["room_ids"],
+        json!(["push-room"])
+    );
     assert!(
         changed["params"]["payload"]["broadcast_id"]
             .as_str()
@@ -1381,10 +1435,20 @@ async fn groups_changed_push_seam_and_direct_state_snapshot() {
     }
     let changed = second
         .iter()
-        .find(|frame| frame.pointer("/params/type").and_then(Value::as_str) == Some("groups.changed"))
+        .find(|frame| {
+            frame.pointer("/params/type").and_then(Value::as_str) == Some("groups.changed")
+        })
         .expect("groups.changed push");
-    assert_eq!(changed["params"]["payload"]["room_ids"], json!(["push-room-2"]));
-    assert!(!changed["params"]["payload"]["broadcast_id"].as_str().unwrap().ends_with(":1"));
+    assert_eq!(
+        changed["params"]["payload"]["room_ids"],
+        json!(["push-room-2"])
+    );
+    assert!(
+        !changed["params"]["payload"]["broadcast_id"]
+            .as_str()
+            .unwrap()
+            .ends_with(":1")
+    );
     drop(client_write);
     task.abort();
     let _ = task.await;

@@ -142,7 +142,8 @@ pub fn set_hosted_room_context(
         if room.disbanded_at.is_some() {
             return Err("hosted room was disbanded".to_owned());
         }
-        if room.authority_gateway_id != expected_gateway_id || room.authority_epoch != expected_epoch
+        if room.authority_gateway_id != expected_gateway_id
+            || room.authority_epoch != expected_epoch
         {
             return Err("hosted room authority changed".to_owned());
         }
@@ -215,7 +216,16 @@ mod tests {
         )
         .unwrap();
         let (_, event, context) = set_hosted_room_context(
-            &root, "room", "ctx-1", "Ship", "notes", Some("lead"), Some("m1"), "gw", 1, 11.0,
+            &root,
+            "room",
+            "ctx-1",
+            "Ship",
+            "notes",
+            Some("lead"),
+            Some("m1"),
+            "gw",
+            1,
+            11.0,
         )
         .unwrap();
         assert_eq!(event.kind, CONTEXT_EVENT_KIND);
@@ -229,11 +239,26 @@ mod tests {
         assert_eq!(retried.seq, event.seq);
         assert_eq!(context["lead_member_id"], "m1");
         let (_, _, updated) = set_hosted_room_context(
-            &root, "room", "ctx-2", "Ship", "notes", Some("everyone"), None, "gw", 1, 13.0,
+            &root,
+            "room",
+            "ctx-2",
+            "Ship",
+            "notes",
+            Some("everyone"),
+            None,
+            "gw",
+            1,
+            13.0,
         )
         .unwrap();
         assert_eq!(updated["lead_member_id"], "");
-        assert_eq!(room_context(&root, "room", None).unwrap()["routing"], "everyone");
-        assert_eq!(room_context(&root, "room", Some(2)).unwrap()["routing"], "lead");
+        assert_eq!(
+            room_context(&root, "room", None).unwrap()["routing"],
+            "everyone"
+        );
+        assert_eq!(
+            room_context(&root, "room", Some(2)).unwrap()["routing"],
+            "lead"
+        );
     }
 }
