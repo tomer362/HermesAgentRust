@@ -267,7 +267,7 @@ const VIDEO_ROWS: [ProviderRow; 3] = [
     ),
 ];
 
-const TTS_ROWS: [ProviderRow; 6] = [
+const TTS_ROWS: [ProviderRow; 8] = [
     row(
         "Microsoft Edge TTS",
         "recommended - free",
@@ -316,9 +316,33 @@ const TTS_ROWS: [ProviderRow; 6] = [
         &[("tts.provider", "minimax")],
         None,
     ),
+    row(
+        "Mistral (Voxtral TTS)",
+        "paid",
+        "Multilingual, native Opus",
+        &[MISTRAL_KEY],
+        &[("tts.provider", "mistral")],
+        None,
+    ),
+    row(
+        "DeepInfra TTS",
+        "paid",
+        "Chatterbox, Qwen3-TTS — pin a model under tts.deepinfra.model",
+        &[DEEPINFRA_KEY],
+        &[("tts.provider", "deepinfra")],
+        None,
+    ),
 ];
 
-const STT_ROWS: [ProviderRow; 6] = [
+const STT_ROWS: [ProviderRow; 7] = [
+    row(
+        "Local command",
+        "free - local",
+        "Runs HERMES_LOCAL_STT_COMMAND or stt.providers.<name>",
+        &[],
+        &[("stt.provider", "local_command")],
+        None,
+    ),
     row(
         "OpenAI",
         "paid",
@@ -1196,6 +1220,26 @@ mod tests {
             run_post_setup(&mut ctx, "missing").unwrap_err()
         };
         assert!(err.contains("unknown post-setup key"));
+    }
+
+    #[test]
+    fn media_picker_rows_include_new_speech_providers() {
+        let tts = category("tts").unwrap();
+        assert!(
+            tts.providers
+                .iter()
+                .any(|row| row.name == "Mistral (Voxtral TTS)")
+        );
+        assert!(tts.providers.iter().any(|row| row.name == "DeepInfra TTS"));
+        let stt = category("stt").unwrap();
+        assert!(stt.providers.iter().any(|row| row.name == "Local command"));
+        let mistral = tts
+            .providers
+            .iter()
+            .find(|row| row.name == "Mistral (Voxtral TTS)")
+            .unwrap();
+        assert_eq!(mistral.config, &[("tts.provider", "mistral")]);
+        assert_eq!(mistral.env[0].key, "MISTRAL_API_KEY");
     }
 
     #[test]

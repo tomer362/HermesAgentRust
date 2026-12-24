@@ -27,7 +27,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
@@ -557,6 +557,8 @@ pub struct SlackPlatform {
     interaction_decisions: Mutex<Vec<Value>>,
     slash_contexts: Mutex<SlashContextMap>,
     reacting_messages: Mutex<HashSet<String>>,
+    assistant_threads: Mutex<HashMap<String, Value>>,
+    assistant_titled: Mutex<HashSet<String>>,
 }
 
 #[derive(Clone)]
@@ -587,7 +589,7 @@ impl SlackPlatform {
                     .filter(|url| !url.is_empty())
             })
             .unwrap_or_else(|| DEFAULT_API_BASE.to_owned());
-        let client = reqwest::Client::builder()
+        let client = crate::proxy::client_builder("SLACK_PROXY", None)
             .connect_timeout(Duration::from_secs(10))
             .build()
             .context("build the Slack HTTP client")?;
@@ -630,6 +632,8 @@ impl SlackPlatform {
             interaction_decisions: Mutex::default(),
             slash_contexts: Mutex::default(),
             reacting_messages: Mutex::default(),
+            assistant_threads: Mutex::default(),
+            assistant_titled: Mutex::default(),
         })
     }
 
@@ -664,6 +668,14 @@ impl SlackPlatform {
 
     #[must_use]
     pub fn with_extra(mut self, extra: BTreeMap<String, Value>) -> Self {
+        if let Some(configured) = extra.get("proxy_url").and_then(Value::as_str)
+            && !configured.trim().is_empty()
+            && let Ok(client) = crate::proxy::client_builder("SLACK_PROXY", Some(configured))
+                .connect_timeout(Duration::from_secs(10))
+                .build()
+        {
+            self.client = client;
+        }
         self.extra = extra;
         self
     }
@@ -1549,6 +1561,282 @@ impl SlackPlatform {
         }
     }
 
+    fn assistant_titles_enabled(&self) -> bool {
+        let configured = match self
+            .env("SLACK_ASSISTANT_THREAD_TITLES")
+            .filter(|value| !value.trim().is_empty())
+        {
+            Some(value) => Some(Value::String(value)),
+            None => self.extra.get("assistant_thread_titles").cloned(),
+        };
+        match configured {
+            Some(Value::String(text)) => !matches!(
+                text.trim().to_ascii_lowercase().as_str(),
+                "false" | "0" | "no" | "off"
+            ),
+            Some(value) => truthy(Some(&value)),
+            None => true,
+        }
+    }
+
+    fn assistant_thread_metadata(&self, event: &Value, team_id: &str) -> Option<Value> {
+        let assistant = event.get("assistant_thread")?;
+        let channel_id = assistant
+            .get("channel_id")
+            .and_then(Value::as_str)
+            .or_else(|| event.get("channel").and_then(Value::as_str))
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let thread_ts = assistant
+            .get("thread_ts")
+            .and_then(Value::as_str)
+            .or_else(|| event.get("thread_ts").and_then(Value::as_str))
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let user_id = assistant
+            .get("user_id")
+            .and_then(Value::as_str)
+            .or_else(|| event.get("user").and_then(Value::as_str))
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let context_channel_id = assistant
+            .pointer("/context/channel_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if channel_id.is_empty() || thread_ts.is_empty() {
+            return None;
+        }
+        Some(json!({
+            "channel_id": channel_id,
+            "thread_ts": thread_ts,
+            "user_id": user_id,
+            "team_id": team_id,
+            "context_channel_id": context_channel_id,
+        }))
+    }
+
+    fn cache_assistant_thread(&self, metadata: &Value) {
+        let Some(channel_id) = metadata.get("channel_id").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(thread_ts) = metadata.get("thread_ts").and_then(Value::as_str) else {
+            return;
+        };
+        let key = format!("{channel_id}:{thread_ts}");
+        let mut cache = self
+            .assistant_threads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() >= CACHE_MAX && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        let existing = cache.get(&key).cloned().unwrap_or_else(|| json!({}));
+        let mut merged = existing.as_object().cloned().unwrap_or_default();
+        if let Some(fields) = metadata.as_object() {
+            for (field, value) in fields {
+                if !value.is_null() && value.as_str() != Some("") {
+                    merged.insert(field.clone(), value.clone());
+                }
+            }
+        }
+        cache.insert(key, Value::Object(merged));
+    }
+
+    fn assistant_thread_for(
+        &self,
+        channel_id: &str,
+        ts: &str,
+        event_thread_ts: Option<&str>,
+        user_id: &str,
+    ) -> Option<(String, String)> {
+        let cache = self
+            .assistant_threads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for metadata in cache.values() {
+            if metadata.get("channel_id").and_then(Value::as_str) != Some(channel_id) {
+                continue;
+            }
+            let stored_thread = metadata
+                .get("thread_ts")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let stored_user = metadata
+                .get("user_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !stored_user.is_empty() && stored_user != user_id {
+                continue;
+            }
+            let matches_thread = event_thread_ts == Some(stored_thread)
+                || ts == stored_thread
+                || stored_thread.is_empty();
+            if matches_thread {
+                return Some((stored_thread.to_owned(), stored_user.to_owned()));
+            }
+        }
+        None
+    }
+
+    fn assistant_suggested_prompts(&self) -> (String, Vec<Value>) {
+        let raw = self.extra.get("suggested_prompts");
+        let title = raw
+            .and_then(Value::as_object)
+            .and_then(|object| object.get("title"))
+            .and_then(Value::as_str)
+            .map(|text| text.trim().chars().take(75).collect::<String>())
+            .unwrap_or_default();
+        let rows = raw.and_then(Value::as_array).or_else(|| {
+            raw.and_then(|value| value.get("prompts"))
+                .and_then(Value::as_array)
+        });
+        let mut prompts = Vec::new();
+        for row in rows.into_iter().flatten() {
+            let Some(title) = row.get("title").and_then(Value::as_str).map(str::trim) else {
+                continue;
+            };
+            let Some(message) = row.get("message").and_then(Value::as_str).map(str::trim) else {
+                continue;
+            };
+            if title.is_empty() || message.is_empty() {
+                continue;
+            }
+            prompts.push(json!({
+                "title": title.chars().take(75).collect::<String>(),
+                "message": message,
+            }));
+            if prompts.len() >= 4 {
+                break;
+            }
+        }
+        (title, prompts)
+    }
+
+    async fn set_assistant_suggested_prompts(&self, channel_id: &str, thread_ts: &str) {
+        let (title, prompts) = self.assistant_suggested_prompts();
+        if channel_id.is_empty() || prompts.is_empty() {
+            return;
+        }
+        let mut body = json!({"channel_id": channel_id, "prompts": prompts});
+        if !title.is_empty() {
+            body["title"] = json!(title);
+        }
+        if !thread_ts.is_empty() {
+            body["thread_ts"] = json!(thread_ts);
+        }
+        if let Err(error) = self
+            .call_api(
+                "assistant.threads.setSuggestedPrompts",
+                &self.bot_token,
+                &body,
+                Duration::from_secs(10),
+            )
+            .await
+        {
+            eprintln!(
+                "[slack] assistant.threads.setSuggestedPrompts failed: {}",
+                redact(&error.to_string(), &self.secrets())
+            );
+        }
+    }
+
+    async fn set_assistant_thread_title(
+        &self,
+        channel_id: &str,
+        thread_ts: &str,
+        title_source: &str,
+        team_id: &str,
+    ) {
+        if !self.assistant_titles_enabled()
+            || channel_id.is_empty()
+            || thread_ts.is_empty()
+            || title_source.trim().is_empty()
+            || title_source.trim_start().starts_with('/')
+        {
+            return;
+        }
+        let key = format!("{team_id}:{channel_id}:{thread_ts}");
+        {
+            let titled = self
+                .assistant_titled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if titled.contains(&key) {
+                return;
+            }
+        }
+        static SPACES: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"\s+").expect("whitespace regex"));
+        let collapsed = SPACES
+            .replace_all(title_source.trim(), " ")
+            .trim()
+            .to_owned();
+        let title = if collapsed.chars().count() > 80 {
+            let mut shortened: String = collapsed.chars().take(77).collect();
+            shortened.push_str("...");
+            shortened
+        } else {
+            collapsed
+        };
+        if title.is_empty() {
+            return;
+        }
+        let body = json!({
+            "channel_id": channel_id,
+            "thread_ts": thread_ts,
+            "title": title,
+        });
+        match self
+            .call_api(
+                "assistant.threads.setTitle",
+                &self.bot_token,
+                &body,
+                Duration::from_secs(10),
+            )
+            .await
+        {
+            Ok(_) => {
+                let mut titled = self
+                    .assistant_titled
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if titled.len() >= CACHE_MAX {
+                    titled.clear();
+                }
+                titled.insert(key);
+            }
+            Err(error) => {
+                eprintln!(
+                    "[slack] assistant.threads.setTitle failed: {}",
+                    redact(&error.to_string(), &self.secrets())
+                );
+            }
+        }
+    }
+
+    async fn handle_assistant_thread_lifecycle(&self, event: &Value, payload: &Value) {
+        let team_id = self.resolve_team_id(event, payload);
+        let Some(metadata) = self.assistant_thread_metadata(event, &team_id) else {
+            return;
+        };
+        self.cache_assistant_thread(&metadata);
+        let channel_id = metadata
+            .get("channel_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let thread_ts = metadata
+            .get("thread_ts")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        self.set_assistant_suggested_prompts(channel_id, thread_ts)
+            .await;
+    }
+
     async fn handle_event_payload(&self, payload: &Value, inbound: &InboundSender) -> bool {
         let Some(raw_event) = payload.get("event") else {
             return true;
@@ -1560,6 +1848,14 @@ impl SlackPlatform {
             return self
                 .handle_reaction_event(raw_event, raw_type == "reaction_removed", inbound)
                 .await;
+        }
+        if matches!(
+            raw_type,
+            "assistant_thread_started" | "assistant_thread_context_changed"
+        ) {
+            self.handle_assistant_thread_lifecycle(raw_event, payload)
+                .await;
+            return true;
         }
         if !matches!(raw_type, "message" | "app_mention") {
             return true;
@@ -1730,6 +2026,17 @@ impl SlackPlatform {
         let is_thread_reply = event_thread_ts
             .as_deref()
             .is_some_and(|thread| thread != ts);
+        if event.get("assistant_thread").is_some()
+            && let Some(metadata) = self.assistant_thread_metadata(&event, &team_id)
+        {
+            self.cache_assistant_thread(&metadata);
+        }
+        if let Some((assistant_thread_ts, _)) =
+            self.assistant_thread_for(&channel_id, &ts, event_thread_ts.as_deref(), &user_id)
+        {
+            self.set_assistant_thread_title(&channel_id, &assistant_thread_ts, &raw_text, &team_id)
+                .await;
+        }
         if !is_one_to_one_dm
             && bot_uid.is_some()
             && !self

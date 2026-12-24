@@ -4,11 +4,12 @@
 //! `hermes_cli.config.config_command`: `show`, `edit`, `get`, `set`, `unset`, `path`,
 //! `env-path`, `check` and `migrate`. The nested writer preserves comments and key order;
 //! shapes it cannot edit safely fail closed. Migrations from version 12 onward, managed-scope
-//! pins, env routing, credential references, check diagnostics, live-gateway notifications and
-//! terminal env bridges are ported; interactive required-key prompts remain a recorded gap.
+//! pins, env routing, credential references, check diagnostics, live-gateway notifications,
+//! terminal env bridges and the interactive required-key / new-optional / skill-setting prompts
+//! (`config_interactive.rs`) are ported.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -1890,8 +1891,8 @@ fn roster_souls(root: &Path) -> Vec<(String, PathBuf)> {
 
 /// Upstream `hermes config migrate`: report missing schema keys without materialising them, run
 /// the legacy-key/value-based ladder with the v12 floor and unversioned gating, stamp only through
-/// the last successful step and report missing environment variables. Interactive required-key
-/// prompts remain a gap.
+/// the last successful step, report missing environment variables and run the interactive
+/// required-key / new-optional-env / skill-setting prompts.
 macro_rules! step {
     ($current:expr, $explicit:expr, $failed:ident, $warnings:ident, $user:ident, $updated:ident, $target:expr, $body:block) => {{
         if step_due($current, $target, $explicit) && $failed.is_none() {
@@ -1944,118 +1945,6 @@ fn display_home(root: &Path) -> String {
         }
         _ => shown,
     }
-}
-
-/// Env vars introduced per config version (upstream `ENV_VARS_BY_VERSION`, config.py:618).
-const ENV_VARS_BY_VERSION: [(i64, &[&str]); 5] = [
-    (
-        3,
-        &[
-            "FIRECRAWL_API_KEY",
-            "BROWSERBASE_API_KEY",
-            "BROWSERBASE_PROJECT_ID",
-            "FAL_KEY",
-        ],
-    ),
-    (4, &["VOICE_TOOLS_OPENAI_KEY", "ELEVENLABS_API_KEY"]),
-    (
-        5,
-        &[
-            "WHATSAPP_ENABLED",
-            "WHATSAPP_MODE",
-            "WHATSAPP_ALLOWED_USERS",
-            "SLACK_BOT_TOKEN",
-            "SLACK_APP_TOKEN",
-            "SLACK_ALLOWED_USERS",
-        ],
-    ),
-    (10, &["TAVILY_API_KEY"]),
-    (11, &["TERMINAL_MODAL_MODE"]),
-];
-
-/// Upstream `_ask_yes_no` / `input()`: EOF (non-interactive stdin) reads as "n".
-fn read_answer(prompt: &str) -> Option<String> {
-    print!("{prompt}");
-    let _ = io::stdout().flush();
-    let mut line = String::new();
-    match io::stdin().read_line(&mut line) {
-        Ok(0) | Err(_) => None,
-        Ok(_) => Some(line.trim().to_owned()),
-    }
-}
-
-/// Upstream `_offer_new_optional_env_vars` (config.py:1286): offer env vars new since the stamp.
-fn offer_new_optional_env_vars(root: &Path, current: i64, latest: i64) -> Result<()> {
-    let optional = doc::optional_env()
-        .as_object()
-        .context("generated optional env catalog must be a mapping")?;
-    let env = ProfileEnv::load(root);
-    let mut names = std::collections::BTreeSet::new();
-    for (version, vars) in ENV_VARS_BY_VERSION {
-        if version > current && version <= latest {
-            names.extend(vars.iter().copied());
-        }
-    }
-    let new_and_unset: Vec<(&str, &Value)> = names
-        .into_iter()
-        .filter(|name| {
-            env.resolve(name, |name| std::env::var(name).ok())
-                .is_none_or(|value| value.trim().is_empty())
-        })
-        .filter_map(|name| optional.get(name).map(|info| (name, info)))
-        .collect();
-    if new_and_unset.is_empty() {
-        return Ok(());
-    }
-    let text = |info: &Value, key: &str| {
-        info.get(key)
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned()
-    };
-    println!(
-        "\n  {} new optional key(s) in this update:",
-        new_and_unset.len()
-    );
-    for (name, info) in &new_and_unset {
-        println!("    \u{2022} {name} \u{2014} {}", text(info, "description"));
-    }
-    println!();
-    let answer = read_answer("  Configure new keys? [y/N]: ").unwrap_or_default();
-    if !matches!(answer.to_lowercase().as_str(), "y" | "yes") {
-        println!("  Set later with: hermes config set <key> <value>");
-        return Ok(());
-    }
-    println!();
-    for (name, info) in &new_and_unset {
-        let description = text(info, "description");
-        println!(
-            "  {}",
-            if description.is_empty() {
-                *name
-            } else {
-                description.as_str()
-            }
-        );
-        let url = text(info, "url");
-        if !url.is_empty() {
-            println!("  Get your key at: {url}");
-        }
-        let prompt = text(info, "prompt");
-        let prompt = if prompt.is_empty() {
-            (*name).to_owned()
-        } else {
-            prompt
-        };
-        if let Some(value) = read_answer(&format!("  {prompt} (Enter to skip): "))
-            && !value.is_empty()
-        {
-            set_env_value(root, name, &value)?;
-            println!("  \u{2713} Saved {name}");
-        }
-        println!();
-    }
-    Ok(())
 }
 
 /// The saved-toolset validity rules of upstream `saved_toolset_resolver` + `validate_platform_toolsets`
@@ -4189,7 +4078,16 @@ fn migrate(root: &Path) -> Result<()> {
         write_config(root, &updated)?;
     }
 
-    offer_new_optional_env_vars(root, current, latest)?;
+    let mut console = crate::prompt::Console::stdio();
+    let (_, required_warnings) = crate::config_interactive::prompt_required_env(
+        root,
+        crate::config_interactive::REQUIRED_ENV_VARS,
+        &mut console,
+    )?;
+    warnings.extend(required_warnings);
+    crate::config_interactive::offer_new_optional_env_vars(root, current, latest, &mut console)?;
+    let skill_warnings = crate::config_interactive::offer_skill_config_vars(root, &mut console)?;
+    warnings.extend(skill_warnings);
 
     println!();
     // New defaults are only reported; `load_config` deep-merges them at read time (config.py:1242).

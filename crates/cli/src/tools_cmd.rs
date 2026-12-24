@@ -14,8 +14,7 @@ use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use hermes_config::document as doc;
 use hermes_config::toolsets::{
-    filter_allowed_toolsets, is_platform_meta_toolset, toolset_allowed_for_platform,
-    toolset_platform_restrictions,
+    is_platform_meta_toolset, toolset_allowed_for_platform, toolset_platform_restrictions,
 };
 use hermes_tools::registry::{Toolset, toolset_names};
 use hermes_tools::toolset_scope::DisabledToolsets;
@@ -161,8 +160,9 @@ fn not_offered_from_config(platform: &str, name: &str) -> bool {
     }
 }
 
-/// What `hermes_tools::cli_default_toolsets` can return.
-const CLI_OFFERED: [&str; 6] = [
+/// What `hermes_tools::cli_default_toolsets` can return (configured media toolsets are
+/// offered by default once their config section is present).
+const CLI_BASE_OFFERED: [&str; 6] = [
     "todo",
     "clarify",
     "memory",
@@ -170,21 +170,87 @@ const CLI_OFFERED: [&str; 6] = [
     "cronjob",
     "delegation",
 ];
+const CLI_OFFERED: [&str; 9] = [
+    "todo",
+    "clarify",
+    "memory",
+    "skills",
+    "cronjob",
+    "delegation",
+    "vision",
+    "image_gen",
+    "tts",
+];
 /// What the gateway's `gateway_tools` can return.
 const API_SERVER_OFFERED: [&str; 6] = ["todo", "memory", "skills", "web", "cronjob", "delegation"];
 
 /// The toolsets a platform gets when `platform_toolsets.<platform>` is absent, as the port's
 /// runtimes resolve them (upstream's `hermes-<platform>` default, cut to what is ported).
-pub(crate) fn platform_default(platform: &str) -> Vec<String> {
-    let names: Vec<String> = match platform {
-        "cli" => CLI_OFFERED.iter().map(|name| (*name).to_owned()).collect(),
+pub(crate) fn platform_default(platform: &str, raw: &str) -> Vec<String> {
+    let mut names: Vec<String> = match platform {
+        "cli" => {
+            let mut names: Vec<String> = CLI_BASE_OFFERED
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect();
+            names.extend(configured_media_defaults(raw));
+            names
+        }
         "api_server" => API_SERVER_OFFERED
             .iter()
             .map(|name| (*name).to_owned())
             .collect(),
         _ => toolset_names().map(str::to_owned).collect(),
     };
-    filter_allowed_toolsets(names, platform)
+    names.retain(|name| toolset_allowed_for_platform(name, platform));
+    names
+}
+
+fn configured_media_defaults(raw: &str) -> Vec<String> {
+    let Ok(config) = hermes_config::media::MediaConfig::parse(raw) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    let vision = &config.vision;
+    if vision.provider != "auto"
+        || !vision.model.is_empty()
+        || !vision.base_url.is_empty()
+        || !vision.api_key.is_empty()
+        || !vision.key_env.is_empty()
+    {
+        names.push("vision".to_owned());
+    }
+    let image = &config.image_gen;
+    if image.use_gateway
+        || !image.provider.is_empty()
+        || !image.model.is_empty()
+        || !image.openai.base_url.is_empty()
+        || !image.openai.api_key.is_empty()
+        || !image.openai.key_env.is_empty()
+        || !image.openai.model.is_empty()
+        || !image.fal.base_url.is_empty()
+        || !image.fal.model.is_empty()
+    {
+        names.push("image_gen".to_owned());
+    }
+    let tts = &config.tts;
+    if tts.use_gateway
+        || tts.provider != "edge"
+        || !tts.openai.base_url.is_empty()
+        || !tts.openai.api_key.is_empty()
+        || !tts.openai.key_env.is_empty()
+        || !tts.edge.command.is_empty()
+        || !tts.elevenlabs.base_url.is_empty()
+        || !tts.xai.base_url.is_empty()
+        || !tts.gemini.base_url.is_empty()
+        || !tts.minimax.base_url.is_empty()
+        || !tts.mistral.base_url.is_empty()
+        || !tts.deepinfra.base_url.is_empty()
+        || !tts.providers.is_empty()
+    {
+        names.push("tts".to_owned());
+    }
+    names
 }
 
 /// Whether `name` is a composite toolset that stands for the platform default.
@@ -227,10 +293,10 @@ pub(crate) fn label(toolset: Toolset) -> &'static str {
         "memory" => "Persistent memory",
         "web" => "Web search and extraction",
         "vision" => "Image analysis and vision",
-        "video" => "Video analysis",
-        "image_gen" => "Image generation",
-        "video_gen" => "Video generation",
-        "tts" => "Text-to-speech",
+        "video" => "Video analysis and understanding",
+        "image_gen" => "Creative image generation and editing",
+        "video_gen" => "Video generation (text, image and reference)",
+        "tts" => "Text-to-speech conversion",
         "stt" => "Speech-to-text transcription",
         "skills" => "Skills list, view and manage",
         "session_search" => "Past conversation search",
@@ -474,12 +540,12 @@ pub(crate) fn enabled_toolsets(raw: &str, platform: &str) -> Result<Vec<String>>
     let mut enabled = match hermes_config::toolsets::platform_toolsets(raw, platform)
         .context("read platform_toolsets")?
     {
-        None => platform_default(platform),
+        None => platform_default(platform, raw),
         Some(list) => {
             let mut enabled: Vec<String> = Vec::new();
             for name in list {
                 let expanded = if is_platform_meta(platform, &name) {
-                    platform_default(platform)
+                    platform_default(platform, raw)
                 } else {
                     vec![name]
                 };
@@ -515,6 +581,41 @@ mod tests {
                 "delegation"
             ]
         );
+    }
+
+    #[test]
+    fn configured_media_toolsets_join_the_cli_defaults() {
+        let raw = "image_gen:\n  provider: fal\ntts:\n  provider: openai\nauxiliary:\n  vision:\n    provider: openai\n    model: vision-model\n";
+        let enabled = enabled_toolsets(raw, "cli").unwrap();
+        for expected in ["vision", "image_gen", "tts"] {
+            assert!(enabled.iter().any(|name| name == expected), "{enabled:?}");
+        }
+        // Unconfigured profiles keep the legacy snapshots, and an explicit list still wins.
+        assert!(
+            !enabled_toolsets("", "cli")
+                .unwrap()
+                .contains(&"vision".to_owned())
+        );
+        let explicit = enabled_toolsets("platform_toolsets:\n  cli: [todo]\n", "cli").unwrap();
+        assert_eq!(explicit, ["todo"]);
+        assert_eq!(
+            enabled_toolsets("platform_toolsets:\n  api_server: [todo]\n", "api_server").unwrap(),
+            ["todo"]
+        );
+    }
+
+    #[test]
+    fn media_toolset_labels_describe_the_extended_surfaces() {
+        assert_eq!(
+            label(Toolset::IMAGE_GEN),
+            "Creative image generation and editing"
+        );
+        assert_eq!(
+            label(Toolset::VIDEO_GEN),
+            "Video generation (text, image and reference)"
+        );
+        assert_eq!(label(Toolset::TTS), "Text-to-speech conversion");
+        assert_eq!(label(Toolset::STT), "Speech-to-text transcription");
     }
 
     #[test]

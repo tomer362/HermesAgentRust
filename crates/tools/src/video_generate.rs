@@ -7,12 +7,17 @@
 //! (`video_gen.<provider>.base_url` / provider env vars) for loopback tests.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hermes_config::media::VideoGenConfig;
 use serde_json::{Map, Value, json};
 
 use crate::media::{self, MediaKind, pretty, resolve_media, timeout_secs};
+use crate::media_providers::{
+    self, EnvManagedGateway, ManagedGateway, MediaProviderRegistry, ProviderFailure,
+    VideoGenProvider, VideoGenRequest,
+};
 
 pub const TOOL: &str = "video_generate";
 pub const DEFAULT_ASPECT_RATIO: &str = "16:9";
@@ -29,18 +34,51 @@ const GENERIC_DESCRIPTION: &str = "Generate video from text, a still image or re
 
 pub struct VideoGenerate {
     profile: PathBuf,
+    providers: Arc<MediaProviderRegistry>,
+    managed_gateway: Arc<dyn ManagedGateway>,
 }
 
 impl VideoGenerate {
     pub fn new(profile: &Path) -> Self {
         Self {
             profile: profile.to_owned(),
+            providers: Arc::new(MediaProviderRegistry::new()),
+            managed_gateway: Arc::new(EnvManagedGateway),
+        }
+    }
+
+    pub fn with_providers(&self, providers: Arc<MediaProviderRegistry>) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            providers,
+            managed_gateway: Arc::clone(&self.managed_gateway),
+        }
+    }
+
+    pub fn with_managed_gateway(&self, gateway: Arc<dyn ManagedGateway>) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            providers: Arc::clone(&self.providers),
+            managed_gateway: gateway,
+        }
+    }
+
+    pub fn with_seams(
+        &self,
+        providers: Arc<MediaProviderRegistry>,
+        gateway: Arc<dyn ManagedGateway>,
+    ) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            providers,
+            managed_gateway: gateway,
         }
     }
 
     pub fn available(profile: &Path) -> bool {
         let config = media::media_config(profile).video_gen;
-        !config.provider.is_empty()
+        config.use_gateway
+            || !config.provider.is_empty()
             || !config.model.is_empty()
             || !config.fal.base_url.is_empty()
             || !config.xai.base_url.is_empty()
@@ -50,6 +88,7 @@ impl VideoGenerate {
                 "FAL_BASE_URL",
                 "FAL_QUEUE_BASE_URL",
                 "FAL_VIDEO_MODEL",
+                "FAL_QUEUE_GATEWAY_URL",
                 "XAI_API_KEY",
                 "XAI_BASE_URL",
                 "OPENROUTER_API_KEY",
@@ -77,7 +116,7 @@ impl VideoGenerate {
                 }
             });
         };
-        let caps = capabilities(&config, &self.profile, &provider);
+        let caps = self.capabilities_for(&config, &provider);
         let can_i2v = caps.modalities.contains(&"image");
         if can_i2v && !caps.modalities.contains(&"text") {
             parts.push("- image-to-video only: image_url is REQUIRED".to_owned());
@@ -168,6 +207,16 @@ impl VideoGenerate {
         })
     }
 
+    fn capabilities_for(&self, config: &VideoGenConfig, provider: &str) -> Capabilities {
+        if matches!(provider, "fal" | "xai" | "openrouter") {
+            return capabilities(config, &self.profile, provider);
+        }
+        if let Some(provider_impl) = self.providers.video(provider) {
+            return capabilities_from_value(&provider_impl.capabilities());
+        }
+        capabilities(config, &self.profile, provider)
+    }
+
     pub async fn invoke(&self, arguments: &Value) -> String {
         let config = media::media_config(&self.profile).video_gen;
         let prompt = arguments
@@ -177,8 +226,16 @@ impl VideoGenerate {
             .trim()
             .to_owned();
         let configured_provider = config.provider.trim().to_ascii_lowercase();
-        let provider = resolve_provider(&config, &self.profile);
-        let error_provider = configured_provider.clone();
+        let selection = media_providers::selection_name(&config.provider, config.use_gateway);
+        let provider = match selection.as_deref() {
+            Some("nous") => Some("fal".to_owned()),
+            _ => resolve_provider(&config, &self.profile),
+        };
+        let error_provider = if !configured_provider.is_empty() {
+            configured_provider.clone()
+        } else {
+            selection.clone().unwrap_or_default()
+        };
         let fail = |error: String, error_type: &str, model: String| -> String {
             let mut value = json!({
                 "success": false,
@@ -209,7 +266,13 @@ impl VideoGenerate {
                 String::new(),
             );
         };
-        if !matches!(provider.as_str(), "fal" | "xai" | "openrouter") {
+        let builtin_provider = matches!(provider.as_str(), "fal" | "xai" | "openrouter");
+        let external_provider = if builtin_provider {
+            None
+        } else {
+            self.providers.video(&provider)
+        };
+        if !builtin_provider && external_provider.is_none() {
             return fail(
                 format!(
                     "video_gen.provider='{provider}' is set but no plugin registered that name. Run `hermes plugins list` to see installed video gen backends, or `hermes tools` → Video Generation to pick one."
@@ -232,7 +295,13 @@ impl VideoGenerate {
                 String::new(),
             );
         }
-        let model = configured_model(&config, &self.profile, &provider);
+        let mut model = configured_model(&config, &self.profile, &provider);
+        if !builtin_provider
+            && model.trim().is_empty()
+            && let Some(provider_impl) = &external_provider
+        {
+            model = provider_impl.default_model().unwrap_or_default();
+        }
         let duration = coerce_int(arguments.get("duration"));
         let aspect_ratio = arguments
             .get("aspect_ratio")
@@ -287,23 +356,45 @@ impl VideoGenerate {
                 Err(error) => return fail(error, "io_error", model),
             }
         }
-        let reference_image_urls =
+        let mut reference_image_urls =
             (!reference_image_urls.is_empty()).then_some(reference_image_urls);
-        if provider == "fal" {
-            let total: usize = image_url.iter().map(String::len).sum::<usize>()
-                + reference_image_urls
-                    .as_ref()
-                    .map(|items| items.iter().map(String::len).sum::<usize>())
-                    .unwrap_or(0);
-            if total > MAX_INLINE_IMAGE_CHARS {
+        let inline_budget = if provider == "fal" {
+            Some(MAX_INLINE_IMAGE_CHARS)
+        } else {
+            external_provider.as_ref().and_then(|provider_impl| {
+                media_providers::video_inline_budget(provider_impl.as_ref())
+            })
+        };
+        if let Some(budget) = inline_budget {
+            let mut all: Vec<String> = Vec::new();
+            let had_image = image_url.is_some();
+            if let Some(url) = image_url.take() {
+                all.push(url);
+            }
+            if let Some(refs) = reference_image_urls.take() {
+                all.extend(refs);
+            }
+            let fitted = crate::image_codec::fit_inline_budget(&all, budget);
+            let total: usize = fitted
+                .iter()
+                .filter(|url| url.starts_with("data:"))
+                .map(String::len)
+                .sum();
+            if total > budget {
                 return fail(
                     format!(
-                        "Inline source images exceed the video provider request budget ({total} > {MAX_INLINE_IMAGE_CHARS} chars). Use smaller source images."
+                        "Inline source images exceed the video provider request budget ({total} > {budget} chars) even after downscaling. Use smaller source images."
                     ),
                     "source_too_large",
                     model,
                 );
             }
+            let mut iter = fitted.into_iter();
+            if had_image {
+                image_url = iter.next();
+            }
+            let refs: Vec<String> = iter.collect();
+            reference_image_urls = (!refs.is_empty()).then_some(refs);
         }
         let result = match provider.as_str() {
             "fal" => {
@@ -363,7 +454,27 @@ impl VideoGenerate {
                 )
                 .await
             }
-            _ => unreachable!(),
+            _ => {
+                let provider_impl = external_provider.expect("external provider checked");
+                self.generate_external(
+                    provider_impl,
+                    &model,
+                    &prompt,
+                    image_url.take(),
+                    reference_image_urls.as_deref(),
+                    duration,
+                    &aspect_ratio,
+                    &resolution,
+                    negative_prompt.as_deref(),
+                    audio,
+                    seed,
+                    arguments
+                        .get("upscale")
+                        .and_then(Value::as_bool)
+                        .or(Some(false)),
+                )
+                .await
+            }
         };
         match result {
             Ok(mut value) => {
@@ -372,6 +483,83 @@ impl VideoGenerate {
             }
             Err((error, error_type)) => fail(error, error_type, model),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn generate_external(
+        &self,
+        provider: Arc<dyn VideoGenProvider>,
+        model: &str,
+        prompt: &str,
+        image_url: Option<String>,
+        reference_image_urls: Option<&[String]>,
+        duration: Option<i64>,
+        aspect_ratio: &str,
+        resolution: &str,
+        negative_prompt: Option<&str>,
+        audio: Option<bool>,
+        seed: Option<i64>,
+        upscale: Option<bool>,
+    ) -> Result<Value, (String, &'static str)> {
+        let name = provider.name().trim().to_owned();
+        let modality = if image_url.is_some() {
+            "image"
+        } else if reference_image_urls.is_some() {
+            "reference"
+        } else {
+            "text"
+        };
+        let request = VideoGenRequest {
+            prompt: prompt.to_owned(),
+            model: (!model.trim().is_empty()).then(|| model.trim().to_owned()),
+            image_url: image_url.clone(),
+            reference_image_urls: reference_image_urls.map(|items| items.to_vec()),
+            duration,
+            aspect_ratio: aspect_ratio.to_owned(),
+            resolution: resolution.to_owned(),
+            negative_prompt: negative_prompt.map(str::to_owned),
+            audio,
+            seed,
+            upscale,
+        };
+        let result = provider
+            .generate(request)
+            .await
+            .map_err(|failure: ProviderFailure| {
+                (
+                    format!("Provider '{name}' error: {}", failure.error),
+                    static_video_error_type(&failure.error_type),
+                )
+            })?;
+        let Some(mut object) = result.as_object().cloned() else {
+            return Err((
+                "Provider returned a non-dict result".to_owned(),
+                "provider_contract",
+            ));
+        };
+        object.entry("success".to_owned()).or_insert(json!(true));
+        object.entry("video".to_owned()).or_insert(Value::Null);
+        object.insert("provider".to_owned(), json!(name));
+        object.entry("model".to_owned()).or_insert(json!(model));
+        object.entry("prompt".to_owned()).or_insert(json!(prompt));
+        object
+            .entry("modality".to_owned())
+            .or_insert(json!(modality));
+        object
+            .entry("aspect_ratio".to_owned())
+            .or_insert(json!(aspect_ratio));
+        object
+            .entry("duration".to_owned())
+            .or_insert(json!(duration.unwrap_or(0)));
+        if object.get("success") == Some(&json!(false)) {
+            object
+                .entry("error".to_owned())
+                .or_insert(json!("provider error"));
+            object
+                .entry("error_type".to_owned())
+                .or_insert(json!("provider_error"));
+        }
+        Ok(Value::Object(object))
     }
 
     async fn inline_source(&self, source: &str, provider: &str) -> Result<String, String> {
@@ -443,13 +631,36 @@ impl VideoGenerate {
             &["FAL_BASE_URL", "FAL_QUEUE_BASE_URL"],
             DEFAULT_FAL_BASE_URL,
         );
-        let api_key = media::profile_env(&self.profile, "FAL_KEY");
+        let direct_key = media::profile_env(&self.profile, "FAL_KEY");
+        let selection = media_providers::selection_name(&config.provider, config.use_gateway);
+        if selection.as_deref() == Some("fal") && direct_key.is_none() && !is_loopback(&base_url) {
+            return Err((
+                media_providers::selection_error("video_gen", "fal", "FAL_KEY is not set"),
+                "auth_required",
+            ));
+        }
+        let managed_route = media_providers::resolve_fal_gateway(
+            &self.profile,
+            "video_gen",
+            selection.as_deref(),
+            self.managed_gateway.as_ref(),
+            direct_key.is_some() || is_loopback(&base_url),
+        )
+        .map_err(|error| (error, "auth_required"))?;
+        let api_key = match &managed_route {
+            Some(route) => Some(route.user_token.clone()),
+            None => direct_key,
+        };
         if api_key.is_none() && !is_loopback(&base_url) {
             return Err((
                 "No FAL backend available. Either set FAL_KEY (run `hermes tools` → Video Generation → FAL to configure) or sign in to Nous (`hermes setup`) for managed gateway access.".to_owned(),
                 "auth_required",
             ));
         }
+        let (effective_base_url, managed) = match &managed_route {
+            Some(route) => (route.gateway_origin.clone(), true),
+            None => (base_url.clone(), false),
+        };
         let payload = build_family_payload(
             &family,
             prompt,
@@ -462,11 +673,13 @@ impl VideoGenerate {
             seed,
         );
         let result = fal_video_submit(
-            &base_url,
+            &effective_base_url,
             api_key.as_deref(),
             endpoint,
             &payload,
             Duration::from_secs(240),
+            managed,
+            self.managed_gateway.as_ref(),
         )
         .await
         .map_err(|error| (format!("FAL video generation failed: {error}"), "api_error"))?;
@@ -485,11 +698,13 @@ impl VideoGenerate {
                 "upscale_factor": 2
             });
             if let Ok(up) = fal_video_submit(
-                &base_url,
+                &effective_base_url,
                 api_key.as_deref(),
                 "fal-ai/seedvr/upscale/video",
                 &upscale_payload,
                 Duration::from_secs(240),
+                managed,
+                self.managed_gateway.as_ref(),
             )
             .await
                 && let Some(url) = up.url
@@ -497,6 +712,12 @@ impl VideoGenerate {
                 final_url = url;
                 upscaled = true;
             }
+        }
+        if config.fal.download_output
+            && let Some(path) =
+                download_video_output(&self.profile, "fal", &effective_base_url, &final_url).await
+        {
+            final_url = path.display().to_string();
         }
         let payload_duration = payload
             .get("duration")
@@ -724,9 +945,16 @@ impl VideoGenerate {
                 "empty_response",
             ));
         };
+        let mut video_ref = public_video_url.to_owned();
+        if config.xai.download_output
+            && let Some(path) =
+                download_video_output(&self.profile, "xai", &base_url, public_video_url).await
+        {
+            video_ref = path.display().to_string();
+        }
         Ok(json!({
             "success": true,
-            "video": public_video_url,
+            "video": video_ref,
             "model": body.get("model").and_then(Value::as_str).unwrap_or(&model),
             "prompt": prompt,
             "modality": modality,
@@ -989,8 +1217,73 @@ fn coerce_bool(value: Option<&Value>) -> Option<bool> {
     }
 }
 
+/// Best-effort output download into `<profile>/cache/generated/videos`. On a loopback provider
+/// endpoint only loopback output URLs are fetched (a local fake gateway never causes a public
+/// network fetch); failures fall back to returning the URL untouched.
+async fn download_video_output(
+    profile: &Path,
+    provider: &str,
+    provider_base_url: &str,
+    url: &str,
+) -> Option<PathBuf> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return None;
+    }
+    let provider_loopback = is_loopback(provider_base_url);
+    if provider_loopback && !is_loopback(url) {
+        return None;
+    }
+    let (bytes, content_type) =
+        media::download_url(profile, url, 200 * 1024 * 1024, Duration::from_secs(60))
+            .await
+            .ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let directory = profile.join("cache/generated/videos");
+    std::fs::create_dir_all(&directory).ok()?;
+    let extension = match content_type.as_deref() {
+        Some("video/webm") => "webm",
+        Some("video/quicktime") => "mov",
+        Some("video/x-matroska") => "mkv",
+        _ if bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) => "webm",
+        _ if url.to_ascii_lowercase().contains(".webm") => "webm",
+        _ if url.to_ascii_lowercase().contains(".mov") => "mov",
+        _ => "mp4",
+    };
+    let path = directory.join(format!(
+        "{provider}-video-{}.{extension}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::write(&path, &bytes).ok()?;
+    Some(std::fs::canonicalize(&path).unwrap_or(path))
+}
+
+fn static_video_error_type(error_type: &str) -> &'static str {
+    match error_type {
+        "provider_not_registered" => "provider_not_registered",
+        "provider_contract" => "provider_contract",
+        "provider_exception" => "provider_exception",
+        "provider_error" => "provider_error",
+        "auth_required" => "auth_required",
+        "missing_credentials" => "missing_credentials",
+        "invalid_request" | "invalid_argument" => "invalid_request",
+        "api_error" => "api_error",
+        "modality_unsupported" => "modality_unsupported",
+        "empty_response" => "empty_response",
+        "timeout" => "timeout",
+        "job_failed" => "job_failed",
+        "no_model" => "no_model",
+        "too_many_references" => "too_many_references",
+        _ => "provider_error",
+    }
+}
+
 pub fn resolve_provider(config: &VideoGenConfig, profile: &Path) -> Option<String> {
     let explicit = config.provider.trim().to_ascii_lowercase();
+    if config.use_gateway {
+        return Some("nous".to_owned());
+    }
     if !explicit.is_empty() {
         return Some(explicit);
     }
@@ -1374,6 +1667,75 @@ struct Capabilities {
     max_reference_images: usize,
 }
 
+fn capabilities_from_value(value: &Value) -> Capabilities {
+    let strings = |key: &str, default: &[&str]| -> Vec<String> {
+        value
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|items| !items.is_empty())
+            .unwrap_or_else(|| default.iter().map(|item| (*item).to_owned()).collect())
+    };
+    let modalities = value
+        .get("modalities")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|text| match text {
+                    "image" => "image",
+                    _ => "text",
+                })
+                .collect::<Vec<_>>()
+        })
+        .filter(|items| !items.is_empty())
+        .unwrap_or_else(|| vec!["text"]);
+    Capabilities {
+        modalities,
+        aspect_ratios: strings("aspect_ratios", &COMMON_ASPECT_RATIOS),
+        resolutions: strings("resolutions", &COMMON_RESOLUTIONS),
+        min_duration: value
+            .get("min_duration")
+            .and_then(Value::as_i64)
+            .unwrap_or(1),
+        max_duration: value
+            .get("max_duration")
+            .and_then(Value::as_i64)
+            .unwrap_or(10),
+        supports_audio: value
+            .get("supports_audio")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        audio_always_on: value
+            .get("audio_always_on")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        supports_negative_prompt: value
+            .get("supports_negative_prompt")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        supports_seed: value
+            .get("supports_seed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        supports_upscale: value
+            .get("supports_upscale")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        max_reference_images: value
+            .get("max_reference_images")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize,
+    }
+}
+
 fn capabilities(config: &VideoGenConfig, profile: &Path, provider: &str) -> Capabilities {
     if provider == "fal" {
         let model = configured_model(config, profile, "fal");
@@ -1512,12 +1874,15 @@ struct FalVideo {
     url: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fal_video_submit(
     base_url: &str,
     api_key: Option<&str>,
     endpoint: &str,
     payload: &Value,
     timeout: Duration,
+    managed: bool,
+    gateway: &dyn ManagedGateway,
 ) -> Result<FalVideo, String> {
     let client = reqwest::Client::builder()
         .timeout(timeout)
@@ -1525,17 +1890,55 @@ async fn fal_video_submit(
         .map_err(|error| error.to_string())?;
     let endpoint = endpoint.trim_start_matches('/');
     let url = format!("{}/{}", base_url.trim_end_matches('/'), endpoint);
-    let mut request = client
-        .post(&url)
-        .header("x-idempotency-key", uuid::Uuid::new_v4().to_string())
-        .json(payload);
-    if let Some(key) = api_key.filter(|key| !key.is_empty()) {
-        request = request.header("Authorization", format!("Key {key}"));
+    let mut submitted = None;
+    for attempt in 0..2 {
+        let mut request = client
+            .post(&url)
+            .header("x-idempotency-key", uuid::Uuid::new_v4().to_string())
+            .json(payload);
+        if let Some(key) = api_key.filter(|key| !key.is_empty()) {
+            request = request.header("Authorization", format!("Key {key}"));
+        }
+        let response = request.send().await.map_err(request_error)?;
+        let status = response.status();
+        let bytes = media::read_body_bounded(response, media::MAX_RESPONSE_BYTES).await?;
+        if status.as_u16() == 429 && attempt == 0 {
+            let body_text = String::from_utf8_lossy(&bytes);
+            if let Some(retry_after) = media_providers::retry_after_seconds(&body_text)
+                && retry_after <= 30.0
+            {
+                if retry_after > 0.0 {
+                    tokio::time::sleep(Duration::from_secs_f64(retry_after)).await;
+                }
+                continue;
+            }
+            if managed {
+                return Err(gateway
+                    .translate_fal_error("endpoint", endpoint, 429, &body_text, true)
+                    .unwrap_or_else(|| {
+                        media_providers::managed_fal_rate_limit_message(
+                            "endpoint",
+                            endpoint,
+                            media_providers::retry_after_seconds(&body_text),
+                        )
+                    }));
+            }
+        }
+        submitted = Some((status, bytes));
+        break;
     }
-    let response = request.send().await.map_err(request_error)?;
-    let status = response.status();
-    let bytes = media::read_body_bounded(response, media::MAX_RESPONSE_BYTES).await?;
+    let Some((status, bytes)) = submitted else {
+        return Err("FAL request failed after retry".to_owned());
+    };
     if !status.is_success() {
+        if managed {
+            let body_text = String::from_utf8_lossy(&bytes);
+            if let Some(translated) =
+                gateway.translate_fal_error("endpoint", endpoint, status.as_u16(), &body_text, true)
+            {
+                return Err(translated);
+            }
+        }
         return Err(format!(
             "HTTP {}: {}",
             status.as_u16(),

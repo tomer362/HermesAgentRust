@@ -172,6 +172,15 @@ async fn handler(
     if method == Method::PUT && path.contains("/typing/") {
         return axum::Json(json!({})).into_response();
     }
+    if method == Method::POST && path.contains("/join/") {
+        return axum::Json(json!({"room_id": path.split("/join/").nth(1)})).into_response();
+    }
+    if method == Method::GET && path.contains("/account_data/m.direct") {
+        return axum::Json(json!({})).into_response();
+    }
+    if method == Method::PUT && path.contains("/account_data/m.direct") {
+        return axum::Json(json!({})).into_response();
+    }
     (
         StatusCode::NOT_FOUND,
         axum::Json(json!({"errcode": "M_NOT_FOUND", "error": "not found"})),
@@ -877,4 +886,195 @@ fn registry_entry_delivery_ledger_and_target_parse() {
     assert_eq!(rows[0].platform.as_deref(), Some("matrix"));
     assert_eq!(rows[0].chat_id.as_deref(), Some("!room:example.org"));
     assert_eq!(rows[0].state, hermes_sqlite::DeliveryState::Delivered);
+}
+
+#[test]
+fn outbound_html_sanitizer_and_room_identity_helpers() {
+    let html = markdown_to_matrix_html("**bold** $x^2$ [x](javascript:alert(1))");
+    assert!(html.contains("<strong>bold</strong>"));
+    assert!(html.contains("data-mx-maths=\"x^2\""));
+    assert!(!html.contains("<a href=\"javascript"));
+    let clean = sanitize_matrix_html("<script>alert(1)</script><b onclick=\"evil()\">ok</b>");
+    assert!(!clean.contains("script") && !clean.contains("onclick"));
+    assert!(clean.contains("<b>ok</b>"));
+
+    let sync = json!({
+        "rooms": {
+            "join": {
+                "!room:example.org": {
+                    "state": {"events": [
+                        {"type": "m.room.name", "state_key": "", "content": {"name": "Team Room"}},
+                        {"type": "m.room.canonical_alias", "state_key": "", "content": {"alias": "#team:example.org"}},
+                        {"type": "m.room.member", "state_key": "@bot:example.org", "content": {"membership": "join"}},
+                        {"type": "m.room.member", "state_key": "@alice:example.org", "content": {"membership": "join"}},
+                        {"type": "m.room.member", "state_key": "@bob:example.org", "content": {"membership": "join"}},
+                    ]},
+                    "timeline": {"events": [
+                        {"event_id": "$g1", "type": "m.room.message", "sender": "@alice:example.org",
+                         "content": {"msgtype": "m.text", "body": "@bot:example.org hi", "m.mentions": {"user_ids": ["@bot:example.org"]}}},
+                    ]},
+                },
+                "!unnamed:example.org": {
+                    "state": {"events": [
+                        {"type": "m.room.member", "state_key": "@bot:example.org", "content": {"membership": "join"}},
+                        {"type": "m.room.member", "state_key": "@alice:example.org", "content": {"membership": "join"}},
+                    ]},
+                    "timeline": {"events": []},
+                },
+            },
+            "invite": {
+                "!invited:example.org": {
+                    "invite_state": {"events": [
+                        {"type": "m.room.member", "state_key": "@bot:example.org", "sender": "@alice:example.org",
+                         "content": {"membership": "invite", "is_direct": true}},
+                        {"type": "m.room.member", "state_key": "@alice:example.org", "sender": "@alice:example.org",
+                         "content": {"membership": "join"}},
+                    ]},
+                },
+            },
+        },
+    });
+    let events = parse_sync(
+        &sync,
+        "@bot:example.org",
+        &config("http://x"),
+        &BTreeMap::new(),
+    );
+    assert_eq!(events[0].source.chat_name.as_deref(), Some("Team Room"));
+    assert_eq!(
+        room_display_name(&sync, "!room:example.org").as_deref(),
+        Some("Team Room")
+    );
+    assert_eq!(room_display_name(&sync, "!unnamed:example.org"), None);
+    assert_eq!(
+        pending_invites(&sync, "@bot:example.org"),
+        vec![MatrixInvite {
+            room_id: "!invited:example.org".to_owned(),
+            inviter: "@alice:example.org".to_owned(),
+            is_direct: true,
+        }]
+    );
+    assert!(pending_invites(&sync, "").is_empty());
+}
+
+#[tokio::test]
+async fn outbound_html_formats_messages_and_edits() {
+    let (fake, base) = matrix_server().await;
+    let platform = MatrixPlatform::new(config(&base)).unwrap();
+    assert!(platform.connect().await.unwrap());
+    let sent = platform
+        .send(
+            "!room:example.org",
+            "**bold** and [docs](https://example.com)",
+            None,
+            None,
+        )
+        .await;
+    assert!(sent.success, "{:?}", sent.error);
+    let call = fake
+        .calls_matching("PUT", "/send/m.room.message/")
+        .pop()
+        .unwrap();
+    assert_eq!(call.body["format"], json!("org.matrix.custom.html"));
+    assert_eq!(
+        call.body["formatted_body"],
+        json!("<strong>bold</strong> and <a href=\"https://example.com\">docs</a>")
+    );
+    assert_eq!(
+        call.body["body"],
+        json!("**bold** and [docs](https://example.com)")
+    );
+
+    // Plain text keeps the legacy body-only content.
+    assert!(
+        platform
+            .send("!room:example.org", "plain text", None, None)
+            .await
+            .success
+    );
+    let plain = fake
+        .calls_matching("PUT", "/send/m.room.message/")
+        .pop()
+        .unwrap();
+    assert!(plain.body.get("format").is_none());
+    assert!(plain.body.get("formatted_body").is_none());
+
+    let edited = platform
+        .edit_message("!room:example.org", "$m1", "**new**")
+        .await;
+    assert!(edited.success);
+    let edit = fake
+        .calls_matching("PUT", "/send/m.room.message/")
+        .pop()
+        .unwrap();
+    assert_eq!(edit.body["format"], json!("org.matrix.custom.html"));
+    assert_eq!(edit.body["formatted_body"], json!("* <strong>new</strong>"));
+    assert_eq!(
+        edit.body["m.new_content"]["formatted_body"],
+        json!("<strong>new</strong>")
+    );
+}
+
+#[tokio::test]
+async fn invite_auto_join_is_authorized_and_records_direct_room() {
+    let (fake, base) = matrix_server().await;
+    let platform = MatrixPlatform::new(config(&base))
+        .unwrap()
+        .with_env(Arc::new(|name: &str| {
+            (name == "MATRIX_ALLOWED_USERS").then(|| "@alice:example.org".to_owned())
+        }));
+    assert!(platform.connect().await.unwrap());
+    let sync = json!({
+        "next_batch": "s1",
+        "rooms": {
+            "join": {},
+            "invite": {
+                "!allowed:example.org": {"invite_state": {"events": [
+                    {"type": "m.room.member", "state_key": "@bot:example.org", "sender": "@alice:example.org",
+                     "content": {"membership": "invite", "is_direct": true}},
+                ]}},
+                "!denied:example.org": {"invite_state": {"events": [
+                    {"type": "m.room.member", "state_key": "@bot:example.org", "sender": "@mallory:example.org",
+                     "content": {"membership": "invite"}},
+                ]}},
+            },
+        },
+    });
+    fake.syncs.lock().unwrap().push_back(sync);
+    let (sender, _receiver) = mpsc::channel(4);
+    platform.run_sync_once(None, &sender).await.unwrap();
+    let joins = fake.calls_matching("POST", "/join/");
+    assert_eq!(joins.len(), 1);
+    assert!(joins[0].path.contains("%21allowed%3Aexample.org"));
+    assert!(joins[0].authorized);
+    let puts = fake.calls_matching("PUT", "/account_data/m.direct");
+    assert_eq!(puts.len(), 1);
+    assert_eq!(
+        puts[0].body["@alice:example.org"],
+        json!(["!allowed:example.org"])
+    );
+
+    // Disabling auto-join via extra leaves invites untouched.
+    let (fake, base) = matrix_server().await;
+    let mut extra = BTreeMap::new();
+    extra.insert("auto_join_invites".into(), json!(false));
+    let platform = MatrixPlatform::new(config(&base))
+        .unwrap()
+        .with_extra(extra)
+        .with_env(Arc::new(|name: &str| {
+            (name == "MATRIX_ALLOW_ALL_USERS").then(|| "true".to_owned())
+        }));
+    assert!(platform.connect().await.unwrap());
+    fake.syncs.lock().unwrap().push_back(json!({
+        "next_batch": "s1",
+        "rooms": {"join": {}, "invite": {
+            "!allowed:example.org": {"invite_state": {"events": [
+                {"type": "m.room.member", "state_key": "@bot:example.org", "sender": "@alice:example.org",
+                 "content": {"membership": "invite"}},
+            ]}},
+        }},
+    }));
+    let (sender, _receiver) = mpsc::channel(4);
+    platform.run_sync_once(None, &sender).await.unwrap();
+    assert!(fake.calls_matching("POST", "/join/").is_empty());
 }

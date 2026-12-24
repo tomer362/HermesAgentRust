@@ -7,6 +7,7 @@
 //! malformed section keeps the upstream defaults; a wrong-typed scalar falls back to the
 //! default for that key.
 
+use std::collections::BTreeMap;
 use std::io;
 
 use saphyr::{Scalar, Yaml};
@@ -70,6 +71,191 @@ fn mapping<'doc, 'input>(node: &'doc Yaml<'input>, name: &str) -> Option<&'doc Y
     field(node, name).filter(|child| child.is_mapping())
 }
 
+fn mapping_entries<'doc, 'input>(node: &'doc Yaml<'input>) -> Vec<(String, &'doc Yaml<'input>)> {
+    let Some(mapping) = node.as_mapping() else {
+        return Vec::new();
+    };
+    mapping
+        .iter()
+        .filter_map(|(key, value)| match scalar(key) {
+            Some(Scalar::String(name)) => Some((name.trim().to_owned(), value)),
+            _ => None,
+        })
+        .filter(|(name, _)| !name.is_empty())
+        .collect()
+}
+
+fn string_list(node: Option<&Yaml<'_>>) -> Vec<String> {
+    node.and_then(|node| node.as_sequence())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(scalar)
+                .filter_map(|value| match value {
+                    Scalar::String(text) => Some(text.trim().to_owned()),
+                    _ => None,
+                })
+                .filter(|text| !text.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `tts.providers.<name>` / `stt.providers.<name>` command provider declaration (or the
+/// legacy `<section>.<name>` block for a non-builtin name).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CommandProviderConfig {
+    pub provider_type: String,
+    pub command: String,
+    pub timeout_secs: Option<f64>,
+    pub format: Option<String>,
+    pub output_format: Option<String>,
+    pub max_text_length: Option<usize>,
+    pub voice_compatible: bool,
+    pub env_passthrough: Vec<String>,
+    pub normalize: bool,
+    pub language: Option<String>,
+    pub model: Option<String>,
+    pub voice: Option<String>,
+    pub speed: Option<f64>,
+}
+
+impl CommandProviderConfig {
+    /// A command provider has an empty or `command` type and a non-empty command template.
+    pub fn is_command(&self) -> bool {
+        matches!(
+            self.provider_type.trim().to_ascii_lowercase().as_str(),
+            "" | "command"
+        ) && !self.command.trim().is_empty()
+    }
+
+    pub fn timeout_seconds(&self, default: f64) -> f64 {
+        self.timeout_secs
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .unwrap_or(default)
+    }
+
+    pub fn output_format(&self, allowed: &[&str], default: &str) -> String {
+        let candidate = self
+            .format
+            .as_deref()
+            .or(self.output_format.as_deref())
+            .unwrap_or(default)
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        if allowed.contains(&candidate.as_str()) {
+            candidate
+        } else {
+            default.to_owned()
+        }
+    }
+}
+
+fn parse_command_config(node: &Yaml<'_>) -> CommandProviderConfig {
+    let Some(_) = node.as_mapping() else {
+        return CommandProviderConfig::default();
+    };
+    CommandProviderConfig {
+        provider_type: string_or(field(node, "type"), ""),
+        command: string_or(field(node, "command"), ""),
+        timeout_secs: field(node, "timeout")
+            .or_else(|| field(node, "timeout_seconds"))
+            .and_then(|node| match scalar(node) {
+                Some(Scalar::FloatingPoint(value)) => Some(f64::from(value)),
+                Some(Scalar::Integer(value)) => Some(value as f64),
+                Some(Scalar::String(text)) => text.trim().parse::<f64>().ok(),
+                _ => None,
+            })
+            .filter(|value| value.is_finite() && *value > 0.0),
+        format: optional_string(field(node, "format")),
+        output_format: optional_string(field(node, "output_format")),
+        max_text_length: field(node, "max_text_length")
+            .and_then(scalar)
+            .and_then(|value| match value {
+                Scalar::Integer(number) if number > 0 => Some(number as usize),
+                Scalar::String(text) => text.trim().parse::<usize>().ok().filter(|n| *n > 0),
+                _ => None,
+            }),
+        voice_compatible: bool_or(field(node, "voice_compatible"), false),
+        env_passthrough: string_list(field(node, "env_passthrough")),
+        normalize: bool_or(field(node, "normalize"), false),
+        language: optional_string(field(node, "language")),
+        model: optional_string(field(node, "model")),
+        voice: optional_string(field(node, "voice")),
+        speed: field(node, "speed")
+            .and_then(scalar)
+            .and_then(|value| match value {
+                Scalar::FloatingPoint(number) => Some(f64::from(number)),
+                Scalar::Integer(number) => Some(number as f64),
+                Scalar::String(text) => text.trim().parse::<f64>().ok(),
+                _ => None,
+            })
+            .filter(|value| value.is_finite()),
+    }
+}
+
+fn parse_command_providers(
+    section: &Yaml<'_>,
+    builtins: &[&str],
+    known_sections: &[&str],
+) -> BTreeMap<String, CommandProviderConfig> {
+    let mut providers = BTreeMap::new();
+    if let Some(providers_node) = mapping(section, "providers") {
+        for (name, node) in mapping_entries(providers_node) {
+            let key = name.to_ascii_lowercase();
+            if builtins.contains(&key.as_str()) {
+                continue;
+            }
+            let config = parse_command_config(node);
+            providers.insert(key, config);
+        }
+    }
+    for (name, node) in mapping_entries(section) {
+        let key = name.to_ascii_lowercase();
+        if key == "providers"
+            || builtins.contains(&key.as_str())
+            || known_sections.contains(&key.as_str())
+            || providers.contains_key(&key)
+        {
+            continue;
+        }
+        if !node.is_mapping() {
+            continue;
+        }
+        let config = parse_command_config(node);
+        if config.is_command() {
+            providers.insert(key, config);
+        }
+    }
+    providers
+}
+
+const BUILTIN_TTS_PROVIDER_NAMES: [&str; 11] = [
+    "edge",
+    "elevenlabs",
+    "openai",
+    "minimax",
+    "xai",
+    "mistral",
+    "gemini",
+    "neutts",
+    "kittentts",
+    "piper",
+    "deepinfra",
+];
+
+const BUILTIN_STT_PROVIDER_NAMES: [&str; 8] = [
+    "local",
+    "local_command",
+    "groq",
+    "openai",
+    "mistral",
+    "xai",
+    "elevenlabs",
+    "deepinfra",
+];
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ImageOpenAiConfig {
     pub model: String,
@@ -89,6 +275,7 @@ pub struct ImageFalConfig {
 pub struct ImageGenConfig {
     pub provider: String,
     pub model: String,
+    pub use_gateway: bool,
     pub openai: ImageOpenAiConfig,
     pub fal: ImageFalConfig,
 }
@@ -103,6 +290,7 @@ impl ImageGenConfig {
         Self {
             provider: string_or(field(section, "provider"), ""),
             model: string_or(field(section, "model"), ""),
+            use_gateway: bool_or(field(section, "use_gateway"), false),
             openai: ImageOpenAiConfig {
                 model: string_or(openai.and_then(|node| field(node, "model")), ""),
                 base_url: string_or(openai.and_then(|node| field(node, "base_url")), ""),
@@ -122,12 +310,14 @@ impl ImageGenConfig {
 pub struct VideoFalConfig {
     pub model: String,
     pub base_url: String,
+    pub download_output: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VideoXaiConfig {
     pub model: String,
     pub base_url: String,
+    pub download_output: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -140,6 +330,7 @@ pub struct VideoOpenRouterConfig {
 pub struct VideoGenConfig {
     pub provider: String,
     pub model: String,
+    pub use_gateway: bool,
     pub fal: VideoFalConfig,
     pub xai: VideoXaiConfig,
     pub openrouter: VideoOpenRouterConfig,
@@ -156,13 +347,16 @@ impl VideoGenConfig {
         Self {
             provider: string_or(field(section, "provider"), ""),
             model: string_or(field(section, "model"), ""),
+            use_gateway: bool_or(field(section, "use_gateway"), false),
             fal: VideoFalConfig {
                 model: string_or(fal.and_then(|node| field(node, "model")), ""),
                 base_url: string_or(fal.and_then(|node| field(node, "base_url")), ""),
+                download_output: bool_or(fal.and_then(|node| field(node, "download_output")), true),
             },
             xai: VideoXaiConfig {
                 model: string_or(xai.and_then(|node| field(node, "model")), ""),
                 base_url: string_or(xai.and_then(|node| field(node, "base_url")), ""),
+                download_output: bool_or(xai.and_then(|node| field(node, "download_output")), true),
             },
             openrouter: VideoOpenRouterConfig {
                 model: string_or(openrouter.and_then(|node| field(node, "model")), ""),
@@ -240,6 +434,8 @@ pub struct TtsProviderConfig {
     pub model: String,
     pub voice_id: String,
     pub base_url: String,
+    pub speed: Option<f64>,
+    pub command: String,
     pub max_text_length: Option<usize>,
 }
 
@@ -247,6 +443,7 @@ pub struct TtsProviderConfig {
 pub struct TtsConfig {
     pub provider: String,
     pub speed: f64,
+    pub use_gateway: bool,
     pub openai: TtsOpenAiConfig,
     pub elevenlabs: TtsElevenlabsConfig,
     pub xai: TtsXaiConfig,
@@ -254,6 +451,8 @@ pub struct TtsConfig {
     pub minimax: TtsProviderConfig,
     pub mistral: TtsProviderConfig,
     pub edge: TtsProviderConfig,
+    pub deepinfra: TtsProviderConfig,
+    pub providers: BTreeMap<String, CommandProviderConfig>,
     pub provider_max_text_length: Option<usize>,
 }
 
@@ -262,6 +461,7 @@ impl Default for TtsConfig {
         Self {
             provider: "edge".to_owned(),
             speed: 1.0,
+            use_gateway: false,
             openai: TtsOpenAiConfig::default(),
             elevenlabs: TtsElevenlabsConfig::default(),
             xai: TtsXaiConfig::default(),
@@ -284,6 +484,11 @@ impl Default for TtsConfig {
                 voice_id: "en-US-AriaNeural".to_owned(),
                 ..TtsProviderConfig::default()
             },
+            deepinfra: TtsProviderConfig {
+                voice_id: "default".to_owned(),
+                ..TtsProviderConfig::default()
+            },
+            providers: BTreeMap::new(),
             provider_max_text_length: None,
         }
     }
@@ -311,9 +516,40 @@ impl TtsConfig {
         let minimax = mapping(section, "minimax");
         let mistral = mapping(section, "mistral");
         let edge = mapping(section, "edge");
+        let deepinfra = mapping(section, "deepinfra");
+        let speed_value = |node: Option<&Yaml<'_>>| -> Option<f64> {
+            field(node?, "speed")
+                .and_then(scalar)
+                .and_then(|value| match value {
+                    Scalar::FloatingPoint(number) => Some(f64::from(number)),
+                    Scalar::Integer(number) => Some(number as f64),
+                    Scalar::String(text) => text.trim().parse::<f64>().ok(),
+                    _ => None,
+                })
+                .filter(|value| value.is_finite())
+        };
+        let providers = parse_command_providers(
+            section,
+            &BUILTIN_TTS_PROVIDER_NAMES,
+            &[
+                "provider",
+                "speed",
+                "use_gateway",
+                "openai",
+                "elevenlabs",
+                "xai",
+                "gemini",
+                "minimax",
+                "mistral",
+                "edge",
+                "deepinfra",
+                "providers",
+            ],
+        );
         Self {
             provider: string_or(field(section, "provider"), &default.provider),
             speed: f64_or(field(section, "speed"), default.speed),
+            use_gateway: bool_or(field(section, "use_gateway"), false),
             openai: TtsOpenAiConfig {
                 model: string_or(
                     openai.and_then(|node| field(node, "model")),
@@ -366,6 +602,8 @@ impl TtsConfig {
                     &default.gemini.voice_id,
                 ),
                 base_url: string_or(gemini.and_then(|node| field(node, "base_url")), ""),
+                speed: speed_value(gemini),
+                command: string_or(gemini.and_then(|node| field(node, "command")), ""),
                 max_text_length: text_len(gemini),
             },
             minimax: TtsProviderConfig {
@@ -378,6 +616,8 @@ impl TtsConfig {
                     &default.minimax.voice_id,
                 ),
                 base_url: string_or(minimax.and_then(|node| field(node, "base_url")), ""),
+                speed: speed_value(minimax),
+                command: string_or(minimax.and_then(|node| field(node, "command")), ""),
                 max_text_length: text_len(minimax),
             },
             mistral: TtsProviderConfig {
@@ -386,10 +626,13 @@ impl TtsConfig {
                     &default.mistral.model,
                 ),
                 voice_id: string_or(
-                    mistral.and_then(|node| field(node, "voice_id")),
+                    mistral
+                        .and_then(|node| field(node, "voice_id").or_else(|| field(node, "voice"))),
                     &default.mistral.voice_id,
                 ),
                 base_url: string_or(mistral.and_then(|node| field(node, "base_url")), ""),
+                speed: speed_value(mistral),
+                command: string_or(mistral.and_then(|node| field(node, "command")), ""),
                 max_text_length: text_len(mistral),
             },
             edge: TtsProviderConfig {
@@ -397,16 +640,38 @@ impl TtsConfig {
                     edge.and_then(|node| field(node, "voice")),
                     &default.edge.voice_id,
                 ),
+                speed: speed_value(edge),
+                command: string_or(edge.and_then(|node| field(node, "command")), ""),
                 max_text_length: text_len(edge),
                 ..TtsProviderConfig::default()
             },
+            deepinfra: TtsProviderConfig {
+                model: string_or(deepinfra.and_then(|node| field(node, "model")), ""),
+                voice_id: string_or(
+                    deepinfra
+                        .and_then(|node| field(node, "voice").or_else(|| field(node, "voice_id"))),
+                    &default.deepinfra.voice_id,
+                ),
+                base_url: string_or(deepinfra.and_then(|node| field(node, "base_url")), ""),
+                speed: speed_value(deepinfra),
+                command: string_or(deepinfra.and_then(|node| field(node, "command")), ""),
+                max_text_length: text_len(deepinfra),
+            },
+            providers,
             provider_max_text_length: None,
         }
     }
 
     /// Upstream `PROVIDER_MAX_TEXT_LENGTH` plus the ElevenLabs model table and config overrides.
     pub fn max_text_length(&self, provider: &str) -> usize {
-        let provider_cfg = match provider {
+        let key = provider.trim().to_ascii_lowercase();
+        if !BUILTIN_TTS_PROVIDER_NAMES.contains(&key.as_str())
+            && let Some(command) = self.providers.get(&key)
+            && command.is_command()
+        {
+            return command.max_text_length.unwrap_or(5000);
+        }
+        let provider_cfg = match key.as_str() {
             "openai" => self.openai.max_text_length,
             "elevenlabs" => self.elevenlabs.max_text_length,
             "xai" => self.xai.max_text_length,
@@ -414,12 +679,13 @@ impl TtsConfig {
             "minimax" => self.minimax.max_text_length,
             "mistral" => self.mistral.max_text_length,
             "edge" => self.edge.max_text_length,
+            "deepinfra" => self.deepinfra.max_text_length,
             _ => None,
         };
         if let Some(limit) = provider_cfg {
             return limit;
         }
-        match provider {
+        match key.as_str() {
             "edge" => 5000,
             "openai" => 4096,
             "xai" => 15000,
@@ -432,6 +698,7 @@ impl TtsConfig {
                 "eleven_flash_v2_5" => 40000,
                 _ => 10000,
             },
+            "deepinfra" => 4000,
             _ => 4000,
         }
     }
@@ -475,6 +742,7 @@ pub struct SttConfig {
     pub enabled: bool,
     pub provider: String,
     pub provider_configured: bool,
+    pub use_gateway: bool,
     pub language: String,
     pub prompt: String,
     pub local: SttProviderConfig,
@@ -484,6 +752,7 @@ pub struct SttConfig {
     pub elevenlabs: SttProviderConfig,
     pub mistral: SttProviderConfig,
     pub deepinfra: SttProviderConfig,
+    pub providers: BTreeMap<String, CommandProviderConfig>,
 }
 
 impl Default for SttConfig {
@@ -492,6 +761,7 @@ impl Default for SttConfig {
             enabled: true,
             provider: "local".to_owned(),
             provider_configured: false,
+            use_gateway: false,
             language: "en".to_owned(),
             prompt: "Hermes, Teknium, Nous Research, kanban".to_owned(),
             local: SttProviderConfig {
@@ -513,6 +783,7 @@ impl Default for SttConfig {
                 ..SttProviderConfig::default()
             },
             deepinfra: SttProviderConfig::default(),
+            providers: BTreeMap::new(),
         }
     }
 }
@@ -532,10 +803,30 @@ impl SttConfig {
         let deepinfra = mapping(section, "deepinfra");
         let provider_configured = field(section, "provider").is_some();
         let provider = string_or(field(section, "provider"), &default.provider).to_lowercase();
+        let providers = parse_command_providers(
+            section,
+            &BUILTIN_STT_PROVIDER_NAMES,
+            &[
+                "enabled",
+                "provider",
+                "use_gateway",
+                "language",
+                "prompt",
+                "local",
+                "openai",
+                "groq",
+                "xai",
+                "elevenlabs",
+                "mistral",
+                "deepinfra",
+                "providers",
+            ],
+        );
         Self {
             enabled: bool_or(field(section, "enabled"), true),
             provider,
             provider_configured,
+            use_gateway: bool_or(field(section, "use_gateway"), false),
             language: string_or(field(section, "language"), &default.language),
             prompt: string_or(field(section, "prompt"), &default.prompt),
             local: SttProviderConfig {
@@ -604,6 +895,7 @@ impl SttConfig {
                 base_url: string_or(deepinfra.and_then(|node| field(node, "base_url")), ""),
                 max_text_length: None,
             },
+            providers,
         }
     }
 
@@ -865,5 +1157,76 @@ security:
         assert_eq!(config.stt.provider, "local");
         assert_eq!(config.image_gen.provider, "");
         assert!(MediaConfig::parse("a: [unclosed").is_err());
+    }
+
+    #[test]
+    fn parses_command_providers_deepinfra_gateway_and_output_download_keys() {
+        let document = r#"
+image_gen:
+  provider: nous
+  use_gateway: true
+video_gen:
+  provider: nous
+  fal:
+    download_output: false
+  xai:
+    download_output: false
+tts:
+  provider: piper-cli
+  deepinfra:
+    model: chatterbox
+    voice: clone
+    base_url: http://127.0.0.1:9
+  providers:
+    piper-cli:
+      type: command
+      command: "piper --out {output_path}"
+      timeout: 12
+      output_format: wav
+      max_text_length: 777
+      voice_compatible: true
+      env_passthrough: [MY_KEY]
+    openai:
+      command: "ignored builtin"
+  legacy-cli:
+    command: "legacy --out {output_path}"
+stt:
+  provider: fake-stt
+  use_gateway: true
+  providers:
+    fake-stt:
+      type: command
+      command: "fake --in {input_path}"
+      language: es
+      normalize: true
+  legacy-stt:
+    command: "legacy-stt {input_path}"
+"#;
+        let config = MediaConfig::parse(document).unwrap();
+        assert!(config.image_gen.use_gateway);
+        assert!(!config.video_gen.fal.download_output);
+        assert!(!config.video_gen.xai.download_output);
+        assert!(config.video_gen.openrouter.base_url.is_empty());
+        assert_eq!(config.tts.deepinfra.model, "chatterbox");
+        assert_eq!(config.tts.deepinfra.voice_id, "clone");
+        assert_eq!(config.tts.deepinfra.base_url, "http://127.0.0.1:9");
+        let piper = config.tts.providers.get("piper-cli").unwrap();
+        assert!(piper.is_command());
+        assert_eq!(piper.timeout_seconds(120.0), 12.0);
+        assert_eq!(piper.output_format(&["wav"], "mp3"), "wav");
+        assert_eq!(piper.max_text_length, Some(777));
+        assert!(piper.voice_compatible);
+        assert_eq!(piper.env_passthrough, vec!["MY_KEY"]);
+        assert!(!config.tts.providers.contains_key("openai"));
+        assert!(config.tts.providers.get("legacy-cli").unwrap().is_command());
+        assert_eq!(config.tts.max_text_length("piper-cli"), 777);
+        assert_eq!(config.tts.max_text_length("legacy-cli"), 5000);
+        assert!(config.stt.enabled);
+        assert!(config.stt.use_gateway);
+        let fake_stt = config.stt.providers.get("fake-stt").unwrap();
+        assert!(fake_stt.is_command());
+        assert_eq!(fake_stt.language.as_deref(), Some("es"));
+        assert!(fake_stt.normalize);
+        assert!(config.stt.providers.get("legacy-stt").unwrap().is_command());
     }
 }

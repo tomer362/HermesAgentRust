@@ -28,6 +28,12 @@ use crate::platform::{
 };
 use crate::registry::{PlatformEntry, PlatformSource};
 
+mod rate_limit;
+pub use rate_limit::{
+    AttachmentScheduler, BUCKET_CAPACITY, DEFAULT_RETRY_AFTER_SECONDS, MAX_ATTACHMENTS_PER_MSG,
+    MAX_ATTEMPTS, PACING_NOTICE_THRESHOLD_SECONDS,
+};
+
 type AuthzEnv = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 pub const MAX_MESSAGE_LENGTH: usize = 8000;
@@ -869,6 +875,7 @@ pub struct SignalPlatform {
     recipient_uuid: Mutex<HashMap<String, String>>,
     inbound_targets: Mutex<HashMap<(String, String), (String, i64)>>,
     pending_reactions: Mutex<HashMap<(String, String), bool>>,
+    attachment_scheduler: Mutex<AttachmentScheduler>,
     rpc_counter: AtomicU64,
     stop: Mutex<Option<CancellationToken>>,
 }
@@ -881,7 +888,7 @@ impl SignalPlatform {
         if config.account.trim().is_empty() {
             bail!("Signal requires an account (E.164 phone number)");
         }
-        let client = reqwest::Client::builder()
+        let client = crate::proxy::client_builder("SIGNAL_PROXY", None)
             .connect_timeout(Duration::from_secs(10))
             .build()
             .context("build the Signal HTTP client")?;
@@ -903,6 +910,7 @@ impl SignalPlatform {
             recipient_uuid: Mutex::default(),
             inbound_targets: Mutex::default(),
             pending_reactions: Mutex::default(),
+            attachment_scheduler: Mutex::new(AttachmentScheduler::default()),
             rpc_counter: AtomicU64::new(1),
             stop: Mutex::default(),
         })
@@ -928,6 +936,14 @@ impl SignalPlatform {
 
     #[must_use]
     pub fn with_extra(mut self, extra: BTreeMap<String, Value>) -> Self {
+        if let Some(configured) = extra.get("proxy_url").and_then(Value::as_str)
+            && !configured.trim().is_empty()
+            && let Ok(client) = crate::proxy::client_builder("SIGNAL_PROXY", Some(configured))
+                .connect_timeout(Duration::from_secs(10))
+                .build()
+        {
+            self.client = client;
+        }
         self.platform_config.extra = extra.clone();
         self
     }
@@ -1606,18 +1622,18 @@ impl SignalPlatform {
         Some((author, timestamp))
     }
 
-    async fn media_with(
+    async fn resolve_media_path(
         &self,
-        chat_id: &str,
         attachment: &MediaAttachment,
-        caption: Option<&str>,
-    ) -> SendResult {
+    ) -> Result<(PathBuf, Option<tempfile::NamedTempFile>), SendResult> {
         let location = attachment.location.trim();
         if location.is_empty() {
-            return SendResult::failed("media location is empty", SendErrorKind::BadFormat);
+            return Err(SendResult::failed(
+                "media location is empty",
+                SendErrorKind::BadFormat,
+            ));
         }
-        let mut temp_guard: Option<tempfile::NamedTempFile> = None;
-        let path: PathBuf = if location.starts_with("http://") || location.starts_with("https://") {
+        if location.starts_with("http://") || location.starts_with("https://") {
             let policy = FetchPolicy {
                 allow_private: self.allow_private_urls,
                 max_bytes: self.config.max_attachment_bytes,
@@ -1631,18 +1647,18 @@ impl SignalPlatform {
                     } else {
                         SendErrorKind::BadFormat
                     };
-                    return SendResult::failed(error, kind);
+                    return Err(SendResult::failed(error, kind));
                 }
             };
             if fetched.bytes.len() as u64 > self.config.max_attachment_bytes {
-                return SendResult::failed(
+                return Err(SendResult::failed(
                     format!(
                         "media exceeds Signal limit ({} > {} bytes)",
                         fetched.bytes.len(),
                         self.config.max_attachment_bytes
                     ),
                     SendErrorKind::TooLong,
-                );
+                ));
             }
             let mime = fetched
                 .content_type
@@ -1673,43 +1689,40 @@ impl SignalPlatform {
                     &extension,
                     &fetched.bytes,
                 ) {
-                    Ok(cached) => cached,
-                    Err(error) => {
-                        return SendResult::failed(
-                            format!("cannot cache media: {error}"),
-                            SendErrorKind::Unknown,
-                        );
-                    }
+                    Ok(cached) => Ok((cached, None)),
+                    Err(error) => Err(SendResult::failed(
+                        format!("cannot cache media: {error}"),
+                        SendErrorKind::Unknown,
+                    )),
                 }
             } else {
                 let mut temporary = match tempfile::NamedTempFile::new() {
                     Ok(file) => file,
                     Err(error) => {
-                        return SendResult::failed(
+                        return Err(SendResult::failed(
                             format!("cannot stage media: {error}"),
                             SendErrorKind::Unknown,
-                        );
+                        ));
                     }
                 };
                 use std::io::Write as _;
                 if let Err(error) = temporary.write_all(&fetched.bytes) {
-                    return SendResult::failed(
+                    return Err(SendResult::failed(
                         format!("cannot stage media: {error}"),
                         SendErrorKind::Unknown,
-                    );
+                    ));
                 }
                 let staged = temporary.path().to_owned();
-                temp_guard = Some(temporary);
-                staged
+                Ok((staged, Some(temporary)))
             }
         } else {
             let path_text = location.strip_prefix("file://").unwrap_or(location);
             let path = Path::new(path_text);
             if !path.is_file() {
-                return SendResult::failed(
+                return Err(SendResult::failed(
                     format!("File not found: {path_text}"),
                     SendErrorKind::NotFound,
-                );
+                ));
             }
             if let Some(policy) = &self.media_policy {
                 let now = std::time::SystemTime::now()
@@ -1717,30 +1730,52 @@ impl SignalPlatform {
                     .map(|duration| duration.as_secs_f64())
                     .unwrap_or(0.0);
                 if policy.validate(path_text, now).is_none() {
-                    return SendResult::failed(
+                    return Err(SendResult::failed(
                         format!("media delivery blocked by policy: {path_text}"),
                         SendErrorKind::Forbidden,
-                    );
+                    ));
                 }
             }
             let Ok(metadata) = std::fs::metadata(path) else {
-                return SendResult::failed(
+                return Err(SendResult::failed(
                     format!("Cannot read file {path_text}"),
                     SendErrorKind::Unknown,
-                );
+                ));
             };
             if metadata.len() > self.config.max_attachment_bytes {
-                return SendResult::failed(
+                return Err(SendResult::failed(
                     format!(
                         "media too large ({} > {} bytes)",
                         metadata.len(),
                         self.config.max_attachment_bytes
                     ),
                     SendErrorKind::TooLong,
-                );
+                ));
             }
-            path.to_owned()
+            Ok((path.to_owned(), None))
+        }
+    }
+
+    async fn media_with(
+        &self,
+        chat_id: &str,
+        attachment: &MediaAttachment,
+        caption: Option<&str>,
+    ) -> SendResult {
+        let (path, temp_guard) = match self.resolve_media_path(attachment).await {
+            Ok(resolved) => resolved,
+            Err(failed) => return failed,
         };
+        let now = epoch_secs();
+        let wait = self
+            .attachment_scheduler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .acquire_delay(1, now)
+            .unwrap_or(0.0);
+        if wait > 0.0 {
+            tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+        }
         let mut params = serde_json::Map::new();
         params.insert("account".to_owned(), json!(self.config.account));
         params.insert("message".to_owned(), json!(caption.unwrap_or_default()));
@@ -1751,8 +1786,135 @@ impl SignalPlatform {
         self.target_params(&mut params, chat_id, true).await;
         let result = self.send_rpc(params, Duration::from_secs(90)).await;
         drop(temp_guard);
+        if let Ok(mut scheduler) = self.attachment_scheduler.lock() {
+            let finished = epoch_secs();
+            if result.success {
+                scheduler.report_rpc_duration(1, finished);
+            } else if result.error_kind == Some(SendErrorKind::RateLimited) {
+                scheduler.feedback(result.retry_after_secs, finished);
+            }
+        }
         result
     }
+
+    /// Send a batch of images/paths in Signal `send` RPC chunks of at most 32 attachments,
+    /// pacing through the attachment scheduler and retrying a rate-limited batch once.
+    pub async fn send_multiple_images(
+        &self,
+        chat_id: &str,
+        images: &[(String, String)],
+        _metadata: Option<&Value>,
+    ) -> SendResult {
+        if images.is_empty() {
+            return SendResult::failed("no images to send", SendErrorKind::BadFormat);
+        }
+        let mut paths: Vec<PathBuf> = Vec::new();
+        let mut guards: Vec<Option<tempfile::NamedTempFile>> = Vec::new();
+        for (location, _alt) in images {
+            let attachment = MediaAttachment {
+                kind: MessageType::Photo,
+                location: location.clone(),
+                mime_type: None,
+                file_name: None,
+            };
+            match self.resolve_media_path(&attachment).await {
+                Ok((path, guard)) => {
+                    paths.push(path);
+                    guards.push(guard);
+                }
+                Err(error) => {
+                    eprintln!(
+                        "[signal] skipping batch image {location}: {}",
+                        error.error.unwrap_or_else(|| "invalid media".to_owned())
+                    );
+                }
+            }
+        }
+        if paths.is_empty() {
+            return SendResult::failed("no valid images in batch", SendErrorKind::BadFormat);
+        }
+        let mut delivered = false;
+        let mut last_error: Option<SendResult> = None;
+        for chunk in paths.chunks(MAX_ATTACHMENTS_PER_MSG) {
+            let n = chunk.len();
+            let wait = {
+                let now = epoch_secs();
+                self.attachment_scheduler
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .acquire_delay(n, now)
+                    .unwrap_or(0.0)
+            };
+            if wait >= PACING_NOTICE_THRESHOLD_SECONDS {
+                let _ = self
+                    .send(
+                        chat_id,
+                        &format!(
+                            "⏳ Signal attachment pacing: waiting about {}s before the next batch",
+                            wait.round() as u64
+                        ),
+                        None,
+                        None,
+                    )
+                    .await;
+            }
+            if wait > 0.0 {
+                tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+            }
+            let mut params = serde_json::Map::new();
+            params.insert("account".to_owned(), json!(self.config.account));
+            params.insert("message".to_owned(), json!(""));
+            params.insert(
+                "attachments".to_owned(),
+                json!(
+                    chunk
+                        .iter()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                ),
+            );
+            self.target_params(&mut params, chat_id, true).await;
+            let mut batch_delivered = false;
+            for attempt in 1..=MAX_ATTEMPTS {
+                let result = self.send_rpc(params.clone(), Duration::from_secs(90)).await;
+                let finished = epoch_secs();
+                if result.success {
+                    if let Ok(mut scheduler) = self.attachment_scheduler.lock() {
+                        scheduler.report_rpc_duration(n, finished);
+                    }
+                    batch_delivered = true;
+                    break;
+                }
+                let rate_limited = result.error_kind == Some(SendErrorKind::RateLimited);
+                if rate_limited && let Ok(mut scheduler) = self.attachment_scheduler.lock() {
+                    scheduler.feedback(result.retry_after_secs, finished);
+                }
+                last_error = Some(result);
+                if !rate_limited || attempt >= MAX_ATTEMPTS {
+                    break;
+                }
+            }
+            delivered |= batch_delivered;
+        }
+        drop(guards);
+        if delivered {
+            SendResult::ok(None)
+        } else {
+            last_error.unwrap_or_else(|| {
+                SendResult::failed(
+                    "all Signal attachment batches failed",
+                    SendErrorKind::Unknown,
+                )
+            })
+        }
+    }
+}
+
+fn epoch_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs_f64())
+        .unwrap_or(0.0)
 }
 
 #[async_trait]

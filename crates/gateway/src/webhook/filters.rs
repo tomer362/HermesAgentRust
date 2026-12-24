@@ -362,3 +362,52 @@ pub fn validate_coalesce_config(route_name: &str, route: &Value) -> Result<(), S
     }
     Ok(())
 }
+
+/// Inject the first matching route `skills` entry as a loaded skill block (upstream
+/// `WebhookAdapter._apply_skills`). Missing/disabled/malformed skills fall through to the next
+/// entry and finally to the untouched prompt; lookups are profile-scoped and sandboxed by the
+/// shared `SkillsTool`.
+pub fn apply_route_skills(
+    profile_root: Option<&std::path::Path>,
+    prompt: &str,
+    route: &serde_json::Value,
+) -> String {
+    let Some(root) = profile_root else {
+        return prompt.to_owned();
+    };
+    let Some(names) = route.get("skills").and_then(serde_json::Value::as_array) else {
+        return prompt.to_owned();
+    };
+    let tool = hermes_tools::skills_tool::SkillsTool::new(root);
+    for name in names
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        let response = tool.view(&serde_json::json!({"name": name}));
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&response) else {
+            continue;
+        };
+        if parsed.get("success").and_then(serde_json::Value::as_bool) != Some(true) {
+            eprintln!("[webhook] Skill '{name}' not found");
+            continue;
+        }
+        let Some(content) = parsed
+            .get("content")
+            .and_then(serde_json::Value::as_str)
+            .filter(|content| !content.trim().is_empty())
+        else {
+            continue;
+        };
+        let skill_name = parsed
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(name);
+        let note = format!(
+            "[IMPORTANT: The user has invoked the \"{skill_name}\" skill, indicating they want you to follow its instructions. The full skill content is loaded below.]"
+        );
+        return format!("{note}\n\n{content}\n\nUser instruction: {prompt}");
+    }
+    prompt.to_owned()
+}

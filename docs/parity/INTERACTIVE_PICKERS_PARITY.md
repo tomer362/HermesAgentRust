@@ -1,0 +1,107 @@
+# Interactive CLI pickers and configuration workflows — parity notes
+
+Upstream reference: pinned checkout `403e2102` (`hermes_cli/subcommands/{model,moa,fallback,setup}.py`,
+`hermes_cli/main.py:select_provider_and_model`, `hermes_cli/model_setup_flows*.py`,
+`hermes_cli/auth_model_picker.py`, `hermes_cli/moa_cmd.py`, `hermes_cli/fallback_cmd.py`,
+`hermes_cli/config.py`, `hermes_cli/setup.py`).
+
+This change adds an injectable line-oriented prompt layer and wires the interactive CLI
+configuration surfaces on top of the existing non-interactive commands and config writers.
+
+## Implemented
+
+### Injectable prompt/console (`crates/cli/src/prompt.rs`)
+
+- `Console` owns an arbitrary `BufRead` + `Write`; the binary uses real stdio and unit tests use
+  `Cursor` + `Vec<u8>`.
+- Prompt primitives mirror upstream fallbacks: bracketed-paste marker stripping, trimmed reads,
+  EOF/cancel handling, numbered `choose` with default marker and invalid-input retry messages
+  (`Please enter a number`, `Please enter 1-N`), `[y/N]` confirmation, and a push-back slot so a
+  "Keep" answer on a key menu does not swallow the next scripted menu choice.
+
+### `hermes model` picker (`crates/cli/src/model_cmd.rs`, `model_setup.rs`)
+
+- Preserves `--json`, `--refresh`, the current model/provider summary and registered-provider list.
+- Provider menu shows auth status (`(authenticated)` / `(not configured)`) and current marker;
+  accepts numeric choices, provider slugs and aliases (`deepseek-chat`, `or`, `muse`, custom names,
+  `custom:<slug>`, `custom`, `reasoning`, `cancel`). Honors `model_catalog.excluded_providers`
+  (slug or alias) and hidden profiles.
+- API-key providers prompt for the provider key env when unconfigured and save it to the profile
+  `.env`; profile-stored keys offer upstream `[K]eep / [R]eplace / [C]lear` (ambient process-env
+  keys are shown masked without rewriting `.env`); pooled credentials and no-credential LM Studio
+  are accepted without prompting.
+- OAuth providers: logged-out `openai-codex`, `xai-oauth`, `qwen-oauth` and `minimax-oauth` stop
+  with `hermes auth add <provider>` guidance. `nous` runs the device-code login with
+  `--portal-url`, `--inference-url`, `--client-id`, `--scope`, `--no-browser` and `--timeout`
+  forwarded to `oauth::nous_device_login_with`, persists the singleton/pool credential, then
+  selects from the curated catalog.
+- Model menu keeps current-first deduplicated ordering, custom model entry and skip; direct model
+  aliases resolve from `model_aliases:` (objects) then `model.aliases:` (objects/strings), carrying
+  the alias endpoint and `${VAR}`/inline credential. The custom-model prompt also accepts aliases.
+- Custom endpoint wizard: URL validation (`http://`/`https://`), current URL/key defaults,
+  local `/v1` hint, API compatibility mode picker (auto/chat/codex/anthropic), model name, context
+  length parsing (`128k`, `128,000`, invalid warning), display name, endpoint-scoped `.env` key
+  reference (`secret_refs::endpoint_api_key_env`), `custom_providers` upsert without inlining the
+  key, and reasoning effort selection.
+- Named `custom_providers` / `providers.<key>` entries preserve raw `${VAR}`/`key_env` references
+  (no plaintext secret in config.yaml), update the selected model/default_model and clear stale
+  primary route fields when persisted.
+- Post-pick reasoning ladder (`minimal..ultra`, disable, skip) persists `agent.reasoning_effort`;
+  a standalone "Reasoning effort for the current model..." action updates it without changing the
+  model route. `moa` provider entry lists presets and selects one.
+- `fallback add` reuses the picker with reasoning disabled so it never mutates the primary route.
+
+### MoA configure (`crates/cli/src/moa_cmd/configure.rs`, `moa_cmd.rs`)
+
+- `hermes moa configure [name]` lists only configured providers with selectable models (`moa`
+  excluded), loops reference slots until the default "Done", picks the aggregator, preserves extra
+  preset fields and existing per-reference `enabled`, writes `moa.presets.<name>` and
+  `moa.default_preset` through the comment-preserving writer, prints the aggregator billing
+  mismatch notice and the updated preset list.
+- No configured providers fails with upstream's `hermes model` guidance. Legacy flat configs and
+  new named presets seed from the default preset.
+
+### Fallback validation (`crates/cli/src/fallback_cmd.rs`)
+
+- Same-deployment checks now mirror `agent/backend_identity.py`: provider+model match with base
+  URLs distinguishing only when both are explicit; same-URL shim aliases dedupe unless both are
+  first-class providers.
+- Chain writes reload config after the picker so custom-provider/credential side effects are not
+  clobbered; duplicate/same-primary selections leave the chain untouched.
+
+### Config migration and setup flows (`crates/cli/src/config_interactive.rs`, `setup_cmd.rs`)
+
+- `hermes config migrate` now runs the interactive required-env prompt path (upstream
+  `REQUIRED_ENV_VARS` is empty), the new-optional-env offer, and the skill-settings offer
+  (`skills.config.<key>`, prompt/default/fallback warning) through the injectable console.
+- Bounded `hermes setup` command: parser matches upstream flags (`section` choices,
+  `--non-interactive`, `--reset`, `--reconfigure`, `--quick`, `--portal`). Implemented sections:
+  `model` (shared `hermes model` flow), `agent` (max iterations, tool progress, compression
+  threshold), `telemetry` (shared-metrics consent), `--portal` one-shot Nous login + model pick,
+  `--reset` with pre-setup backup, non-interactive guidance. `tts`, `terminal`, `gateway` and
+  `tools` fail with an explicit not-ported error.
+
+## Tests
+
+- `crates/cli/tests/interactive_pickers.rs`: scripted-stdin subprocess tests covering provider
+  alias/auth status/key entry/clear/replace, custom endpoint URL/key/mode/model/context/reasoning,
+  raw env-reference preservation for legacy and keyed custom providers, model aliases and custom
+  models, excluded providers and logged-out OAuth, loopback Nous device-code login flags and
+  persistence, MoA configure (preserve extras/enabled, add named preset, missing providers),
+  fallback add (duplicates/primary/custom model/custom endpoint reload), config migrate optional
+  env and skill prompts, setup model/agent/telemetry/reset/non-interactive/errors, and the
+  `model --json` non-interactive surface.
+- Unit tests in `prompt.rs`, `model_setup.rs`, `config_interactive.rs`, `setup_cmd.rs` exercise
+  injected `Console` input/output without global stdio or sleeps.
+
+## Remaining gaps
+
+- Curses/arrow-key TUI navigation (Escape/Left navigation, radio lists) is not ported; the
+  numbered/injected line prompt is used everywhere.
+- `model --ca-bundle` / `--insecure` are accepted by the CLI parser but the shared OAuth client
+  owns its TLS trust store, so they are not forwarded to the device-code client yet.
+- Codex CLI ambient-login detection/import during `hermes model`, Anthropic OAuth/Claude Code
+  submenu, Auxiliary-model config menu (`aux-config`), model pricing columns/sale chrome, Portal
+  free/paid tier partitioning, and live `/v1/models` probing for custom endpoints remain open.
+- `hermes setup tts|terminal|gateway|tools` and the full setup summary/Tool Gateway opt-in remain
+  open.

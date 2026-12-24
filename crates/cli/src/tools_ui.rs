@@ -850,4 +850,17 @@ mod tests {
             "{output}"
         );
     }
+
+    #[test]
+    fn speech_picker_offers_mistral_and_writes_provider_and_env() {
+        let (_dir, root) = fixture("model:\n  default: x\n");
+        // Configure CLI -> toggle tts (registry item 12) -> save -> provider 7 (Mistral)
+        // -> MISTRAL_API_KEY -> Done (5).
+        let output = run_ui(&root, "1\n12\ns\n7\nmistral-secret\n5\n", false);
+        assert!(output.contains("Mistral (Voxtral TTS)"), "{output}");
+        let config = std::fs::read_to_string(root.join("config.yaml")).unwrap();
+        assert!(config.contains("provider: mistral"), "{config}");
+        let env = std::fs::read_to_string(root.join(".env")).unwrap();
+        assert!(env.contains("MISTRAL_API_KEY=mistral-secret"), "{env}");
+    }
 }

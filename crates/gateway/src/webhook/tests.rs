@@ -939,3 +939,101 @@ fn route_profile_matching_and_validation() {
 
 #[allow(dead_code)]
 fn _assert_request_type(_: crate::router::TurnRequest) {}
+
+#[test]
+fn route_skills_inject_profile_skill_content_and_fall_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let skill_dir = dir.path().join("skills/demo");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(dir.path().join("config.yaml"), "{}\n").unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo\ndescription: Demo webhook skill\n---\n# Demo\nFollow these steps carefully.\n",
+    )
+    .unwrap();
+    let route = json!({"skills": ["missing", "demo"]});
+    let rendered =
+        crate::webhook::filters::apply_route_skills(Some(dir.path()), "Handle disk full", &route);
+    assert!(
+        rendered.contains("The user has invoked the \"demo\" skill"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("Follow these steps carefully."));
+    assert!(rendered.ends_with("User instruction: Handle disk full"));
+    let fallback = crate::webhook::filters::apply_route_skills(
+        Some(dir.path()),
+        "Raw prompt",
+        &json!({"skills": ["missing"]}),
+    );
+    assert_eq!(fallback, "Raw prompt");
+    let no_profile = crate::webhook::filters::apply_route_skills(None, "Raw prompt", &route);
+    assert_eq!(no_profile, "Raw prompt");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deliver_only_falls_back_to_profile_home_channel() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        "platforms:\n  telegram:\n    home_channel:\n      chat_id: '42'\n",
+    )
+    .unwrap();
+    let routes = json!({
+        "notify": {
+            "secret": "sec",
+            "prompt": "Alert: {message}",
+            "deliver": "telegram",
+            "deliver_only": true
+        }
+    });
+    let platform = Arc::new(
+        WebhookPlatform::new(webhook_config(
+            routes,
+            json!({"profile_root": dir.path().to_string_lossy()}),
+        ))
+        .unwrap(),
+    );
+    let messenger = Arc::new(GatewayMessenger::new());
+    let telegram = Arc::new(RecordingPlatform {
+        id: PlatformId::new("telegram"),
+        sent: Mutex::default(),
+    });
+    messenger.register(telegram.clone());
+    platform.attach_messenger(messenger);
+    assert!(platform.connect().await.unwrap());
+    let (inbound_tx, _inbound_rx) = tokio::sync::mpsc::channel(8);
+    let shutdown = CancellationToken::new();
+    let server = tokio::spawn({
+        let platform = platform.clone();
+        let shutdown = shutdown.clone();
+        async move {
+            let _ = platform.listen(inbound_tx, shutdown).await;
+        }
+    });
+    let addr = wait_bound(&platform).await;
+    let body = json!({"message": "disk full"}).to_string();
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/webhooks/notify"))
+        .headers(headers_with(
+            &v2_headers("sec", body.as_bytes())
+                .iter()
+                .map(|(k, v)| (*k, v.as_str()))
+                .collect::<Vec<_>>(),
+        ))
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["status"],
+        "delivered"
+    );
+    assert_eq!(
+        telegram.sent.lock().unwrap().as_slice(),
+        [("42".to_owned(), "Alert: disk full".to_owned())]
+    );
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+    platform.disconnect().await.unwrap();
+}
