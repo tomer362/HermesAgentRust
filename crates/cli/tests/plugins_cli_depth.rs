@@ -48,6 +48,7 @@ fn seed(state: &Path) -> PathBuf {
     profile
 }
 
+#[allow(dead_code)]
 fn read_config(profile: &Path) -> Value {
     let text = fs::read_to_string(profile.join("config.yaml")).unwrap();
     hermes_config::document::parse_document(&text).unwrap()
@@ -94,6 +95,7 @@ fn write_plugin(dir: &Path, name: &str, version: &str, extra: &str) {
     write_file(&dir.join("__init__.py"), "def register(ctx):\n    pass\n");
 }
 
+#[allow(dead_code)]
 fn catalog_entry(name: &str, repo: &str, sha: &str, extra: &str) -> String {
     format!(
         "name: {name}\nrepo: {repo}\nsha: {sha}\ndescription: {name} catalog plugin\nmaintainer: Test\ntier: community\ncategory: tools\nversion: \"1.0.0\"\n{extra}"
@@ -216,6 +218,7 @@ fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
     out
 }
 
+#[allow(dead_code)]
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(bytes))
@@ -250,6 +253,7 @@ fn serve_body(body: String) -> String {
     receiver.recv().unwrap()
 }
 
+#[allow(dead_code)]
 fn serve_mutable(initial: String) -> (String, Arc<Mutex<String>>) {
     let state = Arc::new(Mutex::new(initial));
     let (sender, receiver) = std::sync::mpsc::channel();

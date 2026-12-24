@@ -315,7 +315,7 @@ pub(crate) fn git_head_revision(repo: &Path) -> Result<String> {
         );
     }
     let revision = output.stdout.trim().to_ascii_lowercase();
-    if revision.len() != 40 || !revision.chars().all(|ch| ch.is_ascii_hexdigit()) {
+    if !matches!(revision.len(), 40 | 64) || !revision.chars().all(|ch| ch.is_ascii_hexdigit()) {
         bail!("Git returned an unexpected HEAD revision '{revision}'.");
     }
     Ok(revision)
@@ -457,7 +457,7 @@ pub(crate) fn git_ls_remote(source: &str) -> Result<String> {
     if head.is_empty() {
         return Ok(String::new());
     }
-    if head.len() != 40 || !head.chars().all(|ch| ch.is_ascii_hexdigit()) {
+    if !matches!(head.len(), 40 | 64) || !head.chars().all(|ch| ch.is_ascii_hexdigit()) {
         bail!("git ls-remote returned an unexpected revision '{head}'.");
     }
     Ok(head)

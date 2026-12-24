@@ -160,7 +160,7 @@ fn valid_name(name: &str) -> bool {
 }
 
 fn valid_sha(sha: &str) -> bool {
-    sha.len() == 40 && sha.chars().all(|ch| ch.is_ascii_hexdigit())
+    matches!(sha.len(), 40 | 64) && sha.chars().all(|ch| ch.is_ascii_hexdigit())
 }
 
 fn valid_version(version: &str) -> bool {

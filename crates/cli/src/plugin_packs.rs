@@ -196,7 +196,7 @@ fn parse_pack_entry(item: &Value, label: &str) -> Result<PackPluginEntry> {
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or_default();
-    if reference.len() != 40 || !reference.chars().all(|ch| ch.is_ascii_hexdigit()) {
+    if !matches!(reference.len(), 40 | 64) || !reference.chars().all(|ch| ch.is_ascii_hexdigit()) {
         bail!(
             "Pack plugin entry {label} has ref {reference:?}: refs must be exact 40-character commit SHAs (tags and branch names are rejected — pin the commit for reproducible installs)."
         );

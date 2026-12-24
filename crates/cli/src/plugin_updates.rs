@@ -380,14 +380,16 @@ pub(crate) fn check_provenanced(
         result.latest = Some(feed.version.clone());
         result.min_hermes = feed.min_hermes.clone();
         let feed_git = feed.artifacts.get("git").cloned().unwrap_or_default();
-        if feed_git.len() == 40 && feed_git.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        if matches!(feed_git.len(), 40 | 64) && feed_git.chars().all(|ch| ch.is_ascii_hexdigit()) {
             let Some(current) = result.current.clone() else {
                 result.update_available = None;
                 result.reason =
                     "feed declares a git sha but the install records no full revision sha to compare".to_owned();
                 return result;
             };
-            if current.len() != 40 || !current.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            if !matches!(current.len(), 40 | 64)
+                || !current.chars().all(|ch| ch.is_ascii_hexdigit())
+            {
                 result.update_available = None;
                 result.reason =
                     "feed declares a git sha but the install records no full revision sha to compare".to_owned();

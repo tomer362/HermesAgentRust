@@ -119,7 +119,7 @@ fn ask_yes(prompt: &str) -> bool {
 
 fn normalize_exact_revision(reference: &str) -> Result<String> {
     let reference = reference.trim();
-    if reference.len() != 40 || !reference.chars().all(|ch| ch.is_ascii_hexdigit()) {
+    if !matches!(reference.len(), 40 | 64) || !reference.chars().all(|ch| ch.is_ascii_hexdigit()) {
         bail!("--ref must be a full 40-character commit SHA.");
     }
     Ok(reference.to_ascii_lowercase())
@@ -795,7 +795,8 @@ fn install_git_source(
                 })
                 .and_then(|record| record.get("revision").and_then(Value::as_str))
                 .filter(|revision| {
-                    revision.len() == 40 && revision.chars().all(|ch| ch.is_ascii_hexdigit())
+                    matches!(revision.len(), 40 | 64)
+                        && revision.chars().all(|ch| ch.is_ascii_hexdigit())
                 })
                 .map(|revision| revision.to_ascii_lowercase())
         }
@@ -1655,7 +1656,8 @@ fn update_from_feed(
         .unwrap_or_default()
         .to_owned();
     let feed_git = feed.artifacts.get("git").cloned().unwrap_or_default();
-    let is_sha = feed_git.len() == 40 && feed_git.chars().all(|ch| ch.is_ascii_hexdigit());
+    let is_sha =
+        matches!(feed_git.len(), 40 | 64) && feed_git.chars().all(|ch| ch.is_ascii_hexdigit());
     if is_sha {
         let resolved = plugin_git::resolve_git_url(&recorded_source).or_else(|_| {
             plugin_git::resolve_git_url(
