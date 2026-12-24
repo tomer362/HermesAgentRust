@@ -25,10 +25,8 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::stream;
 use hermes_config::document;
-use hermes_config::model::ModelConfig;
 use hermes_config::profile_config::read_config;
 use hermes_contracts::{TokenUsage, TurnEvent};
-use hermes_providers::catalog;
 use hermes_runtime::{TurnError, TurnInput, TurnLimits, run_turn};
 use hermes_sqlite::{
     SessionFilters, SessionTargetLookup, get_session_api, list_sessions, lookup_session_target,
@@ -49,11 +47,13 @@ use super::{
     TURN_TIMEOUT, chat_usage_payload, gateway_turn_error, merge_usage, runs, validate_session_id,
 };
 
+mod acp;
 mod audit;
 mod config_admin;
 mod console;
 mod env;
 mod memory;
+mod models_admin;
 mod oidc;
 mod profiles_admin;
 mod pty;
@@ -96,6 +96,7 @@ const MAX_SESSIONS: usize = 128;
 const MAX_TICKETS: usize = 256;
 const MAX_WS_CONNECTIONS: usize = 32;
 const MAX_TERMINAL_CONNECTIONS: usize = 4;
+const MAX_ACP_CONNECTIONS: usize = 16;
 const KEEPALIVE: Duration = Duration::from_secs(10);
 const INDEX_HTML: &str = include_str!("assets/index.html");
 const LOGIN_HTML: &str = include_str!("assets/login.html");
@@ -183,6 +184,7 @@ pub(super) struct DashboardState {
     ws_slots: Arc<tokio::sync::Semaphore>,
     pty_slots: Arc<tokio::sync::Semaphore>,
     console_slots: Arc<tokio::sync::Semaphore>,
+    acp_slots: Arc<tokio::sync::Semaphore>,
     login_attempts: Mutex<HashMap<String, VecDeque<Instant>>>,
     reveal_attempts: Mutex<VecDeque<Instant>>,
     event_channels: Mutex<HashMap<String, tokio::sync::broadcast::Sender<String>>>,
@@ -241,6 +243,7 @@ impl DashboardState {
             ws_slots: Arc::new(tokio::sync::Semaphore::new(MAX_WS_CONNECTIONS)),
             pty_slots: Arc::new(tokio::sync::Semaphore::new(MAX_TERMINAL_CONNECTIONS)),
             console_slots: Arc::new(tokio::sync::Semaphore::new(MAX_TERMINAL_CONNECTIONS)),
+            acp_slots: Arc::new(tokio::sync::Semaphore::new(MAX_ACP_CONNECTIONS)),
             login_attempts: Mutex::default(),
             reveal_attempts: Mutex::default(),
             event_channels: Mutex::default(),
@@ -1344,7 +1347,9 @@ pub(super) async fn compat_model_options(
         return finish_dashboard_response(response, uri.path());
     }
     let path = uri.path().to_owned();
-    let response = model_options(State(state), uri).await.into_response();
+    let response = models_admin::model_options(State(state), uri)
+        .await
+        .into_response();
     finish_dashboard_response(response, &path)
 }
 
@@ -1581,132 +1586,6 @@ fn write_profile_config(root: &std::path::Path, text: &str) -> Result<(), String
     hermes_tools::profile_store::write_config(root, text).map_err(|error| format!("{error:#}"))
 }
 
-async fn model_set(State(state): State<GatewayState>, body: Bytes) -> Response {
-    let Ok(Value::Object(body)) = serde_json::from_slice::<Value>(&body) else {
-        return json_error(StatusCode::BAD_REQUEST, "Invalid JSON in request body");
-    };
-    let scope = body
-        .get("scope")
-        .and_then(Value::as_str)
-        .unwrap_or("main")
-        .trim()
-        .to_ascii_lowercase();
-    if scope != "main" {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "Only the main model scope is supported",
-        );
-    }
-    if body
-        .get("api_key")
-        .and_then(Value::as_str)
-        .is_some_and(|value| !value.trim().is_empty())
-    {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "api_key updates are not supported; set credentials in the profile .env",
-        );
-    }
-    let model = body
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or_default()
-        .to_owned();
-    if model.is_empty() || model.chars().count() > 256 {
-        return json_error(StatusCode::BAD_REQUEST, "model is required");
-    }
-    let provider = body
-        .get("provider")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or_default()
-        .to_owned();
-    let base_url = body
-        .get("base_url")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or_default()
-        .to_owned();
-    let root = state.profile_root.clone();
-    let model_for_write = model.clone();
-    let provider_for_write = provider.clone();
-    let base_url_for_write = base_url.clone();
-    let result = tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let _guard = state_write_lock();
-        let raw = read_config(&root).map_err(|error| format!("{error:#}"))?;
-        let parsed = document::parse_document(&raw).unwrap_or_else(|_| json!({}));
-        let mut updated = if parsed.get("model").is_some_and(Value::is_string) {
-            let existing = parsed
-                .get("model")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let value = json!({"default": existing});
-            document::set_text(&raw, "model", &value, true).map_err(|error| format!("{error:#}"))?
-        } else {
-            raw.clone()
-        };
-        updated = document::set_text(
-            &updated,
-            "model.default",
-            &Value::String(model_for_write),
-            false,
-        )
-        .map_err(|error| format!("{error:#}"))?;
-        if provider_for_write.is_empty() {
-            if let Some(next) = document::unset_text(&updated, "model.provider")
-                .map_err(|error| format!("{error:#}"))?
-            {
-                updated = next;
-            }
-        } else {
-            updated = document::set_text(
-                &updated,
-                "model.provider",
-                &Value::String(provider_for_write),
-                false,
-            )
-            .map_err(|error| format!("{error:#}"))?;
-        }
-        if base_url_for_write.is_empty() {
-            if let Some(next) = document::unset_text(&updated, "model.base_url")
-                .map_err(|error| format!("{error:#}"))?
-            {
-                updated = next;
-            }
-        } else {
-            updated = document::set_text(
-                &updated,
-                "model.base_url",
-                &Value::String(base_url_for_write),
-                false,
-            )
-            .map_err(|error| format!("{error:#}"))?;
-        }
-        write_profile_config(&root, &updated)
-    })
-    .await;
-    match result {
-        Ok(Ok(())) => Json(json!({
-            "ok": true,
-            "scope": "main",
-            "provider": provider,
-            "model": model,
-            "base_url": base_url,
-        }))
-        .into_response(),
-        Ok(Err(message)) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to save model assignment: {message}"),
-        ),
-        Err(_) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to save model assignment",
-        ),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Embedded static UI
 // ---------------------------------------------------------------------------
@@ -1728,10 +1607,18 @@ pub(super) fn router(state: GatewayState) -> Router {
             get(env::get_env).put(env::put_env).delete(env::delete_env),
         )
         .route("/api/env/reveal", post(env::reveal_env))
-        .route("/api/model/info", get(model_info))
-        .route("/api/model/recommended-default", get(recommended_default))
-        .route("/api/providers", get(model_options))
-        .route("/api/models", get(model_options))
+        .route("/api/model/info", get(models_admin::model_info))
+        .route(
+            "/api/model/recommended-default",
+            get(models_admin::recommended_default),
+        )
+        .route("/api/model/auxiliary", get(models_admin::get_auxiliary))
+        .route(
+            "/api/model/moa",
+            get(models_admin::get_moa).put(models_admin::put_moa),
+        )
+        .route("/api/providers", get(models_admin::model_options))
+        .route("/api/models", get(models_admin::model_options))
         .route("/api/dashboard/themes", get(dashboard_themes))
         .route("/api/dashboard/plugins", get(dashboard_plugins))
         .route("/api/tools/toolsets", get(tools_toolsets))
@@ -1799,12 +1686,14 @@ pub(super) fn router(state: GatewayState) -> Router {
         .route("/auth/password-login", post(auth_password_login))
         .route("/auth/logout", post(auth_logout))
         .route("/api/ws", get(ws::gateway_ws))
+        .route("/api/acp", get(acp::acp_ws))
+        .route("/api/acp/sessions", get(acp::acp_sessions))
         .route("/api/pty", get(ws::pty_ws))
         .route("/api/console", get(ws::console_ws))
         .route("/api/sessions/stats", get(sessions_stats))
         .route("/api/sessions/{session_id}/export", get(session_export))
         .route("/api/sessions/{session_id}/status", get(session_status))
-        .route("/api/model/set", post(model_set))
+        .route("/api/model/set", post(models_admin::model_set))
         .route("/api/pub", get(ws::pub_ws))
         .route("/api/events", get(ws::events_ws))
         .with_state(state)
@@ -2128,7 +2017,7 @@ async fn ws_ticket(
         None => None,
         Some(raw) => match raw.to_ascii_lowercase().as_str() {
             "gateway" | "ws" => Some("gateway".to_owned()),
-            "pty" | "console" | "pub" | "events" => Some(raw.to_ascii_lowercase()),
+            "pty" | "console" | "pub" | "events" | "acp" => Some(raw.to_ascii_lowercase()),
             other => {
                 return json_error(
                     StatusCode::BAD_REQUEST,
@@ -2556,239 +2445,12 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn model_section_from_config(raw: &str) -> (String, String, String, u64) {
-    let Ok(config) = document::merged_config(raw) else {
-        return (String::new(), String::new(), String::new(), 0);
-    };
-    model_fields(&config)
-}
-
-fn model_fields(config: &Value) -> (String, String, String, u64) {
-    let model = config.get("model");
-    match model {
-        Some(Value::String(name)) => (name.clone(), String::new(), String::new(), 0),
-        Some(Value::Object(object)) => {
-            let name = object
-                .get("default")
-                .or_else(|| object.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let provider = object
-                .get("provider")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let base_url = object
-                .get("base_url")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let context_length = object
-                .get("context_length")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            (name, provider, base_url, context_length)
-        }
-        _ => (String::new(), String::new(), String::new(), 0),
-    }
-}
-
-async fn model_info(State(state): State<GatewayState>) -> Json<Value> {
-    let raw = read_config(&state.profile_root).unwrap_or_default();
-    let (model, provider, _base_url, context_length) = model_section_from_config(&raw);
-    let config_context_length = context_length;
-    Json(json!({
-        "model": model,
-        "provider": provider,
-        "auto_context_length": 0,
-        "config_context_length": config_context_length,
-        "effective_context_length": config_context_length,
-        "capabilities": {},
-    }))
-}
-
-fn credential_present(name: &str) -> bool {
-    hermes_config::credentials::get(name)
-        .map(|value| !value.trim().is_empty())
-        .unwrap_or(false)
-}
-
-async fn model_options(State(state): State<GatewayState>, uri: Uri) -> Json<Value> {
-    let query = uri.query();
-    let include_unconfigured = query_bool(query, "include_unconfigured", false);
-    let explicit_only = query_bool(query, "explicit_only", false);
-    Json(model_options_payload(
-        &state,
-        include_unconfigured,
-        explicit_only,
-    ))
-}
-
 pub(super) fn model_options_payload(
     state: &GatewayState,
     include_unconfigured: bool,
     explicit_only: bool,
 ) -> Value {
-    let profile_env = hermes_config::credentials::ProfileEnv::load(&state.profile_root);
-    let credential_is_set = |name: &str| {
-        profile_env
-            .resolve(name, |variable| std::env::var(variable).ok())
-            .is_some_and(|value| !value.trim().is_empty())
-            || credential_present(name)
-    };
-    let raw = read_config(&state.profile_root).unwrap_or_default();
-    let config = document::merged_config_for_profile(&state.profile_root, &raw)
-        .unwrap_or_else(|_| json!({}));
-    let (current_model, current_provider, current_base_url, _) = model_fields(&config);
-    let model_config =
-        ModelConfig::parse_for_profile(&state.profile_root, &raw).unwrap_or_default();
-    let mut rows: Vec<Value> = Vec::new();
-    let effective_provider = if !current_provider.is_empty() {
-        current_provider.clone()
-    } else if !current_base_url.is_empty() {
-        hermes_providers::registry::infer_provider_from_url(&current_base_url)
-            .map(|profile| profile.name.to_owned())
-            .unwrap_or_else(|| "custom".to_owned())
-    } else {
-        String::new()
-    };
-    let current_slug = catalog::normalize_provider(&effective_provider);
-    for entry in catalog::canonical_providers() {
-        let profile = hermes_providers::registry::profile(entry.slug);
-        let env_vars: Vec<&str> = match profile {
-            Some(profile) => {
-                let mut vars = vec![profile.key_env];
-                vars.extend(hermes_providers::registry::credential_envs(profile));
-                vars
-            }
-            None => Vec::new(),
-        };
-        let authenticated = env_vars.iter().any(|name| credential_is_set(name))
-            || profile
-                .is_some_and(|profile| !hermes_providers::registry::requires_credential(profile));
-        let is_current = !current_slug.is_empty() && current_slug == entry.slug;
-        if explicit_only || (!include_unconfigured && !authenticated && !is_current) {
-            continue;
-        }
-        let models: Vec<String> = catalog::static_catalog(entry.slug)
-            .iter()
-            .map(|model| (*model).to_owned())
-            .collect();
-        let default_model = catalog::default_model_for_provider(entry.slug);
-        rows.push(json!({
-            "slug": entry.slug,
-            "name": entry.label,
-            "label": entry.label,
-            "description": entry.description,
-            "provider": entry.slug,
-            "models": models,
-            "default_model": default_model,
-            "authenticated": authenticated,
-            "is_current": is_current,
-            "is_user_defined": false,
-            "key_env": env_vars.first().copied().unwrap_or(""),
-            "env_vars": env_vars,
-        }));
-    }
-    // Configured custom provider entries (`providers:` / `custom_providers:`).
-    for entry in &model_config.custom_providers.entries {
-        let inline_key = entry
-            .api_key
-            .as_deref()
-            .is_some_and(|key| !key.trim().is_empty());
-        let key_env = entry.key_env.as_deref().unwrap_or("");
-        let authenticated = inline_key || (!key_env.is_empty() && credential_is_set(key_env));
-        let is_current = current_provider.eq_ignore_ascii_case(&entry.name)
-            || entry
-                .provider_key
-                .as_deref()
-                .is_some_and(|key| current_provider.eq_ignore_ascii_case(key))
-            || (!current_base_url.is_empty() && current_base_url == entry.base_url);
-        if explicit_only || (!include_unconfigured && !authenticated && !is_current) {
-            continue;
-        }
-        let slug = entry
-            .provider_key
-            .clone()
-            .unwrap_or_else(|| entry.name.clone());
-        let model = entry.model.clone().unwrap_or_default();
-        let mut models = Vec::new();
-        if !model.is_empty() {
-            models.push(model.clone());
-        }
-        models.extend(entry.models.keys().cloned());
-        rows.push(json!({
-            "slug": slug,
-            "name": entry.name,
-            "label": entry.name,
-            "description": entry.base_url,
-            "provider": slug,
-            "models": models,
-            "default_model": model,
-            "authenticated": authenticated,
-            "is_current": is_current,
-            "is_user_defined": true,
-            "key_env": key_env,
-            "env_vars": if key_env.is_empty() { json!([]) } else { json!([key_env]) },
-        }));
-    }
-    // Preserve the saved current route even when its credential is unset.
-    if !current_model.is_empty()
-        && !effective_provider.is_empty()
-        && !rows.iter().any(|row| row["slug"] == effective_provider)
-    {
-        rows.push(json!({
-            "slug": effective_provider,
-            "name": catalog::provider_label(&effective_provider),
-            "label": catalog::provider_label(&effective_provider),
-            "description": "",
-            "provider": effective_provider,
-            "models": [current_model],
-            "default_model": current_model,
-            "authenticated": false,
-            "is_current": true,
-            "is_user_defined": current_base_url.contains("127.0.0.1") || current_base_url.contains("localhost"),
-            "key_env": "",
-            "env_vars": [],
-        }));
-    }
-    json!({
-        "providers": rows,
-        "model": current_model,
-        "provider": current_provider,
-    })
-}
-
-async fn recommended_default(State(state): State<GatewayState>, uri: Uri) -> Json<Value> {
-    let provider = query_value(uri.query(), "provider")
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    let raw = read_config(&state.profile_root).unwrap_or_default();
-    let config = document::merged_config(&raw).unwrap_or_else(|_| json!({}));
-    let (current_model, _, _, _) = model_fields(&config);
-    let slug = if provider.is_empty() {
-        catalog::normalize_provider(&model_fields(&config).1)
-    } else {
-        catalog::normalize_provider(&provider)
-    };
-    let models: Vec<String> = catalog::static_catalog(&slug)
-        .iter()
-        .map(|model| (*model).to_owned())
-        .collect();
-    let model = if !models.is_empty() {
-        catalog::pick_silent_default_model(&models, &slug)
-    } else if slug == catalog::normalize_provider(&model_fields(&config).1) {
-        current_model
-    } else {
-        String::new()
-    };
-    Json(json!({
-        "provider": slug,
-        "model": model,
-        "free_tier": null,
-    }))
+    models_admin::model_options_payload(state, include_unconfigured, explicit_only)
 }
 
 const BUILTIN_THEMES: [(&str, &str, &str); 8] = [
@@ -3602,6 +3264,9 @@ async fn session_chat_stream(
 
 #[cfg(test)]
 mod admin_tests;
+
+#[cfg(test)]
+mod models_admin_tests;
 
 #[cfg(test)]
 mod session_tests;

@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use serde_json::Value;
 use tempfile::TempDir;
 
 fn cli(state: &Path, arguments: &[&str]) -> Output {
@@ -86,6 +87,11 @@ fn trust_and_untrust_manage_the_config_list() {
     let stored = trusted(&profile);
     assert_eq!(stored.len(), 1);
     assert_eq!(Path::new(&stored[0]), project.as_path());
+    // The trusted project skill now loads in `skills list` from inside the repo.
+    let listed = cli_in(&state, &project, &["skills", "list", "--json"]);
+    assert!(listed.status.success(), "{}", stderr(&listed));
+    let rows: Vec<Value> = serde_json::from_slice(&listed.stdout).unwrap();
+    assert!(rows.iter().any(|row| row["name"] == "demo"), "{rows:?}");
 
     let again = cli(&state, &["skills", "trust", project.to_str().unwrap()]);
     assert!(again.status.success());
@@ -96,6 +102,10 @@ fn trust_and_untrust_manage_the_config_list() {
     assert!(untrust.status.success(), "{}", stderr(&untrust));
     assert!(stdout(&untrust).contains(&format!("Untrusted: {}", project.display())));
     assert!(trusted(&profile).is_empty());
+    let listed = cli_in(&state, &project, &["skills", "list", "--json"]);
+    assert!(listed.status.success());
+    let rows: Vec<Value> = serde_json::from_slice(&listed.stdout).unwrap();
+    assert!(rows.iter().all(|row| row["name"] != "demo"), "{rows:?}");
 
     let missing = cli(&state, &["skills", "untrust", project.to_str().unwrap()]);
     assert!(missing.status.success());

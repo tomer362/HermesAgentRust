@@ -14,6 +14,7 @@ use hermes_config::document as doc;
 use hermes_config::model::ModelConfig;
 use hermes_providers::live_catalog;
 use hermes_providers::picker::{self, ProviderOptionRow};
+use hermes_providers::{catalog_manifest, catalog_metadata, models_dev, usage_windows};
 use hermes_tools::profile_config::read_config;
 use serde_json::Value;
 
@@ -236,7 +237,7 @@ pub(crate) async fn collect_rows(
             || hermes_providers::catalog::normalize_provider(current_provider) == slug;
         let (base_url, _key, _) = live_catalog::catalog_credentials(root, &slug);
         let loopback = base_url.contains("127.0.0.1") || base_url.contains("localhost");
-        let (models, source) = if (authenticated && (refresh || loopback)) || is_current {
+        let (mut models, source) = if (authenticated && (refresh || loopback)) || is_current {
             let result = live_catalog::provider_model_ids(root, &slug, refresh).await;
             (result.models, result.source.as_str().to_owned())
         } else {
@@ -245,6 +246,12 @@ pub(crate) async fn collect_rows(
                 "static".to_owned(),
             )
         };
+        if models.is_empty() {
+            let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+            if let Some(rows) = catalog_manifest::cached_provider_rows(root, &slug, now) {
+                models = rows.into_iter().map(|(id, _)| id).collect();
+            }
+        }
         let default_model = catalog_default(&slug, &models);
         rows.push(ProviderOptionRow {
             slug,
@@ -343,6 +350,96 @@ fn catalog_default(slug: &str, models: &[String]) -> String {
         return configured;
     }
     models.first().cloned().unwrap_or_default()
+}
+
+fn decorate_options_payload(
+    root: &Path,
+    payload: &mut Value,
+    registry: &Value,
+    config: &Value,
+    now: f64,
+) {
+    let usage_cache = usage_windows::load_usage_cache(root);
+    let Some(providers) = payload.get_mut("providers").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for row in providers {
+        let Some(object) = row.as_object_mut() else {
+            continue;
+        };
+        let slug = object
+            .get("slug")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if slug.is_empty() {
+            continue;
+        }
+        let models: Vec<String> = object
+            .get("models")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let pool_provider = if object
+            .get("is_user_defined")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            object
+                .get("api_url")
+                .and_then(Value::as_str)
+                .filter(|url| !url.is_empty())
+                .map_or_else(
+                    || hermes_providers::pool::custom_pool_key(&slug, None),
+                    |_| slug.clone(),
+                )
+        } else {
+            slug.clone()
+        };
+        object.insert(
+            "models_dev_id".to_owned(),
+            Value::String(
+                models_dev::provider_models_dev_id(&slug, Some(config)).unwrap_or_default(),
+            ),
+        );
+        if let Some(metadata) =
+            catalog_metadata::provider_metadata_json(registry, &slug, Some(config))
+        {
+            object.insert("provider_metadata".to_owned(), metadata);
+        }
+        let capabilities =
+            catalog_metadata::capabilities_map(registry, &slug, &models, Some(config));
+        if capabilities.as_object().is_some_and(|map| !map.is_empty()) {
+            object.insert("capabilities".to_owned(), capabilities);
+        }
+        let metadata = catalog_metadata::model_metadata_map(registry, &slug, &models, Some(config));
+        if metadata.as_object().is_some_and(|map| !map.is_empty()) {
+            object.insert("model_metadata".to_owned(), metadata);
+        }
+        let pricing = catalog_metadata::pricing_map(registry, &slug, &models, Some(config));
+        if pricing.as_object().is_some_and(|map| !map.is_empty()) {
+            object.insert("pricing".to_owned(), pricing);
+        }
+        if let Some(usage) =
+            catalog_metadata::usage_summary(root, &pool_provider, &usage_cache, now)
+        {
+            object.insert("usage".to_owned(), usage);
+        }
+        if let Some((summary, limit)) =
+            catalog_metadata::pool_summary_and_limit(root, &pool_provider, &models, now)
+        {
+            object.insert("credential_pool".to_owned(), summary);
+            if let Some(limit) = limit {
+                object.insert("limit".to_owned(), limit);
+            }
+        }
+    }
 }
 
 /// Prompt for a provider and model without persisting the primary `model:` section. Credentials
@@ -515,14 +612,18 @@ pub async fn run_with_console(
         .unwrap_or("(auto)")
         .to_owned();
     let parsed = ModelConfig::parse_for_profile(root, &source).unwrap_or_default();
+    let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
     if options.refresh {
         live_catalog::clear_provider_models_cache(root, None);
         let _ = std::fs::remove_file(live_catalog::manifest_cache_path(root));
+        let _ = models_dev::load_models_dev_from_config(root, &config_value, now, true);
+        let _ = catalog_manifest::load_manifest_from_config(root, &config_value, now, true);
         if !options.json {
             console.line("  Cleared model picker cache.");
             console.line("Live model-catalog refresh: fetching provider catalogs.");
         }
     }
+    let registry = models_dev::load_models_dev_from_config(root, &config_value, now, false);
     if options.json {
         let refresh = options.refresh;
         let rows = collect_rows(
@@ -534,12 +635,37 @@ pub async fn run_with_console(
             refresh,
         )
         .await?;
-        let payload = picker::options_payload(rows, &model, &provider);
+        let mut payload = picker::options_payload(rows, &model, &provider);
+        decorate_options_payload(root, &mut payload, &registry, &config_value, now);
         console.line(serde_json::to_string_pretty(&payload).context("serialize model options")?);
         return Ok(());
     }
     console.line(format!("Current model:    {model}"));
     console.line(format!("Current provider: {provider}"));
+    let current_model_name = if model == "(not set)" { "" } else { &model };
+    let current_provider_name = if provider == "(auto)" { "" } else { &provider };
+    if !current_model_name.is_empty()
+        && let Some(info) = models_dev::get_model_info(
+            &registry,
+            current_provider_name,
+            current_model_name,
+            Some(&config_value),
+        )
+    {
+        console.line(format!("Context window:   {} tokens", info.context_window));
+        console.line(format!("Capabilities:     {}", info.format_capabilities()));
+        if info.has_cost_data() {
+            console.line(format!(
+                "Pricing:          {} input / {} output per Mtok",
+                hermes_providers::pricing::format_price_per_mtok(
+                    &hermes_providers::pricing::per_token(info.cost_input)
+                ),
+                hermes_providers::pricing::format_price_per_mtok(
+                    &hermes_providers::pricing::per_token(info.cost_output)
+                ),
+            ));
+        }
+    }
     console.blank();
     console.line("Registered providers:");
     for profile in hermes_providers::profiles::ALL {

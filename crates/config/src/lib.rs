@@ -18,6 +18,7 @@ pub mod managed;
 pub mod media;
 pub mod memory;
 pub mod memory_provider;
+pub mod moa;
 pub mod model;
 pub mod profile_clone;
 pub mod profile_config;

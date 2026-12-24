@@ -204,7 +204,11 @@ impl Durable {
             .get("status")
             .and_then(Value::as_str)
             .is_some_and(|status| TERMINAL.contains(&status));
-        if !terminal && !self.owner_alive(record.owner_pid, &record.owner_started) {
+        let already_unknown = status.get("status").and_then(Value::as_str) == Some("unknown");
+        if !terminal
+            && !already_unknown
+            && !self.owner_alive(record.owner_pid, &record.owner_started)
+        {
             status.insert("status".to_owned(), json!("interrupted"));
             status.insert(
                 "error".to_owned(),
@@ -237,10 +241,33 @@ struct Run {
     persist: Option<Sender<Write>>,
     /// Loaded from the durable store: it has no live event stream or turn here.
     hydrated: bool,
+    /// Session-authority identity for clarify / resolve-unknown fencing.
+    admission_id: String,
+    execution_generation: i64,
+    session_id: String,
+    /// A recovered turn whose outcome is unknown until resolve-unknown acknowledges it.
+    unknown: bool,
+    /// Committed idempotent resolve-unknown receipt.
+    resolution: Option<Value>,
 }
 
 impl Run {
     fn new(owner: Arc<str>, status: Map<String, Value>) -> Self {
+        let admission_id = status
+            .get("admission_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let execution_generation = status
+            .get("execution_generation")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let session_id = status
+            .get("session_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let unknown = status.get("status").and_then(Value::as_str) == Some("unknown");
         Self {
             owner,
             status,
@@ -252,6 +279,11 @@ impl Run {
             steer: SteerQueue::default(),
             persist: None,
             hydrated: false,
+            admission_id,
+            execution_generation,
+            session_id,
+            unknown,
+            resolution: None,
         }
     }
 
@@ -317,6 +349,8 @@ struct Inner {
     order: VecDeque<String>,
     /// Live chat completions turns counted toward the same cap as runs.
     turns: usize,
+    /// Per-session monotonic execution generations for authority fencing.
+    generations: HashMap<String, i64>,
 }
 
 impl Inner {
@@ -502,27 +536,38 @@ impl RunRegistry {
             }
         }
         let created = now();
-        let status = fields([
-            ("object", json!("hermes.run")),
-            ("run_id", json!(run_id)),
-            ("status", json!("queued")),
-            ("updated_at", json!(created)),
-            ("created_at", json!(created)),
-            ("session_id", json!(session_id)),
-            ("model", json!(model)),
-        ]);
-        let cancel = {
+        let admission_id = format!("adm_{}", uuid_hex());
+        let (cancel, status) = {
             let mut inner = self.lock();
             if self.at_limit(&inner) {
                 return Admission::Limited(self.limit);
             }
+            let generation = {
+                let entry = inner.generations.entry(session_id.to_owned()).or_insert(0);
+                *entry += 1;
+                *entry
+            };
+            let status = fields([
+                ("object", json!("hermes.run")),
+                ("run_id", json!(run_id)),
+                ("status", json!("queued")),
+                ("updated_at", json!(created)),
+                ("created_at", json!(created)),
+                ("session_id", json!(session_id)),
+                ("model", json!(model)),
+                ("admission_id", json!(admission_id)),
+                ("execution_generation", json!(generation)),
+            ]);
             let mut run = Run::new(Arc::clone(owner), status.clone());
+            run.admission_id = admission_id;
+            run.execution_generation = generation;
+            run.session_id = session_id.to_owned();
             if let Some((durable, _)) = &durable {
                 run.persist = Some(durable.writes.clone());
             }
             let cancel = run.cancel.clone();
             inner.insert(run_id, run);
-            cancel
+            (cancel, status)
         };
         let Some((durable, (key, fingerprint))) = durable else {
             return Admission::Created(cancel);
@@ -603,6 +648,13 @@ impl RunRegistry {
         model: &str,
     ) -> CancellationToken {
         let created = now();
+        let admission_id = format!("adm_{}", uuid_hex());
+        let mut inner = self.lock();
+        let generation = {
+            let entry = inner.generations.entry(session_id.to_owned()).or_insert(0);
+            *entry += 1;
+            *entry
+        };
         let status = fields([
             ("object", json!("hermes.run")),
             ("run_id", json!(run_id)),
@@ -611,8 +663,13 @@ impl RunRegistry {
             ("created_at", json!(created)),
             ("session_id", json!(session_id)),
             ("model", json!(model)),
+            ("admission_id", json!(admission_id)),
+            ("execution_generation", json!(generation)),
         ]);
         let mut run = Run::new(Arc::clone(owner), status);
+        run.admission_id = admission_id;
+        run.execution_generation = generation;
+        run.session_id = session_id.to_owned();
         let cancel = run.cancel.clone();
         if let Some(durable) = &self.durable {
             run.persist = Some(durable.writes.clone());
@@ -622,7 +679,7 @@ impl RunRegistry {
                 Value::Object(run.status.clone()),
             ));
         }
-        self.lock().insert(run_id, run);
+        inner.insert(run_id, run);
         cancel
     }
 
@@ -887,6 +944,102 @@ impl RunRegistry {
             .get(run_id)
             .is_some_and(|run| run.owner.as_ref() == owner)
     }
+
+    /// Execution generation for one owned run, when the run carries authority identity.
+    pub(super) fn execution_generation(&self, run_id: &str, owner: &str) -> Option<i64> {
+        self.lock()
+            .runs
+            .get(run_id)
+            .filter(|run| run.owner.as_ref() == owner && run.execution_generation >= 1)
+            .map(|run| run.execution_generation)
+    }
+
+    /// Test/authority seam: mark one owned non-terminal run's outcome unknown after a lost
+    /// owner epoch. The HTTP endpoint then resolves it exactly once by admission/generation.
+    #[allow(dead_code)]
+    pub(super) fn mark_unknown(&self, run_id: &str, owner: &str) -> bool {
+        let mut inner = self.lock();
+        let Some(run) = inner
+            .runs
+            .get_mut(run_id)
+            .filter(|run| run.owner.as_ref() == owner && !run.finished())
+        else {
+            return false;
+        };
+        run.unknown = true;
+        run.set_status(
+            "unknown",
+            fields([
+                ("last_event", json!("run.unknown")),
+                ("unknown_execution", json!(true)),
+            ]),
+        );
+        true
+    }
+
+    /// Committed resolve-unknown receipt, when the run is (or was) unknown.
+    pub(super) fn unresolved_unknown(&self, run_id: &str, owner: &str) -> Option<bool> {
+        let inner = self.lock();
+        let run = inner
+            .runs
+            .get(run_id)
+            .filter(|run| run.owner.as_ref() == owner)?;
+        Some(run.unknown || run.resolution.is_some())
+    }
+
+    /// Resolve one exact unknown admission. Returns the committed receipt (idempotent on retry),
+    /// `None` when the run is not unknown, or an authority refusal code.
+    pub(super) fn resolve_unknown(
+        &self,
+        run_id: &str,
+        owner: &str,
+        admission_id: &str,
+        execution_generation: i64,
+    ) -> Result<Option<Value>, &'static str> {
+        let mut inner = self.lock();
+        let Some(run) = inner
+            .runs
+            .get_mut(run_id)
+            .filter(|run| run.owner.as_ref() == owner)
+        else {
+            return Ok(None);
+        };
+        if let Some(receipt) = &run.resolution {
+            return Ok(Some(receipt.clone()));
+        }
+        if !run.unknown {
+            return Ok(None);
+        }
+        if run.admission_id != admission_id {
+            return Err("not_found");
+        }
+        if run.execution_generation != execution_generation {
+            return Err("stale_generation");
+        }
+        let receipt = json!({
+            "run_id": run_id,
+            "admission_id": run.admission_id,
+            "status": "terminal",
+            "outcome": "interrupted",
+        });
+        let mut terminal = terminal_fields("interrupted");
+        terminal.insert("interrupted".to_owned(), json!(true));
+        terminal.insert(
+            "error".to_owned(),
+            json!("The lost turn was acknowledged as interrupted."),
+        );
+        terminal.insert("admission_id".to_owned(), json!(run.admission_id));
+        terminal.insert(
+            "execution_generation".to_owned(),
+            json!(run.execution_generation),
+        );
+        run.unknown = false;
+        run.resolution = Some(receipt.clone());
+        run.set_status("cancelled", terminal.clone());
+        run.push(Some(run_event(run_id, "run.cancelled", terminal)));
+        run.push(None);
+        Ok(Some(receipt))
+    }
 }
 
 fn run_not_found(run_id: &str) -> Response {
@@ -1012,12 +1165,14 @@ fn authority_not_found() -> Response {
     openai_error(StatusCode::CONFLICT, "not_found", Some("not_found"))
 }
 
-/// `POST /v1/runs/{run_id}/resolve-unknown`. Runs here are never durably `unknown`;
-/// without a session authority upstream answers `not_found` (409) whatever the body.
+/// `POST /v1/runs/{run_id}/resolve-unknown`: acknowledge one lost owner epoch by exact
+/// admission identity and execution generation. A normal/settled run keeps the documented
+/// `409 not_found`; an unknown run resolves once and replays its committed receipt.
 pub(super) async fn resolve_unknown(
     State(state): State<GatewayState>,
     Path(run_id): Path<String>,
     headers: HeaderMap,
+    body: Bytes,
 ) -> Response {
     let owner = match super::rooms::authorize_run(&state, &headers, Some("stop")) {
         Ok(owner) => owner,
@@ -1027,7 +1182,55 @@ pub(super) async fn resolve_unknown(
     if !state.runs.owns(&run_id, &owner) {
         return run_not_found(&run_id);
     }
-    authority_not_found()
+    if state.runs.unresolved_unknown(&run_id, &owner) != Some(true) {
+        return authority_not_found();
+    }
+    let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&body) else {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_params",
+            Some("invalid_params"),
+        );
+    };
+    let keys: Vec<&str> = map.keys().map(String::as_str).collect();
+    let admission_id = map.get("admission_id").and_then(Value::as_str);
+    let generation = map
+        .get("execution_generation")
+        .and_then(Value::as_i64)
+        .filter(|_| {
+            !map.get("execution_generation")
+                .is_some_and(Value::is_boolean)
+        });
+    let (Some(admission_id), Some(generation)) = (admission_id, generation) else {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_params",
+            Some("invalid_params"),
+        );
+    };
+    if keys.len() != 2
+        || !map.contains_key("admission_id")
+        || !map.contains_key("execution_generation")
+    {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_params",
+            Some("invalid_params"),
+        );
+    }
+    match state
+        .runs
+        .resolve_unknown(&run_id, &owner, admission_id, generation)
+    {
+        Ok(Some(receipt)) => Json(receipt).into_response(),
+        Ok(None) => authority_not_found(),
+        Err("stale_generation") => openai_error(
+            StatusCode::CONFLICT,
+            "stale_generation",
+            Some("stale_generation"),
+        ),
+        Err(reason) => openai_error(StatusCode::CONFLICT, reason, Some(reason)),
+    }
 }
 
 #[derive(Deserialize)]

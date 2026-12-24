@@ -29,6 +29,27 @@ pub const BUILTIN_AUX_TASK_KEYS: [&str; 14] = [
     "group_router",
 ];
 
+/// Canonical auxiliary slots the dashboard model assignment surface exposes
+/// (`hermes_cli/web_server_config.py::_AUX_TASK_SLOTS`), in UI order.
+pub const DASHBOARD_AUX_TASK_SLOTS: [&str; 11] = [
+    "vision",
+    "compression",
+    "approval",
+    "mcp",
+    "title_generation",
+    "review",
+    "voice_chat",
+    "triage_specifier",
+    "kanban_decomposer",
+    "profile_describer",
+    "curator",
+];
+
+/// Whether `task` is one of the dashboard-assignable auxiliary slots.
+pub fn is_dashboard_aux_task(task: &str) -> bool {
+    DASHBOARD_AUX_TASK_SLOTS.contains(&task.trim().to_ascii_lowercase().as_str())
+}
+
 /// Core `auxiliary.<block>` slots a plugin task may inherit beyond the picker's tasks.
 pub const INHERITABLE_CORE_BLOCKS: [&str; 2] = ["background_review", "curator"];
 

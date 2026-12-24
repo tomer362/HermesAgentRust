@@ -34,6 +34,7 @@
 
 pub mod backend;
 pub mod commands;
+pub mod groups;
 mod mcp;
 pub mod protocol;
 pub mod replay;

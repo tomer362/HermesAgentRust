@@ -438,6 +438,9 @@ impl RpcServer {
             "bot_relay.reply" => self.bot_relay_reply(params)?,
             "bot_relay.deliver" => self.bot_relay_deliver(params)?,
             "bot_delivery.list" => self.bot_delivery_list(params)?,
+            method if method.starts_with("groups.") => {
+                crate::groups::handle(&self.inner.profile_root, method, params)?
+            }
             "prompt.submit" => {
                 return self.prompt_submit(request, peer).await;
             }
@@ -6474,6 +6477,7 @@ fn allowed_keys(method: &str) -> Option<&'static [&'static str]> {
         "session.active_list" => Some(&["profile", "current_session_id"]),
         "session.events.since" => Some(&["session_id", "profile", "last_seen", "replay_epoch"]),
         "session.events.stats" => Some(&["profile"]),
+        method if method.starts_with("groups.") => crate::groups::allowed_keys(method),
         "prompt.submit" => Some(&[
             "session_id",
             "profile",

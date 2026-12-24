@@ -488,6 +488,69 @@ struct NormalizedCall {
     valid: String,
 }
 
+/// Resolve raw write/patch paths against the workspace root for the skill-lock path guard.
+fn lock_paths(workspace: &Workspace, raws: &[String]) -> Vec<PathBuf> {
+    raws.iter()
+        .filter(|raw| !raw.trim().is_empty())
+        .map(|raw| {
+            let path = PathBuf::from(raw.trim());
+            if path.is_absolute() {
+                path
+            } else {
+                workspace.root_path().join(path)
+            }
+        })
+        .collect()
+}
+
+fn skill_lock_write_refusal(
+    profile: &Path,
+    workspace: &Workspace,
+    raws: &[String],
+) -> Option<String> {
+    let paths = lock_paths(workspace, raws);
+    let reason = crate::skill_lock::path_refusal(profile, &paths)?;
+    let display = raws
+        .iter()
+        .find(|raw| !raw.trim().is_empty())
+        .map(|raw| raw.trim())
+        .unwrap_or("");
+    Some(format!("Refusing to write to {display}: {reason}"))
+}
+
+/// Every path a `patch` call can touch: the replace-form `path`, or all V4A headers including
+/// both sides of a `Move File: old -> new` line.
+fn patch_target_paths(arguments: &Value) -> Vec<String> {
+    if let Some(raw) = arguments.get("path").and_then(Value::as_str) {
+        return vec![raw.to_owned()];
+    }
+    let Some(patch_text) = arguments.get("patch").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    for line in patch_text.lines() {
+        if let Some(rest) = line.strip_prefix("*** Move File: ") {
+            if let Some((from, to)) = rest.split_once(" -> ") {
+                paths.push(from.trim().to_owned());
+                paths.push(to.trim().to_owned());
+            }
+            continue;
+        }
+        if let Some(rest) = line
+            .strip_prefix("*** Update File: ")
+            .or_else(|| line.strip_prefix("*** Add File: "))
+            .or_else(|| line.strip_prefix("*** Delete File: "))
+            .or_else(|| line.strip_prefix("*** Move to: "))
+        {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                paths.push(trimmed.to_owned());
+            }
+        }
+    }
+    paths
+}
+
 fn error_result(error: &str) -> String {
     if serde_json::from_str::<Value>(error)
         .ok()
@@ -940,6 +1003,9 @@ impl Tools {
                     next.messenger = self.platform_messenger.clone();
                     next.desktop_backend = Some(Arc::clone(&desktop_backend));
                     *current = Arc::new(next);
+                }
+                Tool::SkillsList(current) | Tool::SkillView(current) => {
+                    *current = Arc::new(current.as_ref().clone().with_task_id(session_id.clone()));
                 }
                 Tool::Desktop(current) => {
                     *current = Arc::new(current.with_backend(Arc::clone(&desktop_backend)));
@@ -1432,6 +1498,7 @@ impl Tools {
         }
         self.frozen_memory = None;
         self.context = ApprovalContext::SingleQuery;
+        crate::skill_view_dedup::reset_skill_view_dedup(self.session_id.as_deref());
         Ok(())
     }
 
@@ -1833,6 +1900,15 @@ impl ToolDispatcher for Tools {
             Tool::WriteFile {
                 workspace, profile, ..
             } => {
+                let raws: Vec<String> = call
+                    .arguments
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(|raw| vec![raw.to_owned()])
+                    .unwrap_or_default();
+                if let Some(refusal) = skill_lock_write_refusal(profile, workspace, &raws) {
+                    return Ok(ToolPreparation::Blocked(refusal));
+                }
                 if let Some(raw) = call.arguments.get("path").and_then(Value::as_str)
                     && let Some(refusal) = write_file::protected_instruction_refusal(profile, raw)
                 {
@@ -1859,27 +1935,10 @@ impl ToolDispatcher for Tools {
             Tool::Patch {
                 workspace, profile, ..
             } => {
-                let paths: Vec<String> = if let Some(raw) =
-                    call.arguments.get("path").and_then(Value::as_str)
-                {
-                    vec![raw.to_owned()]
-                } else if let Some(patch_text) = call.arguments.get("patch").and_then(Value::as_str)
-                {
-                    patch_text
-                        .lines()
-                        .filter_map(|line| {
-                            line.strip_prefix("*** Update File: ")
-                                .or_else(|| line.strip_prefix("*** Add File: "))
-                                .or_else(|| line.strip_prefix("*** Delete File: "))
-                                .or_else(|| line.strip_prefix("*** Move to: "))
-                                .map(str::trim)
-                                .filter(|path| !path.is_empty())
-                                .map(str::to_owned)
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+                let paths = patch_target_paths(&call.arguments);
+                if let Some(refusal) = skill_lock_write_refusal(profile, workspace, &paths) {
+                    return Ok(ToolPreparation::Blocked(refusal));
+                }
                 for raw in paths {
                     if let Some(refusal) = write_file::protected_instruction_refusal(profile, &raw)
                     {
@@ -2187,6 +2246,25 @@ impl Tools {
         let call = &normalized.call;
         if let Some(payload) = pruned_argument_error(&call.name, &call.arguments) {
             return Ok(payload);
+        }
+        let write_lock_refusal = match self.selected(&call.name) {
+            Some(Tool::WriteFile {
+                workspace, profile, ..
+            }) => call
+                .arguments
+                .get("path")
+                .and_then(Value::as_str)
+                .map(|raw| vec![raw.to_owned()])
+                .and_then(|raws| skill_lock_write_refusal(profile, workspace, &raws)),
+            Some(Tool::Patch {
+                workspace, profile, ..
+            }) => {
+                skill_lock_write_refusal(profile, workspace, &patch_target_paths(&call.arguments))
+            }
+            _ => None,
+        };
+        if let Some(refusal) = write_lock_refusal {
+            return Ok(error_result(&refusal));
         }
         let result = match self.selected(&call.name) {
             Some(Tool::FixtureEcho) => echo_text(call).map(str::to_owned),

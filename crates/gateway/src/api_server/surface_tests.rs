@@ -53,6 +53,7 @@ fn test_state() -> (TempDir, GatewayState) {
         ),
         metrics: Arc::new(super::ApiMetrics::default()),
         ws_chat: Arc::new(hermes_rpc::RpcServer::with_profile_backend(root.clone())),
+        acp: Arc::new(hermes_acp::AcpServer::with_profile_backend(root.clone())),
     };
     (directory, state)
 }
@@ -192,6 +193,153 @@ async fn clarify_route_resolves_a_pending_prompt_and_fails_closed_without_one() 
 }
 
 #[tokio::test]
+async fn clarify_generation_and_resolve_unknown_are_authority_fenced_and_idempotent() {
+    let (_directory, state) = test_state();
+    let app = app(state.clone());
+    let owner = Arc::clone(&state.idempotency_scope);
+    let run_id = "run_unknown_authority";
+    state
+        .runs
+        .register_session_stream(&owner, run_id, "session-authority", "tester");
+    let (status, run, _) = request(
+        &app,
+        Method::GET,
+        &format!("/v1/runs/{run_id}"),
+        Some(KEY),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    let admission_id = run["admission_id"].as_str().unwrap().to_owned();
+    let generation = run["execution_generation"].as_i64().unwrap();
+    assert!(generation >= 1);
+    assert!(state.runs.mark_unknown(run_id, &owner));
+
+    // A normal run keeps the authorityless refusal; an unknown run requires exact fields.
+    let (status, body, _) = request(
+        &app,
+        Method::POST,
+        &format!("/v1/runs/{run_id}/resolve-unknown"),
+        Some(KEY),
+        Some(json!({"admission_id": admission_id, "execution_generation": generation, "extra": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_params");
+
+    let (status, body, _) = request(
+        &app,
+        Method::POST,
+        &format!("/v1/runs/{run_id}/resolve-unknown"),
+        Some(KEY),
+        Some(json!({"admission_id": "other", "execution_generation": generation})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "not_found");
+
+    let (status, body, _) = request(
+        &app,
+        Method::POST,
+        &format!("/v1/runs/{run_id}/resolve-unknown"),
+        Some(KEY),
+        Some(json!({"admission_id": admission_id, "execution_generation": generation + 1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "stale_generation");
+
+    let body = json!({"admission_id": admission_id, "execution_generation": generation});
+    let (status, first, _) = request(
+        &app,
+        Method::POST,
+        &format!("/v1/runs/{run_id}/resolve-unknown"),
+        Some(KEY),
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["run_id"], run_id);
+    assert_eq!(first["admission_id"], admission_id);
+    assert_eq!(first["status"], "terminal");
+    assert_eq!(first["outcome"], "interrupted");
+    let (status, replay, _) = request(
+        &app,
+        Method::POST,
+        &format!("/v1/runs/{run_id}/resolve-unknown"),
+        Some(KEY),
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay, first);
+    let (_, settled, _) = request(
+        &app,
+        Method::GET,
+        &format!("/v1/runs/{run_id}"),
+        Some(KEY),
+        None,
+    )
+    .await;
+    assert_eq!(settled["status"], "cancelled");
+    assert_eq!(settled["interrupted"], true);
+    // A settled run again answers the authorityless refusal (not a second resolution path).
+    let (status, body, _) = request(
+        &app,
+        Method::POST,
+        &format!("/v1/runs/{run_id}/resolve-unknown"),
+        Some(KEY),
+        Some(json!({"admission_id": admission_id, "execution_generation": generation})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body, _) = request(
+        &app,
+        Method::POST,
+        "/v1/runs/run_no_authority/resolve-unknown",
+        Some(KEY),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // Clarify answers validate execution_generation when the run carries authority identity.
+    let run_id = "run_clarify_authority";
+    state
+        .runs
+        .register_session_stream(&owner, run_id, "session-clarify", "tester");
+    state.clarify.register(
+        "clr-auth",
+        run_id,
+        "Which?",
+        Some(vec!["yes".into(), "no".into()]),
+        false,
+        None,
+    );
+    let (status, body, _) = request(
+        &app,
+        Method::POST,
+        &format!("/v1/runs/{run_id}/clarify"),
+        Some(KEY),
+        Some(json!({"request_id": "clr-auth", "execution_generation": 99, "answer": "yes"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "stale_generation");
+    assert!(state.clarify.get_pending("clr-auth").is_some());
+    let (status, body, _) = request(
+        &app,
+        Method::POST,
+        &format!("/v1/runs/{run_id}/clarify"),
+        Some(KEY),
+        Some(json!({"request_id": "clr-auth", "execution_generation": 1, "answer": "yes"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "resolved");
+}
+
+#[tokio::test]
 async fn capabilities_requires_auth_and_advertises_surface() {
     let (_directory, state) = test_state();
     let app = app(state);
@@ -219,6 +367,11 @@ async fn capabilities_requires_auth_and_advertises_surface() {
     assert_eq!(
         body["endpoints"]["sessions"],
         json!({"method": "GET", "path": "/api/sessions"})
+    );
+    assert_eq!(body["features"]["run_unknown_resolution"], true);
+    assert_eq!(
+        body["endpoints"]["run_resolve_unknown"],
+        json!({"method": "POST", "path": "/v1/runs/{run_id}/resolve-unknown"})
     );
 }
 

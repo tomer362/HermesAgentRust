@@ -4,7 +4,7 @@
 //! event channel, bridges runtime approvals to `session/request_permission`, replays persisted
 //! history on `session/load`/`session/resume`, and cleans sessions up on disconnect.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::content::{NormalizedPrompt, normalize_prompt_blocks, prompt_display_text};
+use crate::editor_mcp::{EditorMcpSelection, validate_editor_mcp};
 use crate::fs::{FsCapability, LocalFsCapability};
 use crate::logging::{AcpLogger, redact_log_line};
 use crate::permissions::{
@@ -54,6 +55,74 @@ const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_UNACKED: usize = 64;
 const MAX_LOST: usize = 256;
 const MAX_QUEUED_PROMPTS: usize = 64;
+
+/// Bounded per-session `session/update` replay retention for reconnecting WebSocket viewers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RelayReplayLimits {
+    pub max_events: usize,
+    pub max_bytes: usize,
+}
+
+impl Default for RelayReplayLimits {
+    fn default() -> Self {
+        Self {
+            max_events: 512,
+            max_bytes: 4 * 1024 * 1024,
+        }
+    }
+}
+
+struct ReplayEvent {
+    seq: u64,
+    params: Value,
+    size: usize,
+}
+
+#[derive(Default)]
+struct SessionReplay {
+    next_seq: u64,
+    evicted_through: u64,
+    events: VecDeque<ReplayEvent>,
+    bytes: usize,
+}
+
+impl SessionReplay {
+    fn record(&mut self, params: Value, max_events: usize, max_bytes: usize) -> u64 {
+        let seq = self.next_seq + 1;
+        self.next_seq = seq;
+        let size = serde_json::to_vec(&params).map_or(0, |bytes| bytes.len());
+        if size > max_bytes {
+            self.events.clear();
+            self.bytes = 0;
+            self.evicted_through = seq;
+            return seq;
+        }
+        self.events.push_back(ReplayEvent { seq, params, size });
+        self.bytes = self.bytes.saturating_add(size);
+        while self.events.len() > max_events.max(1) || self.bytes > max_bytes.max(1) {
+            let Some(evicted) = self.events.pop_front() else {
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(evicted.size);
+            self.evicted_through = self.evicted_through.max(evicted.seq);
+        }
+        seq
+    }
+}
+
+struct ReplayState {
+    epoch: String,
+    sessions: HashMap<String, SessionReplay>,
+}
+
+impl ReplayState {
+    fn new() -> Self {
+        Self {
+            epoch: Uuid::new_v4().simple().to_string(),
+            sessions: HashMap::new(),
+        }
+    }
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -130,6 +199,9 @@ pub struct AcpServerConfig {
     pub provider: Option<String>,
     pub version: String,
     pub logger: AcpLogger,
+    /// Whether editor-supplied `mcpServers` selections are accepted (validated and fingerprinted).
+    pub allow_editor_mcp: bool,
+    pub replay_limits: RelayReplayLimits,
 }
 
 impl Default for AcpServerConfig {
@@ -141,6 +213,8 @@ impl Default for AcpServerConfig {
             provider: None,
             version: env!("CARGO_PKG_VERSION").to_owned(),
             logger: AcpLogger::default(),
+            allow_editor_mcp: true,
+            replay_limits: RelayReplayLimits::default(),
         }
     }
 }
@@ -175,6 +249,16 @@ impl AcpServerConfig {
         self.logger = logger;
         self
     }
+
+    pub fn with_editor_mcp_allowed(mut self, allowed: bool) -> Self {
+        self.allow_editor_mcp = allowed;
+        self
+    }
+
+    pub fn with_replay_limits(mut self, limits: RelayReplayLimits) -> Self {
+        self.replay_limits = limits;
+        self
+    }
 }
 
 #[derive(Clone, Default)]
@@ -205,6 +289,7 @@ struct SessionInner {
     steer: SteerQueue,
     message_ids: AssistantMessageIdAllocator,
     last_active: f64,
+    editor_mcp: Option<EditorMcpSelection>,
 }
 
 impl SessionInner {
@@ -225,6 +310,7 @@ impl SessionInner {
             steer: SteerQueue::default(),
             message_ids: AssistantMessageIdAllocator::new(),
             last_active: now_secs(),
+            editor_mcp: None,
         }
     }
 }
@@ -384,7 +470,10 @@ struct Inner {
     runner: Arc<dyn AcpRunner>,
     config: AcpServerConfig,
     sessions: Mutex<HashMap<String, Arc<SessionState>>>,
-    connection: Mutex<Option<Arc<Connection>>>,
+    connections: Mutex<HashMap<u64, Arc<Connection>>>,
+    viewers: Mutex<HashMap<String, HashSet<u64>>>,
+    prompt_connections: Mutex<HashMap<String, Arc<Connection>>>,
+    replay: Mutex<ReplayState>,
     next_connection_id: AtomicU64,
     client_capabilities: Mutex<ClientCapabilities>,
     unacked: Mutex<UnackedState>,
@@ -403,7 +492,10 @@ impl AcpServer {
                 runner,
                 config,
                 sessions: Mutex::new(HashMap::new()),
-                connection: Mutex::new(None),
+                connections: Mutex::new(HashMap::new()),
+                viewers: Mutex::new(HashMap::new()),
+                prompt_connections: Mutex::new(HashMap::new()),
+                replay: Mutex::new(ReplayState::new()),
                 next_connection_id: AtomicU64::new(1),
                 client_capabilities: Mutex::new(ClientCapabilities::default()),
                 unacked: Mutex::new(UnackedState::default()),
@@ -448,6 +540,57 @@ impl AcpServer {
             .entries
             .get(session_id)
             .map(|entry| entry.admission_id.clone())
+    }
+
+    /// Stable replay epoch for this server process (rotates on restart).
+    pub fn replay_epoch(&self) -> String {
+        lock(&self.inner.replay).epoch.clone()
+    }
+
+    /// Credential-free relay status for gateway diagnostics/HTTP routes.
+    pub fn relay_snapshot(&self) -> Value {
+        let connections = lock(&self.inner.connections).len();
+        let viewers = lock(&self.inner.viewers).clone();
+        let replay = lock(&self.inner.replay);
+        let sessions = lock(&self.inner.sessions);
+        let mut rows: Vec<Value> = sessions
+            .iter()
+            .map(|(session_id, session)| {
+                let inner = lock(&session.inner);
+                let replay_row = replay.sessions.get(session_id);
+                let viewer_ids: Vec<u64> = viewers
+                    .get(session_id)
+                    .map(|ids| {
+                        let mut ids: Vec<u64> = ids.iter().copied().collect();
+                        ids.sort_unstable();
+                        ids
+                    })
+                    .unwrap_or_default();
+                json!({
+                    "session_id": session_id,
+                    "viewers": viewer_ids,
+                    "running": inner.running,
+                    "editor_mcp": inner.editor_mcp.as_ref().map(EditorMcpSelection::meta),
+                    "replay": {
+                        "latest_seq": replay_row.map_or(0, |ring| ring.next_seq),
+                        "evicted_through": replay_row.map_or(0, |ring| ring.evicted_through),
+                        "buffered": replay_row.map_or(0, |ring| ring.events.len()),
+                    },
+                })
+            })
+            .collect();
+        rows.sort_by(|left, right| {
+            left["session_id"]
+                .as_str()
+                .unwrap_or_default()
+                .cmp(right["session_id"].as_str().unwrap_or_default())
+        });
+        json!({
+            "object": "hermes.acp.relay",
+            "replay_epoch": replay.epoch,
+            "connections": connections,
+            "sessions": rows,
+        })
     }
 
     /// Advertised client capabilities captured from `initialize` (`fs.readTextFile`/`writeTextFile`).
@@ -548,6 +691,150 @@ impl AcpServer {
         lock(&self.inner.sessions).get(session_id).cloned()
     }
 
+    fn attach_viewer(&self, session_id: &str, connection_id: u64) {
+        lock(&self.inner.viewers)
+            .entry(session_id.to_owned())
+            .or_default()
+            .insert(connection_id);
+    }
+
+    fn viewer_connections(&self, session_id: &str) -> Vec<Arc<Connection>> {
+        let ids: Vec<u64> = lock(&self.inner.viewers)
+            .get(session_id)
+            .map(|ids| ids.iter().copied().collect())
+            .unwrap_or_default();
+        let connections = lock(&self.inner.connections);
+        ids.into_iter()
+            .filter_map(|id| connections.get(&id).cloned())
+            .collect()
+    }
+
+    /// Record one `session/update` in the bounded replay ring and broadcast it to every viewer
+    /// attached to the session. Returns whether at least one frame was queued.
+    fn broadcast_session_update(&self, session_id: &str, update: Value) -> bool {
+        let limits = self.inner.config.replay_limits;
+        let params = {
+            let mut replay = lock(&self.inner.replay);
+            let epoch = replay.epoch.clone();
+            let ring = replay.sessions.entry(session_id.to_owned()).or_default();
+            let seq = ring.next_seq + 1;
+            let params = json!({
+                "sessionId": session_id,
+                "update": update,
+                "_meta": {"hermes": {"seq": seq, "replayEpoch": epoch}},
+            });
+            let recorded_seq = ring.record(params.clone(), limits.max_events, limits.max_bytes);
+            debug_assert_eq!(recorded_seq, seq);
+            params
+        };
+        let mut sent = false;
+        for connection in self.viewer_connections(session_id) {
+            sent |= connection.send_notification("session/update", params.clone());
+        }
+        sent
+    }
+
+    fn replay_meta(&self, session_id: &str) -> Value {
+        let replay = lock(&self.inner.replay);
+        let ring = replay.sessions.get(session_id);
+        json!({
+            "replayEpoch": replay.epoch,
+            "latestSeq": ring.map_or(0, |ring| ring.next_seq),
+        })
+    }
+
+    fn notify_replay_gap(
+        &self,
+        connection: &Connection,
+        session_id: &str,
+        requested_seq: u64,
+        reason: &str,
+    ) {
+        let (epoch, latest, oldest) = {
+            let replay = lock(&self.inner.replay);
+            let ring = replay.sessions.get(session_id);
+            (
+                replay.epoch.clone(),
+                ring.map_or(0, |ring| ring.next_seq),
+                ring.map_or(0, |ring| ring.evicted_through.saturating_add(1)),
+            )
+        };
+        connection.send_notification(
+            "session/replay_gap",
+            json!({
+                "sessionId": session_id,
+                "requestedSeq": requested_seq,
+                "oldestSeq": oldest,
+                "latestSeq": latest,
+                "replayEpoch": epoch,
+                "reason": reason,
+            }),
+        );
+    }
+
+    /// Replay retained updates after `last_seen`, or emit `session/replay_gap`. Returns whether the
+    /// caller should fall back to full history replay (gap or ahead cursor).
+    fn replay_since(&self, connection: &Connection, session_id: &str, last_seen: u64) -> bool {
+        let (latest, evicted, events) = {
+            let replay = lock(&self.inner.replay);
+            let ring = replay.sessions.get(session_id);
+            (
+                ring.map_or(0, |ring| ring.next_seq),
+                ring.map_or(0, |ring| ring.evicted_through),
+                ring.map(|ring| {
+                    ring.events
+                        .iter()
+                        .filter(|event| event.seq > last_seen)
+                        .map(|event| event.params.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default(),
+            )
+        };
+        if last_seen > latest {
+            self.notify_replay_gap(connection, session_id, last_seen, "ahead");
+            return true;
+        }
+        if last_seen < evicted {
+            self.notify_replay_gap(connection, session_id, last_seen, "evicted");
+            return true;
+        }
+        for params in events {
+            if !connection.send_notification("session/update", params) {
+                break;
+            }
+        }
+        false
+    }
+
+    fn parse_last_seen(params: &Map<String, Value>) -> Option<u64> {
+        let direct = params.get("lastSeenSeq").or_else(|| params.get("lastSeq"));
+        let nested = params
+            .get("_meta")
+            .and_then(Value::as_object)
+            .and_then(|meta| meta.get("hermes"))
+            .and_then(Value::as_object)
+            .and_then(|hermes| hermes.get("lastSeenSeq").or_else(|| hermes.get("lastSeq")));
+        direct.or(nested).and_then(Value::as_u64)
+    }
+
+    fn session_editor_mcp(
+        &self,
+        params: &Map<String, Value>,
+    ) -> Result<Option<EditorMcpSelection>, RpcError> {
+        let Some(servers) = params.get("mcpServers").filter(|value| !value.is_null()) else {
+            return Ok(None);
+        };
+        if !self.inner.config.allow_editor_mcp {
+            return Err(RpcError::new(
+                -32602,
+                "invalid params: editor MCP servers are disabled on this gateway",
+            ));
+        }
+        let selection = validate_editor_mcp(servers)?;
+        Ok(Some(selection))
+    }
+
     fn model_state(&self, model: &str, provider: &str) -> Option<Value> {
         let route = self.inner.runner.route_info();
         let model = if model.trim().is_empty() {
@@ -593,14 +880,14 @@ impl AcpServer {
     }
 
     fn session_response(&self, session: &SessionState) -> Value {
-        let (cwd, model, provider, mode, _) = {
+        let (cwd, model, provider, mode, editor_mcp) = {
             let inner = lock(&session.inner);
             (
                 inner.cwd.clone(),
                 inner.model.clone(),
                 inner.provider.clone(),
                 inner.mode.clone(),
-                inner.history.len(),
+                inner.editor_mcp.clone(),
             )
         };
         let _ = cwd;
@@ -610,7 +897,14 @@ impl AcpServer {
         if let Some(models) = self.model_state(&model, &provider) {
             response.insert("models".to_owned(), models);
         }
-        response.insert("_meta".to_owned(), self.provenance_meta(&session.id));
+        let mut meta = self.provenance_meta(&session.id);
+        if let Some(hermes) = meta.get_mut("hermes").and_then(Value::as_object_mut) {
+            hermes.insert("relay".to_owned(), self.replay_meta(&session.id));
+            if let Some(selection) = editor_mcp {
+                hermes.insert("editorMcp".to_owned(), selection.meta());
+            }
+        }
+        response.insert("_meta".to_owned(), meta);
         Value::Object(response)
     }
 
@@ -689,7 +983,7 @@ impl AcpServer {
 
     fn send_chunk_with_id(
         &self,
-        connection: &Connection,
+        _connection: &Connection,
         session: &SessionState,
         update_builder: impl FnOnce(Option<&str>) -> Value,
     ) -> bool {
@@ -698,10 +992,7 @@ impl AcpServer {
             inner.message_ids.current()
         };
         let update = update_builder(Some(&message_id));
-        connection.send_notification(
-            "session/update",
-            json!({ "sessionId": session.id, "update": update }),
-        )
+        self.broadcast_session_update(&session.id, update)
     }
 
     fn send_agent_text(
@@ -720,6 +1011,10 @@ impl AcpServer {
             lock(&session.inner).message_ids.close();
         }
         sent
+    }
+
+    fn broadcast_agent_text_no_id(&self, session_id: &str, text: &str) -> bool {
+        self.broadcast_session_update(session_id, agent_message_update(text, None))
     }
 
     fn send_agent_text_no_id(connection: &Connection, session_id: &str, text: &str) -> bool {
@@ -759,13 +1054,7 @@ impl AcpServer {
                 let Some(text) = next else {
                     break;
                 };
-                connection.send_notification(
-                    "session/update",
-                    json!({
-                        "sessionId": session_id,
-                        "update": user_message_update(&text),
-                    }),
-                );
+                server.broadcast_session_update(&session_id, user_message_update(&text));
                 let params = json!({
                     "sessionId": session_id,
                     "prompt": [{ "type": "text", "text": text }],
@@ -969,25 +1258,39 @@ impl AcpServer {
         }
     }
 
+    #[allow(dead_code)]
     async fn session_new(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        self.session_new_with(params, None).await
+    }
+
+    async fn session_new_with(
+        &self,
+        params: &Map<String, Value>,
+        connection: Option<&Arc<Connection>>,
+    ) -> Result<Value, RpcError> {
         let cwd_raw = required_string(params, "cwd")?;
-        if let Some(servers) = params.get("mcpServers")
-            && !servers.is_null()
-            && !servers.is_array()
-        {
-            return Err(acp_invalid_params(
-                "invalid params: mcpServers must be an array",
-            ));
-        }
+        let editor_mcp = self.session_editor_mcp(params)?;
         let cwd = self.resolve_cwd(cwd_raw)?;
         let session = self.new_session_state(cwd);
+        if let Some(selection) = editor_mcp {
+            lock(&session.inner).editor_mcp = Some(selection);
+        }
+        if let Some(connection) = connection {
+            self.attach_viewer(&session.id, connection.id);
+        }
         self.logger()
             .info(&format!("Created ACP session {}", session.id));
         Ok(self.session_response(&session))
     }
 
-    async fn session_load(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+    async fn session_load_with(
+        &self,
+        params: &Map<String, Value>,
+        connection: Option<&Arc<Connection>>,
+    ) -> Result<Value, RpcError> {
         let session_id = required_string(params, "sessionId")?.to_owned();
+        let editor_mcp = self.session_editor_mcp(params)?;
+        self.apply_editor_mcp_on_attach(&session_id, editor_mcp.clone())?;
         let cwd = self.resolve_cwd(required_string(params, "cwd")?)?;
         let Some(session) = self
             .restore_persisted_session(&session_id, cwd.clone())
@@ -997,17 +1300,26 @@ impl AcpServer {
                 .warn(&format!("load_session: session {session_id} not found"));
             return Ok(Value::Null);
         };
+        self.apply_editor_mcp_on_attach(&session_id, editor_mcp)?;
         lock(&session.inner).cwd = cwd;
         self.retire_unacked(&session_id);
-        if let Some(connection) = self.current_connection() {
-            self.replay_history(&connection, &session);
-            self.notify_lost(&connection, &session_id);
+        if let Some(connection) = connection {
+            self.attach_viewer(&session_id, connection.id);
+            self.replay_after_attach(connection, &session, Self::parse_last_seen(params));
         }
         Ok(self.session_response(&session))
     }
 
-    async fn session_resume(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+    async fn session_resume_with(
+        &self,
+        params: &Map<String, Value>,
+        connection: Option<&Arc<Connection>>,
+    ) -> Result<Value, RpcError> {
         let session_id = required_string(params, "sessionId")?.to_owned();
+        let editor_mcp = self.session_editor_mcp(params)?;
+        if self.get_session(&session_id).is_some() {
+            self.apply_editor_mcp_on_attach(&session_id, editor_mcp.clone())?;
+        }
         let cwd = self.resolve_cwd(required_string(params, "cwd")?)?;
         let session = match self
             .restore_persisted_session(&session_id, cwd.clone())
@@ -1019,17 +1331,28 @@ impl AcpServer {
             }
             None => self.new_session_state(cwd),
         };
+        if let Some(selection) = editor_mcp {
+            let mut inner = lock(&session.inner);
+            if inner.editor_mcp.is_none() && !selection.names.is_empty() {
+                inner.editor_mcp = Some(selection);
+            }
+        }
         self.retire_unacked(&session.id);
-        if let Some(connection) = self.current_connection() {
-            self.replay_history(&connection, &session);
-            self.notify_lost(&connection, &session.id);
+        if let Some(connection) = connection {
+            self.attach_viewer(&session.id, connection.id);
+            self.replay_after_attach(connection, &session, Self::parse_last_seen(params));
         }
         Ok(self.session_response(&session))
     }
 
-    async fn session_fork(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+    async fn session_fork_with(
+        &self,
+        params: &Map<String, Value>,
+        connection: Option<&Arc<Connection>>,
+    ) -> Result<Value, RpcError> {
         let source_id = required_string(params, "sessionId")?.to_owned();
         let cwd_raw = optional_string(params, "cwd")?;
+        let requested_mcp = self.session_editor_mcp(params)?;
         let Some(source) = self.get_session(&source_id) else {
             return Ok(json!({ "sessionId": "" }));
         };
@@ -1048,6 +1371,7 @@ impl AcpServer {
                 inner.provider.clone(),
                 inner.config.clone(),
                 inner.history.clone(),
+                inner.editor_mcp.clone(),
             )
         };
         let mut inner = SessionInner::new(cwd, &route);
@@ -1060,14 +1384,87 @@ impl AcpServer {
         }
         inner.config = source_snapshot.3;
         inner.history = source_snapshot.4;
+        inner.editor_mcp = requested_mcp.or(source_snapshot.5);
         let forked = Arc::new(SessionState {
             id: new_id.clone(),
             inner: Mutex::new(inner),
         });
-        lock(&self.inner.sessions).insert(new_id, Arc::clone(&forked));
+        lock(&self.inner.sessions).insert(new_id.clone(), Arc::clone(&forked));
+        if let Some(connection) = connection {
+            self.attach_viewer(&new_id, connection.id);
+        }
         self.logger()
             .info(&format!("Forked session {source_id} -> {}", forked.id));
         Ok(self.session_response(&forked))
+    }
+
+    fn apply_editor_mcp_on_attach(
+        &self,
+        session_id: &str,
+        selection: Option<EditorMcpSelection>,
+    ) -> Result<(), RpcError> {
+        let Some(selection) = selection else {
+            return Ok(());
+        };
+        if selection.names.is_empty() {
+            return Ok(());
+        }
+        let Some(session) = self.get_session(session_id) else {
+            return Ok(());
+        };
+        let mut inner = lock(&session.inner);
+        match &inner.editor_mcp {
+            None => {
+                inner.editor_mcp = Some(selection);
+                Ok(())
+            }
+            Some(existing) if existing.fingerprint == selection.fingerprint => Ok(()),
+            Some(_) => Err(RpcError::new(
+                -32602,
+                "invalid params: acp_mcp_policy_conflict",
+            )),
+        }
+    }
+
+    fn replay_after_attach(
+        &self,
+        connection: &Connection,
+        session: &SessionState,
+        last_seen: Option<u64>,
+    ) {
+        if let Some(last_seen) = last_seen
+            && !self.replay_since(connection, &session.id, last_seen)
+        {
+            self.notify_lost(connection, &session.id);
+            return;
+        }
+        self.replay_history(connection, session);
+        self.notify_lost(connection, &session.id);
+    }
+
+    async fn session_set_editor_mcp(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+        let session_id = required_string(params, "sessionId")?.to_owned();
+        let Some(session) = self.get_session(&session_id) else {
+            return Err(acp_invalid_params(format!(
+                "session/{session_id} not found"
+            )));
+        };
+        let selection = self
+            .session_editor_mcp(params)?
+            .ok_or_else(|| acp_invalid_params("invalid params: mcpServers is required"))?;
+        if lock(&session.inner).running {
+            return Err(RpcError::new(
+                -32000,
+                "session_busy: editor MCP changes apply when the session is idle",
+            ));
+        }
+        lock(&session.inner).editor_mcp = if selection.names.is_empty() {
+            None
+        } else {
+            Some(selection)
+        };
+        self.retire_unacked(&session_id);
+        Ok(self.session_response(&session))
     }
 
     async fn session_list(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
@@ -1250,7 +1647,23 @@ impl AcpServer {
     }
 
     fn current_connection(&self) -> Option<Arc<Connection>> {
-        lock(&self.inner.connection).clone()
+        lock(&self.inner.connections)
+            .iter()
+            .max_by_key(|(id, _)| **id)
+            .map(|(_, connection)| Arc::clone(connection))
+    }
+
+    fn prompt_connection(&self, session_id: &str) -> Option<Arc<Connection>> {
+        if let Some(connection) = lock(&self.inner.prompt_connections)
+            .get(session_id)
+            .cloned()
+        {
+            return Some(connection);
+        }
+        self.viewer_connections(session_id)
+            .into_iter()
+            .next()
+            .or_else(|| self.current_connection())
     }
 
     async fn ask_approval(
@@ -1289,7 +1702,7 @@ impl AcpServer {
                 }
             };
         }
-        let Some(connection) = self.current_connection() else {
+        let Some(connection) = self.prompt_connection(session_id) else {
             return PromptChoice::Unavailable;
         };
         let tool_call_id = next_permission_tool_call_id();
@@ -1306,11 +1719,11 @@ impl AcpServer {
             .await
         {
             Err(ClientRequestError::Timeout) => {
-                Self::send_permission_close(&connection, session_id, &tool_call_id, false);
+                self.send_permission_close(&connection, session_id, &tool_call_id, false);
                 PromptChoice::TimedOut
             }
             Err(ClientRequestError::Unavailable) => {
-                Self::send_permission_close(&connection, session_id, &tool_call_id, false);
+                self.send_permission_close(&connection, session_id, &tool_call_id, false);
                 PromptChoice::Unavailable
             }
             Err(ClientRequestError::Rpc(error)) => {
@@ -1318,7 +1731,7 @@ impl AcpServer {
                     "Permission request failed on session {session_id}: {}",
                     error.message
                 ));
-                Self::send_permission_close(&connection, session_id, &tool_call_id, false);
+                self.send_permission_close(&connection, session_id, &tool_call_id, false);
                 PromptChoice::Deny
             }
             Ok(result) => {
@@ -1333,7 +1746,7 @@ impl AcpServer {
                 } else {
                     map_outcome_to_choice(&outcome, &allowed)
                 };
-                Self::send_permission_close(
+                self.send_permission_close(
                     &connection,
                     session_id,
                     &tool_call_id,
@@ -1345,18 +1758,16 @@ impl AcpServer {
     }
 
     fn send_permission_close(
-        connection: &Connection,
+        &self,
+        _connection: &Connection,
         session_id: &str,
         tool_call_id: &str,
         allowed: bool,
-    ) {
-        connection.send_notification(
-            "session/update",
-            json!({
-                "sessionId": session_id,
-                "update": close_permission_tool_call(tool_call_id, allowed),
-            }),
-        );
+    ) -> bool {
+        self.broadcast_session_update(
+            session_id,
+            close_permission_tool_call(tool_call_id, allowed),
+        )
     }
 
     async fn ask_clarify(
@@ -1372,18 +1783,23 @@ impl AcpServer {
                 notice: Some("no questions provided".to_owned()),
             };
         }
-        let Some(connection) = self.current_connection() else {
+        let session_id = lock(&self.inner.sessions)
+            .values()
+            .find(|session| lock(&session.inner).running)
+            .map(|session| session.id.clone())
+            .unwrap_or_default();
+        let connection = if session_id.is_empty() {
+            self.current_connection()
+        } else {
+            self.prompt_connection(&session_id)
+        };
+        let Some(connection) = connection else {
             return ClarifyReply {
                 answers: HashMap::new(),
                 outcome: "undelivered".to_owned(),
                 notice: Some("no ACP client connection is available".to_owned()),
             };
         };
-        let session_id = lock(&self.inner.sessions)
-            .values()
-            .find(|session| lock(&session.inner).running)
-            .map(|session| session.id.clone())
-            .unwrap_or_default();
         let mut answers = HashMap::new();
         for question in questions {
             let tool_call_id = format!("clarify-{}", Uuid::new_v4().simple());
@@ -1447,7 +1863,7 @@ impl AcpServer {
                         PermissionOutcome::Cancelled => None,
                     };
                     answers.insert(question.qid.clone(), answer);
-                    Self::send_permission_close(
+                    self.send_permission_close(
                         &connection,
                         &session_id,
                         &tool_call_id,
@@ -1481,14 +1897,27 @@ impl AcpServer {
         match request.method.as_str() {
             "initialize" => self.initialize(&request.params).await,
             "authenticate" => self.authenticate(&request.params).await,
-            "session/new" => self.session_new(&request.params).await,
-            "session/load" => self.session_load(&request.params).await,
-            "session/resume" => self.session_resume(&request.params).await,
-            "session/fork" => self.session_fork(&request.params).await,
+            "session/new" => {
+                self.session_new_with(&request.params, Some(connection))
+                    .await
+            }
+            "session/load" => {
+                self.session_load_with(&request.params, Some(connection))
+                    .await
+            }
+            "session/resume" => {
+                self.session_resume_with(&request.params, Some(connection))
+                    .await
+            }
+            "session/fork" => {
+                self.session_fork_with(&request.params, Some(connection))
+                    .await
+            }
             "session/list" => self.session_list(&request.params).await,
             "session/set_mode" => self.session_set_mode(&request.params).await,
             "session/set_config_option" => self.session_set_config_option(&request.params).await,
             "session/set_model" => self.session_set_model(&request.params).await,
+            "session/set_editor_mcp" => self.session_set_editor_mcp(&request.params).await,
             "session/cancel" => {
                 let session_id = required_string(&request.params, "sessionId")?;
                 self.cancel_session(session_id);
@@ -1569,6 +1998,7 @@ impl AcpServer {
                 .warn(&format!("prompt: session {session_id} not found"));
             return Ok(PromptCompletion::simple(json!({"stopReason": "refusal"})));
         };
+        self.attach_viewer(&session_id, connection.id);
         let cwd = lock(&session.inner).cwd.clone();
         let normalized = normalize_prompt_blocks(prompt_value, Some(&cwd))?;
         if normalized.is_empty() {
@@ -1592,7 +2022,7 @@ impl AcpServer {
             } else {
                 "No lost turn to discard in this session.".to_owned()
             };
-            Self::emit_quick_reply(connection, &session, &message);
+            self.emit_quick_reply(connection, &session, &message);
             return Ok(PromptCompletion::simple(json!({"stopReason": "end_turn"})));
         }
         if let Some(admission_id) = self.lost_turn(&session_id) {
@@ -1607,7 +2037,7 @@ impl AcpServer {
             if inner.running {
                 if normalized.text_only && inner.steer.push(&text) {
                     inner.last_active = now_secs();
-                    Self::emit_quick_reply(
+                    self.emit_quick_reply(
                         connection,
                         &session,
                         "Redirected the active turn with your correction.",
@@ -1619,7 +2049,7 @@ impl AcpServer {
                 }
                 inner.queued.push_back(text.clone());
                 let count = inner.queued.len();
-                Self::emit_quick_reply(
+                self.emit_quick_reply(
                     connection,
                     &session,
                     &format!("Queued for the next turn. ({count} queued)"),
@@ -1685,6 +2115,7 @@ impl AcpServer {
             let inner = lock(&session.inner);
             (inner.model.clone(), inner.provider.clone())
         };
+        lock(&self.inner.prompt_connections).insert(session_id.clone(), Arc::clone(connection));
         self.logger().info(&format!(
             "Prompt on session {session_id}: {}",
             redact_log_line(
@@ -1753,33 +2184,21 @@ impl AcpServer {
                 }
                 TurnEvent::ToolStarted { id, name } => {
                     open_tools.insert(id.clone(), name.clone());
-                    connection.send_notification(
-                        "session/update",
-                        json!({
-                            "sessionId": session.id,
-                            "update": tool_start_update(&id, &name),
-                        }),
-                    );
+                    self.broadcast_session_update(&session.id, tool_start_update(&id, &name));
                 }
                 TurnEvent::ToolFinished { id } => {
                     if let Some(name) = open_tools.remove(&id) {
-                        connection.send_notification(
-                            "session/update",
-                            json!({
-                                "sessionId": session.id,
-                                "update": tool_complete_update(&id, &name, "completed"),
-                            }),
+                        self.broadcast_session_update(
+                            &session.id,
+                            tool_complete_update(&id, &name, "completed"),
                         );
                     }
                 }
                 TurnEvent::ToolBlocked { id } => {
                     let name = open_tools.remove(&id).unwrap_or_else(|| "tool".to_owned());
-                    connection.send_notification(
-                        "session/update",
-                        json!({
-                            "sessionId": session.id,
-                            "update": tool_complete_update(&id, &name, "failed"),
-                        }),
+                    self.broadcast_session_update(
+                        &session.id,
+                        tool_complete_update(&id, &name, "failed"),
                     );
                 }
                 TurnEvent::Committed { .. } => {}
@@ -1859,6 +2278,7 @@ impl AcpServer {
                 }
             }
         }
+        lock(&self.inner.prompt_connections).remove(&session_id);
         {
             let mut inner = lock(&session.inner);
             inner.running = false;
@@ -1870,13 +2290,7 @@ impl AcpServer {
             inner.current_prompt_text.clear();
         }
         for (id, name) in open_tools.drain() {
-            connection.send_notification(
-                "session/update",
-                json!({
-                    "sessionId": session.id,
-                    "update": tool_complete_update(&id, &name, "failed"),
-                }),
-            );
+            self.broadcast_session_update(&session.id, tool_complete_update(&id, &name, "failed"));
         }
         // Final text exactly once: streamed deltas already carried it unless transformed/missing.
         let final_chunk = if let Some(error) = &error_text {
@@ -1923,8 +2337,8 @@ impl AcpServer {
         })
     }
 
-    fn emit_quick_reply(connection: &Connection, session: &SessionState, text: &str) {
-        Self::send_agent_text_no_id(connection, &session.id, text);
+    fn emit_quick_reply(&self, _connection: &Connection, session: &SessionState, text: &str) {
+        let _ = self.broadcast_agent_text_no_id(&session.id, text);
     }
 
     /// Server-side file capability: an injected [`FsCapability`] wins, then the client's
@@ -2013,28 +2427,46 @@ impl AcpServer {
     }
 
     fn attach_connection(&self, connection: Arc<Connection>) {
-        *lock(&self.inner.connection) = Some(connection);
+        lock(&self.inner.connections).insert(connection.id, connection);
     }
 
+    /// Detach one viewer. Sessions still watched by another connection stay live and keep
+    /// their turn/replay state; sessions that lose their last viewer end with
+    /// `session/ended` notification (`acp_disconnect` policy end stamp).
     fn detach_connection(&self, connection_id: u64) -> Vec<String> {
-        let active = {
-            let mut slot = lock(&self.inner.connection);
-            if slot
-                .as_ref()
-                .is_some_and(|connection| connection.id == connection_id)
-            {
-                slot.take()
-            } else {
-                None
-            }
-        };
+        let active = lock(&self.inner.connections).remove(&connection_id);
         if let Some(connection) = active {
             connection.close();
         }
-        let sessions: Vec<Arc<SessionState>> = lock(&self.inner.sessions)
-            .drain()
-            .map(|(_, value)| value)
-            .collect();
+        lock(&self.inner.prompt_connections).retain(|_, connection| connection.id != connection_id);
+        let connections_empty = lock(&self.inner.connections).is_empty();
+        let owned_sessions: Vec<String> = {
+            let mut viewers = lock(&self.inner.viewers);
+            let mut owned = Vec::new();
+            for (session_id, ids) in viewers.iter_mut() {
+                ids.remove(&connection_id);
+                if ids.is_empty() {
+                    owned.push(session_id.clone());
+                }
+            }
+            owned
+        };
+        let sessions: Vec<Arc<SessionState>> = {
+            let mut table = lock(&self.inner.sessions);
+            let mut ended = Vec::new();
+            if connections_empty {
+                for (_session_id, session) in table.drain() {
+                    ended.push(session);
+                }
+            } else {
+                for session_id in &owned_sessions {
+                    if let Some(session) = table.remove(session_id) {
+                        ended.push(session);
+                    }
+                }
+            }
+            ended
+        };
         let mut ids = Vec::new();
         for session in sessions {
             ids.push(session.id.clone());
@@ -2054,6 +2486,30 @@ impl AcpServer {
                 self.record_lost(&session.id, &input_id);
             }
             self.retire_unacked(&session.id);
+        }
+        if connections_empty && !ids.is_empty() {
+            lock(&self.inner.replay).sessions.clear();
+            lock(&self.inner.viewers).clear();
+            lock(&self.inner.prompt_connections).clear();
+        } else {
+            let mut viewers = lock(&self.inner.viewers);
+            let mut replay = lock(&self.inner.replay);
+            for session_id in &ids {
+                viewers.remove(session_id);
+                replay.sessions.remove(session_id);
+            }
+        }
+        if !ids.is_empty() {
+            let remaining: Vec<Arc<Connection>> =
+                lock(&self.inner.connections).values().cloned().collect();
+            for session_id in &ids {
+                for connection in &remaining {
+                    connection.send_notification(
+                        "session/ended",
+                        json!({"sessionId": session_id, "reason": "acp_disconnect"}),
+                    );
+                }
+            }
         }
         ids
     }
