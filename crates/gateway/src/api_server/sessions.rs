@@ -502,6 +502,15 @@ async fn off_loop<T: Send + 'static>(
         .map_err(|error| SessionResourceError::Store(error.to_string()))?
 }
 
+async fn acquire_turn_lease(root: &Path, session_id: &str) -> Option<hermes_sqlite::SessionLease> {
+    let root = root.to_path_buf();
+    let id = session_id.to_owned();
+    tokio::task::spawn_blocking(move || hermes_sqlite::acquire_session_lease(&root, &id))
+        .await
+        .ok()
+        .and_then(Result::ok)
+}
+
 /// `GET /api/sessions`.
 pub(super) async fn list(
     State(state): State<GatewayState>,
@@ -807,19 +816,23 @@ pub(super) async fn patch(
     }
 }
 
-fn scrub_session_files(profile_root: &Path, session_id: &str) {
+pub(super) fn scrub_session_files(profile_root: &Path, session_id: &str) {
     let dir = profile_root.join("sessions");
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return;
     };
     let transcript = format!("{session_id}.json");
+    let snapshot = format!("session_{session_id}.json");
     let dump_prefix = format!("request_dump_{session_id}_");
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
             continue;
         };
-        if name == transcript || (name.starts_with(&dump_prefix) && name.ends_with(".json")) {
+        if name == transcript
+            || name == snapshot
+            || (name.starts_with(&dump_prefix) && name.ends_with(".json"))
+        {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -1277,6 +1290,7 @@ pub(super) async fn chat(
         Ok(context) => context,
         Err(response) => return response,
     };
+    let lease = acquire_turn_lease(&state.profile_root, &session_id).await;
     let turn = super::messages::ChatTurn {
         system_prompt: context.system_prompt.clone(),
         history: Vec::new(),
@@ -1296,6 +1310,7 @@ pub(super) async fn chat(
     let body_for_fingerprint = context.body.clone();
     let compute = async move {
         let _slot = slot;
+        let _lease = lease;
         let result = run_gateway_turn_with_route(
             &root,
             &processes,
@@ -1407,6 +1422,7 @@ pub(super) async fn chat_stream(
         Ok(context) => context,
         Err(response) => return response,
     };
+    let lease = acquire_turn_lease(&state.profile_root, &session_id).await;
     let session_key_response = context.session_key.clone();
     let session_id_parsed = match validate_session_id(&session_id) {
         Ok(id) => id,
@@ -1465,6 +1481,7 @@ pub(super) async fn chat_stream(
     let task = tokio::spawn(async move {
         let _slot = slot;
         let _run_guard = guard;
+        let _lease = lease;
         let send = |name: &str, payload: Value| {
             let _ = frames_tx.send(frame_for_task(name, payload));
         };

@@ -91,6 +91,7 @@ const PERSISTED_FIELDS: [&str; 6] = [
 /// Work for the thread that owns the SQLite writes of run statuses and events.
 enum Write {
     Status(String, Value),
+    Reserve(String, String, Value),
     Event(String, u64, Option<Value>),
     /// Acknowledge once every earlier write has landed.
     Flush(Sender<()>),
@@ -121,6 +122,9 @@ fn process_fingerprint(pid: i64) -> Option<String> {
 impl Durable {
     fn open(profile_root: PathBuf) -> Result<Self, hermes_runtime::AdapterError> {
         let store = Arc::new(SqliteRunStore::open(profile_root, RETENTION_SECONDS)?);
+        let owner_pid = i64::from(std::process::id());
+        let owner_started = process_fingerprint(owner_pid).unwrap_or_default();
+        let writer_owner_started = owner_started.clone();
         let (writes, queue) = channel::<Write>();
         let writer = Arc::clone(&store);
         // One thread keeps a run's status writes in order and off the async executor.
@@ -133,6 +137,19 @@ impl Durable {
                             if let Err(error) = writer.update_status(&run_id, &status, now()) {
                                 eprintln!(
                                     "[api_server] failed to persist idempotent run status {run_id}: {error}"
+                                );
+                            }
+                        }
+                        Write::Reserve(scope, run_id, status) => {
+                            if let Err(error) = writer.save_stream_status(
+                                &scope,
+                                &run_id,
+                                &status,
+                                (owner_pid, &writer_owner_started),
+                                now(),
+                            ) {
+                                eprintln!(
+                                    "[api_server] failed to persist session stream status {run_id}: {error}"
                                 );
                             }
                         }
@@ -154,12 +171,11 @@ impl Durable {
                     }
                 }
             })?;
-        let owner_pid = i64::from(std::process::id());
         Ok(Self {
             store,
             writes,
             owner_pid,
-            owner_started: process_fingerprint(owner_pid).unwrap_or_default(),
+            owner_started,
         })
     }
 
@@ -596,8 +612,16 @@ impl RunRegistry {
             ("session_id", json!(session_id)),
             ("model", json!(model)),
         ]);
-        let run = Run::new(Arc::clone(owner), status);
+        let mut run = Run::new(Arc::clone(owner), status);
         let cancel = run.cancel.clone();
+        if let Some(durable) = &self.durable {
+            run.persist = Some(durable.writes.clone());
+            let _ = durable.writes.send(Write::Reserve(
+                owner.to_string(),
+                run_id.to_owned(),
+                Value::Object(run.status.clone()),
+            ));
+        }
         self.lock().insert(run_id, run);
         cancel
     }
