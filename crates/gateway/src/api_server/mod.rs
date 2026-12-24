@@ -1870,6 +1870,14 @@ async fn prepare_gateway_turn_with_surfaces(
     let mut tools = tools
         .with_process_registry(process_view)
         .with_delegation_host(gateway_host);
+    if let Some(manager) = hermes_tools::checkpoints::CheckpointManager::from_profile_config(
+        profile_root,
+        &tools_source,
+        Some(&session_id),
+    ) {
+        tools = tools.with_checkpoint_manager(manager);
+    }
+    tools.begin_turn();
     let memory_manager = hermes_tools::memory_provider::MemoryProviderRegistry::new()
         .load_profile_manager(profile_root, &session_id, platform)
         .unwrap_or_else(|reason| {

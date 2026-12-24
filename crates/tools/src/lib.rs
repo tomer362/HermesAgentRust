@@ -8,6 +8,7 @@ pub mod arg_validation;
 pub mod binary_extensions;
 pub mod browser;
 pub mod catalog;
+pub mod checkpoints;
 pub mod clarify;
 pub mod command_runner;
 pub mod computer_use;

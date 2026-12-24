@@ -55,6 +55,7 @@ const PORTED: &[&str] = &[
     "save",
     "retry",
     "undo",
+    "rollback",
     "skills",
     "branch",
     "rewind",
