@@ -99,7 +99,7 @@ pub fn parse_turn_author(raw: &Value) -> Option<TurnAuthor> {
         .and_then(clean_text);
     let id = match (id, origin.as_deref()) {
         (Some(id), Some(origin)) if id.starts_with("bot:") && !id["bot:".len()..].contains('/') => {
-            Some(bot_author_id(&id["bot:".len()..], Some(&origin)))
+            Some(bot_author_id(&id["bot:".len()..], Some(origin)))
         }
         (id, _) => id,
     };

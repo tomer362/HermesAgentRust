@@ -1180,6 +1180,7 @@ impl BotModeRuntime {
             .insert(delivery.delivery_id.clone(), delivery);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn settle(
         &self,
         tracked: &mut TrackedDelivery,

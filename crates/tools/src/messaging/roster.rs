@@ -710,16 +710,15 @@ pub fn protocol_section_cached(profile_home: &Path, force_refresh: bool) -> Stri
     static CACHE: std::sync::OnceLock<Mutex<BTreeMap<PathBuf, String>>> =
         std::sync::OnceLock::new();
     let key = profile_home.to_path_buf();
-    if !force_refresh {
-        if let Some(hit) = CACHE
+    if !force_refresh
+        && let Some(hit) = CACHE
             .get_or_init(Default::default)
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&key)
             .cloned()
-        {
-            return hit;
-        }
+    {
+        return hit;
     }
     let section = discover_roster(profile_home).protocol_section();
     CACHE

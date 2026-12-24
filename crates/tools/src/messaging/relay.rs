@@ -392,10 +392,11 @@ fn title_slug(row: &RemoteAgent) -> String {
         }
     }
     let slug = slug.trim_matches('-').to_owned();
-    alias_forms(&row.title)
-        .contains(&slug)
-        .then_some(slug)
-        .unwrap_or_default()
+    if alias_forms(&row.title).contains(&slug) {
+        slug
+    } else {
+        String::new()
+    }
 }
 
 /// One unambiguous target string per row, shortest first.
