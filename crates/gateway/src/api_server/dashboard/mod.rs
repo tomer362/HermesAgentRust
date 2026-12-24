@@ -49,6 +49,7 @@ use super::{
     TURN_TIMEOUT, chat_usage_payload, gateway_turn_error, merge_usage, runs, validate_session_id,
 };
 
+mod acp;
 mod audit;
 mod config_admin;
 mod console;
@@ -96,6 +97,7 @@ const MAX_SESSIONS: usize = 128;
 const MAX_TICKETS: usize = 256;
 const MAX_WS_CONNECTIONS: usize = 32;
 const MAX_TERMINAL_CONNECTIONS: usize = 4;
+const MAX_ACP_CONNECTIONS: usize = 16;
 const KEEPALIVE: Duration = Duration::from_secs(10);
 const INDEX_HTML: &str = include_str!("assets/index.html");
 const LOGIN_HTML: &str = include_str!("assets/login.html");
@@ -183,6 +185,7 @@ pub(super) struct DashboardState {
     ws_slots: Arc<tokio::sync::Semaphore>,
     pty_slots: Arc<tokio::sync::Semaphore>,
     console_slots: Arc<tokio::sync::Semaphore>,
+    acp_slots: Arc<tokio::sync::Semaphore>,
     login_attempts: Mutex<HashMap<String, VecDeque<Instant>>>,
     reveal_attempts: Mutex<VecDeque<Instant>>,
     event_channels: Mutex<HashMap<String, tokio::sync::broadcast::Sender<String>>>,
@@ -241,6 +244,7 @@ impl DashboardState {
             ws_slots: Arc::new(tokio::sync::Semaphore::new(MAX_WS_CONNECTIONS)),
             pty_slots: Arc::new(tokio::sync::Semaphore::new(MAX_TERMINAL_CONNECTIONS)),
             console_slots: Arc::new(tokio::sync::Semaphore::new(MAX_TERMINAL_CONNECTIONS)),
+            acp_slots: Arc::new(tokio::sync::Semaphore::new(MAX_ACP_CONNECTIONS)),
             login_attempts: Mutex::default(),
             reveal_attempts: Mutex::default(),
             event_channels: Mutex::default(),
@@ -1799,6 +1803,8 @@ pub(super) fn router(state: GatewayState) -> Router {
         .route("/auth/password-login", post(auth_password_login))
         .route("/auth/logout", post(auth_logout))
         .route("/api/ws", get(ws::gateway_ws))
+        .route("/api/acp", get(acp::acp_ws))
+        .route("/api/acp/sessions", get(acp::acp_sessions))
         .route("/api/pty", get(ws::pty_ws))
         .route("/api/console", get(ws::console_ws))
         .route("/api/sessions/stats", get(sessions_stats))
@@ -2128,7 +2134,7 @@ async fn ws_ticket(
         None => None,
         Some(raw) => match raw.to_ascii_lowercase().as_str() {
             "gateway" | "ws" => Some("gateway".to_owned()),
-            "pty" | "console" | "pub" | "events" => Some(raw.to_ascii_lowercase()),
+            "pty" | "console" | "pub" | "events" | "acp" => Some(raw.to_ascii_lowercase()),
             other => {
                 return json_error(
                     StatusCode::BAD_REQUEST,

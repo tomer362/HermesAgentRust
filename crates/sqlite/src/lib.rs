@@ -70,14 +70,16 @@ pub use hosted_room_attachments::{
 };
 pub use hosted_room_driver::{
     DriverLease, DriverRecovery, DriverTaskAttempt, DriverTaskId, acquire_driver_lease,
-    admit_driver_task, cancel_driver_task, get_driver_task, list_driver_tasks,
-    recover_driver_tasks, release_driver_lease, renew_driver_lease, settle_driver_task,
-    start_driver_task,
+    admit_driver_task, begin_driver_task_cancel, cancel_driver_task, complete_driver_task_cancel,
+    defer_indeterminate_driver_task, get_driver_task, list_driver_tasks, recover_driver_tasks,
+    release_driver_lease, renew_driver_lease, requeue_indeterminate_driver_task,
+    resolve_indeterminate_driver_task, settle_driver_task, start_driver_task,
 };
 pub use hosted_room_log::{
     HostedRoomEvent, HostedRoomRecord, append_hosted_room_event, claim_hosted_room_authority,
-    create_hosted_room, disband_hosted_room, hosted_room_authority_permits, hosted_room_record,
-    read_hosted_room_events,
+    create_hosted_room, disband_hosted_room, hosted_room_authority_claim,
+    hosted_room_authority_permits, hosted_room_record, list_hosted_rooms, read_hosted_room_events,
+    rename_hosted_room,
 };
 pub use hosted_rooms::{
     RoomGrantScope, peer_room_grant_is_current, reserve_peer_room, revoke_room_grant_scope,
