@@ -319,6 +319,153 @@ fn codex_credentials_refresh_and_decode_jwt_expiry() {
 }
 
 #[test]
+fn cli_token_import_reads_valid_pair_and_skips_expired_or_malformed() {
+    fn b64(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let value = chunk
+                .iter()
+                .enumerate()
+                .fold(0u32, |acc, (i, b)| acc | (u32::from(*b) << (16 - 8 * i)));
+            for i in 0..=chunk.len() {
+                if i == 4 {
+                    break;
+                }
+                out.push(ALPHABET[((value >> (18 - 6 * i)) & 63) as usize] as char);
+            }
+        }
+        out
+    }
+    fn token(exp: i64) -> String {
+        let header = b64(br#"{"alg":"none"}"#);
+        let payload = b64(json!({"exp": exp, "sub": "user-1"}).to_string().as_bytes());
+        format!("{header}.{payload}.sig")
+    }
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("auth.json");
+    let fresh = token(chrono::Utc::now().timestamp() + 3600);
+    std::fs::write(
+        &path,
+        json!({"tokens": {"access_token": fresh, "refresh_token": "rt"}}).to_string(),
+    )
+    .unwrap();
+    let imported = import_cli_tokens_from(&path).unwrap();
+    assert_eq!(imported["access_token"], fresh);
+    assert_eq!(imported["refresh_token"], "rt");
+
+    let expired = token(chrono::Utc::now().timestamp() - 3600);
+    std::fs::write(
+        &path,
+        json!({"tokens": {"access_token": expired, "refresh_token": "rt"}}).to_string(),
+    )
+    .unwrap();
+    assert!(import_cli_tokens_from(&path).is_none());
+
+    std::fs::write(&path, "not json").unwrap();
+    assert!(import_cli_tokens_from(&path).is_none());
+    assert!(import_cli_tokens_from(&root.path().join("missing.json")).is_none());
+}
+
+#[test]
+fn codex_provider_state_roundtrips_and_only_updates_the_matching_grant() {
+    let root = tempfile::tempdir().unwrap();
+    let login = CodexLogin {
+        access_token: "h.eyJleHAiOjEwMDAwMDAwMDB9.s".to_owned(),
+        refresh_token: "rt-1".to_owned(),
+        base_url: DEFAULT_BASE_URL.to_owned(),
+        last_refresh: "2026-01-01T00:00:00Z".to_owned(),
+        source: DEVICE_CODE_SOURCE,
+    };
+    save_provider_state(root.path(), &login, Some("acct"), ActiveMode::Set).unwrap();
+    let state = store::load_provider_state(root.path(), "openai-codex").unwrap();
+    let previous = credential_from_state(&state).expect("credential from singleton");
+    assert_eq!(previous.runtime_key(), login.access_token);
+    assert_eq!(previous.refresh_token.as_deref(), Some("rt-1"));
+    assert!(is_codex_credential(&previous));
+    let document: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.path().join("auth.json")).unwrap())
+            .unwrap();
+    assert_eq!(document["active_provider"], "openai-codex");
+
+    let mut updated = previous.clone();
+    updated.access_token = "new-at".to_owned();
+    updated.refresh_token = Some("rt-2".to_owned());
+    updated.last_refresh = Some("2026-02-01T00:00:00Z".to_owned());
+    assert!(update_provider_state(root.path(), &previous, &updated).unwrap());
+    let state = store::load_provider_state(root.path(), "openai-codex").unwrap();
+    assert_eq!(state["tokens"]["access_token"], "new-at");
+    assert_eq!(state["tokens"]["refresh_token"], "rt-2");
+    assert_eq!(state["label"], "acct");
+
+    let mut other = previous.clone();
+    other.access_token = "someone-else".to_owned();
+    assert!(!update_provider_state(root.path(), &other, &updated).unwrap());
+    let state = store::load_provider_state(root.path(), "openai-codex").unwrap();
+    assert_eq!(state["tokens"]["access_token"], "new-at");
+}
+
+#[test]
+fn codex_principal_identity_prefers_user_id_and_survives_idp_change() {
+    fn b64(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let value = chunk
+                .iter()
+                .enumerate()
+                .fold(0u32, |acc, (i, b)| acc | (u32::from(*b) << (16 - 8 * i)));
+            for i in 0..=chunk.len() {
+                if i == 4 {
+                    break;
+                }
+                out.push(ALPHABET[((value >> (18 - 6 * i)) & 63) as usize] as char);
+            }
+        }
+        out
+    }
+    fn token(claims: Value) -> String {
+        format!(
+            "{}.{}.sig",
+            b64(br#"{"alg":"none"}"#),
+            b64(claims.to_string().as_bytes())
+        )
+    }
+    let first = token(json!({
+        "sub": "google|1",
+        "https://api.openai.com/auth": {
+            "chatgpt_account_id": "acct-1",
+            "chatgpt_user_id": "user-1"
+        }
+    }));
+    let relogged = token(json!({
+        "sub": "auth0|2",
+        "https://api.openai.com/auth": {
+            "chatgpt_account_id": "acct-1",
+            "chatgpt_user_id": "user-1"
+        }
+    }));
+    let other_user = token(json!({
+        "sub": "auth0|3",
+        "https://api.openai.com/auth": {
+            "chatgpt_account_id": "acct-1",
+            "chatgpt_user_id": "user-2"
+        }
+    }));
+    assert_eq!(
+        principal_identity(&first),
+        Some(("acct-1".to_owned(), "user-1".to_owned()))
+    );
+    assert_eq!(principal_identity(&first), principal_identity(&relogged));
+    assert_ne!(principal_identity(&first), principal_identity(&other_user));
+    assert!(cli_recovery_allowed(&first, &relogged));
+    assert!(!cli_recovery_allowed(&first, &other_user));
+    assert!(principal_identity("opaque-token").is_none());
+}
+
+#[test]
 fn browser_port_busy_returns_typed_code() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

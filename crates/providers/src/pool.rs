@@ -306,7 +306,7 @@ pub fn route_pool_key(
 /// reported and skipped, so the configured key stays in charge.
 pub fn lease(profile_root: &Path, key: Option<&str>) -> Option<Binding> {
     let key = key?;
-    match Binding::attach(profile_root, key) {
+    match Binding::attach_or_stored(profile_root, key) {
         Ok(binding) => binding,
         Err(error) => {
             eprintln!("credential pool: could not read the {key} pool: {error}");

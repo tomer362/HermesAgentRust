@@ -507,12 +507,174 @@ pub fn builtin_route(name: &str) -> Result<Option<Route>, String> {
     }))
 }
 
+/// Canonical OAuth provider id for a configured `model.provider` spelling, if it names one of
+/// the stored-login providers.
+pub fn oauth_provider_id(provider: &str) -> Option<&'static str> {
+    let normalized = hermes_config::providers::normalize_name(provider);
+    match normalized.as_str() {
+        "nous" | "nous-portal" | "nousresearch" => Some("nous"),
+        "openai-codex" | "openai_codex" | "codex" | "chatgpt" | "chatgpt-codex" => {
+            Some("openai-codex")
+        }
+        "xai-oauth" | "grok-oauth" | "x-ai-oauth" | "xai-grok-oauth" => Some("xai-oauth"),
+        "minimax-oauth" | "minimax_oauth" | "minimax-portal" | "minimax-global" => {
+            Some("minimax-oauth")
+        }
+        "qwen-oauth" | "qwen_oauth" | "qwen-cli" | "qwen-portal" => Some("qwen-oauth"),
+        _ => crate::registry::route_profile(&normalized)
+            .map(|profile| profile.name)
+            .filter(|name| {
+                matches!(
+                    *name,
+                    "nous" | "openai-codex" | "xai-oauth" | "minimax-oauth" | "qwen-oauth"
+                )
+            }),
+    }
+}
+
+fn oauth_provider_base_url(canonical: &str, stored: Option<&str>) -> Option<String> {
+    let env = match canonical {
+        "nous" => credentials::secret("NOUS_INFERENCE_BASE_URL"),
+        "openai-codex" => credentials::secret("HERMES_CODEX_BASE_URL"),
+        "xai-oauth" => credentials::secret("HERMES_XAI_BASE_URL")
+            .or_else(|| credentials::secret("XAI_BASE_URL")),
+        "minimax-oauth" => credentials::secret("HERMES_MINIMAX_BASE_URL"),
+        "qwen-oauth" => credentials::secret("HERMES_QWEN_BASE_URL"),
+        _ => None,
+    };
+    let default = match canonical {
+        "nous" => Some(crate::oauth::DEFAULT_NOUS_INFERENCE_URL.to_owned()),
+        "openai-codex" => Some(crate::oauth::codex::base_url()),
+        "xai-oauth" => Some(crate::oauth::xai::DEFAULT_BASE_URL.to_owned()),
+        "minimax-oauth" => Some(crate::oauth::minimax::GLOBAL_INFERENCE.to_owned()),
+        "qwen-oauth" => Some(crate::oauth::qwen::base_url()),
+        _ => None,
+    }
+    .or_else(|| crate::registry::profile(canonical).map(|profile| profile.base_url.to_owned()));
+    let raw = env
+        .or_else(|| {
+            stored
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+                .map(str::to_owned)
+        })
+        .or(default)?;
+    if canonical == "xai-oauth" {
+        Some(crate::oauth::xai::validate_inference_base_url(
+            &raw,
+            crate::oauth::xai::DEFAULT_BASE_URL,
+        ))
+    } else {
+        let trimmed = raw.trim_end_matches('/');
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+}
+
+/// A main model route for a stored OAuth login (`nous`, `openai-codex`, `xai-oauth`,
+/// `minimax-oauth`, `qwen-oauth`): the configured provider's endpoint, stored inference URL or
+/// provider default, paired with the credential pool/singleton keys the caller attaches.
+pub fn oauth_main_route(
+    profile_root: Option<&std::path::Path>,
+    config: &ModelConfig,
+    explicit_base_url: Option<&str>,
+    explicit_mode: Option<ApiMode>,
+) -> Option<Route> {
+    let provider = config.provider.as_deref()?.trim();
+    if provider.is_empty() || provider.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    let canonical = oauth_provider_id(provider)?;
+    let stored_base = profile_root.and_then(|root| crate::oauth::stored_base_url(root, canonical));
+    let base_url = explicit_base_url
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(|url| url.trim_end_matches('/').to_owned())
+        .or_else(|| {
+            config
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+                .map(|url| url.trim_end_matches('/').to_owned())
+        })
+        .or_else(|| oauth_provider_base_url(canonical, stored_base.as_deref()))?;
+    let mode = explicit_mode
+        .or_else(|| {
+            config
+                .api_mode
+                .as_deref()
+                .and_then(|text| ApiMode::configured(Some(text)).ok())
+        })
+        .unwrap_or_else(|| match canonical {
+            "openai-codex" | "xai-oauth" => ApiMode::CodexResponses,
+            "minimax-oauth" => ApiMode::AnthropicMessages,
+            _ => ApiMode::infer_from_url(&base_url),
+        });
+    Some(Route {
+        provider: canonical.to_owned(),
+        base_url,
+        model: config.model.clone(),
+        mode,
+        key: String::new(),
+        key_source: None,
+        headers: Vec::new(),
+        extra_body: None,
+        tls: TlsConfig::default(),
+        session_affinity_header: None,
+        affinity_key: None,
+        pool_key: canonical.to_owned(),
+    })
+}
+
+/// [`main_route`] plus the stored-OAuth-provider route fallback, used by chat/gateway/cron/RPC
+/// builders when config names an OAuth provider without an explicit base URL.
+pub fn main_route_for_profile(
+    profile_root: Option<&std::path::Path>,
+    config: &ModelConfig,
+    explicit_base_url: Option<&str>,
+    explicit_mode: Option<ApiMode>,
+) -> Option<Route> {
+    main_route(config, explicit_base_url, explicit_mode)
+        .or_else(|| oauth_main_route(profile_root, config, explicit_base_url, explicit_mode))
+}
+
 /// [`builtin_route`], except that a provider whose pool in `profile_root` holds credentials needs
 /// no key variable: the pool supplies the key when the client is built.
 pub fn builtin_route_pooled(
     name: &str,
     profile_root: &std::path::Path,
 ) -> Result<Option<Route>, String> {
+    if let Some(canonical) = oauth_provider_id(name) {
+        let stored = crate::oauth::stored_credential(profile_root, canonical);
+        let pooled =
+            crate::pool::Pool::load(profile_root, canonical, crate::pool::Strategy::FillFirst)
+                .is_ok_and(|pool| pool.peek(crate::pool::now()).is_some());
+        if stored.is_some() || pooled {
+            let stored_base = crate::oauth::stored_base_url(profile_root, canonical);
+            let Some(base_url) = oauth_provider_base_url(canonical, stored_base.as_deref()) else {
+                return Ok(None);
+            };
+            let mode = match canonical {
+                "openai-codex" | "xai-oauth" => ApiMode::CodexResponses,
+                "minimax-oauth" => ApiMode::AnthropicMessages,
+                _ => ApiMode::infer_from_url(&base_url),
+            };
+            return Ok(Some(Route {
+                provider: canonical.to_owned(),
+                mode,
+                base_url,
+                model: None,
+                key: String::new(),
+                key_source: None,
+                headers: Vec::new(),
+                extra_body: None,
+                tls: TlsConfig::default(),
+                session_affinity_header: None,
+                affinity_key: None,
+                pool_key: canonical.to_owned(),
+            }));
+        }
+    }
     match builtin_route(name) {
         Err(error) => {
             let normalized = hermes_config::providers::normalize_name(name);
@@ -564,6 +726,7 @@ pub fn finish(model: ChatModel, route: &Route) -> Result<ChatModel> {
         Some(source) => transport
             .with_key(model, String::new())?
             .with_key_source(source.clone()),
+        None if route.key.is_empty() => model,
         None => transport.with_key(model, route.key.clone())?,
     };
     let headers = route.effective_headers();

@@ -17,7 +17,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -66,29 +65,6 @@ const BUILTIN_MEMORY_KEYS: [&str; 9] = [
     "nudge_interval",
     "provider",
     "provider_config",
-];
-
-const ENV_KEY_DENY_PREFIXES: [&str; 3] = ["LD_", "DYLD_", "GIT_CONFIG_"];
-const ENV_KEY_DENYLIST: [&str; 19] = [
-    "PATH",
-    "HOME",
-    "USER",
-    "PYTHONPATH",
-    "PYTHONHOME",
-    "NODE_OPTIONS",
-    "EDITOR",
-    "GIT_SSH_COMMAND",
-    "HERMES_HOME",
-    "HERMES_PROFILE",
-    "HERMES_CONFIG",
-    "HERMES_ENV",
-    "HERMES_CONFIG_PATH",
-    "HERMES_ENV_PATH",
-    "HERMES_YOLO_MODE",
-    "BASH_ENV",
-    "ZDOTDIR",
-    "ENV",
-    "PROMPT_COMMAND",
 ];
 
 /// True when `name` selects the built-in MEMORY.md / USER.md store rather than a plugin.
@@ -814,81 +790,12 @@ pub fn provider_status(
 
 /// Validate an environment key for a profile `.env` write (identifier charset and denylist).
 pub fn validate_env_key(key: &str) -> Result<()> {
-    let key = key.trim();
-    ensure!(
-        !key.is_empty()
-            && key
-                .chars()
-                .next()
-                .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
-            && key
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'),
-        "invalid environment key {key:?}"
-    );
-    let upper = key.to_ascii_uppercase();
-    ensure!(
-        !ENV_KEY_DENYLIST.contains(&upper.as_str())
-            && !ENV_KEY_DENY_PREFIXES
-                .iter()
-                .any(|prefix| upper.starts_with(prefix)),
-        "refusing to write {key}: it is launch-only or on the writer denylist"
-    );
-    Ok(())
+    crate::env_file::validate_env_key(key)
 }
 
 /// Persist one secret/env assignment to the profile `.env` atomically, validating the key.
 pub fn write_env_value(profile: &Path, key: &str, value: &str) -> Result<()> {
-    validate_env_key(key)?;
-    let key = key.trim();
-    let upper = key.to_ascii_uppercase();
-    let clean: String = value
-        .chars()
-        .filter(|ch| !matches!(ch, '\r' | '\n' | '\0'))
-        .collect();
-    let mut lines: Vec<String> = fs::read_to_string(profile.join(".env"))
-        .unwrap_or_default()
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    let assignment = if clean.contains(['#', '"', '\'']) || clean.chars().any(char::is_whitespace) {
-        format!(
-            "{upper}={}",
-            serde_json::to_string(&clean).expect("string serializes")
-        )
-    } else {
-        format!("{upper}={clean}")
-    };
-    let mut found = false;
-    for line in &mut lines {
-        let trimmed = line.trim_start();
-        let body = trimmed.strip_prefix("export ").unwrap_or(trimmed);
-        if body
-            .split_once('=')
-            .is_some_and(|(name, _)| name.trim() == upper)
-        {
-            *line = assignment.clone();
-            found = true;
-            break;
-        }
-    }
-    if !found {
-        lines.push(assignment);
-    }
-    fs::create_dir_all(profile).with_context(|| format!("create {}", profile.display()))?;
-    let mut staged = tempfile::NamedTempFile::new_in(profile).context("stage profile .env")?;
-    let mut content = lines.join("\n");
-    if !content.is_empty() {
-        content.push('\n');
-    }
-    staged
-        .write_all(content.as_bytes())
-        .context("write profile .env")?;
-    staged
-        .persist(profile.join(".env"))
-        .map_err(|error| error.error)
-        .context("replace profile .env")?;
-    Ok(())
+    crate::env_file::set_env_value(profile, key, value)
 }
 
 #[cfg(test)]
