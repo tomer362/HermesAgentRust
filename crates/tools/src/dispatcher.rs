@@ -2011,10 +2011,12 @@ impl Tools {
             })),
             Some(Tool::CronjobManage(manage)) => Ok(manage.invoke(&call.arguments).await),
             Some(Tool::ReadFile(workspace)) => {
-                read_file::invoke(Arc::clone(workspace), &call.arguments).await
+                read_file::invoke_with_mode(Arc::clone(workspace), &call.arguments, programmatic)
+                    .await
             }
             Some(Tool::SearchFiles(workspace)) => {
-                search_files::invoke(Arc::clone(workspace), &call.arguments).await
+                search_files::invoke_with_mode(Arc::clone(workspace), &call.arguments, programmatic)
+                    .await
             }
             Some(Tool::LspDiagnostics { workspace, lsp }) => {
                 lsp_diagnostics::invoke(Arc::clone(workspace), Arc::clone(lsp), &call.arguments)
@@ -2039,7 +2041,14 @@ impl Tools {
                     tools: self,
                     history,
                 };
-                Ok(execute.invoke(&call.arguments, Some(&bridge)).await)
+                let cancel = self
+                    .cancel
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                Ok(execute
+                    .invoke_with_cancel(&call.arguments, Some(&bridge), Some(cancel))
+                    .await)
             }
             Some(Tool::WebSearch(web)) => Ok(web.search(&call.arguments).await),
             Some(Tool::WebExtract(web)) => Ok(web.extract(&call.arguments).await),

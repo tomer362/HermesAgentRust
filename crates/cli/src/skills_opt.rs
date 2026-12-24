@@ -71,7 +71,22 @@ pub fn opt_in(profile: &Path, sync: bool) -> Result<()> {
         }
     }
     if sync {
-        println!("Note: re-seeding bundled skills is not ported.");
+        if let Some(bundled) = std::env::var_os("HERMES_BUNDLED_SKILLS")
+            .map(PathBuf::from)
+            .filter(|path| path.is_dir())
+        {
+            match hermes_tools::skills_sync::sync_skills(profile, &bundled, false) {
+                Ok(summary) => println!(
+                    "Synced bundled skills: {} copied, {} updated, {} unchanged.",
+                    summary.copied.len(),
+                    summary.updated.len(),
+                    summary.skipped
+                ),
+                Err(error) => println!("Error: bundled skill sync failed: {error}"),
+            }
+        } else {
+            println!("Note: re-seeding bundled skills is not ported.");
+        }
     }
     println!();
     Ok(())

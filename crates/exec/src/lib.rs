@@ -26,9 +26,17 @@ pub use backend::{
 };
 pub use capture::{Collector, SPILL_CAP_CHARS, SPILL_MAX_AGE_SECONDS, prune_spills, strip_ansi};
 pub use code::{
-    CellOutcome, CellStatus, CodeExecutionBackend, CodeRequest, KernelMetadata, LocalPythonBackend,
-    MAX_STDERR_BYTES, MAX_STDOUT_BYTES, SANDBOX_ALLOWED_TOOLS, ToolBridge, ToolError,
-    generate_hermes_tools_module, is_secret_env_name, scrub_child_env,
+    CellOutcome, CellStatus, ChildEnvPolicy, CodeExecutionBackend, CodeRequest,
+    HOST_INTERPRETER_KILL_REJECTION, KernelMetadata, LocalPythonBackend, LogEntry,
+    MAX_STDERR_BYTES, MAX_STDOUT_BYTES, PARENT_WATCHDOG_ENV, ProcessTree, RUNNER_CELL_SOURCE,
+    RemoteCodeBackend, RpcTransport, SANDBOX_ALLOWED_TOOLS, SystemProcessTree, ToolBridge,
+    ToolError, TreeSignal, contains_gateway_lifecycle_command,
+    contains_gateway_lifecycle_command_for, contains_host_interpreter_kill, filter_env_passthrough,
+    generate_hermes_tools_module, generate_hermes_tools_module_with_transport, is_inert_python,
+    is_provider_credential, is_secret_env_name, kernel_runner_source, lifecycle_guard_rejection,
+    lifecycle_guard_rejection_for, parent_watchdog_env, poll_file_rpc_once, private_dirs_command,
+    remote_kernel_runner_source, scrub_child_env, scrub_child_env_with_policy, shared_system_tree,
+    stale_module_names, windows_taskkill_args,
 };
 pub use docker::{
     DEFAULT_IMAGE, DEFAULT_SHM_SIZE, DockerBackend, DockerConfig, docker_runtime_name,

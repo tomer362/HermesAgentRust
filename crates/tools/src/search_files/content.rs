@@ -105,6 +105,7 @@ impl ContentQuery {
         offset: u64,
         limit: u64,
         cancel: &CancellationToken,
+        programmatic: bool,
     ) -> io::Result<Value> {
         let last = offset + limit;
         let mut matched_files = 0;
@@ -206,7 +207,7 @@ impl ContentQuery {
             ContentMode::Count => counts.keys().cloned().collect(),
             ContentMode::FilesOnly => files.iter().cloned().collect(),
         };
-        render_rows(&mut result, rows);
+        render_rows(&mut result, rows, programmatic);
         if !files.is_empty() {
             result["files"] = json!(files);
         }
@@ -243,7 +244,11 @@ impl ContentQuery {
         {
             result["warning"] = json!(hint);
         }
-        if offset == 0 && !result.get("truncated").is_some() && result.get("warning").is_none() {
+        if offset == 0
+            && !programmatic
+            && result.get("truncated").is_none()
+            && result.get("warning").is_none()
+        {
             self.add_complete_note(workspace, root, &mut result, visible_paths, cancel);
         }
         Ok(result)
@@ -464,19 +469,14 @@ impl ContentQuery {
             if entry.is_directory || !self.accepts(&entry) {
                 return Ok(true);
             }
-            let Ok(bytes) =
-                crate::workspace::read_regular(entry.parent, entry.name, MAX_FILE_BYTES)
-            else {
-                skipped = true;
-                return Ok(true);
-            };
-            let Ok(text) = std::str::from_utf8(&bytes) else {
-                return Ok(true);
-            };
-            if bytes.contains(&0) {
-                return Ok(true);
+            let mut local_skipped = false;
+            if let Some(text) =
+                read_searchable_text(entry.parent, entry.name, entry.path, &mut local_skipped)?
+            {
+                visit(entry.path, &text)?;
             }
-            visit(entry.path, text)
+            skipped |= local_skipped;
+            Ok(true)
         })?;
         let _ = skipped;
         Ok(())
@@ -491,16 +491,10 @@ impl ContentQuery {
         visit: &mut impl FnMut(&Path, &str) -> io::Result<bool>,
     ) -> io::Result<()> {
         check_cancelled(cancel)?;
-        let Ok(bytes) = crate::workspace::read_regular(parent, name, MAX_FILE_BYTES) else {
-            return Ok(());
-        };
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            return Ok(());
-        };
-        if bytes.contains(&0) {
-            return Ok(());
+        let mut skipped = false;
+        if let Some(text) = read_searchable_text(parent, name, path, &mut skipped)? {
+            visit(path, &text)?;
         }
-        visit(path, text)?;
         Ok(())
     }
 
@@ -563,27 +557,12 @@ impl ContentQuery {
             if entry.is_directory || !self.accepts(&entry) {
                 return Ok(true);
             }
-            let bytes = match read_regular(entry.parent, entry.name, MAX_FILE_BYTES) {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::PermissionDenied | io::ErrorKind::FileTooLarge
-                    ) =>
-                {
-                    skipped_files = true;
-                    return Ok(true);
-                }
-                Err(error) => return Err(error),
-            };
-            let Ok(text) = std::str::from_utf8(&bytes) else {
-                return Ok(true);
-            };
-            if bytes.contains(&0) {
-                return Ok(true);
+            if let Some(text) =
+                read_searchable_text(entry.parent, entry.name, entry.path, &mut skipped_files)?
+            {
+                visit(entry.path, &text)?;
             }
-            visit(entry.path, text)
+            Ok(true)
         })?;
         Ok(skipped_files)
     }
@@ -597,6 +576,44 @@ impl ContentQuery {
         }
         !entry.name.to_string_lossy().starts_with('.')
     }
+}
+
+/// Plain UTF-8 files are searched directly; recognized documents are
+/// extracted through the same bounded offline converters as `read_file`.
+fn read_searchable_text(
+    parent: &cap_std::fs::Dir,
+    name: &std::ffi::OsStr,
+    path: &Path,
+    skipped: &mut bool,
+) -> io::Result<Option<String>> {
+    let path_text = path.to_string_lossy();
+    let is_document = crate::documents::is_convertible_document(&path_text);
+    let limit = if is_document {
+        crate::documents::MAX_DOCUMENT_BYTES as u64
+    } else {
+        MAX_FILE_BYTES
+    };
+    let bytes = match read_regular(parent, name, limit) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::FileTooLarge
+            ) =>
+        {
+            *skipped = true;
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    if is_document {
+        return Ok(crate::documents::extract_document_bytes(&bytes, &path_text).ok());
+    }
+    if bytes.contains(&0) {
+        return Ok(None);
+    }
+    Ok(std::str::from_utf8(&bytes).ok().map(str::to_owned))
 }
 
 fn private_key_lines(text: &str) -> Vec<bool> {
@@ -627,35 +644,39 @@ struct MatchRow {
     content: String,
 }
 
-fn render_rows(result: &mut Value, matches: Vec<MatchRow>) {
+fn render_rows(result: &mut Value, matches: Vec<MatchRow>, programmatic: bool) {
     if matches.is_empty() {
-        return;
-    }
-    if matches.len() < 5
-        || matches
-            .iter()
-            .any(|row| row.path.to_string_lossy().contains(['\n', '\r']))
-    {
-        result["matches"] = json!(matches);
-        return;
-    }
-
-    use std::fmt::Write as _;
-
-    let mut text = String::new();
-    let mut previous = None::<&Path>;
-    for row in &matches {
-        if previous != Some(row.path.as_path()) {
-            writeln!(text, "{}", row.path.display()).expect("write to a string");
-            previous = Some(&row.path);
+        if programmatic {
+            result["matches"] = json!([]);
         }
-        writeln!(text, "  {}: {}", row.line, row.content.trim_end()).expect("write to a string");
+        return;
     }
-    text.pop();
-    result["matches_format"] = json!(
-        "path-grouped: each file path on its own line, followed by indented '<line>: <content>' rows for matches in that file"
-    );
-    result["matches_text"] = json!(text);
+    let dense = matches.len() >= 5
+        && !matches
+            .iter()
+            .any(|row| row.path.to_string_lossy().contains(['\n', '\r']));
+    if dense {
+        use std::fmt::Write as _;
+
+        let mut text = String::new();
+        let mut previous = None::<&Path>;
+        for row in &matches {
+            if previous != Some(row.path.as_path()) {
+                writeln!(text, "{}", row.path.display()).expect("write to a string");
+                previous = Some(&row.path);
+            }
+            writeln!(text, "  {}: {}", row.line, row.content.trim_end())
+                .expect("write to a string");
+        }
+        text.pop();
+        result["matches_format"] = json!(
+            "path-grouped: each file path on its own line, followed by indented '<line>: <content>' rows for matches in that file"
+        );
+        result["matches_text"] = json!(text);
+    }
+    if !dense || programmatic {
+        result["matches"] = json!(matches);
+    }
 }
 
 #[cfg(test)]
@@ -684,7 +705,14 @@ mod tests {
         )
         .unwrap();
         let result = query
-            .search(&workspace, Path::new(""), 0, 20, &CancellationToken::new())
+            .search(
+                &workspace,
+                Path::new(""),
+                0,
+                20,
+                &CancellationToken::new(),
+                false,
+            )
             .unwrap();
         assert_eq!(result["total_count"], 2);
         assert_eq!(result["counts"].as_object().unwrap().len(), 1);
@@ -695,13 +723,13 @@ mod tests {
         let query = ContentQuery::parse(&json!({"file_glob": "*.txt"}), "(?i)example").unwrap();
         let cancellation = CancellationToken::new();
         let first = query
-            .search(&workspace, Path::new(""), 0, 1, &cancellation)
+            .search(&workspace, Path::new(""), 0, 1, &cancellation, false)
             .unwrap();
         assert_eq!(first["truncated"], true);
         assert_eq!(first["total_count"], 2);
         assert_eq!(first["matches"][0]["line"], 1);
         let second = query
-            .search(&workspace, Path::new(""), 1, 1, &cancellation)
+            .search(&workspace, Path::new(""), 1, 1, &cancellation, false)
             .unwrap();
         assert_eq!(second["matches"][0]["line"], 2);
         assert_eq!(second["matches"][0]["content"], "EXAMPLE «redacted:ghp_…»");
@@ -710,7 +738,7 @@ mod tests {
             ContentQuery::parse(&json!({"file_glob": "*.txt", "context": 1}), "(?i)example")
                 .unwrap();
         let page = context
-            .search(&workspace, Path::new(""), 1, 1, &cancellation)
+            .search(&workspace, Path::new(""), 1, 1, &cancellation, false)
             .unwrap();
         assert_eq!(page["total_count"], 3);
         assert_eq!(page["matches"][0]["line"], 2);
@@ -731,7 +759,7 @@ mod tests {
         let search = |mode| {
             ContentQuery::parse(&json!({"output_mode":mode}), "needle")
                 .unwrap()
-                .search(&workspace, Path::new(""), 0, 20, &cancellation)
+                .search(&workspace, Path::new(""), 0, 20, &cancellation, false)
                 .unwrap()
         };
         assert_eq!(search("content")["matches"][0]["line"], 4);
