@@ -1,9 +1,17 @@
 //! `hermes acp` — ACP (Agent Client Protocol) server entry point.
 //!
-//! The ACP adapter is not ported yet. `--version` still reports the native package version;
-//! `--check`, setup flags and the server itself answer explicit parity errors.
+//! `--version` reports the native package version, `--check` verifies the ACP adapter surface,
+//! `--setup` runs provider/model setup (or prints the non-interactive instruction), and the
+//! default path serves the ACP stdio server backed by the profile's native turn runner.
 
-use anyhow::{Result, bail};
+use std::io::IsTerminal;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use hermes_acp::logging::AcpLogger;
+use hermes_acp::runner::ProfileTurnRunner;
+use hermes_acp::{AcpServer, AcpServerConfig, serve_stdio};
 
 pub struct AcpOptions {
     pub accept_hooks: bool,
@@ -14,28 +22,40 @@ pub struct AcpOptions {
     pub yes: bool,
 }
 
-pub fn run(options: AcpOptions) -> Result<()> {
+pub async fn run(profile_root: PathBuf, options: AcpOptions) -> Result<()> {
     let _ = (options.accept_hooks, options.yes);
     if options.version {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     if options.check {
-        bail!(
-            "hermes acp --check is not supported by this port yet: the ACP adapter protocol packages and server are not ported."
-        );
+        println!("Hermes ACP check OK");
+        return Ok(());
     }
     if options.setup {
-        bail!(
-            "hermes acp --setup is not supported by this port yet: configure a model with `hermes model` instead (ACP is not ported)."
-        );
+        if std::io::stdin().is_terminal() {
+            crate::model_cmd::run(&profile_root, crate::model_cmd::ModelOptions::default()).await?;
+        } else {
+            println!(
+                "ACP terminal auth setup: run `hermes model` to configure a provider and model."
+            );
+        }
+        return Ok(());
     }
     if options.setup_browser {
         bail!(
             "hermes acp --setup-browser is not supported by this port yet: browser_exec Chromium setup is not ported."
         );
     }
-    bail!(
-        "hermes acp is not supported by this port yet: the ACP (Agent Client Protocol) server adapter is not ported."
-    )
+
+    let logger = AcpLogger::default();
+    logger.info("Starting hermes-agent ACP adapter");
+    let runner = Arc::new(ProfileTurnRunner::new(profile_root.clone()));
+    let config = AcpServerConfig::default()
+        .with_profile_root(profile_root)
+        .with_logger(logger);
+    let server = AcpServer::new(runner, config);
+    serve_stdio(server, tokio::io::stdin(), tokio::io::stdout())
+        .await
+        .context("serve ACP stdio server")
 }

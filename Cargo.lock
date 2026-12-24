@@ -928,6 +928,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
+name = "hermes-acp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "hermes-config",
+ "hermes-contracts",
+ "hermes-providers",
+ "hermes-rpc",
+ "hermes-runtime",
+ "hermes-sqlite",
+ "hermes-tools",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "hermes-cli"
 version = "0.1.0"
 dependencies = [
@@ -939,6 +964,7 @@ dependencies = [
  "clap",
  "flate2",
  "futures-util",
+ "hermes-acp",
  "hermes-config",
  "hermes-contracts",
  "hermes-exec",
