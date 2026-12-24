@@ -1,10 +1,11 @@
-//! `hermes plugins` — list, inspect, enable and disable native plugins discovered under the
-//! profile's `plugins/` directory.
+//! `hermes plugins` — list, inspect, enable/disable, install/update, catalog, doctor and pack
+//! commands for plugins discovered under the profile's `plugins/` directory.
 //!
 //! Mirrors the pinned upstream `hermes_cli/plugins_cmd.py` discovery (`_discover_all_plugins`,
-//! `_scan_level`, `_plugin_status`) and `plugins_cmd_listing.py` presentation. Bundled plugins,
-//! entry-point packages, install/update/remove, capability consent, admission/dependency
-//! resolution, provenance pins and the settings editor remain recorded gaps.
+//! `_scan_level`, `_plugin_status`) and `plugins_cmd_listing.py` presentation. Package install
+//! and update mechanics live in `plugin_install` / `plugin_store` / `plugin_git`, catalog loading
+//! in `plugin_catalog`, update checks/provenance in `plugin_updates`, packs in `plugin_packs`,
+//! validation in `plugin_validate` and doctor diagnostics in `plugin_doctor`.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -15,9 +16,11 @@ use chrono::{DateTime, NaiveDateTime, SecondsFormat};
 use hermes_config::document as doc;
 use serde_json::Value;
 
+use crate::plugin_store::{
+    manifest_file, read_manifest_value as read_manifest, read_record, update_install_metadata,
+};
 use crate::profiles::read_config;
 
-const MANIFESTS: [&str; 2] = ["plugin.yaml", "plugin.yml"];
 const SKIP_AT_ROOT: [&str; 5] = [
     "memory",
     "context_engine",
@@ -35,34 +38,6 @@ struct PluginEntry {
     dir: PathBuf,
     key: String,
     manifest: Value,
-}
-
-fn manifest_file(dir: &Path) -> Option<PathBuf> {
-    MANIFESTS
-        .iter()
-        .map(|name| dir.join(name))
-        .find(|path| path.is_file())
-        .or_else(|| {
-            let portable = dir.join("plugin.json");
-            portable.is_file().then_some(portable)
-        })
-}
-
-fn read_manifest(dir: &Path) -> Value {
-    let Some(path) = manifest_file(dir) else {
-        return Value::Object(Default::default());
-    };
-    let Ok(text) = fs::read_to_string(&path) else {
-        return Value::Object(Default::default());
-    };
-    if path
-        .extension()
-        .is_some_and(|extension| extension == "json")
-    {
-        serde_json::from_str(&text).unwrap_or_else(|_| Value::Object(Default::default()))
-    } else {
-        doc::parse_document(&text).unwrap_or_else(|_| Value::Object(Default::default()))
-    }
 }
 
 fn manifest_info(dir: &Path, prefix: &str) -> Option<(String, String, String, String, Value)> {
@@ -372,17 +347,6 @@ pub(crate) fn list(
     println!("Enable/disable: hermes plugins enable/disable <name>");
     println!("Plugins are opt-in by default — only 'enabled' plugins load.");
     Ok(())
-}
-
-/// `hermes plugins check-updates|check` — read-only update probe.
-///
-/// The curated catalog, git `ls-remote` provenance feeds and PyPI entry-point probes are not
-/// ported yet, so this fails explicitly instead of reporting a misleading "up to date".
-pub(crate) fn check_updates(root: &Path, json: bool) -> Result<()> {
-    let _ = (root, json);
-    bail!(
-        "hermes plugins check-updates is not ported yet: it needs the plugin catalog and remote update feeds; use `hermes plugins list` to inspect installed plugins."
-    )
 }
 
 /// Print `message` and exit 1, as upstream's `_fail` (rich markup is plain without a terminal).
@@ -721,7 +685,7 @@ const CAPABILITIES: [(&str, &[&str]); 10] = [
     ("gateway.platform_actions", &["allow_platform_actions"]),
 ];
 
-fn capability_legacy_path(capability: &str) -> Option<&'static [&'static str]> {
+pub(crate) fn capability_legacy_path(capability: &str) -> Option<&'static [&'static str]> {
     CAPABILITIES
         .iter()
         .find(|(id, _)| *id == capability)
@@ -1122,945 +1086,20 @@ pub(crate) fn idle_tasks(
     Ok(())
 }
 
-fn upper_snake(name: &str) -> bool {
-    let mut chars = name.chars();
-    matches!(chars.next(), Some(first) if first.is_ascii_uppercase())
-        && chars.all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_')
-}
-
-fn version_spec_valid(spec: &str) -> bool {
-    for clause in spec.split(',') {
-        let clause = clause.trim();
-        if clause.is_empty() {
-            continue;
-        }
-        let target = clause.trim_start_matches(['<', '>', '=', '!']);
-        if target.is_empty()
-            || !target
-                .split('.')
-                .all(|segment| !segment.is_empty() && segment.chars().all(|ch| ch.is_ascii_digit()))
-        {
-            return false;
-        }
-    }
-    true
-}
-
-fn validate_manifest(
-    manifest: &Value,
-    dir: &Path,
-    checks: &mut Vec<(String, bool, String)>,
-    warnings: &mut Vec<String>,
-) {
-    let missing = ["name", "version", "description"]
-        .iter()
-        .filter(|field| match manifest.get(*field) {
-            None | Some(Value::Null) => true,
-            Some(Value::String(text)) => text.trim().is_empty(),
-            Some(_) => false,
-        })
-        .map(|field| (*field).to_owned())
-        .collect::<Vec<_>>();
-    if missing.is_empty() {
-        checks.push((
-            "manifest fields".to_owned(),
-            true,
-            "name, version, description present".to_owned(),
-        ));
-    } else {
-        checks.push((
-            "manifest fields".to_owned(),
-            false,
-            format!("missing required field(s): {}", missing.join(", ")),
-        ));
-    }
-    let requires = manifest
-        .get("requires_hermes")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
-    if requires.is_empty() {
-        checks.push((
-            "requires_hermes".to_owned(),
-            true,
-            "not declared".to_owned(),
-        ));
-    } else if version_spec_valid(requires) {
-        checks.push((
-            "requires_hermes".to_owned(),
-            true,
-            format!("spec '{requires}' parses"),
-        ));
-    } else {
-        checks.push((
-            "requires_hermes".to_owned(),
-            false,
-            format!("requires_hermes spec '{requires}' does not parse"),
-        ));
-    }
-    match manifest.get("config_schema") {
-        None | Some(Value::Null) => {
-            checks.push(("config schema".to_owned(), true, "not declared".to_owned()))
-        }
-        Some(Value::Object(schema)) if schema.is_empty() => {
-            checks.push(("config schema".to_owned(), true, "not declared".to_owned()))
-        }
-        Some(Value::Object(schema)) => {
-            let mut problems = Vec::new();
-            for (key, spec) in schema {
-                let Some(spec) = spec.as_object() else {
-                    problems.push(format!("config_schema.{key}: must be a mapping"));
-                    continue;
-                };
-                if let Some(kind) = spec.get("type").and_then(Value::as_str)
-                    && !matches!(
-                        kind.to_lowercase().as_str(),
-                        "str"
-                            | "string"
-                            | "int"
-                            | "integer"
-                            | "float"
-                            | "number"
-                            | "bool"
-                            | "boolean"
-                            | "list"
-                            | "array"
-                            | "dict"
-                            | "object"
-                            | "secret"
-                    )
-                {
-                    problems.push(format!("config_schema.{key}: unknown type '{kind}'"));
-                }
-                if spec
-                    .get("required")
-                    .is_some_and(|value| !value.is_boolean())
-                {
-                    problems.push(format!("config_schema.{key}: required must be a boolean"));
-                }
-            }
-            if problems.is_empty() {
-                checks.push(("config schema".to_owned(), true, "shape valid".to_owned()));
-            } else {
-                checks.push(("config schema".to_owned(), false, problems.join("; ")));
-            }
-        }
-        Some(_) => checks.push((
-            "config schema".to_owned(),
-            false,
-            "config_schema: must be a mapping of key -> spec".to_owned(),
-        )),
-    }
-    let mut env_problems = Vec::new();
-    match manifest.get("requires_env") {
-        None | Some(Value::Null) => {}
-        Some(Value::Array(entries)) => {
-            for (index, entry) in entries.iter().enumerate() {
-                let name = match entry {
-                    Value::String(name) => name.trim(),
-                    Value::Object(spec) => spec
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim(),
-                    _ => {
-                        env_problems.push(format!(
-                            "requires_env[{index}]: must be a string or mapping"
-                        ));
-                        continue;
-                    }
-                };
-                if !upper_snake(name) {
-                    env_problems.push(format!(
-                        "requires_env[{index}]: '{name}' is not UPPER_SNAKE_CASE"
-                    ));
-                }
-            }
-        }
-        Some(_) => env_problems.push("requires_env: must be a list".to_owned()),
-    }
-    if env_problems.is_empty() {
-        checks.push((
-            "requires_env".to_owned(),
-            true,
-            "all entries UPPER_SNAKE".to_owned(),
-        ));
-    } else {
-        checks.push(("requires_env".to_owned(), false, env_problems.join("; ")));
-    }
-    let mut capability_problems = Vec::new();
-    match manifest.get("capabilities") {
-        None | Some(Value::Null) => {}
-        Some(Value::Array(items)) => {
-            for item in items {
-                let Some(capability) = item.as_str().map(str::trim) else {
-                    capability_problems.push("capabilities: entries must be strings".to_owned());
-                    continue;
-                };
-                if capability_legacy_path(capability).is_none() {
-                    capability_problems
-                        .push(format!("capabilities: unknown capability '{capability}'"));
-                }
-            }
-        }
-        Some(_) => capability_problems.push("capabilities: must be a list".to_owned()),
-    }
-    if capability_problems.is_empty() {
-        checks.push((
-            "capabilities".to_owned(),
-            true,
-            "declarations valid".to_owned(),
-        ));
-    } else {
-        checks.push((
-            "capabilities".to_owned(),
-            false,
-            capability_problems.join("; "),
-        ));
-    }
-    let mut loadable = Vec::new();
-    for entry in ["__init__.py", "desktop/plugin.js", "plugin.json"] {
-        if dir.join(entry).is_file() {
-            loadable.push(entry);
-        }
-    }
-    if manifest.get("provides_locales").and_then(Value::as_bool) == Some(true)
-        && dir.join("locales").is_dir()
-    {
-        loadable.push("locales/ (language pack)");
-    }
-    if loadable.is_empty() {
-        checks.push((
-            "loadable".to_owned(),
-            false,
-            "nothing to load: no __init__.py, desktop/plugin.js, plugin.json or provides_locales + locales/ beside plugin.yaml".to_owned(),
-        ));
-    } else {
-        checks.push((
-            "loadable".to_owned(),
-            true,
-            format!("entry: {}", loadable.join(", ")),
-        ));
-    }
-    if !dir.join("__init__.py").is_file() {
-        warnings
-            .push("no __init__.py — capability probe skipped (manifest-only plugin)".to_owned());
-    }
-}
-
 pub(crate) fn validate(path: &str, json: bool) -> Result<bool> {
-    let dir = Path::new(path);
-    let mut checks: Vec<(String, bool, String)> = Vec::new();
-    let mut warnings = Vec::new();
-    if !dir.is_dir() {
-        checks.push((
-            "plugin directory".to_owned(),
-            false,
-            format!("{path} is not a directory"),
-        ));
-    } else {
-        match manifest_file(dir) {
-            None => checks.push((
-                "manifest".to_owned(),
-                false,
-                "no plugin.yaml (or portable plugin.json) in the plugin directory".to_owned(),
-            )),
-            Some(file) => {
-                let parsed = fs::read_to_string(&file).ok().and_then(|text| {
-                    if file
-                        .extension()
-                        .is_some_and(|extension| extension == "json")
-                    {
-                        serde_json::from_str::<Value>(&text).ok()
-                    } else {
-                        doc::parse_document(&text).ok()
-                    }
-                });
-                match parsed {
-                    None => checks.push((
-                        "manifest".to_owned(),
-                        false,
-                        format!(
-                            "{} failed to parse",
-                            file.file_name().unwrap_or_default().to_string_lossy()
-                        ),
-                    )),
-                    Some(manifest) if manifest.is_object() => {
-                        checks.push((
-                            "manifest".to_owned(),
-                            true,
-                            format!(
-                                "{} parses",
-                                file.file_name().unwrap_or_default().to_string_lossy()
-                            ),
-                        ));
-                        validate_manifest(&manifest, dir, &mut checks, &mut warnings);
-                    }
-                    Some(_) => checks.push((
-                        "manifest".to_owned(),
-                        false,
-                        format!(
-                            "{} must be a mapping",
-                            file.file_name().unwrap_or_default().to_string_lossy()
-                        ),
-                    )),
-                }
-            }
-        }
-    }
-    let ok = checks.iter().all(|(_, ok, _)| *ok);
-    if json {
-        let rows = checks
-            .iter()
-            .map(|(name, ok, detail)| serde_json::json!({"name": name, "ok": ok, "detail": detail}))
-            .collect::<Vec<_>>();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "ok": ok,
-                "checks": rows,
-                "warnings": warnings,
-                "isolation": null,
-            }))?
-        );
-    } else {
-        println!();
-        for (name, ok, detail) in &checks {
-            println!(
-                "{} {name}{}",
-                if *ok { "\u{2713}" } else { "\u{2717}" },
-                if detail.is_empty() {
-                    String::new()
-                } else {
-                    format!(" \u{2014} {detail}")
-                }
-            );
-        }
-        for warning in &warnings {
-            println!("\u{26a0} {warning}");
-        }
-        println!();
-        println!(
-            "{}",
-            if ok {
-                "Validation passed."
-            } else {
-                "Validation failed."
-            }
-        );
-    }
-    Ok(ok)
+    crate::plugin_validate::validate(path, json)
 }
 
-const PACK_MAX_BYTES: u64 = 1024 * 1024;
-
-fn pack_secret_key(key: &str) -> bool {
-    let lower = key.to_lowercase();
-    [
-        "token",
-        "secret",
-        "password",
-        "passwd",
-        "api_key",
-        "apikey",
-        "private_key",
-        "credential",
-        "auth",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
-}
-
-fn pack_forbidden_key(key: &str) -> Option<&'static str> {
-    if matches!(key, "granted_capabilities" | "capabilities_consent") || key.starts_with("allow_") {
-        Some("reserved")
-    } else if pack_secret_key(key) {
-        Some("secret")
-    } else {
-        None
-    }
-}
-
-fn pack_config_seed(plugin_id: &str, seed: &Value) -> Result<serde_json::Map<String, Value>> {
-    let Some(seed) = seed.as_object() else {
-        bail!(
-            "Pack config for plugin '{plugin_id}' must be a mapping of plugins.entries.{plugin_id} keys."
-        );
-    };
-    for key in seed.keys() {
-        if key.trim().is_empty() {
-            bail!("Pack config for plugin '{plugin_id}' has an invalid key: {key:?}.");
-        }
-        match pack_forbidden_key(key) {
-            Some("reserved") => bail!(
-                "Pack config for plugin '{plugin_id}' sets reserved key '{key}': packs cannot pre-grant capabilities or trust gates. Capability consent happens interactively at install time."
-            ),
-            Some("secret") => bail!(
-                "Pack config for plugin '{plugin_id}' sets secret-shaped key '{key}': secrets never travel in packs. Declare the secret in the plugin's requires_env instead — it is prompted at install."
-            ),
-            _ => {}
-        }
-    }
-    Ok(seed.clone())
-}
-
-pub(crate) fn pack_show(source: &str) -> Result<()> {
-    let path = Path::new(source);
-    anyhow::ensure!(path.is_file(), "Pack file not found: {}", path.display());
-    anyhow::ensure!(
-        fs::metadata(path)?.len() <= PACK_MAX_BYTES,
-        "Pack file exceeds the 1 MiB size limit."
-    );
-    let text = fs::read_to_string(path).context("read pack file")?;
-    let raw =
-        doc::parse_document(&text).with_context(|| format!("Pack {source} is not valid YAML"))?;
-    anyhow::ensure!(raw.is_object(), "Pack {source} must be a YAML mapping.");
-    let meta = raw
-        .get("pack")
-        .filter(|pack| pack.is_object())
-        .unwrap_or(&raw);
-    let name = meta
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .with_context(|| format!("Pack {source} is missing a 'name'."))?;
-    let plugins = raw
-        .get("plugins")
-        .and_then(Value::as_array)
-        .filter(|plugins| !plugins.is_empty())
-        .with_context(|| format!("Pack {source} must declare a non-empty 'plugins' list."))?;
-    let mut entries = Vec::new();
-    for (index, item) in plugins.iter().enumerate() {
-        let Some(item) = item.as_object() else {
-            bail!("Pack plugin entry #{} must be a mapping.", index + 1);
-        };
-        let label = item
-            .get("name")
-            .or_else(|| item.get("repo"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|label| !label.is_empty())
-            .map(|label| format!("'{label}'"))
-            .unwrap_or_else(|| format!("#{}", index + 1));
-        let entry_name = item
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned);
-        let entry_repo = item
-            .get("repo")
-            .or_else(|| item.get("source"))
-            .and_then(Value::as_str)
-            .map(|repo| repo.trim().trim_start_matches("github:").trim())
-            .filter(|repo| !repo.is_empty())
-            .map(str::to_owned);
-        anyhow::ensure!(
-            entry_name.is_some() || entry_repo.is_some(),
-            "Pack plugin entry {label} needs either 'name' (community index) or 'repo' (owner/repo or git URL)."
-        );
-        let reference = item
-            .get("ref")
-            .or_else(|| item.get("version"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or_default();
-        anyhow::ensure!(
-            reference.len() == 40 && reference.chars().all(|ch| ch.is_ascii_hexdigit()),
-            "Pack plugin entry {label} has ref {reference:?}: refs must be exact 40-character commit SHAs (tags and branch names are rejected — pin the commit for reproducible installs)."
-        );
-        let subdir = item
-            .get("subdir")
-            .and_then(Value::as_str)
-            .map(|subdir| subdir.trim_matches('/').to_owned())
-            .filter(|subdir| !subdir.is_empty());
-        let display = match (&entry_repo, &subdir) {
-            (Some(repo), Some(subdir)) => format!("{repo}/{subdir}"),
-            (Some(repo), None) => repo.clone(),
-            (None, _) => entry_name.clone().unwrap_or_default(),
-        };
-        let identifier = entry_repo.as_ref().map(|repo| match &subdir {
-            Some(subdir) => format!("{repo}/{subdir}"),
-            None => repo.clone(),
-        });
-        entries.push((display, identifier, reference.to_lowercase()));
-    }
-    let mut config_seeds = Vec::new();
-    if let Some(config) = raw.get("config") {
-        let Some(config) = config.as_object() else {
-            bail!("Pack {source} 'config' must be a mapping of plugin id → settings.");
-        };
-        for (plugin_id, seed) in config {
-            let seed = pack_config_seed(plugin_id, seed)?;
-            for (key, value) in seed {
-                config_seeds.push((plugin_id.clone(), key, value));
-            }
-        }
-    }
-    let mut skills = Vec::new();
-    if let Some(raw_skills) = raw.get("skills") {
-        let Some(raw_skills) = raw_skills.as_array() else {
-            bail!("Pack {source} 'skills' must be a list of skill ids.");
-        };
-        skills = raw_skills
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|skill| !skill.is_empty())
-            .map(str::to_owned)
-            .collect();
-    }
-    let version = meta.get("version").and_then(Value::as_str).unwrap_or("");
-    let author = meta.get("author").and_then(Value::as_str).unwrap_or("");
-    let description = meta
-        .get("description")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    println!();
-    println!(
-        "{}{}{}",
-        name,
-        if version.is_empty() {
-            String::new()
-        } else {
-            format!(" v{version}")
-        },
-        if author.is_empty() {
-            String::new()
-        } else {
-            format!(" — by {author}")
-        }
-    );
-    if !description.is_empty() {
-        println!("{description}");
-    }
-    println!();
-    println!(
-        "{:<32} {:<40} {:<12} CAPABILITIES",
-        "PLUGIN", "SOURCE", "PINNED REF"
-    );
-    for (display, identifier, reference) in &entries {
-        println!(
-            "{display:<32} {:<40} {:<12} (shown at install)",
-            identifier
-                .as_deref()
-                .unwrap_or("unresolved: not found in the plugin catalog"),
-            &reference[..12]
-        );
-    }
-    if !config_seeds.is_empty() {
-        println!();
-        println!("Config seeds (plugins.entries.<id>, non-secret):");
-        for (plugin_id, key, value) in config_seeds {
-            println!("  {plugin_id}.{key} = {value}");
-        }
-    }
-    if !skills.is_empty() {
-        println!();
-        println!(
-            "Pack lists skills (NOT auto-installed yet): {}",
-            skills.join(", ")
-        );
-        println!("Install them manually, e.g. `hermes skills install <id>`.");
-    }
-    println!();
-    println!(
-        "Installing a pack runs third-party code × {} plugins. Each plugin's declared capabilities still require individual consent after install — a pack never bulk-grants.",
-        entries.len()
-    );
-    Ok(())
-}
-
-fn git_output(dir: &Path, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .filter(|text| !text.is_empty())
-}
-
-fn repo_from_url(url: &str) -> Option<String> {
-    let cleaned = url.trim().trim_end_matches(".git");
-    let path = if let Some((_, rest)) = cleaned.split_once("://") {
-        rest.split_once('/').map(|(_, path)| path).unwrap_or("")
-    } else if let Some((_, path)) = cleaned.split_once(':') {
-        path
-    } else {
-        cleaned
-    };
-    let segments = path
-        .split('/')
-        .map(str::trim)
-        .filter(|segment| !segment.is_empty())
-        .collect::<Vec<_>>();
-    (segments.len() >= 2).then(|| {
-        format!(
-            "{}/{}",
-            segments[segments.len() - 2],
-            segments[segments.len() - 1]
-        )
-    })
-}
-
-fn top_level_plugins(root: &Path) -> Vec<PluginEntry> {
-    discover(root)
-        .into_iter()
-        .filter(|entry| !entry.key.contains('/'))
-        .collect()
+pub(crate) fn pack_show(root: &Path, source: &str) -> Result<()> {
+    crate::plugin_packs::pack_show(root, source)
 }
 
 pub(crate) fn pack_export(root: &Path, enabled_only: bool, name: &str) -> Result<()> {
-    let config = read_config_value(root)?;
-    let enabled = enabled_set(&config);
-    let mut entries = Vec::new();
-    let mut warnings = Vec::new();
-    for entry in top_level_plugins(root) {
-        if enabled_only && !identity(&entry).iter().any(|alias| enabled.contains(alias)) {
-            continue;
-        }
-        if !entry.dir.join(".git").is_dir() {
-            warnings.push(format!(
-                "{}: no Git provenance (local-only or pre-metadata install) — listed as a comment, not installable from this pack.",
-                entry.key
-            ));
-            continue;
-        }
-        let Some(remote) = git_output(&entry.dir, &["remote", "get-url", "origin"]) else {
-            warnings.push(format!(
-                "{}: no Git origin remote — listed as a comment, not installable from this pack.",
-                entry.key
-            ));
-            continue;
-        };
-        let Some(revision) = git_output(&entry.dir, &["rev-parse", "HEAD"]) else {
-            warnings.push(format!(
-                "{}: cannot read HEAD commit — listed as a comment.",
-                entry.key
-            ));
-            continue;
-        };
-        let Some(repo) = repo_from_url(&remote) else {
-            warnings.push(format!(
-                "{}: origin remote '{remote}' is not a repo URL.",
-                entry.key
-            ));
-            continue;
-        };
-        entries.push(serde_json::json!({
-            "repo": repo,
-            "ref": revision.to_lowercase(),
-        }));
-    }
-    let doc = serde_json::json!({
-        "name": name,
-        "description": "Exported by `hermes plugins pack export`.",
-        "version": "1.0.0",
-        "plugins": entries,
-    });
-    let mut text = String::new();
-    for warning in &warnings {
-        text.push_str(&format!("# WARNING (not exported): {warning}\n"));
-    }
-    text.push_str(&doc::render_value(&doc, false));
-    text.push('\n');
-    print!("{text}");
-    Ok(())
+    crate::plugin_packs::pack_export(root, enabled_only, name)
 }
 
-const INSTALL_METADATA_FILE: &str = ".install-metadata.json";
-const MAX_PLUGIN_FILES: usize = 10_000;
-const MAX_PLUGIN_BYTES: u64 = 128 * 1024 * 1024;
-
-fn install_metadata_path(root: &Path) -> PathBuf {
-    root.join("plugins").join(INSTALL_METADATA_FILE)
-}
-
-fn read_install_metadata(root: &Path) -> Result<serde_json::Map<String, Value>> {
-    let path = install_metadata_path(root);
-    let Ok(text) = fs::read_to_string(&path) else {
-        return Ok(serde_json::Map::new());
-    };
-    let value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
-        .with_context(|| format!("read plugin install metadata '{}'", path.display()))?;
-    match value {
-        Value::Object(map) => Ok(map),
-        _ => bail!("Plugin install metadata must be a JSON object."),
-    }
-}
-
-fn write_install_metadata(root: &Path, metadata: &serde_json::Map<String, Value>) -> Result<()> {
-    let path = install_metadata_path(root);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).context("create plugins directory")?;
-    }
-    let temp = path.with_file_name(format!(
-        "{INSTALL_METADATA_FILE}.tmp-{}",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let text = serde_json::to_string_pretty(&Value::Object(metadata.clone()))? + "\n";
-    fs::write(&temp, text).context("write plugin install metadata")?;
-    if path.exists() {
-        fs::remove_file(&path).context("replace plugin install metadata")?;
-    }
-    fs::rename(&temp, &path).context("publish plugin install metadata")?;
-    Ok(())
-}
-
-fn update_install_metadata(root: &Path, name: &str, record: Option<Value>) -> Result<()> {
-    let mut metadata = read_install_metadata(root)?;
-    let changed = match record {
-        Some(record) => {
-            metadata.insert(name.to_owned(), record);
-            true
-        }
-        None => metadata.remove(name).is_some(),
-    };
-    if changed {
-        write_install_metadata(root, &metadata)?;
-    }
-    Ok(())
-}
-
-fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%'
-            && index + 2 < bytes.len()
-            && let (Some(high), Some(low)) = (
-                (bytes[index + 1] as char).to_digit(16),
-                (bytes[index + 2] as char).to_digit(16),
-            )
-        {
-            out.push(((high << 4) | low) as u8);
-            index += 3;
-            continue;
-        }
-        out.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn local_identifier_path(identifier: &str) -> Option<PathBuf> {
-    if let Some(rest) = identifier.strip_prefix("file://") {
-        let decoded = percent_decode(rest);
-        let path = if cfg!(windows) {
-            let trimmed = decoded.trim_start_matches('/');
-            if trimmed.as_bytes().get(1) == Some(&b':') {
-                PathBuf::from(trimmed)
-            } else {
-                PathBuf::from(decoded)
-            }
-        } else {
-            PathBuf::from(decoded)
-        };
-        return Some(path);
-    }
-    let path = PathBuf::from(identifier);
-    path.exists().then_some(path)
-}
-
-fn looks_remote_identifier(identifier: &str) -> bool {
-    if identifier.starts_with("https://")
-        || identifier.starts_with("http://")
-        || identifier.starts_with("ssh://")
-        || identifier.starts_with("git://")
-        || identifier.starts_with("git@")
-    {
-        return true;
-    }
-    if identifier.starts_with('/')
-        || identifier.starts_with("./")
-        || identifier.starts_with("../")
-        || (identifier.as_bytes().get(1) == Some(&b':'))
-    {
-        return false;
-    }
-    let parts = identifier
-        .split('/')
-        .filter(|part| !part.trim().is_empty())
-        .collect::<Vec<_>>();
-    parts.len() == 2 && parts.iter().all(|part| !part.contains(' '))
-}
-
-fn valid_plugin_dir_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && name != "."
-        && name != ".."
-        && !name.starts_with('.')
-        && !name.contains(['/', '\\', '\0'])
-        && !name.chars().any(char::is_control)
-}
-
-fn copy_plugin_tree(
-    source: &Path,
-    destination: &Path,
-    files: &mut usize,
-    bytes: &mut u64,
-) -> Result<()> {
-    let entries = fs::read_dir(source)
-        .with_context(|| format!("read plugin source '{}'", source.display()))?;
-    let mut children = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .collect::<Vec<_>>();
-    children.sort();
-    for child in children {
-        let metadata = fs::symlink_metadata(&child)
-            .with_context(|| format!("inspect plugin source '{}'", child.display()))?;
-        if metadata.file_type().is_symlink() {
-            bail!(
-                "plugin source contains a symbolic link '{}'; symlinks are not supported by the local installer",
-                child.display()
-            );
-        }
-        let name = child
-            .file_name()
-            .ok_or_else(|| anyhow::anyhow!("plugin source entry has no name"))?;
-        let target = destination.join(name);
-        if metadata.is_dir() {
-            fs::create_dir_all(&target)
-                .with_context(|| format!("create plugin directory '{}'", target.display()))?;
-            copy_plugin_tree(&child, &target, files, bytes)?;
-        } else if metadata.is_file() {
-            *files += 1;
-            *bytes += metadata.len();
-            if *files > MAX_PLUGIN_FILES || *bytes > MAX_PLUGIN_BYTES {
-                bail!(
-                    "plugin source exceeds the local install size limit (10000 files / 128 MiB)."
-                );
-            }
-            fs::copy(&child, &target)
-                .with_context(|| format!("copy plugin file '{}'", child.display()))?;
-        }
-    }
-    Ok(())
-}
-
-fn copy_example_files(target: &Path) -> Result<()> {
-    let Ok(entries) = fs::read_dir(target) else {
-        return Ok(());
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("example") {
-            continue;
-        }
-        let Some(real_name) = path.file_stem() else {
-            continue;
-        };
-        let real = target.join(real_name);
-        if !real.exists() {
-            let _ = fs::copy(&path, &real);
-        }
-    }
-    Ok(())
-}
-
-fn stage_local_plugin(root: &Path, source: &Path) -> Result<(String, Value, PathBuf, PathBuf)> {
-    if !source.is_dir() {
-        bail!("Plugin source '{}' is not a directory.", source.display());
-    }
-    let Some(manifest_path) = manifest_file(source) else {
-        bail!(
-            "Plugin source '{}' has no plugin.yaml (or plugin.yml / plugin.json).",
-            source.display()
-        );
-    };
-    let manifest = read_manifest(source);
-    if !manifest.is_object() {
-        bail!(
-            "Plugin manifest '{}' must be a mapping.",
-            manifest_path.display()
-        );
-    }
-    let fallback = source
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default()
-        .to_owned();
-    let name = manifest
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .unwrap_or(&fallback)
-        .to_owned();
-    if !valid_plugin_dir_name(&name) {
-        bail!("Plugin manifest name {name:?} is not a safe top-level plugin directory name.");
-    }
-    let plugins_dir = root.join("plugins");
-    fs::create_dir_all(&plugins_dir).context("create plugins directory")?;
-    let stage = plugins_dir.join(format!(".install-{}", uuid::Uuid::new_v4().simple()));
-    fs::create_dir_all(&stage).context("create plugin staging directory")?;
-    let copy_result = copy_plugin_tree(source, &stage, &mut 0, &mut 0);
-    if let Err(error) = copy_result {
-        let _ = fs::remove_dir_all(&stage);
-        return Err(error);
-    }
-    Ok((name, manifest, source.to_path_buf(), stage))
-}
-
-fn publish_staged_plugin(root: &Path, name: &str, stage: &Path, force: bool) -> Result<PathBuf> {
-    let plugins_dir = root.join("plugins");
-    let target = plugins_dir.join(name);
-    if target.exists() {
-        if !force {
-            let _ = fs::remove_dir_all(stage);
-            bail!(
-                "Plugin '{name}' already exists. Use --force to reinstall over it, or run `hermes plugins update {name}`."
-            );
-        }
-        let backup = plugins_dir.join(format!(".backup-{}", uuid::Uuid::new_v4().simple()));
-        if let Err(error) = fs::rename(&target, &backup) {
-            let _ = fs::remove_dir_all(stage);
-            return Err(error)
-                .with_context(|| format!("stage existing plugin '{}'", target.display()));
-        }
-        if let Err(error) = fs::rename(stage, &target) {
-            let _ = fs::rename(&backup, &target);
-            let _ = fs::remove_dir_all(stage);
-            return Err(error).context("publish installed plugin");
-        }
-        let _ = fs::remove_dir_all(&backup);
-        return Ok(target);
-    }
-    if let Err(error) = fs::rename(stage, &target) {
-        let _ = fs::remove_dir_all(stage);
-        return Err(error).context("publish installed plugin");
-    }
-    Ok(target)
-}
-
-fn check_removed_plugin(root: &Path, candidates: &[&str], allow_removed: bool) -> Result<()> {
-    if allow_removed {
-        return Ok(());
-    }
-    for candidate in candidates {
-        if let Some(removed) = crate::plugin_catalog::find_removed(root, candidate) {
-            let detail = if removed.reason.is_empty() {
-                "no reason recorded".to_owned()
-            } else {
-                removed.reason.clone()
-            };
-            bail!(
-                "Plugin '{}' was removed from the Hermes plugin catalog and is blocked from installation: {}",
-                removed.name,
-                detail
-            );
-        }
-    }
-    Ok(())
+pub(crate) fn pack_install(root: &Path, source: &str, force: bool, yes: bool) -> Result<bool> {
+    crate::plugin_packs::pack_install(root, source, force, yes)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2074,164 +1113,57 @@ pub(crate) fn install(
     no_deps: bool,
     yes_deps: bool,
 ) -> Result<()> {
-    let identifier = identifier.trim();
-    if identifier.is_empty() {
-        bail!("hermes plugins install needs a local plugin directory, catalog name, or Git URL.");
-    }
-    if reference.is_some() {
-        bail!(
-            "hermes plugins install --ref is only supported for pinned Git installs, which are not ported yet (needs clone, security scan and provenance). Install a local plugin directory instead."
-        );
-    }
-    if yes_deps {
-        bail!(
-            "hermes plugins install --yes-deps is not ported yet: plugin Python dependency installation is not supported by this port. Use --no-deps to install the plugin disabled, or install a dependency-free plugin."
-        );
-    }
-    let local = local_identifier_path(identifier);
-    let source = match local {
-        Some(path) => path,
-        None => {
-            if looks_remote_identifier(identifier) {
-                bail!(
-                    "hermes plugins install '{identifier}' is a remote Git install, which is not ported yet (needs Git clone, security scan and provenance). Install a local plugin directory instead."
-                );
-            }
-            if crate::plugin_catalog::find_catalog_entry(root, identifier).is_some() {
-                bail!(
-                    "hermes plugins install '{identifier}' matched a catalog entry, but remote catalog installs are not ported yet (needs pinned Git clone, security scan and provenance). Install a local plugin directory instead."
-                );
-            }
-            if crate::plugin_catalog::catalog_dir(root).is_some() {
-                bail!(
-                    "'{identifier}' is not in the local Hermes plugin catalog and is not a local path; remote catalog lookup is not ported yet."
-                );
-            }
-            bail!(
-                "Plugin source '{identifier}' was not found as a local directory, and the live plugin catalog is not ported yet. Pass a local plugin directory or file:// URL."
-            );
-        }
+    let options = crate::plugin_install::InstallOptions {
+        force,
+        reference,
+        allow_removed,
+        enable,
+        no_deps,
+        yes_deps,
+        quiet: false,
+        catalog_hint: None,
     };
-    let source = fs::canonicalize(&source)
-        .with_context(|| format!("resolve plugin source '{}'", source.display()))?;
-    check_removed_plugin(root, &[&source.to_string_lossy()], allow_removed)?;
-    let (name, _manifest, source, stage) = stage_local_plugin(root, &source)?;
-    check_removed_plugin(root, &[&name], allow_removed)?;
-    let target = publish_staged_plugin(root, &name, &stage, force)?;
-    let record = serde_json::json!({
-        "pinned": false,
-        "revision": "local",
-        "source": format!("local:{}", source.display()),
-    });
-    if let Err(error) = update_install_metadata(root, &name, Some(record)) {
-        eprintln!("warning: could not record plugin install metadata: {error:#}");
-    }
-    let _ = copy_example_files(&target);
-    let enable_now = enable == Some(true);
-    println!("\u{2713} Plugin {name} installed to {}", target.display());
-    if no_deps && enable_now {
-        bail!(
-            "Plugin '{name}' was installed but --no-deps cannot enable it; run `hermes plugins enable {name}` after resolving dependencies."
-        );
-    }
-    if enable_now {
-        toggle(root, &name, true)?;
-    } else {
-        println!(
-            "Plugin installed but not enabled. Run `hermes plugins enable {name}` to activate."
-        );
-    }
+    crate::plugin_install::install(root, identifier, options)?;
     Ok(())
 }
 
-pub(crate) fn update(root: &Path, name: Option<&str>, yes: bool, force: bool) -> Result<()> {
-    let Some(name) = name else {
-        bail!(
-            "hermes plugins update without a name (update-all) is not ported yet: it needs catalog provenance, remote Git feeds and the security scan. Pass a plugin name."
-        );
-    };
-    if yes {
-        bail!("--yes only applies to `hermes plugins update` with no name.");
-    }
-    let entries = discover(root);
-    let Some(entry) = resolve(&entries, name) else {
-        not_found(name);
-    };
-    if entry.source == "entrypoint" {
-        bail!(
-            "hermes plugins update for pip entry-point plugin '{}' is not ported yet; update the Python distribution with pip.",
-            entry.name
-        );
-    }
-    let dir_name = entry
-        .dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(&entry.key)
-        .to_owned();
-    let metadata = read_install_metadata(root)?;
-    let record = metadata.get(&dir_name).and_then(Value::as_object);
-    if record
-        .and_then(|record| record.get("pinned"))
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
-        let revision = record
-            .and_then(|record| record.get("revision"))
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        bail!(
-            "Plugin '{name}' is pinned to {revision}. Moving a pin requires `hermes plugins install <source> --force --ref <commit>`, which is a remote flow not ported yet."
-        );
-    }
-    let recorded_source = record
-        .and_then(|record| record.get("source"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    if let Some(source) = recorded_source
-        && let Some(local) = source.strip_prefix("local:")
-    {
-        let source_path = PathBuf::from(local);
-        if !source_path.is_dir() {
+pub(crate) fn update(root: &Path, name: Option<&str>, yes: bool, force: bool) -> Result<bool> {
+    if let Some(name) = name {
+        if yes {
+            bail!("--yes only applies to `hermes plugins update` with no name.");
+        }
+        let entries = discover(root);
+        if let Some(entry) = resolve(&entries, name)
+            && entry.source == "entrypoint"
+        {
             bail!(
-                "Plugin '{name}' was installed from '{}', which no longer exists; reinstall it with `hermes plugins install <path>`.",
-                source_path.display()
+                "hermes plugins update for pip entry-point plugin '{}' is not ported yet; update the Python distribution with pip.",
+                entry.name
             );
         }
-        let (staged_name, _manifest, canonical_source, stage) =
-            stage_local_plugin(root, &source_path)?;
-        if staged_name != dir_name {
-            let _ = fs::remove_dir_all(&stage);
-            bail!(
-                "Local source '{}' now declares plugin name '{staged_name}', not '{dir_name}'.",
-                source_path.display()
-            );
+        crate::plugin_install::update_named(root, name, force, crate::plugin_install::is_tty())
+    } else {
+        if force {
+            bail!("--force applies to one named plugin: `hermes plugins update <name> --force`.");
         }
-        let _force = force;
-        let target = publish_staged_plugin(root, &dir_name, &stage, true)?;
-        let record = serde_json::json!({
-            "pinned": false,
-            "revision": "local",
-            "source": format!("local:{}", canonical_source.display()),
-        });
-        if let Err(error) = update_install_metadata(root, &dir_name, Some(record)) {
-            eprintln!("warning: could not update plugin install metadata: {error:#}");
-        }
-        let _ = copy_example_files(&target);
-        println!(
-            "\u{2713} Plugin {name} updated from {}.",
-            source_path.display()
-        );
-        return Ok(());
+        crate::plugin_updates::update_all(root, yes)
     }
-    if entry.dir.join(".git").is_dir() {
-        bail!(
-            "hermes plugins update for Git-installed plugin '{name}' is not ported yet (needs Git pull, security scan and provenance). Reinstall from a local path or update the checkout manually."
-        );
-    }
-    bail!(
-        "Plugin '{name}' has no recorded local install source; remote/catalog updates are not ported yet."
-    );
+}
+
+pub(crate) fn check_updates(root: &Path, json: bool) -> Result<()> {
+    crate::plugin_updates::check_updates(root, json)
+}
+
+pub(crate) fn adopt(root: &Path, name: &str) -> Result<()> {
+    crate::plugin_updates::adopt(root, name)
+}
+
+pub(crate) fn trust_update_url(root: &Path, name: &str) -> Result<()> {
+    crate::plugin_updates::trust_update_url(root, name)
+}
+
+pub(crate) fn doctor(root: &Path, target: &str, ci: bool) -> Result<bool> {
+    crate::plugin_doctor::doctor(root, target, ci)
 }
 
 pub(crate) fn search(root: &Path, term: &str, json: bool) -> Result<()> {
@@ -2242,11 +1174,81 @@ pub(crate) fn browse(root: &Path) -> Result<()> {
     crate::plugin_catalog::search(root, "", false)
 }
 
+/// Resolve an installed plugin by key, manifest name, unique leaf, directory name or catalog
+/// install name for the non-list commands (update/adopt/trust/doctor).
+pub(crate) fn installed_plugin_for_command(
+    root: &Path,
+    name: &str,
+) -> Option<(String, PathBuf, Value)> {
+    let entries = discover(root);
+    if let Some(entry) = resolve(&entries, name) {
+        if entry.source == "entrypoint" {
+            return None;
+        }
+        let dir_name = entry
+            .dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&entry.key)
+            .to_owned();
+        return Some((dir_name, entry.dir.clone(), entry.manifest.clone()));
+    }
+    let plugins_dir = root.join("plugins");
+    let metadata = crate::plugin_store::read_install_metadata(root).ok()?;
+    let mut keys = metadata.keys().cloned().collect::<Vec<_>>();
+    keys.sort();
+    for key in keys {
+        let Some(record) = metadata.get(&key).and_then(Value::as_object) else {
+            continue;
+        };
+        let catalog_name = record
+            .get("catalog")
+            .and_then(Value::as_object)
+            .and_then(|block| block.get("name"))
+            .and_then(Value::as_str);
+        if key == name || catalog_name == Some(name) {
+            let dir = plugins_dir.join(&key);
+            if dir.is_dir() {
+                return Some((key, dir.clone(), read_manifest(&dir)));
+            }
+        }
+    }
+    let direct = plugins_dir.join(name.trim_matches('/'));
+    if direct.is_dir() && manifest_file(&direct).is_some() {
+        let dir_name = direct
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(name)
+            .to_owned();
+        return Some((dir_name, direct.clone(), read_manifest(&direct)));
+    }
+    None
+}
+
+pub(crate) fn plugin_not_found(name: &str) -> ! {
+    not_found(name)
+}
+
+pub(crate) fn toggle_plugin(root: &Path, name: &str, enable: bool) -> Result<()> {
+    toggle(root, name, enable)
+}
+
 fn toggle(root: &Path, name: &str, enable: bool) -> Result<()> {
     let entries = discover(root);
     let Some(entry) = resolve(&entries, name) else {
         fail(&unknown_plugin_message(name, false));
     };
+    if enable && entry.source != "entrypoint" {
+        let dir_name = entry
+            .dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&entry.key)
+            .to_owned();
+        if let Some(record) = read_record(root, &dir_name) {
+            crate::plugin_install::check_installed_removed(root, name, &entry.dir, &record)?;
+        }
+    }
     let config = read_config_value(root)?;
     let mut enabled = enabled_set(&config);
     let mut disabled = disabled_set(&config);

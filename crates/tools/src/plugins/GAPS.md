@@ -92,15 +92,24 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   and block), `pre_tool_call` (modify/block/approve directives), `post_tool_call`,
   `transform_tool_result`, `post_llm_call`, and `on_session_end`. `pre_tool_call` blocks become a
   normal tool error result and `pre_llm_call` blocks end the turn with `TurnError::Blocked`.
-- **CLI package basics**: `hermes plugins install <local-path|file:// URL>` stages and copies a
-  local plugin directory safely (symlink rejection, file/size caps, atomic rename, `--force`
-  replacement, example-file copying, install metadata), `--enable`/`--no-enable`, and the
-  catalog removed-plugin blocklist (`--allow-removed` bypass). `hermes plugins update <name>`
-  re-stages a plugin installed from a recorded local source. `hermes plugins search [term]
-  [--json]`, `browse`, and `info` (via `show`) read local `plugin-catalog/*.yaml` entries
-  (validated name/repo/sha/tier/category/version/docs), and `plugins list` includes entry-point
-  metadata discovered from the environment. `hermes plugins remove` also drops install metadata
-  and refuses pip entry-point plugins.
+- **CLI package depth**: `hermes plugins install` supports local directories, local ZIP archives,
+  Git URLs / `owner/repo[/subdir]` / GitHub browser URLs, catalog pins and `--ref` exact commit
+  pins (full clone with HEAD verification, credential scrubbing, safe tree staging, symlink
+  rejection, file/size caps, manifest_version/update_url validation, bounded static scan gate,
+  blocked-removed check with `--allow-removed`, install metadata + catalog sidecar).
+  `hermes plugins update` handles local/archive refresh, Git autostash `git pull --ff-only`,
+  catalog re-pins with annotated-tag peeling and widening-surface consent, feed `artifacts.git`
+  or digest-checked `artifacts.bundle` updates, user-file carrying, tracked-edit backups and
+  rollback-safe publication; `update` without a name plans/moves updates (`--yes`/TTY prompt).
+  `hermes plugins check-updates`, `adopt` and `trust-update-url` cover provenance/feed/git
+  ls-remote checks, self-cloned adoption and saved-tag trust. `search`/`browse`/`info` read local
+  `plugin-catalog/*.yaml` plus an injectable live JSON catalog (`entries` + `removed`), with
+  platform/`requires_hermes` validation and kill-list union. `hermes plugins doctor` reports
+  static validation findings; `validate` adds manifest_version/python_runtime/python deps/
+  update_url/platforms/requires_plugins/hooks/builtin-collision/scan checks. `pack show|install|
+  export` validate exact-SHA packs, resolve catalog names, gate review/confirmation, fan out
+  pinned installs, seed non-secret config and report partial failures. Deterministic
+  catalog/git/archive/download seams are documented in `docs/parity/PLUGINS_CLI_PARITY.md`.
 
 ## Port-specific policy extensions
 
@@ -146,13 +155,14 @@ This module is a bounded Rust port of the plugin host/runtime parts of the pinne
   and attaches it to `Tools`. The gateway/RPC/desktop hosts do not yet load a plugin host into
   their model routes, and hooks such as API-request, streaming, gateway-dispatch, approval,
   kanban, cron and auxiliary-call hooks are not wired (host dispatch can be called directly).
-- **Python dependency installation/admission and package manager** (`pm/*`), security scan,
-  capability consent UI, provenance pins/adopt/trust-update-url, `plugins doctor`, pack
-  install, auto-update/check-updates remote feeds, and live remote catalog fetch are not ported.
-  `plugins install --ref/--yes-deps/remote Git or catalog names`, `plugins update` without a name
-  or for Git-sourced plugins, and `plugins check-updates` return explicit parity errors instead
-  of pretending to succeed. Local install does not execute a security scan beyond static
-  manifest parsing and the catalog removed-plugin blocklist.
+- **Python dependency installation/admission and package manager** (`pm/*`), full upstream
+  security scanner patterns, capability consent UI, auto-update gateway cadence/auto-apply
+  ticks, updater locks, live catalog disk cache/TTL, in-process Python plugins and subprocess
+  capability/registration probing remain gaps (details in `docs/parity/PLUGINS_CLI_PARITY.md`).
+  `plugins install --yes-deps` is still refused; `plugins doctor` and `plugins validate` are
+  static and do not execute plugin code. Catalog live fetch is injectable via
+  `HERMES_PLUGIN_CATALOG_URL` but has no default remote URL/cache; pip entry-point PyPI checks
+  report unknown.
 - **Manifest gates not enforced at runtime**: `requires_hermes` syntax is validated but not
   version-gated (the port's version axis differs); `python_dependencies` are surfaced only and
   never installed; `kind` special discovery (`model-provider`, `exclusive`, `platform`) is not

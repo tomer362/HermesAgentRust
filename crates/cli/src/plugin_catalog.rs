@@ -1,17 +1,21 @@
-//! Local curated plugin catalog basics: `plugin-catalog/*.yaml` parsing, search, info and the
-//! `removed.yaml` kill list.
+//! Curated plugin catalog: `plugin-catalog/*.yaml` parsing, `removed.yaml` kill list, and the
+//! live JSON catalog (`entries` + `removed`) fetched through the deterministic download seam.
 //!
-//! Mirrors the in-tree catalog format of pinned upstream `hermes_cli/plugin_catalog.py`. The live
-//! remote catalog (`LIVE_CATALOG_URL`) fetch is not ported: callers use a local directory
-//! (`HERMES_PLUGIN_CATALOG_DIR` or `<profile>/plugin-catalog`) and remote flows surface explicit
-//! parity errors in `plugins_cmd`.
+//! Mirrors the in-tree format and validation rules of pinned upstream
+//! `hermes_cli/plugin_catalog.py`. Callers may configure the local catalog directory with
+//! `HERMES_PLUGIN_CATALOG_DIR` / `<profile>/plugin-catalog` and/or a live catalog JSON source
+//! with `HERMES_PLUGIN_CATALOG_URL` (https, loopback HTTP under the explicit test seam, or a
+//! local path). Live entries and removals are unioned with the local kill list.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use hermes_config::document as doc;
 use serde_json::Value;
+
+use crate::plugin_download::{MAX_CATALOG_BYTES, fetch_text};
 
 const TIERS: [&str; 3] = ["official", "verified", "community"];
 const CATEGORIES: [&str; 9] = [
@@ -69,6 +73,15 @@ impl CatalogEntry {
             "no declared tools/hooks/middleware/env".to_owned()
         } else {
             parts.join("; ")
+        }
+    }
+
+    /// Identifier passed to the installer: `repo#subdir` for monorepo entries.
+    pub fn install_identifier(&self) -> String {
+        if self.subdir.is_empty() {
+            self.repo.clone()
+        } else {
+            format!("{}#{}", self.repo, self.subdir)
         }
     }
 
@@ -368,24 +381,15 @@ pub fn filter_entries<'a>(entries: &'a [CatalogEntry], query: &str) -> Vec<&'a C
         .collect()
 }
 
-pub fn find_catalog_entry(profile: &Path, name: &str) -> Option<CatalogEntry> {
-    let dir = catalog_dir(profile)?;
-    let (entries, _) = load_catalog(&dir);
-    entries
-        .into_iter()
-        .find(|entry| entry.name == name.trim().to_lowercase())
+fn live_catalog_source() -> Option<String> {
+    std::env::var("HERMES_PLUGIN_CATALOG_URL")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
-pub fn load_removed(dir: &Path) -> Vec<RemovedEntry> {
-    let path = dir.join("removed.yaml");
-    let Ok(text) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Ok(data) = doc::parse_document(&text) else {
-        return Vec::new();
-    };
-    data.get("removed")
-        .and_then(Value::as_array)
+fn removed_items(raw: Option<&Value>) -> Vec<RemovedEntry> {
+    raw.and_then(Value::as_array)
         .map(|items| {
             items
                 .iter()
@@ -417,6 +421,274 @@ pub fn load_removed(dir: &Path) -> Vec<RemovedEntry> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn parse_live_payload(
+    data: &Value,
+    label: &str,
+) -> Option<(Vec<CatalogEntry>, Vec<RemovedEntry>, Vec<String>)> {
+    let map = data.as_object()?;
+    let raw_entries = map.get("entries")?.as_array()?;
+    if raw_entries.is_empty() {
+        return None;
+    }
+    let mut warnings = Vec::new();
+    let mut entries = Vec::new();
+    for (index, raw) in raw_entries.iter().enumerate() {
+        if let Some(entry) = entry_from_mapping(raw, &format!("{label}#{index}"), &mut warnings) {
+            entries.push(entry);
+        }
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    let removed = map
+        .get("removed")
+        .map(|raw| removed_items(Some(raw)))
+        .unwrap_or_default();
+    Some((entries, removed, warnings))
+}
+
+/// Load the effective curated catalog: the live JSON document when configured and valid, else the
+/// local `plugin-catalog/` directory. Live validation warnings are returned for presentation.
+pub fn load_catalog_live(profile: &Path) -> (Vec<CatalogEntry>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let local = catalog_dir(profile).map(|dir| load_catalog(&dir));
+    if let Some(source) = live_catalog_source() {
+        match fetch_text(&source, "plugin catalog", MAX_CATALOG_BYTES).and_then(|text| {
+            serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
+                .map_err(|error| anyhow::anyhow!("invalid live catalog JSON: {error}"))
+        }) {
+            Ok(data) => match parse_live_payload(&data, &source) {
+                Some((entries, _removed, live_warnings)) => {
+                    warnings.extend(live_warnings);
+                    return (entries, warnings);
+                }
+                None => warnings.push(format!(
+                    "Plugin catalog: live payload from {source} is not a valid non-empty catalog"
+                )),
+            },
+            Err(error) => warnings.push(format!("Plugin catalog: live fetch failed: {error:#}")),
+        }
+    }
+    if let Some((entries, mut local_warnings)) = local {
+        warnings.append(&mut local_warnings);
+        return (entries, warnings);
+    }
+    (Vec::new(), warnings)
+}
+
+fn live_payload() -> Option<(Vec<CatalogEntry>, Vec<RemovedEntry>, Vec<String>)> {
+    let source = live_catalog_source()?;
+    let text = fetch_text(&source, "plugin catalog", MAX_CATALOG_BYTES).ok()?;
+    let data = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok()?;
+    parse_live_payload(&data, &source)
+}
+
+/// Every removal entry from both the live catalog and the local `removed.yaml` kill list.
+pub fn load_removed_entries(profile: &Path) -> Vec<RemovedEntry> {
+    let mut removed = Vec::new();
+    if let Some((_, live_removed, _)) = live_payload() {
+        removed.extend(live_removed);
+    }
+    if let Some(dir) = catalog_dir(profile) {
+        for entry in load_removed(&dir) {
+            if !removed.iter().any(|existing| {
+                existing.name.eq_ignore_ascii_case(&entry.name)
+                    && existing.repo.eq_ignore_ascii_case(&entry.repo)
+            }) {
+                removed.push(entry);
+            }
+        }
+    }
+    removed
+}
+
+pub fn find_catalog_entry(profile: &Path, name: &str) -> Option<CatalogEntry> {
+    let wanted = name.trim();
+    if wanted.is_empty() {
+        return None;
+    }
+    let (entries, _) = load_catalog_live(profile);
+    entries.into_iter().find(|entry| {
+        entry.name == wanted.to_ascii_lowercase() || entry.name.eq_ignore_ascii_case(wanted)
+    })
+}
+
+pub fn load_removed(dir: &Path) -> Vec<RemovedEntry> {
+    let path = dir.join("removed.yaml");
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(data) = doc::parse_document(&text) else {
+        return Vec::new();
+    };
+    removed_items(data.get("removed"))
+}
+
+const PLATFORM_ALIASES: [(&str, &str); 2] = [("windows", "win32"), ("macos", "darwin")];
+
+pub(crate) fn host_platform() -> String {
+    let raw = std::env::consts::OS.to_ascii_lowercase();
+    PLATFORM_ALIASES
+        .iter()
+        .find(|(name, _)| *name == raw)
+        .map(|(_, alias)| (*alias).to_owned())
+        .unwrap_or(raw)
+}
+
+pub(crate) fn normalized_platforms(platforms: &[String]) -> BTreeSet<String> {
+    platforms
+        .iter()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .map(|value| {
+            PLATFORM_ALIASES
+                .iter()
+                .find(|(name, _)| *name == value)
+                .map(|(_, alias)| (*alias).to_owned())
+                .unwrap_or(value)
+        })
+        .filter(|value| !value.is_empty())
+        .collect()
+}
+
+pub(crate) fn platform_error(entry: &CatalogEntry) -> Option<String> {
+    if entry.platforms.is_empty() {
+        return None;
+    }
+    let current = host_platform();
+    let supported = normalized_platforms(&entry.platforms);
+    (!supported.contains(&current)).then(|| {
+        format!(
+            "Plugin '{}' is unavailable on {current}; supported platforms: {}.",
+            entry.name,
+            entry.platforms.join(", ")
+        )
+    })
+}
+
+pub(crate) fn running_hermes_version() -> String {
+    std::env::var("HERMES_VERSION")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned())
+}
+
+pub(crate) fn version_tuple(version: &str) -> Option<(u64, u64, u64)> {
+    let core = version
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split(['-', '+'])
+        .next()
+        .unwrap_or_default();
+    let mut parts = core.split('.').map(|segment| {
+        let digits = segment
+            .trim()
+            .chars()
+            .take_while(|ch| ch.is_ascii_digit())
+            .collect::<String>();
+        if digits.is_empty() {
+            None
+        } else {
+            digits.parse::<u64>().ok()
+        }
+    });
+    let major = parts.next()??;
+    let minor = match parts.next() {
+        Some(value) => value?,
+        None => 0,
+    };
+    let patch = match parts.next() {
+        Some(value) => value?,
+        None => 0,
+    };
+    Some((major, minor, patch))
+}
+
+pub(crate) fn version_satisfies(spec: &str, current: &str) -> bool {
+    let Some(current) = version_tuple(current) else {
+        return true;
+    };
+    for clause in spec
+        .split(',')
+        .map(str::trim)
+        .filter(|clause| !clause.is_empty())
+    {
+        let (operator, target) = if let Some(rest) = clause.strip_prefix(">=") {
+            (">=", rest)
+        } else if let Some(rest) = clause.strip_prefix("<=") {
+            ("<=", rest)
+        } else if let Some(rest) = clause.strip_prefix("==") {
+            ("==", rest)
+        } else if let Some(rest) = clause.strip_prefix("!=") {
+            ("!=", rest)
+        } else if let Some(rest) = clause.strip_prefix('>') {
+            (">", rest)
+        } else if let Some(rest) = clause.strip_prefix('<') {
+            ("<", rest)
+        } else {
+            (">=", clause)
+        };
+        let Some(target) = version_tuple(target) else {
+            continue;
+        };
+        let matches = match operator {
+            ">=" => current >= target,
+            "<=" => current <= target,
+            "==" => current == target,
+            "!=" => current != target,
+            ">" => current > target,
+            "<" => current < target,
+            _ => true,
+        };
+        if !matches {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn version_is_newer(latest: &str, current: &str) -> Option<bool> {
+    let latest = version_tuple(latest)?;
+    let current = version_tuple(current)?;
+    Some(latest > current)
+}
+
+pub(crate) fn catalog_hermes_error(entry: &CatalogEntry) -> Option<String> {
+    if entry.requires_hermes.trim().is_empty() {
+        return None;
+    }
+    let current = running_hermes_version();
+    if version_satisfies(&entry.requires_hermes, &current) {
+        return None;
+    }
+    Some(format!(
+        "{} needs Hermes {}; this is {current}.",
+        entry.name, entry.requires_hermes
+    ))
+}
+
+pub(crate) fn refuse_incompatible_catalog_entry(entry: &CatalogEntry) -> Result<()> {
+    if let Some(reason) = platform_error(entry) {
+        bail!("{reason}");
+    }
+    if let Some(reason) = catalog_hermes_error(entry) {
+        bail!("{reason} Update Hermes and install again.");
+    }
+    Ok(())
+}
+
+pub(crate) fn removed_detail(removed: &RemovedEntry) -> String {
+    let mut detail = if removed.reason.is_empty() {
+        "no reason recorded".to_owned()
+    } else {
+        removed.reason.clone()
+    };
+    if !removed.date.is_empty() {
+        detail.push_str(&format!(" (removed {})", removed.date));
+    }
+    detail
 }
 
 /// Canonical `host/path` spelling for repo URL comparisons (scheme/user/www/.git ignored).
@@ -455,10 +727,12 @@ pub fn normalize_repo(url: &str) -> String {
 }
 
 pub fn find_removed(profile: &Path, candidate: &str) -> Option<RemovedEntry> {
-    let dir = catalog_dir(profile)?;
-    let removed = load_removed(&dir);
     let candidate = candidate.trim();
     if candidate.is_empty() {
+        return None;
+    }
+    let removed = load_removed_entries(profile);
+    if removed.is_empty() {
         return None;
     }
     let normalized = normalize_repo(candidate);
@@ -469,30 +743,40 @@ pub fn find_removed(profile: &Path, candidate: &str) -> Option<RemovedEntry> {
     })
 }
 
-fn require_catalog_dir(profile: &Path) -> Result<PathBuf> {
+fn require_catalog_source(profile: &Path) -> Result<()> {
+    if live_catalog_source().is_some() {
+        return Ok(());
+    }
     let Some(dir) = catalog_dir(profile) else {
         bail!(
-            "the live plugin catalog is not ported yet: place curated catalog YAML files in `{}/plugin-catalog` or set HERMES_PLUGIN_CATALOG_DIR",
+            "no plugin catalog configured: place curated catalog YAML files in `{}/plugin-catalog`, or set HERMES_PLUGIN_CATALOG_DIR or HERMES_PLUGIN_CATALOG_URL",
             profile.display()
         );
     };
     if !dir.is_dir() {
         bail!(
-            "plugin catalog directory '{}' does not exist; the live remote catalog fetch is not ported yet",
+            "plugin catalog directory '{}' does not exist; set HERMES_PLUGIN_CATALOG_URL or create the directory",
             dir.display()
         );
     }
-    Ok(dir)
+    Ok(())
 }
 
 pub(crate) fn search(profile: &Path, term: &str, json: bool) -> Result<()> {
-    let dir = require_catalog_dir(profile)?;
-    let (entries, warnings) = load_catalog(&dir);
+    require_catalog_source(profile)?;
+    let (entries, warnings) = load_catalog_live(profile);
     let matches = filter_entries(&entries, term);
     if json {
         let rows = matches
             .iter()
-            .map(|entry| entry.to_json())
+            .map(|entry| {
+                let mut row = entry.to_json();
+                row["needs_newer_hermes"] = match catalog_hermes_error(entry) {
+                    Some(reason) => Value::String(reason),
+                    None => Value::Null,
+                };
+                row
+            })
             .collect::<Vec<_>>();
         println!(
             "{}",
@@ -540,13 +824,13 @@ pub(crate) fn search(profile: &Path, term: &str, json: bool) -> Result<()> {
 }
 
 pub(crate) fn info(profile: &Path, name: &str) -> Result<()> {
-    let dir = require_catalog_dir(profile)?;
-    let (entries, _) = load_catalog(&dir);
+    require_catalog_source(profile)?;
+    let (entries, _warnings) = load_catalog_live(profile);
     let Some(entry) = entries
         .into_iter()
         .find(|entry| entry.name == name.trim().to_lowercase())
     else {
-        bail!("'{name}' is not in the local Hermes plugin catalog");
+        bail!("'{name}' is not in the Hermes plugin catalog");
     };
     println!();
     println!("{} [{}]", entry.name, entry.tier);
@@ -586,6 +870,19 @@ pub(crate) fn info(profile: &Path, name: &str) -> Result<()> {
         entry.capabilities.requires_env.join(", ")
     );
     println!();
+    if let Some(removed) =
+        find_removed(profile, &entry.name).or_else(|| find_removed(profile, &entry.repo))
+    {
+        println!(
+            "\u{2717} REMOVED from catalog: {}",
+            removed_detail(&removed)
+        );
+        println!();
+    }
+    if let Some(reason) = platform_error(&entry).or_else(|| catalog_hermes_error(&entry)) {
+        println!("\u{26a0} {reason} Update Hermes to install it.");
+        println!();
+    }
     println!("Install:     hermes plugins install {}", entry.name);
     println!();
     Ok(())

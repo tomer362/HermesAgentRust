@@ -84,19 +84,17 @@ fn mcp_and_plugins_alias_surfaces_resolve() {
         assert!(help.contains(needle), "{needle} missing from {help}");
     }
     let check = cli(&state, "coder", &["plugins", "check"]);
-    assert!(!check.status.success());
+    assert!(check.status.success(), "{}", stderr(&check));
     assert!(
-        stderr(&check).contains("check-updates is not ported yet"),
+        stdout(&check).contains("Plugin updates"),
         "{}",
-        stderr(&check)
+        stdout(&check)
     );
     let check_updates = cli(&state, "coder", &["plugins", "check-updates", "--json"]);
-    assert!(!check_updates.status.success());
-    assert!(
-        stderr(&check_updates).contains("check-updates is not ported yet"),
-        "{}",
-        stderr(&check_updates)
-    );
+    assert!(check_updates.status.success(), "{}", stderr(&check_updates));
+    let rows: Value = serde_json::from_str(&stdout(&check_updates)).unwrap();
+    assert_eq!(rows[0]["name"], "demo");
+    assert_eq!(rows[0]["class"], "manual");
 }
 
 #[test]
