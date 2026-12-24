@@ -968,6 +968,7 @@
       "load_timeout_seconds": 10,
       "auto_update_check_hours": 24,
       "auto_apply": false,
+      "scan_on_install": true,
       "isolation": "in_process",
       "host": {
         "launcher": []
