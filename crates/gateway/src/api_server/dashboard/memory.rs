@@ -448,6 +448,109 @@ fn coerce_field(field: &ProviderField, raw: &Value) -> Result<Coerced, String> {
     }
 }
 
+/// `POST /api/memory/providers/{name}/setup` — bounded dependency/readiness report.
+///
+/// Upstream persists submitted setup values and runs provider pip/external dependency commands.
+/// This port never executes provider code or commands: it validates the provider, reports any
+/// declared `external_dependencies` as `not_run`, and returns the current readiness/missing-env
+/// status. Submitted `values` are refused so callers use `PUT .../config` instead.
+pub(super) async fn setup_provider(
+    State(state): State<GatewayState>,
+    AxumPath(name): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    if !valid_dashboard_provider_name(&name) {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            format!("Unknown memory provider: {name}"),
+        );
+    }
+    if !body.is_empty() {
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(Value::Object(object)) => match object.get("values") {
+                None | Some(Value::Null) => {}
+                Some(Value::Object(values)) if values.is_empty() => {}
+                Some(Value::Object(_)) => {
+                    return json_error(
+                        StatusCode::BAD_REQUEST,
+                        "Setup values are not persisted by this route; use PUT /api/memory/providers/{name}/config.",
+                    );
+                }
+                Some(_) => {
+                    return json_error(StatusCode::BAD_REQUEST, "values must be a JSON object");
+                }
+            },
+            Ok(Value::Null) => {}
+            _ => return json_error(StatusCode::BAD_REQUEST, "Invalid JSON in request body"),
+        }
+    }
+    let Some(installed) = find_installed_provider(&state.profile_root, &name) else {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            format!("Unknown memory provider: {name}"),
+        );
+    };
+    let raw = read_config(&state.profile_root).unwrap_or_default();
+    let config = MemoryProviderConfig::parse(&raw);
+    let Some(row) = provider_status(&state.profile_root, &config, &name) else {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            format!("Unknown memory provider: {name}"),
+        );
+    };
+    let declarations = installed
+        .manifest
+        .as_ref()
+        .and_then(|manifest| manifest.get("external_dependencies"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let results: Vec<Value> = if declarations.is_empty() {
+        vec![json!({
+            "kind": "setup",
+            "name": name,
+            "status": "no_declared_steps",
+            "command": "",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "",
+        })]
+    } else {
+        declarations
+            .iter()
+            .take(8)
+            .enumerate()
+            .map(|(index, declaration)| {
+                let dependency_name = declaration
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.trim().is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("dependency-{}", index + 1));
+                json!({
+                    "kind": "external_check",
+                    "name": dependency_name,
+                    "status": "not_run",
+                    "command": "",
+                    "returncode": null,
+                    "stdout": "",
+                    "stderr": "",
+                })
+            })
+            .collect()
+    };
+    Json(json!({
+        "ok": true,
+        "provider": name,
+        "executed": false,
+        "results": results,
+        "status": row.to_json(),
+        "missing_env": row.missing_env,
+        "note": "Provider setup commands are not executed in this build; status reflects the existing configuration.",
+    }))
+    .into_response()
+}
+
 /// `PUT /api/memory/providers/{name}/config`.
 pub(super) async fn put_provider_config(
     State(state): State<GatewayState>,
