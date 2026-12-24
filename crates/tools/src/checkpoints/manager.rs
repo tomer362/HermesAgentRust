@@ -629,7 +629,7 @@ fn save_ledger(store: &Path, dir_hash: &str, mut ledger: Map<String, Value>) {
 }
 
 fn volume_evidence(workdir: &Path) -> Map<String, Value> {
-    let mut evidence = Map::new();
+    let evidence = Map::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
