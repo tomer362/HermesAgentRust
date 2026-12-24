@@ -167,7 +167,7 @@ pub fn approval_timeout_for_profile(profile_root: &Path) -> Duration {
 /// Human wording for an approval window (`300` -> `"5 minutes"`).
 pub fn format_approval_window(timeout: Duration) -> String {
     let seconds = timeout.as_secs();
-    if seconds >= 60 && seconds % 60 == 0 {
+    if seconds >= 60 && seconds.is_multiple_of(60) {
         let minutes = seconds / 60;
         if minutes == 1 {
             "1 minute".to_owned()
