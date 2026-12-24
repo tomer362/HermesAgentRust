@@ -20,6 +20,7 @@ use hermes_runtime::approval::{
     ApprovalPrompt, ApprovalRequest, ApprovalScope, PromptChoice, SessionApprovals,
 };
 use hermes_runtime::compaction::CompactionPolicy;
+use hermes_runtime::subagent::BackgroundSubagentRegistry;
 use hermes_runtime::{
     AdapterError, ApprovalDecision, Model, Session, SummaryRoute, ToolDispatcher, ToolPreparation,
 };
@@ -367,6 +368,9 @@ pub struct Setup {
     pub prompt_cache: Option<hermes_providers::prompt_cache_lifecycle::PromptCacheHost>,
     /// External memory provider manager, when `memory.provider` selects one.
     pub memory_manager: Option<Arc<std::sync::Mutex<hermes_tools::memory_provider::MemoryManager>>>,
+    /// Live background subagent registry (interactive sessions support background dispatch
+    /// and `/agents` controls; one-shot sessions keep the synchronous joined default).
+    pub subagents: Option<Arc<BackgroundSubagentRegistry>>,
 }
 
 /// Slash command output goes to stdout like upstream's `print`, or to stderr under
@@ -428,6 +432,8 @@ struct Repl {
     plugin_host: Option<Arc<hermes_tools::plugins::PluginHost>>,
     /// External memory provider manager for session-boundary hooks and shutdown.
     memory_manager: Option<Arc<std::sync::Mutex<hermes_tools::memory_provider::MemoryManager>>>,
+    /// Live background subagent registry for `/agents` and notice draining.
+    subagents: Option<Arc<BackgroundSubagentRegistry>>,
 }
 
 struct PickerProvider {
@@ -943,9 +949,151 @@ impl Repl {
                 self.cron_command(args).await?;
                 Ok(Flow::Continue)
             }
+            "agents" => {
+                self.agents_command(args);
+                Ok(Flow::Continue)
+            }
+            "stop" => {
+                let stopped = self
+                    .subagents
+                    .as_ref()
+                    .map(|registry| registry.stop_all_for_session(self.session.id().as_str()))
+                    .unwrap_or(0);
+                if stopped > 0 {
+                    say(
+                        self.json,
+                        &format!("  Interrupted {stopped} live background subagent(s)."),
+                    );
+                } else {
+                    say(self.json, "  No live background subagents to stop.");
+                }
+                Ok(Flow::Continue)
+            }
             _ => {
                 eprintln!("/{} is not supported by this port yet.", def.name);
                 Ok(Flow::Continue)
+            }
+        }
+    }
+
+    fn drain_subagent_notices(&self) {
+        let Some(registry) = &self.subagents else {
+            return;
+        };
+        let owner = self.session.id().to_string();
+        for (_event, text) in registry.drain_session_notices(&owner) {
+            say(self.json, &text);
+        }
+    }
+
+    /// `/agents [list|tail <id>|steer <id> <text>|stop <id>|continue <id> <text>]`.
+    fn agents_command(&self, args: &str) {
+        let Some(registry) = &self.subagents else {
+            say(
+                self.json,
+                "  Background subagents are not enabled in this session.",
+            );
+            return;
+        };
+        let owner = self.session.id().to_string();
+        let tokens = split_shell_words(args);
+        let subcommand = tokens
+            .first()
+            .map(|word| word.to_ascii_lowercase())
+            .unwrap_or_default();
+        let registry = Arc::clone(registry);
+        match subcommand.as_str() {
+            "" | "list" | "status" => {
+                let payload = registry.list(Some(owner.as_str()));
+                let entries = payload
+                    .get("subagents")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if entries.is_empty() {
+                    say(
+                        self.json,
+                        "  No live subagents. Use delegate_task(background=true) to dispatch one, or `/agents tail <id>` for a retained transcript.",
+                    );
+                    return;
+                }
+                for entry in entries {
+                    let id = entry["subagent_id"].as_str().unwrap_or("?");
+                    let status = entry["status"].as_str().unwrap_or("?");
+                    let goal = entry["goal"].as_str().unwrap_or("");
+                    let elapsed = entry["running_seconds"].as_f64().unwrap_or(0.0);
+                    let transcript = entry["live_transcript"].as_str().unwrap_or("");
+                    say(
+                        self.json,
+                        &format!("  {id}  [{status}]  {elapsed:.1}s  {goal}"),
+                    );
+                    if !transcript.is_empty() {
+                        say(self.json, &format!("    transcript: {transcript}"));
+                    }
+                }
+            }
+            "tail" => {
+                let Some(id) = tokens.get(1) else {
+                    say(self.json, "  Usage: /agents tail <subagent_id>");
+                    return;
+                };
+                let result = registry.tail(Some(owner.as_str()), id, 16_384);
+                if result["available"] == serde_json::json!(true) {
+                    say(self.json, result["text"].as_str().unwrap_or(""));
+                } else {
+                    say(
+                        self.json,
+                        &format!("  No live transcript available for {id}."),
+                    );
+                }
+            }
+            "steer" => {
+                let Some(id) = tokens.get(1) else {
+                    say(self.json, "  Usage: /agents steer <subagent_id> <message>");
+                    return;
+                };
+                let message = tokens[2..].join(" ");
+                match registry.steer(Some(owner.as_str()), id, &message) {
+                    Ok(value) => say(self.json, &value.to_string()),
+                    Err(error) => say(self.json, &format!("  Error: {error}")),
+                }
+            }
+            "stop" | "interrupt" => {
+                let Some(id) = tokens.get(1) else {
+                    say(self.json, "  Usage: /agents stop <subagent_id>");
+                    return;
+                };
+                match registry.stop(Some(owner.as_str()), id) {
+                    Ok(value) => say(self.json, &value.to_string()),
+                    Err(error) => say(self.json, &format!("  Error: {error}")),
+                }
+            }
+            "continue" => {
+                let Some(id) = tokens.get(1) else {
+                    say(
+                        self.json,
+                        "  Usage: /agents continue <subagent_id> <message>",
+                    );
+                    return;
+                };
+                let message = tokens[2..].join(" ");
+                match registry.continue_subagent(
+                    Some(owner.as_str()),
+                    id,
+                    &message,
+                    hermes_runtime::subagent::BackgroundDispatchOptions::default(),
+                ) {
+                    Ok(value) => say(self.json, &value.to_string()),
+                    Err(error) => say(self.json, &format!("  Error: {error}")),
+                }
+            }
+            other => {
+                say(
+                    self.json,
+                    &format!(
+                        "  Unknown /agents subcommand '{other}'. Use list, tail <id>, steer <id> <text>, stop <id>, or continue <id> <text>."
+                    ),
+                );
             }
         }
     }
@@ -2200,6 +2348,9 @@ impl Repl {
     /// `new_session`: a fresh session ID with empty history, per-session approval grants
     /// and a system prompt rebuilt from the current memory and persona.
     async fn new_session(&mut self) -> Result<()> {
+        if let Some(registry) = &self.subagents {
+            registry.stop_all_for_session(self.session.id().as_str());
+        }
         let id = SessionId::new_interactive();
         let new_session_id = id.to_string();
         let session = SqliteSession::open(self.root.clone(), id.clone(), false)
@@ -4709,6 +4860,7 @@ pub async fn run(setup: Setup) -> Result<()> {
         plugin_host,
         prompt_cache,
         memory_manager,
+        subagents,
     } = setup;
     let timeout = hermes_tools::write_file::prompt_timeout(root.clone()).await;
     let grants = Arc::new(
@@ -4764,10 +4916,12 @@ pub async fn run(setup: Setup) -> Result<()> {
         last_reply_at: None,
         plugin_host,
         memory_manager,
+        subagents,
     };
     let tty = io::stdin().is_terminal();
     let mut delete = false;
     loop {
+        repl.drain_subagent_notices();
         if tty {
             eprint!("> ");
             let _ = io::stderr().flush();
@@ -4930,6 +5084,7 @@ pub async fn run(setup: Setup) -> Result<()> {
                 Err(error) => eprintln!("Could not apply queued session title: {error}"),
             }
         }
+        repl.drain_subagent_notices();
     }
     if let Some(reviewer) = repl.reviewer.as_mut() {
         reviewer.finish().await;

@@ -9,8 +9,11 @@
 //! [`MAX_TERMINAL_DELIVERIES`] rows per profile, and the excess leaves a tombstone keyed by
 //! execution id so an idempotent re-enqueue returns the terminal disposition without resending.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::Duration;
 
 use hermes_runtime::AdapterError;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -21,6 +24,25 @@ use crate::connect;
 /// Upstream `MAX_TERMINAL_DELIVERIES`.
 pub const MAX_TERMINAL_DELIVERIES: usize = 1000;
 const MAX_ERROR_CHARS: usize = 500;
+
+/// In-process rows currently being delivered (upstream `_ACTIVE_DELIVERIES`): a same-process
+/// recovery pass must not fence a live send as abandoned.
+static ACTIVE_DELIVERIES: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn active_deliveries() -> std::sync::MutexGuard<'static, HashSet<String>> {
+    ACTIVE_DELIVERIES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn mark_active(execution_id: &str) {
+    active_deliveries().insert(execution_id.to_owned());
+}
+
+fn unmark_active(execution_id: &str) {
+    active_deliveries().remove(execution_id);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeliveryQueueStatus {
@@ -88,6 +110,85 @@ fn db_path(root: &Path) -> PathBuf {
     root.join("cron").join("deliveries.db")
 }
 
+/// Redact credentials in a persisted queue error (upstream `redact_sensitive_text(..., force=True,
+/// redact_url_credentials=True)`): query credentials and bearer headers must never survive in
+/// `deliveries.error` or job delivery status.
+pub fn redact_queue_error(error: &str) -> String {
+    static QUERY: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)\b(token|access_token|refresh_token|api_key|apikey|key|secret|password|passwd|auth|signature|sig)=([^&\s;#]+)",
+        )
+        .expect("queue error query redaction regex")
+    });
+    static BEARER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(Bearer|token)\s+([A-Za-z0-9._~+/=-]{6,})")
+            .expect("queue error bearer redaction regex")
+    });
+    static URL_CREDENTIALS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b([a-z][a-z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@")
+            .expect("queue error URL credential redaction regex")
+    });
+    static VENDOR_KEY: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}\b")
+            .expect("queue error vendor key redaction regex")
+    });
+    let text = URL_CREDENTIALS.replace_all(error, "${1}***:***@");
+    let text = QUERY.replace_all(&text, "${1}=***");
+    let text = BEARER.replace_all(&text, "${1} ***");
+    VENDOR_KEY.replace_all(&text, "***").into_owned()
+}
+
+fn migrate_legacy_queue(connection: &Connection) -> rusqlite::Result<()> {
+    let mut statements = Vec::new();
+    for table in ["deliveries", "delivery_tombstones"] {
+        let sql: Option<(String,)> = connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name=?1",
+                [table],
+                |row| Ok((row.get::<_, String>(0)?,)),
+            )
+            .optional()?;
+        if let Some((sql,)) = sql
+            && !sql.contains("'suppressed'")
+        {
+            statements.push((
+                table.to_owned(),
+                sql.replace("'unknown'", "'unknown','suppressed'"),
+            ));
+        }
+    }
+    for (table, updated) in statements {
+        connection.execute_batch("SAVEPOINT notification_disposition")?;
+        let result = (|| -> rusqlite::Result<()> {
+            connection.execute_batch(&format!("ALTER TABLE {table} RENAME TO {table}_old"))?;
+            connection.execute_batch(&updated)?;
+            connection.execute_batch(&format!(
+                "INSERT INTO {table} SELECT * FROM {table}_old; DROP TABLE {table}_old;"
+            ))?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = connection.execute_batch(
+                "ROLLBACK TO notification_disposition; RELEASE notification_disposition;",
+            );
+            result?;
+        } else {
+            connection.execute_batch("RELEASE notification_disposition;")?;
+        }
+    }
+    let has_for_failure = connection
+        .prepare("PRAGMA table_info(deliveries)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .any(|name| name.is_ok_and(|name| name == "for_failure"));
+    if !has_for_failure {
+        connection.execute(
+            "ALTER TABLE deliveries ADD COLUMN for_failure INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 fn open_conn(root: &Path) -> Result<Connection, AdapterError> {
     let cron = root.join("cron");
     fs::create_dir_all(&cron)?;
@@ -124,7 +225,18 @@ fn open_conn(root: &Path) -> Result<Connection, AdapterError> {
              finished_at TEXT
          );",
     )?;
+    migrate_legacy_queue(&connection)?;
     Ok(connection)
+}
+
+fn instant_sort_key(text: &str) -> (i64, u32, String) {
+    match chrono::DateTime::parse_from_rfc3339(text.trim()) {
+        Ok(parsed) => {
+            let utc = parsed.with_timezone(&chrono::Utc);
+            (utc.timestamp(), utc.timestamp_subsec_nanos(), String::new())
+        }
+        Err(_) => (0, 0, text.to_owned()),
+    }
 }
 
 fn existing_conn(root: &Path) -> Result<Option<Connection>, AdapterError> {
@@ -272,7 +384,8 @@ impl DeliveryQueue {
         }))
     }
 
-    /// Atomically claim the oldest pending row.
+    /// Atomically claim the oldest pending row. Ordering is by parsed instant (created_at carries
+    /// DST-varying offsets, so text order is wrong across a fall-back fold).
     pub fn claim_next(
         &self,
         owner_process_id: &str,
@@ -284,15 +397,20 @@ impl DeliveryQueue {
             return Ok(None);
         };
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let candidate: Option<String> = transaction
-            .query_row(
-                "SELECT execution_id FROM deliveries WHERE status='pending'
-                 ORDER BY created_at ASC, execution_id ASC LIMIT 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(execution_id) = candidate else {
+        let mut candidates: Vec<(String, String)> = {
+            let mut statement = transaction.prepare(
+                "SELECT execution_id, created_at FROM deliveries WHERE status='pending'",
+            )?;
+            let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        candidates.sort_by(|left, right| {
+            instant_sort_key(&left.1)
+                .cmp(&instant_sort_key(&right.1))
+                .then_with(|| left.1.cmp(&right.1))
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        let Some((execution_id, _)) = candidates.into_iter().next() else {
             return Ok(None);
         };
         let changed = transaction.execute(
@@ -311,6 +429,7 @@ impl DeliveryQueue {
         )?;
         let _ = now;
         transaction.commit()?;
+        mark_active(&claimed.execution_id);
         Ok(Some(claimed))
     }
 
@@ -342,7 +461,19 @@ impl DeliveryQueue {
             row,
         )?;
         transaction.commit()?;
+        mark_active(&claimed.execution_id);
         Ok(Some(claimed))
+    }
+
+    /// Whether this process currently has the row marked active (a live send may still complete).
+    pub fn is_active(&self, execution_id: &str) -> bool {
+        active_deliveries().contains(execution_id)
+    }
+
+    /// Drop the in-process active marker without touching the row (called in drain finally even
+    /// when persisting the outcome failed; recovery then fences it `unknown` without replay).
+    pub fn clear_active(&self, execution_id: &str) {
+        unmark_active(execution_id);
     }
 
     /// Rows currently marked `delivering` (candidates for dead-owner fencing).
@@ -371,7 +502,12 @@ impl DeliveryQueue {
         let safe_error = error
             .map(str::trim)
             .filter(|text| !text.is_empty())
-            .map(|text| text.chars().take(MAX_ERROR_CHARS).collect::<String>());
+            .map(|text| {
+                redact_queue_error(text)
+                    .chars()
+                    .take(MAX_ERROR_CHARS)
+                    .collect::<String>()
+            });
         let changed = match fence {
             Some((owner_process_id, pid)) => transaction.execute(
                 "UPDATE deliveries SET status=?2, finished_at=?3, error=?4
@@ -396,7 +532,97 @@ impl DeliveryQueue {
             prune_terminal_unlocked(&transaction, self.max_terminal)?;
         }
         transaction.commit()?;
+        if changed == 1 && status.is_terminal() {
+            unmark_active(execution_id);
+        }
         Ok(changed == 1)
+    }
+
+    /// Fence a delivery whose waiter timed out: an unclaimed `pending` row was never attempted, so
+    /// it stays queued for the next gateway (deferral, returns `None`); a `delivering` row is
+    /// uncertain and becomes `unknown` without retry. Terminal rows return their failure error.
+    pub fn terminalize_wait_timeout(
+        &self,
+        execution_id: &str,
+        now: &str,
+    ) -> Result<Option<String>, AdapterError> {
+        let Some(row) = self.get_status(execution_id)? else {
+            return Ok(Some(
+                "timed out waiting for live gateway delivery".to_owned(),
+            ));
+        };
+        if row.status == DeliveryQueueStatus::Pending {
+            return Ok(None);
+        }
+        if row.status == DeliveryQueueStatus::Delivering {
+            let error = "timed out while gateway delivery was in progress; outcome is unknown and was not retried";
+            let _ = self.fence_unknown(execution_id, error, now)?;
+            unmark_active(execution_id);
+            return Ok(Some(error.to_owned()));
+        }
+        Ok(match row.status {
+            DeliveryQueueStatus::Delivered | DeliveryQueueStatus::Suppressed => None,
+            _ => Some(
+                row.error
+                    .unwrap_or_else(|| format!("delivery {}", row.status.as_str())),
+            ),
+        })
+    }
+
+    /// Queue delivery and wait for a gateway's terminal at-most-once outcome (upstream
+    /// `enqueue_and_wait`). A zero timeout is fully deterministic: an unclaimed row defers, a
+    /// claimed row is fenced unknown.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enqueue_and_wait(
+        &self,
+        execution_id: &str,
+        job: &Value,
+        content: &str,
+        for_failure: bool,
+        now_iso: &str,
+        timeout: Duration,
+        poll: Duration,
+    ) -> Result<Option<String>, AdapterError> {
+        let mut queued = self.enqueue(execution_id, job, content, for_failure, now_iso)?;
+        if queued.status.is_terminal() {
+            return Ok(match queued.status {
+                DeliveryQueueStatus::Delivered | DeliveryQueueStatus::Suppressed => None,
+                _ => Some(
+                    queued
+                        .error
+                        .unwrap_or_else(|| format!("delivery {}", queued.status.as_str())),
+                ),
+            });
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Some(row) = self.get_status(execution_id)?
+                && row.status.is_terminal()
+            {
+                queued = row;
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return self.terminalize_wait_timeout(execution_id, now_iso);
+            }
+            let wait = if poll.is_zero() {
+                Duration::from_millis(1)
+            } else {
+                poll
+            };
+            tokio::time::sleep(
+                wait.min(deadline.saturating_duration_since(tokio::time::Instant::now())),
+            )
+            .await;
+        }
+        Ok(match queued.status {
+            DeliveryQueueStatus::Delivered | DeliveryQueueStatus::Suppressed => None,
+            _ => Some(
+                queued
+                    .error
+                    .unwrap_or_else(|| format!("delivery {}", queued.status.as_str())),
+            ),
+        })
     }
 
     /// Finish a claimed send under the owner fence. `suppressed` is used only when no error was
@@ -585,6 +811,174 @@ mod tests {
             .unwrap();
         assert_eq!(again.status, DeliveryQueueStatus::Unknown);
         assert!(!again.tombstone);
+    }
+
+    /// Create a legacy deliveries table (old CHECK + no `for_failure`) and verify migration.
+    #[test]
+    fn legacy_queue_schema_migrates_and_redacts_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("cron")).unwrap();
+        let connection = rusqlite::Connection::open(dir.path().join("cron/deliveries.db")).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE deliveries (
+                    execution_id TEXT PRIMARY KEY,
+                    job_json TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    owner_process_id TEXT,
+                    owner_pid INTEGER,
+                    owner_started_at INTEGER,
+                    created_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    error TEXT
+                 );
+                 CREATE TABLE delivery_tombstones (
+                    execution_id TEXT PRIMARY KEY,
+                    terminal_status TEXT NOT NULL,
+                    finished_at TEXT
+                 );",
+            )
+            .unwrap();
+        drop(connection);
+        let queue = DeliveryQueue::open(dir.path().into());
+        queue
+            .enqueue(
+                "legacy-1",
+                &json!({"id": "j"}),
+                "brief",
+                true,
+                "2030-01-01T10:00:00Z",
+            )
+            .unwrap();
+        let claimed = queue
+            .claim_specific("legacy-1", "proc", 42, Some(99))
+            .unwrap()
+            .unwrap();
+        assert!(claimed.for_failure);
+        queue
+            .finish(
+                "legacy-1",
+                "proc",
+                42,
+                Some("request failed: https://example.test/?token=TOKEN123"),
+                false,
+                "2030-01-01T10:00:01Z",
+            )
+            .unwrap();
+        let row = queue.get_status("legacy-1").unwrap().unwrap();
+        assert_eq!(row.status, DeliveryQueueStatus::Failed);
+        let error = row.error.unwrap();
+        assert!(error.contains("token=***"), "{error}");
+        assert!(!error.contains("TOKEN123"), "{error}");
+        assert_eq!(
+            redact_queue_error("Bearer abcdefgh and https://user:pass@host/x"),
+            "Bearer *** and https://***:***@host/x"
+        );
+    }
+
+    #[test]
+    fn pending_rows_claim_in_instant_order_across_dst_fold() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = DeliveryQueue::open(dir.path().into());
+        queue
+            .enqueue(
+                "late-sorts-first",
+                &json!({"id": "a"}),
+                "first",
+                false,
+                "2026-11-01T01:50:00-04:00",
+            )
+            .unwrap();
+        queue
+            .enqueue(
+                "early-sorts-second",
+                &json!({"id": "b"}),
+                "second",
+                false,
+                "2026-11-01T01:10:00-05:00",
+            )
+            .unwrap();
+        let first = queue
+            .claim_next("proc", 42, Some(99), "2026-11-01T06:00:00Z")
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.execution_id, "late-sorts-first");
+        let second = queue
+            .claim_next("proc", 42, Some(99), "2026-11-01T06:00:01Z")
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.execution_id, "early-sorts-second");
+        queue
+            .finish(
+                "late-sorts-first",
+                "proc",
+                42,
+                None,
+                false,
+                "2026-11-01T06:00:02Z",
+            )
+            .unwrap();
+        queue
+            .finish(
+                "early-sorts-second",
+                "proc",
+                42,
+                None,
+                false,
+                "2026-11-01T06:00:03Z",
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_timeout_defers_pending_and_fences_delivering_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = DeliveryQueue::open(dir.path().into());
+        let job = json!({"id": "j"});
+        let error = queue
+            .enqueue_and_wait(
+                "pending-1",
+                &job,
+                "quiet",
+                false,
+                "2030-01-01T10:00:00Z",
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+            )
+            .await
+            .unwrap();
+        assert_eq!(error, None);
+        assert_eq!(
+            queue.get_status("pending-1").unwrap().unwrap().status,
+            DeliveryQueueStatus::Pending
+        );
+
+        queue
+            .enqueue("inflight-1", &job, "result", false, "2030-01-01T10:00:00Z")
+            .unwrap();
+        queue
+            .claim_next("proc", 42, Some(99), "2030-01-01T10:00:01Z")
+            .unwrap()
+            .unwrap();
+        let error = queue
+            .enqueue_and_wait(
+                "inflight-1",
+                &job,
+                "result",
+                false,
+                "2030-01-01T10:00:02Z",
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(error.contains("outcome is unknown"), "{error}");
+        assert_eq!(
+            queue.get_status("inflight-1").unwrap().unwrap().status,
+            DeliveryQueueStatus::Unknown
+        );
     }
 
     #[test]

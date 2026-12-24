@@ -4,11 +4,10 @@
 //! (`api_server_openai_routes.py::_register_stream_approval`), emits an
 //! `approval.request` SSE event when a tool call needs a human, and takes the
 //! answer at `POST /v1/runs/{run_id}/approval` (`api_server_runs.py::
-//! _handle_run_approval`). The run lifecycle routes live in `runs.rs`.
+//! _handle_run_approval`). The run lifecycle routes live in `runs.rs`; pending
+//! approvals share [`crate::approval::ApprovalRegistry`] with messaging turns.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -22,195 +21,13 @@ use hermes_runtime::approval::{
     ApprovalPrompt, ApprovalRequest, ApprovalScope, PromptChoice, SessionApprovals,
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 use super::GatewayState;
+use crate::approval::ApprovalWait;
+pub use crate::approval::{ApprovalRegistry, Resolution, RunGuard};
 
-/// Finished runs kept so a late answer reports `approval_not_active`, not a missing run.
-const RETAINED_RUNS: usize = 256;
 const MAX_REQUEST_ID_CHARS: usize = 256;
-
-struct Pending {
-    request_id: String,
-    answer: oneshot::Sender<PromptChoice>,
-}
-
-struct Run {
-    owner: Arc<str>,
-    active: bool,
-    pending: VecDeque<Pending>,
-}
-
-#[derive(Default)]
-struct Runs {
-    runs: HashMap<String, Run>,
-    order: VecDeque<String>,
-}
-
-pub enum Resolution {
-    NotFound,
-    NotActive,
-    NotPending,
-    Resolved(usize),
-}
-
-/// Streamed turns awaiting approval, each owned by the auth scope that started it.
-#[derive(Default)]
-pub struct ApprovalRegistry {
-    runs: Mutex<Runs>,
-    counter: AtomicU64,
-}
-
-impl ApprovalRegistry {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Runs> {
-        self.runs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    pub fn register(&self, run_id: &str, owner: &Arc<str>) {
-        let mut runs = self.lock();
-        runs.order.push_back(run_id.to_owned());
-        runs.runs.insert(
-            run_id.to_owned(),
-            Run {
-                owner: Arc::clone(owner),
-                active: true,
-                pending: VecDeque::new(),
-            },
-        );
-        while runs.order.len() > RETAINED_RUNS {
-            let Some(oldest) = runs.order.front().cloned() else {
-                break;
-            };
-            if runs.runs.get(&oldest).is_some_and(|run| run.active) {
-                break;
-            }
-            runs.order.pop_front();
-            runs.runs.remove(&oldest);
-        }
-    }
-
-    /// The turn ended: its approvals are no longer answerable.
-    pub fn finish(&self, run_id: &str) {
-        if let Some(run) = self.lock().runs.get_mut(run_id) {
-            run.active = false;
-            run.pending.clear();
-        }
-    }
-
-    pub(super) fn owns(&self, run_id: &str, owner: &str) -> bool {
-        self.lock()
-            .runs
-            .get(run_id)
-            .is_some_and(|run| run.owner.as_ref() == owner)
-    }
-
-    fn begin(&self, run_id: &str) -> Option<(String, oneshot::Receiver<PromptChoice>)> {
-        let mut runs = self.lock();
-        let run = runs.runs.get_mut(run_id).filter(|run| run.active)?;
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let count = self.counter.fetch_add(1, Ordering::Relaxed);
-        let digest = Sha256::digest(format!("{run_id}:{nanos}:{count}"));
-        let request_id: String = digest
-            .iter()
-            .take(16)
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        let (answer, receiver) = oneshot::channel();
-        run.pending.push_back(Pending {
-            request_id: request_id.clone(),
-            answer,
-        });
-        Some((request_id, receiver))
-    }
-
-    fn withdraw(&self, run_id: &str, request_id: &str) {
-        if let Some(run) = self.lock().runs.get_mut(run_id)
-            && let Some(index) = run
-                .pending
-                .iter()
-                .position(|pending| pending.request_id == request_id)
-        {
-            run.pending.remove(index);
-        }
-    }
-
-    fn resolve(
-        &self,
-        run_id: &str,
-        owner: &str,
-        request_id: Option<&str>,
-        resolve_all: bool,
-        choice: PromptChoice,
-    ) -> Resolution {
-        let mut runs = self.lock();
-        let Some(run) = runs
-            .runs
-            .get_mut(run_id)
-            .filter(|run| run.owner.as_ref() == owner)
-        else {
-            return Resolution::NotFound;
-        };
-        if !run.active {
-            return Resolution::NotActive;
-        }
-        let targets: Vec<Pending> = if let Some(requested) = request_id {
-            let Some(index) = run
-                .pending
-                .iter()
-                .position(|pending| pending.request_id == requested)
-            else {
-                return Resolution::NotPending;
-            };
-            vec![
-                run.pending
-                    .remove(index)
-                    .expect("index came from the queue"),
-            ]
-        } else if resolve_all {
-            run.pending.drain(..).collect()
-        } else {
-            run.pending.pop_front().into_iter().collect()
-        };
-        if targets.is_empty() {
-            return Resolution::NotPending;
-        }
-        let resolved = targets.len();
-        for pending in targets {
-            let _ = pending.answer.send(clone_choice(&choice));
-        }
-        Resolution::Resolved(resolved)
-    }
-}
-
-/// `PromptChoice` is not `Clone`; resolve-all sends one copy to each pending waiter.
-fn clone_choice(choice: &PromptChoice) -> PromptChoice {
-    match choice {
-        PromptChoice::Once => PromptChoice::Once,
-        PromptChoice::Session => PromptChoice::Session,
-        PromptChoice::Always => PromptChoice::Always,
-        PromptChoice::Deny => PromptChoice::Deny,
-        PromptChoice::TimedOut => PromptChoice::TimedOut,
-        PromptChoice::Unavailable => PromptChoice::Unavailable,
-    }
-}
-
-/// Releases a run's approvals when its stream ends or the client disconnects.
-pub struct RunGuard {
-    pub registry: Arc<ApprovalRegistry>,
-    pub run_id: String,
-}
-
-impl Drop for RunGuard {
-    fn drop(&mut self) {
-        self.registry.finish(&self.run_id);
-    }
-}
 
 /// Asks the streaming client through an `approval.request` SSE event.
 pub struct SsePrompt {
@@ -219,18 +36,6 @@ pub struct SsePrompt {
     pub session_id: String,
     pub timeout_seconds: u64,
     pub events: mpsc::UnboundedSender<Value>,
-}
-
-struct Withdraw<'a> {
-    registry: &'a ApprovalRegistry,
-    run_id: &'a str,
-    request_id: &'a str,
-}
-
-impl Drop for Withdraw<'_> {
-    fn drop(&mut self) {
-        self.registry.withdraw(self.run_id, self.request_id);
-    }
 }
 
 /// Upstream `_approval_event_choices`.
@@ -247,13 +52,8 @@ fn event_choices(allow_session: bool, allow_permanent: bool) -> Vec<&'static str
 #[async_trait]
 impl ApprovalPrompt for SsePrompt {
     async fn ask(&self, _session: &SessionId, request: &ApprovalRequest<'_>) -> PromptChoice {
-        let Some((request_id, answer)) = self.registry.begin(&self.run_id) else {
+        let Some(request_id) = self.registry.begin_run_request(&self.run_id, request, None) else {
             return PromptChoice::Unavailable;
-        };
-        let _withdraw = Withdraw {
-            registry: &self.registry,
-            run_id: &self.run_id,
-            request_id: &request_id,
         };
         let (allow_session, allow_permanent, rule) = match request.scope {
             ApprovalScope::Once => (false, false, ""),
@@ -285,28 +85,31 @@ impl ApprovalPrompt for SsePrompt {
             "choices": event_choices(allow_session, allow_permanent),
         });
         if self.events.send(event).is_err() {
+            let _ = self.registry.withdraw_request(&request_id, "notify_failed");
             return PromptChoice::Unavailable;
         }
-        answer.await.unwrap_or(PromptChoice::Unavailable)
+        match self
+            .registry
+            .wait_for_request(&request_id, None, None)
+            .await
+        {
+            ApprovalWait::Resolved(choice) => choice,
+            ApprovalWait::TimedOut => PromptChoice::TimedOut,
+            ApprovalWait::Cancelled => PromptChoice::Unavailable,
+        }
     }
 }
 
-/// Everything a streamed turn needs to prompt and keep its grants.
+/// Everything a streamed or messaging turn needs to prompt and keep its grants.
 pub struct StreamApprovals {
     pub approvals: SessionApprovals<'static>,
-    pub prompt: SsePrompt,
+    pub prompt: Arc<dyn ApprovalPrompt>,
 }
 
 /// Upstream `canonical_approval_choice` plus the four answers the route accepts.
 fn parse_choice(raw: Option<&Value>) -> Option<(&'static str, PromptChoice)> {
-    let text = raw.and_then(Value::as_str)?.trim().to_lowercase();
-    match text.as_str() {
-        "once" | "approve" | "approved" | "allow" => Some(("once", PromptChoice::Once)),
-        "session" => Some(("session", PromptChoice::Session)),
-        "always" => Some(("always", PromptChoice::Always)),
-        "deny" => Some(("deny", PromptChoice::Deny)),
-        _ => None,
-    }
+    let text = raw.and_then(Value::as_str)?;
+    crate::approval::prompt_choice(text)
 }
 
 pub(super) fn openai_error(status: StatusCode, message: &str, code: Option<&str>) -> Response {
@@ -410,15 +213,21 @@ mod tests {
     use std::sync::Arc;
 
     use super::{ApprovalRegistry, Resolution};
-    use hermes_runtime::approval::PromptChoice;
+    use hermes_runtime::approval::{ApprovalRequest, ApprovalScope, PromptChoice};
+
+    const REQUEST: ApprovalRequest<'static> = ApprovalRequest {
+        tool_name: "terminal",
+        description: "Run a flagged command",
+        scope: ApprovalScope::Session("recursive delete"),
+    };
 
     #[test]
     fn resolve_all_drains_every_pending_approval_for_the_run() {
         let registry = ApprovalRegistry::default();
         let owner: Arc<str> = Arc::from("scope");
         registry.register("run_1", &owner);
-        let (first_id, mut first) = registry.begin("run_1").unwrap();
-        let (second_id, mut second) = registry.begin("run_1").unwrap();
+        let first_id = registry.begin_run_request("run_1", &REQUEST, None).unwrap();
+        let second_id = registry.begin_run_request("run_1", &REQUEST, None).unwrap();
         assert_ne!(first_id, second_id);
 
         assert!(matches!(
@@ -431,16 +240,14 @@ mod tests {
             panic!("resolve_all did not resolve pending approvals");
         };
         assert_eq!(resolved, 2);
-        assert!(matches!(first.try_recv(), Ok(PromptChoice::Once)));
-        assert!(matches!(second.try_recv(), Ok(PromptChoice::Once)));
         assert!(matches!(
             registry.resolve("run_1", &owner, None, true, PromptChoice::Deny),
             Resolution::NotPending
         ));
 
         registry.register("run_2", &owner);
-        let (wanted_id, mut wanted) = registry.begin("run_2").unwrap();
-        let (_other_id, mut other) = registry.begin("run_2").unwrap();
+        let wanted_id = registry.begin_run_request("run_2", &REQUEST, None).unwrap();
+        let _other_id = registry.begin_run_request("run_2", &REQUEST, None).unwrap();
         // An explicit request_id wins over resolve_all, as upstream's gate does.
         let Resolution::Resolved(resolved) = registry.resolve(
             "run_2",
@@ -452,8 +259,7 @@ mod tests {
             panic!("explicit request_id did not resolve");
         };
         assert_eq!(resolved, 1);
-        assert!(matches!(wanted.try_recv(), Ok(PromptChoice::Always)));
-        assert!(other.try_recv().is_err());
+        assert_eq!(registry.pending_for_run("run_2").len(), 1);
         registry.finish("run_2");
         assert!(matches!(
             registry.resolve("run_2", &owner, None, false, PromptChoice::Once),

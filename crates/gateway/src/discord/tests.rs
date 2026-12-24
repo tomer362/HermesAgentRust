@@ -1477,3 +1477,136 @@ async fn interaction_envelopes_authorize_slash_and_components_record_decisions()
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn shared_approval_buttons_authorize_resolve_and_retire_card() {
+    let (fake, base) = api_server().await;
+    let platform =
+        Arc::new(platform_with_bot(&base).with_allowed_users(["42".to_owned(), "7".to_owned()]));
+    let (sender, _receiver) = mpsc::channel(8);
+    let registry = Arc::new(crate::approval::ApprovalRegistry::default());
+    platform.attach_approval_registry(registry.clone());
+    let request_id = registry.register_pending(crate::approval::NewApproval {
+        session_key: "sess-shared",
+        tool_name: "terminal",
+        description: "rm -rf /tmp/x",
+        allow_once: true,
+        allow_session: true,
+        allow_permanent: true,
+        smart_denied: false,
+        authority: crate::approval::ApprovalAuthority {
+            requester_id: "42".to_owned(),
+            requester_name: "Owner".to_owned(),
+            chat_type: "dm".to_owned(),
+            approvers: vec!["42".to_owned()],
+        },
+        source: None,
+    });
+    let card = crate::approval::ApprovalCard {
+        request_id: request_id.clone(),
+        session_key: "sess-shared".to_owned(),
+        command: "rm -rf /tmp/x".to_owned(),
+        description: Some("dangerous".to_owned()),
+        allow_once: true,
+        allow_session: true,
+        allow_permanent: true,
+        smart_denied: false,
+        timeout: Duration::from_secs(90),
+    };
+    let approval = platform.send_approval_card("500", &card, None).await;
+    assert!(approval.success);
+    let message_id = approval.message_id.unwrap();
+    let posted = fake.calls("POST", "/messages").pop().unwrap();
+    let buttons = posted.body["components"][0]["components"]
+        .as_array()
+        .unwrap();
+    let custom_id = buttons[0]["custom_id"].as_str().unwrap().to_owned();
+    let click = |id: &str, user: &str, username: &str| {
+        json!({
+            "id": id, "type": 3, "token": id,
+            "data": {"custom_id": custom_id},
+            "channel_id": "500", "guild_id": "700",
+            "member": {"user": {"id": user, "username": username}, "roles": []},
+            "message": {"id": message_id, "content": "Approval required"},
+        })
+    };
+    // Allowed member but not the requester: refused without resolving.
+    assert!(
+        platform
+            .handle_interaction(&click("i1", "7", "bob"), &sender)
+            .await
+    );
+    let callback = fake.calls("POST", "/callback").pop().unwrap();
+    assert_eq!(callback.body["type"], json!(4));
+    assert_eq!(
+        callback.body["data"]["content"],
+        json!("Only Owner can answer this approval.")
+    );
+    assert!(registry.get_pending(&request_id).is_some());
+    assert!(platform.interaction_decisions().is_empty());
+
+    assert!(
+        platform
+            .handle_interaction(&click("i2", "42", "owner"), &sender)
+            .await
+    );
+    let callback = fake.calls("POST", "/callback").pop().unwrap();
+    assert_eq!(callback.body["type"], json!(7));
+    assert!(
+        callback.body["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Approved once")
+    );
+    assert_eq!(callback.body["data"]["components"], json!([]));
+    assert!(registry.get_pending(&request_id).is_none());
+    assert_eq!(
+        platform.interaction_decisions()[0]["session_key"],
+        json!("sess-shared")
+    );
+
+    // Timeout/cancel retirement PATCHes the original card without components.
+    let second = registry.register_pending(crate::approval::NewApproval {
+        session_key: "sess-shared",
+        tool_name: "terminal",
+        description: "second command",
+        allow_once: true,
+        allow_session: true,
+        allow_permanent: true,
+        smart_denied: false,
+        authority: crate::approval::ApprovalAuthority::default(),
+        source: None,
+    });
+    let card = crate::approval::ApprovalCard {
+        request_id: second.clone(),
+        session_key: "sess-shared".to_owned(),
+        command: "second command".to_owned(),
+        description: None,
+        allow_once: true,
+        allow_session: true,
+        allow_permanent: true,
+        smart_denied: false,
+        timeout: Duration::from_secs(90),
+    };
+    let second_message = platform
+        .send_approval_card("500", &card, None)
+        .await
+        .message_id
+        .unwrap();
+    registry.settle_timeout(&second);
+    platform
+        .retire_approval_card(&second, crate::approval::APPROVAL_CANCELLED_NOTICE)
+        .await;
+    let patches: Vec<_> = fake
+        .calls("PATCH", &format!("/messages/{second_message}"))
+        .into_iter()
+        .collect();
+    assert_eq!(patches.len(), 1);
+    assert_eq!(patches[0].body["components"], json!([]));
+    assert!(
+        patches[0].body["content"]
+            .as_str()
+            .unwrap()
+            .contains(crate::approval::APPROVAL_CANCELLED_NOTICE)
+    );
+}

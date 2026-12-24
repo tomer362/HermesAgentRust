@@ -19,6 +19,7 @@ struct StubPlatform {
     sent_notify: Notify,
     limit: Option<usize>,
     buttons: bool,
+    retired_approvals: StdMutex<Vec<(String, String)>>,
 }
 
 impl StubPlatform {
@@ -66,6 +67,12 @@ impl Platform for StubPlatform {
         });
         self.sent_notify.notify_one();
         SendResult::ok(Some("1".into()))
+    }
+    async fn retire_approval_card(&self, request_id: &str, notice: &str) {
+        self.retired_approvals
+            .lock()
+            .unwrap()
+            .push((request_id.to_owned(), notice.to_owned()));
     }
 }
 
@@ -802,4 +809,273 @@ async fn steer_releases_pending_clarify_so_it_can_drain() {
             .pending_for_session(&key)
             .is_empty()
     );
+}
+
+fn group_event(user: &str, text: &str) -> MessageEvent {
+    let mut source = SessionSource::new(PlatformId::new("telegram"), "-100");
+    source.chat_type = ChatType::Group;
+    source.user_id = Some(user.to_owned());
+    source.user_name = Some(format!("user-{user}"));
+    source.thread_id = Some("thread-1".to_owned());
+    let mut event = MessageEvent::text(source, text);
+    event.message_id = Some(format!("m-{user}-{text}"));
+    event
+}
+
+fn register_router_approval(
+    router: &GatewayRouter,
+    key: &str,
+    source: &SessionSource,
+    requester: &str,
+    requester_name: &str,
+    approvers: &[&str],
+) -> String {
+    router
+        .approval_registry()
+        .register_pending(crate::approval::NewApproval {
+            session_key: key,
+            tool_name: "terminal",
+            description: "Run a flagged command",
+            allow_once: true,
+            allow_session: true,
+            allow_permanent: true,
+            smart_denied: false,
+            authority: crate::approval::ApprovalAuthority {
+                requester_id: requester.to_owned(),
+                requester_name: requester_name.to_owned(),
+                chat_type: "group".to_owned(),
+                approvers: approvers.iter().map(|value| (*value).to_owned()).collect(),
+            },
+            source: Some(source),
+        })
+}
+
+#[tokio::test]
+async fn approval_commands_authorize_actor_resolve_and_retire_cards() {
+    let h = harness(&[("TELEGRAM_ALLOWED_USERS", "1,2")]);
+    let alice = group_event("1", "hi");
+    let bob = group_event("2", "/approve");
+    let key = h.router.session_key(&alice.source);
+    assert_eq!(key, h.router.session_key(&bob.source));
+
+    let first = register_router_approval(&h.router, &key, &alice.source, "1", "Alice", &[]);
+    let second = register_router_approval(&h.router, &key, &alice.source, "1", "Alice", &[]);
+    // Another admitted member is refused and neither pending approval moves.
+    h.router.handle(bob.clone()).await;
+    assert_eq!(
+        h.platform.texts().last().unwrap(),
+        "Only Alice can answer this approval."
+    );
+    assert_eq!(
+        h.router.approval_registry().pending_for_session(&key).len(),
+        2
+    );
+
+    // The requester answers the oldest with the requested scope; its card is retired.
+    h.router.handle(group_event("1", "/approve session")).await;
+    assert_eq!(
+        h.platform.texts().last().unwrap(),
+        "✅ Command approved (pattern approved for this session). The agent is resuming..."
+    );
+    assert_eq!(
+        h.router.approval_registry().pending_for_session(&key).len(),
+        1
+    );
+    let retired = h.platform.retired_approvals.lock().unwrap().clone();
+    assert_eq!(retired.len(), 1);
+    assert_eq!(retired[0].0, first);
+    assert_eq!(retired[0].1, "✅ Approved for session");
+
+    // `/approve all` resolves the remaining entry; `/deny` with no pending explains itself.
+    h.router
+        .handle(group_event("1", "/approve all always"))
+        .await;
+    assert_eq!(
+        h.platform.texts().last().unwrap(),
+        "✅ Command approved (pattern approved permanently). The agent is resuming..."
+    );
+    assert_eq!(
+        h.router.approval_registry().pending_for_session(&key).len(),
+        0
+    );
+    assert_eq!(h.platform.retired_approvals.lock().unwrap()[1].0, second);
+    h.router.handle(group_event("1", "/approve")).await;
+    assert_eq!(
+        h.platform.texts().last().unwrap(),
+        "No pending command to approve."
+    );
+    h.router.handle(group_event("1", "/deny")).await;
+    assert_eq!(
+        h.platform.texts().last().unwrap(),
+        "No pending command to deny."
+    );
+}
+
+#[tokio::test]
+async fn deny_reason_and_all_resolve_and_retire_with_notice() {
+    let h = harness(&[("TELEGRAM_ALLOWED_USERS", "1,2")]);
+    let alice = group_event("1", "hi");
+    let key = h.router.session_key(&alice.source);
+    let first = register_router_approval(&h.router, &key, &alice.source, "1", "Alice", &["2"]);
+    let second = register_router_approval(&h.router, &key, &alice.source, "1", "Alice", &["2"]);
+
+    // Listed approver denies one entry with a reason.
+    h.router.handle(group_event("2", "/deny not needed")).await;
+    assert_eq!(
+        h.platform.texts().last().unwrap(),
+        "❌ Command denied. Reason relayed to the agent: \"not needed\""
+    );
+    assert_eq!(
+        h.router.approval_registry().pending_for_session(&key).len(),
+        1
+    );
+    let retired = h.platform.retired_approvals.lock().unwrap().clone();
+    assert_eq!(retired[0].0, first);
+    assert_eq!(retired[0].1, "❌ Denied: not needed");
+
+    h.router
+        .handle(group_event("2", "/deny all changed my mind"))
+        .await;
+    assert_eq!(
+        h.platform.texts().last().unwrap(),
+        "❌ Command denied. Reason relayed to the agent: \"changed my mind\""
+    );
+    assert_eq!(
+        h.router.approval_registry().pending_for_session(&key).len(),
+        0
+    );
+    let retired = h.platform.retired_approvals.lock().unwrap().clone();
+    assert_eq!(retired[1].0, second);
+}
+
+#[tokio::test]
+async fn stop_reset_and_interrupt_cancel_pending_approvals_and_retire_cards() {
+    let h = harness(&[("TELEGRAM_ALLOWED_USERS", "1")]);
+    let key = "agent:main:telegram:dm:1".to_owned();
+    let source = dm("1", "hi").source;
+    let first = register_router_approval(&h.router, &key, &source, "1", "owner", &["*"]);
+    h.router.handle(dm("1", "/stop")).await;
+    assert_eq!(h.platform.texts().last().unwrap(), STOP_REPLY);
+    assert_eq!(
+        h.router.approval_registry().pending_for_session(&key).len(),
+        0
+    );
+    assert_eq!(
+        h.platform.retired_approvals.lock().unwrap()[0],
+        (first, crate::approval::APPROVAL_CANCELLED_NOTICE.to_owned())
+    );
+
+    let second = register_router_approval(&h.router, &key, &source, "1", "owner", &["*"]);
+    h.router.handle(dm("1", "/new")).await;
+    assert_eq!(
+        h.router.approval_registry().pending_for_session(&key).len(),
+        0
+    );
+    assert_eq!(h.platform.retired_approvals.lock().unwrap()[1].0, second);
+
+    // Busy interrupt cancels a pending approval owned by the running turn.
+    h.router.handle(dm("1", "slow task")).await;
+    h.runner.started.notified().await;
+    let third = register_router_approval(&h.router, &key, &source, "1", "owner", &["*"]);
+    h.router.handle(dm("1", "interrupt")).await;
+    assert_eq!(
+        h.router.approval_registry().pending_for_session(&key).len(),
+        0
+    );
+    let retired = h.platform.retired_approvals.lock().unwrap().clone();
+    assert!(retired.iter().any(|(id, notice)| {
+        id == &third && notice == crate::approval::APPROVAL_CANCELLED_NOTICE
+    }));
+    h.runner.release.notify_one();
+    h.router.wait_idle().await;
+}
+
+struct ApprovalRunner {
+    started: Notify,
+    choice: StdMutex<Option<hermes_runtime::approval::PromptChoice>>,
+    saw_prompt: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl TurnRunner for ApprovalRunner {
+    async fn run(&self, request: TurnRequest) -> Result<String> {
+        let approval = request
+            .approval
+            .clone()
+            .expect("run_turn wires a messaging approval prompt");
+        self.saw_prompt
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.started.notify_one();
+        let choice = approval
+            .ask(
+                &request.session_id,
+                &hermes_runtime::approval::ApprovalRequest {
+                    tool_name: "terminal",
+                    description: "Run a flagged command",
+                    scope: hermes_runtime::approval::ApprovalScope::Permanent("rule"),
+                },
+            )
+            .await;
+        *self.choice.lock().unwrap() = Some(choice);
+        Ok(format!("done: {choice:?}"))
+    }
+}
+
+#[tokio::test]
+async fn messaging_turn_approval_uses_shared_registry_and_text_reply_resolves_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let pairing = PairingStore::open(dir.path(), None).unwrap();
+    let routes = RouteIndex::open(dir.path()).unwrap();
+    let runner = Arc::new(ApprovalRunner {
+        started: Notify::new(),
+        choice: StdMutex::default(),
+        saw_prompt: std::sync::atomic::AtomicBool::new(false),
+    });
+    let platform = Arc::new(StubPlatform::default());
+    let vars: HashMap<String, String> =
+        HashMap::from([("TELEGRAM_ALLOWED_USERS".to_owned(), "1".to_owned())]);
+    let mut router = GatewayRouter::new(
+        GatewaySettings::default(),
+        None,
+        Some(pairing),
+        routes,
+        runner.clone(),
+        Arc::new(move |name| vars.get(name).cloned()),
+    );
+    router.add_platform(
+        platform.clone(),
+        AuthzNames {
+            allowlist_suppresses_pairing: true,
+            ..AuthzNames::for_platform("telegram")
+        },
+    );
+    let router = Arc::new(router);
+    router.handle(dm("1", "run it")).await;
+    runner.started.notified().await;
+    let pending = loop {
+        if let Some(pending) = router
+            .approval_registry()
+            .pending_for_session("agent:main:telegram:dm:1")
+            .pop()
+        {
+            break pending;
+        }
+        tokio::task::yield_now().await;
+    };
+    assert!(
+        platform
+            .texts()
+            .iter()
+            .any(|text| text.contains("Run a flagged command") && text.contains("/approve"))
+    );
+    assert_eq!(pending.description, "Run a flagged command");
+    router.handle(dm("1", "/approve")).await;
+    router.wait_idle().await;
+    assert_eq!(
+        *runner.choice.lock().unwrap(),
+        Some(hermes_runtime::approval::PromptChoice::Once)
+    );
+    assert!(runner.saw_prompt.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(platform.texts().iter().any(|text| text == "done: Once"));
+    assert_eq!(platform.retired_approvals.lock().unwrap().len(), 1);
 }

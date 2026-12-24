@@ -7,6 +7,16 @@
 //! route and persisting lineage) sit behind [`SubagentHost`] and are implemented by the
 //! tools crate so the CLI and gateway share one host.
 
+mod background;
+mod live_log;
+
+pub use background::{
+    BackgroundChildActivity, BackgroundDispatchOptions, BackgroundResumeSpec, BackgroundRunRequest,
+    BackgroundSubagentRegistry, BackgroundSubagentRunner, CompletionDelivery, HostBackgroundRunner,
+    NoticeLifecycleDelivery, RecordingDelivery, SubagentJournal, SubagentStatusRecord,
+};
+pub use live_log::{LiveTranscriptWriter, live_transcript_root, read_tail_path};
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,7 +31,8 @@ use tokio_util::sync::CancellationToken;
 use crate::compaction::CompactionPolicy;
 use crate::pricing;
 use crate::{
-    AdapterError, Model, Session, ToolDispatcher, TurnError, TurnInput, TurnLimits, run_turn,
+    AdapterError, Model, Session, SteerQueue, ToolDispatcher, TurnError, TurnInput, TurnLimits,
+    run_turn_steered,
 };
 
 pub const DEFAULT_MAX_ITERATIONS: usize = 250;
@@ -98,6 +109,24 @@ pub struct ChildRequest {
     pub images: Vec<String>,
     pub system_prompt: String,
     pub max_iterations: usize,
+    /// `Some(child_session_id)` when `action='continue'` rebuilds a finished child on its
+    /// existing session; `None` spawns a fresh child session.
+    pub resume_session_id: Option<String>,
+}
+
+/// Per-task execution options for the shared child runner.
+#[derive(Clone, Copy, Default)]
+pub struct TaskRunOptions<'a> {
+    /// Override for the generated `sa-<index>-...` id (background/continue reuse it).
+    pub subagent_id: Option<&'a str>,
+    /// Existing child session to resume (`action='continue'`).
+    pub resume_session_id: Option<&'a str>,
+    /// Live steering queue drained by the child turn after each tool batch.
+    pub steer: Option<&'a SteerQueue>,
+    /// Live activity counters exposed to a registry snapshot.
+    pub activity: Option<&'a BackgroundChildActivity>,
+    /// Append-only live transcript writer.
+    pub transcript: Option<&'a LiveTranscriptWriter>,
 }
 
 /// A constructed child: its model, scoped tool dispatcher and own durable session.
@@ -160,7 +189,15 @@ pub async fn run_delegation(
         let cancel = cancel.clone();
         let limits = limits.clone();
         set.spawn(async move {
-            let entry = run_one_task(host, task_index, task, limits, cancel).await;
+            let entry = run_one_task(
+                host,
+                task_index,
+                task,
+                limits,
+                cancel,
+                TaskRunOptions::default(),
+            )
+            .await;
             (task_index, entry)
         });
     }
@@ -206,12 +243,26 @@ fn round6(value: f64) -> f64 {
     (value * 1_000_000.0).round() / 1_000_000.0
 }
 
+/// Execute one validated task (used by background dispatch/continue as well as the joined path).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_delegation_task(
+    host: Arc<dyn SubagentHost>,
+    task_index: usize,
+    task: SubagentTask,
+    limits: DelegationLimits,
+    cancel: CancellationToken,
+    options: TaskRunOptions<'_>,
+) -> Value {
+    run_one_task(host, task_index, task, limits, cancel, options).await
+}
+
 async fn run_one_task(
     host: Arc<dyn SubagentHost>,
     task_index: usize,
     task: SubagentTask,
     limits: DelegationLimits,
     cancel: CancellationToken,
+    options: TaskRunOptions<'_>,
 ) -> Value {
     let started = Instant::now();
     let child_depth = host.depth() + 1;
@@ -220,10 +271,12 @@ async fn run_one_task(
     } else {
         SubagentRole::Leaf
     };
-    let subagent_id = format!(
-        "sa-{task_index}-{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..8]
-    );
+    let subagent_id = options.subagent_id.map(str::to_owned).unwrap_or_else(|| {
+        format!(
+            "sa-{task_index}-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        )
+    });
     let system_prompt = build_child_system_prompt(
         host.workspace_path().as_deref(),
         role,
@@ -247,6 +300,7 @@ async fn run_one_task(
         images: task.images.clone(),
         system_prompt: system_prompt.clone(),
         max_iterations: limits.max_iterations.max(1),
+        resume_session_id: options.resume_session_id.map(str::to_owned),
     };
     let spawn_started = Instant::now();
     let mut agent = match host.spawn(request).await {
@@ -271,6 +325,9 @@ async fn run_one_task(
     };
 
     let model_name = agent.model_name.clone();
+    if let Some(activity) = options.activity {
+        activity.set_child_session_id(agent.session.id().as_str());
+    }
     let billing = agent.model.billing_route();
     let mut usage = TokenUsage::default();
     let mut message = child_task_message(&task.goal, context.as_deref());
@@ -299,6 +356,9 @@ async fn run_one_task(
         &limits,
         host.child_compaction(),
         &mut usage,
+        options.steer,
+        options.activity,
+        options.transcript,
     )
     .await;
 
@@ -372,6 +432,9 @@ async fn run_one_task(
                 &limits,
                 host.child_compaction(),
                 &mut usage,
+                options.steer,
+                options.activity,
+                options.transcript,
             )
             .await;
             outcome.retries = 1;
@@ -480,28 +543,49 @@ async fn run_child_turn(
     limits: &DelegationLimits,
     compaction: Option<CompactionPolicy>,
     total_usage: &mut TokenUsage,
+    steer: Option<&SteerQueue>,
+    activity: Option<&BackgroundChildActivity>,
+    transcript: Option<&LiveTranscriptWriter>,
 ) -> Result<String, TurnError> {
     let (sender, mut receiver) = mpsc::channel(64);
     let drain = async move {
         let mut usage = TokenUsage::default();
         while let Some(event) = receiver.recv().await {
-            if let TurnEvent::Usage { counts } = event {
-                usage = TokenUsage {
-                    input_tokens: usage.input_tokens.saturating_add(counts.input_tokens),
-                    output_tokens: usage.output_tokens.saturating_add(counts.output_tokens),
-                    cache_read_tokens: usage
-                        .cache_read_tokens
-                        .saturating_add(counts.cache_read_tokens),
-                    cache_write_tokens: usage
-                        .cache_write_tokens
-                        .saturating_add(counts.cache_write_tokens),
-                    reasoning_tokens: usage
-                        .reasoning_tokens
-                        .saturating_add(counts.reasoning_tokens),
-                    cache_write_1h_tokens: usage
-                        .cache_write_1h_tokens
-                        .saturating_add(counts.cache_write_1h_tokens),
-                };
+            match event {
+                TurnEvent::Usage { counts } => {
+                    usage = TokenUsage {
+                        input_tokens: usage.input_tokens.saturating_add(counts.input_tokens),
+                        output_tokens: usage.output_tokens.saturating_add(counts.output_tokens),
+                        cache_read_tokens: usage
+                            .cache_read_tokens
+                            .saturating_add(counts.cache_read_tokens),
+                        cache_write_tokens: usage
+                            .cache_write_tokens
+                            .saturating_add(counts.cache_write_tokens),
+                        reasoning_tokens: usage
+                            .reasoning_tokens
+                            .saturating_add(counts.reasoning_tokens),
+                        cache_write_1h_tokens: usage
+                            .cache_write_1h_tokens
+                            .saturating_add(counts.cache_write_1h_tokens),
+                    };
+                }
+                TurnEvent::ToolStarted { name, .. } => {
+                    if let Some(activity) = activity {
+                        activity.tool_started(&name);
+                    }
+                    if let Some(transcript) = transcript {
+                        transcript.tool_start(&name, None);
+                    }
+                }
+                TurnEvent::Text { delta } => {
+                    if let Some(transcript) = transcript {
+                        transcript.add_stream_delta(&delta);
+                    }
+                }
+                TurnEvent::ToolFinished { .. }
+                | TurnEvent::ToolBlocked { .. }
+                | TurnEvent::Committed { .. } => {}
             }
         }
         usage
@@ -509,7 +593,7 @@ async fn run_child_turn(
     let timeout = limits
         .child_timeout
         .unwrap_or_else(|| Duration::from_secs(365 * 24 * 60 * 60));
-    let turn = run_turn(
+    let turn = run_turn_steered(
         session,
         model,
         tools,
@@ -521,8 +605,12 @@ async fn run_child_turn(
             timeout,
             compaction,
         },
+        steer,
     );
     let (result, usage) = tokio::join!(turn, drain);
+    if let Some(transcript) = transcript {
+        transcript.flush_stream();
+    }
     *total_usage = TokenUsage {
         input_tokens: total_usage.input_tokens.saturating_add(usage.input_tokens),
         output_tokens: total_usage
@@ -902,6 +990,11 @@ const TOOL_INPUT_TARGET_KEYS: [&str; 14] = [
     "urls",
 ];
 
+fn redact_preview(text: &str) -> String {
+    crate::monitoring::redaction::redact_for_export(Some(text))
+        .unwrap_or_else(|| "[redaction-unavailable]".to_owned())
+}
+
 fn summarize_arguments(arguments: &Value) -> Value {
     let Some(map) = arguments.as_object() else {
         return json!({"argument_keys": [], "targets": {}});
@@ -916,14 +1009,14 @@ fn summarize_arguments(arguments: &Value) -> Value {
         match value {
             Value::String(text) => {
                 let bounded: String = text.chars().take(1024).collect();
-                targets.insert(key.clone(), json!(bounded));
+                targets.insert(key.clone(), json!(redact_preview(&bounded)));
             }
             Value::Array(items) => {
                 let cleaned: Vec<Value> = items
                     .iter()
                     .take(16)
                     .filter_map(Value::as_str)
-                    .map(|text| json!(text.chars().take(1024).collect::<String>()))
+                    .map(|text| json!(redact_preview(&text.chars().take(1024).collect::<String>())))
                     .collect();
                 if !cleaned.is_empty() {
                     targets.insert(key.clone(), Value::Array(cleaned));

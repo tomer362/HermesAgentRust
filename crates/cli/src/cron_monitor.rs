@@ -40,27 +40,147 @@ pub fn hash_monitor_output(output: &str) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Bounded unified-style diff of previous vs current output. Every previous line is shown as
-/// removed and every current line as added, then the whole block is capped (`\n... [diff
-/// truncated]`).
+/// Bounded unified diff of previous vs current output, matching Python `difflib.unified_diff`
+/// (`fromfile="previous"`, `tofile="current"`, `lineterm=""`): unchanged lines are context and
+/// changes are grouped with `@@` hunk headers, then capped with the truncation marker.
 pub fn build_monitor_diff(old: &str, new: &str) -> String {
+    const MAX_LCS_LINES: usize = 1200;
+    let old_lines: Vec<&str> = old.lines().take(MAX_LCS_LINES).collect();
+    let new_lines: Vec<&str> = new.lines().take(MAX_LCS_LINES).collect();
+    // LCS lengths; rows are old_lines.len()+1, cols new_lines.len()+1.
+    let rows = old_lines.len() + 1;
+    let cols = new_lines.len() + 1;
+    let mut lcs = vec![0_u32; rows * cols];
+    let index = |row: usize, col: usize| row * cols + col;
+    for row in (0..old_lines.len()).rev() {
+        for col in (0..new_lines.len()).rev() {
+            lcs[index(row, col)] = if old_lines[row] == new_lines[col] {
+                lcs[index(row + 1, col + 1)] + 1
+            } else {
+                lcs[index(row + 1, col)].max(lcs[index(row, col + 1)])
+            };
+        }
+    }
+    #[derive(Clone, Copy)]
+    enum Op<'a> {
+        Equal(&'a str),
+        Delete(&'a str),
+        Insert(&'a str),
+    }
+    let mut ops: Vec<Op<'_>> = Vec::with_capacity(old_lines.len() + new_lines.len());
+    let (mut row, mut col) = (0, 0);
+    while row < old_lines.len() || col < new_lines.len() {
+        if row < old_lines.len() && col < new_lines.len() && old_lines[row] == new_lines[col] {
+            ops.push(Op::Equal(old_lines[row]));
+            row += 1;
+            col += 1;
+        } else if col < new_lines.len()
+            && (row == old_lines.len() || lcs[index(row, col + 1)] > lcs[index(row + 1, col)])
+        {
+            ops.push(Op::Insert(new_lines[col]));
+            col += 1;
+        } else {
+            ops.push(Op::Delete(old_lines[row]));
+            row += 1;
+        }
+    }
+    let changed: Vec<usize> = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(position, op)| (!matches!(op, Op::Equal(_))).then_some(position))
+        .collect();
+    if changed.is_empty() {
+        return String::new();
+    }
+    // Group changed positions with 3 lines of context (difflib default n=3).
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    for position in changed {
+        let start = position.saturating_sub(3);
+        let end = (position + 4).min(ops.len());
+        match groups.last_mut() {
+            Some((_, last_end)) if start <= *last_end => *last_end = (*last_end).max(end),
+            _ => groups.push((start, end)),
+        }
+    }
+    let format_range = |start: usize, length: usize| -> String {
+        if length == 0 {
+            format!("{},0", start.saturating_sub(1))
+        } else if length == 1 {
+            format!("{start}")
+        } else {
+            format!("{start},{length}")
+        }
+    };
     let mut out = String::from("--- previous\n+++ current\n");
-    for line in old.lines() {
-        out.push('-');
-        out.push_str(line);
-        out.push('\n');
+    for (start, end) in groups {
+        let mut old_before = 0;
+        let mut new_before = 0;
+        for op in &ops[..start] {
+            match op {
+                Op::Equal(_) => {
+                    old_before += 1;
+                    new_before += 1;
+                }
+                Op::Delete(_) => old_before += 1,
+                Op::Insert(_) => new_before += 1,
+            }
+        }
+        let mut old_len = 0;
+        let mut new_len = 0;
+        for op in &ops[start..end] {
+            match op {
+                Op::Equal(_) => {
+                    old_len += 1;
+                    new_len += 1;
+                }
+                Op::Delete(_) => old_len += 1,
+                Op::Insert(_) => new_len += 1,
+            }
+        }
+        let old_start = if old_len == 0 {
+            old_before
+        } else {
+            old_before + 1
+        };
+        let new_start = if new_len == 0 {
+            new_before
+        } else {
+            new_before + 1
+        };
+        out.push_str(&format!(
+            "@@ -{} +{} @@\n",
+            format_range(old_start, old_len),
+            format_range(new_start, new_len)
+        ));
+        for op in &ops[start..end] {
+            match op {
+                Op::Equal(line) => {
+                    out.push(' ');
+                    out.push_str(line);
+                }
+                Op::Delete(line) => {
+                    out.push('-');
+                    out.push_str(line);
+                }
+                Op::Insert(line) => {
+                    out.push('+');
+                    out.push_str(line);
+                }
+            }
+            out.push('\n');
+        }
     }
-    for line in new.lines() {
-        out.push('+');
-        out.push_str(line);
-        out.push('\n');
+    while out.ends_with("\n\n") {
+        out.pop();
     }
-    let mut out = out.trim_end_matches('\n').to_owned();
-    if out.chars().count() > MAX_DIFF_CHARS {
-        out = out.chars().take(MAX_DIFF_CHARS).collect();
-        out.push_str("\n... [diff truncated]");
+    let trimmed = out.trim_end_matches('\n').to_owned();
+    if trimmed.chars().count() > MAX_DIFF_CHARS {
+        let mut capped: String = trimmed.chars().take(MAX_DIFF_CHARS).collect();
+        capped.push_str("\n... [diff truncated]");
+        capped
+    } else {
+        trimmed
     }
-    out
 }
 
 fn field<'a>(job: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
@@ -129,6 +249,14 @@ async fn fetch_monitor_url(root: &Path, url: &str) -> (bool, String) {
         .timeout(Duration::from_secs(URL_TIMEOUT_SECONDS))
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("hermes-cron-monitor")
+        .default_headers({
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(
+                reqwest::header::ACCEPT_ENCODING,
+                reqwest::header::HeaderValue::from_static("identity"),
+            );
+            headers
+        })
         .build()
     {
         Ok(client) => client,
@@ -378,12 +506,28 @@ mod tests {
         );
         let block = changed.context_block.unwrap();
         assert!(block.contains("MONITOR CHANGE DETECTED"), "{block}");
-        assert!(block.contains("-stable"), "{block}");
+        assert!(block.contains(" stable"), "{block}");
         assert!(block.contains("+changed"), "{block}");
+        assert!(!block.contains("-stable"), "{block}");
         assert_eq!(
             changed.new_state.unwrap()["last_changed_at"],
             "2030-01-01T10:02:00Z"
         );
+    }
+
+    #[test]
+    fn unified_diff_matches_difflib_shape_for_replacements_and_context() {
+        let diff = build_monitor_diff("a\nb\nc", "a\nx\nc");
+        assert_eq!(
+            diff,
+            "--- previous\n+++ current\n@@ -1,3 +1,3 @@\n a\n-b\n+x\n c"
+        );
+        let appended = build_monitor_diff("stable", "stable\nchanged");
+        assert_eq!(
+            appended,
+            "--- previous\n+++ current\n@@ -1 +1,2 @@\n stable\n+changed"
+        );
+        assert_eq!(build_monitor_diff("same", "same"), "");
     }
 
     #[tokio::test]

@@ -13,9 +13,8 @@
 //! 5. persists pending events and route ownership so queued/interrupted turns resume after a
 //!    restart, and refuses new turns while the shared drain marker is active.
 //!
-//! Not ported: home-channel owner notices, approval prompts on messaging platforms,
-//! reply-to/media context, and streaming edits. `/new`, `/reset`, `/queue`, `/steer` and `/stop`
-//! are handled.
+//! Not ported: home-channel owner notices, reply-to/media context, and streaming edits.
+//! `/new`, `/reset`, `/queue`, `/steer`, `/stop`, `/approve` and `/deny` are handled.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -32,6 +31,10 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use crate::approval::{
+    APPROVAL_CANCELLED_NOTICE, ApprovalRegistry, MessagingApprovalPrompt,
+    approval_timeout_for_profile, authority_for_source as approval_authority_for_source,
+};
 use crate::authz::{AuthzNames, is_authorized_with_config, unauthorized_dm_behavior};
 use crate::chunking::chunk_markdown_message_with;
 use crate::clarify::{
@@ -75,6 +78,8 @@ pub struct TurnRequest {
     /// Messaging clarify prompt surface for this turn (the clarify tool is only exposed when
     /// this is present).
     pub clarify: Option<Arc<dyn hermes_tools::clarify::ClarifyPrompt>>,
+    /// Messaging approval prompt surface for this turn (cards/buttons or typed `/approve`).
+    pub approval: Option<Arc<dyn hermes_runtime::approval::ApprovalPrompt>>,
 }
 
 /// Runs agent turns; the production runner is [`crate::api_server::AgentTurnRunner`].
@@ -134,6 +139,7 @@ pub struct GatewayRouter {
     env: SharedEnv,
     sessions: Mutex<HashMap<String, Busy>>,
     clarify: Arc<ClarifyRegistry>,
+    approvals: Arc<ApprovalRegistry>,
     tasks: TaskTracker,
     shutdown: CancellationToken,
     lifecycle: Arc<LifecycleTracker>,
@@ -222,6 +228,7 @@ impl GatewayRouter {
             env,
             sessions: Mutex::default(),
             clarify: Arc::new(ClarifyRegistry::new()),
+            approvals: Arc::new(ApprovalRegistry::default()),
             tasks: TaskTracker::new(),
             shutdown: CancellationToken::new(),
             lifecycle,
@@ -231,6 +238,7 @@ impl GatewayRouter {
     /// Serve `platform`, authorizing its senders with `authz`.
     pub fn add_platform(&mut self, platform: Arc<dyn Platform>, authz: AuthzNames) {
         platform.attach_clarify_registry(Arc::clone(&self.clarify));
+        platform.attach_approval_registry(Arc::clone(&self.approvals));
         self.platforms
             .insert(platform.id(), Route { platform, authz });
     }
@@ -238,6 +246,11 @@ impl GatewayRouter {
     /// Shared gateway clarify queue (for tests and host surfaces).
     pub fn clarify_registry(&self) -> Arc<ClarifyRegistry> {
         Arc::clone(&self.clarify)
+    }
+
+    /// Shared gateway approval queue (for tests and host surfaces).
+    pub fn approval_registry(&self) -> Arc<ApprovalRegistry> {
+        Arc::clone(&self.approvals)
     }
 
     pub fn platform_ids(&self) -> Vec<PlatformId> {
@@ -365,6 +378,17 @@ impl GatewayRouter {
         self.lifecycle.mark_draining("shutdown");
         self.shutdown.cancel();
         self.clarify.clear_all();
+        let retired = self.approvals.clear_all("shutdown");
+        for pending in retired {
+            if let Some(platform) = pending.platform.as_ref()
+                && let Some(route) = self.platforms.get(platform)
+            {
+                route
+                    .platform
+                    .retire_approval_card(&pending.request_id, APPROVAL_CANCELLED_NOTICE)
+                    .await;
+            }
+        }
         let sessions: Vec<CancellationToken> = self
             .lock_sessions()
             .values()
@@ -448,6 +472,11 @@ impl GatewayRouter {
             return;
         }
         if let Some((command, args)) = parse_command(&event.text) {
+            if command == "/approve" || command == "/deny" {
+                self.answer_pending_approval(&key, &platform, &event, &command, &args)
+                    .await;
+                return;
+            }
             if self
                 .settings
                 .reset_triggers
@@ -519,6 +548,7 @@ impl GatewayRouter {
         resumed: bool,
     ) {
         let now = Instant::now();
+        let mut interrupted = false;
         let admission = {
             let mut sessions = self.lock_sessions();
             if let Some(busy) = sessions.get_mut(&key) {
@@ -558,6 +588,7 @@ impl GatewayRouter {
                         let interrupt = command == InboundCommand::Auto
                             && self.settings.busy_input_mode == BusyMode::Interrupt;
                         if interrupt {
+                            interrupted = true;
                             busy.cancel.cancel();
                         }
                         let depth = busy.queue.len();
@@ -599,6 +630,10 @@ impl GatewayRouter {
                 Admission::Started
             }
         };
+        if interrupted {
+            self.cancel_session_approvals(&key, &platform, "interrupted")
+                .await;
+        }
         if let Err(error) = self
             .routes
             .record_source(&key, &event.source, self.profile.as_deref())
@@ -632,6 +667,8 @@ impl GatewayRouter {
 
     async fn stop(&self, key: &str, platform: &Arc<dyn Platform>, event: &MessageEvent) {
         self.clarify.clear_session(key);
+        self.cancel_session_approvals(key, platform, "stopped")
+            .await;
         {
             let mut sessions = self.lock_sessions();
             if let Some(busy) = sessions.get_mut(key) {
@@ -643,6 +680,139 @@ impl GatewayRouter {
         }
         let _ = self.routes.clear_pending(key);
         self.send_reply(platform, event, STOP_REPLY).await;
+    }
+
+    /// Cancel pending approvals for a session and retire their cards fail-closed.
+    async fn cancel_session_approvals(
+        &self,
+        key: &str,
+        platform: &Arc<dyn Platform>,
+        reason: &str,
+    ) {
+        let retired = self.approvals.clear_session(key, reason);
+        for pending in retired {
+            platform
+                .retire_approval_card(&pending.request_id, APPROVAL_CANCELLED_NOTICE)
+                .await;
+        }
+    }
+
+    /// Resolve pending approvals from a typed `/approve` or `/deny` reply.
+    async fn answer_pending_approval(
+        &self,
+        key: &str,
+        platform: &Arc<dyn Platform>,
+        event: &MessageEvent,
+        command: &str,
+        args: &str,
+    ) {
+        let tokens: Vec<&str> = args.split_whitespace().collect();
+        let (resolve_all, choice, reason) = if command == "/approve" {
+            let resolve_all = tokens.iter().any(|token| token.eq_ignore_ascii_case("all"));
+            let choice = if tokens
+                .iter()
+                .any(|token| token.eq_ignore_ascii_case("always"))
+            {
+                hermes_runtime::approval::PromptChoice::Always
+            } else if tokens
+                .iter()
+                .any(|token| token.eq_ignore_ascii_case("session"))
+            {
+                hermes_runtime::approval::PromptChoice::Session
+            } else {
+                hermes_runtime::approval::PromptChoice::Once
+            };
+            (resolve_all, choice, None)
+        } else {
+            let trimmed = args.trim();
+            let (resolve_all, reason_raw) = if tokens
+                .first()
+                .is_some_and(|token| token.eq_ignore_ascii_case("all"))
+            {
+                (true, trimmed[tokens[0].len()..].trim())
+            } else {
+                (false, trimmed)
+            };
+            let reason: String = reason_raw.chars().take(280).collect();
+            (
+                resolve_all,
+                hermes_runtime::approval::PromptChoice::Deny,
+                (!reason.trim().is_empty()).then_some(reason),
+            )
+        };
+        let actor = event.source.user_id.as_deref().unwrap_or_default();
+        let resolved =
+            match self
+                .approvals
+                .resolve_for_actor(key, None, resolve_all, choice, actor, &[], true)
+            {
+                Ok(resolved) => resolved,
+                Err(refusal) => {
+                    self.send_reply(platform, event, &refusal.text()).await;
+                    return;
+                }
+            };
+        if resolved.is_empty() {
+            let reply = if command == "/approve" {
+                "No pending command to approve."
+            } else {
+                "No pending command to deny."
+            };
+            self.send_reply(platform, event, reply).await;
+            return;
+        }
+        let count = resolved.len();
+        let notice = match choice {
+            hermes_runtime::approval::PromptChoice::Once => "✅ Approved once".to_owned(),
+            hermes_runtime::approval::PromptChoice::Session => "✅ Approved for session".to_owned(),
+            hermes_runtime::approval::PromptChoice::Always => "✅ Approved permanently".to_owned(),
+            hermes_runtime::approval::PromptChoice::Deny => match reason.as_deref() {
+                Some(reason) => format!("❌ Denied: {reason}"),
+                None => "❌ Denied".to_owned(),
+            },
+            hermes_runtime::approval::PromptChoice::TimedOut
+            | hermes_runtime::approval::PromptChoice::Unavailable => "❌ Denied".to_owned(),
+        };
+        for pending in &resolved {
+            platform
+                .retire_approval_card(&pending.request_id, &notice)
+                .await;
+        }
+        let reply = if command == "/approve" {
+            match (choice, count > 1) {
+                (hermes_runtime::approval::PromptChoice::Session, true) => format!(
+                    "✅ Commands approved (pattern approved for this session) ({count} commands). The agent is resuming..."
+                ),
+                (hermes_runtime::approval::PromptChoice::Session, false) => {
+                    "✅ Command approved (pattern approved for this session). The agent is resuming..."
+                        .to_owned()
+                }
+                (hermes_runtime::approval::PromptChoice::Always, true) => format!(
+                    "✅ Commands approved (pattern approved permanently) ({count} commands). The agent is resuming..."
+                ),
+                (hermes_runtime::approval::PromptChoice::Always, false) => {
+                    "✅ Command approved (pattern approved permanently). The agent is resuming..."
+                        .to_owned()
+                }
+                (_, true) => format!(
+                    "✅ Commands approved ({count} commands). The agent is resuming..."
+                ),
+                _ => "✅ Command approved. The agent is resuming...".to_owned(),
+            }
+        } else if let Some(reason) = reason.as_deref() {
+            if count > 1 {
+                format!(
+                    "❌ Commands denied ({count} commands). Reason relayed to the agent: \"{reason}\""
+                )
+            } else {
+                format!("❌ Command denied. Reason relayed to the agent: \"{reason}\"")
+            }
+        } else if count > 1 {
+            format!("❌ Commands denied ({count} commands).")
+        } else {
+            "❌ Command denied.".to_owned()
+        };
+        self.send_reply(platform, event, &reply).await;
     }
 
     /// Withdraw a pending clarify so a command that needs the turn (steer) can land.
@@ -835,6 +1005,16 @@ impl GatewayRouter {
                 timeout: clarify_timeout_for_profile(&self.profile_root),
                 cancel: cancel.clone(),
             }));
+        let approval: Option<Arc<dyn hermes_runtime::approval::ApprovalPrompt>> =
+            Some(Arc::new(MessagingApprovalPrompt {
+                registry: Arc::clone(&self.approvals),
+                platform: Arc::clone(platform),
+                session_key: key.to_owned(),
+                source: (*source).clone(),
+                authority: approval_authority_for_source(&self.profile_root, source),
+                timeout: approval_timeout_for_profile(&self.profile_root),
+                cancel: cancel.clone(),
+            }));
         let request = TurnRequest {
             platform: source.platform.clone(),
             session_id,
@@ -842,6 +1022,7 @@ impl GatewayRouter {
             cancel: cancel.clone(),
             steer,
             clarify,
+            approval,
         };
         platform.on_processing_start(event).await;
         let typing_metadata = thread.map(|thread| json!({"thread_id": thread}));
@@ -884,6 +1065,12 @@ impl GatewayRouter {
                     .await;
             }
         }
+        let stale = self.approvals.clear_session(key, "turn ended");
+        for pending in stale {
+            platform
+                .retire_approval_card(&pending.request_id, APPROVAL_CANCELLED_NOTICE)
+                .await;
+        }
         platform.on_processing_complete(event, success).await;
         self.lifecycle.turn_finished(key, queued_for_turn);
         !cancelled
@@ -891,6 +1078,7 @@ impl GatewayRouter {
 
     async fn reset(&self, key: &str, platform: &Arc<dyn Platform>, event: &MessageEvent) {
         self.clarify.clear_session(key);
+        self.cancel_session_approvals(key, platform, "reset").await;
         {
             let mut sessions = self.lock_sessions();
             if let Some(busy) = sessions.get_mut(key) {

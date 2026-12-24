@@ -76,7 +76,8 @@ intact. All API-key routes use constant-time bearer checks and fail closed.
   pending streamed clarify (and emits `clarify.request` events), but full upstream
   `session_authority` FIFO/admission ownership, `execution_generation` checks, durable pending
   approval/clarify projections, forced owner epoch recovery, and authority-integrated
-  steer/stop are not ported. `/resolve-unknown` still answers `409 not_found`;
+  steer/stop are not ported. Streamed run approvals now share the gateway approval registry and
+  messaging authority/transport (see `docs/parity/GATEWAY_APPROVAL_PARITY.md`). `/resolve-unknown` still answers `409 not_found`;
   `run_unknown_resolution` remains advertised `false` and omitted from
   `/v1/capabilities.endpoints`.
 - **Startup gate / live adapters**: the listener binds only after profile state
@@ -98,8 +99,8 @@ intact. All API-key routes use constant-time bearer checks and fail closed.
   `docs/parity/MEMORY_PROVIDERS_PARITY.md`).
 - **Session chat re-run lane**: the bounded transient-failure re-run
   (`result_retry_action` -> `resume_unanswered_turn`) and live Bot Chat
-  mailbox/authority handoff are not ported; session chat also lacks upstream's
-  streaming approval-answer plumbing and transient classification.
+  mailbox/authority handoff are not ported; session chat streaming approvals reuse the shared
+  approval registry, while transient classification remains open.
 - **Response-store extras**: body LRU, conversations, request fingerprints,
   admissions and output ordering are ported; canonical admission settlement
   against legacy `state.db` rows/tombstones on open and the legacy migrated-row
@@ -182,3 +183,9 @@ intact. All API-key routes use constant-time bearer checks and fail closed.
 - Hosted-room driver/attachment paths are bounded library primitives exercised by tests and grant
   authority checks; the TUI gateway relay/driver runtime, WebSocket attachment routes and full
   policy checkpoint/discussion projections remain open.
+
+
+## Approval transport and live waiter binding slice
+
+Shared approval authority/registry, messaging turn cards/buttons and `/approve`/`/deny` reply
+resolution are documented in `docs/parity/GATEWAY_APPROVAL_PARITY.md`.

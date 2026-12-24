@@ -373,11 +373,21 @@ pub struct DiscordPlatform {
     drafts: Mutex<HashMap<(String, i64), DraftState>>,
     interaction_decisions: Mutex<Vec<Value>>,
     approval_resolved: Mutex<HashMap<String, bool>>,
+    approval_requests: Mutex<HashMap<String, String>>,
+    approval_cards: Mutex<HashMap<String, DiscordApprovalCard>>,
+    approval_registry: Mutex<Option<std::sync::Arc<crate::approval::ApprovalRegistry>>>,
     clarify_resolved: Mutex<HashMap<String, bool>>,
     pending_confirm: Mutex<HashMap<String, (String, String)>>,
     pending_clarify: Mutex<HashMap<String, String>>,
     clarify_registry: Mutex<Option<std::sync::Arc<crate::clarify::ClarifyRegistry>>>,
     approval_sessions: Mutex<HashMap<String, String>>,
+}
+
+#[derive(Clone, Debug)]
+struct DiscordApprovalCard {
+    target: String,
+    message_id: String,
+    content: String,
 }
 
 #[derive(Clone, Debug)]
@@ -886,6 +896,9 @@ impl DiscordPlatform {
             drafts: Mutex::default(),
             interaction_decisions: Mutex::default(),
             approval_resolved: Mutex::default(),
+            approval_requests: Mutex::default(),
+            approval_cards: Mutex::default(),
+            approval_registry: Mutex::default(),
             clarify_resolved: Mutex::default(),
             pending_confirm: Mutex::default(),
             pending_clarify: Mutex::default(),
@@ -2105,6 +2118,103 @@ impl DiscordPlatform {
             _ => None,
         };
         if let Some(choice) = approval_choice {
+            let request_id = self
+                .approval_requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(message_id)
+                .cloned();
+            let registry = self
+                .approval_registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(registry) = registry.as_ref()
+                && let Some(request_id) = request_id.as_deref()
+            {
+                let resolution = match crate::approval::prompt_choice(choice) {
+                    Some((_, choice)) => {
+                        registry.resolve_request_for_actor(request_id, choice, &user_id, &[], true)
+                    }
+                    None => Ok(None),
+                };
+                let pending = match resolution {
+                    Ok(Some(pending)) => pending,
+                    Ok(None) => {
+                        let _ = self
+                            .interaction_callback(
+                                id,
+                                token,
+                                &json!({
+                                    "type": 4,
+                                    "data": {
+                                        "content": "This approval has already been resolved.",
+                                        "flags": 64,
+                                    }
+                                }),
+                            )
+                            .await;
+                        return true;
+                    }
+                    Err(refusal) => {
+                        let _ = self
+                            .interaction_callback(
+                                id,
+                                token,
+                                &json!({
+                                    "type": 4,
+                                    "data": {"content": refusal.text(), "flags": 64}
+                                }),
+                            )
+                            .await;
+                        return true;
+                    }
+                };
+                self.approval_resolved
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(message_id.to_owned(), true);
+                self.approval_requests
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(message_id);
+                self.approval_cards
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(request_id);
+                let session_key = pending.session_key;
+                let label = match choice {
+                    "once" => "Approved once",
+                    "session" => "Approved for session",
+                    "always" => "Approved permanently",
+                    _ => "Denied",
+                };
+                let decision_text = format!("{label} by {user_name}");
+                let _ = self
+                    .interaction_callback(
+                        id,
+                        token,
+                        &json!({
+                            "type": 7,
+                            "data": {"content": decision_text, "components": []}
+                        }),
+                    )
+                    .await;
+                let decision = json!({
+                    "kind": "approval",
+                    "custom_id": custom_id,
+                    "choice": choice,
+                    "session_key": session_key,
+                    "user_id": user_id,
+                    "user_name": user_name,
+                    "channel_id": channel_id,
+                    "message_id": message_id,
+                    "decision_text": decision_text,
+                    "authorized": true,
+                });
+                self.record_interaction_decision(decision.clone());
+                return true;
+            }
             let already = {
                 let mut resolved = self
                     .approval_resolved
@@ -2374,6 +2484,35 @@ impl DiscordPlatform {
         smart_denied: bool,
         metadata: Option<&Value>,
     ) -> SendResult {
+        self.send_exec_approval_options(
+            chat_id,
+            command,
+            session_key,
+            description,
+            allow_permanent,
+            allow_session,
+            allow_once,
+            smart_denied,
+            None,
+            metadata,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_exec_approval_options(
+        &self,
+        chat_id: &str,
+        command: &str,
+        session_key: &str,
+        description: Option<&str>,
+        allow_permanent: bool,
+        allow_session: bool,
+        allow_once: bool,
+        smart_denied: bool,
+        request_id: Option<&str>,
+        metadata: Option<&Value>,
+    ) -> SendResult {
         let (content, components) = approval_card(
             command,
             description,
@@ -2403,6 +2542,23 @@ impl DiscordPlatform {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .insert(id.to_owned(), session_key.to_owned());
+                    if let Some(request_id) = request_id.filter(|id| !id.is_empty()) {
+                        self.approval_requests
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(id.to_owned(), request_id.to_owned());
+                        self.approval_cards
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(
+                                request_id.to_owned(),
+                                DiscordApprovalCard {
+                                    target: target.clone(),
+                                    message_id: id.to_owned(),
+                                    content,
+                                },
+                            );
+                    }
                 }
                 SendResult::ok(id)
             }
@@ -2415,6 +2571,69 @@ impl DiscordPlatform {
                 failed.retry_after_secs = error.retry_after;
                 failed
             }
+        }
+    }
+
+    /// Send a shared approval card bound to a live gateway approval request.
+    pub async fn send_approval_card(
+        &self,
+        chat_id: &str,
+        card: &crate::approval::ApprovalCard,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        self.send_exec_approval_options(
+            chat_id,
+            &card.command,
+            &card.session_key,
+            card.description.as_deref(),
+            card.allow_permanent,
+            card.allow_session,
+            card.allow_once,
+            card.smart_denied,
+            Some(&card.request_id),
+            metadata,
+        )
+        .await
+    }
+
+    async fn retire_approval_card_inner(&self, request_id: &str, notice: &str) {
+        let Some(card) = self
+            .approval_cards
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(request_id)
+        else {
+            return;
+        };
+        self.approval_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&card.message_id);
+        self.approval_resolved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(card.message_id.clone(), true);
+        let content = format!("{}\n\n{notice}", card.content.trim_end());
+        let content: String = content.chars().take(MAX_MESSAGE_LENGTH).collect();
+        let path = format!("channels/{}/messages/{}", card.target, card.message_id);
+        let body = json!({
+            "content": content,
+            "components": [],
+            "allowed_mentions": {"parse": [], "replied_user": false},
+        });
+        if let Err(error) = self
+            .request(
+                reqwest::Method::PATCH,
+                &path,
+                Some(&body),
+                Duration::from_secs(15),
+            )
+            .await
+        {
+            eprintln!(
+                "[discord] failed to retire approval card: {}",
+                redact(&error.to_string(), self.token())
+            );
         }
     }
 
@@ -2776,6 +2995,33 @@ impl Platform for DiscordPlatform {
             .clarify_registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(registry);
+    }
+
+    fn attach_approval_registry(
+        &self,
+        registry: std::sync::Arc<crate::approval::ApprovalRegistry>,
+    ) {
+        *self
+            .approval_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(registry);
+    }
+
+    fn renders_approval_buttons(&self) -> bool {
+        true
+    }
+
+    async fn send_approval(
+        &self,
+        chat_id: &str,
+        card: &crate::approval::ApprovalCard,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        DiscordPlatform::send_approval_card(self, chat_id, card, metadata).await
+    }
+
+    async fn retire_approval_card(&self, request_id: &str, notice: &str) {
+        self.retire_approval_card_inner(request_id, notice).await;
     }
 
     fn renders_clarify_buttons(&self) -> bool {
