@@ -1,6 +1,8 @@
 use std::io;
 use std::path::{Path, PathBuf};
+
 use std::sync::Arc;
+use unicode_normalization::UnicodeNormalization;
 
 use hermes_config::approval::{ApprovalMode, ApprovalPolicy, UnattendedMode};
 use hermes_runtime::{AdapterError, ApprovalDecision};
@@ -82,6 +84,71 @@ pub fn target(arguments: &Value) -> io::Result<PathBuf> {
         .and_then(Value::as_str)
         .unwrap_or_default();
     target_path(raw, true)
+}
+
+fn fold_instruction_name(name: &str) -> String {
+    name.nfd()
+        .collect::<String>()
+        .to_lowercase()
+        .replace('ſ', "s")
+        .replace('ß', "ss")
+}
+
+/// `security.protected_instruction_extra_patterns` (plus the enabled switch) applied as an
+/// additional hard refusal for instruction-looking workspace filenames. Existing protected
+/// basenames in [`target_path`] stay unconditionally denied (fail-closed) so a malformed config
+/// can never weaken them.
+pub fn protected_instruction_refusal(profile: &Path, raw: &str) -> Option<String> {
+    let source = profile_config::read_config(profile).ok()?;
+    let config = hermes_config::document::parse_document(&source).ok()?;
+    let security = hermes_config::document::get_path(&config, "security")
+        .ok()
+        .flatten();
+    let enabled = security
+        .and_then(|section| section.get("protected_instruction_files"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    if !enabled {
+        return None;
+    }
+    let patterns = security
+        .and_then(|section| section.get("protected_instruction_extra_patterns"))
+        .and_then(serde_json::Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|pattern| !pattern.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if patterns.is_empty() {
+        return None;
+    }
+    let base = raw
+        .trim_matches(['"', '\''])
+        .replace('\\', "/")
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_owned();
+    if base.is_empty() {
+        return None;
+    }
+    let folded = fold_instruction_name(&base);
+    let original_lower = base.to_lowercase();
+    let matched = patterns.iter().any(|pattern| {
+        let normalized = fold_instruction_name(pattern);
+        crate::terminal::allowlist::fnmatch(&normalized, &folded)
+            || crate::terminal::allowlist::fnmatch(pattern, &base)
+            || crate::terminal::allowlist::fnmatch(&pattern.to_lowercase(), &original_lower)
+    });
+    matched.then(|| {
+        format!(
+            "Refusing to write protected instruction file '{raw}': it matches security.protected_instruction_extra_patterns and requires additional authorization."
+        )
+    })
 }
 
 /// Resolve a workspace-relative file path through the shared denylists.

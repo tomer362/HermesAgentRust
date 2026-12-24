@@ -102,19 +102,34 @@ fn parse_pyproject(text: &str) -> Vec<(String, String)> {
     };
     let mut out = Vec::new();
     let mut in_dependencies = false;
+    let mut optional_section = false;
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') {
-            in_dependencies = trimmed.contains("dependencies");
+            optional_section = trimmed.contains("optional-dependencies");
+            in_dependencies = false;
             continue;
         }
-        if !in_dependencies && !trimmed.contains("==") {
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if let Some(captures) = pattern.captures(trimmed)
-            && let (Some(name), Some(version)) = (captures.get(1), captures.get(2))
-        {
-            out.push((name.as_str().to_owned(), version.as_str().to_owned()));
+        let starts_array =
+            trimmed.starts_with("dependencies") || (optional_section && trimmed.contains('='));
+        let parsed_line = in_dependencies || starts_array;
+        if parsed_line {
+            if starts_array && !trimmed.contains(']') {
+                in_dependencies = true;
+            }
+            if in_dependencies && trimmed.contains(']') {
+                in_dependencies = false;
+            }
+            if trimmed.contains("==") {
+                for captures in pattern.captures_iter(trimmed) {
+                    if let (Some(name), Some(version)) = (captures.get(1), captures.get(2)) {
+                        out.push((name.as_str().to_owned(), version.as_str().to_owned()));
+                    }
+                }
+            }
         }
     }
     out
@@ -262,39 +277,41 @@ async fn query_batch(
             })
         })
         .collect();
-    let response = client
-        .post(batch_url())
-        .json(&json!({"queries": queries}))
-        .send()
-        .await
-        .context("OSV batch query failed")?;
-    if !response.status().is_success() {
-        anyhow::bail!(
-            "OSV batch query failed: HTTP {}",
-            response.status().as_u16()
-        );
-    }
-    let payload: Value = response.json().await.context("decode OSV batch response")?;
-    let results = payload
-        .get("results")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
     let mut out = BTreeMap::new();
-    for (index, result) in results.iter().enumerate() {
-        let ids: Vec<String> = result
-            .get("vulns")
+    for (chunk_index, chunk) in queries.chunks(1000).enumerate() {
+        let response = client
+            .post(batch_url())
+            .json(&json!({"queries": chunk}))
+            .send()
+            .await
+            .context("OSV batch query failed")?;
+        if !response.status().is_success() {
+            anyhow::bail!(
+                "OSV batch query failed: HTTP {}",
+                response.status().as_u16()
+            );
+        }
+        let payload: Value = response.json().await.context("decode OSV batch response")?;
+        let results = payload
+            .get("results")
             .and_then(Value::as_array)
-            .map(|vulns| {
-                vulns
-                    .iter()
-                    .filter_map(|vuln| vuln.get("id").and_then(Value::as_str))
-                    .map(str::to_owned)
-                    .collect()
-            })
+            .cloned()
             .unwrap_or_default();
-        if !ids.is_empty() {
-            out.insert(index, ids);
+        for (index, result) in results.iter().enumerate() {
+            let ids: Vec<String> = result
+                .get("vulns")
+                .and_then(Value::as_array)
+                .map(|vulns| {
+                    vulns
+                        .iter()
+                        .filter_map(|vuln| vuln.get("id").and_then(Value::as_str))
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !ids.is_empty() {
+                out.insert(chunk_index * 1000 + index, ids);
+            }
         }
     }
     Ok(out)
@@ -539,6 +556,21 @@ mod tests {
             ]
         );
         assert!(parse_requirements("requests>=2\n").is_empty());
+    }
+
+    #[test]
+    fn pyproject_dependency_arrays_extract_every_exact_pin() {
+        let pins = parse_pyproject(
+            "[project]\ndependencies = [\"requests==2.20.0\", \"flask==2.0.1; python_version >= '3'\", \"loose>=1\"]\n[project.optional-dependencies]\ntest = [\"pytest==8.0.0\"]\n",
+        );
+        assert_eq!(
+            pins,
+            vec![
+                ("requests".to_owned(), "2.20.0".to_owned()),
+                ("flask".to_owned(), "2.0.1".to_owned()),
+                ("pytest".to_owned(), "8.0.0".to_owned()),
+            ]
+        );
     }
 
     #[test]

@@ -532,6 +532,38 @@ impl SqliteRunStore {
         Ok(events)
     }
 
+    /// Persist the initial status of an ephemeral session-chat-stream run so it is
+    /// pollable through `GET /v1/runs/{run_id}` and recovers as `interrupted` after a restart.
+    pub fn save_stream_status(
+        &self,
+        scope: &str,
+        run_id: &str,
+        status: &Value,
+        owner: (i64, &str),
+        now: f64,
+    ) -> Result<(), AdapterError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.prune(&transaction, now)?;
+        let key = format!("session-stream:{run_id}");
+        transaction.execute(
+            "INSERT OR REPLACE INTO run_idempotency(scope, idempotency_key, fingerprint, run_id,
+                 status_json, owner_pid, owner_started, retention_until, created_at, updated_at)
+             VALUES (?1, ?2, 'session-stream', ?3, ?4, ?5, ?6, 0, ?7, ?7)",
+            params![
+                scope,
+                key,
+                run_id,
+                status.to_string(),
+                owner.0,
+                owner.1,
+                now
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     /// Release a reservation whose run was refused before it existed.
     pub fn forget(&self, scope: &str, key: &str) -> Result<(), AdapterError> {
         let Some(connection) = self.existing()? else {

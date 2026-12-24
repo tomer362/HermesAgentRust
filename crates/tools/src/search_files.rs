@@ -308,6 +308,10 @@ fn walk(
     };
     match workspace.search_root(root)? {
         SearchRoot::File { parent, name } => {
+            let resolved = workspace.root_path().join(&display);
+            if crate::redact::read_block_error(&display.to_string_lossy(), &resolved).is_some() {
+                return Ok(());
+            }
             let mtime = parent
                 .metadata(&name)
                 .ok()
@@ -354,6 +358,10 @@ fn walk(
                     .and_then(|metadata| metadata.modified().ok())
                     .map(|time| time.into_std());
                 let path = frame.path.join(&name);
+                let resolved = workspace.root_path().join(&path);
+                if crate::redact::read_block_error(&path.to_string_lossy(), &resolved).is_some() {
+                    continue;
+                }
                 if !visit(Entry {
                     parent: &frame.handle,
                     name: &name,

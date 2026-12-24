@@ -1,13 +1,19 @@
 use std::{
     collections::{BTreeMap, HashSet},
     io,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Result, ensure};
 use futures_util::StreamExt;
 use hermes_config::model::ReasoningConfig;
 use hermes_contracts::{Message, ModelReply, ToolCall};
+use hermes_runtime::compaction::native::{
+    self, NativeSettings, RETAINED_SUMMARY_TOKEN_BUDGET, RETAINED_USER_MESSAGE_TOKEN_BUDGET,
+};
 use hermes_runtime::compaction::{FailureKind, ModelFailure};
 use hermes_runtime::{AdapterError, SummaryRoute, TextOutput};
 use reqwest::{Client, Url};
@@ -53,6 +59,11 @@ pub struct Responses {
     pub(super) router_efforts: Option<std::collections::BTreeMap<String, Vec<String>>>,
     pub(super) request_trace: Option<crate::request_trace::RequestTrace>,
     pub(super) native: hermes_config::model::NativeConfig,
+    pub(super) native_compaction_enabled: bool,
+    pub(super) native_compaction_threshold: Option<u64>,
+    pub(super) native_compaction_local_trigger: Option<u64>,
+    pub(super) native_compaction_checkpoint_required: bool,
+    pub(super) native_compaction_rejected: AtomicBool,
 }
 
 impl Responses {
@@ -67,6 +78,21 @@ impl Responses {
     /// Apply the profile's `agent.reasoning_effort`.
     pub fn with_reasoning(mut self, reasoning: Option<ReasoningConfig>) -> Self {
         self.reasoning = reasoning;
+        self
+    }
+
+    /// Configure server-side Responses compaction (`compression.codex_responses_native*`).
+    pub fn with_native_compaction(
+        mut self,
+        enabled: bool,
+        compact_threshold: Option<u64>,
+        local_trigger_tokens: Option<u64>,
+        checkpoint_required: bool,
+    ) -> Self {
+        self.native_compaction_enabled = enabled;
+        self.native_compaction_threshold = compact_threshold;
+        self.native_compaction_local_trigger = local_trigger_tokens;
+        self.native_compaction_checkpoint_required = checkpoint_required;
         self
     }
 
@@ -130,6 +156,11 @@ impl Responses {
             router_efforts: None,
             request_trace: None,
             native: hermes_config::model::NativeConfig::default(),
+            native_compaction_enabled: false,
+            native_compaction_threshold: None,
+            native_compaction_local_trigger: None,
+            native_compaction_checkpoint_required: false,
+            native_compaction_rejected: AtomicBool::new(false),
         })
     }
 
@@ -424,6 +455,12 @@ impl Responses {
                     if retries >= 5 {
                         return Err(error);
                     }
+                    if self.native_compaction_retryable(&error) {
+                        retries += 1;
+                        self.native_compaction_rejected
+                            .store(true, Ordering::Relaxed);
+                        continue;
+                    }
                     if self.all_turns_retryable(&error) {
                         retries += 1;
                         let wire = self.wire_model();
@@ -530,6 +567,40 @@ impl Responses {
         )
     }
 
+    fn native_context_management(
+        &self,
+        is_xai: bool,
+        is_codex: bool,
+        quirks: route::ResponsesQuirks,
+    ) -> Option<Vec<Value>> {
+        if self.native_compaction_rejected.load(Ordering::Relaxed) {
+            return None;
+        }
+        native::native_compaction_context_management(&NativeSettings {
+            enabled: self.native_compaction_enabled,
+            compression_enabled: true,
+            checkpoint_required: self.native_compaction_checkpoint_required,
+            configured_threshold: self.native_compaction_threshold,
+            local_trigger_tokens: self.native_compaction_local_trigger,
+            model: self.model.clone(),
+            provider: self.provider.clone(),
+            base_url: Some(self.base_url.clone()),
+            is_codex_backend: is_codex,
+            is_xai_responses: is_xai,
+            endpoint_native_compaction: quirks.native_compaction,
+            trusted_openai_native_proxy: false,
+        })
+    }
+
+    fn native_compaction_retryable(&self, error: &AdapterError) -> bool {
+        let Some(failure) = error.downcast_ref::<ModelFailure>() else {
+            return false;
+        };
+        !self.native_compaction_rejected.load(Ordering::Relaxed)
+            && failure.kind == FailureKind::Http
+            && native::is_native_compaction_rejection(&failure.message, failure.status)
+    }
+
     fn all_turns_retryable(&self, error: &AdapterError) -> bool {
         let Some(failure) = error.downcast_ref::<ModelFailure>() else {
             return false;
@@ -610,7 +681,9 @@ impl Responses {
         let wire_model = self.wire_model();
         let issuer_model = route::wire_model_identity(&self.model);
         let all_turns = self.sends_all_turns(is_codex, &wire_model);
-        let mut input = responses_input(
+        let native_payload = self.native_context_management(is_xai, is_codex, quirks);
+        let native_eligible = native_payload.is_some();
+        let mut input = responses_input_with_native(
             history,
             tools_enabled,
             is_codex,
@@ -618,6 +691,7 @@ impl Responses {
             replay_enabled,
             Some(&issuer),
             issuer_model.as_deref(),
+            native_eligible,
         )?;
         if let Some(hint) = hint {
             append_hint(&mut input, hint);
@@ -655,6 +729,9 @@ impl Responses {
         }
         if tools_enabled {
             body["tools"] = json!(self.tools);
+        }
+        if let Some(payload) = native_payload {
+            body["context_management"] = json!(payload);
         }
         if let Some(scope) = self.cache_scope.as_deref() {
             let scope = cache_scope_from_session_id(scope);
@@ -1256,6 +1333,29 @@ fn responses_input(
     issuer_kind: Option<&str>,
     issuer_model: Option<&str>,
 ) -> io::Result<Vec<Value>> {
+    responses_input_with_native(
+        history,
+        tools_enabled,
+        typed_text_only,
+        drop_replay_item_ids,
+        replay_enabled,
+        issuer_kind,
+        issuer_model,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn responses_input_with_native(
+    history: &[Message],
+    tools_enabled: bool,
+    typed_text_only: bool,
+    drop_replay_item_ids: bool,
+    replay_enabled: bool,
+    issuer_kind: Option<&str>,
+    issuer_model: Option<&str>,
+    native_compaction_eligible: bool,
+) -> io::Result<Vec<Value>> {
     let mut input = Vec::new();
     let mut seen = HashSet::new();
     for message in history {
@@ -1267,7 +1367,13 @@ fn responses_input(
             })),
             Message::Assistant { content, reasoning } => {
                 let reasoning_items = if replay_enabled {
-                    replay_reasoning(reasoning, &mut seen, issuer_kind, issuer_model, false)
+                    replay_reasoning(
+                        reasoning,
+                        &mut seen,
+                        issuer_kind,
+                        issuer_model,
+                        native_compaction_eligible,
+                    )
                 } else {
                     Vec::new()
                 };
@@ -1320,7 +1426,13 @@ fn responses_input(
                 reasoning,
             } if tools_enabled => {
                 let reasoning_items = if replay_enabled {
-                    replay_reasoning(reasoning, &mut seen, issuer_kind, issuer_model, false)
+                    replay_reasoning(
+                        reasoning,
+                        &mut seen,
+                        issuer_kind,
+                        issuer_model,
+                        native_compaction_eligible,
+                    )
                 } else {
                     Vec::new()
                 };
@@ -1385,6 +1497,15 @@ fn responses_input(
                 ));
             }
         }
+    }
+    if native_compaction_eligible {
+        input = native::prune_pre_checkpoint_items(
+            &input,
+            RETAINED_USER_MESSAGE_TOKEN_BUDGET,
+            RETAINED_SUMMARY_TOKEN_BUDGET,
+            true,
+            &[],
+        );
     }
     Ok(input)
 }
@@ -2157,6 +2278,95 @@ mod policy_tests {
             replay_reasoning(&[compaction], &mut seen, Some("other:x"), Some("m"), true).len(),
             1
         );
+    }
+
+    #[test]
+    fn native_compaction_payload_is_gated_and_prunes_checkpoint_input() {
+        let client = |model: &str, base_url: &str, provider: &str| {
+            Responses::with_system_prompt(base_url, model.to_owned(), false, Vec::new(), None)
+                .unwrap()
+                .with_provider(Some(provider.to_owned()))
+        };
+        let eligible = client("gpt-5.6", "https://api.openai.com/v1", "openai")
+            .with_native_compaction(true, None, Some(250_000), false);
+        let (is_xai, is_codex, quirks, _) = eligible.route();
+        assert_eq!(
+            eligible.native_context_management(is_xai, is_codex, quirks),
+            Some(vec![
+                json!({"type":"compaction","compact_threshold":241_808})
+            ])
+        );
+        let disabled = client("gpt-5.6", "https://api.openai.com/v1", "openai")
+            .with_native_compaction(false, None, None, false);
+        let (is_xai, is_codex, quirks, _) = disabled.route();
+        assert!(
+            disabled
+                .native_context_management(is_xai, is_codex, quirks)
+                .is_none()
+        );
+        let checkpoint_gated = client("gpt-5.6", "https://api.openai.com/v1", "openai")
+            .with_native_compaction(true, None, None, true);
+        let (is_xai, is_codex, quirks, _) = checkpoint_gated.route();
+        assert!(
+            checkpoint_gated
+                .native_context_management(is_xai, is_codex, quirks)
+                .is_none()
+        );
+        let relay = client("gpt-5.6", "https://openrouter.ai/api/v1", "openrouter")
+            .with_native_compaction(true, None, None, false);
+        let (is_xai, is_codex, quirks, _) = relay.route();
+        assert!(
+            relay
+                .native_context_management(is_xai, is_codex, quirks)
+                .is_none()
+        );
+        let wrong_model = client("gpt-5.1", "https://api.openai.com/v1", "openai")
+            .with_native_compaction(true, None, None, false);
+        let (is_xai, is_codex, quirks, _) = wrong_model.route();
+        assert!(
+            wrong_model
+                .native_context_management(is_xai, is_codex, quirks)
+                .is_none()
+        );
+
+        let checkpoint = json!({
+            "type":"compaction","encrypted_content":"checkpoint",
+            "_issuer_kind":"other:https://api.openai.com/v1","_issuer_model":"gpt-5.6"
+        });
+        let history = vec![
+            Message::User {
+                content: "old ask".into(),
+            },
+            assistant("done", vec![checkpoint]),
+            Message::User {
+                content: "new ask".into(),
+            },
+        ];
+        let off = responses_input(
+            &history,
+            false,
+            false,
+            true,
+            true,
+            Some("other:https://api.openai.com/v1"),
+            Some("gpt-5.6"),
+        )
+        .unwrap();
+        assert!(off.iter().all(|item| item["type"] != "compaction"));
+        let on = responses_input_with_native(
+            &history,
+            false,
+            false,
+            true,
+            true,
+            Some("other:https://api.openai.com/v1"),
+            Some("gpt-5.6"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(on[0]["type"], "compaction");
+        assert!(on.iter().any(|item| item["content"] == "old ask"));
+        assert_eq!(on.last().unwrap()["content"], "new ask");
     }
 
     #[test]

@@ -3084,9 +3084,10 @@ impl Repl {
 
     /// `/compress [here [N] | <focus>] [--preview]` (`_manual_compress`): summarize the
     /// whole history (or only the head before the last N exchanges) without the automatic
-    /// threshold or failure cooldown.
+    /// threshold or failure cooldown. Preview and apply share the manual-compress core with
+    /// injectable summary/clock seams; the active session guard records success/failure/refusal.
     async fn compress(&mut self, args: &str) -> Result<()> {
-        use hermes_runtime::compaction as c;
+        use hermes_runtime::compaction::SummaryFailure;
         let rows = self
             .session
             .load()
@@ -3099,13 +3100,13 @@ impl Repl {
             .await
             .map_err(anyhow::Error::from_boxed)
             .context("load compaction")?;
-        let transcript = c::apply(rows.clone(), persisted.as_ref());
-        const MIN_MESSAGES: usize = 4;
-        if transcript.len() < MIN_MESSAGES {
+        let transcript = hermes_runtime::compaction::apply(rows.clone(), persisted.as_ref());
+        if transcript.len() < crate::manual_compress::MIN_MESSAGES {
             say(
                 self.json,
                 &format!(
-                    "(._.) Not enough conversation to compress (need at least {MIN_MESSAGES} messages)."
+                    "(._.) Not enough conversation to compress (need at least {} messages).",
+                    crate::manual_compress::MIN_MESSAGES
                 ),
             );
             return Ok(());
@@ -3129,27 +3130,54 @@ impl Repl {
         };
         let before = transcript.len();
         let before_tokens = self.request_tokens(&transcript)?;
-        if request.preview {
-            let report = crate::manual_compress::preview_report(
-                &transcript,
-                request.partial,
-                request.keep_last_or_default(),
-                request.focus_topic.as_deref(),
-                before_tokens,
-            );
-            for line in report.lines {
-                say(self.json, &format!("\u{1f5dc}\u{fe0f}  {line}"));
+        let json = self.json;
+        let report = |icon: &str, headline: String, token_line: String, note: Option<String>| {
+            say(json, &format!("  {icon} {headline}"));
+            say(json, &format!("     {token_line}"));
+            if let Some(note) = note {
+                say(json, &format!("     {note}"));
             }
-            return Ok(());
-        }
-        let keep_last = request.keep_last_or_default();
-        let (head, tail) = if request.partial {
-            crate::manual_compress::split_history_for_partial(&transcript, keep_last)
-        } else {
-            (transcript.clone(), Vec::new())
         };
-        let partial = !tail.is_empty();
-        if partial {
+        let unchanged = format!(
+            "Approx request size: ~{} tokens (unchanged)",
+            crate::slash::thousands(i64::try_from(before_tokens).unwrap_or(i64::MAX))
+        );
+        let prepared = match crate::manual_compress::prepare_manual(
+            &transcript,
+            &request,
+            &policy,
+            before_tokens,
+            self.session.id().as_str(),
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                say(
+                    self.json,
+                    &format!("  \u{274c} Compression failed: {error}"),
+                );
+                return Ok(());
+            }
+        };
+        let prepared = match prepared {
+            crate::manual_compress::ManualPlan::Preview(preview) => {
+                for line in preview.lines {
+                    say(self.json, &format!("\u{1f5dc}\u{fe0f}  {line}"));
+                }
+                return Ok(());
+            }
+            crate::manual_compress::ManualPlan::NoChanges { before } => {
+                report(
+                    "\u{1f5dc}\u{fe0f}",
+                    format!("No changes from compression: {before} messages"),
+                    unchanged,
+                    None,
+                );
+                return Ok(());
+            }
+            crate::manual_compress::ManualPlan::Ready(prepared) => prepared,
+        };
+        let keep_last = request.keep_last_or_default();
+        if prepared.partial {
             say(
                 self.json,
                 &format!(
@@ -3167,177 +3195,100 @@ impl Repl {
                 &format!("\u{1f5dc}\u{fe0f}  Compressing {before} messages..."),
             );
         }
-        let tokens = |value: u64| crate::slash::thousands(i64::try_from(value).unwrap_or(i64::MAX));
-        let unchanged = format!(
-            "Approx request size: ~{} tokens (unchanged)",
-            tokens(before_tokens)
-        );
-        let json = self.json;
-        let report = |icon: &str, headline: String, token_line: String, note: Option<String>| {
-            say(json, &format!("  {icon} {headline}"));
-            say(json, &format!("     {token_line}"));
-            if let Some(note) = note {
-                say(json, &format!("     {note}"));
-            }
-        };
-        let mut window = c::plan_window(&head, &policy);
-        if window.is_none() && (request.partial || request.focus_topic.is_some()) {
-            window = c::whole_window(&head, request.focus_topic.clone(), &policy);
-        }
-        let Some(mut window) = window else {
-            report(
-                "\u{1f5dc}\u{fe0f}",
-                format!("No changes from compression: {before} messages"),
-                unchanged,
-                None,
-            );
-            return Ok(());
-        };
-        if let Some(focus) = &request.focus_topic {
-            window.focus = Some(focus.clone());
-        }
-        let summary_request = match c::build_summary_request(&window, &policy) {
-            Ok(request) => request,
-            Err(error) => {
-                say(
-                    self.json,
-                    &format!("  \u{274c} Compression failed: {error:?}"),
-                );
-                return Ok(());
-            }
-        };
         // Same routing as automatic compaction: the configured summary route first, then one
         // main-model retry when a distinct summary model failed for any reason but no-provider.
         let mut outcome = self
-            .summarize_on(SummaryRoute::Configured, &summary_request)
+            .summarize_on(SummaryRoute::Configured, &prepared.request)
             .await;
+        let mut access_carried = false;
         if let Err(error) = &outcome
             && self.model.has_distinct_summary_model()
-            && !c::SummaryFailure::from_error(&**error).is_no_provider()
         {
-            outcome = self
-                .summarize_on(SummaryRoute::Main, &summary_request)
-                .await;
+            let first = SummaryFailure::from_error(&**error);
+            if !first.is_no_provider() {
+                access_carried =
+                    hermes_runtime::compaction::CompactionGuard::is_access_failure(&first);
+                outcome = self
+                    .summarize_on(SummaryRoute::Main, &prepared.request)
+                    .await;
+            }
         }
-        let failure = match outcome {
-            Ok((summary, _)) if !summary.trim().is_empty() => {
-                let summary =
-                    c::ground_summary_task_snapshot(&summary, &window.turns, policy.redact);
-                Ok(c::append_anchor_index(
-                    &summary,
-                    &window.turns,
-                    policy.redact,
-                ))
-            }
-            Ok(_) => Err("LLM returned empty content".to_owned()),
-            Err(error) => Err(error.to_string()),
+        let summary_result = match outcome {
+            Ok((summary, _)) => Ok(summary),
+            Err(error) => Err(SummaryFailure::from_error(&*error)),
         };
-        let (summary, fallback_reason) = match failure {
-            Ok(summary) => (summary, None),
-            Err(error) if policy.abort_on_summary_failure => {
-                report(
-                    "\u{26a0}\u{fe0f}",
-                    format!("Compression aborted: {before} messages preserved"),
-                    unchanged,
-                    Some(format!(
-                        "Summary generation failed; no messages were removed. Reason: {}",
-                        (policy.redact)(error.trim())
-                    )),
-                );
-                return Ok(());
-            }
-            Err(error) => {
-                let summary = c::build_static_fallback_summary(
-                    &window.turns,
-                    window.previous_summary.as_deref(),
-                    Some(&error),
-                    policy.redact,
-                );
-                (
-                    c::append_anchor_index(&summary, &window.turns, policy.redact),
-                    Some(error),
-                )
-            }
-        };
-        let (replacement, archives) = if partial {
-            let (compressed_head, archives) = c::assemble_with_archive(
-                &head,
-                &window,
-                &summary,
-                &policy,
-                self.session.id().as_str(),
-            );
-            (
-                crate::manual_compress::rejoin_compressed_head_and_tail(compressed_head, tail),
-                archives,
-            )
-        } else {
-            c::assemble_with_archive(
-                &transcript,
-                &window,
-                &summary,
-                &policy,
-                self.session.id().as_str(),
-            )
-        };
-        let after_tokens = self.request_tokens(&replacement)?;
-        if after_tokens >= before_tokens {
-            c::discard_archives(&archives.paths);
-            report(
-                "\u{26a0}\u{fe0f}",
-                format!(
-                    "Compression refused (summary would grow the conversation): {before} messages preserved"
-                ),
-                unchanged,
-                Some(
-                    "The generated summary was larger than what it would replace; no messages were removed."
-                        .into(),
-                ),
-            );
-            return Ok(());
-        }
+        let mut guard = self
+            .session
+            .compaction_guard()
+            .await
+            .map_err(anyhow::Error::from_boxed)?
+            .unwrap_or_default();
+        let now = policy.now();
+        let after_tokens =
+            |messages: &[Message]| self.request_tokens(messages).unwrap_or(before_tokens);
+        let applied = crate::manual_compress::finalize_manual(
+            &prepared,
+            &policy,
+            self.session.id().as_str(),
+            summary_result,
+            access_carried,
+            &mut guard,
+            now,
+            after_tokens,
+        );
         self.session
-            .save_compaction(&c::Compaction {
-                covered: rows.len(),
-                messages: replacement.clone(),
-            })
+            .save_compaction_guard(&guard)
             .await
             .map_err(anyhow::Error::from_boxed)
-            .context("save compaction")?;
-        if let Some(rebuilt) = self.tools.inner.rebuilt_system_prompt()
-            && let Some(previous) = self
-                .session
-                .replace_system_prompt(&rebuilt)
-                .await
-                .map_err(anyhow::Error::from_boxed)
-                .context("save rebuilt system prompt")?
-            && previous != rebuilt
-        {
-            self.model.replace_system_prompt(&previous, &rebuilt);
-        }
-        let after = replacement.len();
-        let token_line = format!(
-            "Approx request size: ~{} \u{2192} ~{} tokens",
-            tokens(before_tokens),
-            tokens(after_tokens)
-        );
-        match fallback_reason {
-            None => report(
-                "\u{2705}",
-                format!("Compressed: {before} \u{2192} {after} messages"),
-                token_line,
-                None,
-            ),
-            Some(error) => report(
-                "\u{26a0}\u{fe0f}",
-                format!("Compressed with fallback: {before} \u{2192} {after} messages"),
-                token_line,
-                Some(format!(
-                    "Summary generation failed; Hermes used limited fallback context and removed {} message(s). Reason: {}",
-                    before.saturating_sub(after),
-                    (policy.redact)(error.trim())
-                )),
-            ),
+            .context("save compaction guard")?;
+        match applied {
+            crate::manual_compress::ManualApply::Aborted { feedback } => {
+                report(
+                    "\u{26a0}\u{fe0f}",
+                    feedback.headline,
+                    feedback.token_line,
+                    feedback.note,
+                );
+            }
+            crate::manual_compress::ManualApply::Refused { feedback } => {
+                report(
+                    "\u{26a0}\u{fe0f}",
+                    feedback.headline,
+                    feedback.token_line,
+                    feedback.note,
+                );
+            }
+            crate::manual_compress::ManualApply::Committed {
+                replacement,
+                feedback,
+                ..
+            } => {
+                self.session
+                    .save_compaction(&hermes_runtime::compaction::Compaction {
+                        covered: rows.len(),
+                        messages: replacement.clone(),
+                    })
+                    .await
+                    .map_err(anyhow::Error::from_boxed)
+                    .context("save compaction")?;
+                if let Some(rebuilt) = self.tools.inner.rebuilt_system_prompt()
+                    && let Some(previous) = self
+                        .session
+                        .replace_system_prompt(&rebuilt)
+                        .await
+                        .map_err(anyhow::Error::from_boxed)
+                        .context("save rebuilt system prompt")?
+                    && previous != rebuilt
+                {
+                    self.model.replace_system_prompt(&previous, &rebuilt);
+                }
+                let icon = if feedback.fallback_used {
+                    "\u{26a0}\u{fe0f}"
+                } else {
+                    "\u{2705}"
+                };
+                report(icon, feedback.headline, feedback.token_line, feedback.note);
+            }
         }
         Ok(())
     }
@@ -3840,6 +3791,14 @@ impl Repl {
                 &config.compression,
                 &config.custom_providers,
                 &config.native,
+            );
+            let built = built.with_native_compaction(
+                config.compression.codex_responses_native.unwrap_or(false),
+                config.compression.codex_responses_compact_threshold,
+                self.compaction
+                    .as_ref()
+                    .map(|policy| policy.threshold_tokens()),
+                config.compression.checkpoint_required.unwrap_or(false),
             );
             new_main = Some(crate::background_review::MainRoute {
                 base_url: base.clone(),

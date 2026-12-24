@@ -489,6 +489,34 @@ fn router(state: GatewayState) -> Router {
                 .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
         )
         .route(
+            "/api/sessions/search",
+            get(dashboard::compat_sessions_search),
+        )
+        .route(
+            "/api/sessions/import",
+            post(dashboard::compat_import).layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
+        )
+        .route(
+            "/api/sessions/prune",
+            post(dashboard::compat_prune).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
+        .route(
+            "/api/sessions/bulk-delete",
+            post(dashboard::compat_bulk_delete).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
+        .route(
+            "/api/sessions/empty/count",
+            get(dashboard::compat_empty_count),
+        )
+        .route(
+            "/api/sessions/empty",
+            axum::routing::delete(dashboard::compat_empty_delete),
+        )
+        .route(
+            "/api/sessions/owner-backfill",
+            post(dashboard::compat_owner_backfill).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
+        .route(
             "/api/sessions/{session_id}",
             get(dashboard::compat_session_get)
                 .patch(dashboard::compat_session_patch)
@@ -498,6 +526,22 @@ fn router(state: GatewayState) -> Router {
         .route(
             "/api/sessions/{session_id}/messages",
             get(dashboard::compat_session_messages),
+        )
+        .route(
+            "/api/sessions/{session_id}/messages/around",
+            get(dashboard::compat_session_messages_around),
+        )
+        .route(
+            "/api/sessions/{session_id}/timeline",
+            get(dashboard::compat_session_timeline),
+        )
+        .route(
+            "/api/sessions/{session_id}/mutation-snapshot",
+            get(dashboard::compat_mutation_snapshot),
+        )
+        .route(
+            "/api/sessions/{session_id}/latest-descendant",
+            get(dashboard::compat_latest_descendant),
         )
         .route(
             "/api/sessions/{session_id}/fork",

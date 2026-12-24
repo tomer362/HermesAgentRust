@@ -8,12 +8,9 @@ use std::path::Path;
 
 pub use hermes_exec::{MAX_OUTPUT_CHARS, MAX_PROCESSES, Process};
 
-/// Redact credentials line by line, as the foreground result does.
+/// Redact credentials with the same terminal-output policy as the foreground result.
 pub(super) fn redact(text: &str) -> String {
-    text.split('\n')
-        .map(|line| crate::redact::file_line(line).into_owned())
-        .collect::<Vec<_>>()
-        .join("\n")
+    crate::redact::redact_terminal_output(text, None, false)
 }
 
 /// A `hermes-exec` process registry whose results are redacted.

@@ -685,9 +685,25 @@ fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<(), VaultError> 
 static REDACTION_VALUES: LazyLock<Mutex<BTreeMap<String, Vec<String>>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
+/// Secret-source exact forms keyed by `(profile scope, publisher origin)`. A publish replaces
+/// that origin's set, so values a source stops supplying are no longer scrubbed and a failed
+/// source cannot leave an unbounded trail of old forms.
+type SecretSourceForms = BTreeMap<String, BTreeMap<String, Vec<String>>>;
+static SECRET_SOURCE_VALUES: LazyLock<Mutex<SecretSourceForms>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+const SECRET_SOURCES_ORIGIN: &str = "secret-sources";
+
+fn scope_key(root: &Path) -> String {
+    root.canonicalize()
+        .unwrap_or_else(|_| root.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
 fn redaction_scope() -> String {
     crate::credentials::active_root()
-        .map(|path| path.to_string_lossy().into_owned())
+        .map(|path| scope_key(&path))
         .unwrap_or_else(|| "default".to_owned())
 }
 
@@ -720,27 +736,19 @@ pub fn register_secret_value_for(scope: &str, value: &str) {
         bucket.retain(|existing| existing != &form);
         bucket.push(form);
     }
-    while bucket.len() > MAX_REDACTION_VALUES_PER_SCOPE {
-        bucket.remove(0);
-    }
+    trim_bucket(bucket);
 }
 
 pub fn clear_secret_values_for(scope: &str) {
     if let Ok(mut registry) = REDACTION_VALUES.lock() {
         registry.remove(scope);
     }
+    if let Ok(mut registry) = SECRET_SOURCE_VALUES.lock() {
+        registry.remove(scope);
+    }
 }
 
-fn register_redaction_form(scope: &str, form: &str) {
-    if form.chars().count() < MIN_REDACTION_VALUE_CHARS {
-        return;
-    }
-    let Ok(mut registry) = REDACTION_VALUES.lock() else {
-        return;
-    };
-    let bucket = registry.entry(scope.to_owned()).or_default();
-    bucket.retain(|existing| existing != form);
-    bucket.push(form.to_owned());
+fn trim_bucket(bucket: &mut Vec<String>) {
     while bucket.len() > MAX_REDACTION_VALUES_PER_SCOPE {
         bucket.remove(0);
     }
@@ -862,40 +870,58 @@ fn worth_registering_secret_source(name: &str, value: &str) -> bool {
     secret_source_strong_name(name) && !plain_word_or_hostname(stripped)
 }
 
-/// Register values applied from an external secret source for exact-value redaction. Only values
-/// that look like credentials (or live under secret-named variables) are registered, and every
-/// registered form stays inside the bounded per-scope bucket. Never persisted or logged.
-pub fn register_secret_source_values_for(scope: &str, values: &BTreeMap<String, String>) {
-    for (name, value) in values {
-        register_secret_source_value_for(scope, name, value);
+fn json_text_value(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(text) => {
+            if text.contains("-----BEGIN ") {
+                out.push(text.clone());
+                if text.contains("\\n") {
+                    out.push(text.replace("\\r\\n", "\n").replace("\\n", "\n"));
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                json_text_value(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values() {
+                json_text_value(item, out);
+            }
+        }
+        _ => {}
     }
 }
 
-pub fn register_secret_source_value_for(scope: &str, name: &str, value: &str) {
-    if !worth_registering_secret_source(name, value) {
-        return;
+/// Every PEM-bearing text in *value*: itself and each string inside it when it is JSON (a
+/// service-account `private_key` carries its key as `\\n`-escaped text).
+fn pem_texts(value: &str) -> Vec<String> {
+    let mut texts = Vec::new();
+    if !value.contains("-----BEGIN ") {
+        return texts;
     }
-    let stripped = value.trim();
-    register_redaction_form(scope, value);
-    if stripped != value {
-        register_redaction_form(scope, stripped);
-    }
-    if let Ok(json) = serde_json::to_string(value) {
-        let escaped = json.trim_matches('"');
-        if escaped != value {
-            register_redaction_form(scope, escaped);
+    texts.push(value.to_owned());
+    if value.contains("\\n") {
+        match serde_json::from_str::<Value>(value) {
+            Ok(parsed) => json_text_value(&parsed, &mut texts),
+            Err(_) => {
+                texts.push(value.replace("\\r\\n", "\n").replace("\\n", "\n"));
+            }
         }
     }
-    if let Ok(json) = serde_json::to_string(stripped) {
-        let escaped = json.trim_matches('"');
-        if escaped != stripped {
-            register_redaction_form(scope, escaped);
-        }
-    }
+    texts
+}
+
+/// Line-oriented output (`env | sort`, `sed -n 2,4p` of a key file) splits a PEM body from its
+/// armor and from the rest of the value. The joined form and bare base64 body lines are
+/// registered as exact forms.
+fn multiline_fragments(value: &str) -> Vec<String> {
+    let mut out = Vec::new();
     if value.contains('\n') || value.contains('\r') {
         let joined = value.replace(['\r', '\n'], "");
-        if !joined.is_empty() && joined != value && joined.chars().count() >= 16 {
-            register_redaction_form(scope, &joined);
+        if joined.chars().count() >= 16 {
+            out.push(joined);
         }
         for line in value.lines() {
             let trimmed = line.trim();
@@ -904,10 +930,132 @@ pub fn register_secret_source_value_for(scope: &str, name: &str, value: &str) {
                     .chars()
                     .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '/' | '='))
             {
-                register_redaction_form(scope, trimmed);
+                out.push(trimmed.to_owned());
             }
         }
     }
+    for text in pem_texts(value) {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.len() >= 16
+                && trimmed
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '/' | '='))
+            {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn secret_source_forms(name: &str, value: &str) -> Vec<String> {
+    if !worth_registering_secret_source(name, value) {
+        return Vec::new();
+    }
+    let stripped = value.trim();
+    let mut forms = Vec::new();
+    let mut push = |form: &str| {
+        if form.chars().count() >= MIN_REDACTION_VALUE_CHARS && !forms.contains(&form.to_owned()) {
+            forms.push(form.to_owned());
+        }
+    };
+    push(value);
+    if stripped != value {
+        push(stripped);
+    }
+    for form in [value, stripped] {
+        if let Ok(json) = serde_json::to_string(form) {
+            let escaped = json.trim_matches('"');
+            if escaped != form {
+                push(escaped);
+            }
+        }
+    }
+    for fragment in multiline_fragments(value) {
+        push(&fragment);
+    }
+    forms
+}
+
+/// Replace one origin's exact forms for a profile scope. An empty map unregisters that origin
+/// (revocation or disabled source). Only values classified as credentials (or under a
+/// secret-named variable) register; mundane bulk settings are never global substring scrubs.
+pub fn publish_secret_source_values_for(
+    scope: &str,
+    origin: &str,
+    values: &BTreeMap<String, String>,
+) {
+    let mut forms = Vec::new();
+    for (name, value) in values {
+        for form in secret_source_forms(name, value) {
+            if !forms.contains(&form) {
+                forms.push(form);
+            }
+        }
+    }
+    if forms.len() > MAX_REDACTION_VALUES_PER_SCOPE {
+        let start = forms.len() - MAX_REDACTION_VALUES_PER_SCOPE;
+        forms.drain(..start);
+    }
+    let Ok(mut registry) = SECRET_SOURCE_VALUES.lock() else {
+        return;
+    };
+    if forms.is_empty() {
+        if let Some(origins) = registry.get_mut(scope) {
+            origins.remove(origin);
+            if origins.is_empty() {
+                registry.remove(scope);
+            }
+        }
+    } else {
+        registry
+            .entry(scope.to_owned())
+            .or_default()
+            .insert(origin.to_owned(), forms);
+    }
+}
+
+/// Register values applied from an external secret source for exact-value redaction. Only values
+/// that look like credentials (or live under secret-named variables) are registered, and every
+/// registered form stays inside the bounded per-scope bucket. Never persisted or logged.
+pub fn register_secret_source_values_for(scope: &str, values: &BTreeMap<String, String>) {
+    publish_secret_source_values_for(scope, SECRET_SOURCES_ORIGIN, values);
+}
+
+pub fn register_secret_source_value_for(scope: &str, name: &str, value: &str) {
+    let forms = secret_source_forms(name, value);
+    if forms.is_empty() {
+        return;
+    }
+    let Ok(mut registry) = SECRET_SOURCE_VALUES.lock() else {
+        return;
+    };
+    let bucket = registry
+        .entry(scope.to_owned())
+        .or_default()
+        .entry(SECRET_SOURCES_ORIGIN.to_owned())
+        .or_default();
+    for form in forms {
+        bucket.retain(|existing| existing != &form);
+        bucket.push(form);
+    }
+    trim_bucket(bucket);
+}
+
+/// Every exact secret-source form registered for one profile scope, longest first.
+pub fn secret_source_values_for(scope: &str) -> Vec<String> {
+    let Ok(registry) = SECRET_SOURCE_VALUES.lock() else {
+        return Vec::new();
+    };
+    let mut values: Vec<String> = registry
+        .get(scope)
+        .into_iter()
+        .flat_map(|origins| origins.values().flatten().cloned())
+        .collect();
+    values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    values.dedup();
+    values
 }
 
 pub fn clear_secret_values() {
@@ -918,6 +1066,31 @@ pub fn clear_all_secret_values() {
     if let Ok(mut registry) = REDACTION_VALUES.lock() {
         registry.clear();
     }
+    if let Ok(mut registry) = SECRET_SOURCE_VALUES.lock() {
+        registry.clear();
+    }
+}
+
+fn scoped_values(scope: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    if let Ok(registry) = REDACTION_VALUES.lock()
+        && let Some(bucket) = registry.get(scope)
+    {
+        values.extend(bucket.iter().cloned());
+    }
+    values.extend(secret_source_values_for(scope));
+    values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    values.dedup();
+    values
+}
+
+fn replace_values(mut text: String, values: &[String]) -> String {
+    for value in values {
+        if !value.is_empty() && text.contains(value.as_str()) {
+            text = text.replace(value.as_str(), REDACTED_VAULT_VALUE);
+        }
+    }
+    text
 }
 
 /// Replace every registered exact vault value, longest first.
@@ -925,25 +1098,41 @@ pub fn redact_registered_values(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
-    let Ok(registry) = REDACTION_VALUES.lock() else {
-        return text.to_owned();
-    };
-    if registry.is_empty() {
-        return text.to_owned();
+    let mut values = Vec::new();
+    if let Ok(registry) = REDACTION_VALUES.lock() {
+        values.extend(registry.values().flatten().cloned());
     }
-    let mut values: Vec<&str> = registry
-        .values()
-        .flat_map(|bucket| bucket.iter().map(String::as_str))
-        .collect();
+    if let Ok(registry) = SECRET_SOURCE_VALUES.lock() {
+        values.extend(
+            registry
+                .values()
+                .flat_map(|origins| origins.values().flatten().cloned()),
+        );
+    }
     values.sort_by_key(|value| std::cmp::Reverse(value.len()));
     values.dedup();
-    let mut out = text.to_owned();
-    for value in values {
-        if out.contains(value) {
-            out = out.replace(value, REDACTED_VAULT_VALUE);
-        }
+    replace_values(text.to_owned(), &values)
+}
+
+/// Replace exact values registered for one profile scope only (multiplex profile isolation).
+pub fn redact_registered_values_for(scope: &str, text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
     }
-    out
+    let values = scoped_values(scope);
+    replace_values(text.to_owned(), &values)
+}
+
+/// Scrub the active profile's exact values. When no profile is activated (unit tests and
+/// standalone library users), fall back to the legacy union registry.
+pub fn redact_registered_values_for_active(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    match crate::credentials::active_root() {
+        Some(_) => redact_registered_values_for(&redaction_scope(), text),
+        None => redact_registered_values(text),
+    }
 }
 
 /// Generate `bytes` cryptographically random bytes as lowercase hex (secure random source).
@@ -1202,6 +1391,53 @@ mod tests {
             redact_registered_values("prefix opaque-vault-value-42 suffix"),
             "prefix opaque-vault-value-42 suffix"
         );
+    }
+
+    #[test]
+    fn scoped_registry_isolates_profiles_and_replaces_origins() {
+        clear_all_secret_values();
+        let a = "profile-a-secret-value-1234";
+        let b = "profile-b-secret-value-5678";
+        register_secret_value_for("scope-a", a);
+        register_secret_value_for("scope-b", b);
+        assert_eq!(
+            redact_registered_values_for("scope-a", &format!("x {a} y {b}")),
+            format!("x «redacted-vault-secret» y {b}")
+        );
+        assert_eq!(
+            redact_registered_values_for("scope-b", &format!("x {a} y {b}")),
+            format!("x {a} y «redacted-vault-secret»")
+        );
+        clear_secret_values_for("scope-a");
+        assert!(redact_registered_values_for("scope-b", b).contains("«redacted-vault-secret»"));
+        assert!(!redact_registered_values_for("scope-a", a).contains("«redacted"));
+
+        let first = BTreeMap::from([("VENDOR_TOKEN".to_owned(), a.to_owned())]);
+        let second = BTreeMap::from([("OTHER_SECRET".to_owned(), b.to_owned())]);
+        publish_secret_source_values_for("scope-src", "origin", &first);
+        assert!(redact_registered_values_for("scope-src", a).contains("«redacted"));
+        publish_secret_source_values_for("scope-src", "origin", &second);
+        assert_eq!(redact_registered_values_for("scope-src", a), a);
+        assert!(redact_registered_values_for("scope-src", b).contains("«redacted"));
+        publish_secret_source_values_for("scope-src", "origin", &BTreeMap::new());
+        assert_eq!(redact_registered_values_for("scope-src", b), b);
+        clear_all_secret_values();
+    }
+
+    #[test]
+    fn secret_source_registry_splits_json_embedded_pem_body_lines() {
+        clear_all_secret_values();
+        let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
+        let value = serde_json::json!({
+            "type": "service_account",
+            "private_key": format!("-----BEGIN PRIVATE KEY-----\n{body}\n-----END PRIVATE KEY-----\n")
+        })
+        .to_string();
+        let values = BTreeMap::from([("GOOGLE_CREDENTIALS".to_owned(), value)]);
+        publish_secret_source_values_for("scope-pem", "secret-sources", &values);
+        let redacted = redact_registered_values_for("scope-pem", &format!("line {body} end"));
+        assert!(!redacted.contains(body), "{redacted}");
+        clear_all_secret_values();
     }
 
     #[test]

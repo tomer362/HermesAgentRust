@@ -213,6 +213,16 @@ impl CompactionGuard {
         TIMEOUT_LADDER[(*count as usize).min(TIMEOUT_LADDER.len()) - 1]
     }
 
+    /// `_clear_compression_failure_cooldown` + structural no-op reset for manual `/compress`
+    /// (`compress(force=True)` bypasses and clears the failure cooldown/backoff).
+    pub fn clear_for_manual(&mut self) {
+        self.cooldown_until = 0.0;
+        self.cooldown_error = None;
+        self.timeout_failures = 0;
+        self.truncation_failures = 0;
+        self.structural_backoff_until = 0.0;
+    }
+
     /// A healthy summary clears the failure state (`_record_summary_success`).
     pub fn record_summary_success(&mut self) {
         self.cooldown_until = 0.0;
@@ -586,6 +596,28 @@ mod tests {
         guard.record_completed_with(true, true);
         assert_eq!((guard.fallback_streak, guard.overload_aborts), (3, 2));
         assert!(guard.verify_pending);
+    }
+
+    #[test]
+    fn manual_compress_clears_cooldown_and_structural_backoff() {
+        let mut guard = CompactionGuard {
+            cooldown_until: 500.0,
+            cooldown_error: Some("down".into()),
+            timeout_failures: 2,
+            truncation_failures: 1,
+            structural_backoff_until: 600.0,
+            structural_len: 8,
+            ineffective_count: 1,
+            ..CompactionGuard::default()
+        };
+        guard.clear_for_manual();
+        assert_eq!(guard.cooldown_until, 0.0);
+        assert_eq!(guard.cooldown_error, None);
+        assert_eq!(guard.timeout_failures, 0);
+        assert_eq!(guard.truncation_failures, 0);
+        assert_eq!(guard.structural_backoff_until, 0.0);
+        // Manual force does not erase anti-thrash strikes.
+        assert_eq!(guard.ineffective_count, 1);
     }
 
     #[test]
