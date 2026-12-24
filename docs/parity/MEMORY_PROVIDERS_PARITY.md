@@ -154,10 +154,13 @@ Upstream reference: `NousResearch/hermes-agent@403e21026342e4fb5856fee10926213e1
 - **Compression hook**: `MemoryManager::on_pre_compress` (v1/v2 checkpoint) exists
   and is tested, but the runtime compaction loop does not yet call it (no
   `checkpoint_required` memory-provider gate).
-- **Dashboard/provider setup extras**: `POST /api/memory/providers/{name}/setup`,
-  provider OAuth routes, `storage=provider` provider-owned writers (no code load),
-  `memory.provider` dynamic options in `/api/config/schema`, and legacy
-  `get_config_schema()` panels beyond `config_schema.json` are not ported.
+- **Dashboard/provider setup extras**: provider setup commands and dependency
+  installation (`POST /api/memory/providers/{name}/setup` is a bounded
+  status/declaration report only; submitted setup values are refused in favor of
+  `PUT .../config`), provider OAuth routes, `storage=provider` provider-owned
+  writers (no code load), `memory.provider` dynamic options in
+  `/api/config/schema`, and legacy `get_config_schema()` panels beyond
+  `config_schema.json` are not ported.
 - **Profile lifecycle hooks**: `on_profile_created`/`on_profile_renamed` provider
   callbacks and secret-scope hydration for provider hooks are not invoked (native
   provider code is not loaded); config/state cloning is ported.

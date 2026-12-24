@@ -2,9 +2,11 @@
 
 Upstream sources: `hermes_cli/web_routers/` (`status.py`, `sessions.py`,
 `chat_ws.py`, `models.py`, `config_env.py`, `tools.py`, `skills.py`,
-`dashboard_ui.py`), `hermes_cli/dashboard_auth/` (`cookies.py`,
+`dashboard_ui.py`, `ops.py`, `analytics.py`, `actions.py`, `git.py`,
+`memory_providers.py`), `hermes_cli/dashboard_auth/` (`cookies.py`,
 `token_auth.py`, `middleware.py`, `routes.py`, `public_paths.py`,
-`ws_tickets.py`), `web/src/*`, and the session routes in
+`ws_tickets.py`), `web/src/*`, the `doctor`/`security`/`debug`/`logs`/`egress`
+CLI surfaces, and the session routes in
 `gateway/platforms/api_server.py` at pinned
 `403e21026342e4fb5856fee10926213e10b9e678`.
 
@@ -137,10 +139,15 @@ with `include_str!`; CI needs no Node toolchain.
   dedupe/ordering across active/compaction-archived rows.
 - **Chat streaming**: `POST /api/sessions/{id}/chat/stream` emits named SSE
   events (`run.started`, `message.started`, `assistant.delta`,
-  `tool.started`, `tool.completed`, `approval.request`, `assistant.completed`,
-  `run.completed`/`error`, `done`) through the existing runtime turn loop and
-  session store, with 10 s keepalives, cancellation on disconnect, and the
-  existing concurrency-slot limit. Turns stamp `source=api_server`.
+  `tool.started`, `tool.completed`/`tool.failed`, `approval.request`,
+  `clarify.request`, `assistant.completed`, `run.completed`/`run.failed`/
+  `run.cancelled`, `error`, `done`) through the shared session runtime turn loop
+  and session store, with 10 s keepalives, cancellation on disconnect, and the
+  existing concurrency-slot limit. Turns stamp `source=api_server`. See
+  `docs/parity/DASHBOARD_CHAT_RUNTIME_PARITY.md` for the chat runtime depth slice:
+  route/provider/model selection, `model_options` reasoning/service-tier overrides,
+  model-lock reuse, approval/clarify answer endpoints, durable run events/transcript
+  and buffered/stream idempotency.
 - **WebSocket chat (`/api/ws`)**: upgrades authenticate with a single-use
   ticket from `POST /api/auth/ws-ticket` offered as `?ticket=` or in the
   `hermes-gateway-ticket.<ticket>` subprotocol (selecting the public
@@ -272,7 +279,71 @@ with `include_str!`; CI needs no Node toolchain.
   destructive guards refusing `default` (400) and the profile currently served by
   this dashboard (409), plus a side-effect-free preview via `?dry_run=1` /
   `{"dry_run": true}`. `POST /api/profiles` also accepts `dry_run` for create/clone
-  validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecycle notes.
+validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecycle notes.
+- **Ops / health diagnostics / actions**: `GET /api/ops/health` returns an
+  authenticated check/count summary (config/env presence, sessions store, logs,
+  skills, plugins, memory provider, egress, local security posture) with forced
+  redaction and no config/env values. `POST /api/ops/doctor`,
+  `/api/ops/security-audit`, `/api/ops/prompt-size`, `/api/ops/dump` and
+  `/api/ops/config-migrate` run bounded local work through a per-dashboard
+  action store (one active record per action name, at most 16 retained actions,
+  400 lines / 2000 chars per line, all redacted) and record `ops_action` audit
+  entries; `GET /api/actions/{name}/status?lines=N` reports running/exit code/
+  bounded output for known actions (unknown/invalid names 404/400).
+  `GET /api/ops/checkpoints` is a read-only bounded inventory of the checkpoint
+  shadow store. `GET /api/ops/debug-info` returns a redacted support snapshot
+  (versions, config/env key names only, plugin/memory/log/security summaries).
+  `POST /api/ops/debug-share` requires `consent: true` (400 otherwise) and
+  answers 501 because paste upload is not ported. `GET /api/security/status`
+  reports the advisory catalog/acknowledgements, security config flags, vault
+  metadata, enabled secret sources, local pinned-component inventory (plugin
+  requirements/pyproject pins + pinned MCP npx/uvx servers) and egress posture.
+  `GET /api/egress/status` shares the `hermes_config::egress` status with the CLI
+  `/status` line and returns a structured payload with masked token previews
+  (`tokens_included: false`).
+- **Logs viewer**: `GET /api/logs` supports the known profile log names
+  (`agent`, `errors`, `gateway`, `gui`, `desktop`, `update`, `handoff`, `mcp`),
+  `lines` (clamped 1-500), `level`, `component`, `since` (`1h`/`30m`/`2d` style)
+  and case-insensitive `search`; tail reads are chunked for files over 1 MiB,
+  level/component/since filters carry over unstamped continuation lines, unknown
+  file/level/component/since and overlong search fail 400, missing files answer
+  an empty list, and every returned line is secret/URL redacted and bounded.
+  `GET /api/logs/files` lists known/rotated logs with sizes and availability;
+  `update`/`handoff` resolve from the root home outside a named profile like the
+  CLI. Live follow remains CLI-only.
+- **Insights / usage analytics**: `GET /api/insights?days=30&source=...` returns
+  the core `hermes_sqlite::insights_report` projection (overview, models,
+  platforms, tools, skills, activity, top sessions); `days` is validated 1-365
+  (400 otherwise) and `source` is bounded to 64 chars. `GET /api/analytics/usage`
+  and `GET /api/analytics/models` expose the same report as bounded usage/model
+  summaries with totals and `period_days`. Corrupt/unavailable session stores
+  answer a structured 503 `{"detail":{"error":"state_db_corrupt",...}}` without
+  mutating the file.
+- **Git safe reads**: authenticated read-only routes
+  `GET /api/git/status`, `/api/git/worktrees`, `/api/git/branches`,
+  `/api/git/base-branches`, `/api/git/review/list` (`uncommitted|branch|lastTurn`
+  + `base`), `/api/git/review/diff` (`file`/`scope`/`base`/`staged`),
+  `/api/git/file-diff`, `/api/git/review/rev-parse` and
+  `/api/git/review/commit-context`. `path` supports `~`/relative expansion and
+  existing directories are canonicalized; `file` query parameters are confined
+  inside the repository (NUL/`..`/symlink escapes and option-shaped refs fail
+  400); git is invoked directly without a shell, with prompts disabled and
+  optional locks off; non-repo status is JSON `null`. Mutating git routes and
+  `gh` PR/auth/ship flows are not ported.
+- **Skills lock / plugin status / memory setup status**: `PUT /api/skills/lock`
+  (`{"name","locked"}`) validates the skill through the catalog and persists the
+  lock keyed by the skill's directory name in `skills/.usage.json` via
+  `hermes_tools::skill_usage::set_locked` (unknown 404, missing bool 400, corrupt
+  sidecar 500); `GET /api/skills` now maps locked by directory and usage as
+  `activity_count`. `GET /api/dashboard/plugins/hub`,
+  `/api/dashboard/plugins/rescan` and `/api/dashboard/plugins/catalog` expose
+  native plugin manifest discovery, `plugins.enabled`/`disabled` runtime status,
+  manifest validation/load-order diagnostics, hidden-plugin flags and
+  memory-provider options without leaking declared env values.
+  `POST /api/memory/providers/{name}/setup` validates the provider and returns a
+  bounded status/dependency report (`executed: false`, declared
+  `external_dependencies` reported as `not_run`, submitted `values` refused 400)
+  without running provider code or commands.
 - **Embedded UI**: `GET /`, `/login`, `/assets/dashboard.css`,
   `/assets/dashboard.js`, `/assets/login.js`, `/favicon.svg` / `/favicon.ico`
   implement token login, logout, status cards, session browser with transcript,
@@ -360,13 +431,17 @@ with `include_str!`; CI needs no Node toolchain.
   queries); sorting by `created` uses `started_at` with last-active fallback.
   Corrupt stores return a structured 503 rather than a `{profile: "corrupt"}`
   storage map on a 200 page.
-- **Chat runtime limits**: no model lock, route/provider overrides, reasoning or
-  service-tier options, idempotency keys, live-owner bot-chat handoff, turn
-  transcript messages in `run.completed`, or approval answer plumbing from the
-  SSE client (approval events are forwarded but the UI has no approval card).
-  Dashboard SSE chat now requires an existing session and persists its run
-  status/events in `sessions.sqlite3`; `GET /v1/runs/{run_id}` still authorizes
-  with the API key or room grant rather than the dashboard cookie.
+- **Chat runtime limits**: dashboard SSE chat now shares the API-key session runtime's
+  model lock/route/provider/model/reasoning/service-tier options, approval/clarify
+  events and dashboard-authenticated answer endpoints, durable run status/events and
+  `run.completed.messages` transcripts, and buffered/stream idempotency keys. Remaining
+  gaps are live-owner bot-chat handoff, the transient-failure re-run lane, durable
+  cross-restart or in-flight single-flight stream idempotency, service-tier transport
+  beyond chat-completions/codex-responses, and a WS-backed dashboard chat client.
+  Streamed dashboard turns expose the clarify tool by default while the API-key route
+  keeps its explicit `platform_toolsets.api_server` opt-in. `GET /v1/runs/{run_id}*`
+  accepts the API key/room grant as before and now also dashboard bearer/token/cookie
+  credentials behind the dashboard CSRF gate.
 - **Models**: the canonical catalog + profile custom providers now read an offline
   models.dev disk cache (fixture/local/HTTP source seam, 4 h TTL/failure backoff, provider
   `catalog_provider` aliases, `model_overrides`, capability/context/pricing/alias metadata),
@@ -398,10 +473,25 @@ with `include_str!`; CI needs no Node toolchain.
   route yet). Provider/model/env panel writes and computer-use permissions remain unported;
   terminal backend probes still report non-local backends as `needs_setup` without probing
   Docker/SSH/Modal/Daytona.
-  Skills lack lock/usage sidecar management (`locked` stays false and `usage` 0),
-  hub search/install/scan/uninstall, skill prompt-cache invalidation and the hub
-  `provenance` classification; delete is exposed as `/api/skills/{name}` /
-  `?name=` beyond upstream's create/edit/toggle surface.
+  Skills lock via `/api/skills/lock` and catalog `locked`/usage (`activity_count`)
+  are ported; hub search/install/scan/uninstall, skill prompt-cache invalidation
+  and the hub `provenance` classification remain gaps; delete is exposed as
+  `/api/skills/{name}` / `?name=` beyond upstream's create/edit/toggle surface.
+- **Ops / logs / analytics limits**: ops actions are synchronous bounded local
+  computations (no spawned CLI subprocesses, per-action disk logs, PID tracking
+  or background queue); `debug-share` refuses upload (501) after consent;
+  security audit performs local pinned-component inventory only (no OSV.dev
+  network scan or Python venv scan) and doctor reports local checks only (no
+  `--fix` actions or advisory ack mutation); backup/import/hooks/checkpoint
+  prune routes are not ported. `/api/logs` is a bounded tail viewer (no follow,
+  no arbitrary directory listing, no root-home `desktop.log` beyond profile
+  locations); logs and insights are served for the listener's profile only (no
+  `?profile=` sibling scope). Insights daily usage series, per-task auxiliary
+  cost breakdown, per-call route attribution and model capability metadata are
+  not ported (`daily`/`by_task` are empty). Git reads do not implement managed
+  file boundary policies, `gh auth`/ship-info/PR routes, or any mutation
+  (stage/unstage/revert/commit/push/worktree/branch switch); `git` filter
+  discovery hardening is simplified.
 - **Webhook subscription admin**: `GET /api/webhooks` (redacted route summaries + base URL),
   `POST /api/webhooks` (create/replace with generic default signature pin, explicit
   `generic`/`github`/`gitlab`/`linear` pin validation, stored pin preserved on edit, secret
@@ -415,24 +505,32 @@ with `include_str!`; CI needs no Node toolchain.
   existing core create/clone behavior (no credential mirroring, auth sharing, MCP server
   seeding, hub skill installs or `keep_skills` filtering from upstream's provisioning
   chain). The listener still serves one profile per process.
-- **Dashboard plugins / themes**: plugin discovery/hub/install/assets and theme
-  definitions/user theme discovery are not ported; only the built-in theme name
-  list and active `dashboard.theme` value are returned. No `/ds-assets/`,
-  `/fonts/`, `/dashboard-plugins/` routes.
-- **Other web routers**: analytics, cron UI, MCP OAuth, files/uploads, audio,
-  ops/diagnostics, git, messaging, transfer, webapp/relay, logs,
-  portal/cloud, curator, learning graph and SSH ownership routes are not ported.
+- **Dashboard plugins / themes**: built-in theme name list and active
+  `dashboard.theme` value are returned; native agent plugin status is covered by
+  the authenticated hub/catalog/rescan routes above, while dashboard theme/font
+  writes, user theme discovery, dashboard-extension plugin discovery/hub/install/
+  assets, remote plugin catalog transport, install/enable/disable/update
+  mutations, Python plugin loading and `/ds-assets/`, `/fonts/`,
+  `/dashboard-plugins/` serving are not ported.
+- **Other web routers**: cron UI, MCP OAuth, files/uploads, audio,
+  messaging, transfer, webapp/relay, portal/cloud, curator, learning graph and
+  SSH ownership routes are not ported. Ops/diagnostics/logs/analytics/git are
+  ported only to the bounded slices above.
   Profile session fan-out/tree routes are also not ported; profile
   create/clone/list/active/delete are the bounded administration subset.
   Memory-provider status/selection/config/reset routes are ported
   (`GET /api/memory`, `PUT /api/memory/provider`, `POST /api/memory/reset`,
-  `GET/PUT /api/memory/providers/{name}/config`); the provider dependency
-  setup POST and OAuth routes remain gaps (see `docs/parity/MEMORY_PROVIDERS_PARITY.md`).
+  `GET/PUT /api/memory/providers/{name}/config`), and
+  `POST /api/memory/providers/{name}/setup` reports bounded readiness/dependency
+  status without executing setup commands; provider code loading, dependency
+  installs and OAuth routes remain gaps (see `docs/parity/MEMORY_PROVIDERS_PARITY.md`).
   `/api/cron/fire` is allowlisted as public on the
   dashboard surface; the gateway API server owns the real NAS-JWT-authenticated
   handler (see `API_SERVER_PARITY.md`), and dashboard cron UI/forwarders are
   not ported.
 - **UI scope**: the embedded client is intentionally lightweight vanilla
   JS/CSS rather than a port of the React `web/` SPA; it does not implement
-  theming, i18n, plugin tabs, keyboard shortcuts, attachments/uploads, approvals,
-  session search, full config editing or the `/api/events` sidebar feed.
+  theming, i18n, plugin tabs, keyboard shortcuts, attachments/uploads,
+  session search, full config editing or the `/api/events` sidebar feed. Chat
+  now has approval/clarify cards, tool chips, run status/stop control and
+  model-lock/reasoning/service-tier controls.

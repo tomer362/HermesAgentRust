@@ -174,6 +174,69 @@ pub(super) async fn delete_skill_query(State(state): State<GatewayState>, uri: U
     delete_skill_named(state, name).await
 }
 
+/// `PUT /api/skills/lock` (`{"name": "...", "locked": true|false}`).
+///
+/// Locks are keyed by the skill's directory name (`skills/.usage.json`), matching the write
+/// guards in `skill_lock`; the row's load name resolves to that directory through the catalog.
+pub(super) async fn lock_skill(State(state): State<GatewayState>, body: Bytes) -> Response {
+    let Some(object) = parse_object(&body) else {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid JSON in request body");
+    };
+    let Some(name) = non_empty_field(&object, "name") else {
+        return json_error(StatusCode::BAD_REQUEST, "name is required");
+    };
+    let Some(locked) = object.get("locked").and_then(Value::as_bool) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Request body must include a boolean 'locked' field",
+        );
+    };
+    let root = state.profile_root.clone();
+    let name_for_write = name.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
+        let rows = hermes_tools::skills_list::catalog_for_dashboard(&root)
+            .map_err(|error| format!("{error:#}"))?;
+        let row = rows
+            .into_iter()
+            .find(|row| row.get("name").and_then(Value::as_str) == Some(name_for_write.as_str()));
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let path = row
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        if path.is_empty() {
+            return Err("Could not resolve skill directory".to_owned());
+        }
+        let _guard = state_write_lock();
+        if hermes_tools::skill_usage::set_locked(&root, &path, locked) {
+            Ok(Some(path))
+        } else {
+            let verb = if locked { "lock" } else { "unlock" };
+            Err(format!(
+                "Could not {verb} skill: skills/.usage.json is damaged or not writable."
+            ))
+        }
+    })
+    .await;
+    match result {
+        Ok(Ok(Some(_))) => {
+            Json(json!({"ok": true, "name": name, "locked": locked})).into_response()
+        }
+        Ok(Ok(None)) => json_error(StatusCode::NOT_FOUND, format!("Skill '{name}' not found.")),
+        Ok(Err(message)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, message),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to update skill lock",
+        ),
+    }
+}
+
 /// `PUT /api/skills/toggle`.
 pub(super) async fn toggle_skill(State(state): State<GatewayState>, body: Bytes) -> Response {
     let Some(object) = parse_object(&body) else {
