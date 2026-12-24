@@ -439,9 +439,11 @@ without changing the CLI/TUI/RPC clarify contracts.
   `409 not_found` refusal. `/v1/responses` streams events but has no clarify answer route.
 - Native multi-select toggle buttons (Telegram `t0`/`go` style), card retirement network edits and
   `approval_actor` slash-policy admin rules are not ported; multi-select uses the text fallback.
-- `message_agent` remains explicit-allowlist only (no Bot Mode roster/peer routing, delivery
-  cancellation or background reply wake); `react_to_message` reacts through the platform bridge
-  rather than the desktop reaction store.
+- `message_agent` now supports Bot Mode roster/peer/relay/local routing, fan-out, cancel and
+  delivery status/poll for managed Bot Chat sessions (see
+  `docs/parity/BOT_MODE_PEER_MESSAGING_PARITY.md`); background reply wake into a sender's Bot Chat
+  and a live local profile authority remain unported. `react_to_message` also writes durable
+  message-store reactions and emits `message.reaction` events; the platform bridge path remains.
 
 
 ---

@@ -29,9 +29,10 @@ use tokio::sync::mpsc;
 use super::approval::RunGuard;
 use super::messages::{Content, coerce_request_bool, normalize_multimodal};
 use super::{
-    API_SERVER_PLATFORM, GatewayState, RequestedSession, TURN_TIMEOUT, TurnRoute, api_error,
-    auth_error, authorized, echo_session_key, gateway_turn_error, idempotency_key_header,
-    prepare_gateway_turn, run_gateway_turn_with_route, session_key_header, validate_session_id,
+    API_SERVER_PLATFORM, GatewayState, RequestedSession, TURN_TIMEOUT, TurnRoute, TurnSurfaces,
+    api_error, auth_error, authorized, echo_session_key, gateway_turn_error,
+    idempotency_key_header, prepare_gateway_turn_with_surfaces,
+    run_gateway_turn_with_route_surfaces, session_key_header, validate_session_id,
 };
 
 fn now_secs_f64() -> f64 {
@@ -589,6 +590,7 @@ fn normalize_session_source(value: Option<&Value>) -> String {
         "slack",
         "desktop",
         "dashboard",
+        "bot_peer_dm",
     ];
     if !allowed.contains(&text.as_str()) {
         return "api_server".to_owned();
@@ -686,6 +688,8 @@ pub(super) async fn create(
         None
     };
     let root = state.profile_root.clone();
+    let canonical_peer_bot_chat = source == "bot_peer_dm"
+        && title.as_deref().map(str::trim) == Some(hermes_tools::messaging::BOT_CHAT_TITLE);
     let input = NewSession {
         id: id.clone(),
         source,
@@ -693,7 +697,7 @@ pub(super) async fn create(
         system_prompt,
         model,
         model_config,
-        hidden: false,
+        hidden: canonical_peer_bot_chat,
         parent_session_id: None,
     };
     let session = match off_loop(move || create_session_api(&root, input)).await {
@@ -1081,6 +1085,7 @@ struct SessionChatContext {
     turn_route: Option<TurnRoute>,
     system_prompt: Option<String>,
     session_key: Option<HeaderValue>,
+    surfaces: TurnSurfaces,
 }
 
 fn parse_session_chat_message(body: &Map<String, Value>) -> Result<String, Response> {
@@ -1163,16 +1168,21 @@ async fn prepare_session_chat(
     };
     let map = parse_json_object(body)?;
     let user_message = parse_session_chat_message(&map)?;
-    if let Some(author) = map.get("author")
-        && !author.is_null()
-        && !author.is_object()
-    {
-        return Err(openai_error(
-            StatusCode::BAD_REQUEST,
-            "author must be an object",
-            Some("invalid_author"),
-        ));
-    }
+    let turn_author = if let Some(author) = map.get("author") {
+        if !author.is_null() && !author.is_object() {
+            return Err(openai_error(
+                StatusCode::BAD_REQUEST,
+                "author must be an object",
+                Some("invalid_author"),
+            ));
+        }
+        author
+            .is_object()
+            .then(|| hermes_tools::messaging::author::parse_turn_author(author))
+            .flatten()
+    } else {
+        None
+    };
     let raw_system = map
         .get("system_message")
         .filter(|value| truthy(Some(value)))
@@ -1241,6 +1251,19 @@ async fn prepare_session_chat(
         },
     );
     let turn_route = turn_route_for(&route_request);
+    let profile_env = hermes_config::credentials::ProfileEnv::load(&state.profile_root);
+    let lookup = |name: &str| profile_env.resolve(name, |key| std::env::var(key).ok());
+    let mut messaging =
+        hermes_tools::messaging::MessagingContext::from_lookup(&state.profile_root, &lookup);
+    messaging.profile_home = Some(state.profile_root.clone());
+    messaging.session_id = Some(session_id.to_owned());
+    messaging.session_title = session.title.clone().map(|title| title.trim().to_owned());
+    messaging.turn_author = turn_author;
+    let surfaces = TurnSurfaces {
+        messaging_context: Some(messaging),
+        bot_mode: Some(Arc::new(hermes_tools::messaging::BotModeRuntime::system())),
+        ..Default::default()
+    };
     Ok(SessionChatContext {
         body: map,
         user_message,
@@ -1248,6 +1271,7 @@ async fn prepare_session_chat(
         turn_route,
         system_prompt,
         session_key,
+        surfaces,
     })
 }
 
@@ -1308,16 +1332,18 @@ pub(super) async fn chat(
     let runtime = context.runtime.clone();
     let session_key_response = context.session_key.clone();
     let body_for_fingerprint = context.body.clone();
+    let surfaces = context.surfaces.clone();
     let compute = async move {
         let _slot = slot;
         let _lease = lease;
-        let result = run_gateway_turn_with_route(
+        let result = run_gateway_turn_with_route_surfaces(
             &root,
             &processes,
             &reviews,
             &turn,
             RequestedSession::Explicit(session_id_value),
             turn_route.as_ref(),
+            surfaces,
         )
         .await;
         result.map(|(session_id, answer, usage)| CompletedSessionChat {
@@ -1434,6 +1460,7 @@ pub(super) async fn chat_stream(
     let user_message = context.user_message.clone();
     let system_prompt = context.system_prompt.clone();
     let turn_route = context.turn_route.clone();
+    let surfaces = context.surfaces.clone();
     let state_for_task = state.clone();
     let (frames_tx, frames_rx) = mpsc::unbounded_channel::<(String, Value)>();
     let (approval_tx, mut approval_rx) = mpsc::unbounded_channel::<Value>();
@@ -1499,7 +1526,7 @@ pub(super) async fn chat_stream(
             user_message: user_message.clone(),
             first_user: String::new(),
         };
-        let mut prepared = match prepare_gateway_turn(
+        let mut prepared = match prepare_gateway_turn_with_surfaces(
             &state_for_task.profile_root,
             &state_for_task.processes,
             &state_for_task.reviews,
@@ -1508,6 +1535,7 @@ pub(super) async fn chat_stream(
             &turn,
             API_SERVER_PLATFORM,
             turn_route.as_ref(),
+            surfaces,
         )
         .await
         {

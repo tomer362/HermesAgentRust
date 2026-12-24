@@ -65,7 +65,9 @@ use crate::memory_provider::{
     with_manager,
 };
 use crate::memory_tool::{self, MemoryStore, Target};
-use crate::messaging::{MessageAgentTool, MessagingContext, PlatformMessenger, ReactToMessageTool};
+use crate::messaging::{
+    BotModeRuntime, MessageAgentTool, MessagingContext, PlatformMessenger, ReactToMessageTool,
+};
 use crate::registry::{self, BuildEnv, Toolset};
 use crate::session_search::SessionSearch;
 use crate::setup_beat::SetupBeatTool;
@@ -476,6 +478,7 @@ pub struct Tools {
     kanban_goal_judge: Option<Arc<dyn GoalJudge>>,
     messaging_context: MessagingContext,
     platform_messenger: Option<Arc<dyn PlatformMessenger>>,
+    bot_mode_runtime: Option<Arc<BotModeRuntime>>,
     desktop_backend: Arc<dyn DesktopBackend>,
     hosted_connectors: Arc<dyn HostedConnectors>,
     session_id: Option<String>,
@@ -545,6 +548,7 @@ impl Tools {
             kanban_goal_judge,
             messaging_context,
             platform_messenger: None,
+            bot_mode_runtime: None,
             desktop_backend: Arc::new(NoDesktop),
             hosted_connectors: Arc::new(NoHostedConnectors),
             session_id: None,
@@ -772,6 +776,7 @@ impl Tools {
             {
                 let mut tool = MessageAgentTool::new(self.messaging_context.clone());
                 tool.messenger = self.platform_messenger.clone();
+                tool.bot_mode = self.bot_mode_runtime.clone();
                 self.tools.push(Tool::MessageAgent(Arc::new(tool)));
             }
             if !self
@@ -781,6 +786,7 @@ impl Tools {
             {
                 let mut tool = ReactToMessageTool::new(self.messaging_context.clone());
                 tool.messenger = self.platform_messenger.clone();
+                tool.desktop_backend = Some(Arc::clone(&self.desktop_backend));
                 self.tools.push(Tool::ReactToMessage(Arc::new(tool)));
             }
         }
@@ -822,6 +828,23 @@ impl Tools {
         self.refresh_context_tools();
     }
 
+    /// Attach or replace the Bot Mode roster/peer/relay/local DM runtime.
+    pub fn with_bot_mode_runtime(mut self, runtime: Arc<BotModeRuntime>) -> Self {
+        self.bot_mode_runtime = Some(runtime);
+        self.refresh_context_tools();
+        self
+    }
+
+    /// Mutating form of [`Self::with_bot_mode_runtime`].
+    pub fn set_bot_mode_runtime(&mut self, runtime: Arc<BotModeRuntime>) {
+        self.bot_mode_runtime = Some(runtime);
+        self.refresh_context_tools();
+    }
+
+    pub fn bot_mode_runtime(&self) -> Option<Arc<BotModeRuntime>> {
+        self.bot_mode_runtime.clone()
+    }
+
     fn refresh_context_tools(&mut self) {
         let desktop_backend = Arc::clone(&self.desktop_backend);
         let hosted_connectors = Arc::clone(&self.hosted_connectors);
@@ -840,12 +863,14 @@ impl Tools {
                     let mut next = (**current).clone();
                     next.context = self.messaging_context.clone();
                     next.messenger = self.platform_messenger.clone();
+                    next.bot_mode = self.bot_mode_runtime.clone();
                     *current = Arc::new(next);
                 }
                 Tool::ReactToMessage(current) => {
                     let mut next = (**current).clone();
                     next.context = self.messaging_context.clone();
                     next.messenger = self.platform_messenger.clone();
+                    next.desktop_backend = Some(Arc::clone(&desktop_backend));
                     *current = Arc::new(next);
                 }
                 Tool::Desktop(current) => {
@@ -1937,9 +1962,16 @@ impl ToolDispatcher for Tools {
             // Kanban writes enforce their own board/tenant/worker/run authorization in the
             // store and fail closed; they do not need a human prompt.
             Some(Tool::Kanban(_)) => ApprovalDecision::Approved,
-            // Messaging tools fail closed until a platform bridge is attached.
-            Some(Tool::MessageAgent(_) | Tool::ReactToMessage(_)) => {
-                if self.platform_messenger.is_some() {
+            // Messaging tools fail closed until a platform bridge or Bot Mode runtime is attached.
+            Some(Tool::MessageAgent(_)) => {
+                if self.platform_messenger.is_some() || self.bot_mode_runtime.is_some() {
+                    ApprovalDecision::Approved
+                } else {
+                    ApprovalDecision::Unavailable
+                }
+            }
+            Some(Tool::ReactToMessage(_)) => {
+                if self.platform_messenger.is_some() || self.bot_mode_runtime.is_some() {
                     ApprovalDecision::Approved
                 } else {
                     ApprovalDecision::Unavailable

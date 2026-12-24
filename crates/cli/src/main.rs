@@ -4046,7 +4046,7 @@ async fn run() -> Result<()> {
         }
         Action::Peer { action } => {
             let root = profiles.select(cli.profile.as_deref())?;
-            peer_cmd::run(&root, action)?;
+            peer_cmd::run(&root, action).await?;
         }
         Action::Worktree { action } => {
             worktree_cmd::run(action)?;
