@@ -20,6 +20,7 @@ mod cron_doctor;
 mod cron_edit;
 mod cron_incidents_cmd;
 mod cron_list;
+mod cron_log;
 mod cron_monitor;
 mod cron_notepad_cmd;
 mod cron_output;

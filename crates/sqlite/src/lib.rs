@@ -43,8 +43,9 @@ pub use cron_history::{CronRunRecord, cron_run_history};
 pub use cron_inbox::{INBOX_MARKER as CRON_INBOX_MARKER, file_cron_inbox};
 pub use cron_incidents::{
     INCIDENT_STATES, Incident, ack_incident, classify_failure_type,
-    close_incidents_for_recovered_job, error_signature, get_incident, incident_id, list_incidents,
-    set_incident_state, upsert_incident,
+    close_incidents_for_recovered_job, close_incidents_for_recovered_job_at, error_signature,
+    get_incident, incident_id, list_incidents, set_incident_state, set_incident_state_at,
+    upsert_incident, upsert_incident_at,
 };
 pub use cron_notepad::{
     CronNotepad, MAX_JOB_TOTAL_BYTES, MAX_KEY_CHARS, MAX_VALUE_BYTES, Note, NotepadError,
