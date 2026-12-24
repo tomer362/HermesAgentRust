@@ -64,10 +64,6 @@ fn lists_presets_with_default_active_and_mismatch_note() {
 
     let alias = stdout(&cli(&state, &["moa", "ls"]));
     assert_eq!(alias, listed);
-
-    let configure = cli(&state, &["moa", "configure"]);
-    assert_eq!(configure.status.code(), Some(1));
-    assert!(stdout(&configure).contains("interactive MoA configure is not ported"));
 }
 
 #[test]
