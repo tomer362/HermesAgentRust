@@ -1579,3 +1579,591 @@ async fn oidc_expired_session_transparent_refresh_rotates_tokens_and_audits() {
         Some("rt_rotated")
     );
 }
+
+// ---------------------------------------------------------------------------
+// PTY keep-alive / replay / marker / sidecar relay, console curated engine,
+// workspace picker and WebSocket ticket/profile/logout scoping.
+// ---------------------------------------------------------------------------
+
+use super::pty::test_support::FakeTerminalRunner;
+
+fn dashboard_with_fake_runner(runner: Arc<FakeTerminalRunner>) -> Arc<DashboardState> {
+    let runner: Arc<dyn super::pty::TerminalRunner> = runner;
+    Arc::new(DashboardState::with_token_and_runner(
+        TOKEN.to_owned(),
+        false,
+        None,
+        runner,
+    ))
+}
+
+async fn ws_next_message<S>(ws: &mut WebSocketStream<S>) -> Message
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("timed out waiting for ws message")
+        .expect("ws closed")
+        .expect("ws message error")
+}
+
+async fn ws_read_until<S>(ws: &mut WebSocketStream<S>, needle: &str) -> String
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut collected = String::new();
+    loop {
+        match ws_next_message(ws).await {
+            Message::Binary(bytes) => collected.push_str(&String::from_utf8_lossy(&bytes)),
+            Message::Text(text) => collected.push_str(text.as_str()),
+            Message::Close(frame) => panic!("ws closed early ({frame:?}) after {collected:?}"),
+            _ => {}
+        }
+        if collected.contains(needle) {
+            return collected;
+        }
+    }
+}
+
+async fn ws_read_close_code<S>(ws: &mut WebSocketStream<S>) -> u16
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    loop {
+        match ws_next_message(ws).await {
+            Message::Close(Some(frame)) => return u16::from(frame.code),
+            Message::Close(None) => panic!("closed without a close code"),
+            _ => {}
+        }
+    }
+}
+
+fn env_value(spec: &hermes_exec::CommandSpec, name: &str) -> Option<String> {
+    spec.env
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.clone())
+}
+
+#[tokio::test]
+async fn chat_workspaces_http_lists_projects_and_scopes_profile() {
+    let (_dir, root) = test_root();
+    let project_dir = root.parent().unwrap().join("demo-project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let tool = hermes_tools::desktop_project::DesktopProjectTool::new(&root);
+    let created = tool.invoke(&json!({
+        "action": "create",
+        "name": "Demo",
+        "path": project_dir.to_string_lossy(),
+    }));
+    assert!(created.contains("\"success\":true"), "{created}");
+    let dashboard_state = dashboard(None);
+    let state = test_state(&root, dashboard_state, Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let client = no_redirect_client();
+    let response = client
+        .get(format!("{base}/api/chat/workspaces"))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["projects"][0]["name"], "Demo");
+    assert_eq!(
+        body["projects"][0]["folders"][0]["path"],
+        json!(project_dir.to_string_lossy())
+    );
+    assert!(Path::new(body["default_cwd"].as_str().unwrap()).is_dir());
+    assert!(body["repos"].is_array());
+    assert!(body["scan_enabled"].is_boolean());
+
+    let current = client
+        .get(format!("{base}/api/chat/workspaces?profile=current"))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(current.status(), StatusCode::OK);
+
+    let missing = client
+        .get(format!("{base}/api/chat/workspaces?profile=other"))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn pty_keepalive_replays_marker_resume_takeover_and_publishes_emits() {
+    let (_dir, root) = test_root();
+    let runner = FakeTerminalRunner::new();
+    runner.set_scripted(vec![b"BOOT\n".to_vec()], true, true);
+    let dashboard_state = dashboard_with_fake_runner(runner.clone());
+    let state = test_state(&root, dashboard_state.clone(), Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+
+    // Subscribe to the channel the PTY child's sidecar URL publishes to.
+    let (mut events, _) = tokio_tungstenite::connect_async(ws_url(
+        &base,
+        &format!("/api/events?channel=chan&token={TOKEN}"),
+    ))
+    .await
+    .unwrap();
+
+    let ticket = dashboard_state.mint_ticket(&Principal::token(false));
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url(
+        &base,
+        &format!("/api/pty?ticket={ticket}&attach=TOK&channel=chan&cols=40&rows=10"),
+    ))
+    .await
+    .unwrap();
+    let first = ws_read_until(&mut ws, "BOOT").await;
+    assert!(first.contains("BOOT"), "{first:?}");
+
+    let spec = {
+        let specs = runner.specs.lock().unwrap();
+        specs.last().cloned().expect("fake runner spawned")
+    };
+    let marker_path =
+        env_value(&spec, "HERMES_TUI_ACTIVE_SESSION_FILE").expect("active-session marker env");
+    let sidecar_url = env_value(&spec, "HERMES_TUI_SIDECAR_URL").expect("sidecar env");
+    let gateway_url = env_value(&spec, "HERMES_TUI_GATEWAY_URL").expect("gateway env");
+    assert!(
+        sidecar_url.contains("/api/pub?channel=chan&token="),
+        "{sidecar_url}"
+    );
+    assert!(gateway_url.contains("/api/ws?token="), "{gateway_url}");
+    assert_eq!(
+        env_value(&spec, "HERMES_PTY_HOST").as_deref(),
+        Some("dashboard")
+    );
+    assert_eq!(
+        env_value(&spec, "HERMES_HOME").as_deref(),
+        Some(root.to_string_lossy().as_ref())
+    );
+    let control = runner.controls().into_iter().last().unwrap();
+    assert_eq!(control.resized(), vec![(10, 40)]);
+
+    // The PTY child mirrors its emits through HERMES_TUI_SIDECAR_URL -> /api/pub -> /api/events.
+    let (mut publisher, _) = tokio_tungstenite::connect_async(&sidecar_url)
+        .await
+        .unwrap_or_else(|error| panic!("sidecar url {sidecar_url:?}: {error}"));
+    publisher
+        .send(Message::Text(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool.start\"}}"
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(5), events.next())
+        .await
+        .expect("timed out waiting for event fanout")
+        .expect("events socket closed")
+        .expect("events frame error");
+    let Message::Text(text) = received else {
+        panic!("expected text event, got {received:?}");
+    };
+    assert!(text.as_str().contains("tool.start"), "{text}");
+
+    // Simulate the TUI writing the active-session breadcrumb, detach, then reattach.
+    std::fs::write(&marker_path, r#"{"session_id":"sess-old"}"#).unwrap();
+    ws.close(None).await.unwrap();
+    let ticket = dashboard_state.mint_ticket(&Principal::token(false));
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url(
+        &base,
+        &format!("/api/pty?ticket={ticket}&attach=TOK&channel=chan"),
+    ))
+    .await
+    .unwrap();
+    let resume = ws_next_message(&mut ws).await;
+    let Message::Text(resume_text) = resume else {
+        panic!("expected resume control frame, got {resume:?}");
+    };
+    let resume_json: Value = serde_json::from_str(resume_text.as_str()).unwrap();
+    assert_eq!(resume_json["type"], "resume");
+    assert_eq!(resume_json["id"], "sess-old");
+    let replayed = ws_read_until(&mut ws, "BOOT").await;
+    assert!(replayed.contains("BOOT"), "{replayed:?}");
+    // A reattached (not newly created) PTY receives the full TUI redraw control byte.
+    assert!(control.written().contains(&0x0c));
+    ws.send(Message::Text("PING\r".into())).await.unwrap();
+    let echoed = ws_read_until(&mut ws, "PING").await;
+    assert!(echoed.contains("PING"), "{echoed:?}");
+
+    // A replacement viewer supersedes the attached socket with 4409.
+    let ticket = dashboard_state.mint_ticket(&Principal::token(false));
+    let (mut ws3, _) = tokio_tungstenite::connect_async(ws_url(
+        &base,
+        &format!("/api/pty?ticket={ticket}&attach=TOK&channel=chan"),
+    ))
+    .await
+    .unwrap();
+    let code = ws_read_close_code(&mut ws).await;
+    assert_eq!(code, 4409);
+    let _ = ws_read_until(&mut ws3, "BOOT").await;
+    ws3.close(None).await.unwrap();
+
+    dashboard_state.pty_registry().shutdown_sync();
+    assert!(!Path::new(&marker_path).exists());
+    assert!(dashboard_state.pty_markers().lock().unwrap().is_empty());
+    publisher.close(None).await.unwrap();
+    events.close(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn pty_fresh_and_profile_scoped_env_paths_are_bounded() {
+    let (_dir, root) = test_root();
+    let other = root.parent().unwrap().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("config.yaml"), "model:\n  default: sibling\n").unwrap();
+    let runner = FakeTerminalRunner::new();
+    runner.set_scripted(vec![b"READY\n".to_vec()], false, true);
+    let dashboard_state = dashboard_with_fake_runner(runner.clone());
+    let state = test_state(&root, dashboard_state.clone(), Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+
+    let markers = dashboard_state.pty_markers();
+    let ticket = dashboard_state.mint_ticket(&Principal::token(false));
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url(
+        &base,
+        &format!("/api/pty?ticket={ticket}&attach=O1&channel=outer&profile=other"),
+    ))
+    .await
+    .unwrap();
+    let _ = ws_read_until(&mut ws, "READY").await;
+    let spec = runner.specs.lock().unwrap().last().cloned().unwrap();
+    let expected_home = std::fs::canonicalize(&other).unwrap();
+    assert_eq!(
+        env_value(&spec, "HERMES_HOME").as_deref(),
+        Some(expected_home.to_string_lossy().as_ref())
+    );
+    let marker = markers.lock().unwrap().get("outer").cloned().unwrap();
+    std::fs::write(&marker, r#"{"session_id":"stale"}"#).unwrap();
+    ws.close(None).await.unwrap();
+
+    // `fresh=1` clears the stale breadcrumb on the same channel mapping and starts a new PTY.
+    let ticket = dashboard_state.mint_ticket(&Principal::token(false));
+    let (mut fresh, _) = tokio_tungstenite::connect_async(ws_url(
+        &base,
+        &format!("/api/pty?ticket={ticket}&attach=O2&channel=outer&fresh=1&profile=other"),
+    ))
+    .await
+    .unwrap();
+    let _ = ws_read_until(&mut fresh, "READY").await;
+    assert!(!marker.exists());
+    assert_eq!(
+        markers.lock().unwrap().get("outer").cloned().as_deref(),
+        Some(marker.as_path())
+    );
+    fresh.close(None).await.unwrap();
+    dashboard_state.pty_registry().shutdown_sync();
+    assert!(!marker.exists());
+    assert!(markers.lock().unwrap().is_empty());
+
+    // Missing profile fails pre-upgrade; bad cwd fails closed like upstream.
+    let ticket = dashboard_state.mint_ticket(&Principal::token(false));
+    assert!(
+        tokio_tungstenite::connect_async(ws_url(
+            &base,
+            &format!("/api/pty?ticket={ticket}&profile=missing-profile")
+        ))
+        .await
+        .is_err()
+    );
+    let ticket = dashboard_state.mint_ticket(&Principal::token(false));
+    assert!(
+        tokio_tungstenite::connect_async(ws_url(
+            &base,
+            &format!(
+                "/api/pty?ticket={ticket}&cwd={}",
+                percent_encode("/definitely/not/a/workspace/dir")
+            )
+        ))
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn console_curated_commands_confirmations_clear_exit_and_profile_scope() {
+    let (_dir, root) = test_root();
+    let other = root.parent().unwrap().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("config.yaml"), "model:\n  default: old\n").unwrap();
+    let dashboard_state = dashboard(None);
+    let state = test_state(&root, dashboard_state.clone(), Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+
+    let ticket = dashboard_state.mint_ticket(&Principal::token(false));
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url(
+        &base,
+        &format!("/api/console?ticket={ticket}&profile=other"),
+    ))
+    .await
+    .unwrap();
+    let ready = ws_recv_json(&mut ws).await;
+    assert_eq!(ready["type"], "ready");
+    assert_eq!(ready["profile"], "other");
+    assert_eq!(ready["prompt"], "hermes> ");
+
+    ws_send_json(&mut ws, &json!({"type": "input", "line": "help"})).await;
+    let mut help = String::new();
+    loop {
+        let frame = ws_recv_json(&mut ws).await;
+        match frame["type"].as_str().unwrap_or("") {
+            "output" => help.push_str(frame["data"].as_str().unwrap_or("")),
+            "complete" => {
+                assert_eq!(frame["status"], "ok");
+                assert_eq!(frame["prompt"], "hermes> ");
+                break;
+            }
+            other => panic!("unexpected frame {other} {frame}"),
+        }
+    }
+    assert!(help.contains("Hermes Console"), "{help}");
+    assert!(help.contains("config set"), "{help}");
+
+    ws_send_json(
+        &mut ws,
+        &json!({"type": "input", "line": "config set model.default new-model"}),
+    )
+    .await;
+    let confirm_frame = ws_recv_json(&mut ws).await;
+    assert_eq!(confirm_frame["type"], "confirm_required");
+    assert_eq!(
+        confirm_frame["command"],
+        "config set model.default new-model"
+    );
+    assert_eq!(confirm_frame["message"], "Update Hermes configuration?");
+    assert_eq!(confirm_frame["prompt"], "hermes> ");
+    let complete = ws_recv_json(&mut ws).await;
+    assert_eq!(complete["type"], "complete");
+    assert_eq!(complete["status"], "confirm_required");
+    assert!(
+        std::fs::read_to_string(other.join("config.yaml"))
+            .unwrap()
+            .contains("old")
+    );
+
+    // A different command cannot confirm the pending one; another input is refused until resolved.
+    ws_send_json(
+        &mut ws,
+        &json!({"type": "confirm", "command": "config set model.default wrong"}),
+    )
+    .await;
+    let mismatch = ws_recv_json(&mut ws).await;
+    assert_eq!(mismatch["type"], "error");
+    assert!(
+        mismatch["message"]
+            .as_str()
+            .unwrap()
+            .contains("Confirmation does not match")
+    );
+    ws_send_json(&mut ws, &json!({"type": "input", "line": "help"})).await;
+    let pending_error = ws_recv_json(&mut ws).await;
+    assert_eq!(pending_error["type"], "error");
+    assert!(
+        pending_error["message"]
+            .as_str()
+            .unwrap()
+            .contains("Confirm or cancel the pending command")
+    );
+    ws_send_json(
+        &mut ws,
+        &json!({"type": "confirm", "command": "config set model.default new-model"}),
+    )
+    .await;
+    loop {
+        let frame = ws_recv_json(&mut ws).await;
+        if frame["type"] == "complete" && frame["status"] == "ok" {
+            break;
+        }
+    }
+    assert!(
+        std::fs::read_to_string(other.join("config.yaml"))
+            .unwrap()
+            .contains("new-model")
+    );
+
+    ws_send_json(&mut ws, &json!({"type": "input", "line": "clear"})).await;
+    let clear = ws_recv_json(&mut ws).await;
+    assert_eq!(clear["type"], "clear");
+    let clear_done = ws_recv_json(&mut ws).await;
+    assert_eq!(clear_done["type"], "complete");
+    assert_eq!(clear_done["status"], "clear");
+
+    ws_send_json(&mut ws, &json!({"type": "input", "line": "exit"})).await;
+    let exit_done = ws_recv_json(&mut ws).await;
+    assert_eq!(exit_done["type"], "complete");
+    assert_eq!(exit_done["status"], "exit");
+    assert_eq!(exit_done["prompt"], "");
+    let closed = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("timed out waiting for console close");
+    assert!(matches!(closed, None | Some(Ok(Message::Close(_)))));
+}
+
+#[tokio::test]
+async fn ws_ticket_scoping_subprotocol_logout_revocation_and_internal_credential() {
+    let (_dir, root) = test_root();
+    let dashboard_state = dashboard(None);
+    let state = test_state(&root, dashboard_state.clone(), Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let client = no_redirect_client();
+
+    // Cookie login so the socket is bound to a session for logout revocation.
+    let login = client
+        .post(format!("{base}/auth/password-login"))
+        .json(&json!({"provider": "session-token", "password": TOKEN}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::OK);
+    let cookie = find_cookie(&set_cookies(&login), "hermes_session_at").expect("session cookie");
+    async fn mint_cookie_ticket(
+        client: &reqwest::Client,
+        base: &str,
+        cookie: &str,
+        query: &str,
+    ) -> String {
+        let response = client
+            .post(format!("{base}/api/auth/ws-ticket{query}"))
+            .header(header::COOKIE, cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = response.json().await.unwrap();
+        body["ticket"].as_str().unwrap().to_owned()
+    }
+
+    // Socket-scoped ticket opens only its socket (failed attempt still spends the ticket).
+    let console_ticket =
+        mint_cookie_ticket(&client, &base, &cookie, "?socket=console&profile=tester").await;
+    assert!(
+        tokio_tungstenite::connect_async(ws_url(
+            &base,
+            &format!("/api/ws?ticket={console_ticket}")
+        ))
+        .await
+        .is_err()
+    );
+    let console_ticket =
+        mint_cookie_ticket(&client, &base, &cookie, "?socket=console&profile=tester").await;
+    let (mut console, _) = tokio_tungstenite::connect_async(ws_url(
+        &base,
+        &format!("/api/console?ticket={console_ticket}"),
+    ))
+    .await
+    .unwrap();
+    let ready = ws_recv_json(&mut console).await;
+    assert_eq!(ready["type"], "ready");
+    console.close(None).await.unwrap();
+
+    // A profile-bound ticket rejects another profile query.
+    let scoped =
+        mint_cookie_ticket(&client, &base, &cookie, "?socket=console&profile=tester").await;
+    assert!(
+        tokio_tungstenite::connect_async(ws_url(
+            &base,
+            &format!("/api/console?ticket={scoped}&profile=other")
+        ))
+        .await
+        .is_err()
+    );
+
+    // Ticket via Sec-WebSocket-Protocol subprotocol selects only the public protocol.
+    let bearer = client
+        .post(format!("{base}/api/auth/ws-ticket"))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bearer.status(), StatusCode::OK);
+    let bearer: Value = bearer.json().await.unwrap();
+    let subprotocol_ticket = bearer["ticket"].as_str().unwrap().to_owned();
+    {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = ws_url(&base, "/api/ws").into_client_request().unwrap();
+        let protocols = format!("hermes-gateway, hermes-gateway-ticket.{subprotocol_ticket}");
+        request
+            .headers_mut()
+            .insert(header::SEC_WEBSOCKET_PROTOCOL, protocols.parse().unwrap());
+        let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        let ready = ws_recv_json(&mut ws).await;
+        assert_eq!(ready["params"]["type"], "gateway.ready");
+        ws.close(None).await.unwrap();
+    }
+
+    // Open a cookie-authenticated socket and a pre-logout ticket, then log out.
+    let prelogout_ticket = mint_cookie_ticket(&client, &base, &cookie, "?socket=console").await;
+    {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = ws_url(&base, "/api/events?channel=logout-chan")
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert(header::COOKIE, cookie.parse().unwrap());
+        let (mut events, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        let logout = client
+            .post(format!("{base}/auth/logout"))
+            .header(header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logout.status(), StatusCode::FOUND);
+        let code = ws_read_close_code(&mut events).await;
+        assert_eq!(code, 4401);
+    }
+    assert!(
+        tokio_tungstenite::connect_async(ws_url(
+            &base,
+            &format!("/api/console?ticket={prelogout_ticket}")
+        ))
+        .await
+        .is_err()
+    );
+
+    // Process-lifetime internal credential opens /api/ws and /api/pub (server-spawned
+    // sidecars) but not /api/events.
+    let internal = dashboard_state.internal_credential_for_test();
+    {
+        let (mut ws, _) = tokio_tungstenite::connect_async(ws_url(
+            &base,
+            &format!("/api/ws?internal={internal}"),
+        ))
+        .await
+        .unwrap();
+        let ready = ws_recv_json(&mut ws).await;
+        assert_eq!(ready["params"]["type"], "gateway.ready");
+        ws.close(None).await.unwrap();
+    }
+    let (mut publisher, _) = tokio_tungstenite::connect_async(ws_url(
+        &base,
+        &format!("/api/pub?channel=internal-chan&internal={internal}"),
+    ))
+    .await
+    .unwrap();
+    publisher.close(None).await.unwrap();
+    assert!(
+        tokio_tungstenite::connect_async(ws_url(
+            &base,
+            &format!("/api/events?channel=internal-chan&internal={internal}")
+        ))
+        .await
+        .is_err()
+    );
+    // Unrelated profile queries fail before upgrade on the shared RPC listener.
+    assert!(
+        tokio_tungstenite::connect_async(ws_url(
+            &base,
+            &format!("/api/ws?token={TOKEN}&profile=other")
+        ))
+        .await
+        .is_err()
+    );
+}

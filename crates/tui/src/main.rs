@@ -27,7 +27,10 @@ use hermes_tui::app::{App, AppOptions, Effect, LocalAction, RequestTag};
 use hermes_tui::client::CLIENT_DISCONNECTED;
 use hermes_tui::transport::StdioFrameIo;
 use hermes_tui::ui::render_app;
-use hermes_tui::{ClientIncoming, ConnectionState, RpcClient, RpcConnection, spawn_client};
+use hermes_tui::{
+    ClientIncoming, ConnectionState, RpcClient, RpcConnection, SidecarPublisher, spawn_client,
+    write_active_session_file,
+};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use serde_json::{Value, json};
@@ -406,9 +409,24 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    let env_nonempty = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    let initial_session = cli
+        .session
+        .clone()
+        .or_else(|| env_nonempty("HERMES_TUI_RESUME"));
+    let initial_cwd = env_nonempty("HERMES_TUI_CWD").or_else(|| env_nonempty("HERMES_CWD"));
+    let marker_path = env_nonempty("HERMES_TUI_ACTIVE_SESSION_FILE").map(PathBuf::from);
+    let sidecar = SidecarPublisher::from_env();
+    let mut last_marker: Option<String> = None;
     let mut app = App::with_options(AppOptions {
-        initial_session: cli.session.clone(),
+        initial_session,
         initial_title: cli.title.clone(),
+        initial_cwd,
         auto_create: true,
     });
     let next_conn_id = Arc::new(AtomicU64::new(1));
@@ -473,7 +491,10 @@ async fn main() -> anyhow::Result<()> {
                             continue;
                         }
                         let effects = match incoming {
-                            ClientIncoming::Event(params) => app.on_event_params(&params),
+                            ClientIncoming::Event(params) => {
+                                sidecar.publish_event(&params);
+                                app.on_event_params(&params)
+                            }
                             ClientIncoming::ServerRequest { id, method, params } => {
                                 app.on_server_request(id, &method, &params)
                             }
@@ -549,6 +570,17 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
             }
+        }
+        if let Some(path) = marker_path.as_deref()
+            && let Some(session_id) = app
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|session_id| !session_id.is_empty())
+            && last_marker.as_deref() != Some(session_id)
+        {
+            let _ = write_active_session_file(path, session_id);
+            last_marker = Some(session_id.to_owned());
         }
         terminal
             .draw(|frame| render_app(frame, &app))

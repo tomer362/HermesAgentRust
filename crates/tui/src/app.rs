@@ -551,6 +551,7 @@ pub fn reconnect_delay_ms(attempt: usize) -> u64 {
 pub struct AppOptions {
     pub initial_session: Option<String>,
     pub initial_title: Option<String>,
+    pub initial_cwd: Option<String>,
     pub auto_create: bool,
 }
 
@@ -559,6 +560,7 @@ impl AppOptions {
         Self {
             initial_session: None,
             initial_title: None,
+            initial_cwd: None,
             auto_create: true,
         }
     }
@@ -589,6 +591,7 @@ pub struct App {
     pub recovery_target: Option<String>,
     auto_create: bool,
     initial_title: Option<String>,
+    initial_cwd: Option<String>,
     pending_resume: Option<String>,
     history: Vec<String>,
     history_pos: Option<usize>,
@@ -633,6 +636,10 @@ impl App {
             recovery_target: None,
             auto_create: options.auto_create,
             initial_title: options.initial_title,
+            initial_cwd: options
+                .initial_cwd
+                .map(|cwd| cwd.trim().to_owned())
+                .filter(|cwd| !cwd.is_empty()),
             pending_resume: options.initial_session,
             history: Vec::new(),
             history_pos: None,
@@ -759,16 +766,33 @@ impl App {
         } else if let Some(session_id) = self.session_id.clone() {
             effects.push(self.resume_effect(session_id, true, false));
         } else if self.auto_create {
+            let title = self.initial_title.take();
             effects.push(Effect::Request {
                 tag: RequestTag::CreateSession {
-                    title: self.initial_title.take(),
+                    title: title.clone(),
                     announce: false,
                 },
                 method: "session.create".to_owned(),
-                params: json!({}),
+                params: self.create_params(title.as_deref()),
             });
         }
         effects
+    }
+
+    fn create_params(&self, title: Option<&str>) -> Value {
+        let mut params = Map::new();
+        if let Some(title) = title.map(str::trim).filter(|title| !title.is_empty()) {
+            params.insert("title".to_owned(), json!(title));
+        }
+        if let Some(cwd) = self
+            .initial_cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|cwd| !cwd.is_empty())
+        {
+            params.insert("cwd".to_owned(), json!(cwd));
+        }
+        Value::Object(params)
     }
 
     fn resume_effect(&mut self, target: String, recover: bool, announce: bool) -> Effect {
@@ -1608,7 +1632,7 @@ impl App {
                         announce: true,
                     },
                     method: "session.create".to_owned(),
-                    params: json!({}),
+                    params: self.create_params(None),
                 }];
             }
             self.append_error(format!("session.resume failed during recovery: {error}"));
@@ -1704,17 +1728,13 @@ impl App {
         let title = title
             .map(|title| title.trim().to_owned())
             .filter(|title| !title.is_empty());
-        let mut params = Map::new();
-        if let Some(title) = &title {
-            params.insert("title".to_owned(), json!(title));
-        }
         effects.push(Effect::Request {
             tag: RequestTag::CreateSession {
-                title,
+                title: title.clone(),
                 announce: true,
             },
             method: "session.create".to_owned(),
-            params: Value::Object(params),
+            params: self.create_params(title.as_deref()),
         });
         effects
     }
@@ -3101,4 +3121,41 @@ fn word_right(text: &str, cursor: usize) -> usize {
         index += 1;
     }
     index
+}
+
+#[cfg(test)]
+mod dashboard_bridge_tests {
+    use super::*;
+
+    #[test]
+    fn session_create_params_carry_the_picked_workspace_cwd() {
+        let mut app = App::with_options(AppOptions {
+            initial_cwd: Some("  /tmp/picked-workspace  ".to_owned()),
+            ..AppOptions::interactive()
+        });
+        let effects = app.on_connected(0);
+        let params = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Request { method, params, .. } if method == "session.create" => {
+                    Some(params.clone())
+                }
+                _ => None,
+            })
+            .expect("auto-created session request");
+        assert_eq!(params["cwd"], "/tmp/picked-workspace");
+
+        let mut app = App::with_options(AppOptions::interactive());
+        let effects = app.on_connected(0);
+        let params = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Request { method, params, .. } if method == "session.create" => {
+                    Some(params.clone())
+                }
+                _ => None,
+            })
+            .expect("auto-created session request");
+        assert!(params.get("cwd").is_none());
+    }
 }

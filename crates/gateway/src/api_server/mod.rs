@@ -1215,6 +1215,7 @@ struct TurnSurfaces {
     approval: Option<Arc<dyn ApprovalPrompt>>,
     messenger: Option<Arc<dyn hermes_tools::messaging::PlatformMessenger>>,
     messaging_context: Option<hermes_tools::messaging::MessagingContext>,
+    bot_mode: Option<Arc<hermes_tools::messaging::BotModeRuntime>>,
 }
 
 /// The platform toolsets this port implements for `platform`. Upstream resolves
@@ -1270,10 +1271,23 @@ fn gateway_tools(
     }
     // Messaging turns with a live platform bridge offer the messaging tools even without an
     // explicit platform_toolsets entry; the tools themselves still fail closed without an
-    // allowlist/current message. API-only turns keep the explicit opt-in.
-    if (explicitly("messaging") || (surfaces.messenger.is_some() && enabled("messaging")))
-        && !toolsets.contains(&Toolset::MESSAGING)
-    {
+    // allowlist/current message. On a Bot-Mode-managed install the containment gate keeps the
+    // tools off every session except the canonical "Bot Chat". API-only turns keep the explicit
+    // opt-in.
+    let managed_bot_mode = surfaces
+        .messaging_context
+        .as_ref()
+        .and_then(|context| context.profile_home.as_deref())
+        .is_some_and(|home| hermes_tools::messaging::discover_roster(home).managed_any());
+    let bot_chat_session = surfaces
+        .messaging_context
+        .as_ref()
+        .and_then(|context| context.session_title.as_deref())
+        .is_some_and(|title| title.trim() == hermes_tools::messaging::BOT_CHAT_TITLE);
+    let auto_messaging = enabled("messaging")
+        && ((surfaces.messenger.is_some() && (!managed_bot_mode || bot_chat_session))
+            || (surfaces.bot_mode.is_some() && managed_bot_mode && bot_chat_session));
+    if (explicitly("messaging") || auto_messaging) && !toolsets.contains(&Toolset::MESSAGING) {
         toolsets.push(Toolset::MESSAGING);
     }
     // Clarity is exposed only when the turn has a prompt surface that can answer it (gateway
@@ -1701,6 +1715,9 @@ async fn prepare_gateway_turn_with_surfaces(
     } else if let Some(context) = surfaces.messaging_context.clone() {
         tools = tools.with_messaging_context(context);
     }
+    if let Some(runtime) = surfaces.bot_mode.as_ref() {
+        tools = tools.with_bot_mode_runtime(Arc::clone(runtime));
+    }
     let max_model_calls = config.max_turns.unwrap_or(usize::MAX);
     let mode = match &custom {
         Some(route) => route.mode,
@@ -2014,7 +2031,29 @@ async fn run_gateway_turn_with_route(
     requested_session: RequestedSession,
     turn_route: Option<&TurnRoute>,
 ) -> Result<(String, String, TokenUsage)> {
-    let mut prepared = prepare_gateway_turn(
+    run_gateway_turn_with_route_surfaces(
+        profile_root,
+        processes,
+        reviews,
+        turn,
+        requested_session,
+        turn_route,
+        TurnSurfaces::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_gateway_turn_with_route_surfaces(
+    profile_root: &Path,
+    processes: &hermes_tools::terminal::background::Registry,
+    reviews: &GatewayReviews,
+    turn: &ChatTurn,
+    requested_session: RequestedSession,
+    turn_route: Option<&TurnRoute>,
+    surfaces: TurnSurfaces,
+) -> Result<(String, String, TokenUsage)> {
+    let mut prepared = prepare_gateway_turn_with_surfaces(
         profile_root,
         processes,
         reviews,
@@ -2023,6 +2062,7 @@ async fn run_gateway_turn_with_route(
         turn,
         API_SERVER_PLATFORM,
         turn_route,
+        surfaces,
     )
     .await?;
     let (sender, mut receiver) = mpsc::channel(16);
@@ -2065,6 +2105,7 @@ pub struct AgentTurnRunner {
     processes: Arc<hermes_tools::terminal::background::Registry>,
     reviews: Arc<GatewayReviews>,
     messenger: Option<Arc<dyn hermes_tools::messaging::PlatformMessenger>>,
+    bot_mode: Arc<hermes_tools::messaging::BotModeRuntime>,
 }
 
 impl AgentTurnRunner {
@@ -2075,6 +2116,7 @@ impl AgentTurnRunner {
             processes: Arc::new(processes),
             reviews: Arc::default(),
             messenger: None,
+            bot_mode: Arc::new(hermes_tools::messaging::BotModeRuntime::system()),
         }
     }
 
@@ -2085,6 +2127,19 @@ impl AgentTurnRunner {
     ) -> Self {
         self.messenger = Some(messenger);
         self
+    }
+
+    /// Inject a Bot Mode runtime (tests/hosts): roster source, peer/local transports and clock.
+    pub fn with_bot_mode_runtime(
+        mut self,
+        runtime: Arc<hermes_tools::messaging::BotModeRuntime>,
+    ) -> Self {
+        self.bot_mode = runtime;
+        self
+    }
+
+    pub fn bot_mode_runtime(&self) -> Arc<hermes_tools::messaging::BotModeRuntime> {
+        Arc::clone(&self.bot_mode)
     }
 
     async fn run_inner(
@@ -2103,11 +2158,34 @@ impl AgentTurnRunner {
         let lookup = |name: &str| profile_env.resolve(name, |key| std::env::var(key).ok());
         let mut messaging =
             hermes_tools::messaging::MessagingContext::from_lookup(&self.profile_root, &lookup);
+        messaging.profile_home = Some(self.profile_root.clone());
+        messaging.session_id = Some(request.session_id.to_string());
+        messaging.session_title =
+            hermes_sqlite::get_session_api(&self.profile_root, request.session_id.as_str())
+                .ok()
+                .flatten()
+                .and_then(|session| session.title)
+                .map(|title| title.trim().to_owned());
         if let Some(source) = source {
             messaging.current_platform = Some(source.platform.to_string());
             messaging.current_chat_id = Some(source.chat_id.clone());
             messaging.current_thread_id = source.thread_id.clone();
             messaging.current_message_id = source.message_id.clone();
+            if messaging.turn_author.is_none() && source.is_bot {
+                messaging.turn_author = Some(hermes_tools::messaging::author::TurnAuthor {
+                    id: source
+                        .user_id
+                        .clone()
+                        .unwrap_or_else(|| format!("bot:{}", source.chat_id)),
+                    name: source
+                        .user_name
+                        .clone()
+                        .unwrap_or_else(|| source.chat_id.clone()),
+                    is_bot: true,
+                    hops: None,
+                    origin: None,
+                });
+            }
         }
         let surfaces = TurnSurfaces {
             clarify: request.clarify.clone(),
@@ -2115,6 +2193,7 @@ impl AgentTurnRunner {
             approval: request.approval.clone(),
             messenger: self.messenger.clone(),
             messaging_context: Some(messaging),
+            bot_mode: Some(Arc::clone(&self.bot_mode)),
         };
         let mut prepared = prepare_gateway_turn_with_surfaces(
             &self.profile_root,
@@ -2999,6 +3078,7 @@ mod tests {
                 current_message_id: Some("m-1".to_owned()),
                 ..Default::default()
             }),
+            bot_mode: None,
         };
         let tools = super::gateway_tools(temporary.path(), "", "telegram", &surfaces).unwrap();
         assert!(tools.has_tool("clarify"));
@@ -3035,6 +3115,69 @@ mod tests {
         .unwrap();
         assert!(opted.has_tool("clarify"));
         assert!(!opted.has_tool("message_agent"));
+    }
+
+    #[test]
+    fn bot_mode_bot_chat_gate_controls_messaging_tool_surface() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        std::fs::write(
+            root.join("profile.yaml"),
+            "ui_meta:\n  hermes-bots:\n    shape: cloud\n",
+        )
+        .unwrap();
+        let runtime = Arc::new(hermes_tools::messaging::BotModeRuntime::system());
+        let bot_chat_context = hermes_tools::messaging::MessagingContext {
+            profile_home: Some(root.to_path_buf()),
+            session_title: Some(hermes_tools::messaging::BOT_CHAT_TITLE.to_owned()),
+            ..Default::default()
+        };
+        let bot_chat_surfaces = TurnSurfaces {
+            messaging_context: Some(bot_chat_context.clone()),
+            bot_mode: Some(Arc::clone(&runtime)),
+            ..Default::default()
+        };
+        let bot_chat_tools =
+            super::gateway_tools(root, "", "api_server", &bot_chat_surfaces).unwrap();
+        assert!(bot_chat_tools.has_tool("message_agent"));
+        assert!(bot_chat_tools.has_tool("react_to_message"));
+
+        let other_surfaces = TurnSurfaces {
+            messaging_context: Some(hermes_tools::messaging::MessagingContext {
+                session_title: Some("Ordinary chat".to_owned()),
+                ..bot_chat_context.clone()
+            }),
+            bot_mode: Some(Arc::clone(&runtime)),
+            ..Default::default()
+        };
+        let other_tools = super::gateway_tools(root, "", "api_server", &other_surfaces).unwrap();
+        assert!(!other_tools.has_tool("message_agent"));
+        assert!(!other_tools.has_tool("react_to_message"));
+
+        // Unmanaged installs keep the pre-existing platform-messenger auto surface.
+        let plain = tempfile::tempdir().unwrap();
+        let unmanaged_surfaces = TurnSurfaces {
+            messaging_context: Some(hermes_tools::messaging::MessagingContext {
+                profile_home: Some(plain.path().to_path_buf()),
+                session_title: Some("Ordinary chat".to_owned()),
+                ..Default::default()
+            }),
+            bot_mode: Some(runtime),
+            ..Default::default()
+        };
+        let unmanaged_tools =
+            super::gateway_tools(plain.path(), "", "api_server", &unmanaged_surfaces).unwrap();
+        assert!(!unmanaged_tools.has_tool("message_agent"));
+        // Explicit platform_toolsets opt-in still offers the tools (dispatch gate still applies).
+        let opted = super::gateway_tools(
+            plain.path(),
+            "platform_toolsets:\n  api_server: [messaging]\n",
+            "api_server",
+            &unmanaged_surfaces,
+        )
+        .unwrap();
+        assert!(opted.has_tool("message_agent"));
+        assert!(opted.has_tool("react_to_message"));
     }
 
     #[test]

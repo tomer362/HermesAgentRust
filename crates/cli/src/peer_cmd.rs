@@ -1,16 +1,23 @@
-//! `hermes peer` — local registry management for peer Hermes gateways.
+//! `hermes peer` — local registry management for peer Hermes gateways plus peer DMs.
 //!
 //! `add`/`set`, `list`/`ls` and `remove`/`rm` mirror upstream
 //! `hermes_cli/subcommands/peer.py` over `config.yaml` (`bot_peers`) and the profile `.env`
-//! (`HERMES_PEER_<NAME>_KEY`). The remote DM/run control surface needs a live peer gateway
-//! API server and answers an explicit parity error instead of pretending to deliver.
+//! (`HERMES_PEER_<NAME>_KEY`). `dm` resolves/creates the peer's canonical Bot Chat over its stock
+//! API server through the shared [`HttpPeerTransport`] (the same transport the Bot Mode tools
+//! use). Asynchronous run control (`run`/`status`/`stop`) remains an explicit parity error.
 
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use hermes_config::credentials::ProfileEnv;
 use hermes_config::document as doc;
+use hermes_tools::messaging::author::turn_author_from_env;
+use hermes_tools::messaging::peer::HttpPeerTransport;
+use hermes_tools::messaging::{
+    PeerConfig, PeerDeliveryOutcome, PeerDeliveryRequest, PeerTarget, PeerTransport,
+};
 use serde_json::{Map, Value};
 
 #[derive(Subcommand)]
@@ -216,7 +223,182 @@ fn remote_parity(verb: &str) -> Result<()> {
     )
 }
 
-pub fn run(root: &Path, action: Option<PeerAction>) -> Result<()> {
+fn peer_config(root: &Path, name: &str) -> Result<Option<PeerConfig>> {
+    let peers = load_peers(root)?;
+    let Some(entry) = peers.get(name).and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let Some(url) = entry.get("url").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    Ok(Some(PeerConfig {
+        name: name.to_owned(),
+        url: url.trim_end_matches('/').to_owned(),
+        note: entry
+            .get("note")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        key_env: peer_key_env(name),
+    }))
+}
+
+fn peer_key(root: &Path, peer: &PeerConfig) -> Option<String> {
+    ProfileEnv::load(root)
+        .resolve(&peer.key_env, |name| std::env::var(name).ok())
+        .filter(|key| !key.trim().is_empty())
+}
+
+fn message_from_args(message: Option<&str>) -> Option<String> {
+    let message = message.map(str::trim).unwrap_or_default();
+    if !message.is_empty() {
+        return Some(message.to_owned());
+    }
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() {
+        return None;
+    }
+    let mut input = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut input).ok()?;
+    let input = input.trim();
+    (!input.is_empty()).then(|| input.to_owned())
+}
+
+async fn dm(root: &Path, target: &str, message: Option<&str>, json: bool) -> Result<()> {
+    let (peer_name, profile) = match hermes_tools::messaging::peer::parse_peer_target(target) {
+        Ok(parsed) => parsed,
+        Err(error) => usage_error(&error.to_string()),
+    };
+    let Some(peer) = peer_config(root, &peer_name)? else {
+        bail!("No peer named '{peer_name}'. Run: hermes peer list");
+    };
+    let Some(message) = message_from_args(message) else {
+        usage_error("Message required (argument or stdin).");
+    };
+    let key = peer_key(root, &peer);
+    if key.is_none() {
+        bail!(
+            "No API key for peer '{peer_name}'. Set it: hermes peer add {peer_name} --url <url> --key <key> (or add {}=<key> to ~/.hermes/.env)",
+            peer.key_env
+        );
+    }
+    let author = turn_author_from_env(&|name| std::env::var(name).ok());
+    let delivery_id = uuid::Uuid::new_v4().simple().to_string();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |duration| duration.as_secs_f64());
+    let peer_target = PeerTarget::from_config(&peer, key.unwrap_or_default());
+    let transport =
+        HttpPeerTransport::new().with_timeouts(Duration::from_secs(600), Duration::from_secs(30));
+    let request = PeerDeliveryRequest {
+        delivery_id,
+        peer_name: peer_name.clone(),
+        profile: profile.clone(),
+        message,
+        author,
+        expects_reply: true,
+        now,
+    };
+    match transport.deliver(&peer_target, request).await {
+        Ok(PeerDeliveryOutcome::Settled { reply, session_id }) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "peer": peer_name,
+                        "profile": profile,
+                        "session_id": session_id,
+                        "reply": reply,
+                    })
+                );
+            } else {
+                println!(
+                    "{}",
+                    if reply.is_empty() {
+                        "(no reply)"
+                    } else {
+                        &reply
+                    }
+                );
+            }
+            Ok(())
+        }
+        Ok(PeerDeliveryOutcome::Queued {
+            status,
+            session_id,
+            detail,
+        }) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "peer": peer_name,
+                        "profile": profile,
+                        "session_id": session_id,
+                        "status": status,
+                        "detail": detail,
+                    })
+                );
+            } else {
+                println!("{detail}");
+            }
+            Ok(())
+        }
+        Ok(PeerDeliveryOutcome::Pending { detail, session_id }) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "peer": peer_name,
+                        "profile": profile,
+                        "session_id": session_id,
+                        "status": "pending",
+                        "detail": detail,
+                    })
+                );
+            } else {
+                println!("{detail}");
+            }
+            Ok(())
+        }
+        Ok(PeerDeliveryOutcome::Failed { error, reason }) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "peer": peer_name,
+                        "profile": profile,
+                        "error": error,
+                        "reason": reason,
+                    })
+                );
+            }
+            bail!("{error}");
+        }
+        Ok(PeerDeliveryOutcome::Ambiguous { error }) => bail!("{error}"),
+        Err(error) => match error {
+            hermes_tools::messaging::PeerError::MissingKey(message) => bail!("{message}"),
+            hermes_tools::messaging::PeerError::Unreachable(message) => {
+                bail!("Could not reach peer '{peer_name}': {message}")
+            }
+            hermes_tools::messaging::PeerError::Rejected { status, error } => {
+                bail!(
+                    "Peer '{peer_name}' rejected the request{}: {error}",
+                    status
+                        .map(|code| format!(" (HTTP {code})"))
+                        .unwrap_or_default()
+                )
+            }
+            hermes_tools::messaging::PeerError::AcceptedPending { detail, .. } => {
+                eprintln!("{detail}");
+                std::process::exit(1)
+            }
+            other => bail!("{other}"),
+        },
+    }
+}
+
+pub async fn run(root: &Path, action: Option<PeerAction>) -> Result<()> {
     match action {
         None => list(root),
         Some(PeerAction::Add {
@@ -227,7 +409,11 @@ pub fn run(root: &Path, action: Option<PeerAction>) -> Result<()> {
         }) => add(root, &name, &url, &key, &note),
         Some(PeerAction::List) => list(root),
         Some(PeerAction::Remove { name }) => remove(root, &name),
-        Some(PeerAction::Dm { .. }) => remote_parity("dm"),
+        Some(PeerAction::Dm {
+            target,
+            message,
+            json,
+        }) => dm(root, &target, message.as_deref(), json).await,
         Some(PeerAction::Run { .. }) => remote_parity("run"),
         Some(PeerAction::Status { .. }) => remote_parity("status"),
         Some(PeerAction::Stop { .. }) => remote_parity("stop"),

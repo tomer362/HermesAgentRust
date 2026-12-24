@@ -142,31 +142,69 @@ with `include_str!`; CI needs no Node toolchain.
   session store, with 10 s keepalives, cancellation on disconnect, and the
   existing concurrency-slot limit. Turns stamp `source=api_server`.
 - **WebSocket chat (`/api/ws`)**: upgrades authenticate with a single-use
-  `?ticket=` from `POST /api/auth/ws-ticket` (or `?token=` deployment token /
-  bearer / session cookie fallback). The socket is bridged to the existing
-  `hermes-rpc` JSON-RPC dispatcher (`gateway.ready`, `session.create`,
+  ticket from `POST /api/auth/ws-ticket` offered as `?ticket=` or in the
+  `hermes-gateway-ticket.<ticket>` subprotocol (selecting the public
+  `hermes-gateway` protocol), or with `?token=` deployment token / bearer /
+  session cookie fallback, or `?internal=` process-lifetime credential for
+  server-spawned TUI children. Tickets can be minted for one socket
+  (`?socket=gateway|ws|pty|console|pub|events`) and the served profile
+  (`?profile=`), and cookie-session tickets stop working after logout; open
+  sockets admitted by a cookie session close with 4401 when that session logs
+  out. `?profile=` on the shared socket routes accepts only the served profile
+  (403 `profile_scope_mismatch` otherwise). The socket is bridged to the
+  existing `hermes-rpc` JSON-RPC dispatcher (`gateway.ready`, `session.create`,
   `session.resume`, `prompt.submit` streaming `message.start`/`message.delta`/
   `message.complete`, `session.events.since` replay, stop/steer, approvals),
   with 16 MiB frame cap, bounded per-connection mailbox, bounded replay ring,
   and a 64-session live-session cap that evicts idle unsubscribed sessions or
   refuses with `SESSION_BUSY`. 32 concurrent dashboard WS connections max.
 - **WebSocket event channels (`/api/pub`, `/api/events`)**: same ticket /
-  token / cookie / bearer auth gate and host guard. `?channel=` must match
-  `A-Za-z0-9._-` (1-128 chars). `/api/pub` accepts bounded text/binary frames
-  (1 MiB) and fans them out over `/api/events` subscribers on the same channel
-  (bounded 64-frame broadcast buffer, 256 channels, 64 subscribers/channel,
-  32 concurrent sidecar sockets; slow subscribers receive a `lagged` JSON
-  frame). Channels are cleaned up when their last subscriber leaves.
-- **WebSocket PTY (`/api/pty`)**: same ticket/cookie/bearer auth gate; bridges
-  the local `hermes-exec` PTY backend to binary output frames and text/binary
-  input, consumes `\x1b[RESIZE:cols;rows]` and JSON `resize`/`cancel`/`input`
-  controls, supports optional `?command=` (default interactive shell) and
-  validated `?cwd=`, caps frames (128 KiB), input (64 KiB), output (4 MiB) and
-  concurrent terminals (4), and kills the process group on disconnect/cancel.
-- **WebSocket console (`/api/console`)**: same auth gate; JSON ready/ping/pong/
-  input/command/output/complete/error/cancel frames over the local terminal
-  backend, 60 s command timeout, 4 KiB command cap, 50k output-char cap and
-  per-connection cancellation that kills the process. 4 concurrent consoles.
+  token / cookie / bearer auth gate and host guard, socket/profile ticket
+  scoping and logout revocation; `/api/pub` also accepts the internal
+  credential used by PTY children, while `/api/events` does not. `?channel=`
+  must match `A-Za-z0-9._-` (1-128 chars). `/api/pub` accepts bounded
+  text/binary frames (1 MiB) and fans them out over `/api/events` subscribers
+  on the same channel (bounded 64-frame broadcast buffer, 256 channels, 64
+  subscribers/channel, 32 concurrent sidecar sockets; slow subscribers receive
+  a `lagged` JSON frame). Channels are cleaned up when their last subscriber
+  leaves.
+- **Workspace picker (`GET /api/chat/workspaces`)**: authenticated profile-
+  scoped listing of the profile's `projects.db` projects/folders and cached
+  `discovered_repos`, plus `default_cwd`, `home` and `scan_enabled`. `?cwd=`
+  on `/api/pty` is validated through the same picker (`~`/relative expansion,
+  missing paths fail closed 400).
+- **WebSocket PTY (`/api/pty`)**: same ticket/cookie/bearer auth gate plus
+  profile scope (`?profile=`, sibling directories supported for spawned
+  children via `HERMES_HOME`); bridges the injectable local `hermes-exec` PTY
+  runner to binary output frames and text/binary input, consumes
+  `\x1b[RESIZE:cols;rows]` and JSON `resize`/`cancel`/`input` controls,
+  optional `?command=` (default interactive shell), validated `?cwd=`, initial
+  `?cols=`/`?rows=` dimensions (clamped, wired to the PTY size query responder),
+  caps frames (128 KiB), input (64 KiB), output (4 MiB) and concurrent
+  terminals (4). Keep-alive connections (`?attach=token`) register a PTY in a
+  bounded registry (16 sessions, 30 min detached TTL, 1 MiB xterm replay ring),
+  replay buffered output on reattach, force a TUI redraw (`\x0c`) on reuse,
+  supersede old viewers with 4409, close stalled viewers 1001 / stalled input
+  1013, close child EOF 4410, serialize input writes so a takeover never kills
+  the replacement viewer, and kill the process group on legacy disconnect,
+  registry eviction or shutdown. `?channel=` allocates a per-channel active-
+  session marker file (`HERMES_TUI_ACTIVE_SESSION_FILE`, reused across
+  reconnects, `fresh=1` clears stale state, cleanup on PTY close), sends the
+  implicit `{"type":"resume"}` control frame, and passes
+  `HERMES_TUI_SIDECAR_URL` (`/api/pub`) + `HERMES_TUI_GATEWAY_URL`
+  (`/api/ws`) + `HERMES_PTY_HOST=dashboard`. The Rust TUI writes the active
+  session marker and mirrors gateway event frames to the sidecar URL.
+- **WebSocket console (`/api/console`)**: same auth gate plus profile scope
+  (`?profile=`, ready frame names the requested profile); curated
+  `HermesConsoleEngine` subset (`help`, `history`, `clear`, `exit`/`quit`,
+  `status`, `version`, `profile`, `config show`/`path`/`set`,
+  `sessions list`/`stats`/`rename`, `logs`), confirmation flow for mutating
+  commands (`confirm_required`/matching `confirm`/`cancel`), upstream clear and
+  exit statuses/close, blocked interactive/destructive commands, output cap and
+  redaction. Non-Hermes-curated lines fall back to the injectable terminal
+  runner (preserving the previous shell console behavior), with 60 s timeout,
+  4 KiB command cap, 50k output-char cap and per-connection cancellation.
+  4 concurrent consoles.
 - **Models / providers**: `GET /api/model/options` (also `/api/providers` and
   `/api/models`): canonical provider catalog with curated models, credential
   presence resolved through the profile's layered `.env` (`ProfileEnv`) plus
@@ -252,22 +290,30 @@ with `include_str!`; CI needs no Node toolchain.
   reject an expired record).
 - **WebSocket chat limits**: `/api/ws` always uses the in-process `hermes-rpc`
   profile backend (`source=tui`, `tui_gateway` method surface) rather than the
-  dashboard's SSE runtime path, and has no profile binding, host-terminal/audio
-  socket ticket scoping, close-time socket revocation on logout for already-open
-  sockets, subprotocol ticket transport (`hermes-gateway-ticket.*`) or
-  `?internal=` server credential. Failure before upgrade returns HTTP 401
-  rather than Starlette's pre-accept close codes. `/api/pub`/`/api/events` are
-  channel fan-out sidecars only; the PTY child does not yet publish its
-  `tui_gateway` emits into `/api/pub`, and subscriptions are process-local (no
-  cross-gateway relay).
-- **PTY/console limits**: `/api/pty` launches the local shell/`?command=`
-  rather than the Node `hermes --tui` child; no keep-alive PTY registry,
-  reattach, active-session marker file, workspace picker, terminal-size query
-  responder configuration, xterm replay ring, or stalled-input takeover.
-  `/api/console` does not port `HermesConsoleEngine`'s curated commands,
-  confirmations, `clear`/`exit` statuses or in-process profile/tool scope; it
-  runs each line as a local shell command through the terminal backend and
-  emits upstream-shaped ready/output/complete/error frames.
+  dashboard's SSE runtime path, so `?profile=` scoping accepts only the served
+  profile and tickets bound to a sibling profile fail closed. Host-terminal /
+  audio socket routes (and their own-ticket refusal rules) are not ported;
+  `/api/pub`/`/api/events` remain channel fan-out sidecars with process-local
+  subscriptions (no cross-gateway relay). Failure before upgrade returns HTTP
+  401/403 rather than Starlette's pre-accept close codes. Logout revocation
+  tracks sockets admitted directly or via tickets minted under a cookie session;
+  it does not model the Webapp browser-credential generation rotation flow.
+  `/api/ws` closes on logout/peer teardown and drains pending RPC work, but
+  close-time `close_on_disconnect` session reaping is not ported. See
+  `docs/parity/DASHBOARD_PTY_RELAY_PARITY.md` for the full bounded notes.
+- **PTY/console/workspace limits**: `/api/pty` still launches the local
+  shell/`?command=` rather than the Node `hermes --tui` child, and keep-alive
+  sessions are reaped lazily on attach/eviction/shutdown (no background reaper
+  ticker or detached-lease holder-pid orphan scan); replay is the full bounded
+  ring (no slow-link replay halving/stall backoff) and marker files live in the
+  OS temp directory. `/api/console` ports a curated subset of
+  `HermesConsoleEngine` commands and profile scope, not the full CLI family
+  registry or in-process agent interrupt scope; unknown non-Hermes lines fall
+  back to the local shell runner instead of being rejected as unsupported.
+  Workspaces expose cached project/repo rows only (no disk repo scan or
+  session-derived roots) and the listener still serves one profile for
+  RPC/chat while console/PTY/workspace views may read a sibling profile
+  directory.
 - **One profile per listener**: no `?profile=` switching; the dashboard reads and
   writes the profile served by this gateway only. Profile administration routes
   manage the host's profile directory/active marker, but the running listener
