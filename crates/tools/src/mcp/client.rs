@@ -13,18 +13,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot};
 use tokio::task::JoinHandle;
 
 use super::config::{LifecycleConfig, ServerConfig};
 use super::content::{CallToolResult, sanitize_error, tool_error_json, truncate_mcp_text_result};
 use super::interactive::{
-    ElicitationHandler, ElicitationRequest, SamplingHandler, SamplingRequest,
+    ElicitationHandler, ElicitationRequest, SamplingHandler, SamplingRequest, ServerRequestHandler,
     validate_sampling_response,
 };
+use super::protocol::FrameTransport;
 use super::schema::{strip_unicode_tags, strip_unicode_tags_deep};
 use super::transport::{HttpTransport, RemoteTransport, is_streamable_http_rejection};
 
@@ -45,6 +47,8 @@ pub struct ClientOptions {
     pub elicitation: Option<Arc<dyn ElicitationHandler>>,
     /// Consent gate for `subscribe_event`; absent fails closed (approval unavailable).
     pub events_consent: Option<Arc<dyn super::events::EventsConsentHandler>>,
+    /// Optional fallback handler for other server-initiated request methods.
+    pub server_requests: Option<Arc<dyn ServerRequestHandler>>,
 }
 
 impl std::fmt::Debug for ClientOptions {
@@ -54,6 +58,7 @@ impl std::fmt::Debug for ClientOptions {
             .field("sampling", &self.sampling.is_some())
             .field("elicitation", &self.elicitation.is_some())
             .field("events_consent", &self.events_consent.is_some())
+            .field("server_requests", &self.server_requests.is_some())
             .finish()
     }
 }
@@ -729,10 +734,37 @@ async fn dispatch_server_request(
                 })?;
             Ok(response.to_json())
         }
-        _ => Err((
-            JSONRPC_METHOD_NOT_FOUND,
-            format!("Method not found: {method}"),
-        )),
+        _ => {
+            let Some(handler) = options.server_requests.as_ref() else {
+                return Err((
+                    JSONRPC_METHOD_NOT_FOUND,
+                    format!("Method not found: {method}"),
+                ));
+            };
+            let response =
+                tokio::time::timeout(Duration::from_secs(60), handler.handle(method, params))
+                    .await
+                    .map_err(|_| {
+                        (
+                            JSONRPC_INTERNAL_ERROR,
+                            "Server request handler timed out".to_owned(),
+                        )
+                    })?
+                    .map_err(|error| {
+                        let message = sanitize_error(&error.to_string());
+                        match error {
+                            McpError::Rpc { code, .. } => (code, message),
+                            _ => (JSONRPC_INTERNAL_ERROR, message),
+                        }
+                    })?;
+            if !response.is_object() && !response.is_null() {
+                return Err((
+                    JSONRPC_INTERNAL_ERROR,
+                    "Server request handler response must be a JSON object".to_owned(),
+                ));
+            }
+            Ok(response)
+        }
     }
 }
 
@@ -816,6 +848,39 @@ pub(super) fn rpc_error_from(error: &Value) -> McpError {
     }
 }
 
+/// Stdio byte-frame transport: newline-delimited JSON-RPC over the child's pipes.
+struct StdioTransport {
+    stdin: AsyncMutex<ChildStdin>,
+    stdout: AsyncMutex<BufReader<ChildStdout>>,
+}
+
+#[async_trait]
+impl FrameTransport for StdioTransport {
+    async fn send_frame(&self, frame: Vec<u8>) -> Result<(), McpError> {
+        let mut stdin = self.stdin.lock().await;
+        stdin
+            .write_all(&frame)
+            .await
+            .map_err(|error| McpError::Transport(format!("write MCP frame failed: {error}")))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|error| McpError::Transport(format!("flush MCP stdin failed: {error}")))
+    }
+
+    async fn recv_frame(&self) -> Result<Option<Vec<u8>>, McpError> {
+        let mut reader = self.stdout.lock().await;
+        read_frame(&mut *reader, MAX_FRAME_BYTES)
+            .await
+            .map_err(McpError::Protocol)
+    }
+
+    async fn close(&self) {
+        let mut stdin = self.stdin.lock().await;
+        let _ = stdin.shutdown().await;
+    }
+}
+
 type PendingMap = Mutex<HashMap<u64, oneshot::Sender<Result<Value, McpError>>>>;
 
 fn fail_pending(pending: &PendingMap, closed: &Mutex<Option<McpError>>, error: McpError) {
@@ -835,12 +900,125 @@ fn fail_pending(pending: &PendingMap, closed: &Mutex<Option<McpError>>, error: M
     }
 }
 
+/// Process one incoming server frame: server-initiated request (sampling/elicitation/custom),
+/// notification broadcast, or response matched to a pending request id.
+async fn handle_incoming_frame(
+    frame: Vec<u8>,
+    pending: &Arc<PendingMap>,
+    notifications: &broadcast::Sender<McpNotification>,
+    options: &ClientOptions,
+    transport: &Arc<dyn FrameTransport>,
+) -> Result<(), McpError> {
+    if frame.iter().all(u8::is_ascii_whitespace) {
+        return Ok(());
+    }
+    let text = String::from_utf8_lossy(&frame);
+    let message: Value = serde_json::from_str(&text).map_err(|error| {
+        McpError::Protocol(format!("invalid JSON-RPC frame from MCP server: {error}"))
+    })?;
+    let id = message.get("id").cloned();
+    let method = message.get("method").and_then(Value::as_str);
+    if let Some(method) = method {
+        if let Some(id) = id
+            && !id.is_null()
+        {
+            // Server-initiated request (sampling/elicitation/custom). Unsupported
+            // methods answer method-not-found.
+            let method = method.to_owned();
+            let params = message.get("params").cloned().unwrap_or(Value::Null);
+            let options = options.clone();
+            let transport = Arc::clone(transport);
+            tokio::spawn(async move {
+                let outcome = dispatch_server_request(&method, &params, &options).await;
+                let reply = match outcome {
+                    Ok(result) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": result
+                    }),
+                    Err((code, message)) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {"code": code, "message": message}
+                    }),
+                };
+                if let Ok(mut line) = serde_json::to_vec(&reply) {
+                    line.push(b'\n');
+                    let _ = transport.send_frame(line).await;
+                }
+            });
+        } else {
+            let notification = McpNotification {
+                method: method.to_owned(),
+                params: message.get("params").cloned(),
+            };
+            let _ = notifications.send(notification);
+        }
+        return Ok(());
+    }
+    let Some(id) = id else { return Ok(()) };
+    let key = id
+        .as_u64()
+        .or_else(|| id.as_str().and_then(|text| text.parse().ok()));
+    let Some(key) = key else { return Ok(()) };
+    let outcome = if let Some(error) = message.get("error") {
+        Err(rpc_error_from(error))
+    } else {
+        Ok(message.get("result").cloned().unwrap_or(Value::Null))
+    };
+    let sender = pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&key);
+    if let Some(sender) = sender {
+        let _ = sender.send(outcome);
+    }
+    Ok(())
+}
+
+fn spawn_frame_reader(
+    transport: Arc<dyn FrameTransport>,
+    options: ClientOptions,
+    close_message: &'static str,
+    pending: Arc<PendingMap>,
+    closed: Arc<Mutex<Option<McpError>>>,
+    notifications: broadcast::Sender<McpNotification>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match transport.recv_frame().await {
+                Ok(Some(frame)) => {
+                    if let Err(error) =
+                        handle_incoming_frame(frame, &pending, &notifications, &options, &transport)
+                            .await
+                    {
+                        fail_pending(&pending, &closed, error);
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    fail_pending(
+                        &pending,
+                        &closed,
+                        McpError::Closed(close_message.to_owned()),
+                    );
+                    break;
+                }
+                Err(error) => {
+                    fail_pending(&pending, &closed, error);
+                    break;
+                }
+            }
+        }
+    })
+}
+
 pub struct McpClient {
     server_name: String,
     config: ServerConfig,
     connect_timeout: Duration,
     tool_timeout: Duration,
-    stdin: Option<Arc<AsyncMutex<ChildStdin>>>,
+    framed: Option<Arc<dyn FrameTransport>>,
     child: Option<Child>,
     reader_task: Option<JoinHandle<()>>,
     stderr_task: Option<JoinHandle<()>>,
@@ -1004,6 +1182,60 @@ impl McpClient {
         }
     }
 
+    /// Connect using an injectable frame transport (in-memory/scripted fake server) instead
+    /// of spawning stdio or opening HTTP. The config still supplies timeouts and lifecycle
+    /// settings; `url`/`command` are ignored.
+    pub async fn connect_with_transport(
+        server_name: impl Into<String>,
+        config: &ServerConfig,
+        transport: Arc<dyn FrameTransport>,
+        options: ClientOptions,
+    ) -> Result<Self, McpError> {
+        let server_name = server_name.into();
+        if !config.enabled {
+            return Err(McpError::Config(format!(
+                "MCP server '{server_name}' is disabled"
+            )));
+        }
+        let pending: Arc<PendingMap> = Arc::new(Mutex::new(HashMap::new()));
+        let closed: Arc<Mutex<Option<McpError>>> = Arc::new(Mutex::new(None));
+        let (notifications, _) = broadcast::channel(32);
+        let reader_task = spawn_frame_reader(
+            Arc::clone(&transport),
+            options.clone(),
+            "MCP server closed its transport",
+            Arc::clone(&pending),
+            Arc::clone(&closed),
+            notifications.clone(),
+        );
+        let mut client = Self {
+            server_name,
+            config: config.clone(),
+            connect_timeout: config.connect_timeout,
+            tool_timeout: config.tool_timeout,
+            framed: Some(transport),
+            child: None,
+            reader_task: Some(reader_task),
+            stderr_task: None,
+            pending,
+            closed,
+            stderr_tail: Arc::new(Mutex::new(Vec::new())),
+            remote: None,
+            next_id: AtomicU64::new(1),
+            initialize_result: None,
+            options,
+            notifications,
+            tools_list_meta: Mutex::new(ToolsListMeta::default()),
+        };
+        match client.initialize().await {
+            Ok(_) => Ok(client),
+            Err(error) => {
+                client.shutdown().await;
+                Err(error)
+            }
+        }
+    }
+
     /// Connect with bounded initial retries/backoff for transient failures (permanent config,
     /// URL and auth errors fail immediately).
     pub async fn connect_with_retry(
@@ -1046,7 +1278,7 @@ impl McpClient {
             config: config.clone(),
             connect_timeout: config.connect_timeout,
             tool_timeout: config.tool_timeout,
-            stdin: None,
+            framed: None,
             child: None,
             reader_task: None,
             stderr_task: None,
@@ -1089,6 +1321,32 @@ impl McpClient {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some()
+    }
+
+    /// Whether the MCP `initialize` handshake has completed.
+    pub fn is_initialized(&self) -> bool {
+        self.initialize_result.is_some()
+    }
+
+    /// Negotiated protocol version after `initialize`.
+    pub fn protocol_version(&self) -> Option<&str> {
+        self.initialize_result
+            .as_ref()
+            .map(|result| result.protocol_version.as_str())
+    }
+
+    /// Server capabilities advertised by `initialize`.
+    pub fn capabilities(&self) -> Option<&Value> {
+        self.initialize_result
+            .as_ref()
+            .and_then(|result| result.capabilities.as_ref())
+    }
+
+    /// Server implementation info advertised by `initialize`.
+    pub fn server_info(&self) -> Option<&Value> {
+        self.initialize_result
+            .as_ref()
+            .and_then(|result| result.server_info.as_ref())
     }
 
     pub fn config(&self) -> &ServerConfig {
@@ -1193,7 +1451,10 @@ impl McpClient {
 
         let pending: Arc<PendingMap> = Arc::new(Mutex::new(HashMap::new()));
         let closed: Arc<Mutex<Option<McpError>>> = Arc::new(Mutex::new(None));
-        let stdin = Arc::new(AsyncMutex::new(stdin));
+        let transport: Arc<dyn FrameTransport> = Arc::new(StdioTransport {
+            stdin: AsyncMutex::new(stdin),
+            stdout: AsyncMutex::new(BufReader::new(stdout)),
+        });
         let stderr_tail = Arc::new(Mutex::new(Vec::new()));
 
         let stderr_task = stderr.map(|stderr| {
@@ -1220,117 +1481,21 @@ impl McpClient {
         });
 
         let (notifications, _) = broadcast::channel(32);
-        let reader_pending = Arc::clone(&pending);
-        let reader_closed = Arc::clone(&closed);
-        let reader_notifications = notifications.clone();
-        let reader_options = options.clone();
-        let writer = Arc::clone(&stdin);
-        let reader_task = tokio::spawn(async move {
-            let mut reader = BufReader::new(stdout);
-            loop {
-                match read_frame(&mut reader, MAX_FRAME_BYTES).await {
-                    Ok(None) => {
-                        fail_pending(
-                            &reader_pending,
-                            &reader_closed,
-                            McpError::Closed("MCP server closed its stdout".to_owned()),
-                        );
-                        break;
-                    }
-                    Ok(Some(frame)) => {
-                        if frame.iter().all(u8::is_ascii_whitespace) {
-                            continue;
-                        }
-                        let text = String::from_utf8_lossy(&frame);
-                        let message: Value = match serde_json::from_str(&text) {
-                            Ok(value) => value,
-                            Err(error) => {
-                                fail_pending(
-                                    &reader_pending,
-                                    &reader_closed,
-                                    McpError::Protocol(format!(
-                                        "invalid JSON-RPC frame from MCP server: {error}"
-                                    )),
-                                );
-                                break;
-                            }
-                        };
-                        let id = message.get("id").cloned();
-                        let method = message.get("method").and_then(Value::as_str);
-                        if let Some(method) = method {
-                            if let Some(id) = id
-                                && !id.is_null()
-                            {
-                                // Server-initiated request (sampling/elicitation). Unsupported
-                                // methods still answer method-not-found.
-                                let method = method.to_owned();
-                                let params = message.get("params").cloned().unwrap_or(Value::Null);
-                                let options = reader_options.clone();
-                                let writer = Arc::clone(&writer);
-                                tokio::spawn(async move {
-                                    let outcome =
-                                        dispatch_server_request(&method, &params, &options).await;
-                                    let reply = match outcome {
-                                        Ok(result) => json!({
-                                            "jsonrpc": "2.0",
-                                            "id": id,
-                                            "result": result
-                                        }),
-                                        Err((code, message)) => json!({
-                                            "jsonrpc": "2.0",
-                                            "id": id,
-                                            "error": {"code": code, "message": message}
-                                        }),
-                                    };
-                                    if let Ok(mut line) = serde_json::to_vec(&reply) {
-                                        line.push(b'\n');
-                                        let mut stdin = writer.lock().await;
-                                        let _ = stdin.write_all(&line).await;
-                                        let _ = stdin.flush().await;
-                                    }
-                                });
-                            } else {
-                                // Relay notifications (tools/resources/prompts list_changed, logs).
-                                let notification = McpNotification {
-                                    method: method.to_owned(),
-                                    params: message.get("params").cloned(),
-                                };
-                                let _ = reader_notifications.send(notification);
-                            }
-                            continue;
-                        }
-                        let Some(id) = id else { continue };
-                        let key = id
-                            .as_u64()
-                            .or_else(|| id.as_str().and_then(|text| text.parse().ok()));
-                        let Some(key) = key else { continue };
-                        let outcome = if let Some(error) = message.get("error") {
-                            Err(rpc_error_from(error))
-                        } else {
-                            Ok(message.get("result").cloned().unwrap_or(Value::Null))
-                        };
-                        let sender = reader_pending
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .remove(&key);
-                        if let Some(sender) = sender {
-                            let _ = sender.send(outcome);
-                        }
-                    }
-                    Err(message) => {
-                        fail_pending(&reader_pending, &reader_closed, McpError::Protocol(message));
-                        break;
-                    }
-                }
-            }
-        });
+        let reader_task = spawn_frame_reader(
+            Arc::clone(&transport),
+            options.clone(),
+            "MCP server closed its stdout",
+            Arc::clone(&pending),
+            Arc::clone(&closed),
+            notifications.clone(),
+        );
 
         Ok(Self {
             server_name: server_name.to_owned(),
             config: config.clone(),
             connect_timeout: config.connect_timeout,
             tool_timeout: config.tool_timeout,
-            stdin: Some(stdin),
+            framed: Some(transport),
             child: Some(child),
             reader_task: Some(reader_task),
             stderr_task,
@@ -1453,20 +1618,15 @@ impl McpClient {
         let mut line = serde_json::to_vec(&Value::Object(message))
             .map_err(|error| McpError::Protocol(format!("encode MCP notification: {error}")))?;
         line.push(b'\n');
+        let Some(transport) = self.framed.clone() else {
+            return Err(McpError::Closed(
+                "MCP transport is not available".to_owned(),
+            ));
+        };
         let future = async {
-            let Some(stdin_handle) = &self.stdin else {
-                return Err(McpError::Closed(
-                    "MCP stdio transport is not available".to_owned(),
-                ));
-            };
-            let mut stdin = stdin_handle.lock().await;
-            stdin.write_all(&line).await.map_err(|error| {
+            transport.send_frame(line).await.map_err(|error| {
                 self.transport_error(format!("write MCP notification failed: {error}"))
-            })?;
-            stdin
-                .flush()
-                .await
-                .map_err(|error| self.transport_error(format!("flush MCP stdin failed: {error}")))
+            })
         };
         match tokio::time::timeout(timeout, future).await {
             Ok(result) => result,
@@ -1524,21 +1684,19 @@ impl McpClient {
             return Err(error);
         }
 
+        let Some(transport) = self.framed.clone() else {
+            self.pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&id);
+            return Err(McpError::Closed(
+                "MCP transport is not available".to_owned(),
+            ));
+        };
         let future = async {
-            {
-                let Some(stdin_handle) = &self.stdin else {
-                    return Err(McpError::Closed(
-                        "MCP stdio transport is not available".to_owned(),
-                    ));
-                };
-                let mut stdin = stdin_handle.lock().await;
-                stdin.write_all(&line).await.map_err(|error| {
-                    self.transport_error(format!("write MCP request '{method}' failed: {error}"))
-                })?;
-                stdin.flush().await.map_err(|error| {
-                    self.transport_error(format!("flush MCP request '{method}' failed: {error}"))
-                })?;
-            }
+            transport.send_frame(line).await.map_err(|error| {
+                self.transport_error(format!("write MCP request '{method}' failed: {error}"))
+            })?;
             receiver
                 .await
                 .unwrap_or_else(|_| Err(self.closed_error("MCP server closed before responding")))
@@ -1874,6 +2032,9 @@ impl McpClient {
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        }
+        if let Some(transport) = self.framed.take() {
+            transport.close().await;
         }
         if let Some(task) = self.reader_task.take() {
             task.abort();

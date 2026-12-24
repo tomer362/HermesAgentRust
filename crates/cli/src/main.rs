@@ -1244,6 +1244,9 @@ enum McpAction {
         /// Remote transport: streamable-http (default) or sse.
         #[arg(long, value_parser = ["http", "streamable-http", "sse"])]
         transport: Option<String>,
+        /// Known MCP preset name (e.g. codex) filling transport when omitted.
+        #[arg(long)]
+        preset: Option<String>,
     },
     /// Remove an MCP server entry by name.
     #[command(visible_alias = "rm")]
@@ -1283,6 +1286,26 @@ enum McpAction {
         /// Print stable JSON metadata for scripting.
         #[arg(long)]
         json: bool,
+    },
+    /// List built-in MCP presets usable with `hermes mcp add --preset`.
+    Presets {
+        /// Print stable JSON metadata for scripting.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List optional MCP catalog manifests available for install.
+    Catalog {
+        /// Print stable JSON metadata for scripting.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install a catalog MCP manifest by name (e.g. `hermes mcp install demo`).
+    Install {
+        /// Catalog entry name (or `official/<name>`).
+        identifier: String,
+        /// Credential/non-secret env values as KEY=VALUE.
+        #[arg(long, num_args = 0.., value_name = "KEY=VALUE")]
+        env: Vec<String>,
     },
 }
 
@@ -3570,6 +3593,7 @@ async fn run() -> Result<()> {
                 auth,
                 connect_timeout,
                 transport,
+                preset,
             } => {
                 let root = profiles.select(cli.profile.as_deref())?;
                 mcp_cmd::add(
@@ -3582,7 +3606,9 @@ async fn run() -> Result<()> {
                     auth.as_deref(),
                     connect_timeout,
                     transport.as_deref(),
-                )?;
+                    preset.as_deref(),
+                )
+                .await?;
             }
             McpAction::Remove { name } => {
                 let root = profiles.select(cli.profile.as_deref())?;
@@ -3620,6 +3646,20 @@ async fn run() -> Result<()> {
             McpAction::Logout { name, all } => {
                 let root = profiles.select(cli.profile.as_deref())?;
                 let code = mcp_cmd::logout(&root, name.as_deref(), all)?;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+            }
+            McpAction::Presets { json } => {
+                mcp_cmd::presets(json)?;
+            }
+            McpAction::Catalog { json } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                mcp_cmd::catalog(&root, json)?;
+            }
+            McpAction::Install { identifier, env } => {
+                let root = profiles.select(cli.profile.as_deref())?;
+                let code = mcp_cmd::install(&root, &identifier, &env)?;
                 if code != 0 {
                     std::process::exit(code);
                 }

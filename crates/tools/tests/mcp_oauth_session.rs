@@ -1,0 +1,487 @@
+#![forbid(unsafe_code)]
+
+//! Session-backed OAuth flow registry tests: loopback callback login, client-owned
+//! callback relay (`start` → `poll` → `callback`), ownership checks, cancellation, replay
+//! rejection and pending limits against a local fake authorization server.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use hermes_tools::mcp::{
+    OAuthConfig, OAuthFlowRegistry, TokenStorage, validate_client_redirect_uri,
+};
+use serde_json::{Value, json};
+
+#[derive(Clone, Default)]
+struct AuthState {
+    base: Arc<Mutex<String>>,
+    token_calls: Arc<AtomicUsize>,
+}
+
+async fn metadata(State(state): State<AuthState>) -> Json<Value> {
+    let base = state.base.lock().unwrap().clone();
+    Json(json!({
+        "issuer": base,
+        "authorization_endpoint": format!("{base}/authorize"),
+        "token_endpoint": format!("{base}/token"),
+        "registration_endpoint": format!("{base}/register"),
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": ["none"]
+    }))
+}
+
+async fn register(Json(body): Json<Value>) -> Json<Value> {
+    Json(json!({
+        "client_id": "session-client",
+        "redirect_uris": body["redirect_uris"],
+        "grant_types": body["grant_types"],
+        "response_types": body["response_types"],
+        "token_endpoint_auth_method": "none"
+    }))
+}
+
+async fn authorize() -> &'static str {
+    "authorize"
+}
+
+async fn token(State(state): State<AuthState>, body: String) -> Response {
+    let form = body
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .collect::<std::collections::HashMap<_, _>>();
+    if form.get("grant_type").copied() != Some("authorization_code") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "unsupported_grant_type"})),
+        )
+            .into_response();
+    }
+    let Some(code) = form.get("code").copied().filter(|code| !code.is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_grant"})),
+        )
+            .into_response();
+    };
+    state.token_calls.fetch_add(1, Ordering::SeqCst);
+    Json(json!({
+        "access_token": format!("access-{code}"),
+        "token_type": "Bearer",
+        "refresh_token": format!("refresh-{code}"),
+        "expires_in": 3600
+    }))
+    .into_response()
+}
+
+fn spawn_auth_server() -> String {
+    let state = AuthState::default();
+    let app = Router::new()
+        .route("/.well-known/oauth-authorization-server", get(metadata))
+        .route("/register", post(register))
+        .route("/token", post(token))
+        .route("/authorize", get(authorize))
+        .with_state(state.clone());
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            *state.base.lock().unwrap() = base.clone();
+            sender.send(base).unwrap();
+            axum::serve(listener, app).await.unwrap();
+        });
+    });
+    receiver.recv().unwrap()
+}
+
+fn query_value(url: &str, key: &str) -> String {
+    reqwest::Url::parse(url)
+        .unwrap()
+        .query_pairs()
+        .find_map(|(name, value)| (name == key).then(|| value.into_owned()))
+        .unwrap_or_else(|| panic!("missing {key} in {url}"))
+}
+
+async fn wait_status(
+    registry: &OAuthFlowRegistry,
+    home: &std::path::Path,
+    name: &str,
+    session_id: &str,
+    wanted: &str,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let poll = registry.poll_flow(home, name, session_id);
+        let status = poll["status"].as_str().unwrap_or("");
+        if status == wanted {
+            return poll;
+        }
+        if status == "error" && wanted != "error" {
+            panic!("flow errored while waiting for {wanted}: {poll}");
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {wanted}, last poll: {poll}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn client_callback_flow_relays_verifies_ownership_and_persists_tokens() {
+    let base = spawn_auth_server();
+    let home = tempfile::tempdir().unwrap();
+    let other_home = tempfile::tempdir().unwrap();
+    let registry = OAuthFlowRegistry::new();
+    let oauth = OAuthConfig::default();
+
+    let started = registry
+        .start_flow(
+            home.path(),
+            "remote",
+            &format!("{base}/mcp"),
+            &oauth,
+            Some("http://127.0.0.1:43210/callback"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(started.flow, "pkce");
+    assert!(
+        started.auth_url.starts_with(&format!("{base}/authorize")),
+        "{}",
+        started.auth_url
+    );
+    let state = query_value(&started.auth_url, "state");
+    assert_eq!(
+        query_value(&started.auth_url, "redirect_uri"),
+        "http://127.0.0.1:43210/callback"
+    );
+    let pending = registry.poll_flow(home.path(), "remote", &started.session_id);
+    assert_eq!(pending["status"], json!("pending"));
+    assert_eq!(pending["ok"], Value::Null);
+
+    // Ownership checks reject wrong server and wrong profile without cancelling the flow.
+    let wrong_server = registry.poll_flow(home.path(), "other", &started.session_id);
+    assert_eq!(wrong_server["status"], json!("error"));
+    assert!(
+        wrong_server["error_message"]
+            .as_str()
+            .unwrap()
+            .contains("server name mismatch"),
+        "{wrong_server}"
+    );
+    let wrong_profile = registry.poll_flow(other_home.path(), "remote", &started.session_id);
+    assert_eq!(wrong_profile["status"], json!("error"));
+    assert!(
+        wrong_profile["error_message"]
+            .as_str()
+            .unwrap()
+            .contains("profile mismatch"),
+        "{wrong_profile}"
+    );
+    assert_eq!(
+        registry.deliver_callback_flow(
+            other_home.path(),
+            "remote",
+            &started.session_id,
+            Some("c"),
+            Some(&state),
+            None,
+            None
+        )["ok"],
+        json!(false)
+    );
+    assert_eq!(
+        registry.deliver_callback_flow(
+            home.path(),
+            "other",
+            &started.session_id,
+            Some("c"),
+            Some(&state),
+            None,
+            None
+        )["ok"],
+        json!(false)
+    );
+    assert_eq!(
+        registry.deliver_callback_flow(
+            home.path(),
+            "remote",
+            &started.session_id,
+            None,
+            None,
+            None,
+            None
+        )["ok"],
+        json!(false)
+    );
+    assert_eq!(
+        registry.cancel_flow(other_home.path(), "remote", &started.session_id)["ok"],
+        json!(false)
+    );
+
+    let delivered = registry.deliver_callback_flow(
+        home.path(),
+        "remote",
+        &started.session_id,
+        Some("flow-code"),
+        Some(&state),
+        None,
+        None,
+    );
+    assert_eq!(
+        delivered,
+        json!({"ok": true, "session_id": started.session_id})
+    );
+    let approved = wait_status(
+        &registry,
+        home.path(),
+        "remote",
+        &started.session_id,
+        "approved",
+    )
+    .await;
+    assert_eq!(approved["tokens_present"], json!(true));
+    assert_eq!(approved["tools"], json!([]));
+    let storage = TokenStorage::new("remote", Some(home.path()));
+    let saved = storage.load_tokens().unwrap();
+    assert_eq!(saved.access_token, "access-flow-code");
+    assert_eq!(
+        storage.load_client_info().unwrap()["client_id"],
+        json!("session-client")
+    );
+
+    // Replay delivery is rejected, and cancelling an approved flow never revokes tokens.
+    let replay = registry.deliver_callback_flow(
+        home.path(),
+        "remote",
+        &started.session_id,
+        Some("flow-code"),
+        Some(&state),
+        None,
+        None,
+    );
+    assert_eq!(replay["ok"], json!(false));
+    let cancelled = registry.cancel_flow(home.path(), "remote", &started.session_id);
+    assert_eq!(cancelled, json!({"ok": true, "status": "approved"}));
+    assert!(storage.has_cached_tokens());
+}
+
+#[tokio::test]
+async fn loopback_flow_completes_and_cancel_is_scoped_and_releases_slot() {
+    let base = spawn_auth_server();
+    let home = tempfile::tempdir().unwrap();
+    let other_home = tempfile::tempdir().unwrap();
+    let registry = OAuthFlowRegistry::new();
+    let oauth = OAuthConfig::default();
+
+    // Server-hosted loopback listener: drive the real callback request.
+    let started = registry
+        .start_flow(
+            home.path(),
+            "loopback",
+            &format!("{base}/mcp"),
+            &oauth,
+            None,
+        )
+        .await
+        .unwrap();
+    let redirect_uri = query_value(&started.auth_url, "redirect_uri");
+    let state = query_value(&started.auth_url, "state");
+    assert!(
+        redirect_uri.starts_with("http://127.0.0.1:"),
+        "{redirect_uri}"
+    );
+    let response = reqwest::Client::new()
+        .get(&redirect_uri)
+        .query(&[("code", "loop-code"), ("state", state.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let approved = wait_status(
+        &registry,
+        home.path(),
+        "loopback",
+        &started.session_id,
+        "approved",
+    )
+    .await;
+    assert_eq!(approved["tokens_present"], json!(true));
+    assert_eq!(
+        TokenStorage::new("loopback", Some(home.path()))
+            .load_tokens()
+            .unwrap()
+            .access_token,
+        "access-loop-code"
+    );
+
+    // Cancellation requires profile ownership, wakes the flow and lets the server restart.
+    let cancel_started = registry
+        .start_flow(
+            home.path(),
+            "cancelme",
+            &format!("{base}/mcp"),
+            &oauth,
+            Some("http://127.0.0.1:43211/callback"),
+        )
+        .await
+        .unwrap();
+    let wrong_profile =
+        registry.cancel_flow(other_home.path(), "cancelme", &cancel_started.session_id);
+    assert_eq!(wrong_profile["ok"], json!(false));
+    assert_eq!(
+        registry.poll_flow(home.path(), "cancelme", &cancel_started.session_id)["status"],
+        json!("pending")
+    );
+    let cancelled = registry.cancel_flow(home.path(), "cancelme", &cancel_started.session_id);
+    assert_eq!(cancelled["ok"], json!(true));
+    assert_eq!(cancelled["status"], json!("error"));
+    let after_cancel = registry.poll_flow(home.path(), "cancelme", &cancel_started.session_id);
+    assert_eq!(after_cancel["status"], json!("error"));
+    assert!(
+        after_cancel["error_message"]
+            .as_str()
+            .unwrap()
+            .contains("cancelled"),
+        "{after_cancel}"
+    );
+    assert_eq!(
+        registry.deliver_callback_flow(
+            home.path(),
+            "cancelme",
+            &cancel_started.session_id,
+            Some("late"),
+            Some("state"),
+            None,
+            None
+        )["ok"],
+        json!(false)
+    );
+    // Slot is free again after cancellation.
+    let retry = registry
+        .start_flow(
+            home.path(),
+            "cancelme",
+            &format!("{base}/mcp"),
+            &oauth,
+            Some("http://127.0.0.1:43211/callback"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        registry.cancel_flow(home.path(), "cancelme", &retry.session_id)["ok"],
+        json!(true)
+    );
+
+    // Duplicate pending name and pending cap fail cleanly.
+    let limited = OAuthFlowRegistry::with_limits(900.0, 1);
+    let first = limited
+        .start_flow(
+            home.path(),
+            "one",
+            &format!("{base}/mcp"),
+            &oauth,
+            Some("http://127.0.0.1:43212/callback"),
+        )
+        .await
+        .unwrap();
+    let duplicate = limited
+        .start_flow(
+            home.path(),
+            "one",
+            &format!("{base}/mcp"),
+            &oauth,
+            Some("http://127.0.0.1:43212/callback"),
+        )
+        .await
+        .unwrap_err();
+    assert!(duplicate.contains("already in progress"), "{duplicate}");
+    let cap = limited
+        .start_flow(
+            home.path(),
+            "two",
+            &format!("{base}/mcp"),
+            &oauth,
+            Some("http://127.0.0.1:43213/callback"),
+        )
+        .await
+        .unwrap_err();
+    assert!(cap.contains("Too many"), "{cap}");
+    assert_eq!(
+        limited.cancel_flow(home.path(), "one", &first.session_id)["ok"],
+        json!(true)
+    );
+
+    // Invalid redirect URIs and unsupported stdio-style config fail before registering.
+    let error = registry
+        .start_flow(
+            home.path(),
+            "badredir",
+            &format!("{base}/mcp"),
+            &oauth,
+            Some("http://evil.example.com:43210/callback"),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.contains("127.0.0.1"), "{error}");
+    assert!(validate_client_redirect_uri("http://127.0.0.1:43210").is_ok());
+}
+
+#[tokio::test]
+async fn failed_token_exchange_marks_flow_error_and_restores_state() {
+    let base = spawn_auth_server();
+    let home = tempfile::tempdir().unwrap();
+    let registry = OAuthFlowRegistry::new();
+    let started = registry
+        .start_flow(
+            home.path(),
+            "failure",
+            &format!("{base}/mcp"),
+            &OAuthConfig::default(),
+            Some("http://127.0.0.1:43214/callback"),
+        )
+        .await
+        .unwrap();
+    let state = query_value(&started.auth_url, "state");
+    // Wrong state is delivered into the paste seam; the login task validates state and errors.
+    let delivered = registry.deliver_callback_flow(
+        home.path(),
+        "failure",
+        &started.session_id,
+        Some("flow-code"),
+        Some("wrong-state"),
+        None,
+        None,
+    );
+    assert_eq!(delivered["ok"], json!(true));
+    let errored = wait_status(
+        &registry,
+        home.path(),
+        "failure",
+        &started.session_id,
+        "error",
+    )
+    .await;
+    assert!(
+        errored["error_message"]
+            .as_str()
+            .unwrap()
+            .contains("state mismatch"),
+        "{errored}"
+    );
+    assert!(!TokenStorage::new("failure", Some(home.path())).has_cached_tokens());
+    let _ = state;
+}

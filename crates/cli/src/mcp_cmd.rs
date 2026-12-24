@@ -5,10 +5,11 @@
 //! `--env` parsing, header-auth token flow (secret in profile `.env`, config keeps a
 //! `Bearer ${MCP_<NAME>_API_KEY}` reference), live connection probe, tool discovery and
 //! enable-all / select / cancel tool selection, save-anyway-disabled on probe failure, and
-//! `mcp test` exit codes (0 connected, 1 failed, 3 unknown), plus interactive OAuth
-//! `login`/`reauth`/`logout` (browser PKCE loopback or RFC 8628 device flow, persistent token
-//! refresh/reauth). Curses checklists, catalog/presets and upstream's dashboard-mediated OAuth
-//! callback relay remain recorded gaps.
+//! `mcp test` exit codes (0 connected, 1 failed, 3 unknown), interactive OAuth
+//! `login`/`reauth`/`logout` (browser PKCE loopback or RFC 8628 device flow, persistent
+//! token refresh/reauth/quarantine), `--preset`/`presets`/`catalog`/`install` manifest
+//! presets and catalog entries, and `add --auth oauth` running the interactive login.
+//! Curses checklists and upstream's dashboard HTTP callback routes remain recorded gaps.
 
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -17,6 +18,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use hermes_config::credentials::ProfileEnv;
 use hermes_config::document as doc;
+use hermes_tools::mcp::catalog::{
+    build_server_config, builtin_presets, catalog_root, default_tools_filter, env_key_for_server,
+    find_preset, get_entry, inline_env_value, list_catalog_in,
+};
 use hermes_tools::mcp::{
     AuthorizationPrompt, DevicePrompt, ListedTool, LoginFlow, McpClient, PasteCallbackFn,
     ServerConfig, TokenStorage, login_authorization_code_with_paste, login_device,
@@ -75,21 +80,6 @@ fn servers(root: &Path) -> Result<serde_json::Map<String, Value>> {
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default())
-}
-
-fn env_key_for_server(name: &str) -> String {
-    let suffix: String = name
-        .to_uppercase()
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '_' {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    format!("MCP_{}_API_KEY", suffix.trim_matches('_'))
 }
 
 fn strip_bearer_prefix(token: &str) -> String {
@@ -304,25 +294,6 @@ fn configure_http_auth(
     entry: &mut Value,
 ) -> Result<bool> {
     println!();
-    if auth == Some("oauth") {
-        info(&format!("Starting OAuth flow for '{name}'..."));
-        let storage = TokenStorage::new(name, Some(root));
-        if storage.has_cached_tokens() {
-            entry["auth"] = json!("oauth");
-            success("OAuth configured (tokens will be refreshed on connect)");
-            return Ok(true);
-        }
-        warning(&format!(
-            "OAuth error: no cached OAuth token at {}; run `hermes mcp login {name}` to authorize",
-            storage.tokens_path().display()
-        ));
-        info("This server may not support OAuth.");
-        if !confirm("Continue without authentication?", true) {
-            info("Cancelled.");
-            return Ok(false);
-        }
-        return Ok(true);
-    }
     info(&format!(
         "Connecting to {}",
         hermes_tools::mcp::redact_url(url)
@@ -427,7 +398,7 @@ fn finish_probe_failure(name: &str, message: &str, entry: &mut Value, root: &Pat
 
 /// Add or replace one server entry.
 #[allow(clippy::too_many_arguments)]
-pub fn add(
+pub async fn add(
     root: &Path,
     name: &str,
     url: Option<&str>,
@@ -437,8 +408,41 @@ pub fn add(
     auth: Option<&str>,
     connect_timeout: Option<f64>,
     transport: Option<&str>,
+    preset: Option<&str>,
 ) -> Result<()> {
+    let preset_entry = match preset {
+        Some(preset_name) => match find_preset(preset_name) {
+            Some(preset) => Some(preset),
+            None => {
+                error(&format!("Unknown MCP preset: {preset_name}"));
+                info(&format!(
+                    "Available presets: {}",
+                    builtin_presets()
+                        .iter()
+                        .map(|preset| preset.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+                return Ok(());
+            }
+        },
+        None => None,
+    };
     let args = args.strip_prefix(&["--".to_owned()]).unwrap_or(args);
+    let mut url_owned = url.map(str::to_owned);
+    let mut command_owned = command.map(str::to_owned);
+    let mut args_owned = args.to_vec();
+    if let Some(preset) = &preset_entry
+        && url_owned.is_none()
+        && command_owned.is_none()
+    {
+        url_owned = preset.url.clone();
+        command_owned = preset.command.clone();
+        args_owned = preset.args.clone();
+    }
+    let url = url_owned.as_deref();
+    let command = command_owned.as_deref();
+    let args = args_owned.as_slice();
     let explicit_env = match parse_env_assignments(env) {
         Ok(parsed) => parsed,
         Err(message) => {
@@ -455,6 +459,7 @@ pub fn add(
         info("Examples:");
         info("  hermes mcp add ink --url \"https://mcp.ml.ink/mcp\"");
         info("  hermes mcp add github --command npx --args @modelcontextprotocol/server-github");
+        info("  hermes mcp add codex --preset codex");
         return Ok(());
     }
     if transport.is_some() && url.is_none() {
@@ -493,10 +498,21 @@ pub fn add(
     if !validate_or_warn(name, &entry) {
         return Ok(());
     }
-    if let Some(url) = url
-        && !configure_http_auth(root, name, url, auth, &mut entry)?
-    {
-        return Ok(());
+    if let Some(url) = url {
+        if auth == Some("oauth") {
+            if TokenStorage::new(name, Some(root)).has_cached_tokens() {
+                entry["auth"] = json!("oauth");
+                success("OAuth configured (tokens will be refreshed on connect)");
+            } else {
+                info(&format!("Starting OAuth flow for '{name}'..."));
+                entry["auth"] = json!("oauth");
+                if !login_one(root, name, &entry, None, false).await? {
+                    return Ok(());
+                }
+            }
+        } else if !configure_http_auth(root, name, url, auth, &mut entry)? {
+            return Ok(());
+        }
     }
     println!();
     println!("  Connecting to '{name}'...");
@@ -743,6 +759,222 @@ pub fn configure(root: &Path, name: &str) -> Result<()> {
     ));
     info("Run /reload mcp for changes to take effect.");
     Ok(())
+}
+
+/// List Nous-approved optional MCP catalog manifests (`HERMES_OPTIONAL_MCPS` or checkout dir).
+pub fn catalog(root: &Path, json: bool) -> Result<()> {
+    let (entries, diagnostics) = match catalog_root() {
+        Some(catalog_dir) => list_catalog_in(&catalog_dir),
+        None => (Vec::new(), Vec::new()),
+    };
+    let configured = servers(root)?;
+    if json {
+        let rows: Vec<Value> = entries
+            .iter()
+            .map(|entry| {
+                let existing = configured.get(&entry.name);
+                json!({
+                    "name": entry.name,
+                    "description": entry.description,
+                    "source": entry.source,
+                    "transport": entry.transport.kind.as_str(),
+                    "auth": entry.auth.kind,
+                    "requires": entry.required_env_keys(),
+                    "installed": existing.is_some(),
+                    "enabled": existing.is_some_and(entry_enabled),
+                    "connector_slug": entry.connector_slug,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string(&rows)?);
+        for diagnostic in &diagnostics {
+            eprintln!("warning: {}: {}", diagnostic.entry, diagnostic.message);
+        }
+        return Ok(());
+    }
+    for diagnostic in &diagnostics {
+        warning(&diagnostic.message);
+    }
+    if entries.is_empty() {
+        println!("No MCP catalog entries found.");
+        info("Set HERMES_OPTIONAL_MCPS to a directory of manifest.yaml entries to use a catalog.");
+        return Ok(());
+    }
+    println!("MCP Catalog:");
+    for entry in entries {
+        let status = match configured.get(&entry.name) {
+            None => "available",
+            Some(entry_value) if entry_enabled(entry_value) => "installed",
+            Some(_) => "installed, disabled",
+        };
+        let requires = entry.required_env_keys();
+        let requires = if requires.is_empty() {
+            String::new()
+        } else {
+            format!("  requires: {}", requires.join(", "))
+        };
+        println!(
+            "  {}  {}  {}  {}  [{status}]{requires}",
+            entry.name,
+            entry.transport.kind.as_str(),
+            entry.auth.kind,
+            entry.description
+        );
+    }
+    info("Install with: hermes mcp install <name>");
+    Ok(())
+}
+
+/// List built-in CLI presets accepted by `hermes mcp add --preset <name>`.
+pub fn presets(json: bool) -> Result<()> {
+    let presets = builtin_presets();
+    if json {
+        println!("{}", serde_json::to_string(&presets)?);
+        return Ok(());
+    }
+    println!("MCP Presets:");
+    for preset in presets {
+        let command = if let Some(url) = &preset.url {
+            url.clone()
+        } else {
+            let mut parts = vec![preset.command.unwrap_or_default()];
+            parts.extend(preset.args);
+            parts.join(" ")
+        };
+        println!("  {}  {}  — {}", preset.name, command, preset.description);
+    }
+    Ok(())
+}
+
+/// Install one manifest-backed catalog entry into `mcp_servers` without probing or spawning.
+pub fn install(root: &Path, identifier: &str, env: &[String]) -> Result<i32> {
+    let provided = match parse_env_assignments(env) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            error(&message);
+            return Ok(1);
+        }
+    };
+    let Some(entry) = get_entry(identifier) else {
+        error(&format!("Unknown MCP catalog entry: {identifier}"));
+        info("Run `hermes mcp catalog` to list available entries.");
+        return Ok(1);
+    };
+    if entry.install.is_some() {
+        error(&format!(
+            "Catalog entry '{}' requires a git bootstrap install, which is not supported in this port",
+            entry.name
+        ));
+        return Ok(1);
+    }
+    let profile_env = ProfileEnv::load(root);
+    let configured = servers(root)?;
+    let existing = configured.get(&entry.name).cloned();
+    let mut values: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut missing = Vec::new();
+    for spec in &entry.auth.env {
+        let from_args = provided
+            .get(&spec.name)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let value = from_args
+            .clone()
+            .or_else(|| {
+                profile_env
+                    .resolve(&spec.name, |var| std::env::var(var).ok())
+                    .filter(|value| !value.is_empty())
+            })
+            .or_else(|| (!spec.default.is_empty()).then(|| spec.default.clone()));
+        if let Some(value) = value {
+            if spec.secret && from_args.is_some() {
+                crate::config_cmd::set_env_value(root, &spec.name, &value)?;
+            }
+            values.insert(spec.name.clone(), value);
+        } else if spec.required {
+            missing.push(spec.name.clone());
+        }
+    }
+    if !missing.is_empty() {
+        error(&format!(
+            "Missing required environment variable(s) for '{}': {}",
+            entry.name,
+            missing.join(", ")
+        ));
+        info(
+            "Provide them with --env KEY=VALUE or add them to the profile .env, then re-run `hermes mcp install`.",
+        );
+        return Ok(1);
+    }
+    let mut config = match build_server_config(&entry, None) {
+        Ok(config) => config,
+        Err(err) => {
+            error(&format!("Invalid catalog entry '{}': {err}", entry.name));
+            return Ok(1);
+        }
+    };
+    for spec in &entry.auth.env {
+        if !spec.secret
+            && let Some(value) = values.get(&spec.name)
+        {
+            inline_env_value(&mut config, &spec.name, value);
+        }
+    }
+    config["enabled"] = json!(true);
+    if let Some(existing) = &existing
+        && let Some(tools) = existing.get("tools")
+    {
+        config["tools"] = tools.clone();
+    } else if let Some(filter) = default_tools_filter(&entry) {
+        config["tools"] = filter;
+    }
+    if !validate_or_warn(&entry.name, &config) {
+        return Ok(1);
+    }
+    save_server(root, &entry.name, &config)?;
+    println!();
+    success(&format!(
+        "Installed '{}' to {}/config.yaml",
+        entry.name,
+        root.display()
+    ));
+    if entry.auth.kind == "oauth" {
+        if let Some(provider) = &entry.auth.provider {
+            info(&format!(
+                "This MCP uses {provider} OAuth; run `hermes auth {provider}` if you have not authenticated."
+            ));
+        } else {
+            info(&format!(
+                "Run `hermes mcp login {}` to authorize this server.",
+                entry.name
+            ));
+        }
+    }
+    if !entry.post_install.trim().is_empty() {
+        for line in entry.post_install.lines() {
+            info(line);
+        }
+    }
+    Ok(0)
+}
+
+fn entry_enabled(entry: &Value) -> bool {
+    let enabled = entry
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let disabled = entry
+        .get("disabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    enabled && !disabled
+}
+
+fn has_any_oauth_state(storage: &TokenStorage) -> bool {
+    storage.has_cached_tokens()
+        || storage.client_info_path().exists()
+        || storage.metadata_path().exists()
+        || storage.quarantine_path().exists()
 }
 
 fn can_open_browser() -> bool {
@@ -1057,9 +1289,7 @@ pub fn logout(root: &Path, name: Option<&str>, all: bool) -> Result<i32> {
         let mut removed = 0usize;
         for server_name in names {
             let storage = TokenStorage::new(&server_name, Some(root));
-            let had_tokens = storage.has_cached_tokens()
-                || storage.client_info_path().exists()
-                || storage.metadata_path().exists();
+            let had_tokens = has_any_oauth_state(&storage);
             storage.remove(false);
             if had_tokens {
                 removed += 1;
@@ -1084,9 +1314,7 @@ pub fn logout(root: &Path, name: Option<&str>, all: bool) -> Result<i32> {
         ));
     }
     let storage = TokenStorage::new(name, Some(root));
-    let had_state = storage.has_cached_tokens()
-        || storage.client_info_path().exists()
-        || storage.metadata_path().exists();
+    let had_state = has_any_oauth_state(&storage);
     storage.remove(false);
     if had_state {
         success(&format!("Removed OAuth tokens/client for '{name}'"));
