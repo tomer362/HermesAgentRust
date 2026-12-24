@@ -14,20 +14,24 @@ pub mod client;
 pub mod clipboard;
 pub mod markdown;
 pub mod marker;
+pub mod math;
 pub mod protocol;
 pub mod sidecar;
+pub mod state;
 pub mod theme;
 pub mod transport;
 pub mod ui;
 
 pub use app::{
     App, AppOptions, ConnectionState, Effect, LocalAction, ModelOptionRow, ModelPickerState,
-    PanelState, PendingPrompt, PromptKind, RecoveryPlan, RequestTag, Role, SessionPickerState,
-    SlashCommandDef, StreamingTurn, TranscriptEntry, plan_gateway_recovery,
+    PanelState, PendingPrompt, PickerEditor, PromptKind, RecoveryPlan, RequestTag, Role,
+    SessionPickerState, SlashCommandDef, StreamingTurn, TranscriptEntry, TranscriptSearchState,
+    plan_gateway_recovery,
 };
 pub use client::{ClientIncoming, RpcClient, RpcConnection, spawn_client};
 pub use marker::write_active_session_file;
 pub use sidecar::SidecarPublisher;
+pub use state::TuiState;
 pub use theme::{Theme, ThemeName};
 pub use transport::{
     BoxedFrameIo, ChildStdioIo, FrameIo, StdioFrameIo, TransportError, WebSocketFrameIo,

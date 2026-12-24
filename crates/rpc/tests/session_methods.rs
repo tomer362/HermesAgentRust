@@ -365,3 +365,99 @@ async fn busy_admission_queues_steers_redirects_and_drains() {
         .await;
     assert_eq!(idle["result"]["status"], "rejected");
 }
+
+#[tokio::test]
+async fn stored_session_title_history_archive_and_include_archived_listing() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = write_fixture(
+        &dir,
+        r#"[{"reply": {"type": "text", "chunks": ["Hello"]}}]"#,
+    );
+    let server = RpcServer::with_fixture(dir.path().to_path_buf(), fixture);
+    let mut wire = Wire::connect(server).await;
+    let created = wire
+        .request("session.create", json!({"title": "Stored Original"}))
+        .await;
+    let sid = created["result"]["session_id"].as_str().unwrap().to_owned();
+    let submitted = wire
+        .request("prompt.submit", json!({"session_id": sid, "text": "hello"}))
+        .await;
+    assert_eq!(submitted["result"], json!({"status": "streaming"}));
+    let completions = wire.wait_completions(1).await;
+    assert_eq!(completions[0]["text"], "Hello");
+    let closed = wire
+        .request("session.close", json!({"session_id": sid}))
+        .await;
+    assert_eq!(closed["result"]["closed"], true);
+
+    // Stored (non-live) sessions support title read/rename and history export.
+    let read = wire
+        .request("session.title", json!({"session_id": sid}))
+        .await;
+    assert_eq!(read["result"]["title"], "Stored Original");
+    let renamed = wire
+        .request(
+            "session.title",
+            json!({"session_id": sid, "title": "Stored Rename"}),
+        )
+        .await;
+    assert_eq!(renamed["result"]["title"], "Stored Rename");
+    assert_eq!(renamed["result"]["pending"], false);
+    let read = wire
+        .request("session.title", json!({"session_id": sid}))
+        .await;
+    assert_eq!(read["result"]["title"], "Stored Rename");
+
+    let history = wire
+        .request("session.history", json!({"session_id": sid}))
+        .await;
+    assert_eq!(history["result"]["count"], 2);
+    assert_eq!(history["result"]["messages"][0]["text"], "hello");
+    assert_eq!(history["result"]["messages"][1]["text"], "Hello");
+
+    let archived = wire
+        .request(
+            "session.archive",
+            json!({"session_id": sid, "archived": true}),
+        )
+        .await;
+    assert_eq!(archived["result"]["archived"], true);
+    let listed = wire.request("session.list", json!({})).await;
+    assert!(
+        listed["result"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["id"] != sid)
+    );
+    let listed_all = wire
+        .request("session.list", json!({"include_archived": true}))
+        .await;
+    let row = listed_all["result"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == sid)
+        .expect("archived stored session listed with include_archived");
+    assert_eq!(row["archived"], true);
+    assert_eq!(row["pinned"], false);
+    assert_eq!(row["title"], "Stored Rename");
+
+    let unarchived = wire
+        .request(
+            "session.archive",
+            json!({"session_id": sid, "archived": false}),
+        )
+        .await;
+    assert_eq!(unarchived["result"]["archived"], false);
+    let listed_all = wire
+        .request("session.list", json!({"include_archived": true}))
+        .await;
+    let row = listed_all["result"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == sid)
+        .expect("unarchived row listed");
+    assert_eq!(row["archived"], false);
+}
