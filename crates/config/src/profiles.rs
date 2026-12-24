@@ -6,11 +6,23 @@ use anyhow::{Context, Result, bail, ensure};
 use tempfile::NamedTempFile;
 
 pub use crate::profile_config::{
-    CONFIG_MARKER, read_config, read_soul, set_approval_mode, set_config_value, unset_config_value,
+    AGENTS_FILE, CONFIG_MARKER, ENV_FILE, SOUL_FILE, read_config, read_soul, set_approval_mode,
+    set_config_value, unset_config_value,
 };
 
 pub(crate) const DEFAULT: &str = "default";
 const ACTIVE_MARKER: &str = "active_profile";
+
+/// Upstream `_PROFILE_IDENTITY_MARKERS`: a directory is a profile when it carries at least one of
+/// these regular files (legacy profiles created before `config.yaml` existed still list/resolve).
+const IDENTITY_MARKERS: [&str; 6] = [
+    CONFIG_MARKER,
+    ENV_FILE,
+    SOUL_FILE,
+    "profile.yaml",
+    "auth.json",
+    "state.db",
+];
 
 pub fn normalize_name(name: &str) -> Result<String> {
     normalize(name)
@@ -129,7 +141,7 @@ impl Profiles {
                 if name != DEFAULT
                     && normalize(&name).is_ok_and(|normalized| normalized == name)
                     && entry.file_type()?.is_dir()
-                    && regular_file(&entry.path().join(CONFIG_MARKER))
+                    && has_profile_identity(&entry.path())
                 {
                     names.push(name);
                 }
@@ -205,14 +217,80 @@ impl Profiles {
         let expected = self.named_base().with_context(missing)?.join(name);
         let resolved = fs::canonicalize(&expected).with_context(missing)?;
         ensure!(
-            resolved == expected
-                && resolved.is_dir()
-                && regular_file(&resolved.join(CONFIG_MARKER)),
+            resolved == expected && resolved.is_dir() && has_profile_identity(&resolved),
             "{}",
             missing()
         );
         Ok(resolved)
     }
+
+    /// Repair stale staging directories and identity files across named profiles (or one named
+    /// profile). Returns what changed; default is never modified.
+    pub fn repair(&self, name: Option<&str>) -> Result<RepairReport> {
+        let mut report = RepairReport::default();
+        let profiles_dir = self.root.join("profiles");
+        if !profiles_dir.try_exists()? {
+            return Ok(report);
+        }
+        let base = self.named_base()?;
+        let mut targets: Vec<(String, PathBuf)> = Vec::new();
+        if let Some(name) = name {
+            let canon = normalize(name)?;
+            ensure!(
+                canon != DEFAULT,
+                "Identity repair applies to named profiles only."
+            );
+            let dir = self.resolve(&canon)?;
+            targets.push((canon, dir));
+        } else {
+            for entry in fs::read_dir(&base)? {
+                let entry = entry?;
+                let Ok(canon) = entry.file_name().into_string() else {
+                    continue;
+                };
+                let path = entry.path();
+                let file_type = entry.file_type()?;
+                if file_type.is_dir() && normalize(&canon).is_ok_and(|n| n == canon) {
+                    if has_profile_identity(&path) {
+                        targets.push((canon, path));
+                    }
+                } else if file_type.is_dir()
+                    && canon.starts_with('.')
+                    && canon.contains(".staging-")
+                {
+                    // A crashed create's hidden staging tree is never listed; discard it.
+                    if fs::remove_dir_all(&path).is_ok() {
+                        report.removed_staging.push(path);
+                    }
+                }
+            }
+        }
+        targets.sort_by(|left, right| left.0.cmp(&right.0));
+        for (canon, dir) in targets {
+            let repaired = crate::profile_config::repair_identity_files(&dir)?;
+            if !repaired.is_empty() {
+                report.repaired.push((canon, repaired));
+            }
+        }
+        Ok(report)
+    }
+}
+
+/// Outcome of [`Profiles::repair`].
+#[derive(Debug, Default, PartialEq)]
+pub struct RepairReport {
+    pub repaired: Vec<(String, Vec<&'static str>)>,
+    pub removed_staging: Vec<PathBuf>,
+}
+
+/// Upstream `named_profile_has_identity`: one of the identity marker files exists (regular file
+/// or symlink) in the profile directory.
+pub fn has_profile_identity(dir: &Path) -> bool {
+    IDENTITY_MARKERS.iter().any(|marker| {
+        fs::symlink_metadata(dir.join(marker)).is_ok_and(|metadata| {
+            metadata.file_type().is_file() || metadata.file_type().is_symlink()
+        })
+    })
 }
 
 pub(crate) fn regular_file(path: &Path) -> bool {
@@ -307,6 +385,115 @@ mod seed_tests {
             assert_eq!(
                 fs::metadata(&path).unwrap().permissions().mode() & 0o777,
                 0o700
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_marker_profiles_list_resolve_and_repair() {
+        let dir = tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let profiles = Profiles::at(root.clone()).unwrap();
+        let legacy = root.join("profiles/legacy");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("SOUL.md"), "old persona").unwrap();
+        let stale = root.join("profiles/.legacy.staging-123");
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("partial"), "x").unwrap();
+        let listed = profiles.list(None).unwrap();
+        assert!(
+            listed.iter().any(|(name, _)| name == "legacy"),
+            "{listed:?}"
+        );
+        assert!(profiles.meta_dir("legacy").is_ok());
+        let report = profiles.repair(None).unwrap();
+        assert_eq!(report.removed_staging, vec![stale.clone()]);
+        assert!(!stale.exists());
+        assert_eq!(report.repaired.len(), 1);
+        assert_eq!(report.repaired[0].0, "legacy");
+        assert!(legacy.join("config.yaml").is_file());
+        assert!(legacy.join(".env").is_file());
+        assert_eq!(
+            fs::read_to_string(legacy.join("SOUL.md")).unwrap(),
+            "old persona"
+        );
+        assert!(profiles.resolve("legacy").is_ok());
+        assert_eq!(
+            crate::profile_config::backfill_profile_envs(&root.join("profiles")),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn repair_backfills_only_missing_env_placeholders() {
+        let dir = tempdir().unwrap();
+        let profiles = Profiles::at(dir.path().to_path_buf()).unwrap();
+        let path = profiles
+            .create_with(
+                "old",
+                &crate::profile_create::CreateOptions {
+                    no_skills: true,
+                    ..crate::profile_create::CreateOptions::default()
+                },
+            )
+            .unwrap();
+        fs::remove_file(path.join(".env")).unwrap();
+        fs::write(path.join("SOUL.md"), "custom soul").unwrap();
+        let report = profiles.repair(Some("old")).unwrap();
+        assert_eq!(report.repaired[0].1, vec!["seeded .env"]);
+        assert_eq!(
+            fs::read_to_string(path.join(".env")).unwrap(),
+            crate::profile_config::PLACEHOLDER_ENV
+        );
+        assert_eq!(
+            fs::read_to_string(path.join("SOUL.md")).unwrap(),
+            "custom soul"
+        );
+    }
+
+    #[test]
+    fn identity_text_write_preserves_mode_and_replaces_atomically() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("profile");
+        fs::create_dir_all(&path).unwrap();
+        crate::profile_config::write_soul(&path, "# One\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(path.join("SOUL.md"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o644
+            );
+            fs::set_permissions(path.join("SOUL.md"), fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        crate::profile_config::write_soul(&path, "# Two\n").unwrap();
+        assert_eq!(fs::read_to_string(path.join("SOUL.md")).unwrap(), "# Two\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(path.join("SOUL.md"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o640
+            );
+            std::os::unix::fs::symlink("elsewhere", path.join("AGENTS.md")).unwrap();
+        }
+        crate::profile_config::write_agents(&path, "rules").unwrap_or(());
+        #[cfg(unix)]
+        {
+            assert!(
+                fs::symlink_metadata(path.join("AGENTS.md"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "a symlinked identity file is refused, never overwritten through"
             );
         }
     }

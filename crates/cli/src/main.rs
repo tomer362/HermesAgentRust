@@ -2107,6 +2107,35 @@ enum ProfileAction {
     Rename { old_name: String, new_name: String },
     /// Show a profile's distribution manifest.
     Info { profile_name: String },
+    /// Export a profile to a tar.gz archive.
+    Export {
+        profile_name: String,
+        /// Output archive file (default: profile-exports/<name>-<timestamp>.tar.gz).
+        #[arg(short = 'o', long)]
+        output: Option<std::path::PathBuf>,
+    },
+    /// Import a profile from a tar.gz archive.
+    Import {
+        archive: std::path::PathBuf,
+        /// Profile name (default: inferred from the archive's top-level directory).
+        #[arg(long = "name")]
+        name: Option<String>,
+    },
+    /// Read or replace a profile's SOUL.md (or AGENTS.md with --agents).
+    Soul {
+        profile_name: String,
+        /// Set the file contents to this exact text.
+        #[arg(long, conflicts_with = "file")]
+        text: Option<String>,
+        /// Set the file contents from a local UTF-8 file.
+        #[arg(long, conflicts_with = "text")]
+        file: Option<std::path::PathBuf>,
+        /// Edit AGENTS.md instead of SOUL.md.
+        #[arg(long)]
+        agents: bool,
+    },
+    /// Backfill identity files and remove stale staging trees for named profiles.
+    Repair { profile_name: Option<String> },
 }
 
 #[derive(Subcommand)]
@@ -3028,6 +3057,30 @@ async fn run() -> Result<()> {
                 }
                 ProfileAction::Info { profile_name } => {
                     profile_cmd::guard(profile_info::info(profiles.state_root(), &profile_name))
+                }
+                ProfileAction::Export {
+                    profile_name,
+                    output,
+                } => profile_cmd::export(&profiles, &profile_name, output),
+                ProfileAction::Import { archive, name } => {
+                    profile_cmd::import(&profiles, &archive, name.as_deref())
+                }
+                ProfileAction::Soul {
+                    profile_name,
+                    text,
+                    file,
+                    agents,
+                } => profile_cmd::soul(
+                    &profiles,
+                    profile_cmd::SoulArgs {
+                        name: profile_name,
+                        text,
+                        file,
+                        agents,
+                    },
+                ),
+                ProfileAction::Repair { profile_name } => {
+                    profile_cmd::repair(&profiles, profile_name.as_deref())
                 }
             }
         }

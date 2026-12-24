@@ -833,3 +833,194 @@ async fn dashboard_profiles_clone_switch_delete_and_dry_run_guards() {
         .unwrap();
     assert_eq!(active["active"], "default");
 }
+
+#[tokio::test]
+async fn dashboard_profiles_soul_description_rename_export_import_routes() {
+    let (dir, root) = test_root();
+    let state_root = root.parent().unwrap().parent().unwrap().to_path_buf();
+    std::fs::write(
+        root.join("config.yaml"),
+        "model:\n  default: tester-model\n",
+    )
+    .unwrap();
+    let state = test_state(&root, dashboard(None), Arc::new(ScriptedRunner));
+    let (base, _server) = spawn_gateway(state).await;
+    let client = admin_client();
+
+    // Display-name rename for default keeps the canonical id.
+    let renamed_default = client
+        .patch(format!("{base}/api/profiles/default"))
+        .json(&json!({"new_name": "Main"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(renamed_default.status(), StatusCode::OK);
+    let body: Value = renamed_default.json().await.unwrap();
+    assert_eq!(body["name"], "default");
+    assert_eq!(body["display_name"], "Main");
+
+    // Soul GET/PUT distinguishes absent from empty and writes atomically.
+    let missing: Value = client
+        .get(format!("{base}/api/profiles/default/soul"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(missing, json!({"content": "", "exists": false}));
+    let put = client
+        .put(format!("{base}/api/profiles/default/soul"))
+        .json(&json!({"content": "# Root soul\n"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), StatusCode::OK);
+    let read: Value = client
+        .get(format!("{base}/api/profiles/default/soul"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(read, json!({"content": "# Root soul\n", "exists": true}));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(state_root.join("SOUL.md"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+    }
+    let missing_profile = client
+        .get(format!("{base}/api/profiles/ghost/soul"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_profile.status(), StatusCode::NOT_FOUND);
+
+    // Create a named profile, edit description/soul/desktop metadata, then rename it.
+    let created = client
+        .post(format!("{base}/api/profiles"))
+        .json(&json!({"name": "source", "description": "Source role"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::OK);
+    let description = client
+        .put(format!("{base}/api/profiles/source/description"))
+        .json(&json!({"description": "  Updated role  "}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(description.status(), StatusCode::OK);
+    let body: Value = description.json().await.unwrap();
+    assert_eq!(body["description"], "Updated role");
+    assert_eq!(body["description_auto"], false);
+    let soul = client
+        .put(format!("{base}/api/profiles/source/soul"))
+        .json(&json!({"content": "Source persona\n"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(soul.status(), StatusCode::OK);
+    std::fs::write(
+        state_root.join("profiles/source/desktop.json"),
+        "{\"theme\":\"slate\"}",
+    )
+    .unwrap();
+    let listed: Value = client
+        .get(format!("{base}/api/profiles"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let row = listed["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "source")
+        .unwrap();
+    assert_eq!(row["description"], "Updated role");
+
+    let renamed = client
+        .patch(format!("{base}/api/profiles/source"))
+        .json(&json!({"new_name": "renamed"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(renamed.status(), StatusCode::OK);
+    let body: Value = renamed.json().await.unwrap();
+    assert_eq!(body["name"], "renamed");
+    assert!(state_root.join("profiles/renamed/SOUL.md").is_file());
+    let conflict = client
+        .patch(format!("{base}/api/profiles/renamed"))
+        .json(&json!({"new_name": "tester"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    let serving = client
+        .patch(format!("{base}/api/profiles/tester"))
+        .json(&json!({"new_name": "other"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(serving.status(), StatusCode::CONFLICT);
+
+    // Export and import round-trip through the dashboard routes.
+    let archive = dir.path().join("renamed.tar.gz");
+    let exported = client
+        .post(format!("{base}/api/profiles/renamed/export"))
+        .json(&json!({"output": archive.display().to_string()}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exported.status(), StatusCode::OK);
+    let body: Value = exported.json().await.unwrap();
+    assert_eq!(body["archive"], archive.display().to_string());
+    assert!(archive.is_file());
+
+    let imported = client
+        .post(format!("{base}/api/profiles/import"))
+        .json(&json!({"archive": archive.display().to_string(), "name": "imported"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(imported.status(), StatusCode::OK);
+    let body: Value = imported.json().await.unwrap();
+    assert_eq!(body["name"], "imported");
+    assert_eq!(body["desktop"]["theme"], "slate");
+    assert!(state_root.join("profiles/imported/SOUL.md").is_file());
+    let overlay: Value = client
+        .get(format!("{base}/api/profiles/imported/desktop-overlay"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(overlay["exists"], true);
+    assert_eq!(overlay["desktop"]["theme"], "slate");
+    let missing_archive = client
+        .post(format!("{base}/api/profiles/import"))
+        .json(&json!({"archive": dir.path().join("nope.tar.gz").display().to_string()}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_archive.status(), StatusCode::NOT_FOUND);
+    let duplicate = client
+        .post(format!("{base}/api/profiles/import"))
+        .json(&json!({"archive": archive.display().to_string(), "name": "imported"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+}
