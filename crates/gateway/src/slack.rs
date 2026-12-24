@@ -548,12 +548,22 @@ pub struct SlackPlatform {
     native_stream_unsupported: Mutex<bool>,
     active_streams: Mutex<HashMap<(String, String, String), ActiveStream>>,
     approval_resolved: Mutex<HashMap<String, bool>>,
+    approval_requests: Mutex<HashMap<String, String>>,
+    approval_cards: Mutex<HashMap<String, SlackApprovalCard>>,
+    approval_registry: Mutex<Option<std::sync::Arc<crate::approval::ApprovalRegistry>>>,
     clarify_messages: Mutex<HashMap<String, (String, String, String)>>,
     clarify_resolved: Mutex<HashMap<String, bool>>,
     clarify_registry: Mutex<Option<std::sync::Arc<crate::clarify::ClarifyRegistry>>>,
     interaction_decisions: Mutex<Vec<Value>>,
     slash_contexts: Mutex<SlashContextMap>,
     reacting_messages: Mutex<HashSet<String>>,
+}
+
+#[derive(Clone)]
+struct SlackApprovalCard {
+    channel_id: String,
+    message_ts: String,
+    original_text: String,
 }
 
 impl SlackPlatform {
@@ -611,6 +621,9 @@ impl SlackPlatform {
             native_stream_unsupported: Mutex::new(false),
             active_streams: Mutex::default(),
             approval_resolved: Mutex::default(),
+            approval_requests: Mutex::default(),
+            approval_cards: Mutex::default(),
+            approval_registry: Mutex::default(),
             clarify_messages: Mutex::default(),
             clarify_resolved: Mutex::default(),
             clarify_registry: Mutex::default(),
@@ -3313,6 +3326,35 @@ impl SlackPlatform {
         smart_denied: bool,
         metadata: Option<&Value>,
     ) -> SendResult {
+        self.send_exec_approval_options(
+            chat_id,
+            command,
+            session_key,
+            description,
+            allow_permanent,
+            allow_session,
+            allow_once,
+            smart_denied,
+            None,
+            metadata,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_exec_approval_options(
+        &self,
+        chat_id: &str,
+        command: &str,
+        session_key: &str,
+        description: Option<&str>,
+        allow_permanent: bool,
+        allow_session: bool,
+        allow_once: bool,
+        smart_denied: bool,
+        request_id: Option<&str>,
+        metadata: Option<&Value>,
+    ) -> SendResult {
         if let Some(blocked) = self.outbound_blocked(chat_id) {
             return blocked;
         }
@@ -3325,6 +3367,12 @@ impl SlackPlatform {
             allow_once,
             smart_denied,
         );
+        let original_text = blocks
+            .first()
+            .and_then(|block| block.pointer("/text/text"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
         match self
             .post_interactive_blocks(chat_id, &text, blocks, metadata)
             .await
@@ -3336,6 +3384,24 @@ impl SlackPlatform {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .insert(ts.to_owned(), false);
+                    if let Some(request_id) = request_id.filter(|id| !id.is_empty()) {
+                        let channel_id = self.dm_target(chat_id).await;
+                        self.approval_requests
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(ts.to_owned(), request_id.to_owned());
+                        self.approval_cards
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(
+                                request_id.to_owned(),
+                                SlackApprovalCard {
+                                    channel_id,
+                                    message_ts: ts.to_owned(),
+                                    original_text: original_text.clone(),
+                                },
+                            );
+                    }
                 }
                 SendResult::ok(ts)
             }
@@ -3347,6 +3413,55 @@ impl SlackPlatform {
                 Self::failure(&error)
             }
         }
+    }
+
+    /// Send a shared Block Kit approval card bound to a live gateway approval request.
+    pub async fn send_approval_card(
+        &self,
+        chat_id: &str,
+        card: &crate::approval::ApprovalCard,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        self.send_exec_approval_options(
+            chat_id,
+            &card.command,
+            &card.session_key,
+            card.description.as_deref(),
+            card.allow_permanent,
+            card.allow_session,
+            card.allow_once,
+            card.smart_denied,
+            Some(&card.request_id),
+            metadata,
+        )
+        .await
+    }
+
+    async fn retire_approval_card_inner(&self, request_id: &str, notice: &str) {
+        let Some(card) = self
+            .approval_cards
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(request_id)
+        else {
+            return;
+        };
+        self.approval_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&card.message_ts);
+        self.approval_resolved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(card.message_ts.clone(), true);
+        self.finalize_interactive_message(
+            &card.channel_id,
+            &card.message_ts,
+            &card.original_text,
+            notice,
+            "Command approval request",
+        )
+        .await;
     }
 
     /// Send a Block Kit slash-command confirmation card.
@@ -3609,6 +3724,76 @@ impl SlackPlatform {
             _ => None,
         } {
             let key = msg_ts.clone();
+            let request_id = self
+                .approval_requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+                .cloned();
+            let registry = self
+                .approval_registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(registry) = registry.as_ref()
+                && let Some(request_id) = request_id.as_deref()
+            {
+                let resolution = match crate::approval::prompt_choice(choice) {
+                    Some((_, choice)) => {
+                        registry.resolve_request_for_actor(request_id, choice, user_id, &[], true)
+                    }
+                    None => Ok(None),
+                };
+                let pending = match resolution {
+                    Ok(Some(pending)) => pending,
+                    Ok(None) => return None,
+                    Err(refusal) => {
+                        eprintln!("[slack] Approval refused for {user_id}: {}", refusal.text());
+                        return None;
+                    }
+                };
+                self.approval_resolved
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(key.clone(), true);
+                self.approval_requests
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&key);
+                self.approval_cards
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(request_id);
+                let label = match choice {
+                    "once" => "Approved once",
+                    "session" => "Approved for session",
+                    "always" => "Approved permanently",
+                    _ => "Denied",
+                };
+                let decision_text = format!("{label} by {user_name}");
+                self.finalize_interactive_message(
+                    channel_id,
+                    &msg_ts,
+                    &original_text,
+                    &decision_text,
+                    "Command approval request",
+                )
+                .await;
+                let decision = json!({
+                    "kind": "approval",
+                    "action_id": action_id,
+                    "choice": choice,
+                    "session_key": pending.session_key,
+                    "user_id": user_id,
+                    "user_name": user_name,
+                    "channel_id": channel_id,
+                    "message_ts": msg_ts,
+                    "decision_text": decision_text,
+                    "authorized": true,
+                });
+                self.record_decision(decision.clone());
+                return Some(decision);
+            }
             let already = {
                 let mut resolved = self
                     .approval_resolved
@@ -4636,6 +4821,33 @@ impl Platform for SlackPlatform {
             .clarify_registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(registry);
+    }
+
+    fn attach_approval_registry(
+        &self,
+        registry: std::sync::Arc<crate::approval::ApprovalRegistry>,
+    ) {
+        *self
+            .approval_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(registry);
+    }
+
+    fn renders_approval_buttons(&self) -> bool {
+        true
+    }
+
+    async fn send_approval(
+        &self,
+        chat_id: &str,
+        card: &crate::approval::ApprovalCard,
+        metadata: Option<&Value>,
+    ) -> SendResult {
+        SlackPlatform::send_approval_card(self, chat_id, card, metadata).await
+    }
+
+    async fn retire_approval_card(&self, request_id: &str, notice: &str) {
+        self.retire_approval_card_inner(request_id, notice).await;
     }
 
     fn renders_clarify_buttons(&self) -> bool {
