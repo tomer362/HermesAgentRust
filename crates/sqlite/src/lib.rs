@@ -4074,13 +4074,41 @@ impl Session for SqliteSession {
         let path = self.db_path.clone();
         let id = self.id.to_string();
         let payload = guard.to_json().to_string();
+        let cooldown_until = (guard.cooldown_until > 0.0).then_some(guard.cooldown_until);
+        let cooldown_error = guard.cooldown_error.clone();
+        let fallback_streak = i64::from(guard.fallback_streak);
+        let ineffective_count = i64::from(guard.ineffective_count);
+        let recovery_deadline = (guard.recovery_deadline > 0.0).then_some(guard.recovery_deadline);
+        let overload_streak = i64::from(guard.overload_aborts);
         let lock = Arc::clone(&self.lock);
         tokio::task::spawn_blocking(move || {
             let _lock = lock;
-            connect(&path)?.execute(
+            let connection = connect(&path)?;
+            connection.execute(
                 "INSERT INTO compaction_guards(session_id, payload) VALUES (?1, ?2) \
                  ON CONFLICT(session_id) DO UPDATE SET payload = excluded.payload",
                 params![id, payload],
+            )?;
+            // Mirror the durable guard onto the upstream session metadata columns so Python
+            // snapshots and other surfaces observe the same cooldown / streak / breaker state.
+            connection.execute(
+                "UPDATE session_metadata SET \
+                 compression_failure_cooldown_until = ?2, \
+                 compression_failure_error = ?3, \
+                 compression_fallback_streak = ?4, \
+                 compression_ineffective_count = ?5, \
+                 compression_recovery_deadline = ?6, \
+                 compression_overload_streak = ?7 \
+                 WHERE session_id = ?1",
+                params![
+                    id,
+                    cooldown_until,
+                    cooldown_error,
+                    fallback_streak,
+                    ineffective_count,
+                    recovery_deadline,
+                    overload_streak
+                ],
             )?;
             Ok(())
         })

@@ -874,6 +874,15 @@ enum CompactionAction {
         wire_api: Option<String>,
         #[arg(long, default_value = "test-model")]
         wire_model: String,
+        /// Tail/summary strategy: lean (default) or legacy.
+        #[arg(long, default_value = "lean")]
+        tail_mode: String,
+        /// Legacy tail budget target ratio (`compression.target_ratio`).
+        #[arg(long, default_value_t = 0.20)]
+        target_ratio: f64,
+        /// Actionable user turns guaranteed in the tail.
+        #[arg(long, default_value_t = 1)]
+        min_tail_user_messages: usize,
     },
 }
 
@@ -2577,7 +2586,7 @@ async fn run() -> Result<()> {
                         session_scope: Some(id.as_str().to_owned()),
                         native: config.native.clone(),
                     });
-                    auxiliary::apply_for_native(
+                    let built = auxiliary::apply_for_native(
                         &root,
                         Some(id.as_str()),
                         built,
@@ -2585,6 +2594,12 @@ async fn run() -> Result<()> {
                         compression,
                         &custom_providers,
                         &config.native,
+                    );
+                    built.with_native_compaction(
+                        compression.codex_responses_native.unwrap_or(false),
+                        compression.codex_responses_compact_threshold,
+                        compaction.as_ref().map(|policy| policy.threshold_tokens()),
+                        compression.checkpoint_required.unwrap_or(false),
                     )
                 }
             };
@@ -2713,6 +2728,9 @@ async fn run() -> Result<()> {
                     today,
                     wire_api,
                     wire_model,
+                    tail_mode,
+                    target_ratio,
+                    min_tail_user_messages,
                 },
         } => compaction::plan(compaction::PlanArgs {
             messages,
@@ -2725,6 +2743,9 @@ async fn run() -> Result<()> {
             today,
             wire_api,
             wire_model,
+            tail_mode,
+            target_ratio,
+            min_tail_user_messages,
         })?,
         Action::Transcript { session } => {
             let root = profiles.select(cli.profile.as_deref())?;

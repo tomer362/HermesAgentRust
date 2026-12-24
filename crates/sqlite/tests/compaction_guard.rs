@@ -41,8 +41,48 @@ async fn compaction_guard_survives_a_reopen_and_is_per_session() {
     session.save_compaction_guard(&updated).await.unwrap();
     drop(session);
 
-    let reopened = SqliteSession::open(root.clone(), id, true).await.unwrap();
-    assert_eq!(reopened.compaction_guard().await.unwrap(), Some(updated));
+    let reopened = SqliteSession::open(root.clone(), id.clone(), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened.compaction_guard().await.unwrap(),
+        Some(updated.clone())
+    );
+    // The durable guard is mirrored onto the upstream session metadata columns.
+    let connection = rusqlite::Connection::open(root.join("sessions.sqlite3")).unwrap();
+    type GuardColumns = (
+        Option<f64>,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+        Option<f64>,
+        Option<i64>,
+    );
+    let (cooldown, error, streak, ineffective, recovery, overload): GuardColumns = connection
+        .query_row(
+            "SELECT compression_failure_cooldown_until, compression_failure_error, \
+                    compression_fallback_streak, compression_ineffective_count, \
+                    compression_recovery_deadline, compression_overload_streak \
+             FROM session_metadata WHERE session_id = ?1",
+            [id.as_str()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(cooldown, Some(updated.cooldown_until));
+    assert_eq!(error.as_deref(), Some("model refused"));
+    assert_eq!(streak, Some(1));
+    assert_eq!(ineffective, Some(1));
+    assert_eq!(recovery, Some(updated.recovery_deadline));
+    assert_eq!(overload, Some(1));
 
     let other = SqliteSession::open(root, SessionId::new_interactive(), false)
         .await

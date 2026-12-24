@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use hermes_contracts::Message;
-use hermes_runtime::compaction::{self, CompactionPolicy};
+use hermes_runtime::compaction::{self, CompactionPolicy, TailMode};
 use serde_json::json;
 
 pub use hermes_gateway::compaction::policy;
@@ -20,6 +20,9 @@ pub struct PlanArgs {
     pub today: String,
     pub wire_api: Option<String>,
     pub wire_model: String,
+    pub tail_mode: String,
+    pub target_ratio: f64,
+    pub min_tail_user_messages: usize,
 }
 
 /// Print the trigger decision, kept window and summary request for a stored transcript.
@@ -36,6 +39,9 @@ pub fn plan(args: PlanArgs) -> Result<()> {
         context_length: args.context_length,
         max_tokens: args.max_tokens,
         today: args.today,
+        tail_mode: TailMode::parse(&args.tail_mode),
+        summary_target_ratio: args.target_ratio,
+        min_tail_user_messages: args.min_tail_user_messages,
         ..CompactionPolicy::default()
     };
     let window = compaction::plan_window(&messages, &policy);
@@ -59,11 +65,12 @@ pub fn plan(args: PlanArgs) -> Result<()> {
             policy.redact,
         );
         let summary =
-            compaction::append_anchor_index(&summary, &window.turns, policy.redact);
+            compaction::augment_summary(&summary, &window.turns, "", &policy);
         compaction::assemble(&messages, window, &summary)
     });
     let report = json!({
         "wire_body": wire_body,
+        "tail_mode": policy.tail_mode.as_str(),
         "threshold_tokens": policy.threshold_tokens(),
         "tail_token_budget": policy.tail_token_budget(),
         "estimated_tokens": compaction::estimate_messages_tokens(&messages),

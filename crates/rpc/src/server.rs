@@ -1332,6 +1332,41 @@ impl RpcServer {
                 .unwrap_or(20),
             context_length: context_length.unwrap_or(256_000),
             max_tokens: config.as_ref().and_then(|config| config.max_tokens),
+            tail_mode: hermes_runtime::compaction::TailMode::parse(
+                config
+                    .as_ref()
+                    .and_then(|config| config.compression.tail_mode.as_deref())
+                    .unwrap_or("lean"),
+            ),
+            summary_target_ratio: config
+                .as_ref()
+                .and_then(|config| config.compression.target_ratio)
+                .unwrap_or(0.20),
+            min_tail_user_messages: config
+                .as_ref()
+                .and_then(|config| config.compression.min_tail_user_messages)
+                .unwrap_or(1),
+            model_thresholds: config
+                .as_ref()
+                .map(|config| config.compression.model_thresholds.clone())
+                .unwrap_or_default(),
+            model: config.as_ref().and_then(|config| config.model.clone()),
+            provider: config.as_ref().and_then(|config| config.provider.clone()),
+            micro_compact: config
+                .as_ref()
+                .and_then(|config| config.compression.micro_compact)
+                .unwrap_or(false),
+            codex_responses_native: config
+                .as_ref()
+                .and_then(|config| config.compression.codex_responses_native)
+                .unwrap_or(false),
+            codex_responses_compact_threshold: config
+                .as_ref()
+                .and_then(|config| config.compression.codex_responses_compact_threshold),
+            checkpoint_required: config
+                .as_ref()
+                .and_then(|config| config.compression.checkpoint_required)
+                .unwrap_or(false),
             ..CompactionPolicy::default()
         };
         let mut messages = state.messages.clone();

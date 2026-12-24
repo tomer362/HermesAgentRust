@@ -343,12 +343,6 @@ pub enum TurnError {
     },
 }
 
-fn unix_now() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0.0, |elapsed| elapsed.as_secs_f64())
-}
-
 async fn persist_guard(
     session: &mut (impl Session + ?Sized),
     guard: &compaction::CompactionGuard,
@@ -814,24 +808,29 @@ async fn run_turn_core(
         {
             // One attempt per turn: a failed or ineffective compaction must not repeat every call.
             compaction_tried = true;
+            let now = || policy.now();
             // A live summary-failure cooldown, a structural no-op backoff or a tripped
             // anti-thrash breaker skips the attempt.
-            let blocked = guard.check(unix_now()).is_some();
+            let blocked = guard.check(now()).is_some();
             persist_guard(session, &guard, &mut saved_guard).await?;
             let planned = if blocked {
                 None
             } else {
-                let planned = compaction::plan_window(&transcript, policy);
+                let planned = compaction::plan_window_with_session(
+                    &transcript,
+                    policy,
+                    session.id().as_str(),
+                );
                 if planned.is_none() {
                     // `_record_structural_no_op`: nothing eligible, so back off without a strike.
-                    guard.record_structural_no_op(unix_now(), transcript.len());
+                    guard.record_structural_no_op(now(), transcript.len());
                 }
                 planned
             };
             if let Some(window) = planned {
                 // Pre-LLM skips (`_fallback_streak_skip`, `_feasibility_skip`): compact with the
                 // deterministic summary and no model call.
-                let feasibility_skip = guard.fallback_streak_skip(unix_now())
+                let feasibility_skip = guard.fallback_streak_skip(now())
                     || guard.feasibility_skip(
                         compaction::estimate_messages_tokens(&window.turns),
                         policy.threshold_tokens(),
@@ -881,17 +880,28 @@ async fn run_turn_core(
                         }
                         match result {
                             Ok(text) if !text.trim().is_empty() => {
-                                guard.record_summary_success();
-                                let text = compaction::ground_summary_task_snapshot(
+                                match compaction::validate_summary_user_provenance(
                                     &text,
-                                    &window.turns,
-                                    policy.redact,
-                                );
-                                summary = Some(compaction::append_anchor_index(
-                                    &text,
-                                    &window.turns,
-                                    policy.redact,
-                                ));
+                                    window.has_user_turn,
+                                ) {
+                                    Ok(()) => {
+                                        guard.record_summary_success();
+                                        let text = compaction::ground_summary_task_snapshot(
+                                            &text,
+                                            &window.turns,
+                                            policy.redact,
+                                        );
+                                        summary = Some(compaction::augment_summary(
+                                            &text,
+                                            &window.turns,
+                                            session.id().as_str(),
+                                            policy,
+                                        ));
+                                    }
+                                    Err(error) => {
+                                        failure = Some(error.into());
+                                    }
+                                }
                             }
                             Ok(_) => {
                                 failure = Some("LLM returned empty content".into());
@@ -901,7 +911,7 @@ async fn run_turn_core(
                             }
                         }
                     }
-                    let chosen = match (summary, failure) {
+                    let base_summary = match (summary, failure) {
                         (Some(summary), _) => Some((summary, false)),
                         (None, None) => {
                             // Pre-LLM skip: the fallback carries no error text.
@@ -911,19 +921,12 @@ async fn run_turn_core(
                                 None,
                                 policy.redact,
                             );
-                            Some((
-                                compaction::append_anchor_index(
-                                    &summary,
-                                    &window.turns,
-                                    policy.redact,
-                                ),
-                                true,
-                            ))
+                            Some((summary, true))
                         }
                         (None, Some(failure)) => match guard.record_summary_failure_after(
                             &failure,
                             access_carried,
-                            unix_now(),
+                            now(),
                             policy.abort_on_summary_failure,
                         ) {
                             compaction::guard::FailureAction::Abort => None,
@@ -934,28 +937,54 @@ async fn run_turn_core(
                                     Some(&failure.text),
                                     policy.redact,
                                 );
-                                Some((
-                                    compaction::append_anchor_index(
-                                        &summary,
-                                        &window.turns,
-                                        policy.redact,
-                                    ),
-                                    true,
-                                ))
+                                Some((summary, true))
                             }
                         },
                     };
-                    if let Some((summary, used_fallback)) = chosen {
-                        let (replacement, archives) = compaction::assemble_with_archive(
+                    if let Some((base_summary, used_fallback)) = base_summary {
+                        let mut appended_summary = compaction::augment_summary(
+                            &base_summary,
+                            &window.turns,
+                            session.id().as_str(),
+                            policy,
+                        );
+                        let (mut replacement, mut archives) = compaction::assemble_with_archive(
                             &transcript,
                             &window,
-                            &summary,
+                            &appended_summary,
                             policy,
                             session.id().as_str(),
                         );
-                        if compaction::estimate_messages_tokens(&replacement)
-                            >= compaction::estimate_messages_tokens(&transcript)
-                        {
+                        let original_tokens = compaction::estimate_messages_tokens(&transcript);
+                        let threshold = policy.threshold_tokens();
+                        let over_budget = |tokens: u64| {
+                            tokens >= original_tokens || (policy.enabled && tokens >= threshold)
+                        };
+                        let mut grew =
+                            over_budget(compaction::estimate_messages_tokens(&replacement));
+                        if grew && policy.tail_mode.is_lean() {
+                            // Anti-growth / threshold salvage: drop the optional lean appendix
+                            // (verbatim user quotes + recovery footer) when it would grow the
+                            // transcript or leave the compacted view above the trigger.
+                            let stripped =
+                                compaction::lean::strip_optional_lean_sections(&appended_summary);
+                            if stripped != appended_summary {
+                                compaction::discard_archives(&archives.paths);
+                                appended_summary = stripped;
+                                let retried = compaction::assemble_with_archive(
+                                    &transcript,
+                                    &window,
+                                    &appended_summary,
+                                    policy,
+                                    session.id().as_str(),
+                                );
+                                replacement = retried.0;
+                                archives = retried.1;
+                                grew = compaction::estimate_messages_tokens(&replacement)
+                                    >= original_tokens;
+                            }
+                        }
+                        if grew {
                             // A compaction that would grow the transcript is rejected before commit.
                             compaction::discard_archives(&archives.paths);
                             guard.record_rejected();
@@ -1488,7 +1517,12 @@ async fn record_blocked_tool_result(
     session_id: &str,
     started_at: std::time::Instant,
 ) -> Result<(), TurnError> {
-    let content = serde_json::json!({ "error": reason }).to_string();
+    let content = match serde_json::from_str::<serde_json::Value>(reason) {
+        Ok(value) if value.get("error").is_some() && value.get("argument_paths").is_some() => {
+            reason.to_owned()
+        }
+        _ => serde_json::json!({ "error": reason }).to_string(),
+    };
     let result = Message::Tool {
         tool_call_id: call.id.clone(),
         content: content.clone(),

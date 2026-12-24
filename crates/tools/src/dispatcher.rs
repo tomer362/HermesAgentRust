@@ -16,6 +16,32 @@ use tokio_util::sync::CancellationToken;
 
 use crate::arg_coercion::coerce_args_with_schema;
 use crate::arg_validation::{check_tool_args, flag_unknown_args, parameters_from_definition};
+use hermes_runtime::compaction::marker::compression_artifact_argument_paths;
+
+const PRUNED_TOOL_ARGUMENTS_ERROR: &str = "suspected_pruned_tool_arguments";
+const PRUNED_TOOL_ARGUMENTS_MESSAGE: &str = concat!(
+    "Tool was not executed because effect-capable arguments contain a Hermes context-compression artifact. ",
+    "Recover the exact content from its durable source or re-read it, then issue a complete new call; ",
+    "do not retry these arguments. To remove a marker that already landed in a file, match it by its ",
+    "HERMES-CONTEXT-COMPRESSION prefix (e.g. a terminal sed on that line) instead of quoting the full marker."
+);
+
+fn pruned_argument_error(tool_name: &str, arguments: &Value) -> Option<String> {
+    let effect_capable =
+        registry::lookup(tool_name).is_none_or(|entry| !entry.effect.is_read_only());
+    let paths = compression_artifact_argument_paths(arguments, effect_capable);
+    if paths.is_empty() {
+        return None;
+    }
+    Some(
+        json!({
+            "error": PRUNED_TOOL_ARGUMENTS_ERROR,
+            "message": PRUNED_TOOL_ARGUMENTS_MESSAGE,
+            "argument_paths": paths,
+        })
+        .to_string(),
+    )
+}
 use crate::browser::{self, Browser};
 use crate::catalog::CatalogTool;
 use crate::clarify::{Clarify, ClarifyPrompt};
@@ -1635,6 +1661,9 @@ impl ToolDispatcher for Tools {
                 self.unknown_tool_message(&call.name),
             ));
         };
+        if let Some(payload) = pruned_argument_error(&call.name, &call.arguments) {
+            return Ok(ToolPreparation::Blocked(payload));
+        }
         let path_result = match tool {
             Tool::FixtureEcho => {
                 echo_text(call)?;
@@ -1955,6 +1984,9 @@ impl Tools {
             Err(refusal) => return Ok(error_result(&refusal)),
         };
         let call = &normalized.call;
+        if let Some(payload) = pruned_argument_error(&call.name, &call.arguments) {
+            return Ok(payload);
+        }
         let result = match self.selected(&call.name) {
             Some(Tool::FixtureEcho) => echo_text(call).map(str::to_owned),
             Some(Tool::TodoList) => Ok(todo::invoke(&call.arguments, history)),
@@ -2205,6 +2237,47 @@ mod tests {
         // The available tool this process built is appended: the updated merged array is
         // re-pinned.
         assert!(outcome.persist.is_some());
+    }
+
+    #[test]
+    fn compression_marker_artifacts_block_effectful_calls_but_not_read_only_quotes() {
+        let marker = hermes_runtime::compaction::marker::elision_marker(1_800, 2_000);
+        let blocked = pruned_argument_error(
+            "write_file",
+            &json!({"path": "a.txt", "content": format!("prefix {marker} suffix")}),
+        )
+        .expect("effectful call blocked");
+        let payload: Value = serde_json::from_str(&blocked).unwrap();
+        assert_eq!(payload["error"], "suspected_pruned_tool_arguments");
+        assert_eq!(payload["argument_paths"], json!(["$.content"]));
+        assert!(
+            payload["message"]
+                .as_str()
+                .unwrap()
+                .contains("Recover the exact content")
+        );
+        // Read-only registered tools may inspect or quote compressed history.
+        assert!(
+            pruned_argument_error("web_search", &json!({"query": format!("see {marker}")}))
+                .is_none()
+        );
+        // Legacy "...[truncated]" tails, bare prefixes and template placeholders are ordinary content.
+        for text in [
+            format!("x{}...[truncated]", "y".repeat(200)),
+            "see \u{27ea}HERMES-CONTEXT-COMPRESSION: docs".to_owned(),
+            "template \u{27ea}HERMES-CONTEXT-COMPRESSION: {omitted} of {total}".to_owned(),
+        ] {
+            assert!(pruned_argument_error("write_file", &json!({"content": text})).is_none());
+        }
+        // A marker cut short after its first rendered count is still an artifact.
+        for suffix in [" 1,800", " 1,800 of", " 1,800 of 2,000 chars omitted"] {
+            let payload = pruned_argument_error(
+                "write_file",
+                &json!({"body": format!("\u{27ea}HERMES-CONTEXT-COMPRESSION:{suffix}")}),
+            )
+            .unwrap();
+            assert!(payload.contains("\"$.body\""), "{payload}");
+        }
     }
 
     #[test]

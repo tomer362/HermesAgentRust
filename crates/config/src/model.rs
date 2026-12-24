@@ -24,6 +24,23 @@ pub struct CompressionConfig {
     pub protect_first_n: Option<usize>,
     pub protect_last_n: Option<usize>,
     pub abort_on_summary_failure: Option<bool>,
+    /// `compression.target_ratio` (`summary_target_ratio`, default 0.20, clamped 0.10..=0.80).
+    pub target_ratio: Option<f64>,
+    /// `compression.tail_mode`: `"lean"` (default) or `"legacy"`.
+    pub tail_mode: Option<String>,
+    /// `compression.min_tail_user_messages` (default 1).
+    pub min_tail_user_messages: Option<usize>,
+    /// `compression.model_thresholds`: model/provider-scoped threshold overrides.
+    pub model_thresholds: Vec<(String, f64)>,
+    /// `compression.micro_compact*` (off by default).
+    pub micro_compact: Option<bool>,
+    pub micro_compact_every_n_turns: Option<usize>,
+    pub micro_compact_defrag_threshold_tokens: Option<u64>,
+    /// `compression.codex_responses_native` (opt-in) and its absolute threshold.
+    pub codex_responses_native: Option<bool>,
+    pub codex_responses_compact_threshold: Option<u64>,
+    /// `compression.checkpoint_required`.
+    pub checkpoint_required: Option<bool>,
     /// `auxiliary.compression.model` on the main route (provider `auto`, no `base_url` or
     /// `api_key`): the distinct summary model.
     pub summary_model: Option<String>,
@@ -378,6 +395,42 @@ pub(crate) fn parse_task_route(root: &Yaml<'_>, task: &str) -> Option<AuxiliaryR
     })
 }
 
+fn parse_truthy(value: Option<&Yaml<'_>>) -> Option<bool> {
+    match value.and_then(scalar)? {
+        Scalar::Boolean(value) => Some(value),
+        Scalar::Integer(value) => Some(value != 0),
+        Scalar::String(value) => {
+            let value = value.trim().to_ascii_lowercase();
+            Some(!matches!(
+                value.as_str(),
+                "0" | "false" | "no" | "off" | "none" | ""
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn parse_model_thresholds(section: &Yaml<'_>) -> Vec<(String, f64)> {
+    let Some(mapping) = field(section, "model_thresholds").and_then(Yaml::as_mapping) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for (key, value) in mapping {
+        let Some(key) = string_key(key) else {
+            continue;
+        };
+        let threshold = match scalar(value) {
+            Some(Scalar::FloatingPoint(value)) => Some(value.into_inner()),
+            Some(Scalar::Integer(value)) => Some(value as f64),
+            _ => None,
+        };
+        if let Some(threshold) = threshold.filter(|value| value.is_finite() && *value > 0.0) {
+            entries.push((key, threshold));
+        }
+    }
+    entries
+}
+
 fn parse_compression(root: &Yaml<'_>) -> CompressionConfig {
     let summary_model = parse_summary_model(root);
     let auxiliary = parse_auxiliary_route(root);
@@ -398,19 +451,29 @@ fn parse_compression(root: &Yaml<'_>) -> CompressionConfig {
         _ => None,
     };
     CompressionConfig {
-        enabled: match field(section, "enabled").and_then(scalar) {
-            Some(Scalar::Boolean(value)) => Some(value),
-            _ => None,
-        },
+        enabled: parse_truthy(field(section, "enabled")),
         threshold: number("threshold").filter(|value| value.is_finite()),
         threshold_tokens: field(section, "threshold_tokens").and_then(positive),
         protect_first_n: count("protect_first_n"),
         protect_last_n: count("protect_last_n"),
-        abort_on_summary_failure: match field(section, "abort_on_summary_failure").and_then(scalar)
-        {
-            Some(Scalar::Boolean(value)) => Some(value),
-            _ => None,
-        },
+        abort_on_summary_failure: parse_truthy(field(section, "abort_on_summary_failure")),
+        target_ratio: number("target_ratio").filter(|value| value.is_finite()),
+        tail_mode: field(section, "tail_mode")
+            .and_then(text)
+            .map(|value| value.trim().to_owned()),
+        min_tail_user_messages: count("min_tail_user_messages"),
+        model_thresholds: parse_model_thresholds(section),
+        micro_compact: parse_truthy(field(section, "micro_compact")),
+        micro_compact_every_n_turns: count("micro_compact_every_n_turns"),
+        micro_compact_defrag_threshold_tokens: field(
+            section,
+            "micro_compact_defrag_threshold_tokens",
+        )
+        .and_then(positive),
+        codex_responses_native: parse_truthy(field(section, "codex_responses_native")),
+        codex_responses_compact_threshold: field(section, "codex_responses_compact_threshold")
+            .and_then(positive),
+        checkpoint_required: parse_truthy(field(section, "checkpoint_required")),
         summary_model,
         auxiliary,
     }
@@ -1028,6 +1091,44 @@ mod tests {
         assert_eq!(config.compression.protect_last_n, Some(5));
         let defaults = ModelConfig::parse("model: m").unwrap();
         assert!(defaults.compression.enabled.is_none() && defaults.context_length.is_none());
+    }
+
+    #[test]
+    fn parses_compaction_strategy_keys_tolerantly() {
+        let config = ModelConfig::parse(
+            "compression:\n  tail_mode: legacy\n  target_ratio: 0.3\n  min_tail_user_messages: 3\n  micro_compact: 'true'\n  micro_compact_every_n_turns: 5\n  micro_compact_defrag_threshold_tokens: 4000\n  codex_responses_native: on\n  codex_responses_compact_threshold: 180000\n  checkpoint_required: true\n  model_thresholds:\n    astra: 0.4\n    openai-codex:astra: 0.85\n    bad: nope\n",
+        )
+        .unwrap();
+        assert_eq!(config.compression.tail_mode.as_deref(), Some("legacy"));
+        assert_eq!(config.compression.target_ratio, Some(0.3));
+        assert_eq!(config.compression.min_tail_user_messages, Some(3));
+        assert_eq!(config.compression.micro_compact, Some(true));
+        assert_eq!(config.compression.micro_compact_every_n_turns, Some(5));
+        assert_eq!(
+            config.compression.micro_compact_defrag_threshold_tokens,
+            Some(4000)
+        );
+        assert_eq!(config.compression.codex_responses_native, Some(true));
+        assert_eq!(
+            config.compression.codex_responses_compact_threshold,
+            Some(180_000)
+        );
+        assert_eq!(config.compression.checkpoint_required, Some(true));
+        assert_eq!(
+            config.compression.model_thresholds,
+            vec![
+                ("astra".to_owned(), 0.4),
+                ("openai-codex:astra".to_owned(), 0.85)
+            ]
+        );
+        let malformed = ModelConfig::parse(
+            "compression: {tail_mode: 3, target_ratio: .nan, micro_compact: 'off', codex_responses_native: 'false'}",
+        )
+        .unwrap();
+        assert_eq!(malformed.compression.tail_mode, None);
+        assert_eq!(malformed.compression.target_ratio, None);
+        assert_eq!(malformed.compression.micro_compact, Some(false));
+        assert_eq!(malformed.compression.codex_responses_native, Some(false));
     }
 
     #[test]
