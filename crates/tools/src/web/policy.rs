@@ -164,16 +164,23 @@ fn matches_rule(host: &str, pattern: &str) -> bool {
     host == pattern || host.ends_with(&format!(".{pattern}"))
 }
 
-/// `fnmatch` subset: `*` and `?` wildcards, everything else literal.
+/// `fnmatch` subset: `*`, `?`, `[seq]`/`[!seq]` classes (with ranges), everything else literal.
 fn glob(pattern: &[u8], text: &[u8]) -> bool {
     let (mut p, mut t) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
     while t < text.len() {
-        if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == text[t]) && pattern[p] != b'*'
+        if let Some((true, next)) = match_class(pattern, p, text[t]) {
+            p = next;
+            t += 1;
+            continue;
+        }
+        if p < pattern.len() && pattern[p] != b'*' && (pattern[p] == b'?' || pattern[p] == text[t])
         {
             p += 1;
             t += 1;
-        } else if p < pattern.len() && pattern[p] == b'*' {
+            continue;
+        }
+        if p < pattern.len() && pattern[p] == b'*' {
             star = Some((p, t));
             p += 1;
         } else if let Some((star_p, star_t)) = star {
@@ -184,7 +191,42 @@ fn glob(pattern: &[u8], text: &[u8]) -> bool {
             return false;
         }
     }
-    pattern[p..].iter().all(|byte| *byte == b'*')
+    while p < pattern.len() && pattern[p] == b'*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+/// Match a `[...]` class at `pattern[p]`; `None` when `[` is unmatched (literal bracket).
+fn match_class(pattern: &[u8], p: usize, ch: u8) -> Option<(bool, usize)> {
+    if p >= pattern.len() || pattern[p] != b'[' {
+        return None;
+    }
+    let mut index = p + 1;
+    let negated = pattern.get(index) == Some(&b'!');
+    if negated {
+        index += 1;
+    }
+    let close = pattern[index..].iter().position(|byte| *byte == b']')? + index;
+    if close == index {
+        return None;
+    }
+    let mut matched = false;
+    let mut i = index;
+    while i < close {
+        if i + 2 < close && pattern[i + 1] == b'-' {
+            if pattern[i] <= ch && ch <= pattern[i + 2] {
+                matched = true;
+            }
+            i += 3;
+        } else {
+            if pattern[i] == ch {
+                matched = true;
+            }
+            i += 1;
+        }
+    }
+    Some((matched ^ negated, close + 1))
 }
 
 fn netloc_of(url: &str) -> &str {
@@ -285,6 +327,26 @@ mod tests {
             block.json(),
             json!({"host": "www.example.com", "rule": "example.com", "source": "config"})
         );
+    }
+
+    #[test]
+    fn wildcard_globs_support_character_classes_and_ranges() {
+        let policy = policy(&["*.tracker.net", "*.cache[0-9].example.com", "*.ads[!a].net"]);
+        for blocked in [
+            "https://a.tracker.net/",
+            "https://x.cache3.example.com/",
+            "https://x.adsz.net/",
+        ] {
+            assert!(policy.check(blocked).is_some(), "{blocked}");
+        }
+        for allowed in [
+            "https://x.cachex.example.com/",
+            "https://x.adsa.net/",
+            "https://tracker.net/",
+            "https://cache3.example.com/",
+        ] {
+            assert!(policy.check(allowed).is_none(), "{allowed}");
+        }
     }
 
     #[test]

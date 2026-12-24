@@ -204,7 +204,7 @@ fn content_sha(content: &str) -> String {
     hash.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn host_slug(url: &str) -> String {
+pub(super) fn host_slug(url: &str) -> String {
     let host = Url::parse(url)
         .ok()
         .and_then(|parsed| parsed.host_str().map(|host| host.replace(':', "_")))
@@ -424,6 +424,46 @@ pub fn put(
     );
     save_index(dir, index);
     true
+}
+
+fn commas(value: usize) -> String {
+    let digits = value.to_string();
+    let mut grouped = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+/// Upstream `_store_full_text`: write a truncated page's complete text to `cache/web` under
+/// `{host-slug}-{sha256(url)[:10]}.md`, capped at `MAX_STORED_TEXT_CHARS` with a marker. Returns
+/// the path string, or `None` on any write failure (the truncated content is still returned).
+pub fn store_full_text(dir: &Path, url: &str, content: &str) -> Option<String> {
+    std::fs::create_dir_all(dir).ok()?;
+    let digest = Sha256::digest(url.as_bytes());
+    let digest: String = digest
+        .iter()
+        .take(5)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let name = format!("{}-{digest}.md", host_slug(url));
+    let original_chars = content.chars().count();
+    let bounded = if original_chars > MAX_STORED_TEXT_CHARS {
+        let mut capped: String = content.chars().take(MAX_STORED_TEXT_CHARS).collect();
+        capped.push_str(&format!(
+            "\n\n[... stored copy truncated at {} chars of {}; re-extract a more specific URL for the rest ...]",
+            commas(MAX_STORED_TEXT_CHARS),
+            commas(original_chars)
+        ));
+        capped
+    } else {
+        content.to_owned()
+    };
+    write_atomic(dir, &name, bounded.as_bytes()).ok()?;
+    Some(dir.join(name).to_string_lossy().into_owned())
 }
 
 /// Remember the post-redirect URL behind a cached page so a hit re-runs the website policy

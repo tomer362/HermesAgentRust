@@ -165,6 +165,78 @@ pub fn migrate_heartbeat_to_session(
     true
 }
 
+pub const HEARTBEAT_HELP: &str = "Usage: /heartbeat every <interval> <prompt>\n  /heartbeat every 10m check the deploy\nControls: /heartbeat status · pause · resume · stop";
+
+/// Surface-agnostic `/heartbeat <args>` handler. Mirrors the retired `/loop … --later --forever`
+/// surface sidebar controls while keeping the durable `heartbeat:<session_id>` row/driver.
+pub fn dispatch_heartbeat_command(mgr: &mut HeartbeatManager, args: &str) -> String {
+    let trimmed = args.trim();
+    let word = trimmed.to_ascii_lowercase();
+    match word.as_str() {
+        "" | "status" => return mgr.status_line(),
+        "pause" => {
+            return match mgr.pause() {
+                Some(state) => format!(
+                    "⏸ Heartbeat paused: {}\nUse /heartbeat resume to continue.",
+                    state.prompt
+                ),
+                None => "No heartbeat set.".to_owned(),
+            };
+        }
+        "resume" => {
+            return match mgr.resume() {
+                Some(state) => format!(
+                    "▶ Heartbeat resumed (every {}): {}",
+                    format_interval(state.interval_seconds),
+                    state.prompt
+                ),
+                None => "No heartbeat to resume.".to_owned(),
+            };
+        }
+        "stop" | "clear" | "cancel" | "off" => {
+            return if mgr.clear() {
+                "✓ Heartbeat stopped.".to_owned()
+            } else {
+                "No active heartbeat.".to_owned()
+            };
+        }
+        "help" | "--help" | "-h" => return HEARTBEAT_HELP.to_owned(),
+        _ => {}
+    }
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let first = parts.next().unwrap_or("").trim().to_owned();
+    let mut rest = parts.next().unwrap_or("").trim().to_owned();
+    let interval_token = if first.eq_ignore_ascii_case("every") {
+        let mut after = rest.splitn(2, char::is_whitespace);
+        let token = after.next().unwrap_or("").trim().to_owned();
+        rest = after.next().unwrap_or("").trim().to_owned();
+        token
+    } else {
+        first
+    };
+    if interval_token.is_empty() || rest.is_empty() {
+        return HEARTBEAT_HELP.to_owned();
+    }
+    let Some(seconds) = parse_interval(&interval_token) else {
+        return format!(
+            "/heartbeat: {interval_token:?} is not an interval (try 10m, 2h, every 90 minutes)"
+        );
+    };
+    if seconds < 0 {
+        return format!(
+            "/heartbeat: interval must be at least {MIN_INTERVAL_SECONDS}s (try 10m, 2h, every 90 minutes)"
+        );
+    }
+    match mgr.set(&rest, seconds) {
+        Ok(state) => format!(
+            "♥ Heartbeat set (every {}): {}\nUse /heartbeat status · pause · resume · stop.",
+            format_interval(state.interval_seconds),
+            state.prompt
+        ),
+        Err(error) => format!("/heartbeat: {error}"),
+    }
+}
+
 /// Per-session heartbeat state + due-tick decisions. Drivers poll `due_prompt` while idle; a
 /// non-None return is the user-role message to inject. The claim is persisted before the turn
 /// runs so overlapping polls coalesce, and `abandon_fire` rolls back a failed injection.
@@ -191,6 +263,10 @@ impl HeartbeatManager {
             state,
             last_claim: None,
         }
+    }
+
+    pub fn now(&self) -> f64 {
+        self.clock.now()
     }
 
     pub fn refresh(&mut self) {

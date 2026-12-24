@@ -744,9 +744,9 @@ mod tests {
     #[test]
     fn enabling_a_configurable_toolset_prompts_for_provider_env_and_runs_post_setup() {
         let (_dir, root) = fixture("# keep\nmodel:\n  default: x\n");
-        // Configure CLI -> toggle x_search (registry item 24) -> save ->
+        // Configure CLI -> toggle x_search (registry item 25) -> save ->
         // provider 1 (xAI Grok OAuth, runs xai_grok hook) -> Done (5).
-        let output = run_ui(&root, "1\n24\ns\n1\n5\n", false);
+        let output = run_ui(&root, "1\n25\ns\n1\n5\n", false);
         assert!(output.contains("X (Twitter) Search"), "{output}");
         assert!(output.contains("xAI Grok OAuth"), "{output}");
         assert!(output.contains("hermes auth add xai-oauth"), "{output}");
@@ -798,9 +798,9 @@ mod tests {
     fn global_checklist_applies_to_all_platforms() {
         let (_dir, root) = fixture("model:\n  default: x\n");
         // Menu: 1 CLI, 2 API Server, 3 Global, 4 Reconfigure, 5 Done.
-        // Global -> toggle memory (item 6) off? Defaults include memory on both; toggle item 8
+        // Global -> toggle memory (item 6) off? Defaults include memory on both; toggle item 9
         // (vision) on -> save -> provider prompt skip (vision has 2 providers) -> Done.
-        let output = run_ui(&root, "3\n8\ns\n\n5\n", false);
+        let output = run_ui(&root, "3\n9\ns\n\n5\n", false);
         assert!(output.contains("Tools for All platforms"), "{output}");
         assert!(
             output.contains("Saved configuration for all platforms"),
@@ -841,8 +841,8 @@ mod tests {
     #[test]
     fn single_provider_toolset_runs_hook_without_a_provider_prompt() {
         let (_dir, root) = fixture("model:\n  default: x\n");
-        // Toggle computer_use (registry item 21), save; single cua-driver row runs hook.
-        let output = run_ui(&root, "1\n21\ns\n5\n", true);
+        // Toggle computer_use (registry item 22), save; single cua-driver row runs hook.
+        let output = run_ui(&root, "1\n22\ns\n5\n", true);
         assert!(output.contains("Computer Use"), "{output}");
         assert!(output.contains("post-setup"), "{output}");
         assert!(
@@ -854,9 +854,9 @@ mod tests {
     #[test]
     fn speech_picker_offers_mistral_and_writes_provider_and_env() {
         let (_dir, root) = fixture("model:\n  default: x\n");
-        // Configure CLI -> toggle tts (registry item 12) -> save -> provider 7 (Mistral)
+        // Configure CLI -> toggle tts (registry item 13) -> save -> provider 7 (Mistral)
         // -> MISTRAL_API_KEY -> Done (5).
-        let output = run_ui(&root, "1\n12\ns\n7\nmistral-secret\n5\n", false);
+        let output = run_ui(&root, "1\n13\ns\n7\nmistral-secret\n5\n", false);
         assert!(output.contains("Mistral (Voxtral TTS)"), "{output}");
         let config = std::fs::read_to_string(root.join("config.yaml")).unwrap();
         assert!(config.contains("provider: mistral"), "{config}");

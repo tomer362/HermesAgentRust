@@ -153,6 +153,9 @@ fn not_offered_from_config(platform: &str, name: &str) -> bool {
         // entries for them, but the default bundles never turn them on.
         return false;
     }
+    if name == "search" && platform == "api_server" {
+        return false;
+    }
     match platform {
         "cli" => !CLI_OFFERED.contains(&name),
         "api_server" => !API_SERVER_OFFERED.contains(&name),
@@ -292,6 +295,7 @@ pub(crate) fn label(toolset: Toolset) -> &'static str {
         "code_execution" => "Python code execution with tool RPC",
         "memory" => "Persistent memory",
         "web" => "Web search and extraction",
+        "search" => "Web search only (no content extraction/scraping)",
         "vision" => "Image analysis and vision",
         "video" => "Video analysis and understanding",
         "image_gen" => "Creative image generation and editing",
