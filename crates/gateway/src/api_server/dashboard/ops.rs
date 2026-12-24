@@ -551,20 +551,19 @@ fn diagnostics_payload(root: &Path, profile: &str) -> Value {
         }
     };
 
-    let plugin_count = match discover_plugins(root) {
-        (manifests, diagnostics) => {
-            let status = if diagnostics.is_empty() { "ok" } else { "warn" };
-            checks.push(check(
-                "plugins",
-                status,
-                format!(
-                    "{} plugin manifest(s), {} discovery diagnostic(s)",
-                    manifests.len(),
-                    diagnostics.len()
-                ),
-            ));
-            manifests.len()
-        }
+    let plugin_count = {
+        let (manifests, diagnostics) = discover_plugins(root);
+        let status = if diagnostics.is_empty() { "ok" } else { "warn" };
+        checks.push(check(
+            "plugins",
+            status,
+            format!(
+                "{} plugin manifest(s), {} discovery diagnostic(s)",
+                manifests.len(),
+                diagnostics.len()
+            ),
+        ));
+        manifests.len()
     };
 
     let memory_active = match raw_config.as_deref() {
@@ -623,9 +622,7 @@ fn diagnostics_payload(root: &Path, profile: &str) -> Value {
 
     let has_error = checks.iter().any(|row| row["status"] == json!("error"));
     let has_warn = checks.iter().any(|row| row["status"] == json!("warn"));
-    let overall = if has_error {
-        "degraded"
-    } else if has_warn {
+    let overall = if has_error || has_warn {
         "degraded"
     } else {
         "ok"

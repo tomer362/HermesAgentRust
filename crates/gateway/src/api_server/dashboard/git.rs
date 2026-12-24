@@ -461,10 +461,10 @@ fn worktree_list(repo: &Path) -> Vec<Value> {
             if let Some(tree) = trees.last_mut() {
                 tree["detached"] = json!(true);
             }
-        } else if line.starts_with("locked") {
-            if let Some(tree) = trees.last_mut() {
-                tree["locked"] = json!(true);
-            }
+        } else if line.starts_with("locked")
+            && let Some(tree) = trees.last_mut()
+        {
+            tree["locked"] = json!(true);
         }
     }
     trees
@@ -490,10 +490,10 @@ fn branch_list(repo: &Path) -> Vec<Value> {
     let worktrees = worktree_list(repo);
     let mut path_by_branch: HashMap<String, String> = HashMap::new();
     for tree in &worktrees {
-        if let Some(branch) = tree.get("branch").and_then(Value::as_str) {
-            if let Some(path) = tree.get("path").and_then(Value::as_str) {
-                path_by_branch.insert(branch.to_owned(), path.to_owned());
-            }
+        if let Some(branch) = tree.get("branch").and_then(Value::as_str)
+            && let Some(path) = tree.get("path").and_then(Value::as_str)
+        {
+            path_by_branch.insert(branch.to_owned(), path.to_owned());
         }
     }
     let trunk = default_branch_name(repo);

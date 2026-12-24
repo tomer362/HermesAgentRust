@@ -10,11 +10,15 @@ use anyhow::{Context, Result, bail, ensure};
 use tempfile::NamedTempFile;
 
 use crate::profile_clone::{self, make_dir};
+use crate::profile_config::{seed_default_soul, seed_placeholder_env};
 use crate::profile_meta::{MetaUpdate, write_meta};
-use crate::profiles::{CONFIG_MARKER, DEFAULT, Profiles, normalize};
+use crate::profiles::{
+    CONFIG_MARKER, DEFAULT, Profiles, SOUL_FILE, has_profile_identity, normalize,
+};
 
 /// Marker written by `create --no-skills` (`NO_BUNDLED_SKILLS_MARKER`).
 pub const NO_BUNDLED_SKILLS_MARKER: &str = ".no-bundled-skills";
+const NO_BUNDLED_SKILLS_MARKER_TEXT: &str = "This profile opted out of bundled-skill seeding (`hermes profile create --no-skills`).\nDelete this file to re-enable sync on the next `hermes update`.\n";
 
 #[derive(Default)]
 pub struct CreateOptions {
@@ -34,7 +38,7 @@ pub fn exists_message(name: &str) -> String {
     )
 }
 
-fn seed_config(dir: &Path) -> Result<()> {
+pub(crate) fn seed_config(dir: &Path) -> Result<()> {
     let mut tmp = NamedTempFile::new_in(dir)?;
     // Block-style seed: `{}` is a flow-style root the comment-preserving writer refuses to edit,
     // which made every fresh profile unusable for `config set`/`migrate`.
@@ -43,6 +47,118 @@ fn seed_config(dir: &Path) -> Result<()> {
     writeln!(tmp, "  default: \"\"")?;
     tmp.persist_noclobber(dir.join(CONFIG_MARKER))?;
     Ok(())
+}
+
+fn refuse_existing_target(target: &Path, name: &str) -> Result<()> {
+    let metadata = fs::symlink_metadata(target)?;
+    if metadata.is_dir() && !has_profile_identity(target) {
+        bail!(
+            "Cannot create profile '{name}': {} exists but carries no profile identity file, \
+             so it is not listed as a profile. Move or remove that directory first.",
+            target.display()
+        );
+    }
+    bail!("{}", exists_message(name))
+}
+
+fn normalize_provider_id(name: &str) -> String {
+    let mut out = String::new();
+    let mut separator = false;
+    for ch in name.trim().to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            if separator && !out.is_empty() {
+                out.push('-');
+            }
+            out.push(ch);
+            separator = false;
+        } else {
+            separator = true;
+        }
+    }
+    out
+}
+
+/// Upstream `launch_model_seed`: copy the launch profile's model block (and the selected custom
+/// endpoint it points at) into a fresh profile so its first turn is usable while profiles stay
+/// independent islands. Only `model` plus that one provider entry travel; `${VAR}` references
+/// and inline endpoint keys stay exactly as the launch config wrote them.
+fn launch_model_seed(launch_root: &Path) -> Option<serde_json::Value> {
+    let raw = fs::read_to_string(launch_root.join(CONFIG_MARKER)).ok()?;
+    let source = crate::document::parse_document(raw.trim_start_matches('\u{feff}')).ok()?;
+    let model = source.get("model")?.clone();
+    let empty = match &model {
+        serde_json::Value::Null => true,
+        serde_json::Value::String(text) => text.trim().is_empty(),
+        serde_json::Value::Object(map) => map.is_empty(),
+        _ => false,
+    };
+    if empty {
+        return None;
+    }
+    let mut seed = serde_json::Map::new();
+    seed.insert("model".to_owned(), model.clone());
+    let provider = match &model {
+        serde_json::Value::Object(map) => map
+            .get("provider")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned),
+        _ => None,
+    };
+    let Some(provider) = provider else {
+        return Some(serde_json::Value::Object(seed));
+    };
+    let requested = provider
+        .strip_prefix("custom:")
+        .unwrap_or(&provider)
+        .trim()
+        .to_owned();
+    let requested_norm = normalize_provider_id(&requested);
+    if let Some(providers) = source
+        .get("providers")
+        .and_then(serde_json::Value::as_object)
+        && let Some((key, entry)) = providers.iter().find(|(key, entry)| {
+            **key == provider
+                || **key == requested
+                || normalize_provider_id(key) == requested_norm
+                || entry
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|name| normalize_provider_id(name) == requested_norm)
+        })
+    {
+        let mut selected = serde_json::Map::new();
+        selected.insert(key.clone(), entry.clone());
+        seed.insert("providers".to_owned(), serde_json::Value::Object(selected));
+    } else if let Some(custom) = source
+        .get("custom_providers")
+        .and_then(serde_json::Value::as_array)
+        && let Some(entry) = custom.iter().find(|entry| {
+            entry
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|name| normalize_provider_id(name) == requested_norm)
+        })
+    {
+        seed.insert(
+            "custom_providers".to_owned(),
+            serde_json::Value::Array(vec![entry.clone()]),
+        );
+    }
+    Some(serde_json::Value::Object(seed))
+}
+
+fn seed_launch_model_config(launch_root: &Path, dir: &Path) -> Result<bool> {
+    let Some(seed) = launch_model_seed(launch_root) else {
+        return Ok(false);
+    };
+    let mut text = crate::document::render_value(&seed, false);
+    text.push('\n');
+    let mut tmp = NamedTempFile::new_in(dir)?;
+    tmp.write_all(text.as_bytes())?;
+    tmp.persist_noclobber(dir.join(CONFIG_MARKER))?;
+    Ok(true)
 }
 
 impl Profiles {
@@ -61,7 +177,7 @@ impl Profiles {
         let base = self.named_base()?;
         let target = base.join(&name);
         if fs::symlink_metadata(&target).is_ok() {
-            bail!("{}", exists_message(&name));
+            refuse_existing_target(&target, &name)?;
         }
         if let Some(source) = &options.clone_from {
             ensure!(
@@ -84,7 +200,7 @@ impl Profiles {
         self.build(dir, options)
             .with_context(|| format!("initialize profile {name}"))?;
         if fs::symlink_metadata(&target).is_ok() {
-            bail!("{}", exists_message(&name));
+            refuse_existing_target(&target, &name)?;
         }
         fs::rename(dir, &target).with_context(|| format!("create profile {name}"))?;
         Ok(target)
@@ -110,11 +226,43 @@ impl Profiles {
             }
         }
         // The profile marker: a source without a config.yaml still yields a usable profile.
+        // A fresh profile inherits only the launch profile's `model` (and its selected custom
+        // endpoint) so its first turn resolves; everything else stays fresh.
         if !dir.join(CONFIG_MARKER).exists() {
-            seed_config(dir)?;
+            let fresh = options.clone_from.is_none();
+            let seeded = if fresh {
+                let active = self.active().unwrap_or_else(|_| DEFAULT.to_owned());
+                let launch_root = if active == DEFAULT {
+                    self.root.clone()
+                } else {
+                    self.resolve(&active).unwrap_or_else(|_| self.root.clone())
+                };
+                seed_launch_model_config(&launch_root, dir).unwrap_or(false)
+            } else {
+                false
+            };
+            if !seeded {
+                seed_config(dir)?;
+            }
+        }
+        // Every profile owns its `.env` placeholder (0600) from day one; a clone that already
+        // copied one keeps the source's copy untouched.
+        seed_placeholder_env(dir)?;
+        // Fresh profiles get the default SOUL.md; a clone that copied a SOUL entry (including a
+        // dangling link that was dropped) keeps that outcome; a source with no SOUL entry at all
+        // still gets the default persona.
+        let seed_soul = match &options.clone_from {
+            None => true,
+            Some(source) => fs::symlink_metadata(source.join(SOUL_FILE)).is_err(),
+        };
+        if seed_soul {
+            seed_default_soul(dir)?;
         }
         if options.no_skills {
-            fs::write(dir.join(NO_BUNDLED_SKILLS_MARKER), b"")?;
+            fs::write(
+                dir.join(NO_BUNDLED_SKILLS_MARKER),
+                NO_BUNDLED_SKILLS_MARKER_TEXT,
+            )?;
         }
         if let Some(description) = options.description.as_deref() {
             write_meta(
@@ -415,5 +563,97 @@ mod tests {
             "Does things"
         );
         assert!(path.join("cron").is_dir() && path.join("skins").is_dir());
+    }
+
+    #[test]
+    fn fresh_profiles_seed_placeholder_env_and_default_soul() {
+        let state = tempdir().unwrap();
+        let profiles = Profiles::at(state.path().to_path_buf()).unwrap();
+        let path = profiles
+            .create_with(
+                "fresh",
+                &CreateOptions {
+                    no_skills: true,
+                    ..CreateOptions::default()
+                },
+            )
+            .unwrap();
+        let env = fs::read_to_string(path.join(".env")).unwrap();
+        assert_eq!(env, crate::profile_config::PLACEHOLDER_ENV);
+        assert!(
+            env.lines()
+                .all(|line| line.starts_with('#') || line.is_empty())
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(path.join(".env"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(path.join("SOUL.md")).unwrap(),
+            crate::profile_config::DEFAULT_SOUL_MD
+        );
+        let marker = fs::read_to_string(path.join(NO_BUNDLED_SKILLS_MARKER)).unwrap();
+        assert!(marker.contains("--no-skills"), "{marker}");
+    }
+
+    #[test]
+    fn markerless_existing_directory_is_refused_with_a_named_error() {
+        let state = tempdir().unwrap();
+        let profiles = Profiles::at(state.path().to_path_buf()).unwrap();
+        let bare = state.path().join("profiles/bare");
+        fs::create_dir_all(&bare).unwrap();
+        fs::write(bare.join("note.txt"), "keep me").unwrap();
+        let error = profiles.create("bare").unwrap_err().to_string();
+        assert!(
+            error.contains("carries no profile identity file"),
+            "{error}"
+        );
+        assert!(bare.join("note.txt").is_file());
+    }
+
+    #[test]
+    fn fresh_profiles_inherit_the_launch_model_and_selected_endpoint_only() {
+        let state = tempdir().unwrap();
+        let profiles = Profiles::at(state.path().to_path_buf()).unwrap();
+        fs::write(
+            state.path().join("config.yaml"),
+            "model:\n  provider: my-gateway\n  default: fine-tune\nproviders:\n  my-gateway:\n    api: https://llm.internal.example/v1\n    key_env: GW_KEY\n  unrelated:\n    api: https://other.example/v1\ntoolsets: [web]\n",
+        )
+        .unwrap();
+        let path = profiles
+            .create_with(
+                "coder",
+                &CreateOptions {
+                    no_skills: true,
+                    ..CreateOptions::default()
+                },
+            )
+            .unwrap();
+        let config =
+            crate::document::parse_document(&fs::read_to_string(path.join("config.yaml")).unwrap())
+                .unwrap();
+        assert_eq!(config["model"]["provider"], "my-gateway");
+        assert_eq!(config["model"]["default"], "fine-tune");
+        assert!(config["providers"].get("my-gateway").is_some());
+        assert!(config["providers"].get("unrelated").is_none());
+        assert!(config.get("toolsets").is_none());
+        // Later launch-profile edits never reach the already-created profile.
+        fs::write(
+            state.path().join("config.yaml"),
+            "model:\n  provider: other\n  default: changed\n",
+        )
+        .unwrap();
+        let config =
+            crate::document::parse_document(&fs::read_to_string(path.join("config.yaml")).unwrap())
+                .unwrap();
+        assert_eq!(config["model"]["default"], "fine-tune");
     }
 }

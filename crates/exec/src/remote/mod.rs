@@ -189,10 +189,15 @@ impl ExecBackend for SandboxBackend {
 
     fn map_cwd(&self, host: &std::path::Path) -> PathBuf {
         if self.cwd.is_empty() {
-            host.to_path_buf()
-        } else {
-            PathBuf::from(&self.cwd)
+            return host.to_path_buf();
         }
+        // Preserve a recorded remote cwd observed inside the sandbox (after a `cd`);
+        // only host workspace paths map onto the configured sandbox root.
+        let text = host.to_string_lossy();
+        if host.is_absolute() && (text == self.cwd || text.starts_with(&format!("{}/", self.cwd))) {
+            return host.to_path_buf();
+        }
+        PathBuf::from(&self.cwd)
     }
 
     async fn cleanup(&self) {

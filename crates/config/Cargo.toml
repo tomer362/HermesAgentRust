@@ -11,6 +11,8 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
+flate2 = "1"
 hex.workspace = true
 regex = "1"
 ring = "0.17"

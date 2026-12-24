@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::Mutex as StdMutex;
 
 use serde_json::Value;
@@ -79,12 +80,23 @@ impl Platform for StubPlatform {
 #[derive(Default)]
 struct StubRunner {
     seen: StdMutex<Vec<(String, String)>>,
+    notices: StdMutex<VecDeque<String>>,
     release: Notify,
     started: Notify,
 }
 
+impl StubRunner {
+    fn push_notice(&self, text: &str) {
+        self.notices.lock().unwrap().push_back(text.to_owned());
+    }
+}
+
 #[async_trait]
 impl TurnRunner for StubRunner {
+    fn drain_turn_notifications(&self, _session_key: &str) -> Vec<String> {
+        self.notices.lock().unwrap().drain(..).collect()
+    }
+
     async fn run(&self, request: TurnRequest) -> Result<String> {
         self.seen
             .lock()
@@ -1078,4 +1090,57 @@ async fn messaging_turn_approval_uses_shared_registry_and_text_reply_resolves_it
     assert!(runner.saw_prompt.load(std::sync::atomic::Ordering::Relaxed));
     assert!(platform.texts().iter().any(|text| text == "done: Once"));
     assert_eq!(platform.retired_approvals.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn completion_notices_drain_on_idle_polls_and_wait_for_busy_sessions() {
+    let h = harness(&[("TELEGRAM_ALLOWED_USERS", "1")]);
+    h.router.handle(dm("1", "first")).await;
+    h.router.wait_idle().await;
+    assert_eq!(h.platform.texts(), vec!["echo: first"]);
+    assert_eq!(h.runner.drain_turn_notifications("x").len(), 0);
+
+    // Idle drain admits the notice as a synthetic notification turn.
+    h.runner
+        .push_notice("[IMPORTANT: Background process proc_gw completed normally (exit code 0).]");
+    assert_eq!(h.router.poll_notifications().await, 1);
+    h.router.wait_idle().await;
+    let sent = h.platform.texts();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[1].contains("[IMPORTANT: Background process proc_gw"));
+    assert!(
+        h.runner
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, text)| text.contains("proc_gw"))
+    );
+
+    // A busy session keeps its notice queued until it is idle.
+    h.router.handle(dm("1", "slow work")).await;
+    h.runner.started.notified().await;
+    h.runner
+        .push_notice("[IMPORTANT: Background process proc_busy completed normally (exit code 0).]");
+    assert_eq!(h.router.poll_notifications().await, 0);
+    assert!(
+        h.runner
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, text)| !text.contains("proc_busy"))
+    );
+    h.runner.release.notify_one();
+    h.router.wait_idle().await;
+    assert_eq!(h.router.poll_notifications().await, 1);
+    h.router.wait_idle().await;
+    assert!(
+        h.runner
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, text)| text.contains("proc_busy"))
+    );
 }

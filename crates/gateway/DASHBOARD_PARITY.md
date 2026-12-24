@@ -262,12 +262,19 @@ with `include_str!`; CI needs no Node toolchain.
   profiles or clones (`clone_from`, `clone_all`, `clone_from_default`,
   `no_skills`, `description`) via the existing staging create/clone API;
   `GET/POST /api/profiles/active` reads and updates the sticky active marker
-  without retargeting the running listener; `DELETE /api/profiles/{name}` removes a
+  without retargeting the running listener; `PATCH /api/profiles/{name}` renames
+  a named profile (stops its gateway, retargets active, refuses collisions and
+  the served profile) or sets `display_name` for `default`; `GET/PUT /api/profiles/{name}/soul`
+  reads/writes SOUL.md atomically (preserving mode); `PUT /api/profiles/{name}/description`
+  writes user-authored metadata; `POST /api/profiles/{name}/export`,
+  `POST /api/profiles/import` and `GET /api/profiles/{name}/desktop-overlay`
+  round-trip portable archives (credential exclusion + scrub, staged safe
+  extraction, optional desktop.json overlay); `DELETE /api/profiles/{name}` removes a
   named profile (stops its gateway, retargets the active marker to `default`) with
   destructive guards refusing `default` (400) and the profile currently served by
   this dashboard (409), plus a side-effect-free preview via `?dry_run=1` /
   `{"dry_run": true}`. `POST /api/profiles` also accepts `dry_run` for create/clone
-  validation.
+validation. See `docs/parity/PROFILE_CONFIG_DEPTH_PARITY.md` for the full lifecycle notes.
 - **Ops / health diagnostics / actions**: `GET /api/ops/health` returns an
   authenticated check/count summary (config/env presence, sessions store, logs,
   skills, plugins, memory provider, egress, local security posture) with forced
@@ -476,13 +483,12 @@ with `include_str!`; CI needs no Node toolchain.
   file boundary policies, `gh auth`/ship-info/PR routes, or any mutation
   (stage/unstage/revert/commit/push/worktree/branch switch); `git` filter
   discovery hardening is simplified.
-- **Profile administration limits**: rename, SOUL/description/model editing,
-  export/import, setup-command/open-terminal/describe-auto, desktop overlay,
-  alias/wrapper creation and live multiplexer hot-serving are not ported.
-  Profile create is bounded to the existing core create/clone behavior (no
-  credential mirroring, auth sharing, MCP server seeding, hub skill installs or
-  `keep_skills` filtering from upstream's provisioning chain). The listener still
-  serves one profile per process.
+- **Profile administration limits**: model pinning (`PUT /api/profiles/{name}/model`),
+  describe-auto, setup-command/open-terminal, wrapper alias creation/removal on rename/import
+  and live multiplexer hot-serving are not ported. Profile create is bounded to the
+  existing core create/clone behavior (no credential mirroring, auth sharing, MCP server
+  seeding, hub skill installs or `keep_skills` filtering from upstream's provisioning
+  chain). The listener still serves one profile per process.
 - **Dashboard plugins / themes**: built-in theme name list and active
   `dashboard.theme` value are returned; native agent plugin status is covered by
   the authenticated hub/catalog/rescan routes above, while dashboard theme/font

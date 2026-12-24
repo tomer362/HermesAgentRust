@@ -73,6 +73,12 @@ fn expected_type_matches(expected: &Value, value: &Value) -> bool {
 }
 
 fn validate_leaf(path: &str, value: &Value) -> Result<(), (StatusCode, String)> {
+    if hermes_config::managed::is_key_managed(path) {
+        return Err(bad_request(format!(
+            "Cannot update '{path}': it is managed by your administrator ({}).",
+            hermes_config::managed::managed_source("config.yaml")
+        )));
+    }
     if is_redacted_preview(value) {
         return Err(bad_request(format!(
             "Refusing to write redacted credential preview to {path}; re-enter the full value."

@@ -28,7 +28,9 @@ use hermes_tools::plugins::manifest::{
 
 const MAX_PLUGIN_ROWS: usize = 128;
 
-fn plugin_rows(root: &std::path::Path) -> Result<(Vec<Value>, Vec<String>, Vec<String>), String> {
+type PluginRowsResult = Result<(Vec<Value>, Vec<String>, Vec<String>), String>;
+
+fn plugin_rows(root: &std::path::Path) -> PluginRowsResult {
     let raw = read_config(root).map_err(|error| format!("{error:#}"))?;
     let merged = document::merged_config(&raw).unwrap_or_else(|_| json!({}));
     let (enabled, disabled) = enabled_selection(&merged);

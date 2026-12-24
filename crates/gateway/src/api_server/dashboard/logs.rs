@@ -194,19 +194,17 @@ impl Filters {
     }
 
     fn matches(&self, line: &str) -> bool {
-        if let Some(since) = self.since {
-            if let Some(timestamp) = line_timestamp(line)
-                && timestamp < since
-            {
-                return false;
-            }
+        if let Some(since) = self.since
+            && let Some(timestamp) = line_timestamp(line)
+            && timestamp < since
+        {
+            return false;
         }
-        if let Some(rank) = self.min_level {
-            if let Some(level) = line_level(line)
-                && level_rank(level).is_some_and(|value| value < rank)
-            {
-                return false;
-            }
+        if let Some(rank) = self.min_level
+            && let Some(level) = line_level(line)
+            && level_rank(level).is_some_and(|value| value < rank)
+        {
+            return false;
         }
         match self.component {
             Some(prefixes) => matches_component(line, prefixes),
@@ -309,7 +307,7 @@ fn read_last_n_lines(path: &Path, count: usize) -> Vec<String> {
 fn read_tail(path: &Path, lines: usize, filters: &Filters, search: Option<&str>) -> Vec<String> {
     let has_filters = filters.active() || search.is_some();
     let raw = if has_filters {
-        let overread = (lines.saturating_mul(20)).max(2000).min(8000);
+        let overread = lines.saturating_mul(20).clamp(2000, 8000);
         read_last_n_lines(path, overread)
     } else {
         read_last_n_lines(path, lines)
