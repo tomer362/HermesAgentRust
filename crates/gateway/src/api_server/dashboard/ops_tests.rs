@@ -795,7 +795,7 @@ async fn dashboard_git_safe_read_routes() {
         .json()
         .await
         .unwrap();
-    assert_eq!(rev["sha"].as_str().unwrap().len(), 40);
+    assert!(matches!(rev["sha"].as_str().unwrap().len(), 40 | 64));
     let context: Value = client
         .get(format!("{base}/api/git/review/commit-context"))
         .query(&[("path", path.as_str())])
