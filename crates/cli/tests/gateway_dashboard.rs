@@ -781,7 +781,15 @@ async fn dashboard_endpoints_shapes_redaction_sessions_and_chat_streaming() {
         .unwrap();
     assert_eq!(missing.status(), 404);
 
-    // Chat streaming creates the addressed session and emits named SSE events.
+    // Chat requires an existing session; dashboard creates it first, then streams named SSE events.
+    let created = client
+        .post(format!("{base}/api/sessions"))
+        .bearer_auth(TOKEN)
+        .json(&json!({"id": "dash-chat-1", "title": "Dashboard chat", "source": "dashboard"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
     let response = client
         .post(format!("{base}/api/sessions/dash-chat-1/chat/stream"))
         .bearer_auth(TOKEN)
