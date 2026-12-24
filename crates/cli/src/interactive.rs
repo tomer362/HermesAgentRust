@@ -19,7 +19,13 @@ use hermes_contracts::{Message, SessionId, ToolCall};
 use hermes_runtime::approval::{
     ApprovalPrompt, ApprovalRequest, ApprovalScope, PromptChoice, SessionApprovals,
 };
+use hermes_runtime::automation::{IdleWake, IdleWakeKind, poll_idle};
+use hermes_runtime::clock::SystemClock;
 use hermes_runtime::compaction::CompactionPolicy;
+use hermes_runtime::goal::{GoalManager, SystemGateRunner, UnavailableGoalJudge};
+use hermes_runtime::heartbeat::{HeartbeatManager, dispatch_heartbeat_command};
+use hermes_runtime::loops::{LoopConfig, LoopManager, dispatch_loop_command};
+use hermes_runtime::state_meta::StateMetaStore;
 use hermes_runtime::subagent::BackgroundSubagentRegistry;
 use hermes_runtime::{
     AdapterError, ApprovalDecision, Model, Session, SummaryRoute, ToolDispatcher, ToolPreparation,
@@ -31,6 +37,7 @@ use hermes_sqlite::{
 use tokio::sync::{Mutex, mpsc};
 
 use hermes_providers::ChatModel;
+use hermes_providers::auxiliary_client::AuxiliaryTaskClient;
 use hermes_tools::{PromptIdentity, Tools};
 
 /// Human waits do not count against the turn deadline upstream; this port has no
@@ -976,6 +983,14 @@ impl Repl {
                 self.goal_command(args).await?;
                 Ok(Flow::Continue)
             }
+            "loop" => {
+                self.loop_command(args);
+                Ok(Flow::Continue)
+            }
+            "heartbeat" => {
+                self.heartbeat_command(args);
+                Ok(Flow::Continue)
+            }
             "cron" => {
                 self.cron_command(args).await?;
                 Ok(Flow::Continue)
@@ -1033,8 +1048,203 @@ impl Repl {
         }
     }
 
-    /// Run one model turn for `text` and apply post-turn state (cache clock, review, title).
+    fn state_store(&self) -> Arc<dyn StateMetaStore> {
+        Arc::new(hermes_sqlite::SqliteStateMeta::new(self.root.clone()))
+    }
+
+    fn loops_config(&self) -> LoopConfig {
+        let raw = crate::profiles::read_config(&self.root).unwrap_or_default();
+        let parsed = hermes_config::automation::parse_loops_config(&raw);
+        LoopConfig {
+            min_interval_seconds: parsed.min_interval_seconds,
+            max_ticks: parsed.max_ticks,
+            self_paced_floor_seconds: parsed.self_paced_floor_seconds,
+            self_paced_ceiling_seconds: parsed.self_paced_ceiling_seconds,
+        }
+    }
+
+    fn goals_max_turns(&self) -> usize {
+        let raw = crate::profiles::read_config(&self.root).unwrap_or_default();
+        hermes_config::automation::parse_goals_max_turns(&raw)
+    }
+
+    fn goal_manager(&self) -> GoalManager {
+        GoalManager::new(
+            self.session.id().as_str().to_owned(),
+            self.state_store(),
+            Arc::new(SystemClock),
+            Arc::new(hermes_runtime::goal::SystemProbes),
+        )
+        .with_default_max_turns(self.goals_max_turns())
+    }
+
+    fn loop_manager(&self) -> LoopManager {
+        LoopManager::with_config(
+            self.session.id().as_str().to_owned(),
+            self.state_store(),
+            Arc::new(SystemClock),
+            self.loops_config(),
+        )
+    }
+
+    fn heartbeat_manager(&self) -> HeartbeatManager {
+        HeartbeatManager::new(
+            self.session.id().as_str().to_owned(),
+            self.state_store(),
+            Arc::new(SystemClock),
+        )
+    }
+
+    fn next_idle_wakeup(&self) -> Option<IdleWake> {
+        poll_idle(
+            self.session.id().as_str(),
+            self.state_store(),
+            Arc::new(SystemClock),
+            Arc::new(hermes_runtime::goal::SystemProbes),
+            self.loops_config(),
+        )
+    }
+
+    fn pause_on_interrupt(&mut self) {
+        let mut goal = self.goal_manager();
+        if goal.is_active() {
+            goal.pause("user-interrupted (Ctrl+C)");
+            say(
+                self.json,
+                "  ⏸ Goal paused — turn was interrupted. Use /goal resume to continue, or /goal clear to stop.",
+            );
+        }
+        let mut loops = self.loop_manager();
+        if loops.state().is_some_and(|state| state.awaiting_response) {
+            loops.pause("user-interrupted (Ctrl+C)");
+            say(
+                self.json,
+                "  ⏸ Loop paused — wakeup turn was interrupted. Use /loop resume to continue, or /loop stop to end it.",
+            );
+        }
+    }
+
+    /// Run one user/model turn then drive any goal continuations or loop tick completion.
     async fn execute_turn(&mut self, text: &str) -> Result<()> {
+        let mut next = text.to_owned();
+        for _ in 0..128 {
+            let Some(response) = self.execute_single_turn(&next).await? else {
+                break;
+            };
+            match self.post_turn_automation(&response).await? {
+                Some(continuation) => next = continuation,
+                None => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluate the goal judge/gates and finish a `/loop` wakeup after a committed turn.
+    async fn post_turn_automation(&mut self, response: &str) -> Result<Option<String>> {
+        let session_id = self.session.id().as_str().to_owned();
+        let judge =
+            AuxiliaryTaskClient::new(self.root.clone(), Some(session_id.clone()), "goal_judge");
+        let active_delegations = self
+            .subagents
+            .as_ref()
+            .map(|registry| registry.active_count_for(&session_id))
+            .unwrap_or(0);
+        let mut goal = self.goal_manager();
+        let mut continuation = None;
+        if goal.is_active() && !response.trim().is_empty() {
+            let decision = goal
+                .evaluate_after_turn_async(
+                    &judge,
+                    &SystemGateRunner,
+                    response,
+                    &[],
+                    active_delegations,
+                )
+                .await;
+            if !decision.message.is_empty() {
+                say(self.json, &format!("  {}", decision.message));
+            }
+            if decision.should_continue {
+                continuation = decision.continuation_prompt;
+            }
+        }
+        let mut loops = self.loop_manager();
+        if loops.state().is_some_and(|state| state.awaiting_response) {
+            let decision = loops.complete_tick_async(response, &judge).await;
+            if !decision.message.is_empty() {
+                say(self.json, &format!("  {}", decision.message));
+            } else if decision.status.as_deref() == Some("active")
+                && let Some(state) = loops.state()
+                && !state.prompt.trim_start().starts_with('/')
+            {
+                say(
+                    self.json,
+                    &format!("  ↻ Loop: {}.", state.remaining_label(now_epoch())),
+                );
+            }
+        }
+        Ok(continuation)
+    }
+
+    async fn dispatch_loop_slash_wakeup(&mut self, prompt: &str) -> Result<()> {
+        match crate::slash::route(prompt) {
+            crate::slash::Resolution::Run(def, line) if crate::slash::is_ported(def) => {
+                match self.dispatch(def, &line).await {
+                    Ok(Flow::Continue) => {}
+                    Ok(Flow::Send(message)) => {
+                        let _ = self.execute_turn(&message).await;
+                    }
+                    Ok(Flow::Exit { .. }) => {}
+                    Err(error) => eprintln!("Error: {error:#}"),
+                }
+            }
+            crate::slash::Resolution::Run(_, _) => {
+                eprintln!(
+                    "{} is not supported by this port yet.",
+                    prompt.escape_debug()
+                );
+            }
+            crate::slash::Resolution::Notice(lines) => {
+                for line in lines {
+                    say(self.json, &line);
+                }
+            }
+        }
+        let mut manager = self.loop_manager();
+        if manager.state().is_some_and(|state| state.awaiting_response) {
+            let decision = manager.complete_tick("", &UnavailableGoalJudge);
+            if !decision.message.is_empty() {
+                say(self.json, &format!("  {}", decision.message));
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_idle_wake(&mut self, wake: IdleWake) -> Result<()> {
+        match wake.kind {
+            IdleWakeKind::GoalBarrierLifted => {
+                say(self.json, "  ▶ Goal barrier lifted — resuming.");
+                self.execute_turn(&wake.prompt).await
+            }
+            IdleWakeKind::Loop => {
+                let count = wake.count.unwrap_or(0);
+                say(self.json, &format!("  ↻ /loop wakeup #{count} firing…"));
+                if wake.prompt.trim_start().starts_with('/') {
+                    self.dispatch_loop_slash_wakeup(&wake.prompt).await
+                } else {
+                    self.execute_turn(&wake.prompt).await
+                }
+            }
+            IdleWakeKind::Heartbeat => {
+                let count = wake.count.unwrap_or(0);
+                say(self.json, &format!("  ♥ heartbeat #{count} firing…"));
+                self.execute_turn(&wake.prompt).await
+            }
+        }
+    }
+
+    /// Run one model turn for `text` and apply post-turn state (cache clock, review, title).
+    async fn execute_single_turn(&mut self, text: &str) -> Result<Option<String>> {
         if let Err(error) = self.refresh_prompt_if_requested().await {
             eprintln!("Error: {error:#}");
         }
@@ -1067,20 +1277,33 @@ impl Repl {
             let raw = hermes_providers::prompt_cache_lifecycle::clock::event_to_json(&event);
             let _ = self.session.set_prompt_cache_clock(Some(&raw)).await;
         }
-        if result.is_ok() {
-            self.last_reply_at = Some(std::time::SystemTime::now());
-        }
-        if let Err(error) = result {
-            eprintln!("Error: {error:#}");
-        } else if let Some(reviewer) = self.reviewer.as_mut()
-            && let Ok(messages) = self.session.load().await
-        {
-            reviewer.after_turn(
-                &messages,
-                self.model.system_prompt().map(str::to_owned),
-                self.session.id(),
-            );
-        }
+        let response = match result {
+            Ok(response) => {
+                self.last_reply_at = Some(std::time::SystemTime::now());
+                if let Some(reviewer) = self.reviewer.as_mut()
+                    && let Ok(messages) = self.session.load().await
+                {
+                    reviewer.after_turn(
+                        &messages,
+                        self.model.system_prompt().map(str::to_owned),
+                        self.session.id(),
+                    );
+                }
+                Some(response)
+            }
+            Err(error) => {
+                let cancelled = error.to_string().contains("turn cancelled")
+                    || error
+                        .chain()
+                        .any(|cause| cause.to_string().contains("turn cancelled"));
+                if cancelled {
+                    self.pause_on_interrupt();
+                } else {
+                    eprintln!("Error: {error:#}");
+                }
+                None
+            }
+        };
         self.model.set_api_note(None);
         self.restore_once();
         if let Some(title) = self.pending_title.clone()
@@ -1106,7 +1329,7 @@ impl Repl {
             }
         }
         self.drain_subagent_notices();
-        Ok(())
+        Ok(response)
     }
 
     /// `/agents [list|tail <id>|steer <id> <text>|stop <id>|continue <id> <text>]`.
@@ -1759,6 +1982,32 @@ impl Repl {
         .context("save goal state")
     }
 
+    fn loop_command(&mut self, args: &str) {
+        let mut manager = self.loop_manager();
+        let mut heartbeat = self.heartbeat_manager();
+        let result = dispatch_loop_command(&mut manager, args, None, Some(&mut heartbeat));
+        for line in result.output.lines() {
+            say(self.json, &format!("  {line}"));
+        }
+        if result.created {
+            let mut goal = self.goal_manager();
+            if goal.is_active() && goal.blocks_idle_wakeup() {
+                say(
+                    self.json,
+                    "  Note: an active /goal is driving this session — loop wakeups defer until the goal finishes, pauses, or parks.",
+                );
+            }
+        }
+    }
+
+    fn heartbeat_command(&mut self, args: &str) {
+        let mut manager = self.heartbeat_manager();
+        let output = dispatch_heartbeat_command(&mut manager, args);
+        for line in output.lines() {
+            say(self.json, &format!("  {line}"));
+        }
+    }
+
     async fn goal_command(&mut self, args: &str) -> Result<()> {
         let trimmed = args.trim();
         let words: Vec<&str> = trimmed.split_whitespace().collect();
@@ -2161,24 +2410,31 @@ impl Repl {
                     );
                     return Ok(());
                 }
-                let max_turns = crate::profiles::read_config(&self.root)
-                    .ok()
-                    .and_then(|raw| {
-                        let config = doc::merged_config(&raw).ok()?;
-                        doc::get_path(&config, "goals.max_turns")
-                            .ok()
-                            .flatten()
-                            .and_then(|value| value.as_i64())
-                    })
-                    .filter(|turns| *turns > 0)
-                    .unwrap_or(20);
+                let max_turns = self.goals_max_turns();
                 let previous = loaded
                     .as_ref()
                     .filter(|state| has_goal(&Some((*state).clone())))
                     .and_then(|state| state.get("goal").and_then(serde_json::Value::as_str))
                     .map(str::to_owned);
                 let (headline, contract) = if other == "draft" {
-                    (text.clone(), hermes_runtime::goal::GoalContract::default())
+                    let client = AuxiliaryTaskClient::new(
+                        self.root.clone(),
+                        Some(self.session.id().as_str().to_owned()),
+                        "goal_judge",
+                    );
+                    let contract = match client
+                        .complete(
+                            Some(hermes_runtime::goal::DRAFT_CONTRACT_SYSTEM_PROMPT),
+                            &hermes_runtime::goal::draft_contract_prompt(&text),
+                        )
+                        .await
+                    {
+                        Ok(raw) => {
+                            hermes_runtime::goal::parse_drafted_contract(&raw).unwrap_or_default()
+                        }
+                        Err(_) => hermes_runtime::goal::GoalContract::default(),
+                    };
+                    (text.clone(), contract)
                 } else {
                     hermes_runtime::goal::parse_contract(&text)
                 };
@@ -2219,9 +2475,26 @@ impl Repl {
                         output.push_str(&format!("\n  {line}"));
                     }
                 }
-                output.push_str(
-                    "\n  (goal judge/automatic continuation is not available on this backend yet; use /goal status, /goal pause, or /goal clear)",
-                );
+                if other == "draft" {
+                    if contract.is_empty() {
+                        output.push_str(
+                            "\n  Couldn't draft a contract (aux model unavailable) — running as a free-form goal. The per-turn judge still applies.",
+                        );
+                    } else {
+                        output.push_str(
+                            "\n  Tighten any field by re-setting the goal with inline lines (e.g. verify: <command>), then /goal resume. Use /goal show to review.",
+                        );
+                    }
+                } else {
+                    let against = if contract.is_empty() {
+                        ""
+                    } else {
+                        " against the contract above"
+                    };
+                    output.push_str(&format!(
+                        "\n  After each turn, a judge model checks if the goal is done{against}. Hermes keeps working until it is, you pause/clear it, or the budget is exhausted. Use /goal status, /goal show, /goal pause, /goal resume, /goal clear."
+                    ));
+                }
                 for line in output.lines() {
                     say(self.json, line);
                 }
@@ -5273,6 +5546,7 @@ pub async fn run(setup: Setup) -> Result<()> {
     enum NextInput {
         Line(String),
         Notice(String),
+        Wake(IdleWake),
         Eof,
     }
     loop {
@@ -5292,6 +5566,27 @@ pub async fn run(setup: Setup) -> Result<()> {
             if let Some(notice) = repl.take_process_turn_notice() {
                 break NextInput::Notice(notice);
             }
+            let mut eof = false;
+            let pending = {
+                let mut receiver = lines.lock().await;
+                match receiver.try_recv() {
+                    Ok(line) => Some(line),
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        eof = true;
+                        None
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => None,
+                }
+            };
+            if let Some(line) = pending {
+                break NextInput::Line(line);
+            }
+            if let Some(wake) = repl.next_idle_wakeup() {
+                break NextInput::Wake(wake);
+            }
+            if eof {
+                break NextInput::Eof;
+            }
             tokio::select! {
                 line = async { lines.lock().await.recv().await } => match line {
                     Some(line) => break NextInput::Line(line),
@@ -5306,6 +5601,12 @@ pub async fn run(setup: Setup) -> Result<()> {
             NextInput::Eof => break,
             NextInput::Notice(notice) => {
                 if let Err(error) = repl.execute_turn(&notice).await {
+                    eprintln!("Error: {error:#}");
+                }
+                continue;
+            }
+            NextInput::Wake(wake) => {
+                if let Err(error) = repl.handle_idle_wake(wake).await {
                     eprintln!("Error: {error:#}");
                 }
                 continue;

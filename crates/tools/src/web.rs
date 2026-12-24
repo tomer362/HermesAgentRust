@@ -2,7 +2,8 @@
 //! backend (`FIRECRAWL_API_KEY` for the cloud API, `FIRECRAWL_API_URL` for a self-hosted
 //! instance). Mirrors `tools/web_tools.py`, `tools/web_tools_extract.py`,
 //! `tools/web_tools_truncate.py`, `plugins/web/firecrawl/provider.py` and
-//! `utils/url_safety.py` at the pinned upstream commit.
+//! `utils/url_safety.py` at the pinned upstream commit. Parity notes:
+//! `docs/parity/WEB_TOOLS_DEPTH_PARITY.md`.
 
 mod backends;
 mod cache;
@@ -14,10 +15,12 @@ pub mod safety;
 mod text;
 mod xai;
 
-use std::path::PathBuf;
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hermes_config::web::{PrivateUrlPolicy, WebConfig};
+use tokio_util::sync::CancellationToken;
 
 use serde_json::{Value, json};
 
@@ -258,6 +261,16 @@ impl Web {
     }
 
     pub async fn search(&self, arguments: &Value) -> String {
+        self.search_cancelled(arguments, None).await
+    }
+
+    /// `web_search` with the live turn cancellation token (upstream `is_interrupted()` check +
+    /// an in-flight HTTP request abort when the turn is interrupted).
+    pub async fn search_cancelled(
+        &self,
+        arguments: &Value,
+        cancel: Option<&CancellationToken>,
+    ) -> String {
         let settings = self.settings();
         let query = arguments.get("query").and_then(Value::as_str);
         let limit = search_limit(arguments.get("limit"));
@@ -265,30 +278,47 @@ impl Web {
             return json!({"error": "web_search needs a non-empty 'query' string.", "success": false})
                 .to_string();
         };
+        if cancelled(cancel) {
+            return interrupted_error();
+        }
         let name = backends::search_backend_name(&settings);
         let Some(backend) = Backend::from_name(&name) else {
             return pretty(&backends::search_failure(
                 &backends::strict_selection_error("search", &name),
             ));
         };
-        let result = cache::memoized_search(&settings.config, &name, query, limit, |fetch| {
+        let future = cache::memoized_search(&settings.config, &name, query, limit, |fetch| {
             paid_search(&settings, &name, backend, query, fetch)
-        })
-        .await;
-        match result {
-            Ok(response) => pretty(&response),
-            Err(error) => error,
+        });
+        match wait_cancellable(future, cancel).await {
+            Some(Ok(response)) => pretty(&response),
+            Some(Err(error)) => error,
+            None => interrupted_error(),
         }
     }
 
     pub async fn extract(&self, arguments: &Value) -> String {
+        self.extract_cancelled(arguments, None).await
+    }
+
+    /// `web_extract` with the live turn cancellation token. Cache hits, pre-fetched policy and
+    /// SSRF refusals keep their entries; cancelled/fetched URLs report `Interrupted` and no
+    /// vendor result is cached after cancellation.
+    pub async fn extract_cancelled(
+        &self,
+        arguments: &Value,
+        cancel: Option<&CancellationToken>,
+    ) -> String {
         let settings = self.settings();
         let items: Vec<Value> = arguments
             .get("urls")
             .and_then(Value::as_array)
             .map(|urls| urls.iter().take(MAX_URLS).cloned().collect())
             .unwrap_or_default();
-        let char_limit = text::char_limit(arguments.get("char_limit"));
+        let char_limit = text::effective_char_limit(
+            arguments.get("char_limit"),
+            settings.config.extract_char_limit,
+        );
 
         let mut fixed: Vec<Option<Entry>> = items.iter().map(|_| None).collect();
         let mut fetch = Vec::new();
@@ -337,65 +367,70 @@ impl Web {
                     None => live.push((index, url)),
                 }
             }
-            let fetch = live;
-            if !fetch.is_empty() {
-                let urls: Vec<String> = fetch.iter().map(|(_, url)| url.clone()).collect();
-                let mut entries = if backend == Backend::Firecrawl {
-                    match firecrawl_route(&settings, "extract") {
-                        Ok(FirecrawlRoute::Ring) => {
-                            keyless::extract_with_failover(&settings, "firecrawl", &urls).await
-                        }
-                        Ok(route) => {
-                            let client = firecrawl_client(&settings, route);
-                            let mut entries = Vec::new();
-                            for url in &urls {
-                                entries.push(scrape(&settings, &client, url).await);
-                            }
-                            entries
-                        }
-                        Err(error) => urls
-                            .iter()
-                            .map(|url| Entry::failure(url, error.clone()))
-                            .collect(),
+            if !live.is_empty() {
+                let urls: Vec<String> = live.iter().map(|(_, url)| url.clone()).collect();
+                let future = async {
+                    let (mut entries, rescued) =
+                        extract_with_rescue(&settings, backend, &name, &urls).await;
+                    entries = backends::align(&urls, entries);
+                    let mut gated = Vec::with_capacity(entries.len());
+                    for entry in entries {
+                        gated.push(gate_final_url(&settings, &urls, entry).await);
                     }
-                } else {
-                    backends::extract(&settings, backend, &urls).await
+                    (gated, rescued)
                 };
-                entries = backends::align(&urls, entries);
-                let mut rescued = false;
-                let whole_batch_failed = !entries.is_empty()
-                    && entries.iter().all(|entry| entry.error.is_some())
-                    && entries.iter().all(|entry| {
-                        entry
-                            .error
-                            .as_deref()
-                            .is_none_or(|error| !backends::is_origin_http_error(error))
-                    });
-                if whole_batch_failed && keyless::rescue_eligible(&settings, &name) {
-                    let rescued_entries =
-                        keyless::extract_with_failover(&settings, &name, &urls).await;
-                    let aligned = backends::align(&urls, rescued_entries);
-                    if aligned.iter().any(|entry| entry.error.is_none()) {
-                        entries = aligned;
-                        rescued = true;
-                    }
-                }
-                for ((index, _), entry) in fetch.iter().zip(entries) {
-                    fixed[*index] = Some(gate_final_url(&settings, &urls, entry).await);
-                }
-                if !rescued && let Some(dir) = &settings.cache_dir {
-                    for (index, url) in &fetch {
-                        let Some(entry) = fixed[*index].as_ref() else {
-                            continue;
-                        };
-                        if entry.error.is_some() || entry.raw.is_empty() {
-                            continue;
+                match wait_cancellable(future, cancel).await {
+                    None => {
+                        for (index, url) in &live {
+                            fixed[*index] = Some(Entry::failure(url, "Interrupted".to_owned()));
                         }
-                        if cache::put(&settings.config, dir, url, &entry.raw, &entry.title, &name)
-                            && !entry.url.is_empty()
-                            && entry.url != *url
-                        {
-                            cache::record_final_url(dir, url, &entry.url, &entry.raw, &name);
+                    }
+                    Some((entries, rescued)) => {
+                        for ((index, _), entry) in live.iter().zip(entries) {
+                            fixed[*index] = Some(entry);
+                        }
+                        if !rescued && let Some(dir) = &settings.cache_dir {
+                            for (index, _) in &live {
+                                let Some(entry) = fixed[*index].as_ref() else {
+                                    continue;
+                                };
+                                if entry.error.is_some() {
+                                    continue;
+                                }
+                                let content = if entry.raw.is_empty() {
+                                    entry.content.as_str()
+                                } else {
+                                    entry.raw.as_str()
+                                };
+                                if content.is_empty() {
+                                    continue;
+                                }
+                                // Cache under the requested URL the result reports as its own
+                                // (`url` or `metadata.sourceURL`), never by list position.
+                                let Some(cache_url) = std::iter::once(entry.url.as_str())
+                                    .chain(entry.source_url.as_deref())
+                                    .find(|candidate| {
+                                        !candidate.is_empty()
+                                            && urls.iter().any(|requested| requested == candidate)
+                                    })
+                                else {
+                                    continue;
+                                };
+                                if cache::put(
+                                    &settings.config,
+                                    dir,
+                                    cache_url,
+                                    content,
+                                    &entry.title,
+                                    &name,
+                                ) && !entry.url.is_empty()
+                                    && entry.url != cache_url
+                                {
+                                    cache::record_final_url(
+                                        dir, cache_url, &entry.url, content, &name,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -403,7 +438,7 @@ impl Web {
         }
         let mut entries: Vec<Entry> = fixed.into_iter().flatten().collect();
         for entry in &mut entries {
-            entry.finish(char_limit);
+            entry.finish(char_limit, settings.cache_dir.as_deref());
         }
         if entries.is_empty() {
             return tool_error("Content was inaccessible or not found");
@@ -411,6 +446,99 @@ impl Web {
         let trimmed: Vec<Value> = entries.iter().map(Entry::json).collect();
         text::strip_base64_images(&pretty(&json!({"results": trimmed})))
     }
+}
+
+fn cancelled(cancel: Option<&CancellationToken>) -> bool {
+    cancel.is_some_and(CancellationToken::is_cancelled)
+}
+
+fn interrupted_error() -> String {
+    json!({"error": "Interrupted", "success": false}).to_string()
+}
+
+async fn wait_cancellable<F: Future>(
+    future: F,
+    cancel: Option<&CancellationToken>,
+) -> Option<F::Output> {
+    match cancel {
+        Some(token) => {
+            if token.is_cancelled() {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => None,
+                output = future => Some(output),
+            }
+        }
+        None => Some(future.await),
+    }
+}
+
+fn timeout_entries(urls: &[String], timeout: f64, name: &str) -> Vec<Entry> {
+    let message = format!("Extract timed out after {timeout:.0}s via {name}");
+    urls.iter()
+        .map(|url| Entry::failure(url, message.clone()))
+        .collect()
+}
+
+fn whole_batch_failed(entries: &[Entry]) -> bool {
+    !entries.is_empty()
+        && entries.iter().all(|entry| entry.error.is_some())
+        && entries.iter().all(|entry| {
+            entry
+                .error
+                .as_deref()
+                .is_none_or(|error| !backends::is_origin_http_error(error))
+        })
+}
+
+async fn dispatch_extract(settings: &Settings, backend: Backend, urls: &[String]) -> Vec<Entry> {
+    if backend == Backend::Firecrawl {
+        match firecrawl_route(settings, "extract") {
+            Ok(FirecrawlRoute::Ring) => {
+                keyless::extract_with_failover(settings, "firecrawl", urls).await
+            }
+            Ok(route) => {
+                let client = firecrawl_client(settings, route);
+                let mut entries = Vec::new();
+                for url in urls {
+                    entries.push(scrape(settings, &client, url).await);
+                }
+                entries
+            }
+            Err(error) => urls
+                .iter()
+                .map(|url| Entry::failure(url, error.clone()))
+                .collect(),
+        }
+    } else {
+        backends::extract(settings, backend, urls).await
+    }
+}
+
+async fn extract_with_rescue(
+    settings: &Settings,
+    backend: Backend,
+    name: &str,
+    urls: &[String],
+) -> (Vec<Entry>, bool) {
+    let timeout = settings.config.extract_timeout_secs;
+    let dispatch = dispatch_extract(settings, backend, urls);
+    let (mut entries, timed_out) = if timeout > 0.0 && timeout.is_finite() {
+        match tokio::time::timeout(Duration::from_secs_f64(timeout), dispatch).await {
+            Ok(entries) => (entries, false),
+            Err(_) => (timeout_entries(urls, timeout, name), true),
+        }
+    } else {
+        (dispatch.await, false)
+    };
+    entries = backends::align(urls, entries);
+    if (timed_out || whole_batch_failed(&entries)) && keyless::rescue_eligible(settings, name) {
+        let rescued = keyless::rescue_extract_entries(settings, name, urls, entries).await;
+        return (backends::align(urls, rescued), true);
+    }
+    (entries, false)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -427,18 +555,18 @@ struct FirecrawlClient {
 }
 
 fn firecrawl_route(settings: &Settings, capability: &str) -> Result<FirecrawlRoute, String> {
-    if settings.api_key.is_some() || settings.api_url.is_some() {
-        return Ok(FirecrawlRoute::Direct);
-    }
-    if keyless::firecrawl_uses_keyless_ring(settings, Some(capability)) {
-        return Ok(FirecrawlRoute::Ring);
-    }
     let selected = backends::capability_selection(settings, capability);
     if selected.as_deref() == Some("nous") {
         if keyless::firecrawl_gateway_ready(settings) {
             return Ok(FirecrawlRoute::Managed);
         }
         return Err("web is configured to use nous (set via hermes tools), but the Nous Tool Gateway is not available (not entitled or unreachable). Run 'hermes tools' to change it.".to_owned());
+    }
+    if settings.api_key.is_some() || settings.api_url.is_some() {
+        return Ok(FirecrawlRoute::Direct);
+    }
+    if keyless::firecrawl_uses_keyless_ring(settings, Some(capability)) {
+        return Ok(FirecrawlRoute::Ring);
     }
     let explicit_firecrawl = [
         &settings.config.backend,
@@ -604,6 +732,7 @@ impl Web {
         }
         Some(Entry {
             url: url.to_owned(),
+            source_url: Some(url.to_owned()),
             title: hit.title,
             raw: hit.content.clone(),
             content: hit.content,
@@ -616,6 +745,8 @@ impl Web {
 /// One extract result before trimming to `url`, `title`, `content`, `error`.
 struct Entry {
     url: String,
+    /// Upstream `metadata.sourceURL`: the requested URL behind a redirect target.
+    source_url: Option<String>,
     title: String,
     content: String,
     raw: String,
@@ -628,6 +759,7 @@ impl Entry {
     fn failure(url: &str, error: String) -> Self {
         Self {
             url: url.to_owned(),
+            source_url: None,
             title: String::new(),
             content: String::new(),
             raw: String::new(),
@@ -644,12 +776,18 @@ impl Entry {
         entry
     }
 
-    /// Apply the budget: binary payloads become errors, pages over `limit` are windowed.
-    fn finish(&mut self, limit: usize) {
+    /// Apply the budget: binary payloads become errors, pages over `limit` are windowed and
+    /// stored in full under `cache/web` when `cache_dir` is available.
+    fn finish(&mut self, limit: usize, cache_dir: Option<&Path>) {
         if self.error.is_some() {
             if !self.content.is_empty() {
                 let body = redacted(&text::strip_base64_images(&self.content));
-                self.content = text::truncate(&body, limit).0;
+                let stored = if body.chars().count() > limit {
+                    cache_dir.and_then(|dir| cache::store_full_text(dir, &self.url, &body))
+                } else {
+                    None
+                };
+                self.content = text::truncate_with_footer(&body, limit, stored.as_deref()).0;
             }
             return;
         }
@@ -664,7 +802,12 @@ impl Entry {
             return;
         }
         let clean = redacted(&text::strip_base64_images(&self.raw));
-        self.content = text::truncate(&clean, limit).0;
+        let stored = if clean.chars().count() > limit {
+            cache_dir.and_then(|dir| cache::store_full_text(dir, &self.url, &clean))
+        } else {
+            None
+        };
+        self.content = text::truncate_with_footer(&clean, limit, stored.as_deref()).0;
     }
 
     fn json(&self) -> Value {
@@ -875,8 +1018,16 @@ async fn scrape(settings: &Settings, client: &FirecrawlClient, requested: &str) 
             _ => format!("HTTP {code} from origin"),
         }
     });
+    let source_url = metadata
+        .get("sourceURL")
+        .or_else(|| metadata.get("source_url"))
+        .and_then(Value::as_str)
+        .filter(|url| !url.is_empty())
+        .unwrap_or(requested)
+        .to_owned();
     Entry {
         url: final_url,
+        source_url: Some(source_url),
         title,
         raw: content.clone(),
         content,

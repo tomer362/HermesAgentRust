@@ -105,14 +105,16 @@ dispatch and `tools/deferral.py` / `tools/tool_search_catalog.py`.
 
 ## Gaps / intentional deviations
 
-- **No production auxiliary goal-judge client**: the runtime controller is injectable and tested
-  with fake judges/models, but CLI/RPC turn runners do not yet call `run_goal_auto_continuation`
-  with a real `auxiliary.goal_judge` model route. The existing CLI/RPC notice that automatic
-  continuation is unavailable on those backends remains; persisted wait/gate/contract state works.
-- **Heartbeat/loop surface commands**: heartbeat runtime state/manager and the goal idle gate are
-  ported and tested; `/heartbeat` and `/loop` slash commands and gateway/CLI idle pollers are not
-  wired, and RPC `session.control` loop/heartbeat actions deliberately keep their existing 4004
-  unavailable response.
+- **No production auxiliary goal-judge client**: historical gap closed by
+  `docs/parity/AUX_GOAL_DRIVERS_PARITY.md`: `AuxiliaryTaskClient` routes `auxiliary.goal_judge`
+  through the existing auxiliary resolver and CLI/RPC auto-continuation now evaluates
+  judge/gates/draft/`--until`; remaining auxiliary-client gaps (per-call `max_tokens`,
+  fallback chains, gateway pollers) are listed there.
+- **Heartbeat/loop surface commands**: historical gap closed by
+  `docs/parity/AUX_GOAL_DRIVERS_PARITY.md`: `/heartbeat` and `/loop` slash commands, CLI/RPC
+  idle drivers, loop/heartbeat auto-continuation and RPC `session.control` loop/heartbeat
+  actions/snapshots are wired, with platform routing/cross-process drivers still bounded to the
+  in-process surfaces described there.
 - **Tool Search config is explicit opt-in**: profiles must set `tools.tool_search` in
   `config.yaml`; the shipped defaults do not activate deferral so existing eager tool lists and
   pins are unchanged (upstream defaults to `auto`). When activated, listings are a simple bounded

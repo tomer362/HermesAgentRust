@@ -2563,6 +2563,7 @@ fn toolset_label(name: &str) -> &'static str {
         "terminal" => "Local terminal and background processes",
         "memory" => "Persistent memory",
         "web" => "Web search and extraction",
+        "search" => "Web search only (no content extraction/scraping)",
         "skills" => "Skills list, view and manage",
         "session_search" => "Past conversation search",
         "cronjob" => "Cron job management",
@@ -2612,7 +2613,7 @@ pub(super) fn toolset_rows(state: &GatewayState) -> Vec<Value> {
         let name = toolset.name();
         let tools: Vec<String> = registry::ALL
             .iter()
-            .filter(|entry| entry.toolset == Some(*toolset))
+            .filter(|entry| entry.offers(*toolset))
             .map(|entry| entry.name.to_owned())
             .collect();
         let enabled = toolset_enabled(&raw, name);

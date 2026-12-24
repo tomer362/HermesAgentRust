@@ -54,6 +54,7 @@ impl Toolset {
     pub const CODE_EXECUTION: Self = Self("code_execution");
     pub const MEMORY: Self = Self("memory");
     pub const WEB: Self = Self("web");
+    pub const SEARCH: Self = Self("search");
     pub const VISION: Self = Self("vision");
     pub const VIDEO: Self = Self("video");
     pub const IMAGE_GEN: Self = Self("image_gen");
@@ -96,6 +97,7 @@ pub const TOOLSETS: &[Toolset] = &[
     Toolset::CODE_EXECUTION,
     Toolset::MEMORY,
     Toolset::WEB,
+    Toolset::SEARCH,
     Toolset::VISION,
     Toolset::VIDEO,
     Toolset::IMAGE_GEN,
@@ -247,6 +249,8 @@ pub struct ToolEntry {
     pub aliases: &'static [&'static str],
     /// The toolset offering it; `None` for the test-only fixture tool.
     pub toolset: Option<Toolset>,
+    /// Extra toolsets that also offer this tool (e.g. `search` is the `web_search` subset).
+    pub extra_toolsets: &'static [Toolset],
     pub effect: EffectClass,
     /// The tool enforces its own write policy (staging, gates) instead of the shared approval.
     pub native_write_policy: bool,
@@ -284,6 +288,7 @@ const fn entry(
         name,
         aliases: &[],
         toolset,
+        extra_toolsets: &[],
         effect,
         native_write_policy: false,
         approval: ApprovalPolicy::Auto,
@@ -415,13 +420,16 @@ pub static ALL: &[ToolEntry] = &[
             |env| Tool::SkillManage(Arc::new(SkillManage::new(&env.profile))),
         )
     },
-    entry(
-        web::SEARCH_TOOL,
-        Some(Toolset::WEB),
-        EffectClass::ReadOnly,
-        always,
-        |env| Tool::WebSearch(env.web()),
-    ),
+    ToolEntry {
+        extra_toolsets: &[Toolset::SEARCH],
+        ..entry(
+            web::SEARCH_TOOL,
+            Some(Toolset::WEB),
+            EffectClass::ReadOnly,
+            always,
+            |env| Tool::WebSearch(env.web()),
+        )
+    },
     entry(
         web::EXTRACT_TOOL,
         Some(Toolset::WEB),
@@ -958,7 +966,7 @@ pub fn resolve(fixture_echo: bool, toolsets: &[Toolset], env: &mut BuildEnv) -> 
     for entry in ALL {
         let selected = match entry.toolset {
             None => fixture_echo,
-            Some(toolset) => toolsets.contains(&toolset),
+            Some(_) => toolsets.iter().any(|toolset| entry.offers(*toolset)),
         };
         if selected && (entry.check)(env) {
             tools.push((entry.build)(env));
@@ -977,6 +985,13 @@ pub fn resolve(fixture_echo: bool, toolsets: &[Toolset], env: &mut BuildEnv) -> 
 pub fn lookup(name: &str) -> Option<&'static ToolEntry> {
     ALL.iter()
         .find(|entry| entry.name == name || entry.aliases.contains(&name))
+}
+
+impl ToolEntry {
+    /// Whether `toolset` offers this tool (primary toolset or a subset membership).
+    pub fn offers(&self, toolset: Toolset) -> bool {
+        self.toolset == Some(toolset) || self.extra_toolsets.contains(&toolset)
+    }
 }
 
 /// The toolset a native tool belongs to, for `fallback_for_toolsets` / `requires_toolsets`.
