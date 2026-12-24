@@ -18,6 +18,7 @@ mod kanban;
 mod kanban_dispatch;
 mod kanban_notify;
 mod kanban_workspace;
+mod message_reactions;
 mod prompt_refresh;
 mod response_store;
 mod run_idempotency;
@@ -94,6 +95,10 @@ pub use kanban::{
 pub use kanban_dispatch::SpawnFailureRecord;
 pub use kanban_notify::{NOTIFY_DELIVERY_MODES, NewNotifySub, NotifyEventClaim, NotifySub};
 pub use kanban_workspace::{is_managed_scratch_path, managed_workspace_roots};
+pub use message_reactions::{
+    StoredReaction, latest_row_id as latest_message_row_id, message_role,
+    set_reaction as set_message_reaction, store_exists as session_store_exists,
+};
 pub use prompt_refresh::{
     applied_prompt_epoch, compression_tip, count_sessions_with_stored_prompt, prompt_refresh_epoch,
     request_prompt_refresh, stamp_prompt_epoch,

@@ -28,6 +28,8 @@ primarily `transport.py`, `ws.py`, `rpc_dispatch.py`, `server.py`,
   `session.events.since` and `session.events.stats`.
 - Methods: `ping`, `gateway.ping`, `gateway.capabilities`,
   `client.capabilities`, `session.create`, `session.list`, `session.resume`,
+  `bot_relay.roster.sync`, `bot_relay.outbox.drain`, `bot_relay.reply`,
+  `bot_relay.deliver` (bounded fail-closed authority refusal), `bot_delivery.list`,
   `session.activate`, `session.status`, `session.active_list`,
   `session.title`, `session.set_hidden`, `session.archive`,
   `session.most_recent`, `session.history`, `session.usage`,
@@ -182,6 +184,10 @@ primarily `transport.py`, `ws.py`, `rpc_dispatch.py`, `server.py`,
   (status/usage/history/title/undo/model/reasoning/busy/config/profile/tools/
   toolsets/help/memory/skills/goal) without spawning upstream's slash worker or
   plugin/skill command processes.
+- `bot_relay.*` / `bot_delivery.list` are wired to the shared file relay store and delivery
+  receipts (`docs/parity/BOT_MODE_PEER_MESSAGING_PARITY.md`). `bot_relay.deliver` validates the
+  envelope id/profile/message and answers the typed `runtime_unavailable` refusal for a live
+  target profile because this port has no long-lived target-profile authority process.
 - Goal support is a bounded persisted subset: `slash.exec /goal` and
   `session.control`/`session.control.read` persist and mutate the `goal:<id>`
   `state_meta` JSON (create/show/status/pause/resume/clear, subgoals and the
@@ -200,8 +206,7 @@ primarily `transport.py`, `ws.py`, `rpc_dispatch.py`, `server.py`,
 Inventory methods not registered by this crate:
 
 `billing.state`,
-`billing.step_up`, `bot_delivery.list`, `bot_relay.deliver`,
-`bot_relay.outbox.drain`, `bot_relay.reply`, `bot_relay.roster.sync`,
+`billing.step_up`,
 `browser.manage`, `cli.exec`, `client.activity`,
 `clipboard.paste`, `complete.path`, `connection.respond`, `connectors.accounts`,
 `connectors.accounts.remove`, `connectors.accounts.rename`,

@@ -188,10 +188,10 @@ fn peer_add_list_set_remove_aliases_and_remote_parity() {
         "{}",
         stderr(&bad_url)
     );
-    let remote = cli(&state, "coder", &["peer", "dm", "spark", "hello"]);
+    let remote = cli(&state, "coder", &["peer", "dm", "missing", "hello"]);
     assert!(!remote.status.success());
     assert!(
-        stderr(&remote).contains("not supported by this port yet"),
+        stderr(&remote).contains("No peer named 'missing'"),
         "{}",
         stderr(&remote)
     );
